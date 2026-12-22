@@ -1,5 +1,4 @@
-/// Reads the files of every module set `generator` names through `context`, which records each file, and each file a
-/// module could live in but doesn't, as a source of the bake.
+/// Loads `generator`'s module sets via `context` so present and absent candidate paths are tracked as bake inputs.
 async fn load_program_modules(context: &BakeContext<'_>, generator: &dyn ProgramGenerator) -> Result<ProgramModules, String> {
 	let mut modules = ProgramModules::default();
 	for set in generator.module_sets() {
@@ -10,8 +9,7 @@ async fn load_program_modules(context: &BakeContext<'_>, generator: &dyn Program
 	Ok(modules)
 }
 
-/// The `VariantProgram` struct owns what a bake reads of one material variant to build its arm, so the
-/// [`AssembledMaterial`] passed to a [`ProgramGenerator`] can borrow it. Read one with [`VariantProgram::read`].
+/// Owns baked variant/material data so [`AssembledMaterial`] can borrow it; construct via [`VariantProgram::read`].
 struct VariantProgram {
 	graph: bemx::Graph,
 	parameters: Vec<MaterialParameter>,
@@ -22,8 +20,7 @@ struct VariantProgram {
 }
 
 impl VariantProgram {
-	/// Reads the baked variant `variant`, whose ID is `id`, and its material, or returns `None` when `wanted` refuses
-	/// the material's domain. Both become inputs of the bake, so a change to the program builds the arm again.
+	/// Reads variant and parent material as bake inputs, returning `None` if `wanted` rejects the domain.
 	async fn read(
 		context: &BakeContext<'_>,
 		id: &str,
@@ -63,11 +60,7 @@ impl VariantProgram {
 	}
 }
 
-/// Returns the index of the first of `materials` for each key `key` gives, in key order, so the same materials
-/// always build the same arms. A material `key` gives no key for has no arm.
-///
-/// Two materials share a key when they share a program and static values; any other pair that does is a hash
-/// collision, which fails with the text to report.
+/// Maps each arm key to its first material index in key order for deterministic assembly; errors on 32-bit key collisions.
 fn arms_by_key(
 	materials: &[AssembledMaterial<'_>],
 	key: impl Fn(&AssembledMaterial<'_>) -> Result<Option<u32>, String>,
@@ -87,8 +80,7 @@ fn arms_by_key(
 	Ok(by_key)
 }
 
-/// The `EmbeddedPrograms` struct owns the variants a generator's per-material programs embed. Build one with
-/// [`embedded_programs`], then pass [`Self::arms`] of [`Self::materials`] to [`ProgramGenerator::generate`].
+/// Owns embedded variants built by [`embedded_programs`] to pass to [`ProgramGenerator::generate`].
 #[derive(Default)]
 struct EmbeddedPrograms {
 	/// The variants with an arm, in key order, each with its key's decimal literal.
@@ -107,11 +99,7 @@ impl EmbeddedPrograms {
 	}
 }
 
-/// Returns the domain of the root material the `.bema` source `id` is a variant of, or `None` when `id` is a root
-/// material, can't be read, or its chain of parents is longer than a variant of a variant.
-///
-/// The read isn't recorded as an input of the bake: it only decides which variants [`embedded_programs`] bakes, and
-/// each of those becomes an input when it's baked.
+/// Walks up to two parents to find a `.bema` variant's root domain without recording a bake input (baked variants record it).
 async fn variant_source_domain(context: &BakeContext<'_>, id: &str) -> Option<String> {
 	let read = async |id: &str| {
 		let bytes = context
@@ -134,13 +122,8 @@ async fn variant_source_domain(context: &BakeContext<'_>, id: &str) -> Option<St
 	None
 }
 
-/// Finds, bakes, and reads every variant of the domains `generator` embeds in its per-material programs, such as the
-/// decal materials a surface shader blends.
-///
-/// It polls the `.bema` sources for variants of those domains and bakes each as a dependency, so a variant no bake
-/// has reached yet is embedded too. It then adds the store's variants of each domain, such as ones another handler
-/// generated. Both the listing and the query are inputs: a variant added, removed, or moved to another domain makes
-/// the material that embeds them stale. A generator that embeds nothing reads nothing.
+/// Discovers, bakes, and keys all variants in `generator`'s embedded domains (polling `.bema` sources plus store queries).
+/// Both listing and query are bake inputs so domain/variant changes invalidate shaders embedding them.
 async fn embedded_programs(
 	context: &BakeContext<'_>,
 	generator: &dyn ProgramGenerator,
@@ -188,19 +171,11 @@ async fn embedded_programs(
 	})
 }
 
-/// The ID of the [`SpecializedShaders`] that lists the shaders a DX12 bake compiled specialization variants for. The
-/// variants of each one are the [`ShaderVariants`] at [`shader_variants_id`].
-///
-/// DX12 has no specialization constants, so a bake for it assembles this resource from every material variant the
-/// store holds, after all of them; see [`shader_variants_resources`]. Other platforms specialize shaders when they
-/// create pipelines and never bake it.
+/// ID of the [`SpecializedShaders`] index for DX12 AOT shader variants (per-shader [`ShaderVariants`] at [`shader_variants_id`]).
+/// Only baked on DX12 via [`shader_variants_resources`] since DXIL lacks runtime specialization constants.
 pub const SHADER_VARIANTS: &str = "byte_engine/shader-variants.variants";
 
-/// Returns the resources a bake assembles to specialize shaders ahead of time: [`SHADER_VARIANTS`] where shaders
-/// compile to DXIL, and none on any other platform.
-///
-/// A renderer that specializes its shaders adds them to the resources it names with
-/// [`AssetManager::set_assembled_resources`].
+/// Returns [`SHADER_VARIANTS`] on DXIL platforms (else empty) for [`AssetManager::set_assembled_resources`].
 pub fn shader_variants_resources() -> &'static [&'static str] {
 	if PlatformShaderLanguage::current_platform().is_hlsl() {
 		&[SHADER_VARIANTS]
@@ -214,8 +189,7 @@ pub fn shader_variants_id(shader: &str) -> String {
 	format!("{SHADER_VARIANTS}#{shader}")
 }
 
-/// The `GatheredShader` struct is one material shader that variants specialize, as [`gather_specializations`] finds
-/// it: what the variant bake needs to generate the shader again and compile it once per set.
+/// A material shader and its distinct specialization sets collected by [`gather_specializations`] for AOT DXIL compilation.
 #[derive(Debug)]
 struct GatheredShader {
 	stage: ShaderTypes,
@@ -225,12 +199,7 @@ struct GatheredShader {
 	sets: BTreeSet<Vec<SpecializationConstant>>,
 }
 
-/// Groups the sets of specialization constants that material variants give their materials' shaders by the ID of the
-/// shader, leaving out empty sets, which run the shader as it was baked.
-///
-/// Each item of `variants` is one variant: its material's shaders as `(stage, ID)` pairs, and the constants
-/// [`ProgramGenerator::specializations`] gives each stage. Constants for a stage the material has no shader for are
-/// skipped. Each set is sorted by constant ID, so variants that give a shader equal values share one set.
+/// Groups non-empty, sorted [`ProgramGenerator::specializations`] constant sets by shader ID so identical sets compile once.
 fn gather_specializations<'a>(
 	variants: impl IntoIterator<Item = (Vec<(ShaderTypes, &'a str)>, Vec<(ShaderTypes, Vec<SpecializationConstant>)>)>,
 ) -> BTreeMap<&'a str, GatheredShader> {
@@ -316,10 +285,7 @@ impl MaterialProgram {
 	}
 }
 
-/// The `BEMAAssetHandler` struct bakes `.bema` materials, their variants, and the assembled evaluation shaders a
-/// renderer names.
-///
-/// Each material targets the asset manager's [`ProgramGenerator`] of the domain it names.
+/// Bakes `.bema` materials/variants and renderer-named assembled shaders using each domain's [`ProgramGenerator`].
 pub struct BEMAAssetHandler;
 
 impl BEMAAssetHandler {
@@ -361,8 +327,7 @@ impl BEMAAssetHandler {
 			.iter()
 			.map(|&(data_type, value)| async move { resolve_value(context, data_type, value, invalid).await });
 
-		// The shader and the parameter values do not depend on each other, so they bake together. The shader compile
-		// is boxed: its future holds tens of kilobytes, which would otherwise sit on the stack of every material bake.
+		// Compile shader and resolve parameter values concurrently; box the large compile future off the stack.
 		let (program, values) = std::future::join!(
 			Box::pin(self.compile_graph(context, url, generator, ResourceId::new(graph), &parameters)),
 			buffered_in_order(value_requests, 8),
@@ -420,17 +385,9 @@ impl BEMAAssetHandler {
 		context.store(ProcessedAsset::new(url, resource), &[]).await.map(drop)
 	}
 
-	/// Bakes the assembled evaluation shader `url`, a `.uber` resource with no asset behind it, from every material
-	/// variant the store holds.
-	///
-	/// The generator decides from `url` and each material which variants the shader evaluates. Variants are baked as
-	/// dependencies, so editing one of their sources makes the shader stale. The compiled shader is stored under an ID
-	/// derived from its platform source, so an unchanged material set reuses it.
+	/// Bakes a `.uber` assembled evaluation shader from stored variants; compiled output is keyed by platform source for reuse.
 	async fn bake_assembled<'a>(&self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
-		// A compiled shader is only stored by the bake of its whole `.uber` resource. Its own ID reaches this handler
-		// when a later bake of that resource replaced it, such as one that a newly stored material started while the
-		// renderer still asked for the shader. The renderer requests the shader the newer bake names, so this request
-		// was overtaken, not broken.
+		// Fragment IDs only reach here when a newer `.uber` bake replaced the shader while a renderer still requested it.
 		if url.get_fragment().is_some() {
 			log::info!(
 				"Shader '{}' is no longer stored. The most likely cause is a newer bake of '{base}' that replaced it after a material was stored. Request '{base}' again for the shader it names now.",
@@ -444,8 +401,7 @@ impl BEMAAssetHandler {
 			LoadErrors::FailedToProcess
 		};
 		let generators = context.assembling_generators(url.as_ref())?;
-		// Only the materials of a claiming generator's own domain can be arms of the shader, and each generator narrows
-		// its domain's further, so a variant the shader can't evaluate is not an input of its bake.
+		// Narrow each domain's query via its generator so unused variants don't become bake inputs.
 		let mut ids = Vec::new();
 		for (domain, generator) in &generators {
 			let query = generator
@@ -468,13 +424,8 @@ impl BEMAAssetHandler {
 		context.store(ProcessedAsset::new(url, resource), &[]).await.map(drop)
 	}
 
-	/// Compiles, for DX12, one DXIL variant of every material shader for each distinct set of specialization constants
-	/// the variants in the store give it, stores each shader's as a [`ShaderVariants`] at [`shader_variants_id`], and
-	/// lists the shaders in a [`SpecializedShaders`] at `url`.
-	///
-	/// Variants are baked as dependencies, so editing one makes the variants stale. Each shader's program is generated
-	/// again from its material's stored [`MaterialProgram`], as the material's bake generated it, and compiled once per
-	/// set with the set's constants defined. Other platforms specialize shaders natively, so this bake fails there.
+	/// Compiles DX12 AOT DXIL [`ShaderVariants`] at [`shader_variants_id`] and indexes them in [`SpecializedShaders`] at `url`.
+	/// Regenerates each shader from its [`MaterialProgram`] and compiles once per constant set; fails on non-DXIL platforms.
 	async fn bake_shader_variants<'a>(
 		&self,
 		context: BakeContext<'a>,
@@ -533,8 +484,7 @@ impl BEMAAssetHandler {
 				context.error(shader_compilation_error_message(shader, &error));
 				LoadErrors::FailedToProcess
 			};
-			// The program is generated and prepared once, as the material's bake generated it, so each variant differs
-			// from the stored shader only in the constants it defines.
+			// Prepare once like the material bake so variants differ only by their specialization defines.
 			let graph = material.program.graph().map_err(shader_fail)?;
 			let parameters = material.program.parameters();
 			let embedded = embedded_programs(&context, generator, &shader_fail).await?;
@@ -583,13 +533,8 @@ impl BEMAAssetHandler {
 			.map(drop)
 	}
 
-	/// Reads the material's BEMX graph, generates its programs, and compiles and stores their shaders: the material's
-	/// shader, when the generator builds one, then its closest-hit shader, when the generator builds one. It also
-	/// returns the material's [`MaterialProgram`], which the shaders assembled at the end of the bake read.
-	///
-	/// The shaders are stored under the material's own ID with `#shader` and `#hit-shader` fragments, because the
-	/// programs depend on the material's parameters as well as on the graph, so two materials sharing a graph may still
-	/// need two shaders.
+	/// Parses the BEMX graph, compiles/stores material `#shader` and `#hit-shader` (keyed to material since parameters affect code),
+	/// and returns [`MaterialProgram`] for later assembled shader bakes.
 	async fn compile_graph(
 		&self,
 		context: BakeContext<'_>,
@@ -674,9 +619,7 @@ impl BEMAAssetHandler {
 /// The cutoff a `"Mask"` material without `alpha_cutoff` tests its `opacity` against.
 const DEFAULT_ALPHA_CUTOFF: f32 = 0.5;
 
-/// Reads a `.bema` file's `alpha_mode`, `alpha_cutoff`, and `double_sided`, returning the alpha mode and sidedness the
-/// file declares. A field the file leaves out keeps the value `alpha_mode` and `double_sided` give, which are a
-/// variant's parent's, or a root material's defaults.
+/// Parses `alpha_mode`, `alpha_cutoff`, and `double_sided`, falling back to parent/root defaults when omitted.
 fn surface_coverage(asset: &Value, alpha_mode: AlphaMode, double_sided: bool) -> Result<(AlphaMode, bool), String> {
 	let cutoff = match asset.get("alpha_cutoff") {
 		None => match alpha_mode {
@@ -720,9 +663,7 @@ fn surface_coverage(asset: &Value, alpha_mode: AlphaMode, double_sided: bool) ->
 	Ok((alpha_mode, double_sided))
 }
 
-/// Reads a `.bema` file's `displacement_bound`, the longest offset, in meters, that a graph which `displaces` moves a
-/// vertex by, or zero for a graph that doesn't. A field the file leaves out keeps `inherited`, a variant's parent's
-/// bound, and a root material that displaces must write it.
+/// Parses `displacement_bound` (meters), inheriting from parent if omitted; required on displacing root materials.
 fn displacement_bound(asset: &Value, displaces: bool, inherited: Option<f32>) -> Result<f32, String> {
 	let docs = crate::online_docs_url("reference/assets/bema#material-files");
 	match (asset.get("displacement_bound"), displaces) {
@@ -794,9 +735,7 @@ fn material_variable(variable: &Value) -> Result<(MaterialParameter, (&str, &Val
 	))
 }
 
-/// Runs `requests` with at most `limit` in flight and returns their results in input order once all have finished.
-///
-/// The first error in input order wins, after every request has completed.
+/// Runs `requests` with concurrency `limit`, returning results in input order (first error wins after all finish).
 async fn buffered_in_order<T, E>(
 	requests: impl Iterator<Item = impl Future<Output = Result<T, E>>>,
 	limit: usize,
@@ -822,8 +761,7 @@ impl AssetHandler for BEMAAssetHandler {
 	}
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
-		// Assembled shaders and shader variants have no asset: the renderer names them, and the bake gathers them from
-		// the stored materials.
+		// Assembled `.uber` and `.variants` resources have no source asset; they gather from stored materials.
 		match url.get_asset_type() {
 			"uber" => return self.bake_assembled(context, url).await,
 			"variants" => return self.bake_shader_variants(context, url).await,
@@ -862,18 +800,14 @@ pub(crate) struct GeneratedMaterial {
 pub(crate) enum MaterialSource {
 	/// A BEAD sidecar names an authored variant, which bakes as a dependency.
 	Override(String),
-	/// A BEAD sidecar describes the variant itself. It is stored as `id`, the ID the generated material's variant would
-	/// have.
+	/// Inline variant from a BEAD sidecar, stored at the generated variant's `id`.
 	Inline { id: String, binding: InlineBinding },
 	/// The importer describes the material as a BEMX graph, which is generated.
 	Generated(GeneratedMaterial),
 }
 
 impl MaterialSource {
-	/// Maps what a sidecar binds a material to into its source, generating the material with `generate` when nothing
-	/// binds it. `base_id` is the generated material's ID without the `.variant` suffix, which inline variants share.
-	///
-	/// `binding` comes from [`material_binding`]; a malformed binding is reported with `container_id` and fails.
+	/// Converts a [`material_binding`] result into a [`MaterialSource`], falling back to `generate(base_id)` when unbound.
 	pub(crate) fn new(
 		context: BakeContext<'_>,
 		container_id: ResourceId<'_>,
@@ -903,13 +837,8 @@ impl MaterialSource {
 /// Bounds concurrent BEAD material override bakes.
 const OVERRIDE_BAKE_CONCURRENCY: usize = 8;
 
-/// Resolves the variants of a container's materials, in the order given.
-///
-/// glTF and FBX importers call this once per container. Overrides bake as dependencies, inline variants resolve their
-/// files and bake their parents, and the other materials are generated through [`store_generated_materials`]; all three
-/// run concurrently. `image_ids` holds the resource ID of each container image, indexed by the materials' `images`.
-///
-/// Next, reference the returned variants from the container's mesh primitives.
+/// Concurrently resolves container overrides, inline variants, and [`store_generated_materials`] in input order.
+/// `image_ids` maps container image indices to resource IDs; pass returned variants to mesh primitives.
 pub(crate) async fn resolve_container_materials(
 	context: BakeContext<'_>,
 	container_id: ResourceId<'_>,
@@ -971,10 +900,7 @@ pub(crate) async fn resolve_container_materials(
 		.ok_or(LoadErrors::FailedToProcess)
 }
 
-/// Generates and stores the variants of a container's generated materials, in the order given.
-///
-/// Every image the materials sample is linked once, so its bake starts here and the variants don't wait for it, while
-/// materials whose graphs match share one compiled shader.
+/// Generates and stores container material variants, linking each image once and deduplicating matching shaders.
 async fn store_generated_materials(
 	context: BakeContext<'_>,
 	container_id: ResourceId<'_>,
@@ -1032,8 +958,7 @@ async fn store_generated_materials(
 	Ok(variants)
 }
 
-/// Stores one generated material, which evaluates with `shaders` and keeps `program` for the assembled shaders, and its
-/// variant.
+/// Stores one generated material (with `shaders` and `program` for assembly) and its variant.
 async fn store_generated_variant(
 	context: BakeContext<'_>,
 	GeneratedMaterial { base_id, material }: GeneratedMaterial,
@@ -1086,15 +1011,8 @@ fn generated_material_parameters(material: &ImportedMaterial) -> Vec<MaterialPar
 		.collect()
 }
 
-/// Compiles each distinct generated shader once and stores it under an ID derived from its compile inputs, with the
-/// closest-hit shader beside it when the generator builds one.
-///
-/// Returns the shader references of each entry in `materials`, in order: its shader, if the generator builds one, then
-/// its hit shader, if any, and the [`MaterialProgram`] the assembled shaders read.
-///
-/// The ID hashes the lowered platform source and the compiler identity, so a later bake of the same container reuses
-/// the stored binary while a change to the graph, program generator, BESL backend, settings, or toolchain compiles
-/// again.
+/// Compiles each distinct generated shader (and hit shader) once, keyed by lowered source + compiler identity for reuse.
+/// Returns per-material shader links and [`MaterialProgram`] in input order.
 async fn store_generated_shaders(
 	context: BakeContext<'_>,
 	generator: &dyn ProgramGenerator,
@@ -1126,8 +1044,7 @@ async fn store_generated_shaders(
 	let mut unique_index_per_material = Vec::with_capacity(materials.len());
 
 	for &material in materials {
-		// Only the graph and its texture count reach the program; images, names, sidedness, and alpha mode stay in
-		// the material resource.
+		// Only graph + texture count affect generated code; images/sidedness/alpha stay in the material resource.
 		let graph = serde_json::to_vec(&(&material.graph, material.images.len())).map_err(|_| LoadErrors::FailedToProcess)?;
 		let graph_hash = crate::resource::compression::payload_hash(&graph);
 
@@ -1135,8 +1052,7 @@ async fn store_generated_shaders(
 			Entry::Occupied(entry) => *entry.get(),
 			Entry::Vacant(entry) => {
 				let parameters = generated_material_parameters(material);
-				// Every material keeps its program for the shaders assembled after the bake. Without an evaluation shader,
-				// equal programs are what make two materials share an entry.
+				// Keep `MaterialProgram` for assembled shaders; without an evaluation shader, its identity deduplicates entries.
 				let material_program = MaterialProgram::new(&material.graph, &parameters).map_err(compile_error)?;
 				let (prepared, key) = match generator
 					.generate(
@@ -1156,8 +1072,7 @@ async fn store_generated_shaders(
 					}
 					None => (None, material_program.identity),
 				};
-				// Graphs that lower to the same evaluation source compute the same surface, so their hit shaders match too;
-				// the hit shader is generated from the same graph and parameters.
+				// Equal evaluation sources imply identical surface logic and therefore identical hit shaders.
 				let hit = generator
 					.generate_hit(&material.graph, &parameters, &modules, &mut context.parameter_recorder())
 					.map_err(compile_error)?
@@ -1198,12 +1113,8 @@ async fn store_generated_shaders(
 		.collect())
 }
 
-/// Assembles the shader `assembled`, a `.uber` resource ID a renderer names, from the material variants `variants`,
-/// whose IDs are `ids`, and stores its compiled code under `shader_prefix` followed by the code's cache key.
-///
-/// `generators` are the ones [`BakeContext::assembling_generators`] returns for `assembled`. They decide which
-/// variants become arms; a variant of a domain none of them draws is left out. The store-wide bake of a `.uber` resource passes every variant the store holds, and an impostor bake only
-/// its model's, so the impostor never depends on shaders assembled from the model's own outputs.
+/// Assembles a `.uber` shader from `variants` using `generators` ([`BakeContext::assembling_generators`]), storing under `shader_prefix`.
+/// Store bakes pass all variants; impostor bakes pass only their model's to avoid cyclic dependencies.
 pub(crate) async fn assemble_shader(
 	context: BakeContext<'_>,
 	assembled: &str,
@@ -1262,8 +1173,7 @@ async fn store_generated_shader(
 	shader_id: &str,
 	prepared: PreparedBeslShader,
 ) -> Result<MaterialShader, LoadErrors> {
-	// A stored shader under this key came from the same platform source and compiler, so compiling again cannot
-	// change it. This is what keeps iterating on a mesh from waiting on the platform compiler.
+	// Same cache key guarantees identical platform source + compiler, skipping redundant recompilation.
 	if let Some(stored) = context.reusable_resource(ResourceId::new(shader_id)).await {
 		let stage = crate::from_slice::<Shader>(stored.resource())
 			.map_err(|_| LoadErrors::FailedToProcess)?
@@ -1294,8 +1204,7 @@ async fn store_shader<T: compio::buf::IoBuf>(
 	Ok(MaterialShader { stage, shader })
 }
 
-/// Fails a material of `alpha_mode` whose graph `reads_backdrop`, the scene behind its surface, unless it blends: only
-/// the transparent phase has the opaque scene drawn behind its surfaces.
+/// Rejects non-blended materials that read the opaque backdrop, which only exists during the transparent phase.
 fn backdrop_needs_blending(reads_backdrop: bool, alpha_mode: AlphaMode) -> Result<(), String> {
 	if !reads_backdrop || matches!(alpha_mode, AlphaMode::Blend) {
 		return Ok(());
@@ -1304,22 +1213,17 @@ fn backdrop_needs_blending(reads_backdrop: bool, alpha_mode: AlphaMode) -> Resul
 	Err("its graph reads `scenecolor` or `sceneposition`, but its `alpha_mode` isn't `\"Blend\"`. The most likely cause is a water or glass graph given to an opaque material, or a variant that turns a blended parent opaque. Set `alpha_mode` to `\"Blend\"`.".to_string())
 }
 
-/// The `VariantSource` enum is where a variant [`variant_model`] builds is written, which sets the rules its values
-/// follow.
+/// Where a variant built by [`variant_model`] originates, determining parameter inheritance and string rules.
 #[derive(Clone, Copy, PartialEq)]
 enum VariantSource {
 	/// A `.bema` variant file, which must list every static parameter.
 	File,
-	/// An inline variant in a model sidecar. A static parameter without a value keeps the parent's, and a string is
-	/// always an asset ID, so it is only a value for a `Texture2D` parameter.
+	/// Inline sidecar variant: omitted static parameters inherit from parent; strings are always `Texture2D` asset IDs.
 	Inline,
 }
 
-/// Builds the variant of `material` whose values `value_of` gives by parameter name, and whose coverage fields `asset`
-/// holds, as `.bema` variant files and inline sidecar variants both describe them.
-///
-/// A dynamic parameter without a value keeps the parent's default; a static one follows the rules of `source`.
-/// Problems are reported through `invalid`.
+/// Builds a [`VariantModel`] for `material` from `value_of` and coverage fields in `asset`, reporting errors via `invalid`.
+/// Omitted dynamic params inherit defaults; omitted static params follow `source` rules.
 async fn variant_model<'v>(
 	context: BakeContext<'_>,
 	material: Link<MaterialModel>,
@@ -1351,14 +1255,9 @@ async fn variant_model<'v>(
 	let values = buffered_in_order(value_requests, 8).await?;
 	let variables = material_repr
 		.parameters
-		.iter()
+		.into_iter()
 		.zip(values)
-		.map(|(parameter, value)| VariantVariableModel {
-			value,
-			name: parameter.name.clone(),
-			r#type: parameter.r#type.clone(),
-			dynamic: parameter.dynamic,
-		})
+		.map(|(parameter, value)| VariantVariableModel { value, ..parameter })
 		.collect();
 	// A variant keeps each of its material's coverage settings it leaves out.
 	let (alpha_mode, double_sided) =
@@ -1381,11 +1280,8 @@ async fn variant_model<'v>(
 	})
 }
 
-/// Resolves an inline sidecar variant and stores it as `id`: looks up each variable's candidate files, picks the first
-/// `select` rule whose required variables resolved, and builds the variant of that rule's parent.
-///
-/// Every candidate it looks up becomes a bake dependency, present or missing, so adding an earlier candidate later
-/// rebakes the container. Variables that don't resolve keep the parent's value.
+/// Resolves an inline sidecar variant (picking the first matching `select` rule) and stores it as `id`.
+/// Tracks every checked candidate path (present or missing) so adding an earlier candidate triggers a rebake.
 async fn bake_inline_variant(
 	context: BakeContext<'_>,
 	container_id: ResourceId<'_>,
@@ -1458,8 +1354,7 @@ fn report_invalid(context: BakeContext<'_>, kind: &str, url: ResourceId<'_>, pro
 	LoadErrors::FailedToProcess
 }
 
-/// Resolves a material parameter value based on its type, reporting through `invalid` a value that isn't one of
-/// `data_type`.
+/// Resolves a material parameter value for `data_type`, reporting mismatches via `invalid`.
 async fn resolve_value(
 	context: BakeContext<'_>,
 	data_type: &str,
@@ -1550,7 +1445,7 @@ use crate::{
 	r#async::spawn_cpu_task,
 	online_docs_url, resource,
 	resources::shading::material::{
-		AssembledShader, MaterialModel, MaterialProgram, MaterialShader, ParameterModel, ProgramParameter, RenderModel, Shader, ShaderVariant,
+		AssembledShader, MaterialModel, MaterialProgram, MaterialShader, ParameterModel, ProgramParameter, Shader, ShaderVariant,
 		ShaderVariants, SpecializationConstant, SpecializedShaders, ValueModel, VariantModel, VariantVariableModel,
 	},
 	shader::{

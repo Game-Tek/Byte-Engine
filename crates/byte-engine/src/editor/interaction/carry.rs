@@ -5,6 +5,7 @@
 //! deleting are the editor's, through the inspector.
 
 use crate::core::handle::Handle;
+use crate::editor::saving::transform_payload;
 use crate::gameplay::level::level_entity_handle_from_root;
 use crate::math::{Orientation, Point, Ray, Vector};
 use crate::simulation::space::Transform;
@@ -62,7 +63,12 @@ pub(crate) const LIGHTS: [Light; 3] = [
 pub(crate) enum Load {
 	/// A mesh or light, spawned when the carry starts so it follows the pointer: the spawned level's root, which
 	/// deleting removes it by, and its entity, the one handle after the root.
-	Spawned { root: Handle, entity: Handle },
+	Spawned {
+		root: Handle,
+		entity: Handle,
+		/// The entity as a level file writes it, which a save adds once it's placed.
+		source: serde_json::Value,
+	},
 	/// A stored prefab, by ID, spawned only where it's placed: the spawner bakes the placement into each of the
 	/// prefab's entities, so they can't follow the pointer as one.
 	Prefab(String),
@@ -85,11 +91,17 @@ pub(crate) struct Carry {
 }
 
 impl Carry {
-	/// Starts carrying the mesh or `light` spawned as the level whose root is `root`, from `position`.
-	pub(crate) fn spawned(root: Handle, position: Point, light: Option<&'static Light>, held: bool) -> Self {
+	/// Starts carrying the mesh or `light` that a level holding only `source` spawned under `root`, from `position`.
+	pub(crate) fn spawned(
+		root: Handle,
+		source: serde_json::Value,
+		position: Point,
+		light: Option<&'static Light>,
+		held: bool,
+	) -> Self {
 		let entity = level_entity_handle_from_root(root, 0);
 		Self {
-			load: Load::Spawned { root, entity },
+			load: Load::Spawned { root, entity, source },
 			held,
 			query: None,
 			position,
@@ -119,22 +131,21 @@ pub(crate) fn placed(position: Point, light: Option<&Light>) -> Transform {
 	}
 }
 
-/// Returns the source of a level of one entity named `name` at `transform`, holding the component `kind` with the
+/// Returns an entity named `name` at `transform` as a level file writes it, holding the component `kind` with the
 /// payload `settings`, such as a mesh's `{ "resource": { "$resource": … } }` or a light's.
-pub(crate) fn level_source(name: &str, transform: &Transform, kind: &str, settings: serde_json::Value) -> String {
+pub(crate) fn level_entity(name: &str, transform: &Transform, kind: &str, settings: serde_json::Value) -> serde_json::Value {
 	serde_json::json!({
-		"entities": [{
-			"components": {
-				"name": name,
-				"transform": {
-					"position": transform.get_position().to_array(),
-					"orientation": transform.get_orientation().to_array(),
-				},
-				kind: settings,
-			}
-		}]
+		"components": {
+			"name": name,
+			"transform": transform_payload(transform),
+			kind: settings,
+		}
 	})
-	.to_string()
+}
+
+/// Returns the source of a level that holds only `entity`.
+pub(crate) fn level_source(entity: &serde_json::Value) -> String {
+	serde_json::json!({ "entities": [entity] }).to_string()
 }
 
 /// Returns where `ray` meets the ground, the plane through the world's origin facing up, or `None` when it points
@@ -170,7 +181,8 @@ mod tests {
 	fn the_spawned_level_holds_one_named_entity_with_its_component() {
 		let transform = Transform::from_position(Point::new(1.0, 0.0, 2.0));
 		let settings = serde_json::json!({ "resource": { "$resource": "props/crate.glb" } });
-		let source: serde_json::Value = serde_json::from_str(&level_source("crate", &transform, "mesh", settings)).unwrap();
+		let source: serde_json::Value =
+			serde_json::from_str(&level_source(&level_entity("crate", &transform, "mesh", settings))).unwrap();
 		let components = &source["entities"][0]["components"];
 		assert_eq!(components["name"], "crate");
 		assert_eq!(components["mesh"]["resource"]["$resource"], "props/crate.glb");
@@ -188,7 +200,7 @@ mod tests {
 		for light in &LIGHTS {
 			let transform = placed(Point::origin(), Some(light));
 			let settings = serde_json::from_str(light.settings).unwrap();
-			let source = level_source(light.name, &transform, light.kind, settings);
+			let source = level_source(&level_entity(light.name, &transform, light.kind, settings));
 			let (level, payload, _) = bake_level(source.as_bytes()).unwrap_or_else(|error| panic!("{}: {error}", light.name));
 			spawner
 				.spawn(

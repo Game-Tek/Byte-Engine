@@ -1,10 +1,5 @@
-//! The terminal console: a full-screen view of the application's log or its bakes, with a command line under it.
-//!
-//! The console is a second transport over the [`DefaultInspector`], beside the
-//! [`HttpInspectorServer`](super::http::HttpInspectorServer). [`GraphicsApplication`] starts it with [`spawn`]. Its
-//! `set` command changes a runtime setting through [`DefaultInspector::update_configuration`]; `entities` finds
-//! entities through [`DefaultInspector::entities`], and `post` changes one through [`DefaultInspector::post_message`].
-//! See the [console reference](/docs/reference/console) for the screen, the keys, and the commands.
+//! Full-screen terminal console transport over [`DefaultInspector`] (alongside [`HttpInspectorServer`](super::http::HttpInspectorServer)).
+//! Started by [`spawn`] from [`GraphicsApplication`]; supports `set`, `entities`, `post`, and `help`.
 //!
 //! [`GraphicsApplication`]: crate::application::graphics::GraphicsApplication
 
@@ -89,8 +84,7 @@ const COMMANDS: [CommandSpec; 4] = [
 	},
 ];
 
-/// The modifier that, with a view's number, shows that view: Cmd on macOS, as for its terminals' tabs, and Alt
-/// elsewhere, which every terminal reports and the desktop leaves alone, unlike Super.
+/// Modifier for numbered view switching: Cmd on macOS, Alt elsewhere (avoids desktop Super grabs).
 const VIEW_MODIFIER: KeyModifiers = if cfg!(target_os = "macos") {
 	KeyModifiers::SUPER
 } else {
@@ -112,23 +106,11 @@ const COMPLETION_ROWS: usize = 8;
 /// How often the entities view refreshes, since entities move and spawn without the console hearing of it.
 const ENTITIES_REFRESH: Duration = Duration::from_millis(250);
 
-/// The stream the asset manager reports its bakes on; see the
-/// [bake stream reference](/docs/reference/resource-management#bake-stream).
+/// Asset manager bake stream name.
 const BAKES_STREAM: &str = "bakes";
 
-/// Starts the console on an application thread when the `enabled` parameter isn't `false` and both standard input and
-/// standard output are terminals. Otherwise it returns `None` and never touches the terminal, so runs in pipelines,
-/// test harnesses, and agents keep their standard input and output.
-///
-/// The console ends when `events` delivers [`Events::Close`]; join the returned thread on shutdown so the terminal is
-/// restored before the process exits.
-///
-/// # Parameters
-/// Read from `parameters`, the `console` subtree of the application's:
-/// - `enabled`: Starts the console (`true`) or never starts it (`false`). Set it to `false` when the application reads
-///   standard input or writes standard output itself. The default is `true`.
-///
-/// Next, type `help` in the terminal, or see the [console reference](/docs/reference/console).
+/// Spawns the console thread when `console.enabled` isn't `false` and stdio are TTYs (otherwise `None` so pipes/tests stay untouched).
+/// Ends on [`Events::Close`]; join the returned thread on shutdown to restore the terminal.
 pub fn spawn(
 	inspector: EntityHandle<DefaultInspector>,
 	waker: LoopWaker,
@@ -166,8 +148,7 @@ pub fn spawn(
 		}
 		ratatui::restore();
 
-		// The screen the log was drawn on is gone; write the log where it would have gone without the console, so it
-		// stays in the terminal's history.
+		// Replay captured logs to stderr after leaving alternate screen so they remain in scrollback.
 		let mut stderr = io::stderr().lock();
 		for entry in log_capture::end() {
 			let _ = writeln!(stderr, "{}", entry.text);
@@ -200,9 +181,7 @@ fn run(
 		}
 		let now = Instant::now();
 		console.collect_results(inspector, now);
-		// Redraw only when a line arrived, a key or resize changed the screen, a result came in, a stream record
-		// arrived for the bakes view, a second passed while it shows bakes running, or the entities view is due to
-		// refresh.
+		// Redraw only when logs, input, results, active bakes, or the entities refresh interval advance.
 		let elapsed = now.saturating_duration_since(start);
 		let view = console.shown_view();
 		let revision = (
@@ -261,8 +240,7 @@ fn latest_bakes(inspector: &DefaultInspector) -> Option<(Instant, BakeState)> {
 	Some((received, state))
 }
 
-/// The `View` enum is what the console's pane shows; [`VIEW_MODIFIER`] and a view's number shows it, and F2 shows the
-/// next one.
+/// Active console pane view, switched via [`VIEW_MODIFIER`]+digit or F2.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum View {
 	#[default]
@@ -324,8 +302,7 @@ struct Awaiting {
 	reported_pending: bool,
 }
 
-/// The `Console` struct is what the console shows and edits, apart from the terminal, so keys and commands can be
-/// tested without one.
+/// Terminal-independent console state so keys and commands can be unit-tested without a TTY.
 #[derive(Default)]
 struct Console {
 	/// The command line being typed.
@@ -357,14 +334,12 @@ struct Console {
 /// The `Completion` struct is the list Tab opened over the command line, which further presses of Tab cycle through.
 #[derive(Debug, Default)]
 struct Completion {
-	/// The character index in the command line where the completed word starts. A candidate replaces the line from
-	/// here to the cursor.
+	/// Character index where the completed word starts (replaced up to cursor).
 	start: usize,
 	candidates: Vec<Candidate>,
 	/// The candidate in the command line, once Tab has cycled to one.
 	selected: Option<usize>,
-	/// What the word holds and accepts, such as "render.motion-blur.taps is 8 and takes a whole number from 1 through
-	/// 32".
+	/// Current value and accepted-input hint shown under the completion list.
 	hint: Option<String>,
 }
 
@@ -461,10 +436,7 @@ impl Console {
 		None
 	}
 
-	/// Completes the word before the cursor from the commands and the declared `parameters`.
-	///
-	/// One candidate replaces the word. Several replace it with the text they all start with and open the list; while
-	/// the list is open, each further call puts the next candidate, or the previous one when not `forward`, in the line.
+	/// Completes the word before the cursor; inserts a unique match or opens/cycles the candidate list.
 	fn complete(&mut self, sources: &Sources, forward: bool) {
 		self.revision += 1;
 		if let Some(completion) = self.completion.as_mut().filter(|completion| completion.candidates.len() > 1) {
@@ -482,8 +454,9 @@ impl Console {
 			return;
 		}
 
-		let before: String = self.line.chars().take(self.cursor).collect();
-		let (start, candidates, hint) = candidates(&before, sources);
+		let cursor_byte = self.byte_index(self.cursor);
+		let before = &self.line[..cursor_byte];
+		let (start, candidates, hint) = candidates(before, sources);
 		match candidates.as_slice() {
 			[only] => {
 				let replacement = only.insertion();
@@ -499,17 +472,11 @@ impl Console {
 			}
 			[first, rest @ ..] => {
 				let shared = rest.iter().fold(first.text.as_str(), |shared, candidate| {
-					let length = shared
-						.char_indices()
-						.zip(candidate.text.chars())
-						.find(|((_, a), b)| a != b)
-						.map_or(shared.len().min(candidate.text.len()), |((at, _), _)| at);
-					&shared[..length]
+					&shared[..common_prefix_len(shared, &candidate.text)]
 				});
-				// A fuzzy candidate, such as a handle found by name, needn't start with the word; the text the
-				// candidates share then isn't the word made longer, so the word stays as typed.
-				let word: String = before.chars().skip(start).collect();
-				if starts_with_ignore_case(shared, &word) {
+				// Keep typed text when fuzzy matches (e.g. handle-by-name) don't extend it.
+				let word = &self.line[self.byte_index(start)..cursor_byte];
+				if starts_with_ignore_case(shared, word) {
 					self.replace_word(start, shared);
 				}
 				self.completion = Some(Completion {
@@ -581,8 +548,7 @@ impl Console {
 		}
 	}
 
-	/// Returns the view the pane shows: the entities while an `entities` command is being typed, so the lookup shows
-	/// each key's result, and otherwise the view F2 chose.
+	/// Shows the entities view live while typing an `entities` command; otherwise the selected view.
 	fn shown_view(&self) -> View {
 		if self.typed_entity_search().is_some() {
 			View::Entities
@@ -591,8 +557,7 @@ impl Console {
 		}
 	}
 
-	/// Reports every awaited `set` the owning system answered, and says once that a `set` is pending when its system
-	/// hasn't answered within [`RESULT_WAIT`].
+	/// Reports completed `set` updates and warns once if an owning system hasn't answered within [`RESULT_WAIT`].
 	fn collect_results(&mut self, inspector: &DefaultInspector, now: Instant) {
 		let mut reports = Vec::new();
 		self.awaiting.retain_mut(|awaiting| {
@@ -626,9 +591,7 @@ impl Console {
 		self.revision += 1;
 	}
 
-	/// Draws the pane's view, the command line, and the status line. `bakes` is the latest bake state with when it
-	/// arrived, `entities` are the entities the entities view filters, and `now` is when the frame is drawn, which
-	/// running bakes' times count to.
+	/// Draws the active view, completion overlay, command prompt, and status line as of `now`.
 	fn draw(
 		&mut self,
 		frame: &mut Frame,
@@ -666,8 +629,7 @@ impl Console {
 				frame.render_widget(Paragraph::new(bake_rows(bakes, now)), inner);
 			}
 			View::Entities => {
-				// While an `entities` command is being typed, the view follows each key; otherwise it keeps the last
-				// command's search.
+				// Live-filter while typing `entities`, otherwise retain the last submitted search.
 				let search = self.typed_entity_search().unwrap_or(&self.entity_search);
 				let found = find_entities(entities, search);
 				// Rows past the pane's bottom are cut; a narrower search brings an entity into view.
@@ -698,8 +660,7 @@ impl Console {
 		frame.render_widget(Paragraph::new(Line::from(status).dim()), status_area);
 	}
 
-	/// Returns the rows the log pane shows: the lines wrapped to the pane's width, the newest at the bottom, moved up
-	/// by [`Self::scroll`], which this lowers until the oldest row is at the top at most.
+	/// Returns wrapped log rows newest-at-bottom, clamping [`Self::scroll`] so the pane never overscrolls empty.
 	fn log_rows<'a>(&mut self, entries: &'a VecDeque<Entry>, area: Rect) -> Vec<Line<'a>> {
 		let width = (area.width as usize).max(1);
 		let height = area.height as usize;
@@ -727,12 +688,7 @@ impl Console {
 	}
 }
 
-/// Returns the bakes view's rows for `bakes`, the latest bake state and when it arrived, as of `now`: the totals, the
-/// running bakes with how long each has run, and the latest bakes to end.
-///
-/// Both lists are trees: each bake sits under the ID that asked for it, named relative to that ID, so a row says why
-/// its asset bakes. A requester that isn't in the list, such as a resource whose freshness is being checked, is a
-/// dim row without a time.
+/// Builds bakes view rows (totals, running, finished) as trees nested under each requester; non-baking requesters show dim.
 fn bake_rows(bakes: Option<&(Instant, BakeState)>, now: Instant) -> Vec<Line<'_>> {
 	let Some((received, state)) = bakes else {
 		return vec![Line::raw("No bake was reported yet.").dim()];
@@ -778,9 +734,7 @@ fn bake_rows(bakes: Option<&(Instant, BakeState)>, now: Instant) -> Vec<Line<'_>
 	rows
 }
 
-/// Pushes a row for each of `bakes`, its requesters outermost first, its ID, and its value, nested under its
-/// requesters. `columns` draws a bake's value as the nine columns before its ID; a requester that isn't in `bakes`
-/// leaves them blank and shows dim.
+/// Pushes indented bake tree rows, rendering 9-column `columns` values or dim blank columns for non-baking requesters.
 fn push_tree<'a, T: Copy>(
 	rows: &mut Vec<Line<'a>>,
 	bakes: impl Iterator<Item = (&'a [String], &'a str, T)>,
@@ -796,9 +750,7 @@ fn push_tree<'a, T: Copy>(
 	});
 }
 
-/// The `BakeTree` struct arranges a list of bakes under the IDs that asked for them, for the bakes view to draw.
-///
-/// Build it with [`BakeTree::new`], then walk it in drawing order with [`BakeTree::visit`].
+/// Tree nesting bakes under their requesters; build with [`BakeTree::new`] and traverse with [`BakeTree::visit`].
 struct BakeTree<'a, T> {
 	nodes: Vec<BakeNode<'a, T>>,
 	/// The nodes without a requester, in the order of the list.
@@ -814,8 +766,7 @@ struct BakeNode<'a, T> {
 }
 
 impl<'a, T: Copy> BakeTree<'a, T> {
-	/// Arranges `bakes`, each its requesters outermost first, its ID, and its value, keeping the list's order among
-	/// siblings.
+	/// Builds a requester tree from `(requested_by, id, value)` tuples while preserving sibling order.
 	fn new(bakes: impl Iterator<Item = (&'a [String], &'a str, T)>) -> Self {
 		let mut tree = Self {
 			nodes: Vec::new(),
@@ -834,8 +785,7 @@ impl<'a, T: Copy> BakeTree<'a, T> {
 		tree
 	}
 
-	/// Returns the child of `parent`, or the root when `parent` is `None`, that `matches`, adding one for `id` when none
-	/// does.
+	/// Finds a matching child under `parent` (or root if `None`), inserting a new node if absent.
 	fn child(&mut self, parent: Option<usize>, id: &'a str, matches: impl Fn(&BakeNode<'a, T>) -> bool) -> usize {
 		let siblings = match parent {
 			Some(parent) => &self.nodes[parent].children,
@@ -857,8 +807,7 @@ impl<'a, T: Copy> BakeTree<'a, T> {
 		index
 	}
 
-	/// Calls `row` for each node, parents before their children: with its guide, the tree's lines from the root down to
-	/// it, its ID relative to its parent's, and its value.
+	/// Walks nodes parent-first, passing tree guide, parent-relative ID, and optional value to `row`.
 	fn visit(&self, mut row: impl FnMut(&str, &'a str, Option<T>)) {
 		// One guide is grown and cut back as the walk goes down and up, so no row copies its parent's.
 		let mut guide = String::new();
@@ -867,8 +816,7 @@ impl<'a, T: Copy> BakeTree<'a, T> {
 		}
 	}
 
-	/// Visits node `index` and the nodes under it. `last` is whether the node is the last of its siblings, or `None`
-	/// for a root, which hangs from no line.
+	/// Recursively visits `index` and its children (`last` is `None` for roots).
 	fn visit_node(
 		&self,
 		index: usize,
@@ -901,14 +849,17 @@ impl<'a, T: Copy> BakeTree<'a, T> {
 	}
 }
 
-/// Returns `id` without the part it shares with `parent`, so a row under its requester names only what differs: a
-/// subresource keeps its `#fragment`, and a file keeps the path after the directories both share.
+/// Returns the byte length of the longest common UTF-8 prefix of `a` and `b`.
+fn common_prefix_len(a: &str, b: &str) -> usize {
+	a.char_indices()
+		.zip(b.chars())
+		.find(|((_, left), right)| left != right)
+		.map_or(a.len().min(b.len()), |((at, _), _)| at)
+}
+
+/// Strips `parent`'s shared directory prefix (or keeps `#fragment`) so nested rows only show what differs.
 fn relative_id<'a>(parent: &str, id: &'a str) -> &'a str {
-	let shared = parent
-		.char_indices()
-		.zip(id.chars())
-		.find(|((_, a), b)| a != b)
-		.map_or(parent.len().min(id.len()), |((at, _), _)| at);
+	let shared = common_prefix_len(parent, id);
 	if shared == parent.len() && id[shared..].starts_with('#') {
 		return &id[shared..];
 	}
@@ -1008,13 +959,8 @@ impl Candidate {
 	}
 }
 
-/// Returns what the last word of `before`, the command line up to the cursor, can become: the character index where
-/// the word starts, the candidates in order, and what the word accepts when it's a value.
-///
-/// The first word completes to a command. The name after `set` completes to a declared parameter one dotted segment at
-/// a time, so `render.` offers `render.gi.` and `render.lod.` before their settings. The value after a name completes
-/// to the words its setting accepts. The word after `post` completes to a message type, and the next one looks up an
-/// entity by name and completes to its handle.
+/// Computes `(word_start, candidates, hint)` for the token before the cursor.
+/// Completes commands, dotted `set` parameter segments/values, and `post` message types/entity handles.
 fn candidates(before: &str, sources: &Sources) -> (usize, Vec<Candidate>, Option<String>) {
 	let parameters = sources.parameters;
 	let word = before.rsplit(char::is_whitespace).next().unwrap_or_default();
@@ -1117,8 +1063,7 @@ fn candidates(before: &str, sources: &Sources) -> (usize, Vec<Candidate>, Option
 	}
 }
 
-/// Draws the completion list over the bottom rows of `pane`, the pane's inside, just above the command line: the
-/// candidates, the one in the line highlighted, then what the word accepts.
+/// Draws the completion popup over the bottom rows of `pane` with selection highlight and value hint.
 fn draw_completion(frame: &mut Frame, completion: &Completion, pane: Rect) {
 	// Scroll the list so the selected candidate stays among the shown rows.
 	let first = completion
@@ -1156,8 +1101,7 @@ fn draw_completion(frame: &mut Frame, completion: &Completion, pane: Rect) {
 	frame.render_widget(Paragraph::new(rows), area);
 }
 
-/// Returns the entities view's rows: how many entities `found` holds of `total`, then up to `height - 1` entities
-/// with their handle, name, position, and types.
+/// Builds entity view rows: match summary header plus up to `height - 1` handle/name/position/type rows.
 fn entity_rows<'a>(found: &[&'a InspectedEntity], total: usize, search: &str, height: usize) -> Vec<Line<'a>> {
 	let mut rows = Vec::with_capacity(height.min(found.len() + 1));
 	let summary = if search.trim().is_empty() {
@@ -1207,8 +1151,7 @@ fn short_types(entity: &InspectedEntity) -> String {
 	shown
 }
 
-/// Pushes the Rust type `name` with every path cut to its last segment, so `alloc::vec::Vec<core::option::Option<u8>>`
-/// becomes `Vec<Option<u8>>`.
+/// Appends Rust type `name` with every module path stripped to its final segment.
 fn push_short_type(shown: &mut String, name: &str) {
 	let mut path_start = 0;
 	for (at, character) in name.char_indices() {
@@ -1303,24 +1246,23 @@ fn split_word(text: &str) -> (&str, &str) {
 mod tests {
 	use std::sync::Arc;
 
-	use ratatui::{Terminal, backend::TestBackend};
+	use ratatui::{Terminal, backend::TestBackend, style::Modifier};
 	use resource_management::asset::bake_state::{BakingAsset, FinishedBake};
 
 	use super::*;
-	use crate::configuration::Accepts;
 	use crate::{
-		configuration::Configuration,
+		configuration::{Accepts, Configuration},
 		core::messaging::message_bus::{MessageBus, MessageScope},
 		core::metrics::Metrics,
 	};
 
 	fn inspector(configuration: Configuration) -> DefaultInspector {
-		let message_bus = MessageBus::default();
-		message_bus.observe().expect("attach test message observer");
+		let bus = MessageBus::default();
+		bus.observe().expect("attach observer");
 		DefaultInspector::new(
 			crate::core::standalone::channel(),
 			configuration,
-			message_bus.new_scope("console-test-world"),
+			bus.new_scope("console-test-world"),
 			Arc::new(Metrics::new()),
 		)
 	}
@@ -1329,10 +1271,9 @@ mod tests {
 		KeyEvent::new(code, KeyModifiers::NONE)
 	}
 
-	/// Types `text` into the console, one key per character.
 	fn type_text(console: &mut Console, text: &str) {
-		for character in text.chars() {
-			assert_eq!(console.handle(key(KeyCode::Char(character))), None);
+		for ch in text.chars() {
+			assert_eq!(console.handle(key(KeyCode::Char(ch))), None);
 		}
 	}
 
@@ -1343,7 +1284,12 @@ mod tests {
 		}
 	}
 
-	/// Draws `console` into a test terminal buffer.
+	fn rows(buffer: &ratatui::buffer::Buffer) -> Vec<String> {
+		(0..buffer.area.height)
+			.map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect())
+			.collect()
+	}
+
 	fn draw_buffer(
 		console: &mut Console,
 		entries: &VecDeque<Entry>,
@@ -1360,7 +1306,6 @@ mod tests {
 		terminal.backend().buffer().clone()
 	}
 
-	/// Draws `console` over `entries` and returns the text of each row.
 	fn draw(console: &mut Console, entries: &VecDeque<Entry>, width: u16, height: u16) -> Vec<String> {
 		rows(&draw_buffer(console, entries, None, &[], width, height))
 	}
@@ -1382,165 +1327,6 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn set_takes_a_name_and_a_value_that_keeps_its_json_type_and_malformed_commands_are_errors() {
-		let value = |line| match parse_line(line) {
-			Ok(Command::Set { value, .. }) => value,
-			other => panic!("expected a set command, got {other:?}"),
-		};
-		assert_eq!(value("set render.lod.force 2"), ConfigurationValue::Integer(2));
-		assert_eq!(value("set render.gtao.radius 0.5"), ConfigurationValue::Float(0.5));
-		assert_eq!(value("set render.gi.enabled true"), ConfigurationValue::Bool(true));
-		assert_eq!(value("set render.lod.force off"), ConfigurationValue::from("off"));
-		assert_eq!(
-			value("set render.pass.bloom \"bypassed\""),
-			ConfigurationValue::from("bypassed")
-		);
-		// The rest of the line after the name is the value.
-		assert_eq!(
-			parse_line("set   render.pass.ui   enabled now"),
-			Ok(Command::Set {
-				parameter: "render.pass.ui",
-				value: ConfigurationValue::from("enabled now"),
-			})
-		);
-		assert_eq!(parse_line("help"), Ok(Command::Help));
-		assert!(parse_line("set render.lod.force").is_err());
-		assert!(parse_line("set").is_err());
-		assert!(parse_line("bogus a b").unwrap_err().contains("`bogus` is unknown"));
-	}
-
-	#[test]
-	fn keys_edit_the_command_line_enter_runs_it_and_ctrl_c_quits() {
-		let mut console = Console::default();
-		type_text(&mut console, "st x");
-		console.handle(key(KeyCode::Home));
-		console.handle(key(KeyCode::Right));
-		type_text(&mut console, "e");
-		console.handle(key(KeyCode::End));
-		console.handle(key(KeyCode::Backspace));
-		type_text(&mut console, "y");
-		assert_eq!(console.handle(key(KeyCode::Enter)), Some(Action::Run("set y".to_string())));
-		assert_eq!(console.line, "");
-		assert_eq!(
-			console.handle(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-			Some(Action::Quit)
-		);
-	}
-
-	#[test]
-	fn up_and_down_recall_earlier_commands() {
-		let inspector = inspector(Configuration::new());
-		let mut console = Console::default();
-		for line in ["help", "set a.b 1"] {
-			console.run_line(line, &inspector, &LoopWaker::default(), Instant::now());
-		}
-
-		console.handle(key(KeyCode::Up));
-		assert_eq!(console.line, "set a.b 1");
-		console.handle(key(KeyCode::Up));
-		assert_eq!(console.line, "help");
-		console.handle(key(KeyCode::Down));
-		assert_eq!(console.line, "set a.b 1");
-		console.handle(key(KeyCode::Down));
-		assert_eq!(console.line, "");
-	}
-
-	#[test]
-	fn set_reports_the_applied_value_why_a_parameter_was_not_set_or_that_it_is_pending() {
-		let configuration = Configuration::new();
-		let lod = configuration.register("render.lod.");
-		let pass = configuration.register("render.pass.");
-		let inspector = inspector(configuration);
-		let mut console = Console::default();
-		let start = Instant::now();
-		let set = |console: &mut Console, port: &crate::configuration::ConfigurationPort, now| {
-			let update = port.read().expect("queued update");
-			port.set(update.id(), update.value().clone());
-			console.collect_results(&inspector, now);
-		};
-
-		console.run_line("set render.lod.force 2", &inspector, &LoopWaker::default(), start);
-		assert_eq!(console.status, "");
-		set(&mut console, &lod, start);
-		assert_eq!(console.status, "render.lod.force set to 2");
-
-		console.run_line("set audio.gain 0.5", &inspector, &LoopWaker::default(), start);
-		assert!(console.status.starts_with("audio.gain not set: "), "{}", console.status);
-		assert!(console.status.contains("no system registered"), "{}", console.status);
-
-		console.run_line("set render.pass.bloom bypassed", &inspector, &LoopWaker::default(), start);
-		console.collect_results(&inspector, start + RESULT_WAIT);
-		assert!(
-			console.status.starts_with("render.pass.bloom is pending."),
-			"{}",
-			console.status
-		);
-		set(&mut console, &pass, start + RESULT_WAIT * 2);
-		assert_eq!(console.status, "render.pass.bloom set to bypassed");
-	}
-
-	#[test]
-	fn the_log_pane_wraps_long_lines_and_shows_the_newest_rows() {
-		let lines = VecDeque::from([console_line("old"), console_line("abcdefghij"), console_line("new")]);
-		let mut console = Console::default();
-		// A 7-wide terminal leaves 5 columns and, under 2 border rows, 3 rows in the pane.
-		let rows = draw(&mut console, &lines, 7, 7);
-		assert_eq!(rows[1..4], ["│abcde│", "│fghij│", "│new  │"]);
-
-		// A page up past the oldest row stops with the oldest row at the top.
-		console.handle(key(KeyCode::PageUp));
-		let rows = draw(&mut console, &lines, 7, 7);
-		assert_eq!(rows[1..4], ["│old  │", "│abcde│", "│fghij│"]);
-
-		console.handle(key(KeyCode::PageDown));
-		let rows = draw(&mut console, &lines, 7, 7);
-		assert_eq!(rows[3], "│new  │");
-	}
-
-	/// Returns the text of each row of `buffer`.
-	fn rows(buffer: &ratatui::buffer::Buffer) -> Vec<String> {
-		(0..buffer.area.height)
-			.map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>())
-			.collect()
-	}
-
-	#[test]
-	fn f2_and_the_view_modifier_with_a_number_switch_views_and_type_nothing() {
-		let mut console = Console::default();
-		assert_eq!(console.view, View::Log);
-		console.handle(key(KeyCode::F(2)));
-		let shown = draw(&mut console, &VecDeque::new(), 40, 6);
-		assert!(shown[1].contains("No bake was reported yet."), "{shown:?}");
-		console.handle(key(KeyCode::F(2)));
-		assert!(draw(&mut console, &VecDeque::new(), 40, 6)[1].contains("0 entities"));
-		console.handle(key(KeyCode::F(2)));
-		assert_eq!(console.view, View::Log);
-
-		let cmd = |digit| KeyEvent::new(KeyCode::Char(digit), VIEW_MODIFIER);
-		console.handle(cmd('3'));
-		let buffer = draw_buffer(&mut console, &VecDeque::new(), None, &[], 60, 6);
-		let shown = rows(&buffer);
-		assert!(
-			shown[0].contains(&format!("{VIEW_KEY}1 Log")) && shown[0].contains(&format!("{VIEW_KEY}3 Entities")),
-			"{shown:?}"
-		);
-		assert!(shown[1].contains("0 entities"), "{shown:?}");
-		// The shown view's tab is marked.
-		let tab = shown[0]
-			.find(&format!("{VIEW_KEY}3"))
-			.map(|at| shown[0][..at].chars().count() as u16)
-			.expect("a tab");
-		assert!(buffer[(tab, 0)].modifier.contains(ratatui::style::Modifier::REVERSED));
-
-		console.handle(cmd('2'));
-		assert!(draw(&mut console, &VecDeque::new(), 60, 6)[1].contains("No bake was reported yet."));
-		console.handle(cmd('9'));
-		assert_eq!(console.view, View::Bakes);
-		assert_eq!(console.line, "");
-	}
-
-	/// The parameters a renderer might declare, sorted as [`Configuration::parameters`] returns them.
 	fn parameters() -> Vec<Parameter> {
 		[
 			("render.gi.enabled", Accepts::Bool, ConfigurationValue::Bool(true)),
@@ -1566,7 +1352,6 @@ mod tests {
 		.collect()
 	}
 
-	/// Completes `console`'s command line from [`parameters`] alone.
 	fn complete(console: &mut Console, forward: bool) {
 		let parameters = parameters();
 		let sources = Sources {
@@ -1577,7 +1362,6 @@ mod tests {
 		console.complete(&sources, forward);
 	}
 
-	/// Types `text`, presses Tab, and returns the command line.
 	fn tab(console: &mut Console, text: &str) -> String {
 		type_text(console, text);
 		assert_eq!(console.handle(key(KeyCode::Tab)), Some(Action::Complete { forward: true }));
@@ -1585,26 +1369,240 @@ mod tests {
 		console.line.clone()
 	}
 
-	#[test]
-	fn tab_completes_a_command_and_a_parameter_name_one_segment_at_a_time() {
-		let mut console = Console::default();
-		assert_eq!(tab(&mut console, "se"), "set ");
-		assert_eq!(tab(&mut console, "re"), "set render.");
-		assert_eq!(tab(&mut console, "l"), "set render.lod.");
-		assert_eq!(tab(&mut console, "f"), "set render.lod.force ");
-		assert_eq!(tab(&mut console, "o"), "set render.lod.force off ");
+	struct World {
+		inspector: DefaultInspector,
+		scope: MessageScope,
+	}
+
+	impl World {
+		fn new() -> Self {
+			let bus = MessageBus::default();
+			bus.observe().expect("attach observer");
+			let scope = bus.new_scope("console-entities-test-world");
+			let inspector = DefaultInspector::new(
+				crate::core::standalone::channel(),
+				Configuration::new(),
+				scope.clone(),
+				Arc::new(Metrics::new()),
+			);
+			inspector.register_message(
+				crate::inspector::TRANSFORMATION_UPDATE_MESSAGE_TYPE,
+				scope.channel::<crate::simulation::space::TransformationUpdate>(),
+			);
+			Self { inspector, scope }
+		}
+
+		fn spawn(&self, name: &str, position: [f32; 3]) -> Handle {
+			use crate::core::Creator as _;
+			let [x, y, z] = position;
+			self.scope
+				.create(String::from("model"))
+				.with(crate::gameplay::Name::new(name.to_string()))
+				.with(crate::simulation::space::Transform::from_position(math::Point::new(x, y, z)))
+				.handle()
+		}
+
+		fn tab(&self, console: &mut Console, text: &str) -> String {
+			type_text(console, text);
+			console.handle(key(KeyCode::Tab));
+			let entities = self.inspector.entities(None, None);
+			let messages = self.inspector.message_types();
+			let sources = Sources {
+				parameters: &[],
+				entities: &entities,
+				messages: &messages,
+			};
+			console.complete(&sources, true);
+			console.line.clone()
+		}
+
+		fn draw(&self, console: &mut Console, width: u16, height: u16) -> Vec<String> {
+			let entities = self.inspector.entities(None, None);
+			rows(&draw_buffer(console, &VecDeque::new(), None, &entities, width, height))
+		}
 	}
 
 	#[test]
-	fn tab_lists_the_candidates_and_cycles_through_them() {
+	fn parse_line_handles_set_value_types_help_and_errors() {
+		let value = |line| match parse_line(line) {
+			Ok(Command::Set { value, .. }) => value,
+			other => panic!("expected set command, got {other:?}"),
+		};
+		assert_eq!(value("set render.lod.force 2"), ConfigurationValue::Integer(2));
+		assert_eq!(value("set render.gtao.radius 0.5"), ConfigurationValue::Float(0.5));
+		assert_eq!(value("set render.gi.enabled true"), ConfigurationValue::Bool(true));
+		assert_eq!(value("set render.lod.force off"), ConfigurationValue::from("off"));
+		assert_eq!(
+			value("set render.pass.bloom \"bypassed\""),
+			ConfigurationValue::from("bypassed")
+		);
+		assert_eq!(
+			parse_line("set   render.pass.ui   enabled now"),
+			Ok(Command::Set {
+				parameter: "render.pass.ui",
+				value: ConfigurationValue::from("enabled now"),
+			})
+		);
+		assert_eq!(parse_line("help"), Ok(Command::Help));
+		assert!(parse_line("set render.lod.force").is_err());
+		assert!(parse_line("set").is_err());
+		assert!(parse_line("bogus a b").unwrap_err().contains("`bogus` is unknown"));
+	}
+
+	#[test]
+	fn parse_post_command_validates_target_and_defaults_payload() {
+		assert!(parse_line("post Delete").is_err());
+		assert!(
+			parse_line("post Delete crate")
+				.unwrap_err()
+				.contains("isn't an entity handle")
+		);
+		assert!(parse_line("post Delete 0").is_err());
+		assert!(matches!(
+			parse_line("post Delete 7"),
+			Ok(Command::Post { payload: "null", .. })
+		));
+	}
+
+	#[test]
+	fn line_editing_enter_and_ctrl_c() {
+		let mut console = Console::default();
+		type_text(&mut console, "st x");
+		console.handle(key(KeyCode::Home));
+		console.handle(key(KeyCode::Right));
+		type_text(&mut console, "e");
+		console.handle(key(KeyCode::End));
+		console.handle(key(KeyCode::Backspace));
+		type_text(&mut console, "y");
+		assert_eq!(console.handle(key(KeyCode::Enter)), Some(Action::Run("set y".to_string())));
+		assert_eq!(console.line, "");
+		assert_eq!(
+			console.handle(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+			Some(Action::Quit)
+		);
+	}
+
+	#[test]
+	fn history_recalls_previous_commands() {
+		let inspector = inspector(Configuration::new());
+		let mut console = Console::default();
+		for line in ["help", "set a.b 1"] {
+			console.run_line(line, &inspector, &LoopWaker::default(), Instant::now());
+		}
+
+		for (code, expected) in [
+			(KeyCode::Up, "set a.b 1"),
+			(KeyCode::Up, "help"),
+			(KeyCode::Down, "set a.b 1"),
+			(KeyCode::Down, ""),
+		] {
+			console.handle(key(code));
+			assert_eq!(console.line, expected);
+		}
+	}
+
+	#[test]
+	fn set_reports_applied_rejected_and_pending_status() {
+		let configuration = Configuration::new();
+		let lod = configuration.register("render.lod.");
+		let pass = configuration.register("render.pass.");
+		let inspector = inspector(configuration);
+		let mut console = Console::default();
+		let start = Instant::now();
+		let apply = |console: &mut Console, port: &crate::configuration::ConfigurationPort, now| {
+			let update = port.read().expect("queued update");
+			port.set(update.id(), update.value().clone());
+			console.collect_results(&inspector, now);
+		};
+
+		console.run_line("set render.lod.force 2", &inspector, &LoopWaker::default(), start);
+		assert_eq!(console.status, "");
+		apply(&mut console, &lod, start);
+		assert_eq!(console.status, "render.lod.force set to 2");
+
+		console.run_line("set audio.gain 0.5", &inspector, &LoopWaker::default(), start);
+		assert!(console.status.starts_with("audio.gain not set: "), "{}", console.status);
+		assert!(console.status.contains("no system registered"), "{}", console.status);
+
+		console.run_line("set render.pass.bloom bypassed", &inspector, &LoopWaker::default(), start);
+		console.collect_results(&inspector, start + RESULT_WAIT);
+		assert!(console.status.starts_with("render.pass.bloom is pending."), "{}", console.status);
+		apply(&mut console, &pass, start + RESULT_WAIT * 2);
+		assert_eq!(console.status, "render.pass.bloom set to bypassed");
+	}
+
+	#[test]
+	fn log_pane_wraps_lines_and_scrolls_by_page() {
+		let lines = VecDeque::from([console_line("old"), console_line("abcdefghij"), console_line("new")]);
+		let mut console = Console::default();
+		// 7x7 leaves 5 inner columns and 3 inner rows.
+		assert_eq!(draw(&mut console, &lines, 7, 7)[1..4], ["│abcde│", "│fghij│", "│new  │"]);
+
+		console.handle(key(KeyCode::PageUp));
+		assert_eq!(draw(&mut console, &lines, 7, 7)[1..4], ["│old  │", "│abcde│", "│fghij│"]);
+
+		console.handle(key(KeyCode::PageDown));
+		assert_eq!(draw(&mut console, &lines, 7, 7)[3], "│new  │");
+	}
+
+	#[test]
+	fn f2_and_view_modifier_switch_views_without_typing() {
+		let mut console = Console::default();
+		let empty = VecDeque::new();
+		assert_eq!(console.view, View::Log);
+
+		console.handle(key(KeyCode::F(2)));
+		assert!(draw(&mut console, &empty, 40, 6)[1].contains("No bake was reported yet."));
+		console.handle(key(KeyCode::F(2)));
+		assert!(draw(&mut console, &empty, 40, 6)[1].contains("0 entities"));
+		console.handle(key(KeyCode::F(2)));
+		assert_eq!(console.view, View::Log);
+
+		let cmd = |digit| KeyEvent::new(KeyCode::Char(digit), VIEW_MODIFIER);
+		console.handle(cmd('3'));
+		let buffer = draw_buffer(&mut console, &empty, None, &[], 60, 6);
+		let shown = rows(&buffer);
+		assert!(
+			shown[0].contains(&format!("{VIEW_KEY}1 Log")) && shown[0].contains(&format!("{VIEW_KEY}3 Entities")),
+			"{shown:?}"
+		);
+		assert!(shown[1].contains("0 entities"), "{shown:?}");
+		let tab_x = shown[0]
+			.find(&format!("{VIEW_KEY}3"))
+			.map(|at| shown[0][..at].chars().count() as u16)
+			.expect("tab");
+		assert!(buffer[(tab_x, 0)].modifier.contains(Modifier::REVERSED));
+
+		console.handle(cmd('2'));
+		assert!(draw(&mut console, &empty, 60, 6)[1].contains("No bake was reported yet."));
+		console.handle(cmd('9'));
+		assert_eq!(console.view, View::Bakes);
+		assert_eq!(console.line, "");
+	}
+
+	#[test]
+	fn tab_completes_command_and_parameter_segments() {
+		let mut console = Console::default();
+		for (input, expected) in [
+			("se", "set "),
+			("re", "set render."),
+			("l", "set render.lod."),
+			("f", "set render.lod.force "),
+			("o", "set render.lod.force off "),
+		] {
+			assert_eq!(tab(&mut console, input), expected);
+		}
+	}
+
+	#[test]
+	fn tab_lists_and_cycles_candidates_and_typing_dismisses_popup() {
 		let mut console = Console::default();
 		assert_eq!(tab(&mut console, "set render."), "set render.");
-		let rows = draw(&mut console, &VecDeque::new(), 60, 8);
-		// The list sits on the pane's bottom rows, above the command line. A name with a space can't be typed, so the
-		// `atmosphere sky` pass isn't offered.
+		let shown = draw(&mut console, &VecDeque::new(), 60, 8);
+		// Names with spaces (like `atmosphere sky`) are omitted.
 		assert_eq!(
-			rows[3..5].iter().map(|row| row.trim_matches(['│', ' '])).collect::<Vec<_>>(),
-			["render.gi.", "render.lod.",]
+			shown[3..5].iter().map(|row| row.trim_matches(['│', ' '])).collect::<Vec<_>>(),
+			["render.gi.", "render.lod."]
 		);
 
 		console.handle(key(KeyCode::Tab));
@@ -1615,13 +1613,12 @@ mod tests {
 		complete(&mut console, false);
 		assert_eq!(console.line, "set render.gi.");
 
-		// Any other key closes the list.
 		type_text(&mut console, "t");
 		assert!(console.completion.is_none());
 	}
 
 	#[test]
-	fn tab_completes_a_value_to_the_words_its_setting_accepts_or_describes_it() {
+	fn tab_completes_accepted_values_or_shows_value_hint() {
 		let mut console = Console::default();
 		assert_eq!(
 			tab(&mut console, "set render.gi.technique SU"),
@@ -1629,27 +1626,25 @@ mod tests {
 		);
 
 		let mut console = Console::default();
-		// Both words start with `s`, so Tab types it and lists them.
 		assert_eq!(tab(&mut console, "set render.gi.technique "), "set render.gi.technique s");
-		let rows = draw(&mut console, &VecDeque::new(), 80, 8);
-		assert!(rows[2].contains("ssgi") && rows[3].contains("surfels"), "{rows:?}");
+		let shown = draw(&mut console, &VecDeque::new(), 80, 8);
+		assert!(shown[2].contains("ssgi") && shown[3].contains("surfels"), "{shown:?}");
 		assert!(
-			rows[4].contains("render.gi.technique is ssgi and takes `ssgi` or `surfels`"),
-			"{rows:?}"
+			shown[4].contains("render.gi.technique is ssgi and takes `ssgi` or `surfels`"),
+			"{shown:?}"
 		);
 
-		// A number can't be listed, so Tab describes it.
 		let mut console = Console::default();
 		assert_eq!(tab(&mut console, "set render.lod.bias "), "set render.lod.bias ");
-		let rows = draw(&mut console, &VecDeque::new(), 80, 6);
+		let shown = draw(&mut console, &VecDeque::new(), 80, 6);
 		assert!(
-			rows[2].contains("render.lod.bias is 1 and takes a number of 0 or more"),
-			"{rows:?}"
+			shown[2].contains("render.lod.bias is 1 and takes a number of 0 or more"),
+			"{shown:?}"
 		);
 	}
 
 	#[test]
-	fn the_bakes_view_shows_the_totals_running_bakes_and_finished_bakes() {
+	fn bakes_view_renders_totals_active_and_finished_items() {
 		let state = BakeState {
 			baking: vec![baking("models/tree.glb", &[], 2400.0)],
 			baked: 41,
@@ -1675,7 +1670,7 @@ mod tests {
 	}
 
 	#[test]
-	fn the_bakes_view_nests_each_bake_under_its_requesters_relative_to_them() {
+	fn bakes_view_nests_children_under_requesters_with_relative_paths() {
 		let state = BakeState {
 			baking: vec![
 				baking("models/tree.glb", &["levels/forest.bel"], 2400.0),
@@ -1695,87 +1690,26 @@ mod tests {
 		let buffer = draw_buffer(&mut console, &VecDeque::new(), Some(&(Instant::now(), state)), &[], 60, 16);
 		let shown = rows(&buffer);
 
-		// The level only waits on the model, so it's a dim row without a time.
+		// Waiting parent renders dim without an elapsed time.
 		assert!(shown[3].contains("│          levels/forest.bel "), "{shown:?}");
-		assert!(buffer[(11, 3)].modifier.contains(ratatui::style::Modifier::DIM));
-		// The model shares no directory with the level, so it keeps its whole ID; it's the level's only bake, so its
-		// branch ends there.
+		assert!(buffer[(11, 3)].modifier.contains(Modifier::DIM));
 		assert!(shown[4].contains("2.4s ╰─ models/tree.glb"), "{shown:?}");
-		// The bark has a sibling below it, so its line runs on past the bark's own bakes to the leaves.
 		assert!(shown[5].contains("300ms    ├─ #bark"), "{shown:?}");
 		assert!(shown[6].contains("100ms    │  ╰─ textures/bark.png"), "{shown:?}");
 		assert!(shown[7].contains("80ms    ╰─ #leaves"), "{shown:?}");
-		// The guides are dim; the names aren't.
+		// Tree guides are dim while asset names are not.
 		let guide = shown[5]
 			.find('├')
 			.map(|at| shown[5][..at].chars().count() as u16)
-			.expect("a branch");
-		assert!(buffer[(guide, 5)].modifier.contains(ratatui::style::Modifier::DIM));
-		assert!(!buffer[(guide + 3, 5)].modifier.contains(ratatui::style::Modifier::DIM));
+			.expect("branch");
+		assert!(buffer[(guide, 5)].modifier.contains(Modifier::DIM));
+		assert!(!buffer[(guide + 3, 5)].modifier.contains(Modifier::DIM));
 		assert!(shown[9].contains("models/tree.glb"), "{shown:?}");
 		assert!(shown[10].contains("✓    50ms ╰─ leaf.png"), "{shown:?}");
 	}
 
-	/// The `World` struct is an inspector over a world scope that tests spawn entities into and whose
-	/// `TransformationUpdate` messages `post` can send.
-	struct World {
-		inspector: DefaultInspector,
-		scope: MessageScope,
-	}
-
-	impl World {
-		fn new() -> Self {
-			let message_bus = MessageBus::default();
-			message_bus.observe().expect("attach test message observer");
-			let scope = message_bus.new_scope("console-entities-test-world");
-			let inspector = DefaultInspector::new(
-				crate::core::standalone::channel(),
-				Configuration::new(),
-				scope.clone(),
-				Arc::new(Metrics::new()),
-			);
-			inspector.register_message(
-				crate::inspector::TRANSFORMATION_UPDATE_MESSAGE_TYPE,
-				scope.channel::<crate::simulation::space::TransformationUpdate>(),
-			);
-			Self { inspector, scope }
-		}
-
-		/// Spawns an entity with `name` at `position` and returns its handle.
-		fn spawn(&self, name: &str, position: [f32; 3]) -> Handle {
-			use crate::core::Creator as _;
-			let [x, y, z] = position;
-			self.scope
-				.create(String::from("model"))
-				.with(crate::gameplay::Name::new(name.to_string()))
-				.with(crate::simulation::space::Transform::from_position(math::Point::new(x, y, z)))
-				.handle()
-		}
-
-		/// Types `text` into `console`, presses Tab, completes from this world, and returns the command line.
-		fn tab(&self, console: &mut Console, text: &str) -> String {
-			type_text(console, text);
-			console.handle(key(KeyCode::Tab));
-			let entities = self.inspector.entities(None, None);
-			let messages = self.inspector.message_types();
-			let sources = Sources {
-				parameters: &[],
-				entities: &entities,
-				messages: &messages,
-			};
-			console.complete(&sources, true);
-			console.line.clone()
-		}
-
-		/// Draws `console` with this world's entities and returns the text of each row.
-		fn draw(&self, console: &mut Console, width: u16, height: u16) -> Vec<String> {
-			let entities = self.inspector.entities(None, None);
-			rows(&draw_buffer(console, &VecDeque::new(), None, &entities, width, height))
-		}
-	}
-
 	#[test]
-	fn the_entities_view_filters_by_name_as_the_search_is_typed() {
+	fn entities_view_filters_live_by_name_and_type() {
 		let world = World::new();
 		let crate_handle = world.spawn("shipping crate", [1.0, 2.0, 3.0]);
 		world.spawn("main camera", [0.0; 3]);
@@ -1788,13 +1722,15 @@ mod tests {
 		assert!(shown[1].contains("1 of 3 entities match `shpcrt`"), "{shown:?}");
 		let id = crate_handle.id().to_string();
 		assert!(
-			shown[2].contains(&id) && shown[2].contains("shipping crate") && shown[2].contains("1.00, 2.00, 3.00"),
+			shown[2].contains(&id)
+				&& shown[2].contains("shipping crate")
+				&& shown[2].contains("1.00, 2.00, 3.00")
+				&& shown[2].contains("String"),
 			"{shown:?}"
 		);
-		assert!(shown[2].contains("String"), "types lose their module paths: {shown:?}");
 		assert!(!shown.iter().any(|row| row.contains("barrel")), "{shown:?}");
 
-		// Enter keeps the search once the command line is empty again.
+		// Enter persists the filter after clearing the command line; bare `entities` resets it.
 		assert_eq!(
 			console.handle(key(KeyCode::Enter)),
 			Some(Action::Run("entities shpcrt".to_string()))
@@ -1805,12 +1741,8 @@ mod tests {
 		console.run_line("entities", &world.inspector, &LoopWaker::default(), Instant::now());
 		let shown = world.draw(&mut console, 80, 8);
 		assert!(shown[1].contains("3 entities"), "{shown:?}");
-		assert!(
-			shown[2].contains("shipping crate"),
-			"handle order puts the first spawn first: {shown:?}"
-		);
+		assert!(shown[2].contains("shipping crate"), "{shown:?}");
 
-		// A type word keeps the entities with a matching type.
 		for (search, matched) in [("type:string", "3 of 3"), ("type:camera", "0 of 3")] {
 			let mut console = Console::default();
 			type_text(&mut console, &format!("entities {search}"));
@@ -1819,23 +1751,21 @@ mod tests {
 	}
 
 	#[test]
-	fn post_completes_a_target_by_name_and_moves_the_entity() {
+	fn post_completes_target_and_applies_transform_update() {
 		let world = World::new();
 		let handle = world.spawn("shipping crate", [1.0, 2.0, 3.0]);
 		world.spawn("barrel", [0.0; 3]);
 		let mut console = Console::default();
 
 		assert_eq!(world.tab(&mut console, "post tra"), "post TransformationUpdate ");
-		let line = world.tab(&mut console, "crate");
-		assert_eq!(line, format!("post TransformationUpdate {} ", handle.id()));
+		assert_eq!(
+			world.tab(&mut console, "crate"),
+			format!("post TransformationUpdate {} ", handle.id())
+		);
 
-		// With the target typed, Tab shows the payload's shape.
 		world.tab(&mut console, "");
 		let shown = world.draw(&mut console, 120, 8);
-		assert!(
-			shown.iter().any(|row| row.contains("TransformationUpdate takes")),
-			"{shown:?}"
-		);
+		assert!(shown.iter().any(|row| row.contains("TransformationUpdate takes")), "{shown:?}");
 
 		type_text(&mut console, r#"{"position":[4,5,6]}"#);
 		let Some(Action::Run(line)) = console.handle(key(KeyCode::Enter)) else {
@@ -1856,7 +1786,7 @@ mod tests {
 	}
 
 	#[test]
-	fn tab_after_a_name_matching_several_entities_keeps_the_name_and_lists_them() {
+	fn post_tab_lists_ambiguous_entity_matches() {
 		let world = World::new();
 		world.spawn("crate a", [0.0; 3]);
 		world.spawn("crate b", [0.0; 3]);
@@ -1871,7 +1801,7 @@ mod tests {
 	}
 
 	#[test]
-	fn post_reports_a_payload_that_does_not_match_its_shape_and_needs_a_type_and_a_numeric_target() {
+	fn post_rejects_invalid_payload_shape() {
 		let world = World::new();
 		let handle = world.spawn("crate", [0.0; 3]);
 		let mut console = Console::default();
@@ -1882,17 +1812,5 @@ mod tests {
 			"{}",
 			console.status
 		);
-
-		assert!(parse_line("post Delete").is_err());
-		assert!(
-			parse_line("post Delete crate")
-				.unwrap_err()
-				.contains("isn't an entity handle")
-		);
-		assert!(parse_line("post Delete 0").is_err());
-		assert!(matches!(
-			parse_line("post Delete 7"),
-			Ok(Command::Post { payload: "null", .. })
-		));
 	}
 }

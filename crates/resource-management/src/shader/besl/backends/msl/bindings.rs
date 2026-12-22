@@ -47,19 +47,10 @@ pub(crate) fn sampled_texture_type(format: &str, unsigned: bool) -> &'static str
 impl<'p> Generator<'p> {
 	pub(crate) fn emit_push_constant_struct(&mut self, string: &mut String, push_constant: &besl::NodeId) {
 		let program = self.program;
-		let node = &program[push_constant];
-		let besl::Nodes::PushConstant { members } = node.node() else {
+		let besl::Nodes::PushConstant { members } = program[push_constant].node() else {
 			return;
 		};
-
-		self.emit_named_struct_start(string, "PushConstant");
-
-		let formatting = ShaderFormatting::new(self.minified);
-		emit_statement_block(string, formatting, members, 1, |string, member| {
-			self.emit_node_string(string, member)
-		});
-
-		self.emit_struct_declaration_end(string);
+		self.emit_named_struct(string, "PushConstant", members);
 	}
 
 	pub(crate) fn emit_object_payload_struct(&mut self, string: &mut String, payloads: &[&besl::NodeId]) {
@@ -87,6 +78,59 @@ impl<'p> Generator<'p> {
 			}
 
 			self.emit_struct_declaration_end(string);
+		}
+	}
+
+	/// Emits the MSL type and identifier of a resource binding (`Buffer`, `BufferArray`, `Image`,
+	/// `CombinedImageSampler`, or `AccelerationStructure`) without its trailing attribute or array suffix.
+	pub(crate) fn emit_binding_type_and_name(
+		&self,
+		string: &mut String,
+		name: &str,
+		read: bool,
+		write: bool,
+		memory_class: besl::BufferMemoryClass,
+		r#type: &besl::BindingTypes,
+	) {
+		let program = self.program;
+		match r#type {
+			besl::BindingTypes::Buffer { .. } => {
+				let _ = write!(
+					string,
+					"{} _{name}* {}",
+					buffer_address_space(memory_class, write),
+					Self::identifier(name)
+				);
+			}
+			besl::BindingTypes::BufferArray { element, .. } => {
+				string.push_str(buffer_address_space(memory_class, write));
+				string.push(' ');
+				Self::emit_buffer_member_type(string, program.name(*element).unwrap());
+				string.push_str("* ");
+				Self::identifier(name).push_to(string);
+			}
+			besl::BindingTypes::Image { format, shape } => {
+				let (element_type, access) = storage_image_type(format.as_deref(), read, write);
+				// A layered image is one `texture2d_array`, whose `read` and `write` take the layer; a volume is one
+				// `texture3d`, which they address with a `uint3`.
+				let texture = match shape {
+					besl::ImageShape::Flat => "texture2d",
+					besl::ImageShape::Layered => "texture2d_array",
+					besl::ImageShape::Volume => "texture3d",
+				};
+				let _ = write!(string, "{texture}<{element_type}, {access}> {}", Self::identifier(name));
+			}
+			besl::BindingTypes::CombinedImageSampler { format, texels, .. } => {
+				string.push_str(sampled_texture_type(format, texels.is_some()));
+				string.push(' ');
+				Self::identifier(name).push_to(string);
+			}
+			besl::BindingTypes::AccelerationStructure => {
+				let _ = write!(string, "{ACCELERATION_STRUCTURE_TYPE} {}", Self::identifier(name));
+			}
+			besl::BindingTypes::InputAttachment { .. } => {
+				unreachable!("Input attachments are handled separately by argument-buffer and standalone emitters.")
+			}
 		}
 	}
 
@@ -123,81 +167,28 @@ impl<'p> Generator<'p> {
 
 		self.emit_indentation(string, 1);
 
-		match r#type {
-			besl::BindingTypes::Buffer { .. } => {
-				let address_space = buffer_address_space(*memory_class, *write);
-				string.push_str(address_space);
-				string.push(' ');
-				let _ = write!(
-					string,
-					"_{name}* {}",
-					Self::identifier(program.text(*name)),
-					name = program.text(*name)
-				);
-				emit_suffix(string, primary_id);
-			}
-			besl::BindingTypes::BufferArray { element, .. } => {
-				let address_space = buffer_address_space(*memory_class, *write);
-				string.push_str(address_space);
-				string.push(' ');
-				Self::emit_buffer_member_type(string, program.name(*element).unwrap());
-				string.push_str("* ");
-				Self::identifier(program.text(*name)).push_to(string);
-				emit_suffix(string, primary_id);
-			}
-			besl::BindingTypes::Image { format, shape } => {
-				let (element_type, access) = storage_image_type(format.as_deref(), *read, *write);
-				// A layered image is one `texture2d_array`, whose `read` and `write` take the layer; a volume is one
-				// `texture3d`, which they address with a `uint3`.
-				let texture = match shape {
-					besl::ImageShape::Flat => "texture2d",
-					besl::ImageShape::Layered => "texture2d_array",
-					besl::ImageShape::Volume => "texture3d",
-				};
-				let _ = write!(
-					string,
-					"{texture}<{element_type}, {access}> {}",
-					Self::identifier(program.text(*name))
-				);
-				emit_suffix(string, primary_id);
-			}
-			besl::BindingTypes::CombinedImageSampler {
-				format,
-				texels,
-				sampler,
-			} => {
-				string.push_str(sampled_texture_type(format, texels.is_some()));
-				string.push(' ');
-				Self::identifier(program.text(*name)).push_to(string);
-				emit_suffix(string, primary_id);
-
-				// A sampler the shader fixes is a program-scope `constexpr sampler`, so the buffer holds only the texture.
-				if sampler.is_none() {
-					self.emit_indentation(string, 1);
-					let _ = write!(string, "sampler {}_sampler", Self::identifier(program.text(*name)));
-					emit_suffix(string, secondary_id);
-				}
-			}
-			besl::BindingTypes::AccelerationStructure => {
-				let _ = write!(
-					string,
-					"{ACCELERATION_STRUCTURE_TYPE} {}",
-					Self::identifier(program.text(*name))
-				);
-				emit_suffix(string, primary_id);
-			}
+		if let besl::BindingTypes::InputAttachment { .. } = r#type {
 			// The fragment reads an input attachment through its `[[color(n)]]` parameter, so its entry holds nothing.
 			// The entry stays, one texture-sized ID like every resource, because the Metal GHI backend lays the set out
 			// by the same dense rule, and dropping it would move every later binding's ID. The GHI writes no resource
 			// into it, and the shader never reads it.
-			besl::BindingTypes::InputAttachment { .. } => {
-				let _ = write!(
-					string,
-					"texture2d<float> {INPUT_ATTACHMENT_PLACEHOLDER_PREFIX}{}",
-					Self::identifier(program.text(*name))
-				);
-				emit_suffix(string, primary_id);
-			}
+			let _ = write!(
+				string,
+				"texture2d<float> {INPUT_ATTACHMENT_PLACEHOLDER_PREFIX}{}",
+				Self::identifier(program.text(*name))
+			);
+			emit_suffix(string, primary_id);
+			return;
+		}
+
+		self.emit_binding_type_and_name(string, program.text(*name), *read, *write, *memory_class, r#type);
+		emit_suffix(string, primary_id);
+
+		// A sampler the shader fixes is a program-scope `constexpr sampler`, so the buffer holds only the texture.
+		if let besl::BindingTypes::CombinedImageSampler { sampler: None, .. } = r#type {
+			self.emit_indentation(string, 1);
+			let _ = write!(string, "sampler {}_sampler", Self::identifier(program.text(*name)));
+			emit_suffix(string, secondary_id);
 		}
 	}
 
@@ -232,19 +223,10 @@ impl<'p> Generator<'p> {
 		members: &[besl::NodeId],
 	) {
 		let program = self.program;
-		let binding = &program[binding_node];
-		let besl::Nodes::Binding { name, .. } = binding.node() else {
+		let besl::Nodes::Binding { name, .. } = program[binding_node].node() else {
 			return;
 		};
-
-		self.emit_named_struct_start(string, format_args!("_{name}", name = program.text(*name)));
-
-		let formatting = ShaderFormatting::new(self.minified);
-		emit_statement_block(string, formatting, members, 1, |string, member| {
-			self.emit_node_string(string, member)
-		});
-
-		self.emit_struct_declaration_end(string);
+		self.emit_named_struct(string, format_args!("_{name}", name = program.text(*name)), members);
 	}
 
 	/// Emits the storage spelling of a struct member or array-buffer element type. User struct names keep their
@@ -410,21 +392,10 @@ impl<'p> Generator<'p> {
 	pub(crate) fn emit_compute_workgroup_declarations(&mut self, string: &mut String, workgroups: &[&besl::NodeId]) {
 		let program = self.program;
 		for workgroup in workgroups {
-			let workgroup = &program[*workgroup];
-			let besl::Nodes::Workgroup { name, format, count } = workgroup.node() else {
+			let besl::Nodes::Workgroup { name, format, count } = program[*workgroup].node() else {
 				continue;
 			};
-			self.emit_indentation(string, 1);
-			let _ = write!(
-				string,
-				"threadgroup {} {}",
-				Self::type_identifier(program.name(*format).unwrap()),
-				Self::identifier(program.text(*name))
-			);
-			if let Some(count) = count {
-				let _ = write!(string, "[{count}]");
-			}
-			self.emit_statement_end(string);
+			self.emit_workgroup_declaration(string, "threadgroup", 1, program.text(*name), format, *count);
 		}
 	}
 

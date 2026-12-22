@@ -28,14 +28,32 @@ enum ColdProgress {
 	SuspendScreenDerivative,
 }
 
-/// The `WorkgroupLane` struct gives the scheduler one resumable frame and execution budget per invocation.
+/// Resumable frame and execution budget for one invocation in a workgroup.
 struct WorkgroupLane<'a> {
 	frame: ExecutionFrame,
 	state: ExecutionState<'a>,
 	status: WorkgroupLaneStatus,
 }
 
-/// The `WorkgroupLaneStatus` enum records where a VM invocation stopped between scheduler rounds.
+impl WorkgroupLane<'_> {
+	fn read_slot(&self, reg: usize) -> Result<SlotValue, VmError> {
+		read_slot(&self.frame.registers[self.frame.base..], reg)
+	}
+
+	fn read_u32(&self, reg: usize) -> Result<u32, VmError> {
+		self.read_slot(reg)?.expect_u32(&self.frame.large_values, reg)
+	}
+
+	fn write_slot(&mut self, reg: usize, value: SlotValue) {
+		self.frame.registers[self.frame.base + reg] = value;
+	}
+
+	fn local_lane(&self, subgroup_size: u32) -> u32 {
+		self.state.lane.thread_idx % subgroup_size
+	}
+}
+
+/// Where a VM invocation stopped between scheduler rounds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkgroupLaneStatus {
 	Running,
@@ -69,14 +87,38 @@ fn subgroup_predicate_mask(
 	let mut mask = [0u32; 4];
 	for &lane_index in subgroup {
 		let lane = &lanes[lane_index];
-		if read_slot(&lane.frame.registers[lane.frame.base..], predicate)?
-			.expect_bool(&lane.frame.large_values, predicate)?
-		{
-			let local_lane = lane.state.lane.thread_idx % subgroup_size;
+		if lane.read_slot(predicate)?.expect_bool(&lane.frame.large_values, predicate)? {
+			let local_lane = lane.local_lane(subgroup_size);
 			mask[(local_lane / 32) as usize] |= 1 << (local_lane % 32);
 		}
 	}
 	Ok(mask)
+}
+
+/// Checks that every lane in `subgroup` holds the same `u32` operand in `reg`, returning it or `divergent`.
+fn uniform_subgroup_u32(
+	lanes: &[WorkgroupLane<'_>],
+	subgroup: &[usize],
+	first_lane: usize,
+	reg: usize,
+	divergent: impl FnOnce(usize, u32, u32) -> VmError,
+) -> Result<u32, VmError> {
+	let expected = lanes[first_lane].read_u32(reg)?;
+	for &lane_index in subgroup {
+		let found = lanes[lane_index].read_u32(reg)?;
+		if found != expected {
+			return Err(divergent(lane_index, expected, found));
+		}
+	}
+	Ok(expected)
+}
+
+fn read_value(registers: &[SlotValue], large_values: &[Value], reg: usize) -> Result<Value, VmError> {
+	read_slot(registers, reg)?.to_value(large_values, reg)
+}
+
+fn read_u32(registers: &[SlotValue], large_values: &[Value], reg: usize) -> Result<u32, VmError> {
+	read_slot(registers, reg)?.expect_u32(large_values, reg)
 }
 
 /// Returns the position of the member or element `selector` picks, checking an element index against its count.
@@ -84,7 +126,7 @@ fn select_slot(registers: &[SlotValue], large_values: &[Value], selector: Select
 	match selector {
 		Selector::Member(index) => Ok(index),
 		Selector::Element { index, count } => {
-			let index = read_slot(registers, index)?.expect_u32(large_values, index)? as usize;
+			let index = read_u32(registers, large_values, index)? as usize;
 			if index >= count {
 				return Err(VmError::BufferArrayIndexOutOfBounds { index, count });
 			}
@@ -95,10 +137,7 @@ fn select_slot(registers: &[SlotValue], large_values: &[Value], selector: Select
 
 /// Reads the element index of an indexed workgroup access from `index`, or `0` for a whole value.
 fn optional_slot_index(registers: &[SlotValue], large_values: &[Value], index: Option<usize>) -> Result<usize, VmError> {
-	Ok(index
-		.map(|index| read_slot(registers, index)?.expect_u32(large_values, index))
-		.transpose()?
-		.unwrap_or(0) as usize)
+	Ok(index.map(|i| read_u32(registers, large_values, i)).transpose()?.unwrap_or(0) as usize)
 }
 
 /// Returns the buffer, or push constant block, that `access` reads or writes, and the byte address of its value there.
@@ -179,7 +218,7 @@ fn eval_unary_value(
 	src: usize,
 	apply: impl FnOnce(&Value) -> Result<Value, VmError>,
 ) -> Result<(), VmError> {
-	let value = read_slot(registers, src)?.to_value(large_values, src)?;
+	let value = read_value(registers, large_values, src)?;
 	SlotValue::write_owned(&mut registers[dst], apply(&value)?, large_values);
 	Ok(())
 }
@@ -195,25 +234,19 @@ fn eval_binary_value(
 	right: usize,
 	apply: impl FnOnce(&Value, &Value) -> Result<Value, VmError>,
 ) -> Result<(), VmError> {
-	let lv = read_slot(registers, left)?.to_value(large_values, left)?;
-	let rv = read_slot(registers, right)?.to_value(large_values, right)?;
+	let lv = read_value(registers, large_values, left)?;
+	let rv = read_value(registers, large_values, right)?;
 	SlotValue::write_owned(&mut registers[dst], apply(&lv, &rv)?, large_values);
 	Ok(())
 }
 
 impl ExecutableProgram {
-	/// Runs `main` once as the first invocation of a dispatch, with the default limits.
-	///
-	/// Bind the program's resources to `descriptors` first. To choose the invocation's coordinates or limits, call
-	/// [`Self::run_lane`]; to run invocations that wait for each other, call [`Self::run_workgroup`].
+	/// Runs `main` once with default limits; see [`Self::run_lane`] and [`Self::run_workgroup`].
 	pub fn run_main(&self, descriptors: &mut DescriptorBindings<'_>) -> Result<(), VmError> {
 		self.run_lane(descriptors, &ExecutionConfig::default(), Lane::default())
 	}
 
-	/// Runs `main` once as the invocation `lane`, within the limits of `config`.
-	///
-	/// The invocation is a workgroup of its own: its workgroup storage starts empty, and its workgroup and subgroup
-	/// collectives keep their place in the instruction order but wait for no peers.
+	/// Runs `main` once for `lane` within `config` (single-lane workgroup; collectives are no-ops).
 	pub fn run_lane(
 		&self,
 		descriptors: &mut DescriptorBindings<'_>,
@@ -275,12 +308,8 @@ impl ExecutableProgram {
 		}
 	}
 
-	/// Runs one task or compute workgroup: `main` once for each of `lanes`, within the limits of `config`, with
-	/// synchronized collectives and shared workgroup storage.
-	///
-	/// Lanes run in slice order between collectives, which makes atomic compaction deterministic. Each lane keeps its
-	/// call stack across a rendezvous, so a collective in a called function waits for its peers as one in `main` does;
-	/// peers meet at the same instruction of the same function.
+	/// Runs `main` for each lane in a workgroup with synchronized collectives and shared workgroup storage.
+	/// Lanes execute in slice order between rendezvous points and preserve call stacks across suspension.
 	pub fn run_workgroup(
 		&self,
 		descriptors: &mut DescriptorBindings<'_>,
@@ -300,17 +329,19 @@ impl ExecutableProgram {
 		let workgroup = [(0..lanes.len()).collect::<Vec<_>>()];
 
 		descriptors.begin_workgroup();
-		let mut running: Vec<WorkgroupLane<'_>> = Vec::with_capacity(lanes.len());
 		let main_fn = &self.functions[self.main_function];
-		for lane in lanes {
-			let mut frame = descriptors.take_execution_frame();
-			frame.reset_entry(self.main_function, main_fn);
-			running.push(WorkgroupLane {
-				frame,
-				state: ExecutionState::new(config, *lane),
-				status: WorkgroupLaneStatus::Running,
-			});
-		}
+		let mut running: Vec<WorkgroupLane<'_>> = lanes
+			.iter()
+			.map(|&lane| {
+				let mut frame = descriptors.take_execution_frame();
+				frame.reset_entry(self.main_function, main_fn);
+				WorkgroupLane {
+					frame,
+					state: ExecutionState::new(config, lane),
+					status: WorkgroupLaneStatus::Running,
+				}
+			})
+			.collect();
 
 		let result = (|| {
 			for lane in &mut running {
@@ -321,70 +352,38 @@ impl ExecutableProgram {
 					if lane.status != WorkgroupLaneStatus::Running {
 						continue;
 					}
-					match self.execute_frame(&mut lane.frame, descriptors, &mut lane.state, CollectiveBehavior::Suspend)? {
-						FrameOutcome::WorkgroupBarrier(instruction_index) => {
-							lane.status = WorkgroupLaneStatus::WorkgroupBarrier(instruction_index);
-						}
-						FrameOutcome::SubgroupCollective(instruction_index) => {
-							lane.status = WorkgroupLaneStatus::SubgroupCollective(instruction_index);
-						}
-						FrameOutcome::ScreenDerivative(instruction_index) => {
-							lane.status = WorkgroupLaneStatus::ScreenDerivative(instruction_index);
-						}
-						FrameOutcome::Complete(_) => lane.status = WorkgroupLaneStatus::Complete,
-					}
+					lane.status = match self.execute_frame(
+						&mut lane.frame,
+						descriptors,
+						&mut lane.state,
+						CollectiveBehavior::Suspend,
+					)? {
+						FrameOutcome::WorkgroupBarrier(pc) => WorkgroupLaneStatus::WorkgroupBarrier(pc),
+						FrameOutcome::SubgroupCollective(pc) => WorkgroupLaneStatus::SubgroupCollective(pc),
+						FrameOutcome::ScreenDerivative(pc) => WorkgroupLaneStatus::ScreenDerivative(pc),
+						FrameOutcome::Complete(_) => WorkgroupLaneStatus::Complete,
+					};
 				}
 
 				if Self::resume_rendezvous(
 					&mut running,
 					&subgroups,
-					|status| match status {
-						WorkgroupLaneStatus::SubgroupCollective(pc) => Some(pc),
-						_ => None,
-					},
-					|lane, expected_instruction, found_instruction| VmError::DivergentSubgroupCollective {
-						lane,
-						expected_instruction,
-						found_instruction,
-					},
-					|lanes, subgroup, first_lane, pc| {
-						self.resume_subgroup_collective(lanes, subgroup, first_lane, pc, subgroup_size)
-					},
-				)? {
-					continue;
-				}
-				if Self::resume_rendezvous(
+					|s| match s { WorkgroupLaneStatus::SubgroupCollective(pc) => Some(pc), _ => None },
+					|lane, expected_instruction, found_instruction| VmError::DivergentSubgroupCollective { lane, expected_instruction, found_instruction },
+					|lanes, group, first, pc| self.resume_subgroup_collective(lanes, group, first, pc, subgroup_size),
+				)? || Self::resume_rendezvous(
 					&mut running,
 					&quads,
-					|status| match status {
-						WorkgroupLaneStatus::ScreenDerivative(pc) => Some(pc),
-						_ => None,
-					},
-					|lane, expected_instruction, found_instruction| VmError::DivergentScreenDerivative {
-						lane,
-						expected_instruction,
-						found_instruction,
-					},
-					|lanes, quad, first_lane, pc| self.resume_quad_derivative(lanes, quad, first_lane, pc),
-				)? {
-					continue;
-				}
-				if Self::resume_rendezvous(
+					|s| match s { WorkgroupLaneStatus::ScreenDerivative(pc) => Some(pc), _ => None },
+					|lane, expected_instruction, found_instruction| VmError::DivergentScreenDerivative { lane, expected_instruction, found_instruction },
+					|lanes, group, first, pc| self.resume_quad_derivative(lanes, group, first, pc),
+				)? || Self::resume_rendezvous(
 					&mut running,
 					&workgroup,
-					|status| match status {
-						WorkgroupLaneStatus::WorkgroupBarrier(pc) => Some(pc),
-						_ => None,
-					},
-					|lane, expected_instruction, found_instruction| VmError::DivergentWorkgroupBarrier {
-						lane,
-						expected_instruction,
-						found_instruction,
-					},
+					|s| match s { WorkgroupLaneStatus::WorkgroupBarrier(pc) => Some(pc), _ => None },
+					|lane, expected_instruction, found_instruction| VmError::DivergentWorkgroupBarrier { lane, expected_instruction, found_instruction },
 					|lanes, _, _, _| {
-						for lane in lanes {
-							lane.status = WorkgroupLaneStatus::Running;
-						}
+						lanes.iter_mut().for_each(|lane| lane.status = WorkgroupLaneStatus::Running);
 						Ok(())
 					},
 				)? {
@@ -447,8 +446,7 @@ impl ExecutableProgram {
 		instruction_index: usize,
 		subgroup_size: u32,
 	) -> Result<(), VmError> {
-		let function_index = lanes[first_lane].frame.function_index;
-		let function = &self.functions[function_index];
+		let function = &self.functions[lanes[first_lane].frame.function_index];
 		let Instruction::Cold(cold_index) = function.instructions[instruction_index] else {
 			return Err(VmError::UnsupportedStatement {
 				message: "Expected a subgroup collective instruction".to_string(),
@@ -459,20 +457,18 @@ impl ExecutableProgram {
 		match instruction {
 			ColdInstruction::SubgroupBallot { register, predicate } => {
 				let mask = subgroup_predicate_mask(lanes, subgroup, *predicate, subgroup_size)?;
-				for lane_index in subgroup {
-					lanes[*lane_index].frame.registers[lanes[*lane_index].frame.base + *register] = SlotValue::Vec4U(mask);
+				for &lane_index in subgroup {
+					lanes[lane_index].write_slot(*register, SlotValue::Vec4U(mask));
 				}
 			}
 			ColdInstruction::SubgroupExclusiveCount { register, predicate } => {
-				// Each lane counts the true predicates of the lanes whose local index is below its own.
 				let passing = subgroup_predicate_mask(lanes, subgroup, *predicate, subgroup_size)?;
-				for lane_index in subgroup {
-					let local_lane = lanes[*lane_index].state.lane.thread_idx % subgroup_size;
+				for &lane_index in subgroup {
+					let local_lane = lanes[lane_index].local_lane(subgroup_size);
 					let word = (local_lane / 32) as usize;
 					let count = passing[..word].iter().map(|bits| bits.count_ones()).sum::<u32>()
 						+ (passing[word] & ((1u32 << (local_lane % 32)) - 1)).count_ones();
-					let frame = &mut lanes[*lane_index].frame;
-					frame.registers[frame.base + *register] = SlotValue::U32(count);
+					lanes[lane_index].write_slot(*register, SlotValue::U32(count));
 				}
 			}
 			ColdInstruction::SubgroupBroadcast {
@@ -480,75 +476,50 @@ impl ExecutableProgram {
 				value,
 				source_lane,
 			} => {
-				// Every lane must name the same source lane, so the first lane's choice is the reference.
-				let first = &lanes[first_lane];
-				let expected_source_lane = read_slot(&first.frame.registers[first.frame.base..], *source_lane)?
-					.expect_u32(&first.frame.large_values, *source_lane)?;
-				for lane_index in subgroup {
-					let lane = &lanes[*lane_index];
-					let found = read_slot(&lane.frame.registers[lane.frame.base..], *source_lane)?
-						.expect_u32(&lane.frame.large_values, *source_lane)?;
-					if found != expected_source_lane {
-						return Err(VmError::DivergentSubgroupBroadcastLane {
-							lane: *lane_index,
-							expected: expected_source_lane,
-							found,
-						});
-					}
-				}
-				// A source lane at or past the subgroup size matches no lane, so this also rejects out-of-range lanes.
+				let expected_source_lane = uniform_subgroup_u32(lanes, subgroup, first_lane, *source_lane, |lane, expected, found| {
+					VmError::DivergentSubgroupBroadcastLane { lane, expected, found }
+				})?;
 				let source = subgroup
 					.iter()
 					.copied()
-					.find(|lane_index| lanes[*lane_index].state.lane.thread_idx % subgroup_size == expected_source_lane)
+					.find(|&i| lanes[i].local_lane(subgroup_size) == expected_source_lane)
 					.ok_or(VmError::SubgroupBroadcastLaneOutOfRange {
 						source_lane: expected_source_lane,
 						subgroup_size,
 					})?;
-				let source_slot = read_slot(&lanes[source].frame.registers[lanes[source].frame.base..], *value)?;
+				let source_slot = lanes[source].read_slot(*value)?;
 				if let SlotValue::Large(src_idx) = source_slot {
 					let source_value = lanes[source].frame.large_values[src_idx as usize].clone();
-					for lane_index in subgroup {
-						let frame = &mut lanes[*lane_index].frame;
+					for &lane_index in subgroup {
+						let frame = &mut lanes[lane_index].frame;
 						SlotValue::write_ref(&mut frame.registers[frame.base + *register], &source_value, &mut frame.large_values);
 					}
 				} else {
-					for lane_index in subgroup {
-						lanes[*lane_index].frame.registers[lanes[*lane_index].frame.base + *register] = source_slot;
+					for &lane_index in subgroup {
+						lanes[lane_index].write_slot(*register, source_slot);
 					}
 				}
 			}
 			ColdInstruction::SubgroupShuffleXor { register, value, mask } => {
-				// Metal requires one mask for the whole SIMD-group, so the first lane's mask is the reference.
-				let first = &lanes[first_lane];
-				let expected_mask =
-					read_slot(&first.frame.registers[first.frame.base..], *mask)?.expect_u32(&first.frame.large_values, *mask)?;
-				for lane_index in subgroup {
-					let lane = &lanes[*lane_index];
-					let found = read_slot(&lane.frame.registers[lane.frame.base..], *mask)?.expect_u32(&lane.frame.large_values, *mask)?;
-					if found != expected_mask {
-						return Err(VmError::DivergentSubgroupShuffleMask {
-							lane: *lane_index,
-							expected: expected_mask,
-							found,
-						});
-					}
-				}
-				// Lowering gives the result a register of its own, so writing one lane's result never changes the value
-				// a later lane reads.
-				for lane_index in subgroup {
-					let source_lane = (lanes[*lane_index].state.lane.thread_idx % subgroup_size) ^ expected_mask;
+				// Metal requires a subgroup-uniform mask.
+				let expected_mask = uniform_subgroup_u32(lanes, subgroup, first_lane, *mask, |lane, expected, found| {
+					VmError::DivergentSubgroupShuffleMask { lane, expected, found }
+				})?;
+				// Lowering gives the destination a fresh register so writes never alias peer reads.
+				for &lane_index in subgroup {
+					let source_lane = lanes[lane_index].local_lane(subgroup_size) ^ expected_mask;
 					let source = subgroup
 						.iter()
 						.copied()
-						.find(|candidate| lanes[*candidate].state.lane.thread_idx % subgroup_size == source_lane)
+						.find(|&candidate| lanes[candidate].local_lane(subgroup_size) == source_lane)
 						.ok_or(VmError::SubgroupShuffleSourceInactive {
-							lane: *lane_index,
+							lane: lane_index,
 							source_lane,
 						})?;
-					let shuffled = read_slot(&lanes[source].frame.registers[lanes[source].frame.base..], *value)?
+					let shuffled = lanes[source]
+						.read_slot(*value)?
 						.expect_f32(&lanes[source].frame.large_values, *value)?;
-					lanes[*lane_index].frame.registers[lanes[*lane_index].frame.base + *register] = SlotValue::F32(shuffled);
+					lanes[lane_index].write_slot(*register, SlotValue::F32(shuffled));
 				}
 			}
 			_ => {
@@ -558,9 +529,9 @@ impl ExecutableProgram {
 			}
 		}
 
-		for lane_index in subgroup {
-			lanes[*lane_index].frame.instruction_index += 1;
-			lanes[*lane_index].status = WorkgroupLaneStatus::Running;
+		for &lane_index in subgroup {
+			lanes[lane_index].frame.instruction_index += 1;
+			lanes[lane_index].status = WorkgroupLaneStatus::Running;
 		}
 		Ok(())
 	}
@@ -573,8 +544,7 @@ impl ExecutableProgram {
 		first_lane: usize,
 		instruction_index: usize,
 	) -> Result<(), VmError> {
-		let function_index = lanes[first_lane].frame.function_index;
-		let function = &self.functions[function_index];
+		let function = &self.functions[lanes[first_lane].frame.function_index];
 		let Instruction::Cold(cold_index) = function.instructions[instruction_index] else {
 			return Err(VmError::UnsupportedStatement {
 				message: "Expected a screen derivative instruction".to_string(),
@@ -587,14 +557,15 @@ impl ExecutableProgram {
 			});
 		};
 
-		// Snapshot every lane's input value before writing any destination register so peer lookups never alias.
-		let mut samples: Vec<([u32; 2], Value)> = Vec::with_capacity(quad.len());
-		for &lane_index in quad {
-			let lane = &lanes[lane_index];
-			let sample = read_slot(&lane.frame.registers[lane.frame.base..], *value)?
-				.to_value(&lane.frame.large_values, *value)?;
-			samples.push((lane.state.lane.thread_id, sample));
-		}
+		// Snapshot inputs before writing any destination register so peer lookups never alias.
+		let samples: Vec<([u32; 2], Value)> = quad
+			.iter()
+			.map(|&lane_index| {
+				let lane = &lanes[lane_index];
+				let sample = lane.read_slot(*value)?.to_value(&lane.frame.large_values, *value)?;
+				Ok((lane.state.lane.thread_id, sample))
+			})
+			.collect::<Result<_, VmError>>()?;
 
 		for (sample_idx, &lane_index) in quad.iter().enumerate() {
 			let (coord, own_value) = &samples[sample_idx];
@@ -1094,7 +1065,7 @@ impl ExecutableProgram {
 				count,
 				value_type,
 			} => {
-				let index = read_slot(registers, *index)?.expect_u32(large_values, *index)? as usize;
+				let index = read_u32(registers, large_values, *index)? as usize;
 				if index >= *count {
 					return Err(VmError::DescriptorArrayIndexOutOfBounds {
 						slot: *slot,
@@ -1120,7 +1091,7 @@ impl ExecutableProgram {
 				for &component in components {
 					frame
 						.constructor_values
-						.push(read_slot(registers, component)?.to_value(large_values, component)?);
+						.push(read_value(registers, large_values, component)?);
 				}
 				if let (ValueType::Struct { .. }, SlotValue::Large(dst_idx)) = (value_type, registers[*register]) {
 					let mut held = Some(std::mem::replace(&mut large_values[dst_idx as usize], Value::Bool(false)));
@@ -1154,12 +1125,12 @@ impl ExecutableProgram {
 				value,
 			} => {
 				let index = select_slot(registers, large_values, *selector)?;
-				let member = read_slot(registers, *value)?.to_value(large_values, *value)?;
+				let member = read_value(registers, large_values, *value)?;
 				SlotValue::copy_slot(registers, large_values, *register, *source)?;
 				if let SlotValue::Large(dst_idx) = registers[*register] {
 					insert_value(&mut large_values[dst_idx as usize], index, &member)?;
 				} else {
-					let mut aggregate = read_slot(registers, *register)?.to_value(large_values, *register)?;
+					let mut aggregate = read_value(registers, large_values, *register)?;
 					insert_value(&mut aggregate, index, &member)?;
 					SlotValue::write_owned(&mut registers[*register], aggregate, large_values);
 				}
@@ -1200,9 +1171,9 @@ impl ExecutableProgram {
 				second,
 				third,
 			} => {
-				let a = read_slot(registers, *first)?.to_value(large_values, *first)?;
-				let b = read_slot(registers, *second)?.to_value(large_values, *second)?;
-				let c = read_slot(registers, *third)?.to_value(large_values, *third)?;
+				let a = read_value(registers, large_values, *first)?;
+				let b = read_value(registers, large_values, *second)?;
+				let c = read_value(registers, large_values, *third)?;
 				SlotValue::write_owned(
 					&mut registers[*register],
 					apply_scalar_ternary(*operator, &a, &b, &c)?,
@@ -1237,7 +1208,7 @@ impl ExecutableProgram {
 				access,
 				value,
 			} => {
-				let operand = read_slot(registers, *value)?.to_value(large_values, *value)?;
+				let operand = read_value(registers, large_values, *value)?;
 				let (buffer, address) = buffer_address(registers, large_values, descriptors, access)?;
 				let previous = buffer.read_value(address, &access.value_type)?;
 				let replacement = apply_atomic_operation(*operation, &previous, &operand)?;
@@ -1250,8 +1221,8 @@ impl ExecutableProgram {
 				expected,
 				desired,
 			} => {
-				let expected_val = read_slot(registers, *expected)?.to_value(large_values, *expected)?;
-				let desired_val = read_slot(registers, *desired)?.to_value(large_values, *desired)?;
+				let expected_val = read_value(registers, large_values, *expected)?;
+				let desired_val = read_value(registers, large_values, *desired)?;
 				let (buffer, address) = buffer_address(registers, large_values, descriptors, access)?;
 				let previous = buffer.read_value(address, &access.value_type)?;
 				if previous == expected_val {
@@ -1273,7 +1244,7 @@ impl ExecutableProgram {
 				cases,
 				default,
 			} => {
-				let value = read_slot(registers, *register)?.to_value(large_values, *register)?;
+				let value = read_value(registers, large_values, *register)?;
 				let label = switch_label(&value)?;
 				let target = cases
 					.binary_search_by_key(&label, |&(case, _)| case)
@@ -1284,51 +1255,38 @@ impl ExecutableProgram {
 			ColdInstruction::RayTracing(instruction) => {
 				Self::execute_ray_tracing_instruction(instruction, registers, large_values, descriptors, state)?;
 			}
-			ColdInstruction::SubgroupBallot { register, predicate } => {
+			ColdInstruction::SubgroupBallot { .. }
+			| ColdInstruction::SubgroupExclusiveCount { .. }
+			| ColdInstruction::SubgroupBroadcast { .. }
+			| ColdInstruction::SubgroupShuffleXor { .. } => {
 				return match collective_behavior {
-					CollectiveBehavior::Ignore => {
-						let predicate = read_slot(registers, *predicate)?.expect_bool(large_values, *predicate)?;
-						registers[*register] = SlotValue::Vec4U([predicate as u32, 0, 0, 0]);
-						Ok(ColdProgress::Advance)
-					}
 					CollectiveBehavior::Suspend => Ok(ColdProgress::SuspendSubgroupCollective),
 					CollectiveBehavior::Reject => Err(VmError::UnsupportedStatement {
 						message: "Subgroup collectives inside called functions cannot participate in workgroup rendezvous"
 							.to_string(),
 					}),
-				};
-			}
-			ColdInstruction::SubgroupExclusiveCount { register, .. } => {
-				return match collective_behavior {
-					CollectiveBehavior::Ignore => {
-						registers[*register] = SlotValue::U32(0);
-						Ok(ColdProgress::Advance)
-					}
-					CollectiveBehavior::Suspend => Ok(ColdProgress::SuspendSubgroupCollective),
-					CollectiveBehavior::Reject => Err(VmError::UnsupportedStatement {
-						message: "Subgroup collectives inside called functions cannot participate in workgroup rendezvous"
-							.to_string(),
-					}),
-				};
-			}
-			ColdInstruction::SubgroupBroadcast { .. } | ColdInstruction::SubgroupShuffleXor { .. } => {
-				return match collective_behavior {
-					CollectiveBehavior::Ignore => Err(VmError::UnsupportedStatement {
-						message: "Subgroup broadcasts and shuffles require run_workgroup so the VM can supply peer lanes"
-							.to_string(),
-					}),
-					CollectiveBehavior::Suspend => Ok(ColdProgress::SuspendSubgroupCollective),
-					CollectiveBehavior::Reject => Err(VmError::UnsupportedStatement {
-						message: "Subgroup collectives inside called functions cannot participate in workgroup rendezvous"
-							.to_string(),
-					}),
+					CollectiveBehavior::Ignore => match instruction {
+						ColdInstruction::SubgroupBallot { register, predicate } => {
+							let predicate = read_slot(registers, *predicate)?.expect_bool(large_values, *predicate)?;
+							registers[*register] = SlotValue::Vec4U([predicate as u32, 0, 0, 0]);
+							Ok(ColdProgress::Advance)
+						}
+						ColdInstruction::SubgroupExclusiveCount { register, .. } => {
+							registers[*register] = SlotValue::U32(0);
+							Ok(ColdProgress::Advance)
+						}
+						_ => Err(VmError::UnsupportedStatement {
+							message: "Subgroup broadcasts and shuffles require run_workgroup so the VM can supply peer lanes"
+								.to_string(),
+						}),
+					},
 				};
 			}
 			ColdInstruction::ScreenDerivative { register, value, .. } => {
 				return match collective_behavior {
 					CollectiveBehavior::Suspend => Ok(ColdProgress::SuspendScreenDerivative),
 					CollectiveBehavior::Ignore | CollectiveBehavior::Reject => {
-						let input = read_slot(registers, *value)?.to_value(large_values, *value)?;
+						let input = read_value(registers, large_values, *value)?;
 						let zero = map_float_value(&input, |_| 0.0)?;
 						SlotValue::write_ref(&mut registers[*register], &zero, large_values);
 						Ok(ColdProgress::Advance)
@@ -1377,8 +1335,8 @@ impl ExecutableProgram {
 				count,
 				value,
 			} => {
-				let index = read_slot(registers, *index)?.expect_u32(large_values, *index)? as usize;
-				let value = read_slot(registers, *value)?.to_value(large_values, *value)?;
+				let index = read_u32(registers, large_values, *index)? as usize;
+				let value = read_value(registers, large_values, *value)?;
 				descriptors.task_outputs_mut()?.write_payload(name, index, *count, value)?;
 			}
 			WorkgroupInstruction::LoadWorkgroup {
@@ -1398,7 +1356,7 @@ impl ExecutableProgram {
 				value,
 			} => {
 				let index = optional_slot_index(registers, large_values, *index)?;
-				let value = read_slot(registers, *value)?.to_value(large_values, *value)?;
+				let value = read_value(registers, large_values, *value)?;
 				descriptors.workgroup_state.store(name, index, *count, value)?;
 			}
 			WorkgroupInstruction::AtomicWorkgroup {
@@ -1410,7 +1368,7 @@ impl ExecutableProgram {
 				value,
 			} => {
 				let index = optional_slot_index(registers, large_values, *index)?;
-				let value = read_slot(registers, *value)?.to_value(large_values, *value)?;
+				let value = read_value(registers, large_values, *value)?;
 				let previous = descriptors
 					.workgroup_state
 					.atomic_apply(name, index, *count, *operation, &value)?;
@@ -1425,15 +1383,15 @@ impl ExecutableProgram {
 				desired,
 			} => {
 				let index = optional_slot_index(registers, large_values, *index)?;
-				let expected = read_slot(registers, *expected)?.to_value(large_values, *expected)?;
-				let desired = read_slot(registers, *desired)?.to_value(large_values, *desired)?;
+				let expected = read_value(registers, large_values, *expected)?;
+				let desired = read_value(registers, large_values, *desired)?;
 				let previous = descriptors
 					.workgroup_state
 					.atomic_compare_exchange(name, index, *count, &expected, &desired)?;
 				SlotValue::write_owned(&mut registers[*register], previous, large_values);
 			}
 			WorkgroupInstruction::SetTaskMeshOutputCount { count } => {
-				let count = read_slot(registers, *count)?.expect_u32(large_values, *count)?;
+				let count = read_u32(registers, large_values, *count)?;
 				if count > config.max_task_mesh_output_count {
 					return Err(VmError::TaskMeshOutputCountLimitExceeded {
 						requested: count,
@@ -1472,7 +1430,7 @@ impl ExecutableProgram {
 				value,
 			} => {
 				let index = optional_slot_index(registers, large_values, *index)?;
-				let value = read_slot(registers, *value)?.to_value(large_values, *value)?;
+				let value = read_value(registers, large_values, *value)?;
 				descriptors.store_stage_output(*output, index, *count, &value)?;
 			}
 		}
@@ -1487,7 +1445,7 @@ impl ExecutableProgram {
 		descriptors: &mut DescriptorBindings<'_>,
 		state: &ExecutionState<'_>,
 	) -> Result<(), VmError> {
-		let u32_reg = |reg| read_slot(registers, reg)?.expect_u32(large_values, reg);
+		let u32_reg = |reg| read_u32(registers, large_values, reg);
 		match *instruction {
 			MeshOutputInstruction::Counts {
 				vertex_count,
@@ -1522,6 +1480,11 @@ impl ExecutableProgram {
 		large_values: &mut Vec<Value>,
 		descriptors: &mut DescriptorBindings<'_>,
 	) -> Result<(), VmError> {
+		macro_rules! texture {
+			($slot:expr) => {
+				descriptors.texture_mut(resolve_slot_resource($slot, registers, large_values)?)?
+			};
+		}
 		let (register, value) = match *instruction {
 			TextureInstruction::FetchTexture {
 				register,
@@ -1532,10 +1495,10 @@ impl ExecutableProgram {
 			} => {
 				let coord = read_slot(registers, coord)?.expect_vec2u(large_values, coord)?;
 				let layer = optional_slot_index(registers, large_values, layer)? as u32;
-				let texture = descriptors.texture_mut(resolve_slot_resource(slot, registers, large_values)?)?;
+				let tex = texture!(slot);
 				(
 					register,
-					if unsigned { texture.fetch_unsigned(coord)? } else { texture.fetch_layer(coord, layer)? },
+					if unsigned { tex.fetch_unsigned(coord)? } else { tex.fetch_layer(coord, layer)? },
 				)
 			}
 			TextureInstruction::GatherTexture {
@@ -1547,10 +1510,10 @@ impl ExecutableProgram {
 			} => {
 				let uv = read_slot(registers, uv)?.expect_vec2f(large_values, uv)?;
 				let layer = optional_slot_index(registers, large_values, layer)? as u32;
-				let texture = descriptors.texture_mut(resolve_slot_resource(slot, registers, large_values)?)?;
+				let tex = texture!(slot);
 				(
 					register,
-					if unsigned { texture.gather_unsigned(uv)? } else { texture.gather(uv, layer)? },
+					if unsigned { tex.gather_unsigned(uv)? } else { tex.gather(uv, layer)? },
 				)
 			}
 			TextureInstruction::SampleTexture {
@@ -1565,11 +1528,11 @@ impl ExecutableProgram {
 				let uv = read_slot(registers, uv)?.expect_vec2f(large_values, uv)?;
 				let lod = lod.map(|r| read_slot(registers, r)?.expect_f32(large_values, r)).transpose()?.unwrap_or(0.0);
 				let layer = optional_slot_index(registers, large_values, layer)? as u32;
-				let (texture, sampler) = descriptors.texture_and_sampler_mut(resolve_slot_resource(slot, registers, large_values)?)?;
+				let (tex, sampler) = descriptors.texture_and_sampler_mut(resolve_slot_resource(slot, registers, large_values)?)?;
 				let sampler = fixed.unwrap_or(sampler);
 				(
 					register,
-					if unsigned { texture.sample_unsigned(uv, lod, sampler)? } else { texture.sample(uv, layer, lod, sampler)? },
+					if unsigned { tex.sample_unsigned(uv, lod, sampler)? } else { tex.sample(uv, layer, lod, sampler)? },
 				)
 			}
 			TextureInstruction::SampleTexture3D {
@@ -1579,15 +1542,15 @@ impl ExecutableProgram {
 				unsigned,
 			} => {
 				let uvw = read_slot(registers, uvw)?.expect_vec3f(large_values, uvw)?;
-				let texture = descriptors.texture_mut(resolve_slot_resource(slot, registers, large_values)?)?;
+				let tex = texture!(slot);
 				(
 					register,
-					if unsigned { texture.sample_3d_unsigned(uvw)? } else { texture.sample_3d(uvw)? },
+					if unsigned { tex.sample_3d_unsigned(uvw)? } else { tex.sample_3d(uvw)? },
 				)
 			}
 			TextureInstruction::TextureSize { register, slot } => {
-				let texture = descriptors.texture_mut(resolve_slot_resource(slot, registers, large_values)?)?;
-				registers[register] = SlotValue::Vec2U([texture.width, texture.height]);
+				let tex = texture!(slot);
+				registers[register] = SlotValue::Vec2U([tex.width, tex.height]);
 				return Ok(());
 			}
 		};
@@ -1603,25 +1566,29 @@ impl ExecutableProgram {
 		descriptors: &mut DescriptorBindings<'_>,
 		config: &ExecutionConfig,
 	) -> Result<ColdProgress, VmError> {
-		let coord_reg = |registers: &[SlotValue], r| read_slot(registers, r)?.expect_vec2u(large_values, r);
+		let coord2 = |registers: &[SlotValue], r| read_slot(registers, r)?.expect_vec2u(large_values, r);
+		let coord3 = |registers: &[SlotValue], r| read_slot(registers, r)?.expect_vec3u(large_values, r);
+		macro_rules! image {
+			($slot:expr) => {
+				descriptors.image_mut(resolve_slot_resource($slot, registers, large_values)?)?
+			};
+		}
 		match *instruction {
 			ImageInstruction::ImageSize { register, slot } => {
-				let image = descriptors.image_mut(resolve_slot_resource(slot, registers, large_values)?)?;
-				registers[register] = SlotValue::Vec2U([image.width, image.height]);
+				let img = image!(slot);
+				registers[register] = SlotValue::Vec2U([img.width, img.height]);
 			}
 			ImageInstruction::LoadImage { register, slot, coord } => {
-				let coord = coord_reg(registers, coord)?;
-				let image = descriptors.image_mut(resolve_slot_resource(slot, registers, large_values)?)?;
-				registers[register] = SlotValue::Vec4F(image.fetch(coord)?);
+				let coord = coord2(registers, coord)?;
+				registers[register] = SlotValue::Vec4F(image!(slot).fetch(coord)?);
 			}
 			ImageInstruction::LoadImageU32 { register, slot, coord } => {
-				let coord = coord_reg(registers, coord)?;
-				let image = descriptors.image_mut(resolve_slot_resource(slot, registers, large_values)?)?;
-				registers[register] = SlotValue::U32(image.fetch_u32(coord)?);
+				let coord = coord2(registers, coord)?;
+				registers[register] = SlotValue::U32(image!(slot).fetch_u32(coord)?);
 			}
 			ImageInstruction::GuardImageBounds { slot, coord } => {
-				let coord = coord_reg(registers, coord)?;
-				if !descriptors.image_mut(resolve_slot_resource(slot, registers, large_values)?)?.contains_2d(coord) {
+				let coord = coord2(registers, coord)?;
+				if !image!(slot).contains_2d(coord) {
 					return Ok(ColdProgress::ReturnVoid);
 				}
 			}
@@ -1632,39 +1599,37 @@ impl ExecutableProgram {
 				coord,
 				value,
 			} => {
-				let coord = coord_reg(registers, coord)?;
-				let value = read_slot(registers, value)?.expect_u32(large_values, value)?;
-				let image = descriptors.image_mut(resolve_slot_resource(slot, registers, large_values)?)?;
-				registers[register] = SlotValue::U32(image.atomic(operation, coord, value)?);
+				let coord = coord2(registers, coord)?;
+				let value = read_u32(registers, large_values, value)?;
+				registers[register] = SlotValue::U32(image!(slot).atomic(operation, coord, value)?);
 			}
 			ImageInstruction::WriteImage { slot, coord, value } => {
-				let coord = coord_reg(registers, coord)?;
+				let coord = coord2(registers, coord)?;
 				let value = read_slot(registers, value)?.expect_vec4f(large_values, value)?;
-				descriptors.image_mut(resolve_slot_resource(slot, registers, large_values)?)?.write(coord, value)?;
+				image!(slot).write(coord, value)?;
 			}
 			ImageInstruction::VolumeSize { register, slot } => {
-				let image = descriptors.image_mut(resolve_slot_resource(slot, registers, large_values)?)?;
-				registers[register] = SlotValue::Vec3U([image.width, image.height, image.depth]);
+				let img = image!(slot);
+				registers[register] = SlotValue::Vec3U([img.width, img.height, img.depth]);
 			}
 			ImageInstruction::LoadVolume { register, slot, coord } => {
-				let coord = read_slot(registers, coord)?.expect_vec3u(large_values, coord)?;
-				let image = descriptors.image_mut(resolve_slot_resource(slot, registers, large_values)?)?;
-				registers[register] = SlotValue::Vec4F(image.fetch_3d(coord)?);
+				let coord = coord3(registers, coord)?;
+				registers[register] = SlotValue::Vec4F(image!(slot).fetch_3d(coord)?);
 			}
 			ImageInstruction::WriteVolume { slot, coord, value } => {
-				let coord = read_slot(registers, coord)?.expect_vec3u(large_values, coord)?;
+				let coord = coord3(registers, coord)?;
 				let value = read_slot(registers, value)?.expect_vec4f(large_values, value)?;
-				descriptors.image_mut(resolve_slot_resource(slot, registers, large_values)?)?.write_3d(coord, value)?;
+				image!(slot).write_3d(coord, value)?;
 			}
 			ImageInstruction::WriteImageU32 { slot, coord, value } => {
-				let coord = coord_reg(registers, coord)?;
-				let value = read_slot(registers, value)?.expect_u32(large_values, value)?;
-				descriptors.image_mut(resolve_slot_resource(slot, registers, large_values)?)?.write_u32(coord, value)?;
+				let coord = coord2(registers, coord)?;
+				let value = read_u32(registers, large_values, value)?;
+				image!(slot).write_u32(coord, value)?;
 			}
 			ImageInstruction::WriteTileOutput { slot, coord, value } => {
-				let coord = coord_reg(registers, coord)?;
+				let coord = coord2(registers, coord)?;
 				let tile = config.tile.ok_or(VmError::TileInputUnavailable { name: "write" })?;
-				// A tile function holds only its own tile, so a write anywhere else is a shader bug, not a no-op.
+				// A tile function owns only its own tile, so out-of-tile writes are errors.
 				let origin = [tile.position[0] * tile.size, tile.position[1] * tile.size];
 				if (0..2).any(|axis| coord[axis] < origin[axis] || coord[axis] - origin[axis] >= tile.size) {
 					return Err(VmError::TileWriteOutsideTile {
@@ -1673,7 +1638,6 @@ impl ExecutableProgram {
 						size: tile.size,
 					});
 				}
-				// Pixels of an edge tile past the outputs' extent are not stored.
 				if coord[0] >= tile.extent[0] || coord[1] >= tile.extent[1] {
 					return Ok(ColdProgress::Advance);
 				}
@@ -1718,8 +1682,7 @@ impl ExecutableProgram {
 		Ok(())
 	}
 
-	/// Runs the closest hit that the trace's shader binding table names for a hit's record, with the payload in the
-	/// `payload` register, and returns the payload it returns. A miss runs nothing and returns the payload unchanged.
+	/// Invokes the closest-hit shader for `hit`'s SBT record with `payload`, or returns `payload` unchanged on miss.
 	fn invoke(
 		hit: usize,
 		payload: usize,
@@ -1728,13 +1691,11 @@ impl ExecutableProgram {
 		descriptors: &mut DescriptorBindings<'_>,
 		state: &mut ExecutionState<'_>,
 	) -> Result<Value, VmError> {
-		// Closest hits share the state of the invocation that runs them, so a set hit marks a closest hit.
 		let Some(trace) = state.trace.filter(|_| state.hit.is_none()) else {
 			return Err(VmError::InvokeOutsideRayGeneration);
 		};
-		let hit_value = read_slot(registers, hit)?.to_value(large_values, hit)?;
-		let hit = RayHit::from_value(&hit_value)?;
-		let payload_value = read_slot(registers, payload)?.to_value(large_values, payload)?;
+		let hit = RayHit::from_value(&read_value(registers, large_values, hit)?)?;
+		let payload_value = read_value(registers, large_values, payload)?;
 		if hit.is_miss() {
 			return Ok(payload_value);
 		}
@@ -1742,21 +1703,16 @@ impl ExecutableProgram {
 			record: hit.record,
 			count: trace.records.len(),
 		})?;
-		// `RayTracingPipeline::trace_rays` checked that every record names one of its hit groups.
 		let closest_hit = &trace.hit_groups[*hit_group as usize];
 		state.hit = Some(hit);
 		let returned = closest_hit.execute_closest_hit(&payload_value, descriptors, state);
 		state.hit = None;
-		// Compilation makes a closest hit's main return its payload on every path, and `RayTracingPipeline::new` rejects a
-		// bailing one, so the closest hit always returns a value.
 		Ok(returned?.expect("A closest hit's main returns its payload"))
 	}
 }
 
 impl InvocationBuiltin {
-	/// Reads this builtin from the coordinates of the state's lane, or from the launch point or hit of a
-	/// ray tracing invocation. Launch values exist only in ray generation invocations, and hit values only in the
-	/// closest hits they invoke.
+	/// Reads this builtin from the lane, tile, ray-generation launch, or closest-hit state.
 	fn value(self, state: &ExecutionState<'_>) -> Result<Value, VmError> {
 		let (config, lane) = (state.config, state.lane);
 		let unavailable = || VmError::RayTracingInputUnavailable { name: self.name() };
@@ -1787,7 +1743,7 @@ impl InvocationBuiltin {
 /// Reads a ray query's operands from their registers and checks its interval.
 fn read_ray_slot(registers: &[SlotValue], large_values: &[Value], operands: &RayOperands) -> Result<Ray, VmError> {
 	Ray::new(
-		read_slot(registers, operands.mask)?.expect_u32(large_values, operands.mask)?,
+		read_u32(registers, large_values, operands.mask)?,
 		read_slot(registers, operands.origin)?.expect_vec3f(large_values, operands.origin)?,
 		read_slot(registers, operands.direction)?.expect_vec3f(large_values, operands.direction)?,
 		read_slot(registers, operands.t_min)?.expect_f32(large_values, operands.t_min)?,

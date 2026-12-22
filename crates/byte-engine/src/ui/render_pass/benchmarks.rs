@@ -104,35 +104,32 @@ fn report_primitives(name: &str, count: usize, arena: &bumpalo::Bump, primitives
 	}
 }
 
-/// Builds a frame's primitives without caches or text. The first record is the clear quad.
-///
-/// The records reuse `storage`'s allocation. Move the result's `primitives` back into `storage` to reuse it again,
-/// as the render pass does with its retained primitives.
-fn primitives<'a>(
+/// Builds a frame's primitives without caches or text into `output`. The first record is the clear quad.
+fn primitives(
 	data: &UiDrawList,
 	masks: &mut UiMaskTable,
 	paints: &mut UiPaintTable,
-	arena: &'a bumpalo::Bump,
-	storage: &mut Vec<UiPrimitive>,
-) -> UiPrimitives<'a> {
+	arena: &bumpalo::Bump,
+	output: &mut UiBuilt,
+) {
 	masks.clear();
 	paints.clear();
-	build_ui_primitives_uncached(data, viewport(), arena, std::mem::take(storage), masks, paints)
+	build_ui_primitives(data, viewport(), arena, output, None, masks, paints, None, None, None);
 }
 
-/// Times [`primitives`] with the frame arena and the primitive storage reused every iteration, so nothing allocates.
+/// Times [`primitives`] with the frame arena and `output` reused every iteration, so nothing allocates.
 fn bench_primitives(
 	bencher: Bencher,
 	data: &UiDrawList,
 	masks: &mut UiMaskTable,
 	paints: &mut UiPaintTable,
 	arena: &mut bumpalo::Bump,
-	storage: &mut Vec<UiPrimitive>,
+	output: &mut UiBuilt,
 ) {
 	bencher.bench_local(|| {
 		arena.reset();
-		let output = black_box(primitives(black_box(data), masks, paints, arena, storage));
-		*storage = output.primitives;
+		primitives(black_box(data), masks, paints, arena, output);
+		black_box(&*output);
 	});
 }
 
@@ -173,10 +170,10 @@ fn rectangles(bencher: Bencher, count: usize) {
 	let mut arena = bumpalo::Bump::new();
 	let mut masks = UiMaskTable::default();
 	let mut paints = UiPaintTable::default();
-	let mut storage = Vec::new();
-	storage = primitives(&data, &mut masks, &mut paints, &arena, &mut storage).primitives;
-	assert_eq!(storage.len(), count + 1);
-	bench_primitives(bencher, &data, &mut masks, &mut paints, &mut arena, &mut storage);
+	let mut output = UiBuilt::default();
+	primitives(&data, &mut masks, &mut paints, &arena, &mut output);
+	assert_eq!(output.primitives.len(), count + 1);
+	bench_primitives(bencher, &data, &mut masks, &mut paints, &mut arena, &mut output);
 }
 
 #[divan::bench(args = [100, 1000])]
@@ -187,19 +184,17 @@ fn curves(bencher: Bencher, count: usize) {
 	let mut masks = UiMaskTable::default();
 	let mut paints = UiPaintTable::default();
 	// Bump reset retains its largest chunk; warm through growth before steady measurements.
-	let mut storage = Vec::new();
+	let mut output = UiBuilt::default();
 	for _ in 0..3 {
 		arena.reset();
-		storage = black_box(primitives(&data, &mut masks, &mut paints, &arena, &mut storage)).primitives;
+		primitives(&data, &mut masks, &mut paints, &arena, &mut output);
+		black_box(&output);
 	}
 	arena.reset();
-	storage = {
-		let output = primitives(&data, &mut masks, &mut paints, &arena, &mut storage);
-		assert!(!output.truncated && output.primitives.len() > count * 2);
-		report_primitives("curves", count, &arena, output.primitives.len(), output.steps.len());
-		output.primitives
-	};
-	bench_primitives(bencher, &data, &mut masks, &mut paints, &mut arena, &mut storage);
+	primitives(&data, &mut masks, &mut paints, &arena, &mut output);
+	assert!(!output.truncated && output.primitives.len() > count * 2);
+	report_primitives("curves", count, &arena, output.primitives.len(), output.steps.len());
+	bench_primitives(bencher, &data, &mut masks, &mut paints, &mut arena, &mut output);
 }
 
 #[divan::bench(args = [100, 1000])]
@@ -209,13 +204,10 @@ fn images(bencher: Bencher, count: usize) {
 	let mut arena = bumpalo::Bump::new();
 	let mut masks = UiMaskTable::default();
 	let mut paints = UiPaintTable::default();
-	let mut storage = Vec::new();
-	storage = {
-		let output = primitives(&data, &mut masks, &mut paints, &arena, &mut storage);
-		assert_eq!(output.images.len(), count);
-		output.primitives
-	};
-	bench_primitives(bencher, &data, &mut masks, &mut paints, &mut arena, &mut storage);
+	let mut output = UiBuilt::default();
+	primitives(&data, &mut masks, &mut paints, &arena, &mut output);
+	assert_eq!(output.images.len(), count);
+	bench_primitives(bencher, &data, &mut masks, &mut paints, &mut arena, &mut output);
 }
 
 #[divan::bench(args = [100, 1000])]
@@ -225,16 +217,13 @@ fn blur_regions_and_kernels(bencher: Bencher, count: usize) {
 	let mut arena = bumpalo::Bump::new();
 	let mut masks = UiMaskTable::default();
 	let mut paints = UiPaintTable::default();
-	let mut storage = Vec::new();
-	storage = {
-		let output = primitives(&data, &mut masks, &mut paints, &arena, &mut storage);
-		assert_eq!(
-			output.steps.iter().filter(|step| matches!(step, UiStep::Blur(_))).count(),
-			count
-		);
-		output.primitives
-	};
-	bench_primitives(bencher, &data, &mut masks, &mut paints, &mut arena, &mut storage);
+	let mut output = UiBuilt::default();
+	primitives(&data, &mut masks, &mut paints, &arena, &mut output);
+	assert_eq!(
+		output.steps.iter().filter(|step| matches!(step, UiStep::Blur(_))).count(),
+		count
+	);
+	bench_primitives(bencher, &data, &mut masks, &mut paints, &mut arena, &mut output);
 }
 
 #[divan::bench(args = [100, 1000])]
@@ -330,12 +319,27 @@ fn merge_mixed_frame(bencher: Bencher, count: usize) {
 	let mut glyphs = UiGlyphCurves::new(UI_SLUG_CURVE_CAPACITY, UI_SLUG_BAND_CAPACITY);
 	let text_arena = bumpalo::Bump::new();
 	let text = build_ui_slug_geometry(&data, viewport(), &mut system, &mut glyphs, &mut masks, &text_arena, None);
-	let mut storage = {
-		let output = build_ui_primitives(
-			&data,
+	let mut output = UiBuilt::default();
+	build_ui_primitives(
+		&data,
+		viewport(),
+		&arena,
+		&mut output,
+		None,
+		&mut masks,
+		&mut paints,
+		Some(&text),
+		None,
+		None,
+	);
+	report_primitives("mixed", count, &arena, output.primitives.len(), output.steps.len());
+	bencher.bench_local(|| {
+		arena.reset();
+		build_ui_primitives(
+			black_box(&data),
 			viewport(),
 			&arena,
-			Vec::new(),
+			&mut output,
 			None,
 			&mut masks,
 			&mut paints,
@@ -343,24 +347,7 @@ fn merge_mixed_frame(bencher: Bencher, count: usize) {
 			None,
 			None,
 		);
-		report_primitives("mixed", count, &arena, output.primitives.len(), output.steps.len());
-		output.primitives
-	};
-	bencher.bench_local(|| {
-		arena.reset();
-		let output = black_box(build_ui_primitives(
-			black_box(&data),
-			viewport(),
-			&arena,
-			std::mem::take(&mut storage),
-			None,
-			&mut masks,
-			&mut paints,
-			Some(&text),
-			None,
-			None,
-		));
-		storage = output.primitives;
+		black_box(&output);
 	});
 }
 
@@ -373,8 +360,8 @@ struct CpuFrame {
 	system: TextSystem,
 	glyphs: UiGlyphCurves,
 	arena: bumpalo::Bump,
-	/// Retained across rebuilds like the render pass's primitive storage.
-	primitives: Vec<UiPrimitive>,
+	/// Retained across rebuilds like the render pass's built geometry storage.
+	built: UiBuilt,
 	staging: Vec<u8>,
 }
 
@@ -395,11 +382,11 @@ impl CpuFrame {
 			&self.arena,
 			None,
 		);
-		let output = build_ui_primitives(
+		build_ui_primitives(
 			&self.data,
 			viewport(),
 			&self.arena,
-			std::mem::take(&mut self.primitives),
+			&mut self.built,
 			Some(&mut self.caches),
 			&mut self.masks,
 			&mut self.paints,
@@ -407,12 +394,11 @@ impl CpuFrame {
 			None,
 			None,
 		);
-		assert!(!output.truncated && output.dropped_glyphs == 0);
-		self.staging.extend_from_slice(bytemuck::cast_slice(&output.primitives));
+		assert!(!self.built.truncated && self.built.dropped_glyphs == 0);
+		self.staging.extend_from_slice(bytemuck::cast_slice(&self.built.primitives));
 		self.staging.extend_from_slice(bytemuck::cast_slice(self.masks.entries()));
 		self.staging.extend_from_slice(bytemuck::cast_slice(self.paints.entries()));
-		black_box((&self.staging, &output.steps));
-		self.primitives = output.primitives;
+		black_box((&self.staging, &self.built.steps));
 	}
 }
 
@@ -428,7 +414,7 @@ fn changed_mixed_frame(bencher: Bencher, count: usize) {
 		system: TextSystem::new(),
 		glyphs: UiGlyphCurves::new(UI_SLUG_CURVE_CAPACITY, UI_SLUG_BAND_CAPACITY),
 		arena: bumpalo::Bump::new(),
-		primitives: Vec::new(),
+		built: UiBuilt::default(),
 		staging: Vec::new(),
 	};
 	for render in &renders {

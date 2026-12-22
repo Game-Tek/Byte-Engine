@@ -150,6 +150,8 @@ pub(crate) enum Kind {
 	Waypoint(usize),
 	/// Places a waypoint where the camera stands, looking where it looks.
 	SaveWaypoint,
+	/// Places a camera where the camera stands, looking where it looks.
+	SaveCamera,
 	/// Selects this entity of the scene and turns the camera's view onto it.
 	Entity(Handle),
 }
@@ -177,7 +179,7 @@ impl Kind {
 			Self::BrowseGym => BROWSE_GYMS,
 			Self::Gym => OPEN_GYM,
 			Self::Waypoint(_) => GO_TO_WAYPOINT,
-			Self::SaveWaypoint => SAVE_WAYPOINT,
+			Self::SaveWaypoint | Self::SaveCamera => SAVE_WAYPOINT,
 			Self::Entity(_) => FIND_ENTITY,
 		}
 	}
@@ -189,7 +191,7 @@ impl Kind {
 
 	/// Whether choosing the entry acts in the scene, which then has to show, so the main screen closes.
 	pub(crate) fn shows_scene(self) -> bool {
-		self.places() || matches!(self, Self::Gym | Self::Waypoint(_) | Self::SaveWaypoint | Self::Entity(_))
+		self.places() || matches!(self, Self::Gym | Self::Waypoint(_) | Self::SaveWaypoint | Self::SaveCamera | Self::Entity(_))
 	}
 }
 
@@ -253,6 +255,7 @@ impl Entry {
 			| Kind::BrowseGym
 			| Kind::Waypoint(_)
 			| Kind::SaveWaypoint
+			| Kind::SaveCamera
 			| Kind::Entity(_) => &self.label,
 		}
 	}

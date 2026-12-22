@@ -95,7 +95,7 @@ async fn gym_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shel
 	loop {
 		// An off button takes the click, so it doesn't pick behind it, but places nothing.
 		select! {
-			_ = place.clicked() => ctx.with(|shell: &mut Shell| shell.place_gym = true).await,
+			_ = place.clicked() => ctx.with(|shell: &mut Shell| shell.queue(super::ShellAction::PlaceGym)).await,
 			_ = state.next() => {},
 		}
 		// Another branch can win before the first read resolves; the next pass shows the state then.

@@ -819,43 +819,17 @@ impl<'p> Generator<'p> {
 		outputs: &[&besl::NodeId],
 		uses_render_target_array_index: bool,
 	) {
-		let formatting = ShaderFormatting::new(self.minified);
-		self.emit_named_struct_start(string, "VertexOutput");
-		formatting.push_indentation(string, 1);
-		// Raster positions are invariant, see `-fpreserve-invariance`.
-		string.push_str("float4 position [[position, invariant]]");
-		formatting.push_statement_end(string);
-		self.emit_mesh_output_fields(string, outputs, true);
-		self.emit_struct_declaration_end(string);
-
-		self.emit_named_struct_start(string, "PrimitiveOutput");
-		if uses_render_target_array_index {
-			formatting.push_indentation(string, 1);
-			string.push_str("uint render_target_array_index [[render_target_array_index]]");
-			formatting.push_statement_end(string);
-		}
-		self.emit_mesh_output_fields(string, outputs, false);
-		self.emit_struct_declaration_end(string);
-	}
-
-	/// Emits the mesh output arrays of one rate as user attributes of their native vertex or primitive struct.
-	fn emit_mesh_output_fields(&self, string: &mut String, outputs: &[&besl::NodeId], vertex_rate: bool) {
-		let program = self.program;
-		for output in outputs {
-			let output = &program[*output];
-			let besl::Nodes::Output {
-				name,
-				location,
-				format,
-				count: Some(_),
-				per_vertex,
-			} = output.node()
-			else {
-				continue;
-			};
-			if *per_vertex == vertex_rate {
-				self.emit_user_attribute(string, Self::mesh_output_field_name(program.text(*name)), format, *location);
-			}
-		}
+		super::super::emit_mesh_output_structs(
+			self,
+			string,
+			outputs.iter().copied(),
+			// Raster positions are invariant, see `-fpreserve-invariance`.
+			"float4 position [[position, invariant]]",
+			uses_render_target_array_index
+				.then_some("uint render_target_array_index [[render_target_array_index]]"),
+			|string, name, format, location| {
+				self.emit_user_attribute(string, Self::mesh_output_field_name(name), format, location);
+			},
+		);
 	}
 }

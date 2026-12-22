@@ -1,29 +1,12 @@
-//! The parts of the GJK algorithm, which finds how far apart two convex shapes are, or that they overlap.
-//!
-//! GJK works on the Minkowski difference of the two shapes: every point of shape A minus every point of shape B,
-//! which is the Minkowski sum of shape A and the mirror image of shape B. The shapes overlap exactly when the
-//! difference holds the origin, and otherwise its point closest to the origin is as far from the origin as the shapes
-//! are from each other. The difference is never built. [`minkowski_support`] finds its furthest point along one
-//! direction from the furthest point of each shape, and GJK closes in on the origin with a few of those.
-//!
-//! Call [`shapes_overlap`] to test two shapes, [`shapes_contact`] to also find where and how deep they overlap, or
-//! [`shapes_closest_points`] to find how far apart they are. All three run one search, and each takes from it what
-//! it needs. [`rounded_shapes_contact`] is for shapes that are a simpler shape made thicker all around, as a ball
-//! and a capsule are. [`rounded_shape_ray_cast`] finds where a ray meets such a shape.
+//! GJK convex distance, overlap, contact, and ray-cast queries over implicit Minkowski differences via [`minkowski_support`].
+//! Entry points: [`shapes_overlap`], [`shapes_contact`], [`shapes_closest_points`], [`rounded_shapes_contact`], [`rounded_shape_ray_cast`].
 
 use math::{Point, Ray, UnitVector, Vector, collision::Intersection};
 
 use super::epa::{self, ContactScratch};
 use super::minkowski::{MinkowskiPoint, Nearest, minkowski_support, nearest_on_simplex};
 
-/// Returns whether shape A and shape B overlap, for any two convex shapes.
-///
-/// `support_a` and `support_b` each return the point of their shape that is furthest along the direction they are
-/// given, as [`crate::simulation::physics::ConvexHull::support_point`] does for a hull. Both have to answer in one space, so for
-/// two bodies they have to place each shape where its body is.
-///
-/// Shapes that only touch, or that are less than a ten-thousandth of a unit apart or into each other, may be
-/// reported either way.
+/// Returns whether two convex shapes overlap (both supports must be in the same space; ~1e-4 grazing tolerance).
 pub fn shapes_overlap<Space>(
 	support_a: impl Fn(Vector<Space>) -> Point<Space>,
 	support_b: impl Fn(Vector<Space>) -> Point<Space>,
@@ -36,10 +19,7 @@ pub fn shapes_overlap<Space>(
 	.holds_origin
 }
 
-/// Returns whether two rounded convex shapes overlap, where each shape is every point within its radius of a core
-/// shape.
-///
-/// Uses only GJK without EPA, so it never allocates and works for any combination of core shapes and radii.
+/// Returns whether two Minkowski-inflated convex shapes overlap using GJK only (allocation-free, no EPA).
 pub fn rounded_shapes_overlap<Space>(
 	support_a: impl Fn(Vector<Space>) -> Point<Space>,
 	radius_a: f32,
@@ -53,20 +33,8 @@ pub fn rounded_shapes_overlap<Space>(
 	search.holds_origin || search.nearest.distance_squared <= reach * reach
 }
 
-/// Returns the contact between shape A and shape B when they overlap, for any two convex shapes.
-///
-/// The contact's normal is the direction in which shape B has the shortest way out of shape A, its depth is how far
-/// that is, and its points are where each shape reaches furthest into the other.
-///
-/// `support_a` and `support_b` each return the point of their shape that is furthest along the direction they are
-/// given, as [`crate::simulation::physics::ConvexHull::support_point`] does for a hull. Both have to answer in one space, so for
-/// two bodies they have to place each shape where its body is.
-///
-/// `scratch` is working storage. Pass the same one each time to find contact after contact without allocating.
-///
-/// Returns `None` when the shapes are apart. Shapes less than a ten-thousandth of a unit apart may get a contact
-/// without depth. Also returns `None` when the shapes overlap but have no volume between them, as two points or two
-/// segments on one line have not, because nothing then says which way is out.
+/// Returns contact normal (A→B), depth, and deepest points for overlapping convex shapes, reusing `scratch`.
+/// Returns `None` if separated or overlapping with zero volume (no well-defined exit direction).
 pub fn shapes_contact<Space>(
 	support_a: impl Fn(Vector<Space>) -> Point<Space>,
 	support_b: impl Fn(Vector<Space>) -> Point<Space>,
@@ -75,36 +43,8 @@ pub fn shapes_contact<Space>(
 	rounded_shapes_contact(support_a, 0.0, support_b, 0.0, None, None, 0.0, scratch)
 }
 
-/// Returns the contact between shape A and shape B when they overlap, where each shape is every point within its
-/// radius of a core shape. A ball is a point with a radius, and a capsule is a segment with one.
-///
-/// This finds a round shape's contact from its core, which has few corners, so the contact is as exact as that of
-/// two shapes with flat sides and takes as little work. Passing the round shape's own furthest points to
-/// [`shapes_contact`] takes more, because flat faces follow a round surface only roughly.
-///
-/// `support_a` and `support_b` each return the point of their core shape that is furthest along the direction they
-/// are given, as [`crate::simulation::physics::ConvexHull::support_point`] does for a hull. Both have to answer in one space, so
-/// for two bodies they have to place each shape where its body is. A radius of zero leaves a shape as its core.
-///
-/// `toward_b` is a direction that leads from shape A toward shape B, such as from the middle of one to the middle
-/// of the other. The search starts along it, and when the shapes are apart along it, which most shapes that are
-/// apart are, that is all the search takes. Any direction leads to the same contact. Pass `None` when there is
-/// none at hand.
-///
-/// `extent` is a bound on how far apart a point of one core and a point of the other can be along any one
-/// coordinate axis, which the boxes around the two shapes give. It may be several times too large, and must not be
-/// too small. Pass `None` when there is none at hand: the cores are then asked for six more of their furthest
-/// points when they overlap.
-///
-/// `within` is how far apart the shapes may be and still get a contact. Such a contact has a negative depth, which
-/// is the gap between the shapes, a normal that leads from shape A to shape B across the gap, and the points of the
-/// two shapes that are nearest each other. Pass zero to get contacts only for shapes that touch. Pass infinity to
-/// learn how far apart any two shapes are and in which direction, as moving a fast body up to another one needs.
-///
-/// `scratch` is working storage. Pass the same one each time to find contact after contact without allocating.
-///
-/// Returns `None` when the shapes are more than `within` apart, or when their cores overlap but have no volume
-/// between them, as two points at one place have not, because nothing then says which way is out.
+/// Returns contact (or negative-depth gap within `within`) between two rounded convex cores, avoiding curved-surface EPA faceting.
+/// `toward_b` warm-starts separation; `extent` bounds core axis span to skip 6 support probes; `scratch` avoids allocations.
 pub fn rounded_shapes_contact<Space>(
 	support_a: impl Fn(Vector<Space>) -> Point<Space>,
 	radius_a: f32,
@@ -123,13 +63,11 @@ pub fn rounded_shapes_contact<Space>(
 	let search = close_in(support, furthest, toward_b.unwrap_or_else(any_direction));
 
 	let (normal, depth, on_a, on_b) = if search.holds_origin {
-		// The cores overlap. The difference's surface is explored to find how far inside it the origin is, starting
-		// from the points that GJK ended with. The shapes are deeper in each other than their cores by their radii.
+		// Cores overlap: run EPA on the core difference and add both radii to penetration depth.
 		let cores = epa::penetration(support, &search.simplex[..search.count], extent, scratch)?;
 		(cores.normal(), cores.depth() + reach, cores.point_on_a(), cores.point_on_b())
 	} else {
-		// The cores are apart, and the shapes overlap when that is by less than their radii. Their surfaces are
-		// nearest each other along the line between the cores' closest points.
+		// Cores are separated: shapes overlap/are within reach along the closest-points line.
 		if search.nearest.distance_squared > furthest * furthest {
 			return None;
 		}
@@ -145,16 +83,7 @@ pub fn rounded_shapes_contact<Space>(
 	))
 }
 
-/// Returns the point of shape A and the point of shape B that are closest to each other, in that sequence, for any
-/// two convex shapes that are apart. The distance between the two points is the gap between the shapes.
-///
-/// `support_a` and `support_b` each return the point of their shape that is furthest along the direction they are
-/// given, as [`crate::simulation::physics::ConvexHull::support_point`] does for a hull. Both have to answer in one space, so for
-/// two bodies they have to place each shape where its body is.
-///
-/// Returns `None` when the shapes overlap, touch, or are less than a ten-thousandth of a unit apart. Use
-/// [`shapes_contact`] for those. Where the shapes face each other with flat sides or parallel edges, many pairs of
-/// points are equally close, and one of them is returned.
+/// Returns closest points `(on_a, on_b)` for separated convex shapes, or `None` if overlapping/touching (~1e-4; use [`shapes_contact`]).
 pub fn shapes_closest_points<Space>(
 	support_a: impl Fn(Vector<Space>) -> Point<Space>,
 	support_b: impl Fn(Vector<Space>) -> Point<Space>,
@@ -167,37 +96,16 @@ pub fn shapes_closest_points<Space>(
 	(!search.holds_origin).then(|| search.points())
 }
 
-/// Returns how far along `ray` the ray first meets a shape that is every point within `radius` of a convex core
-/// shape, and the shape's outward normal there, when that is no further than `max_distance` along it.
-///
-/// This is how a ray or segment query tests one shape, after the boxes around shapes have ruled out the ones the
-/// ray does not come near. For a segment, start the ray at one end, point it at the other, and pass the segment's
-/// length as `max_distance`. Pass infinity for a ray without an end.
-///
-/// `support` returns the point of the core that is furthest along the direction it is given, as
-/// [`crate::simulation::physics::ConvexHull::support_point`] does for a hull. It has to answer in the ray's space. A ball is a
-/// point with a radius, and a capsule is a segment with one. A radius of zero leaves the shape as its core.
-///
-/// A ray that starts inside the shape or on its surface meets it at a distance of zero, with a normal that leads
-/// back along the ray, since it does not enter the shape anywhere.
-///
-/// The distance is short of where the ray meets the shape by about a ten-thousandth of a unit at most, so the
-/// point it gives is never inside the shape.
-///
-/// Returns `None` when the ray passes the shape or ends before it. A ray that only grazes the shape may be reported
-/// either way.
+/// Casts `ray` up to `max_distance` against a convex core inflated by `radius`, returning `(distance, outward_normal)`.
+/// Origins inside/on the surface return `(0.0, -ray.direction())`; hit distance stays up to ~1e-4 short of the surface.
 pub fn rounded_shape_ray_cast<Space>(
 	support: impl Fn(Vector<Space>) -> Point<Space>,
 	radius: f32,
 	ray: &Ray<Space>,
 	max_distance: f32,
 ) -> Option<(f32, UnitVector<Space>)> {
-	// This is the ray cast of Gino van den Bergen's "Ray Casting against General Convex Objects with Application to
-	// Continuous Collision Detection". A point moves along the ray, and GJK closes in on the core's point nearest
-	// it. The core's furthest point toward the moving point puts a plane across the way to it, and the shape is
-	// behind that plane moved out by the radius. While the moving point is beyond that plane, it can move up to it
-	// without entering the shape. The simplex is of differences between the moving point and points of the core,
-	// which are taken again whenever the point moves.
+	// Van den Bergen GJK ray cast: advance `at` along `ray` to each separating support plane (offset by `radius`),
+	// rebuilding simplex differences whenever `at` moves.
 	let direction = ray.direction();
 	let from_core = MinkowskiPoint::between;
 	let mut distance = 0.0;
@@ -205,15 +113,11 @@ pub fn rounded_shape_ray_cast<Space>(
 	let mut simplex = [from_core(at, support(any_direction())); 4];
 	let mut count = 1;
 	let mut nearest = nearest_on_simplex(&simplex[..count]);
-	// The direction of the last plane the point moved up to. Where a flat side stops the ray, it is the side's
-	// normal.
+	// Last separating plane normal (gives the hit normal for flat faces).
 	let mut facing = None;
 
 	for _ in 0..STEP_LIMIT {
-		// The simplex is part of the core, so the core is no further from the point than the simplex is. The ray has
-		// met the shape once what is left between them is less than a ten-thousandth of a unit along the ray. A ray
-		// that slants across the shape's surface covers more than the gap before it meets it, by one over how
-		// directly it heads in, which `nearest.point` gives scaled by the gap.
+		// Stop once remaining distance along the ray (accounting for slant) is within RAY_REACH.
 		let gap = nearest.distance_squared.sqrt();
 		let heading_in = nearest.point.dot(direction.into_vector()).abs();
 		if (gap - radius) * gap <= RAY_REACH * heading_in || count == 4 {
@@ -225,8 +129,7 @@ pub fn rounded_shape_ray_cast<Space>(
 		let beyond = nearest.point.dot(at - on_core) - radius * gap;
 		let moves = beyond > 0.0;
 		if moves {
-			// The point is beyond the plane. A ray that does not lead toward the plane never reaches the shape behind
-			// it.
+			// Point is beyond the plane; a ray not heading toward it can never hit.
 			let approach = -nearest.point.dot(direction.into_vector());
 			if approach.is_nan() || approach <= 0.0 {
 				return None;
@@ -248,8 +151,7 @@ pub fn rounded_shape_ray_cast<Space>(
 			simplex[count] = point;
 		}
 		let next = nearest_on_simplex(&simplex[..count + usize::from(added)]);
-		// When the point stays where it is and the simplex does not get nearer to it, GJK has found the core's point
-		// nearest it, as far as rounding lets it.
+		// No ray advance and no simplex improvement means GJK converged to the nearest core point.
 		if !moves && (!added || next.weights[count] == 0.0) {
 			break;
 		}
@@ -257,17 +159,14 @@ pub fn rounded_shape_ray_cast<Space>(
 		count = keep_weighted(&mut simplex, &mut nearest.weights);
 	}
 
-	// The search ran out of steps or rounding stopped it short of the shape, which only happens to rays that graze
-	// it. A ray whose point came within a ten-thousandth of a unit of the shape meets it there.
+	// Accept grazing hits only if the converged point is within RAY_REACH of the surface.
 	if nearest.distance_squared.sqrt() > radius + RAY_REACH {
 		return None;
 	}
 	let Some(facing) = facing else {
 		return Some((0.0, -direction));
 	};
-	// Where the shape is round, its normal leads from the core's nearest point to where the ray meets it. Where it is
-	// flat, the core is the shape and that point is where the ray meets it, so the plane that stopped the ray gives
-	// the normal.
+	// Rounded shapes use core-to-hit direction; flat shapes use the last separating plane normal.
 	let normal = if radius > 0.0 {
 		nearest.point.normalized()
 	} else {
@@ -276,8 +175,7 @@ pub fn rounded_shape_ray_cast<Space>(
 	Some((distance, normal.or_else(|_| facing.normalized()).ok()?))
 }
 
-/// The `Search` struct holds what GJK ends with, so that the test for overlap, the contact, and the closest points
-/// all come from one search.
+/// Final GJK simplex state shared by overlap, contact, and closest-point queries.
 struct Search<Space> {
 	/// The points of the Minkowski difference that the search ended on. Only the first `count` mean anything.
 	simplex: [MinkowskiPoint<Space>; 4],
@@ -289,10 +187,7 @@ struct Search<Space> {
 }
 
 impl<Space> Search<Space> {
-	/// Returns the point of shape A and the point of shape B that the simplex's nearest point is the offset between.
-	///
-	/// A point of the difference is a point of shape A minus one of shape B. So the nearest point's share of each
-	/// point of the simplex, taken of the points on each shape that they came from, gives the two points.
+	/// Reconstructs closest points on A and B using the simplex's barycentric weights.
 	fn points(&self) -> (Point<Space>, Point<Space>) {
 		let on_shape = |point_on: fn(&MinkowskiPoint<Space>) -> Point<Space>| {
 			(0..self.count).fold(Point::origin(), |sum, index| {
@@ -306,31 +201,16 @@ impl<Space> Search<Space> {
 /// How near the origin a simplex's nearest point has to be to count as the origin.
 const ORIGIN_REACH: f32 = 0.0001;
 
-/// How much further along the way to the origin a new point has to be than the simplex is, as a share of the
-/// distances involved, for the search to go on. Less than this is rounding.
+/// Relative progress threshold below which a new support point is treated as rounding noise.
 const FURTHER_REACH: f32 = 1e-6;
 
 /// How near a ray's point has to come to a shape, along the ray, to count as meeting it.
 const RAY_REACH: f32 = 0.0001;
 
-/// How many points the search asks for at most. Shapes with flat sides need under ten, and balls needed up to 35. A
-/// search that is cut off here ends with the nearest simplex found so far.
+/// Max GJK iterations (flat hulls need <10, curved shapes up to ~35).
 const STEP_LIMIT: usize = 64;
 
-/// Moves a simplex of points of the Minkowski difference toward the origin, with points from `support`, until it
-/// holds the origin or the difference has no point nearer the origin than the simplex has.
-///
-/// The simplex is made of points of the difference, so it is inside the difference. When it holds the origin, the
-/// shapes overlap. When it cannot get nearer, its nearest point is the difference's nearest, which is the offset
-/// between the closest points of the two shapes.
-///
-/// The search also ends as soon as the shapes are known to be more than `reach` apart, which is sooner than the
-/// nearest point is known. The simplex is then further than `reach` from the origin too. Pass zero to only learn
-/// whether the shapes overlap, and infinity to always get the nearest point.
-///
-/// `first` is the direction the search starts along. Any direction will do. One that leads from the first shape
-/// toward the second starts the simplex where the difference is nearest the origin, and for most shapes that are
-/// apart already shows that they are.
+/// Iterates a Minkowski-difference simplex toward the origin from direction `first`, stopping early if separated by more than `reach`.
 fn close_in<Space>(
 	support: impl Fn(Vector<Space>) -> MinkowskiPoint<Space>,
 	reach: f32,
@@ -341,9 +221,7 @@ fn close_in<Space>(
 	let mut simplex = [start; 4];
 	let mut count = 1;
 	let mut nearest = nearest_on_simplex(&simplex[..count]);
-	// The difference reaches no further along the first direction than its first point. When that is short of the
-	// origin by more than `reach`, the shapes are that far apart, as in the search below. A first point that counts
-	// as the origin is left to the search, which ends on it.
+	// Early-out if the very first support plane already separates the shapes by more than `reach`.
 	let along = first.dot(start.difference());
 	let at_origin = nearest.distance_squared < ORIGIN_REACH * ORIGIN_REACH;
 	if !at_origin && along < 0.0 && along * along > reach * reach * first.length_squared() {
@@ -367,21 +245,13 @@ fn close_in<Space>(
 		if has_point(&simplex[..count], &point) {
 			break;
 		}
-		// Even the furthest point that way is short of the origin, so the whole difference is, by that point's
-		// distance along the way. The direction is as long as the simplex is far from the origin.
+		// Early-out if the furthest support toward the origin still leaves a gap > `reach`.
 		let along = direction.dot(point.difference());
 		if along < 0.0 && along * along > reach * reach * nearest.distance_squared {
 			break;
 		}
-		// No point of the difference is further along the way to the origin than the new one. When it is no further
-		// along than the simplex is, the simplex's nearest point is the difference's.
-		//
-		// This is told from how far along the new point is, and not from whether it brings the simplex nearer the
-		// origin. Sliding the nearest point sideways along a flat side or an edge of the difference changes its
-		// distance from the origin by too little for rounding to show, long before it is under the origin.
-		//
-		// The simplex's points are rounded in proportion to how far from the origin they are, and so is the nearest
-		// point made of them. Further along by less than a share of those distances is not further along at all.
+		// Test progress along the support direction rather than distance shrinkage (sliding on flat faces hides distance deltas),
+		// scaled by point magnitudes to absorb floating-point rounding.
 		if along + nearest.distance_squared <= FURTHER_REACH * (nearest.distance_squared + point.difference().length_squared())
 		{
 			break;
@@ -389,8 +259,7 @@ fn close_in<Space>(
 
 		simplex[count] = point;
 		let next = nearest_on_simplex(&simplex[..count + 1]);
-		// A new point that is further along has a share in the new nearest point. When rounding leaves it none, the
-		// simplex stays as it was, and would stay so for every point after this one.
+		// Zero weight means rounding prevented the new point from improving the simplex; stop to avoid cycling.
 		if next.weights[count] == 0.0 {
 			break;
 		}
@@ -407,8 +276,7 @@ fn close_in<Space>(
 	}
 }
 
-/// Moves the points of `simplex` that have a weight, and their `weights`, to the front, in their sequence, and
-/// returns how many they are. The points and weights after them are left over and mean nothing.
+/// Compacts non-zero-weighted simplex vertices and weights to the front, returning the kept count.
 fn keep_weighted<Space>(simplex: &mut [MinkowskiPoint<Space>; 4], weights: &mut [f32; 4]) -> usize {
 	let mut kept = 0;
 	for index in 0..4 {
@@ -429,11 +297,7 @@ fn any_direction<Space>() -> Vector<Space> {
 /// How near each other two points of a Minkowski difference have to be to count as the same point.
 const SAME_POINT: f32 = 1e-6;
 
-/// Returns whether `simplex` already holds `point`: a point of the Minkowski difference at the same place, to within
-/// a millionth of a unit, whichever points of the shapes it came from.
-///
-/// When [`minkowski_support`] returns a point that the simplex already holds, the difference reaches no further
-/// toward the origin than the simplex does, so GJK has found the nearest point and stops.
+/// Returns whether `simplex` already contains `point` within [`SAME_POINT`], indicating GJK cannot advance further.
 fn has_point<Space>(simplex: &[MinkowskiPoint<Space>], point: &MinkowskiPoint<Space>) -> bool {
 	simplex
 		.iter()

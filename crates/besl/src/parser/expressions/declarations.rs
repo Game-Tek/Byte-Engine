@@ -88,6 +88,26 @@ fn parse_property_block<'i, 'a: 'i>(
 	Ok(iterator)
 }
 
+/// Reports whether a descriptor of `resource_type` may declare a `<format>` argument.
+pub(crate) fn descriptor_accepts_format(resource_type: &str) -> bool {
+	matches!(
+		resource_type,
+		"StorageImage" | "StorageImageArray" | "StorageImage3D" | "Texture2D" | "Texture3D" | "InputAttachment"
+	)
+}
+
+/// Stores `value` into `slot` if it is unset, or returns a duplicate-property syntax error.
+fn set_once<T>(slot: &mut Option<T>, value: T, key: &str, name: &str) -> Result<(), ParsingFailReasons> {
+	if slot.replace(value).is_some() {
+		return Err(ParsingFailReasons::BadSyntax {
+			message: format!(
+				"Duplicate `{key}` property in descriptor {name}. The most likely cause is that the property was declared twice."
+			),
+		});
+	}
+	Ok(())
+}
+
 /// Parses a named resource descriptor and preserves its source type name for semantic resolution.
 // Descriptor grammar validation is one ordered parse transaction because every key must be unique.
 #[allow(clippy::too_many_lines)]
@@ -120,22 +140,6 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Feat
 	let mut attachment = None;
 
 	let iterator = parse_property_block(iterator, "descriptor", name, |key, iterator| {
-		let repeated = match key {
-			"type" => descriptor_type.is_some(),
-			"binding" => slot.is_some(),
-			"access" => access.is_some(),
-			"memory" => memory_class.is_some(),
-			"count" => count.is_some(),
-			"sampler" => sampler.is_some(),
-			"attachment" => attachment.is_some(),
-			_ => false,
-		};
-		if repeated {
-			return Err(syntax_error(format!(
-				"Duplicate `{key}` property in descriptor {name}. The most likely cause is that the property was declared twice."
-			)));
-		}
-
 		match key {
 			"type" => {
 				let resource_type = iterator.next_path().map_err(|_| {
@@ -167,10 +171,7 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Feat
 						))
 					})?;
 					// Which formats a texture takes is the lexer's to check; see `resolve_descriptor_type`.
-					if !matches!(
-						resource_type,
-						"StorageImage" | "StorageImageArray" | "StorageImage3D" | "Texture2D" | "Texture3D" | "InputAttachment"
-					) {
+					if !descriptor_accepts_format(resource_type) {
 						return Err(syntax_error(format!(
 							"Resource type {resource_type} cannot declare format `{format}` in descriptor {name}. The most likely cause is that a texel format was attached to a resource that isn't a StorageImage, StorageImageArray, StorageImage3D, Texture2D, Texture3D, or InputAttachment. Remove the format."
 						)));
@@ -179,16 +180,16 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Feat
 				} else {
 					None
 				};
-				descriptor_type = Some((resource_type, runtime_array, format));
+				set_once(&mut descriptor_type, (resource_type, runtime_array, format), key, name)?;
 			}
-			"binding" => slot = Some(next_u32(iterator, "binding", "binding")?),
+			"binding" => set_once(&mut slot, next_u32(iterator, "binding", "binding")?, key, name)?,
 			"access" => {
 				let value = iterator.next().ok_or_else(|| {
 					syntax_error(format!(
 						"Expected an access mode in descriptor {name}. The most likely cause is that the `access` property is empty."
 					))
 				})?;
-				access = Some(match *value {
+				let mode = match *value {
 					"read" => (true, false),
 					"write" => (false, true),
 					"read_write" => (true, true),
@@ -197,7 +198,8 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Feat
 							"Invalid access mode `{value}` in descriptor {name}. The most likely cause is that the access is not read, write, or read_write."
 						)));
 					}
-				});
+				};
+				set_once(&mut access, mode, key, name)?;
 			}
 			"memory" => {
 				let value = iterator.next().ok_or_else(|| {
@@ -205,7 +207,7 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Feat
 						"Expected a memory class in descriptor {name}. The most likely cause is that the `memory` property is empty."
 					))
 				})?;
-				memory_class = Some(match *value {
+				let class = match *value {
 					"constant" => BufferMemoryClass::Constant,
 					"device" => BufferMemoryClass::Device,
 					_ => {
@@ -213,26 +215,29 @@ pub(crate) fn parse_descriptor<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> Feat
 							"Invalid memory class `{value}` in descriptor {name}. The most likely cause is that the memory is not constant or device."
 						)));
 					}
-				});
+				};
+				set_once(&mut memory_class, class, key, name)?;
 			}
 			"count" => {
 				let value = next_u32(iterator, "resource count", "count")?;
-				count = Some(NonZeroU32::new(value).ok_or_else(|| {
+				let value = NonZeroU32::new(value).ok_or_else(|| {
 					syntax_error(format!(
 						"Invalid resource count in descriptor {name}. The most likely cause is that the resource array was declared with zero elements."
 					))
-				})?);
+				})?;
+				set_once(&mut count, value, key, name)?;
 			}
 			"sampler" => {
-				sampler = Some(iterator.next_identifier().map_err(|_| {
+				let value = iterator.next_identifier().map_err(|_| {
 					syntax_error(format!(
 						"Expected a sampler name in descriptor {name}. The most likely cause is that the `sampler` property is empty or names a sampler inline instead of declaring it."
 					))
-				})?);
+				})?;
+				set_once(&mut sampler, value, key, name)?;
 			}
 			// Which descriptors take an attachment, and which indices are valid, is the lexer's to check; see
 			// `resolve_descriptor_type`.
-			"attachment" => attachment = Some(next_u32(iterator, "attachment index", "attachment")?),
+			"attachment" => set_once(&mut attachment, next_u32(iterator, "attachment index", "attachment")?, key, name)?,
 			_ => {
 				return Err(syntax_error(format!(
 					"Unknown property `{key}` in descriptor {name}. The most likely cause is that the property name is misspelled."

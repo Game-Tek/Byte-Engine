@@ -296,112 +296,45 @@ impl<'p> Generator<'p> {
 				}
 
 				let index = *slot;
+				let binding_name = program.text(*name);
 
-				match r#type {
-					besl::BindingTypes::Buffer { members } => {
-						self.emit_named_struct_start(string, format_args!("_{name}", name = program.text(*name)));
-						emit_statement_block(string, formatting, members, 1, |string, member| {
-							self.emit_node_string(string, member)
-						});
-						self.emit_struct_declaration_end(string);
+				// Metal reads an input attachment as a fragment's color input, not as a bound resource.
+				if let besl::BindingTypes::InputAttachment { texels, attachment } = r#type {
+					let _ = write!(
+						string,
+						"{} {} [[color({attachment})]];{break_char}",
+						super::bindings::input_attachment_type(texels.is_some()),
+						crate::shader::generator::binding_global(binding_name)
+					);
+					return;
+				}
 
-						let address_space = buffer_address_space(*memory_class, *write);
-						let _ = write!(
-							string,
-							"{address_space} _{name}* {}",
-							Self::identifier(program.text(*name)),
-							name = program.text(*name)
-						);
-						if let Some(count) = count {
-							let _ = write!(string, "[{count}]");
-						}
-						let _ = write!(string, " [[buffer({index})]];{break_char}");
-					}
-					besl::BindingTypes::BufferArray { element, .. } => {
-						string.push_str(buffer_address_space(*memory_class, *write));
-						string.push(' ');
-						Self::emit_buffer_member_type(string, program.name(*element).unwrap());
-						let _ = write!(
-							string,
-							"* {} [[buffer({index})]];{break_char}",
-							Self::identifier(program.text(*name))
-						);
-					}
-					besl::BindingTypes::Image { format, shape } => {
-						let (element_type, access) = storage_image_type(format.as_deref(), *read, *write);
-						// A layered image is one `texture2d_array`, whose `read` and `write` take the layer; a volume is one
-				// `texture3d`, which they address with a `uint3`.
-						let texture = match shape {
-					besl::ImageShape::Flat => "texture2d",
-					besl::ImageShape::Layered => "texture2d_array",
-					besl::ImageShape::Volume => "texture3d",
+				if let besl::BindingTypes::Buffer { members } = r#type {
+					self.emit_named_struct(string, format_args!("_{binding_name}"), members);
+				}
+
+				self.emit_binding_type_and_name(string, binding_name, *read, *write, *memory_class, r#type);
+				let (attribute, supports_count) = match r#type {
+					besl::BindingTypes::Buffer { .. } => ("buffer", true),
+					besl::BindingTypes::BufferArray { .. } | besl::BindingTypes::AccelerationStructure => ("buffer", false),
+					besl::BindingTypes::Image { .. } | besl::BindingTypes::CombinedImageSampler { .. } => ("texture", true),
+					besl::BindingTypes::InputAttachment { .. } => unreachable!(),
 				};
-						let _ = write!(
-							string,
-							"{texture}<{element_type}, {access}> {}",
-							Self::identifier(program.text(*name))
-						);
-						if let Some(count) = count {
-							let _ = write!(string, "[{count}]");
-						}
-						let _ = write!(string, " [[texture({index})]];{break_char}");
-					}
-					besl::BindingTypes::CombinedImageSampler {
-						format,
-						texels,
-						sampler,
-					} => {
-						let texture_type = super::bindings::sampled_texture_type(format, texels.is_some());
-
-						let name = Self::identifier(program.text(*name));
-						let _ = write!(string, "{texture_type} {name}");
-						if let Some(count) = count {
-							let _ = write!(string, "[{count}]");
-						}
-						let _ = write!(string, " [[texture({index})]];{break_char}");
-						// A sampler the shader fixes is a program-scope `constexpr sampler`, not a binding.
-						if sampler.is_none() {
-							let _ = write!(string, "sampler {name}_sampler [[sampler({index})]];{break_char}");
-						}
-					}
-					besl::BindingTypes::AccelerationStructure => {
-						let _ = write!(
-							string,
-							"{ACCELERATION_STRUCTURE_TYPE} {} [[buffer({index})]];{break_char}",
-							Self::identifier(program.text(*name))
-						);
-					}
-					// Metal reads an input attachment as a fragment's color input, not as a bound resource.
-					besl::BindingTypes::InputAttachment { texels, attachment } => {
-						let _ = write!(
-							string,
-							"{} {} [[color({attachment})]];{break_char}",
-							super::bindings::input_attachment_type(texels.is_some()),
-							crate::shader::generator::binding_global(program.text(*name))
-						);
-					}
+				if supports_count && let Some(count) = count {
+					let _ = write!(string, "[{count}]");
+				}
+				let _ = write!(string, " [[{attribute}({index})]];{break_char}");
+				// A sampler the shader fixes is a program-scope `constexpr sampler`, not a binding.
+				if let besl::BindingTypes::CombinedImageSampler { sampler: None, .. } = r#type {
+					let _ = write!(
+						string,
+						"sampler {}_sampler [[sampler({index})]];{break_char}",
+						Self::identifier(binding_name)
+					);
 				}
 			}
 			besl::Nodes::Const { name, r#type, value } => {
-				let r#type = &program[r#type];
-				let type_name = program.text(r#type.get_name().unwrap());
-				string.push_str("constant ");
-				Self::emit_c_declaration(string, program.text(*name), type_name);
-				string.push_str(" = ");
-				// A C array constant initializes from braces, not from its type's constructor call.
-				if let besl::Nodes::Expression(besl::Expressions::FunctionCall {
-					parameters, function, ..
-				}) = program[value].node()
-					&& crate::shader::generator::scalar_array_vector_type(type_name).is_none()
-					&& program.name(*function) == Some(type_name)
-				{
-					string.push('{');
-					self.emit_call_arguments(string, parameters);
-					string.push('}');
-				} else {
-					self.emit_node_string(string, value);
-				}
-				let _ = write!(string, ";{break_char}");
+				self.emit_c_const_node(string, "constant", program.text(*name), r#type, value);
 			}
 			_ => self.emit_common_node(string, this_node),
 		}
@@ -431,28 +364,9 @@ impl<'p> Generator<'p> {
 			// reducing them is exact on every GPU and costs the same single texture instruction. Metal gather has no
 			// explicit-LOD overload, so the other levels use four reads instead, at the level a nearest mip filter
 			// selects.
-			msl_block.push_str(
-			"inline float _besl_downsample_min(texture2d<float> texture, sampler texture_sampler, float2 uv, float lod) {\n\
-			 \tfloat4 samples;\n\
-			 \tif (lod < 0.5) { samples = texture.gather(texture_sampler, uv, int2(0), component::x); }\n\
-			 \telse { uint level = metal::min(uint(lod + 0.5), texture.get_num_mip_levels() - 1); uint2 extent(texture.get_width(level), texture.get_height(level)); int2 base = int2(floor(uv * float2(extent) - 0.5)); uint2 a = uint2(clamp(base, int2(0), int2(extent) - 1)); uint2 b = uint2(clamp(base + int2(1, 0), int2(0), int2(extent) - 1)); uint2 c = uint2(clamp(base + int2(0, 1), int2(0), int2(extent) - 1)); uint2 d = uint2(clamp(base + int2(1), int2(0), int2(extent) - 1)); samples = float4(texture.read(a, level).x, texture.read(b, level).x, texture.read(c, level).x, texture.read(d, level).x); }\n\
-			 \treturn metal::min(metal::min(samples.x, samples.y), metal::min(samples.z, samples.w));\n\
-			 }\n\
-			 inline float _besl_downsample_max(texture2d<float> texture, sampler texture_sampler, float2 uv, float lod) {\n\
-			 \tfloat4 samples;\n\
-			 \tif (lod < 0.5) { samples = texture.gather(texture_sampler, uv, int2(0), component::x); }\n\
-			 \telse { uint level = metal::min(uint(lod + 0.5), texture.get_num_mip_levels() - 1); uint2 extent(texture.get_width(level), texture.get_height(level)); int2 base = int2(floor(uv * float2(extent) - 0.5)); uint2 a = uint2(clamp(base, int2(0), int2(extent) - 1)); uint2 b = uint2(clamp(base + int2(1, 0), int2(0), int2(extent) - 1)); uint2 c = uint2(clamp(base + int2(0, 1), int2(0), int2(extent) - 1)); uint2 d = uint2(clamp(base + int2(1), int2(0), int2(extent) - 1)); samples = float4(texture.read(a, level).x, texture.read(b, level).x, texture.read(c, level).x, texture.read(d, level).x); }\n\
-			 \treturn metal::max(metal::max(samples.x, samples.y), metal::max(samples.z, samples.w));\n\
-			 }\n",
-		);
-			msl_block.push_str(
-			"inline float _besl_downsample_max(texture2d_array<float> texture, sampler texture_sampler, float2 uv, uint layer, float lod) {\n\
-			 \tfloat4 samples;\n\
-			 \tif (lod < 0.5) { samples = texture.gather(texture_sampler, uv, layer, int2(0), component::x); }\n\
-			 \telse { uint level = metal::min(uint(lod + 0.5), texture.get_num_mip_levels() - 1); uint2 extent(texture.get_width(level), texture.get_height(level)); int2 base = int2(floor(uv * float2(extent) - 0.5)); uint2 a = uint2(clamp(base, int2(0), int2(extent) - 1)); uint2 b = uint2(clamp(base + int2(1, 0), int2(0), int2(extent) - 1)); uint2 c = uint2(clamp(base + int2(0, 1), int2(0), int2(extent) - 1)); uint2 d = uint2(clamp(base + int2(1), int2(0), int2(extent) - 1)); samples = float4(texture.read(a, layer, level).x, texture.read(b, layer, level).x, texture.read(c, layer, level).x, texture.read(d, layer, level).x); }\n\
-			 \treturn metal::max(metal::max(samples.x, samples.y), metal::max(samples.z, samples.w));\n\
-			 }\n",
-			);
+			emit_downsample_helper(msl_block, "min", false);
+			emit_downsample_helper(msl_block, "max", false);
+			emit_downsample_helper(msl_block, "max", true);
 		}
 		if !self.packed_mat4x3_members.is_empty() {
 			// MSL has no packed matrix type. Keep native float4x3 values in expressions and
@@ -546,4 +460,20 @@ impl<'p> Generator<'p> {
 
 		msl_block.push_str(ShaderFormatting::new(self.minified).break_str());
 	}
+}
+
+/// Emits one `_besl_downsample_{op}` MSL helper for either `texture2d` or `texture2d_array`.
+fn emit_downsample_helper(string: &mut String, op: &str, layered: bool) {
+	let texture_type = if layered { "texture2d_array<float>" } else { "texture2d<float>" };
+	let layer_param = if layered { "uint layer, " } else { "" };
+	let layer_arg = if layered { "layer, " } else { "" };
+	let _ = write!(
+		string,
+		"inline float _besl_downsample_{op}({texture_type} texture, sampler texture_sampler, float2 uv, {layer_param}float lod) {{\n\
+		 \tfloat4 samples;\n\
+		 \tif (lod < 0.5) {{ samples = texture.gather(texture_sampler, uv, {layer_arg}int2(0), component::x); }}\n\
+		 \telse {{ uint level = metal::min(uint(lod + 0.5), texture.get_num_mip_levels() - 1); uint2 extent(texture.get_width(level), texture.get_height(level)); int2 base = int2(floor(uv * float2(extent) - 0.5)); uint2 a = uint2(clamp(base, int2(0), int2(extent) - 1)); uint2 b = uint2(clamp(base + int2(1, 0), int2(0), int2(extent) - 1)); uint2 c = uint2(clamp(base + int2(0, 1), int2(0), int2(extent) - 1)); uint2 d = uint2(clamp(base + int2(1), int2(0), int2(extent) - 1)); samples = float4(texture.read(a, {layer_arg}level).x, texture.read(b, {layer_arg}level).x, texture.read(c, {layer_arg}level).x, texture.read(d, {layer_arg}level).x); }}\n\
+		 \treturn metal::{op}(metal::{op}(samples.x, samples.y), metal::{op}(samples.z, samples.w));\n\
+		 }}\n"
+	);
 }

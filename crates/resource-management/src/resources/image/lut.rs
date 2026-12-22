@@ -17,7 +17,9 @@ impl LutKind {
 }
 
 /// The `Lut` struct carries the metadata needed to interpret baked LUT sample data.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(
+	Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct Lut {
 	pub kind: LutKind,
 	pub size: u32,

@@ -67,29 +67,33 @@ impl AssetHandler for BESLShaderAssetHandler {
 	}
 }
 
-/// Reads the modules a pixel chain of `steps` needs, each step an ID and the source read from it, and returns the
-/// chain's wrapper source with the modules.
-///
-/// Files beside a step resolve relative to that step's ID and modules from the asset root from the root. Each file is
-/// read through `context`, so it is a bake dependency even when missing. Next, call [`chain_program`].
-pub(crate) async fn load_pixel_chain(
-	context: &BakeContext<'_>,
-	steps: &[(ResourceId<'_>, &str)],
-) -> Result<(String, Vec<besl::LoadedModule>), String> {
-	let failed = |error: besl::CompilationError| format!("Failed to load the pixel chain's BESL modules ({error:?}).");
+/// Where one candidate file from a [`besl::ModuleLoader`] query comes from.
+enum ModuleSource {
+	Inline(String),
+	File(String),
+	Missing,
+}
 
-	let mut loader = besl::ModuleLoader::new(&pixel_chain::declarations(steps.len())).map_err(failed)?;
+/// Runs a [`besl::ModuleLoader`] loop against `context`, resolving each candidate file through `locate`.
+async fn load_modules_with(
+	context: &BakeContext<'_>,
+	entry_source: &str,
+	owner: &str,
+	mut locate: impl FnMut(&str, bool) -> ModuleSource,
+) -> Result<Vec<besl::LoadedModule>, String> {
+	let failed = |error: besl::CompilationError| format!("Failed to load the {owner}'s BESL modules ({error:?}).");
+
+	let mut loader = besl::ModuleLoader::new(entry_source).map_err(failed)?;
 	while let Some(query) = loader.query() {
 		let mut sources = [None, None];
 		for (file, source) in query.files.iter().zip(&mut sources) {
-			let file_id = match pixel_chain::locate(file, query.from_root) {
-				pixel_chain::ChainFile::Step(index) => {
-					*source = steps.get(index).map(|(_, step)| step.to_string());
+			let file_id = match locate(file, query.from_root) {
+				ModuleSource::Inline(text) => {
+					*source = Some(text);
 					continue;
 				}
-				pixel_chain::ChainFile::BesideStep(index, path) => steps[index].0.resolve_relative(path),
-				pixel_chain::ChainFile::Root(path) => path.to_string(),
-				pixel_chain::ChainFile::Missing => continue,
+				ModuleSource::File(id) => id,
+				ModuleSource::Missing => continue,
 			};
 			let bytes = match context.resolve(ResourceId::new(&file_id)).await {
 				Ok(resolved) => resolved,
@@ -105,7 +109,31 @@ pub(crate) async fn load_pixel_chain(
 		}
 		loader.answer(sources).map_err(failed)?;
 	}
-	let modules = loader.into_modules();
+
+	Ok(loader.into_modules())
+}
+
+/// Reads the modules a pixel chain of `steps` needs, each step an ID and the source read from it, and returns the
+/// chain's wrapper source with the modules.
+///
+/// Files beside a step resolve relative to that step's ID and modules from the asset root from the root. Each file is
+/// read through `context`, so it is a bake dependency even when missing. Next, call [`chain_program`].
+pub(crate) async fn load_pixel_chain(
+	context: &BakeContext<'_>,
+	steps: &[(ResourceId<'_>, &str)],
+) -> Result<(String, Vec<besl::LoadedModule>), String> {
+	let declarations = pixel_chain::declarations(steps.len());
+	let modules = load_modules_with(context, &declarations, "pixel chain", |file, from_root| {
+		match pixel_chain::locate(file, from_root) {
+			pixel_chain::ChainFile::Step(index) => steps
+				.get(index)
+				.map_or(ModuleSource::Missing, |(_, step)| ModuleSource::Inline((*step).to_string())),
+			pixel_chain::ChainFile::BesideStep(index, path) => ModuleSource::File(steps[index].0.resolve_relative(path)),
+			pixel_chain::ChainFile::Root(path) => ModuleSource::File(path.to_string()),
+			pixel_chain::ChainFile::Missing => ModuleSource::Missing,
+		}
+	})
+	.await?;
 
 	let sources = steps.iter().map(|(_, source)| *source).collect::<Vec<_>>();
 	let wrapper = pixel_chain::wrapper(&sources, &modules)?;
@@ -165,33 +193,14 @@ pub(crate) async fn read_module_files(
 	id: ResourceId<'_>,
 	source: &str,
 ) -> Result<Vec<besl::LoadedModule>, String> {
-	let failed = |error: besl::CompilationError| format!("Failed to load the shader's BESL modules ({error:?}).");
-
-	let mut loader = besl::ModuleLoader::new(source).map_err(failed)?;
-	while let Some(query) = loader.query() {
-		let mut sources = [None, None];
-		for (file, source) in query.files.iter().zip(&mut sources) {
-			let file_id = if query.from_root {
-				file.clone()
-			} else {
-				id.resolve_relative(file)
-			};
-			let bytes = match context.resolve(ResourceId::new(&file_id)).await {
-				Ok(resolved) => resolved,
-				Err(LoadErrors::OutOfFileHandles) => return Err(module_out_of_file_handles(&file_id)),
-				// The module may live in the other of its two files.
-				Err(_) => continue,
-			};
-			*source = Some(String::from_utf8(bytes.to_vec()).map_err(|_| {
-				format!(
-					"BESL module file '{file_id}' is not UTF-8 text. The most likely cause is a binary file saved with a `.besl` extension. Save the module as UTF-8 BESL source."
-				)
-			})?);
-		}
-		loader.answer(sources).map_err(failed)?;
-	}
-
-	Ok(loader.into_modules())
+	load_modules_with(context, source, "shader", |file, from_root| {
+		ModuleSource::File(if from_root {
+			file.to_string()
+		} else {
+			id.resolve_relative(file)
+		})
+	})
+	.await
 }
 
 /// Reads the stage contract used to compile one standalone BESL source file.
@@ -465,12 +474,13 @@ mod tests {
 		},
 		r#async,
 		resource::{ReadStorageBackend, storage_backend::MemoryStorageBackend},
-		resources::shading::material::{BindingKind, Shader, TextureView},
+		resources::shading::material::{BindingKind, Shader, ShaderInterface, TextureView},
 		shader::generator::{ShaderGenerationSettings, Stages},
 		types::ShaderTypes,
 	};
 
-	/// The `TestStandaloneTransform` struct supplies one reusable helper to standalone shader bake tests.
+	const COMPUTE_BEAD: &str = r#"{ "stage": "Compute", "workgroup": [8, 8, 1] }"#;
+
 	struct TestStandaloneTransform;
 
 	impl ProgramTransform for TestStandaloneTransform {
@@ -479,30 +489,50 @@ mod tests {
 		}
 
 		fn transform<'a>(&self, mut node: besl::parser::Node<'a>, _: &mut dyn FnMut(&str)) -> besl::parser::Node<'a> {
-			let mut helper_scope = besl::parse("shared_value: fn () -> f32 { return 0.5; }")
-				.expect("Failed to parse the standalone transform fixture. The most likely cause is invalid BESL test syntax.");
-
-			let helpers = match helper_scope.node_mut() {
-				besl::parser::Nodes::Scope { children, .. } => std::mem::take(children),
-				_ => unreachable!(
-					"Invalid standalone transform fixture root. The most likely cause is a parser contract regression."
-				),
+			let mut helper_scope = besl::parse("shared_value: fn () -> f32 { return 0.5; }").unwrap();
+			let besl::parser::Nodes::Scope { children, .. } = helper_scope.node_mut() else {
+				unreachable!("parser root must be a Scope");
 			};
-
-			node.add(helpers);
-
+			node.add(std::mem::take(children));
 			node
 		}
+	}
+
+	fn manager_with_files(files: &[(&'static str, &str)]) -> AssetManager {
+		let assets = AssetTestStorageBackend::new();
+		for (path, content) in files {
+			assets.add_file(path, content.as_bytes());
+		}
+		let mut manager = AssetManager::new(assets, MemoryStorageBackend::new());
+		manager.set_shader_compiler(LinkingShaderCompiler);
+		manager.add_asset_handler(BESLShaderAssetHandler);
+		manager
+	}
+
+	fn parse_settings(bead: &str) -> Result<ShaderGenerationSettings, String> {
+		parse_shader_settings(Some(&crate::asset::parse_json(bead).unwrap()))
+	}
+
+	fn reflect_interface(source: &str, name: &str, stage: Stages) -> ShaderInterface {
+		let builtins = besl::Builtins::new();
+		prepare_shader(&builtins, besl::parse(source).unwrap(), name, stage)
+			.expect("fixture should prepare")
+			.1
+	}
+
+	fn failed_to_process(asset: &str) -> Result<(), LoadMessages> {
+		Err(LoadMessages::FailedToBake {
+			asset: asset.to_string(),
+			error: LoadErrors::FailedToProcess,
+		})
 	}
 
 	#[test]
 	fn compiler_errors_link_only_to_relevant_recovery_documentation() {
 		let missing_metal = "Failed to compile MSL shader. The Metal compiler reported an error.\nerror: cannot execute tool 'metal' due to missing Metal Toolchain; use: xcodebuild -downloadComponent MetalToolchain";
-
 		assert_eq!(shader_compilation_docs_path(missing_metal), Some(MACOS_SETUP_DOCS_PATH));
 
 		let message = shader_compilation_error_message("passes/resolve.besl", missing_metal);
-
 		assert!(message.contains("/use/setup/environment#setup-macos"));
 		assert!(!message.contains("/reference/besl"));
 		assert_eq!(
@@ -514,7 +544,7 @@ mod tests {
 			Some(BESL_DOCS_PATH)
 		);
 
-		// Backend source and native compiler errors don't claim to be BESL guidance.
+		// Backend source and native compiler errors should not link to BESL docs.
 		for error in [
 			"Failed to generate MSL shader source. The MSL shader generator returned an error.",
 			"Failed to compile MSL shader. The Metal compiler reported an error.\nstderr:\nshader.metal:7:3: error: unknown identifier",
@@ -527,70 +557,28 @@ mod tests {
 
 	#[test]
 	fn standalone_besl_discovery_requires_an_adjacent_sidecar() {
-		let asset_storage = AssetTestStorageBackend::new();
-
-		let mut asset_manager = AssetManager::new(asset_storage, MemoryStorageBackend::new());
-
-		asset_manager.set_shader_compiler(LinkingShaderCompiler);
-		asset_manager.add_asset_handler(BESLShaderAssetHandler);
-
-		assert!(asset_manager.supports("passes/resolve.besl"));
-		assert!(!asset_manager.should_discover("passes/resolve.besl", false));
-		assert!(asset_manager.should_discover("passes/resolve.besl", true));
+		let manager = manager_with_files(&[]);
+		assert!(manager.supports("passes/resolve.besl"));
+		assert!(!manager.should_discover("passes/resolve.besl", false));
+		assert!(manager.should_discover("passes/resolve.besl", true));
 	}
 
 	#[r#async::test]
 	async fn explicit_bake_without_a_sidecar_still_reaches_the_besl_handler() {
-		let asset_storage = AssetTestStorageBackend::new();
-
-		asset_storage.add_file("passes/no-settings.besl", b"main: fn () -> void {}");
-
-		let resource_storage = MemoryStorageBackend::new();
-
-		let mut asset_manager = AssetManager::new(asset_storage, resource_storage);
-
-		asset_manager.set_shader_compiler(LinkingShaderCompiler);
-		asset_manager.add_asset_handler(BESLShaderAssetHandler);
-
-		let result = asset_manager.bake("passes/no-settings.besl").await;
-
-		assert_eq!(
-			result,
-			Err(LoadMessages::FailedToBake {
-				asset: "passes/no-settings.besl".to_string(),
-				error: LoadErrors::FailedToProcess,
-			})
-		);
+		let manager = manager_with_files(&[("passes/no-settings.besl", "main: fn () -> void {}")]);
+		assert_eq!(manager.bake("passes/no-settings.besl").await, failed_to_process("passes/no-settings.besl"));
 	}
 
 	#[r#async::test]
 	async fn standalone_besl_handler_applies_the_configured_program_transform() {
-		let source = "main: fn () -> void { let value: f32 = shared_value(); value; }";
+		let mut manager = manager_with_files(&[
+			("passes/resolve.besl", "main: fn () -> void { let value: f32 = shared_value(); value; }"),
+			("passes/resolve.besl.bead", COMPUTE_BEAD),
+		]);
+		manager.set_program_transform(TestStandaloneTransform);
 
-		let bead = r#"{ "stage": "Compute", "workgroup": [8, 8, 1] }"#;
-
-		let asset_storage = AssetTestStorageBackend::new();
-
-		asset_storage.add_file("passes/resolve.besl", source.as_bytes());
-
-		asset_storage.add_file("passes/resolve.besl.bead", bead.as_bytes());
-
-		let resource_storage = MemoryStorageBackend::new();
-
-		let mut asset_manager = AssetManager::new(asset_storage, resource_storage);
-
-		asset_manager.set_shader_compiler(LinkingShaderCompiler);
-		asset_manager.set_program_transform(TestStandaloneTransform);
-		asset_manager.add_asset_handler(BESLShaderAssetHandler);
-
-		asset_manager
-			.bake("passes/resolve.besl")
-			.await
-			.expect(
-				"Failed to bake a transformed standalone shader. The most likely cause is that the configured program transform was not applied before compilation.",
-			);
-
-		let baked = asset_manager
+		manager.bake("passes/resolve.besl").await.expect("transformed shader should bake");
+		let baked = manager
 			.memory_storage()
 			.get_resource(crate::ResourceId::new("passes/resolve.besl"))
 			.expect("baked standalone shader should be stored");
@@ -599,115 +587,63 @@ mod tests {
 		assert_eq!(shader.interface.workgroup_size, Some((8, 8, 1)));
 	}
 
-	/// Verifies a shader links the module files it declares, and that its bake depends on both files each module may
-	/// live in, so editing the module or creating its other file makes the shader stale.
+	/// A shader links declared local modules and tracks both candidate paths (`noise.besl` and `noise/mod.besl`).
 	#[r#async::test]
 	async fn standalone_besl_handler_links_module_files_and_depends_on_them() {
 		let source = "results: descriptor<{ type: f32[], binding: 0, access: write }>;\nnoise: mod;\nmain: fn () -> void { results[0] = noise::scaled(1.0); }";
 		let noise = "scaled: fn (value: f32) -> f32 { return value * 2.0; }";
-		let bead = r#"{ "stage": "Compute", "workgroup": [8, 8, 1] }"#;
+		let manager = manager_with_files(&[("passes/resolve.besl", source), ("passes/resolve.besl.bead", COMPUTE_BEAD)]);
 
-		let asset_storage = AssetTestStorageBackend::new();
-		asset_storage.add_file("passes/resolve.besl", source.as_bytes());
-		asset_storage.add_file("passes/resolve.besl.bead", bead.as_bytes());
+		assert_eq!(manager.bake("passes/resolve.besl").await, failed_to_process("passes/resolve.besl"));
 
-		let resource_storage = MemoryStorageBackend::new();
-		let mut asset_manager = AssetManager::new(asset_storage, resource_storage);
-		asset_manager.set_shader_compiler(LinkingShaderCompiler);
-		asset_manager.add_asset_handler(BESLShaderAssetHandler);
+		manager.test_sources().add_file("passes/noise.besl", noise.as_bytes());
+		manager.bake("passes/resolve.besl").await.expect("shader with module should bake");
 
-		let failed = Err(LoadMessages::FailedToBake {
-			asset: "passes/resolve.besl".to_string(),
-			error: LoadErrors::FailedToProcess,
-		});
+		let stored = ReadStorageBackend::read_provenance(manager.memory_storage(), crate::ResourceId::new("passes/resolve.besl"))
+			.unwrap()
+			.expect("baked shader should record provenance");
+		assert!(stale_sources(&stored, manager.test_sources()).await.is_empty());
 
-		// A module with neither file fails the bake.
-		assert_eq!(asset_manager.bake("passes/resolve.besl").await, failed);
-
-		asset_manager.test_sources().add_file("passes/noise.besl", noise.as_bytes());
-		asset_manager
-			.bake("passes/resolve.besl")
-			.await
-			.expect("Failed to bake a shader with a module. The most likely cause is that its module file was not attached.");
-
-		let stored = crate::resource::ReadStorageBackend::read_provenance(
-			asset_manager.memory_storage(),
-			crate::ResourceId::new("passes/resolve.besl"),
-		)
-		.unwrap()
-		.expect("a baked shader should record its provenance");
-		assert!(stale_sources(&stored, asset_manager.test_sources()).await.is_empty());
-
-		asset_manager
+		manager
 			.test_sources()
 			.add_file("passes/noise.besl", b"scaled: fn (value: f32) -> f32 { return value * 3.0; }");
-		assert_eq!(
-			stale_sources(&stored, asset_manager.test_sources()).await,
-			["passes/noise.besl"]
-		);
+		assert_eq!(stale_sources(&stored, manager.test_sources()).await, ["passes/noise.besl"]);
 
-		// Creating the module's other file also makes the shader stale, and the rebake rejects the ambiguous module.
-		asset_manager.test_sources().add_file("passes/noise.besl", noise.as_bytes());
-		asset_manager
-			.test_sources()
-			.add_file("passes/noise/mod.besl", noise.as_bytes());
-		assert_eq!(
-			stale_sources(&stored, asset_manager.test_sources()).await,
-			["passes/noise/mod.besl"]
-		);
-		assert_eq!(asset_manager.bake("passes/resolve.besl").await, failed);
+		// Creating the alternate module path also marks the shader stale and makes rebaking fail as ambiguous.
+		manager.test_sources().add_file("passes/noise.besl", noise.as_bytes());
+		manager.test_sources().add_file("passes/noise/mod.besl", noise.as_bytes());
+		assert_eq!(stale_sources(&stored, manager.test_sources()).await, ["passes/noise/mod.besl"]);
+		assert_eq!(manager.bake("passes/resolve.besl").await, failed_to_process("passes/resolve.besl"));
 	}
 
-	/// Verifies a shader links a module from the asset root through a layer and signature, and that its bake depends on
-	/// every file the module could live in.
+	/// A shader links asset-root modules through a layer/signature and depends on every candidate path prefix.
 	#[r#async::test]
 	async fn standalone_besl_handler_links_modules_from_the_asset_root() {
 		let source = "use ::shared::output::Pass;\nmain: Pass { output.results[0] = 2.0; }";
 		let shared = "Output: layer { results: descriptor<{ type: f32[], binding: 0, access: write }>; }\nPass: fn (input: StageInput, output: Output) -> void;";
-		let bead = r#"{ "stage": "Compute", "workgroup": [8, 8, 1] }"#;
+		let manager = manager_with_files(&[
+			("passes/resolve.besl", source),
+			("passes/resolve.besl.bead", COMPUTE_BEAD),
+			("shared/output.besl", shared),
+		]);
 
-		let asset_storage = AssetTestStorageBackend::new();
-		asset_storage.add_file("passes/resolve.besl", source.as_bytes());
-		asset_storage.add_file("passes/resolve.besl.bead", bead.as_bytes());
-		asset_storage.add_file("shared/output.besl", shared.as_bytes());
+		manager.bake("passes/resolve.besl").await.expect("shader implementing shared signature should bake");
+		let stored = ReadStorageBackend::read_provenance(manager.memory_storage(), crate::ResourceId::new("passes/resolve.besl"))
+			.unwrap()
+			.expect("baked shader should record provenance");
+		assert!(stale_sources(&stored, manager.test_sources()).await.is_empty());
 
-		let resource_storage = MemoryStorageBackend::new();
-		let mut asset_manager = AssetManager::new(asset_storage, resource_storage);
-		asset_manager.set_shader_compiler(LinkingShaderCompiler);
-		asset_manager.add_asset_handler(BESLShaderAssetHandler);
+		manager.test_sources().add_file("shared/output.besl", format!("{shared}\n").as_bytes());
+		assert_eq!(stale_sources(&stored, manager.test_sources()).await, ["shared/output.besl"]);
 
-		asset_manager
-			.bake("passes/resolve.besl")
-			.await
-			.expect("Failed to bake a shader that implements a shared signature. The most likely cause is that its module from the asset root was not attached.");
-
-		let stored = crate::resource::ReadStorageBackend::read_provenance(
-			asset_manager.memory_storage(),
-			crate::ResourceId::new("passes/resolve.besl"),
-		)
-		.unwrap()
-		.expect("a baked shader should record its provenance");
-		assert!(stale_sources(&stored, asset_manager.test_sources()).await.is_empty());
-
-		asset_manager
-			.test_sources()
-			.add_file("shared/output.besl", format!("{shared}\n").as_bytes());
-		assert_eq!(
-			stale_sources(&stored, asset_manager.test_sources()).await,
-			["shared/output.besl"]
-		);
-
-		// A shorter start of the path that gains a file would become the module, so it is a dependency too.
-		asset_manager.test_sources().add_file("shared/output.besl", shared.as_bytes());
-		asset_manager.test_sources().add_file("shared.besl", b"");
-		assert_eq!(stale_sources(&stored, asset_manager.test_sources()).await, ["shared.besl"]);
+		manager.test_sources().add_file("shared/output.besl", shared.as_bytes());
+		manager.test_sources().add_file("shared.besl", b"");
+		assert_eq!(stale_sources(&stored, manager.test_sources()).await, ["shared.besl"]);
 	}
 
-	/// Verifies a tile shader that takes a layer bakes through the platform compiler with its outputs
-	/// reflected, and records the stage it runs as: a tile function with its threadgroup memory on Metal, and elsewhere
-	/// a compute shader with an outputs set.
+	/// Tile shaders reflect their outputs and compile as Tile on Metal or Compute + outputs set elsewhere.
 	#[r#async::test]
-	async fn tile_shader_bakes_with_its_outputs_and_the_stage_it_runs_as() {
+	async fn tile_shader_bakes_with_its_outputs_and_platform_stage() {
 		let builtins = besl::Builtins::new();
 		let source = r#"
 			Parameters: struct { scale: vec4f[1] }
@@ -722,121 +658,73 @@ mod tests {
 				let pixel: vec2u = input.thread_id * vec2u(2, 2);
 				let extent: vec2u = input.extent;
 				when pixel.x >= extent.x || pixel.y >= extent.y {
-					true => {
-						return;
-					}
+					true => { return; }
 					false => {}
 				}
 				write(color, pixel, shared_values[63 - input.thread_idx]);
 				write(glow, pixel, vec4f(1.0, 0.0, 0.0, 1.0));
 			}
 		"#;
-		let program = parse_standalone_program(source, &[], |program| program).expect("the tile shader should parse");
-		let settings = parse_shader_settings(Some(
-			&crate::asset::parse_json(r#"{ "stage": "Tile", "tile": 16, "workgroup": [8, 8, 1] }"#).unwrap(),
-		))
-		.expect("the tile sidecar should parse")
-		.name("passes/tile.besl".to_string());
+		let program = parse_standalone_program(source, &[], |program| program).expect("tile shader should parse");
+		let settings = parse_settings(r#"{ "stage": "Tile", "tile": 16, "workgroup": [8, 8, 1] }"#)
+			.expect("tile sidecar should parse")
+			.name("passes/tile.besl".to_string());
 
 		let (shader, _) = prepare_besl_shader(&builtins, program, &settings)
-			.expect("the tile shader should link")
-			.compile(
-				&crate::shader::besl::backends::platform::PlatformToolchain::new(),
-				&settings.name,
-			)
+			.expect("tile shader should link")
+			.compile(&crate::shader::besl::backends::platform::PlatformToolchain::new(), &settings.name)
 			.await
-			.unwrap_or_else(|error| panic!("the tile shader should bake: {error}"));
+			.unwrap_or_else(|e| panic!("tile shader should bake: {e}"));
 
 		assert_eq!(shader.interface.workgroup_size, Some((8, 8, 1)));
-		let tile = shader
-			.interface
-			.tile
-			.as_ref()
-			.expect("a tile shader reflects its tile interface");
+		let tile = shader.interface.tile.as_ref().expect("tile shader reflects tile interface");
 		assert_eq!(tile.size, 16);
-		assert_eq!(
-			tile.outputs
-				.iter()
-				.map(|output| (output.name.as_str(), output.location))
-				.collect::<Vec<_>>(),
-			[("color", 0), ("glow", 1)]
-		);
+		let outputs: Vec<_> = tile.outputs.iter().map(|o| (o.name.as_str(), o.location)).collect();
+		assert_eq!(outputs, [("color", 0), ("glow", 1)]);
 		if PlatformShaderLanguage::current_platform().is_msl() {
 			assert_eq!(shader.stage, ShaderTypes::Tile);
 			assert_eq!(tile.threadgroup_memory, [64 * 16]);
 		} else {
 			assert_eq!(shader.stage, ShaderTypes::Compute);
 			assert!(tile.threadgroup_memory.is_empty());
-			assert!(
-				shader
-					.interface
-					.sets
-					.iter()
-					.any(|set| set.layout == tile::TILE_OUTPUTS_LAYOUT)
-			);
+			assert!(shader.interface.sets.iter().any(|s| s.layout == tile::TILE_OUTPUTS_LAYOUT));
 		}
 	}
 
 	#[test]
-	fn shader_settings_default_workgroups_and_require_stage_specific_mesh_limits() {
+	fn shader_settings_default_workgroups_and_validate_stage_limits() {
 		for (stage, expected) in [
 			("Vertex", ShaderTypes::Vertex),
 			("Fragment", ShaderTypes::Fragment),
 			("RayGeneration", ShaderTypes::RayGen),
 			("ClosestHit", ShaderTypes::ClosestHit),
 		] {
-			let spec = crate::asset::parse_json(&format!(r#"{{ "stage": "{stage}" }}"#)).unwrap();
-
-			let settings = parse_shader_settings(Some(&spec)).expect("a sidecar without a workgroup should parse");
-
+			let settings = parse_settings(&format!(r#"{{ "stage": "{stage}" }}"#)).unwrap();
 			assert_eq!(ShaderTypes::from(settings.stage), expected);
 			assert_eq!(settings.stage.local_size(), None);
 		}
 
-		// A tile shader runs one thread per pixel unless it sets a workgroup.
-		let tile = crate::asset::parse_json(r#"{ "stage": "Tile", "tile": 16 }"#).unwrap();
 		assert_eq!(
-			parse_shader_settings(Some(&tile)).unwrap().stage.local_size(),
+			parse_settings(r#"{ "stage": "Tile", "tile": 16 }"#).unwrap().stage.local_size(),
 			Some(utils::Extent::new(16, 16, 1))
 		);
-
-		let compute_without_workgroup = crate::asset::parse_json(r#"{ "stage": "Compute" }"#).unwrap();
-
 		assert_eq!(
-			parse_shader_settings(Some(&compute_without_workgroup))
-				.expect("an omitted compute workgroup should use the unit extent")
-				.stage
-				.local_size(),
+			parse_settings(r#"{ "stage": "Compute" }"#).unwrap().stage.local_size(),
 			Some(utils::Extent::new(1, 1, 1))
 		);
-
-		let zero_workgroup = crate::asset::parse_json(r#"{ "stage": "Compute", "workgroup": [8, 0, 1] }"#).unwrap();
-
-		assert!(parse_shader_settings(Some(&zero_workgroup)).is_err());
-
-		let task = crate::asset::parse_json(r#"{ "stage": "Task", "workgroup": [32, 1, 1], "maximum_mesh_threadgroups": 32 }"#)
-			.unwrap();
+		assert!(parse_settings(r#"{ "stage": "Compute", "workgroup": [8, 0, 1] }"#).is_err());
 
 		assert!(matches!(
-			parse_shader_settings(Some(&task)).expect("task sidecar should parse").stage,
-			Stages::Task {
-				local_size,
-				maximum_mesh_threadgroups: 32,
-			} if local_size == utils::Extent::new(32, 1, 1)
+			parse_settings(r#"{ "stage": "Task", "workgroup": [32, 1, 1], "maximum_mesh_threadgroups": 32 }"#)
+				.unwrap()
+				.stage,
+			Stages::Task { local_size, maximum_mesh_threadgroups: 32 } if local_size == utils::Extent::new(32, 1, 1)
 		));
-
-		let mesh = crate::asset::parse_json(
-			r#"{ "stage": "Mesh", "workgroup": [128, 1, 1], "maximum_vertices": 64, "maximum_primitives": 126 }"#,
-		)
-		.unwrap();
-
 		assert!(matches!(
-			parse_shader_settings(Some(&mesh)).expect("mesh sidecar should parse").stage,
-			Stages::Mesh {
-				maximum_vertices: 64,
-				maximum_primitives: 126,
-				local_size,
-			} if local_size == utils::Extent::new(128, 1, 1)
+			parse_settings(r#"{ "stage": "Mesh", "workgroup": [128, 1, 1], "maximum_vertices": 64, "maximum_primitives": 126 }"#)
+				.unwrap()
+				.stage,
+			Stages::Mesh { maximum_vertices: 64, maximum_primitives: 126, local_size } if local_size == utils::Extent::new(128, 1, 1)
 		));
 
 		for invalid in [
@@ -845,33 +733,27 @@ mod tests {
 			r#"{ "stage": "Mesh", "workgroup": [128, 1, 1], "maximum_vertices": 64 }"#,
 			r#"{ "stage": "Mesh", "workgroup": [128, 1, 1], "maximum_vertices": 0, "maximum_primitives": 126 }"#,
 		] {
-			let invalid = crate::asset::parse_json(invalid).unwrap();
-
-			assert!(parse_shader_settings(Some(&invalid)).is_err());
+			assert!(parse_settings(invalid).is_err(), "should reject {invalid}");
 		}
 	}
 
 	#[test]
-	fn shader_settings_turn_on_early_fragment_tests_only_for_fragments() {
-		let stage = |bead: &str| parse_shader_settings(Some(&crate::asset::parse_json(bead).unwrap())).map(|settings| settings.stage);
+	fn shader_settings_enable_early_fragment_tests_only_for_fragments() {
+		let stage = |bead: &str| parse_settings(bead).map(|s| s.stage);
 		assert!(matches!(
 			stage(r#"{ "stage": "Fragment", "early_fragment_tests": true }"#),
-			Ok(Stages::Fragment {
-				early_fragment_tests: true
-			})
+			Ok(Stages::Fragment { early_fragment_tests: true })
 		));
 		assert!(matches!(
 			stage(r#"{ "stage": "Fragment" }"#),
-			Ok(Stages::Fragment {
-				early_fragment_tests: false
-			})
+			Ok(Stages::Fragment { early_fragment_tests: false })
 		));
 		assert!(stage(r#"{ "stage": "Fragment", "early_fragment_tests": "yes" }"#).is_err());
 		assert!(stage(r#"{ "stage": "Compute", "early_fragment_tests": true }"#).is_err());
 	}
 
 	#[test]
-	fn workgroup_dimensions_accept_positional_and_named_omissions_and_reject_invalid_shapes() {
+	fn workgroup_dimensions_accept_valid_and_reject_invalid_shapes() {
 		for (workgroup, expected) in [
 			("[]", (1, 1, 1)),
 			("[32]", (32, 1, 1)),
@@ -882,30 +764,13 @@ mod tests {
 			("{ height: 4 }", (1, 4, 1)),
 			("{ depth: 2, width: 32 }", (32, 1, 2)),
 		] {
-			let value = crate::asset::parse_json(workgroup).expect("workgroup fixture should be valid JSON5");
-
-			assert_eq!(
-				parse_workgroup_size(&value).map(|extent| extent.as_tuple()),
-				Ok(expected),
-				"failed to deserialize {workgroup}"
-			);
+			let value = crate::asset::parse_json(workgroup).unwrap();
+			assert_eq!(parse_workgroup_size(&value).map(|e| e.as_tuple()), Ok(expected), "{workgroup}");
 		}
 
-		for workgroup in [
-			"[1, 1, 1, 1]",
-			"[0]",
-			"[-1]",
-			"[4294967296]",
-			"{ width: 0 }",
-			"{ x: 1 }",
-			"\"32\"",
-		] {
-			let value = crate::asset::parse_json(workgroup).expect("workgroup fixture should be valid JSON5");
-
-			assert!(
-				parse_workgroup_size(&value).is_err(),
-				"accepted invalid workgroup {workgroup}"
-			);
+		for workgroup in ["[1, 1, 1, 1]", "[0]", "[-1]", "[4294967296]", "{ width: 0 }", "{ x: 1 }", "\"32\""] {
+			let value = crate::asset::parse_json(workgroup).unwrap();
+			assert!(parse_workgroup_size(&value).is_err(), "accepted invalid workgroup {workgroup}");
 		}
 	}
 
@@ -913,78 +778,48 @@ mod tests {
 	fn cache_key_follows_lowered_source_and_compiler_identity() {
 		let builtins = besl::Builtins::new();
 		let settings = ShaderGenerationSettings::compute(utils::Extent::line(1)).name("cache_key".to_string());
-
 		let key = |value: u32, compiler_identity: &str| {
 			let source = format!(
-				"Data: struct {{ value: u32, }}
-				data: descriptor<{{ type: Data, binding: 0, access: read_write }}>;
-				main: fn () -> void {{ data.value = {value}; }}"
+				"Data: struct {{ value: u32, }} data: descriptor<{{ type: Data, binding: 0, access: read_write }}>; main: fn () -> void {{ data.value = {value}; }}"
 			);
-
 			prepare_besl_shader(&builtins, besl::parse(&source).unwrap(), &settings)
-				.expect("Failed to prepare the cache key fixture. The most likely cause is invalid BESL test syntax.")
+				.unwrap()
 				.cache_key(compiler_identity)
 		};
 
 		assert_eq!(key(1, "compiler 1.0"), key(1, "compiler 1.0"));
-		assert_ne!(
-			key(1, "compiler 1.0"),
-			key(1, "compiler 1.1"),
-			"a toolchain change should compile again"
-		);
-		assert_ne!(
-			key(1, "compiler 1.0"),
-			key(2, "compiler 1.0"),
-			"a program change should compile again"
-		);
+		assert_ne!(key(1, "compiler 1.0"), key(1, "compiler 1.1"), "toolchain change should invalidate cache");
+		assert_ne!(key(1, "compiler 1.0"), key(2, "compiler 1.0"), "program change should invalidate cache");
 	}
 
 	#[test]
 	fn shader_interface_reflection_preserves_descriptor_names_and_shapes() {
-		let builtins = besl::Builtins::new();
-		let source = r#"
+		let interface = reflect_interface(
+			r#"
 			Data: struct { value: u32, }
 			data: descriptor<{ type: Data, binding: 0, access: read_write }>;
 			textures: descriptor<{ type: Texture2DArray, binding: 1, access: read, count: 4 }>;
-			main: fn () -> void {
-				data;
-				textures;
-			}
-		"#;
+			main: fn () -> void { data; textures; }
+			"#,
+			"reflection.besl",
+			Stages::Fragment { early_fragment_tests: false },
+		);
 
-		let (_, interface, _) = prepare_shader(&builtins, besl::parse(source).unwrap(), "reflection.besl", Stages::Fragment { early_fragment_tests: false })
-			.expect(
-				"Failed to prepare standalone descriptor reflection. The most likely cause is invalid descriptor fixture syntax.",
-			);
-
-		// The shader's own descriptors form one layout, named after the shader.
-		let [interface] = interface.sets.as_slice() else {
-			panic!("Expected one descriptor set layout");
-		};
-		assert_eq!(interface.layout, "reflection.besl");
-		assert_eq!(interface.used, 0b11);
-		assert_eq!(interface.bindings.len(), 2);
-		assert_eq!(interface.bindings[0].name, "data");
-		assert_eq!(interface.bindings[0].slot, 0);
-		assert_eq!(interface.bindings[0].kind, BindingKind::StorageBuffer);
-		assert!(interface.bindings[0].read);
-		assert!(interface.bindings[0].write);
-		assert_eq!(interface.bindings[1].name, "textures");
-		assert_eq!(interface.bindings[1].slot, 1);
-		assert_eq!(interface.bindings[1].count, 4);
+		let [set] = interface.sets.as_slice() else { panic!("Expected one descriptor set layout") };
+		assert_eq!(set.layout, "reflection.besl");
+		assert_eq!(set.used, 0b11);
+		assert_eq!(set.bindings.len(), 2);
+		assert_eq!((set.bindings[0].name.as_str(), set.bindings[0].slot, set.bindings[0].kind, set.bindings[0].read, set.bindings[0].write), ("data", 0, BindingKind::StorageBuffer, true, true));
 		assert_eq!(
-			interface.bindings[1].kind,
-			BindingKind::CombinedImageSampler {
-				view: TextureView::Texture2DArray,
-				sampler: None,
-			}
+			(set.bindings[1].name.as_str(), set.bindings[1].slot, set.bindings[1].count, set.bindings[1].kind),
+			("textures", 1, 4, BindingKind::CombinedImageSampler { view: TextureView::Texture2DArray, sampler: None })
 		);
 	}
 
 	#[test]
-	fn shader_interface_reflection_preserves_visibility_atomic_and_integer_image_access() {
-		let builtins = besl::Builtins::new();
-		let source = r#"
+	fn shader_interface_reflection_preserves_atomic_and_integer_image_access() {
+		let interface = reflect_interface(
+			r#"
 			Counters: struct { values: atomicu32[1024], }
 			counters: descriptor<{ type: Counters, binding: 0, access: read_write }>;
 			index_image: descriptor<{ type: StorageImage<r32ui>, binding: 1, access: read }>;
@@ -993,39 +828,25 @@ mod tests {
 				let index: u32 = image_load_u32(index_image, coord);
 				atomic_add(counters.values[index], 1);
 			}
-		"#;
-
-		let (_, interface, _) = prepare_shader(
-			&builtins,
-			besl::parse(source).unwrap(),
+			"#,
 			"atomics.besl",
-			Stages::Compute {
-				local_size: utils::Extent::new(32, 32, 1),
-			},
-		)
-		.expect("Failed to prepare atomic descriptor reflection. The most likely cause is invalid visibility fixture syntax.");
+			Stages::Compute { local_size: utils::Extent::new(32, 32, 1) },
+		);
 
 		assert_eq!(interface.workgroup_size, Some((32, 32, 1)));
-		let [interface] = interface.sets.as_slice() else {
-			panic!("Expected one descriptor set layout");
-		};
-		assert_eq!(interface.bindings.len(), 2);
-		assert_eq!(interface.bindings[0].name, "counters");
-		assert_eq!(interface.bindings[0].slot, 0);
-		assert_eq!(interface.bindings[0].kind, BindingKind::StorageBuffer);
-		assert!(interface.bindings[0].read);
-		assert!(interface.bindings[0].write);
-		assert_eq!(interface.bindings[1].name, "index_image");
-		assert_eq!(interface.bindings[1].slot, 1);
-		assert_eq!(interface.bindings[1].kind, BindingKind::SampledImage { shape: besl::ImageShape::Flat });
-		assert!(interface.bindings[1].read);
-		assert!(!interface.bindings[1].write);
+		let [set] = interface.sets.as_slice() else { panic!("Expected one descriptor set layout") };
+		assert_eq!(set.bindings.len(), 2);
+		assert_eq!((set.bindings[0].name.as_str(), set.bindings[0].slot, set.bindings[0].kind, set.bindings[0].read, set.bindings[0].write), ("counters", 0, BindingKind::StorageBuffer, true, true));
+		assert_eq!(
+			(set.bindings[1].name.as_str(), set.bindings[1].slot, set.bindings[1].kind, set.bindings[1].read, set.bindings[1].write),
+			("index_image", 1, BindingKind::SampledImage { shape: besl::ImageShape::Flat }, true, false)
+		);
 	}
 
 	#[test]
-	fn each_layer_main_takes_reflects_as_one_set_with_the_bindings_the_shader_reaches() {
-		let builtins = besl::Builtins::new();
-		let source = r#"
+	fn layers_reflect_in_order_with_used_bits_and_own_set_last() {
+		let interface = reflect_interface(
+			r#"
 			Scale: struct { value: f32, }
 			Scene: layer {
 				views: descriptor<{ type: f32[], binding: 0, access: read }>;
@@ -1033,29 +854,17 @@ mod tests {
 			}
 			History: layer { history: descriptor<{ type: Texture2D, binding: 0, access: read }>; }
 			result: descriptor<{ type: f32[], binding: 0, access: write }>;
-			main: fn (scene: Scene, history: History) -> void {
-				result[0] = scene.meshes[0];
-			}
-		"#;
-
-		let (_, interface, _) = prepare_shader(
-			&builtins,
-			besl::parse(source).unwrap(),
+			main: fn (scene: Scene, history: History) -> void { result[0] = scene.meshes[0]; }
+			"#,
 			"passes/resolve.besl",
 			Stages::Fragment { early_fragment_tests: false },
-		)
-		.expect("Failed to prepare layered descriptor reflection. The most likely cause is invalid layer fixture syntax.");
+		);
 
-		let sets = interface
+		let sets: Vec<_> = interface
 			.sets
 			.iter()
-			.map(|set| {
-				let names = set.bindings.iter().map(|binding| binding.name.as_str()).collect::<Vec<_>>();
-				(set.layout.as_str(), names, set.used)
-			})
-			.collect::<Vec<_>>();
-
-		// A layer's set keeps its whole layout, and the shader's own set comes last.
+			.map(|s| (s.layout.as_str(), s.bindings.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), s.used))
+			.collect();
 		assert_eq!(
 			sets,
 			vec![
@@ -1067,27 +876,21 @@ mod tests {
 	}
 
 	#[test]
-	fn a_layer_identity_follows_its_bindings_and_not_the_shader_that_takes_it() {
-		let builtins = besl::Builtins::new();
+	fn layer_identity_depends_on_bindings_not_shader_usage() {
 		let identity = |members: &str, body: &str| {
 			let source = format!(
 				"Scene: layer {{ views: descriptor<{{ type: f32[], binding: 0, access: read }}>; {members} }}\nmain: fn (scene: Scene) -> void {{ {body} }}"
 			);
-			let (_, interface, _) = prepare_shader(&builtins, besl::parse(&source).unwrap(), "shader.besl", Stages::Fragment { early_fragment_tests: false })
-				.expect("Expected the shader to link");
-			interface.sets[0].identity()
+			reflect_interface(&source, "shader.besl", Stages::Fragment { early_fragment_tests: false }).sets[0].identity()
 		};
 
 		let meshes = "meshes: descriptor<{ type: f32[], binding: 1, access: read }>;";
 		let reader = identity(meshes, "scene.views[0];");
 		let other_reader = identity(meshes, "scene.meshes[0];");
-		let renamed = identity(
-			"instances: descriptor<{ type: f32[], binding: 1, access: read }>;",
-			"scene.views[0];",
-		);
+		let renamed = identity("instances: descriptor<{ type: f32[], binding: 1, access: read }>;", "scene.views[0];");
 
-		assert_eq!(reader, other_reader, "shaders that share a layer should share its set");
-		assert_ne!(reader, renamed, "a changed layer should not match sets built for the old one");
+		assert_eq!(reader, other_reader, "shaders sharing a layer should share its set identity");
+		assert_ne!(reader, renamed, "changed layer should not match old set identity");
 	}
 }
 

@@ -10,6 +10,24 @@ use std::sync::Arc;
 use super::*;
 use crate::ui::style::uniform_scale;
 
+/// Overwrites `slots[*count]` (or pushes a new entry), preserving the owned buffer selected by `buffer`, and advances `*count`.
+fn reuse_slot<'a, T, B: Default>(
+	slots: &'a mut Vec<T>,
+	count: &mut usize,
+	mut entry: T,
+	buffer: impl Fn(&mut T) -> &mut B,
+) -> &'a mut B {
+	if let Some(previous) = slots.get_mut(*count) {
+		*buffer(&mut entry) = std::mem::take(buffer(previous));
+		*previous = entry;
+	} else {
+		slots.push(entry);
+	}
+	let slot = &mut slots[*count];
+	*count += 1;
+	buffer(slot)
+}
+
 // Keep the render snapshot conversion as one pass so all draw-list arrays share the same ordering and opacity rules.
 #[allow(clippy::too_many_lines)]
 /// Adopts a snapshot while retaining the owned text and curve buffers of surviving slots.
@@ -72,20 +90,16 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 				&& shape.is_some()
 			{
 				if !shadow.inset && paint.alpha() > 0.0 {
-					draw_list.blurs.push(UiBlurDrawElement {
+					draw_list.blurs.push(UiBlurDrawElement::shadow(
 						place,
-						color: paint.color,
-						corner_radii,
-						corner_exponent: element.corner_exponent,
+						paint.color,
 						shape,
-						fade: EdgeFeather::none(),
-						radius: 0.0,
-						path: None,
-						shadow: Some(UiShapeShadow {
+						None,
+						UiShapeShadow {
 							offset: shadow.offset,
 							sigma: shadow.sigma,
-						}),
-					});
+						},
+					));
 				}
 				continue;
 			}
@@ -114,17 +128,17 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 			if element.placement.opacity <= 0.0 {
 				continue;
 			}
-			draw_list.blurs.push(UiBlurDrawElement {
-				place,
-				color: [0.0, 0.0, 0.0, element.placement.opacity],
-				corner_radii,
-				corner_exponent: element.corner_exponent,
-				shape,
-				fade: layer.feather.scaled(scale),
-				radius,
-				path: None,
-				shadow: None,
-			});
+			draw_list.blurs.push(
+				UiBlurDrawElement::backdrop(
+					place,
+					[0.0, 0.0, 0.0, element.placement.opacity],
+					radius,
+					layer.feather.scaled(scale),
+					shape,
+					None,
+				)
+				.with_corners(corner_radii, element.corner_exponent),
+			);
 		}
 	}
 
@@ -152,20 +166,18 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 
 			// A zoomed subtree scales its wires like its rectangles: points from the
 			// element's origin, the gradient axis, and the stroke follow the inherited scale.
-			let mut entry = UiCurveDrawElement {
-				place,
-				paint: paint.placed([0.0, 0.0], curve.placement.scale),
-				stroke_width: stroke_width * curve.placement.scale[0].min(curve.placement.scale[1]),
-				segments: Vec::new(),
-			};
 			// Reuse by output slot; filtered layers must not consume a retained buffer.
-			if let Some(previous) = draw_list.curves.get_mut(curve_count) {
-				entry.segments = std::mem::take(&mut previous.segments);
-				*previous = entry;
-			} else {
-				draw_list.curves.push(entry);
-			}
-			let segments = &mut draw_list.curves[curve_count].segments;
+			let segments = reuse_slot(
+				&mut draw_list.curves,
+				&mut curve_count,
+				UiCurveDrawElement {
+					place,
+					paint: paint.placed([0.0, 0.0], curve.placement.scale),
+					stroke_width: stroke_width * curve.placement.scale[0].min(curve.placement.scale[1]),
+					segments: Vec::new(),
+				},
+				|entry| &mut entry.segments,
+			);
 			segments.clear();
 			segments.extend(
 				// A zoomed subtree scales its points about the curve element's origin.
@@ -174,7 +186,6 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 					segment.map(|point| CurvePoint::new(point.x * sx, point.y * sy))
 				}),
 			);
-			curve_count += 1;
 		}
 	}
 	draw_list.curves.truncate(curve_count);
@@ -215,20 +226,16 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 			if let LayerKind::Shadow(shadow) = layer.kind.scaled(path.placement.scale) {
 				let paint = UiPaint::resolve(&layer.color, path.placement.opacity, path_box);
 				if !shadow.inset && paint.alpha() > 0.0 {
-					draw_list.blurs.push(UiBlurDrawElement {
+					draw_list.blurs.push(UiBlurDrawElement::shadow(
 						place,
-						color: paint.color,
-						corner_radii: [0.0; 4],
-						corner_exponent: 2.0,
-						shape: None,
-						fade: EdgeFeather::none(),
-						radius: 0.0,
-						path: Some(shape.clone()),
-						shadow: Some(UiShapeShadow {
+						paint.color,
+						None,
+						Some(shape.clone()),
+						UiShapeShadow {
 							offset: shadow.offset,
 							sigma: shadow.sigma,
-						}),
-					});
+						},
+					));
 				}
 				continue;
 			}
@@ -239,17 +246,14 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 			let radius = backdrop_blur_radius(layer.backdrop_blur_radius * uniform_scale(path.placement.scale));
 			if radius > 0.0 {
 				if !std::mem::replace(&mut blurred, true) && path.placement.opacity > 0.0 {
-					draw_list.blurs.push(UiBlurDrawElement {
+					draw_list.blurs.push(UiBlurDrawElement::backdrop(
 						place,
-						color: [0.0, 0.0, 0.0, path.placement.opacity],
-						corner_radii: [0.0; 4],
-						corner_exponent: 2.0,
-						shape: None,
-						fade: EdgeFeather::none(),
+						[0.0, 0.0, 0.0, path.placement.opacity],
 						radius,
-						path: Some(shape.clone()),
-						shadow: None,
-					});
+						EdgeFeather::none(),
+						None,
+						Some(shape.clone()),
+					));
 				}
 			} else if paint.alpha() > 0.0 {
 				draw_list.paths.push(UiPathDrawElement {
@@ -286,22 +290,20 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 		if text.content.is_empty() || !(color.a > 0.0 && text.placement.size.x() > 0.0 && text.placement.size.y() > 0.0) {
 			continue;
 		}
-		let mut entry = UiTextDrawElement {
-			place: UiDrawPlace::of(&text.placement, clip_mask),
-			color,
-			font_size: text.font_size * text.placement.scale[0].min(text.placement.scale[1]),
-			font: text.font,
-			wrap: text.wrap,
-			text: String::new(),
-		};
-		if let Some(previous) = draw_list.texts.get_mut(text_count) {
-			entry.text = std::mem::take(&mut previous.text);
-			*previous = entry;
-		} else {
-			draw_list.texts.push(entry);
-		}
-		draw_list.texts[text_count].text.clone_from(&text.content);
-		text_count += 1;
+		let content = reuse_slot(
+			&mut draw_list.texts,
+			&mut text_count,
+			UiTextDrawElement {
+				place: UiDrawPlace::of(&text.placement, clip_mask),
+				color,
+				font_size: text.font_size * text.placement.scale[0].min(text.placement.scale[1]),
+				font: text.font,
+				wrap: text.wrap,
+				text: String::new(),
+			},
+			|entry| &mut entry.text,
+		);
+		content.clone_from(&text.content);
 	}
 	draw_list.texts.truncate(text_count);
 }

@@ -132,10 +132,10 @@ impl Editor {
 	/// Does what each pick whose asset was read since the last frame waits for, and shows which one is still awaited.
 	pub(super) fn adopt_prepared(&mut self, app: &mut GraphicsApplication) {
 		let mut index = 0;
-		while let Some((id, pick)) = self.preparing.picks.get(index) {
+		while let Some((id, pick)) = self.state.preparing.picks.get(index) {
 			let carried = matches!(pick, Pick::PlacePrefab { at: None, .. })
 				&& matches!(
-					self.engine.ctx().layers.top(),
+					self.ui.engine.ctx().layers.top(),
 					Some(Layer::Carry(interaction::carry::Carry { load: interaction::carry::Load::Prefab(of), .. })) if of == id
 				);
 			// A prefab still carried stays until it's placed, or until the carry is dropped.
@@ -143,9 +143,9 @@ impl Editor {
 				index += 1;
 				continue;
 			}
-			let (id, pick) = self.preparing.picks.remove(index);
+			let (id, pick) = self.state.preparing.picks.remove(index);
 			match pick {
-				Pick::OpenMesh(reading) => self.show_mesh(app, &id, result(reading)),
+				Pick::OpenMesh(reading) => self.state.show_mesh(&mut self.ui.engine, &id, result(reading)),
 				Pick::PlaceMesh { reading, root } => {
 					let cause = match result(reading) {
 						Ok(class) if class == "Mesh" => continue,
@@ -154,7 +154,7 @@ impl Editor {
 						),
 						Err(error) => error,
 					};
-					self.toast_failure(&format!("The editor couldn't place '{id}'. {cause}"));
+					toast_failure(&mut self.ui.engine, &format!("The editor couldn't place '{id}'. {cause}"));
 					self.remove_placed(app, root);
 				}
 				Pick::PlacePrefab { reading, at: Some(at) } => {
@@ -162,8 +162,17 @@ impl Editor {
 					let spawned = result(reading)
 						.and_then(|loaded| inspector.spawn_loaded(&loaded, Transform::from_position(at), app.alley_mut()));
 					match spawned {
-						Ok(root) => self.engine.ctx_mut().selected = Some(level_entity_handle_from_root(root, 0)),
-						Err(error) => self.toast_failure(&format!("The editor couldn't place prefab '{id}'. {error}")),
+						Ok(root) => {
+							let transform = saving::transform_payload(&Transform::from_position(at));
+							let source =
+								serde_json::json!({ "prefab": { "resource": id }, "components": { "transform": transform } });
+							self.state.adopt_placed(root, root, source);
+							self.ui.engine.ctx_mut().selected = Some(level_entity_handle_from_root(root, 0));
+						}
+						Err(error) => toast_failure(
+							&mut self.ui.engine,
+							&format!("The editor couldn't place prefab '{id}'. {error}"),
+						),
 					}
 				}
 				// The carry was dropped before the prefab was placed.
@@ -171,25 +180,19 @@ impl Editor {
 			}
 		}
 
-		let awaited = self.preparing.awaited().map(views::palette::entity_name);
+		let awaited = self.state.preparing.awaited().map(views::palette::entity_name);
 		// The shell is written only on a change, so what follows it stays asleep.
-		if awaited != self.engine.ctx().preparing.as_deref() {
+		if awaited != self.ui.engine.ctx().preparing.as_deref() {
 			let awaited = awaited.map(str::to_owned);
-			self.engine.ctx_mut().preparing = awaited;
+			self.ui.engine.ctx_mut().preparing = awaited;
 		}
-	}
-
-	/// Says in a toast why a pick failed. The user waits for it, so it shows whatever `log.level` lets through, which a
-	/// logged warning wouldn't by default.
-	pub(super) fn toast_failure(&mut self, message: &str) {
-		// A toast shows one line, and a bake's error gives its cause and fix on lines of their own.
-		let message: Vec<_> = message.split_whitespace().collect();
-		self.engine.ctx_mut().toasts.post(log::Level::Warn, &message.join(" "));
 	}
 
 	/// Removes the level at `root`, which a pick spawned, and lets go of it when the pointer still carries it.
 	fn remove_placed(&mut self, app: &GraphicsApplication, root: Handle) {
-		let shell = self.engine.ctx_mut();
+		self.state.saving.forget(root);
+		self.state.history.forget(level_entity_handle_from_root(root, 0));
+		let shell = self.ui.engine.ctx_mut();
 		shell.layers.close(|layer| {
 			matches!(
 				layer,

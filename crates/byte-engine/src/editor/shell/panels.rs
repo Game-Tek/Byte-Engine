@@ -110,7 +110,7 @@ impl<'a> Panel<'a> {
 		};
 		let entity = self.entity;
 		self.ctx
-			.with(move |shell: &mut Shell| shell.posts.push((entity, message_type, payload)))
+			.with(move |shell: &mut Shell| shell.queue(super::ShellAction::PostMessage(entity, message_type, payload)))
 			.await;
 	}
 

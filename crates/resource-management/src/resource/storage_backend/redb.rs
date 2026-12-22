@@ -13,54 +13,46 @@ mod packed_allocator;
 
 pub use packed_allocator::PackedFragmentation;
 
-/// The `ReDBStorageBackend` struct provides persistent storage for baked resource metadata and payloads.
+/// Persistent storage for baked resource metadata and payloads.
 ///
-/// Use one backend instance for a directory while it can be updated. Drop any
-/// read-only backend and its returned mapped backings before opening that
-/// directory for writing.
+/// Use one backend per directory while writable; drop read-only backends and mapped backings before opening writable.
 pub struct ReDBStorageBackend {
 	db: RedbDatabase,
 	base_path: std::path::PathBuf,
 	storage_mode: ResourceStorageMode,
 	image_compression: ResourceGpuCompressionPolicy,
 	packed_allocator: Option<PackedResourceAllocator>,
-	/// Whether the resources table was empty when this backend opened the store.
+	/// Whether the resources table was empty when opened.
 	opened_empty: bool,
-	/// Suffix for the next staging file name. Name clashes with other processes or
-	/// backends sharing the directory are resolved by retrying with the next value.
+	/// Monotonic suffix for staging files; collisions retry with the next value.
 	next_staging_file: AtomicU64,
-	/// Payload files published since the last durable commit. [`Self::sync_payloads`] writes them to the disk right
-	/// before that commit, so a bake syncs its payloads once per flush instead of once per resource.
+	/// Payload files published since the last durable commit, synced by [`Self::sync_payloads`] before committing.
 	unsynced_payloads: Mutex<Vec<std::path::PathBuf>>,
 }
 
-/// The `RedbDatabase` enum lets applications read compatible stores without writes while tools and cache recovery can update them.
+/// Allows read-only access for compatible stores while tools and recovery can open writable.
 enum RedbDatabase {
 	Writable(redb::Database),
 	ReadOnly(redb::ReadOnlyDatabase),
 }
 
-/// The `ResourceStoreOpenError` enum tells a caller why a resources directory did not open, so a tool or application
-/// can report a locked, damaged, or incompatible store instead of baking into or reading from nothing.
+/// Why a resources directory failed to open; [`Display`](std::fmt::Display) formats the complete user message.
 ///
-/// Every variant names the resources directory. No open repairs or deletes a store it rejects; the one exception is
-/// the debug-build reset of a store whose resource-management signature is missing or changed, which release builds
-/// report as [`Self::Incompatible`]. Its [`Display`](std::fmt::Display) output is the complete message to show the user.
+/// Rejected stores are left unchanged, except debug builds reset a missing/changed signature (release reports
+/// [`Self::Incompatible`]).
 #[derive(Debug)]
 pub enum ResourceStoreOpenError {
-	/// Another backend, in this process or another one, holds the store's database lock.
+	/// Another backend in this or another process holds the database lock.
 	InUse { path: std::path::PathBuf },
-	/// `resources.db` or `resources.pack` holds data that is not a valid resource store. `detail` describes the
-	/// damage.
+	/// `resources.db` or `resources.pack` is not a valid resource store.
 	Corrupt { path: std::path::PathBuf, detail: String },
-	/// The file system refused an operation the open needs. `action` completes "could not ...".
+	/// Filesystem operation failed (`action` completes `"could not ..."`).
 	Io {
 		path: std::path::PathBuf,
 		action: &'static str,
 		source: std::io::Error,
 	},
-	/// The store, or the requested settings, cannot be used by this engine build. `reason` is a complete message
-	/// with the cause and the fix, such as a payload storage mode that differs from the store's.
+	/// Store or requested settings are incompatible with this build (`reason` includes cause and fix).
 	Incompatible { path: std::path::PathBuf, reason: String },
 }
 
@@ -107,18 +99,13 @@ impl std::error::Error for ResourceStoreOpenError {
 }
 
 impl ReDBStorageBackend {
-	/// Opens an application resource store and synchronizes its resource-management signature.
-	///
-	/// Debug applications can update their resource cache and reset a store with a mismatched signature. Release
-	/// applications keep a compatible store read-only and leave a mismatched one unchanged. Use
-	/// [`Self::open_read_only`] when a tool must inspect a store without changing it. Use
-	/// [`Self::new_writable`] when a producer must select a payload storage mode.
+	/// Opens an application resource store (writable in debug, read-only in release if signature matches).
+	/// Use [`Self::open_read_only`] to inspect without modifying, [`Self::new_writable`] to pick storage settings,
+	/// or [`MemoryStorageBackend`](super::MemoryStorageBackend) for non-persistent resources.
 	///
 	/// # Errors
 	///
-	/// Returns a [`ResourceStoreOpenError`] when the store is in use, corrupt, inaccessible, or incompatible. The
-	/// backend never substitutes a temporary store; use [`MemoryStorageBackend`](super::MemoryStorageBackend) when
-	/// resources must not persist.
+	/// Returns [`ResourceStoreOpenError`] if the store is in use, corrupt, inaccessible, or incompatible.
 	pub fn new(base_path: std::path::PathBuf) -> Result<Self, ResourceStoreOpenError> {
 		if cfg!(debug_assertions) || validate_resource_management_signature(&base_path).is_err() {
 			Self::new_writable(base_path, None, None)
@@ -127,61 +114,43 @@ impl ReDBStorageBackend {
 		}
 	}
 
-	/// Opens a compatible resource database without modifying its directory.
-	///
-	/// Read-only tools use this constructor so a signature mismatch remains available for the user to inspect or replace.
-	/// After handling an incompatibility, use [`Self::new_writable`] only when the user has requested a resource update.
+	/// Opens a compatible resource database read-only without modifying its directory.
 	///
 	/// # Errors
 	///
-	/// Returns [`ResourceStoreOpenError::Incompatible`] when another engine revision baked the store, and the other
-	/// [`ResourceStoreOpenError`] variants when the store is in use, corrupt, or inaccessible.
+	/// Returns [`ResourceStoreOpenError::Incompatible`] on signature mismatch, or another [`ResourceStoreOpenError`]
+	/// if the store is in use, corrupt, or inaccessible.
 	pub fn open_read_only(base_path: std::path::PathBuf) -> Result<Self, ResourceStoreOpenError> {
 		validate_resource_management_signature(&base_path).map_err(|reason| ResourceStoreOpenError::Incompatible {
 			path: base_path.clone(),
 			reason,
 		})?;
 		let db = redb::ReadOnlyDatabase::open(base_path.join(RESOURCES_DATABASE_FILE))
-			.map(RedbDatabase::ReadOnly)
 			.map_err(|error| store_open_error(&base_path, "open 'resources.db'", error))?;
-		let mut backend = Self {
-			db,
-			base_path,
-			storage_mode: ResourceStorageMode::Files,
-			image_compression: ResourceGpuCompressionPolicy::Disabled,
-			packed_allocator: None,
-			opened_empty: false,
-			next_staging_file: AtomicU64::new(0),
-			unsynced_payloads: Mutex::new(Vec::new()),
-		};
-		let settings = backend.persisted_settings()?;
-		backend.storage_mode = settings.storage_mode;
-		backend.image_compression = settings.image_compression;
-		Ok(backend)
+		let read = db
+			.begin_read()
+			.map_err(|error| store_open_error(&base_path, "read 'resources.db'", error))?;
+		let settings = read_persisted_settings(&read, &base_path)?;
+		drop(read);
+		Ok(Self::from_parts(RedbDatabase::ReadOnly(db), base_path, settings, None, false))
 	}
 
-	/// Opens a writable resource store.
+	/// Opens a writable resource store, selecting `requested_mode` (default [`ResourceStorageMode::Files`] for new
+	/// stores; must match existing stores) and updating `requested_compression` when `Some`.
 	///
-	/// `storage_mode` selects the payload layout: a new store uses it, or [`ResourceStorageMode::Files`] when it is
-	/// `None`, and an existing store must already use it, so a bake never mixes payload layouts. `image_compression`
-	/// replaces the store's native texture compression when set and keeps the persisted one when `None`.
-	///
-	/// Every failure is returned. Substituting a temporary database would let a bake report success and lose its output.
+	/// Debug builds reset stores with missing/mismatched signatures; release builds return
+	/// [`ResourceStoreOpenError::Incompatible`].
 	///
 	/// # Errors
 	///
-	/// Returns a [`ResourceStoreOpenError`] when the store is in use, corrupt, or inaccessible, and
-	/// [`ResourceStoreOpenError::Incompatible`] when an existing store uses another payload mode or this build cannot
-	/// store the requested settings. Every error leaves `resources.db` as it was.
-	///
-	/// A store whose resource-management signature is missing or changed is deleted and recreated in debug builds.
-	/// Release builds return [`ResourceStoreOpenError::Incompatible`] for it and leave it unchanged.
+	/// Returns [`ResourceStoreOpenError`] without modifying `resources.db` if in use, corrupt, inaccessible, or
+	/// incompatible.
 	pub fn new_writable(
 		base_path: std::path::PathBuf,
 		requested_mode: Option<ResourceStorageMode>,
 		requested_compression: Option<ResourceGpuCompressionPolicy>,
 	) -> Result<Self, ResourceStoreOpenError> {
-		// Reject settings this build can't store before the signature sync may reset the store.
+		// Validate before signature sync can reset the store.
 		ResourceStorageSettings {
 			storage_mode: requested_mode.unwrap_or_default(),
 			image_compression: requested_compression.unwrap_or_default(),
@@ -247,7 +216,7 @@ impl ReDBStorageBackend {
 				storage_mode,
 				image_compression,
 			};
-			// Returning drops the write uncommitted, so a rejected open leaves the store configuration unchanged.
+			// Dropping `write` uncommitted leaves store configuration unchanged on rejection.
 			settings.validate().map_err(|reason| ResourceStoreOpenError::Incompatible {
 				path: base_path.clone(),
 				reason,
@@ -271,8 +240,24 @@ impl ReDBStorageBackend {
 			}
 		};
 
-		Ok(ReDBStorageBackend {
-			db: RedbDatabase::Writable(writable_db),
+		Ok(Self::from_parts(
+			RedbDatabase::Writable(writable_db),
+			base_path,
+			settings,
+			packed_allocator,
+			opened_empty,
+		))
+	}
+
+	fn from_parts(
+		db: RedbDatabase,
+		base_path: std::path::PathBuf,
+		settings: ResourceStorageSettings,
+		packed_allocator: Option<PackedResourceAllocator>,
+		opened_empty: bool,
+	) -> Self {
+		Self {
+			db,
 			base_path,
 			storage_mode: settings.storage_mode,
 			image_compression: settings.image_compression,
@@ -280,7 +265,14 @@ impl ReDBStorageBackend {
 			opened_empty,
 			next_staging_file: AtomicU64::new(0),
 			unsynced_payloads: Mutex::new(Vec::new()),
-		})
+		}
+	}
+
+	fn writable_db(&self) -> Option<&redb::Database> {
+		match &self.db {
+			RedbDatabase::Writable(db) => Some(db),
+			RedbDatabase::ReadOnly(_) => None,
+		}
 	}
 
 	fn begin_read(&self) -> Result<redb::ReadTransaction, redb::TransactionError> {
@@ -290,15 +282,11 @@ impl ReDBStorageBackend {
 		}
 	}
 
-	/// Writes every payload published since the last durable commit to the disk.
-	///
-	/// Call it right before each durable commit. That commit flushes the drive's cache, which makes these writes
-	/// permanent first, so no durable record can name a payload that a crash would lose.
+	/// Syncs payloads published since the last durable commit so no committed record outlives its payload on crash.
 	async fn sync_payloads(&self) -> Result<(), String> {
 		use utils::r#async::stream::{self, TryStreamExt as _};
 
 		let mut paths = std::mem::take(&mut *self.unsynced_payloads.lock().unwrap());
-		// Packed payloads all live in the pack, which one sync covers. Syncing an unchanged pack costs almost nothing.
 		if self.storage_mode == ResourceStorageMode::Packed {
 			paths.push(self.base_path.join(PACKED_RESOURCES_FILE));
 		}
@@ -321,8 +309,7 @@ impl ReDBStorageBackend {
 					path.display()
 				)
 			};
-			// Keep every payload so the next durable commit syncs them again. A file that did sync syncs again almost
-			// for free.
+			// Re-queue so the next durable commit retries all paths.
 			self.unsynced_payloads.lock().unwrap().extend(paths);
 			return Err(message);
 		}
@@ -331,9 +318,7 @@ impl ReDBStorageBackend {
 
 	/// Creates and pre-sizes a unique staging file before returning it to a processor.
 	async fn reserve_staged_file(&self, resource_id: ResourceId, size: usize) -> Result<ResourceWriter, ()> {
-		if !matches!(&self.db, RedbDatabase::Writable(_)) {
-			return Err(());
-		}
+		self.writable_db().ok_or(())?;
 
 		let file_size = u64::try_from(size).map_err(|_| ())?;
 		loop {
@@ -353,14 +338,12 @@ impl ReDBStorageBackend {
 				Ok(file) => file,
 				Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
 				Err(error) => {
-					// The store's write error names no cause, so this one is logged here.
 					crate::file_handles::report(&error, format_args!("create the staging file '{}'", path.display()));
 					return Err(());
 				}
 			};
 
-			// Pre-sizing tells the OS the final extent before the processor starts
-			// writing, so writes inside the reservation never grow the file.
+			// Pre-size so writes within the reservation never grow the file.
 			if file.set_len(file_size).await.is_err() {
 				let _ = file.close().await;
 				let _ = compio::fs::remove_file(path).await;
@@ -373,9 +356,7 @@ impl ReDBStorageBackend {
 
 	/// Opens one transaction handle and reserves its packed range through the backend slot allocator.
 	async fn reserve_packed_file(&self, size: usize) -> Result<(ResourceWriter, ResourceReservation), ()> {
-		if !matches!(&self.db, RedbDatabase::Writable(_)) {
-			return Err(());
-		}
+		self.writable_db().ok_or(())?;
 
 		let packed_allocator = self.packed_allocator.as_ref().ok_or(())?;
 		let file = compio::fs::OpenOptions::new()
@@ -401,30 +382,6 @@ impl ReDBStorageBackend {
 		))
 	}
 
-	/// Reads store-wide payload settings before any resource locations are interpreted.
-	fn persisted_settings(&self) -> Result<ResourceStorageSettings, ResourceStoreOpenError> {
-		let read = self
-			.begin_read()
-			.map_err(|error| store_open_error(&self.base_path, "read 'resources.db'", error))?;
-		let table = read
-			.open_table(STORE_CONFIGURATION_TABLE)
-			.map_err(|error| store_open_error(&self.base_path, "read the store configuration", error))?;
-		let (storage_mode, image_compression) = read_configuration(&table, &self.base_path)?;
-		let storage_mode = storage_mode.ok_or_else(|| ResourceStoreOpenError::Corrupt {
-			path: self.base_path.clone(),
-			detail: "the persisted payload storage mode is missing".to_string(),
-		})?;
-		let settings = ResourceStorageSettings {
-			storage_mode,
-			image_compression,
-		};
-		settings.validate().map_err(|reason| ResourceStoreOpenError::Incompatible {
-			path: self.base_path.clone(),
-			reason,
-		})?;
-		Ok(settings)
-	}
-
 	/// Opens one reader whose byte zero is the start of the requested resource.
 	async fn open_reader(
 		&self,
@@ -434,7 +391,7 @@ impl ReDBStorageBackend {
 		packed_lease: Option<std::sync::Arc<()>>,
 	) -> Option<MultiResourceReader> {
 		let stored_size = u64::try_from(resource.stored_size()).ok()?;
-		// Materials, variants, and other metadata-only resources have no payload, so no file is opened for them.
+		// Metadata-only resources have no payload file.
 		if stored_size == 0 && !resource.encoding().is_gpu_backed() {
 			return Some(Box::new(StoredResourceReader::new(
 				ResourceReaderBacking::Buffer(Box::new([])),
@@ -456,13 +413,11 @@ impl ReDBStorageBackend {
 				if resource.encoding().is_gpu_backed() {
 					let mut backing = ResourceGpuBacking::new(path, resource.encoding());
 					if resource.encoding() == ResourcePayloadEncoding::DirectStorageGDeflate {
-						match read_gpu_payload_blocks(&file, file_size).await {
-							Ok(blocks) => backing = backing.with_blocks(blocks),
-							Err(message) => {
-								log::error!("{message}");
-								return None;
-							}
-						}
+						let blocks = read_gpu_payload_blocks(&file, file_size)
+							.await
+							.map_err(|message| log::error!("{message}"))
+							.ok()?;
+						backing = backing.with_blocks(blocks);
 					}
 					return Some(Box::new(StoredResourceReader::gpu(backing)));
 				}
@@ -546,11 +501,8 @@ impl ReDBStorageBackend {
 		r#async::future(self.read_resource(id))
 	}
 
-	/// Measures the files of the store, so tools can report the space that no resource uses.
-	///
-	/// Compare [`StorageUsage::payload_files`] with the UID, hash, and encoding of each resource from
-	/// [`ReadStorageBackend::list`] to find payload files that no resource records. This reads the directory and,
-	/// in packed mode, every resource's metadata, so call it where blocking is acceptable.
+	/// Measures store files and (in packed mode) pack fragmentation; compare [`StorageUsage::payload_files`] with
+	/// [`ReadStorageBackend::list`] to find orphaned payloads. Blocks on directory and metadata reads.
 	pub fn usage(&self) -> Result<StorageUsage, String> {
 		let usage_error = |action: &str, error: &dyn std::fmt::Display| {
 			format!(
@@ -603,27 +555,19 @@ impl ReDBStorageBackend {
 		Ok(usage)
 	}
 
-	/// Returns every recorded bake trace with its resource ID, including traces of bakes that stored no resource.
-	///
-	/// Debug builds record traces; a store baked by a release build has none. Call
-	/// [`ReadStorageBackend::read_trace`] for one ID.
+	/// Returns all recorded bake traces (debug builds only; use [`ReadStorageBackend::read_trace`] for one ID).
 	#[cfg(debug_assertions)]
 	pub fn traces(&self) -> Result<Vec<(String, Vec<ResourceTraceItem>)>, String> {
 		self.records(RESOURCE_TRACES_TABLE, "traces", crate::from_slice)
 	}
 
-	/// Returns the IDs each stored resource's model names, by resource ID, for tools that follow them.
-	///
-	/// Debug builds record references; a store baked by a release build has none. A resource that names no other
-	/// resource isn't listed.
+	/// Returns stored resource references by ID (debug builds only; omits resources with none).
 	#[cfg(debug_assertions)]
 	pub fn references(&self) -> Result<Vec<(String, Vec<String>)>, String> {
 		self.records(RESOURCE_REFERENCES_TABLE, "references", crate::from_slice)
 	}
 
-	/// Returns the provenance of every resource ID that has one, by ID, for tools that explain freshness.
-	///
-	/// Next, pass a record to [`stale_sources`](crate::asset::manager::stale_sources) to find the sources that changed.
+	/// Returns all stored provenance records; pass to [`stale_sources`](crate::asset::manager::stale_sources) to check freshness.
 	pub fn provenances(&self) -> Result<Vec<(String, Provenance)>, String> {
 		let mut provenances: Vec<(String, Provenance)> =
 			self.records(RESOURCE_PROVENANCE_TABLE, "provenance", crate::from_slice)?;
@@ -668,31 +612,25 @@ impl ReDBStorageBackend {
 			.collect()
 	}
 
-	/// Removes one resource from the live store when `decide` accepts its provenance record, read in the same
-	/// transaction. Returns whether it removed the resource, and the resource's standalone payload path when one exists.
+	/// Removes one resource when `decide` accepts its provenance record; returns `(removed, standalone_payload_path)`.
 	fn remove_resource_record(
 		&self,
 		id: crate::ResourceId<'_>,
 		decide: &mut dyn FnMut(&mut Provenance) -> bool,
 	) -> Result<(bool, Option<std::path::PathBuf>), String> {
-		// Packed metadata changes and allocator transitions share this lock so a
-		// reader cannot lease a slot between its removal and retirement.
+		// Hold allocator lock across metadata removal and retirement so readers cannot lease a dying slot.
 		let packed_allocator = self.packed_allocator.as_ref();
-		let mut allocator_state = packed_allocator.map(|allocator| allocator.lock_state());
-		let mut write = match &self.db {
-			RedbDatabase::Writable(db) => {
-				begin_durable_write(db).map_err(|_| "Failed to begin delete transaction".to_string())?
-			}
-			RedbDatabase::ReadOnly(_) => {
-				return Err("Cannot delete from a read-only resources database".to_string());
-			}
-		};
+		let mut allocator_state = packed_allocator.map(PackedResourceAllocator::lock_state);
+		let mut write = begin_durable_write(
+			self.writable_db()
+				.ok_or_else(|| "Cannot delete from a read-only resources database".to_string())?,
+		)
+		.map_err(|_| "Failed to begin delete transaction".to_string())?;
 		{
 			let mut provenance = ProvenanceTables::open(&write)?;
 			let mut delete = false;
 			provenance.update(id.as_ref(), &mut |record| {
 				delete = decide(record);
-				// The record itself is deleted with the resource below; its outputs are kept apart from it.
 				if delete {
 					record.outputs.clear();
 				}
@@ -700,7 +638,7 @@ impl ReDBStorageBackend {
 			})?;
 			drop(provenance);
 			if !delete {
-				// A kept record is made durable with the resources of the same bake by `persist`.
+				// Kept records become durable on `persist`.
 				write
 					.set_durability(redb::Durability::None)
 					.map_err(|error| provenance_error("write", &error))?;
@@ -734,7 +672,7 @@ impl ReDBStorageBackend {
 						u64::try_from(resource.stored_size()).expect("stored resource size should fit in u64"),
 					));
 				}
-				remove_indexes(&mut class_table, &mut property_table, &resource, id.0);
+				update_indexes(&mut class_table, &mut property_table, &resource, id.0, false);
 			}
 			let _ = resources_table.remove(&id);
 			let _ = packed_offsets.remove(&id);
@@ -752,41 +690,27 @@ impl ReDBStorageBackend {
 			allocator.warn_if_fragmented();
 		}
 
-		let payload_path = if self.storage_mode == ResourceStorageMode::Files {
-			deleted_hash.map(|hash| resource_payload_path(&self.base_path, id.0, hash, deleted_encoding))
-		} else {
-			None
-		};
+		let payload_path = (self.storage_mode == ResourceStorageMode::Files)
+			.then(|| deleted_hash.map(|hash| resource_payload_path(&self.base_path, id.0, hash, deleted_encoding)))
+			.flatten();
 		Ok((true, payload_path))
 	}
 
 	/// Clears backend tables in one transaction and retires every live packed range.
 	fn clear_metadata(&self) -> Result<(), String> {
 		let packed_allocator = self.packed_allocator.as_ref();
-		let mut allocator_state = packed_allocator.map(|allocator| allocator.lock_state());
-		let write = match &self.db {
-			RedbDatabase::Writable(db) => {
-				begin_durable_write(db).map_err(|error| resource_clear_error("begin the resource clear transaction", error))?
-			}
-			RedbDatabase::ReadOnly(_) => {
-				return Err(
-					"Cannot clear a read-only resources database. The most likely cause is that the backend was opened with `ReDBStorageBackend::open_read_only`."
-						.to_string(),
-				);
-			}
-		};
+		let mut allocator_state = packed_allocator.map(PackedResourceAllocator::lock_state);
+		let write = begin_durable_write(self.writable_db().ok_or_else(|| {
+			"Cannot clear a read-only resources database. The most likely cause is that the backend was opened with `ReDBStorageBackend::open_read_only`."
+				.to_string()
+		})?)
+		.map_err(|error| resource_clear_error("begin the resource clear transaction", error))?;
 		let mut retired_ranges = Vec::new();
 
 		{
 			let mut resources_table = write
 				.open_table(RESOURCES_TABLE)
 				.map_err(|error| resource_clear_error("open the resources table", error))?;
-			let mut class_table = write
-				.open_table(RESOURCE_CLASS_INDEX_TABLE)
-				.map_err(|error| resource_clear_error("open the resource class index", error))?;
-			let mut property_table = write
-				.open_table(RESOURCE_PROPERTY_INDEX_TABLE)
-				.map_err(|error| resource_clear_error("open the resource property index", error))?;
 			let mut packed_offsets = write
 				.open_table(PACKED_RESOURCE_OFFSETS_TABLE)
 				.map_err(|error| resource_clear_error("open the packed resource offsets", error))?;
@@ -819,31 +743,15 @@ impl ReDBStorageBackend {
 				}
 			}
 
-			resources_table
-				.retain(|_, _| false)
-				.map_err(|error| resource_clear_error("clear the resources table", error))?;
-			class_table
-				.retain(|_, _| false)
-				.map_err(|error| resource_clear_error("clear the resource class index", error))?;
-			property_table
-				.retain(|_, _| false)
-				.map_err(|error| resource_clear_error("clear the resource property index", error))?;
-			packed_offsets
-				.retain(|_, _| false)
-				.map_err(|error| resource_clear_error("clear the packed resource offsets", error))?;
-			write
-				.open_table(RESOURCE_OUTPUTS_TABLE)
-				.map_err(|error| resource_clear_error("open the resource outputs", error))?
-				.retain(|_, _| false)
-				.map_err(|error| resource_clear_error("clear the resource outputs", error))?;
+			clear_table(&mut resources_table, "the resources table")?;
+			clear_table(&mut packed_offsets, "the packed resource offsets")?;
+			open_and_clear(&write, RESOURCE_CLASS_INDEX_TABLE, "the resource class index")?;
+			open_and_clear(&write, RESOURCE_PROPERTY_INDEX_TABLE, "the resource property index")?;
+			open_and_clear(&write, RESOURCE_OUTPUTS_TABLE, "the resource outputs")?;
 			for table in RECORD_TABLES {
 				use redb::TableHandle as _;
 
-				write
-					.open_table(table)
-					.map_err(|error| resource_clear_error(&format!("open the {} table", table.name()), error))?
-					.retain(|_, _| false)
-					.map_err(|error| resource_clear_error(&format!("clear the {} table", table.name()), error))?;
+				open_and_clear(&write, table, &format!("the {} table", table.name()))?;
 			}
 		}
 
@@ -884,10 +792,7 @@ impl ReDBStorageBackend {
 		let mut last_key = None;
 		let mut has_more = false;
 
-		let start_key = match cursor {
-			Some(cursor) if cursor > prefix => cursor,
-			_ => prefix,
-		};
+		let start_key = cursor.filter(|cursor| *cursor > prefix).unwrap_or(prefix);
 
 		for entry in index_table.range(start_key..).map_err(|_| QueryError::StorageFailure)? {
 			let entry = entry.map_err(|_| QueryError::StorageFailure)?;
@@ -1009,10 +914,8 @@ impl ReadStorageBackend for ReDBStorageBackend {
 			Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
 			Err(error) => return Err(provenance_error("read", &error)),
 		};
-		let Some(record) = table
-			.get(&ResourceId::from(id.as_ref()))
-			.map_err(|error| provenance_error("read", &error))?
-		else {
+		let key = ResourceId::from(id.as_ref());
+		let Some(record) = table.get(&key).map_err(|error| provenance_error("read", &error))? else {
 			return Ok(None);
 		};
 
@@ -1020,7 +923,7 @@ impl ReadStorageBackend for ReDBStorageBackend {
 		let outputs = read
 			.open_table(RESOURCE_OUTPUTS_TABLE)
 			.map_err(|error| provenance_error("read", &error))?;
-		provenance.outputs = read_outputs(&outputs, ResourceId::from(id.as_ref()))?;
+		provenance.outputs = read_outputs(&outputs, key)?;
 		Ok(Some(provenance))
 	}
 
@@ -1057,15 +960,13 @@ impl WriteStorageBackend for ReDBStorageBackend {
 			self.clear_metadata()?;
 
 			for payload_path in payload_paths {
-				match compio::fs::remove_file(&payload_path).await {
-					Ok(()) => {}
-					Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-					Err(error) => {
-						return Err(format!(
-							"Failed to clear resource payload '{}'. The most likely cause is that the resource directory is not writable. Error: {error}",
-							payload_path.display()
-						));
-					}
+				if let Err(error) = compio::fs::remove_file(&payload_path).await
+					&& error.kind() != std::io::ErrorKind::NotFound
+				{
+					return Err(format!(
+						"Failed to clear resource payload '{}'. The most likely cause is that the resource directory is not writable. Error: {error}",
+						payload_path.display()
+					));
 				}
 			}
 
@@ -1132,16 +1033,15 @@ impl WriteStorageBackend for ReDBStorageBackend {
 		id: crate::ResourceId<'_>,
 		update: &mut dyn FnMut(&mut Provenance) -> bool,
 	) -> Result<(), String> {
-		let mut write = match &self.db {
-			RedbDatabase::Writable(db) => db.begin_write().map_err(|error| provenance_error("write", &error))?,
-			RedbDatabase::ReadOnly(_) => {
-				return Err(
-					"Cannot write provenance to a read-only resources database. The most likely cause is that the backend was opened with `ReDBStorageBackend::open_read_only`. Open it with `ReDBStorageBackend::new_writable`."
-						.to_string(),
-				);
-			}
-		};
-		// Provenance is made durable with the resources of the same bake by `persist`.
+		let mut write = self
+			.writable_db()
+			.ok_or_else(|| {
+				"Cannot write provenance to a read-only resources database. The most likely cause is that the backend was opened with `ReDBStorageBackend::open_read_only`. Open it with `ReDBStorageBackend::new_writable`."
+					.to_string()
+			})?
+			.begin_write()
+			.map_err(|error| provenance_error("write", &error))?;
+		// Made durable on `persist`.
 		write
 			.set_durability(redb::Durability::None)
 			.map_err(|error| provenance_error("write", &error))?;
@@ -1158,15 +1058,12 @@ impl WriteStorageBackend for ReDBStorageBackend {
 
 	#[cfg(debug_assertions)]
 	fn replace_trace(&self, id: crate::ResourceId<'_>, items: &[ResourceTraceItem]) -> Result<(), String> {
-		let mut write = match &self.db {
-			RedbDatabase::Writable(db) => db
-				.begin_write()
-				.map_err(|_| "Failed to begin resource trace write".to_string())?,
-			RedbDatabase::ReadOnly(_) => {
-				return Err("Cannot write traces to a read-only resources database".to_string());
-			}
-		};
-		// Traces are made durable with the resources of the same bake by `persist`.
+		let mut write = self
+			.writable_db()
+			.ok_or_else(|| "Cannot write traces to a read-only resources database".to_string())?
+			.begin_write()
+			.map_err(|_| "Failed to begin resource trace write".to_string())?;
+		// Made durable on `persist`.
 		write
 			.set_durability(redb::Durability::None)
 			.map_err(|_| "Failed to defer resource trace durability".to_string())?;
@@ -1178,7 +1075,7 @@ impl WriteStorageBackend for ReDBStorageBackend {
 			if items.is_empty() {
 				table.remove(&key).map_err(|_| "Failed to clear resource trace".to_string())?;
 			} else {
-				// The ID is kept with the trace because a failed bake has no resource record to name it.
+				// Keep the ID with the trace since failed bakes have no resource record.
 				let serialized = crate::to_vec(&(id.to_string(), items.to_vec()))
 					.map_err(|_| "Failed to serialize resource trace".to_string())?;
 				table
@@ -1190,13 +1087,10 @@ impl WriteStorageBackend for ReDBStorageBackend {
 		write.commit().map_err(|_| "Failed to commit resource trace".to_string())
 	}
 
-	/// Flushes every deferred commit to disk with one durable commit.
-	///
-	/// The payloads of those commits are synced first, so the flush never publishes a record whose payload could be
-	/// missing after a crash.
+	/// Syncs payloads and flushes all deferred commits in one durable commit.
 	fn persist(&self) -> BoxedFuture<'_, Result<(), String>> {
 		Box::pin(async {
-			let RedbDatabase::Writable(db) = &self.db else {
+			let Some(db) = self.writable_db() else {
 				return Ok(());
 			};
 			self.sync_payloads().await?;
@@ -1219,11 +1113,7 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 		}
 	}
 
-	/// Publishes payload locations and metadata only after each writer satisfies its exact-size reservation.
-	///
-	/// Each payload takes its final place and each record is serialized before the write begins, so the database's
-	/// one writer is held only while the tables change. A group costs one database commit, which is what makes storing
-	/// many small resources fast: a commit writes every page it changed, however little changed in each.
+	/// Publishes payloads and metadata in one deferred write after staging/serializing outside the write lock.
 	fn commit_resources(
 		&self,
 		resources: Vec<WrittenResource>,
@@ -1270,7 +1160,6 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 					prepared_stored_size
 				}
 			};
-			// The references are written in the same transaction as the record, so the two never disagree.
 			#[cfg(debug_assertions)]
 			let references = (!resource.references().is_empty())
 				.then(|| crate::to_vec(&(resource.id().to_string(), resource.references().to_vec())))
@@ -1284,17 +1173,12 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 		}
 
 		let packed_allocator = self.packed_allocator.as_ref();
-		let mut allocator_state = packed_allocator.map(|allocator| allocator.lock_state());
+		let mut allocator_state = packed_allocator.map(PackedResourceAllocator::lock_state);
 
-		let mut write = match &self.db {
-			RedbDatabase::Writable(db) => db.begin_write().map_err(|_| ())?,
-			RedbDatabase::ReadOnly(_) => return Err(()),
-		};
-		// A durable commit per write costs a full disk flush each; `persist` makes a whole bake durable at once.
-		// The records stay consistent after a crash either way, because redb rolls back to the last durable commit.
+		let mut write = self.writable_db().ok_or(())?.begin_write().map_err(|_| ())?;
+		// Deferred durability avoids per-batch fsyncs; `persist` flushes durably at bake end.
 		write.set_durability(redb::Durability::None).map_err(|_| ())?;
 
-		// The packed range each resource replaces, which is free once the write commits.
 		let mut replaced_ranges = Vec::new();
 		{
 			let mut resources_table = write.open_table(RESOURCES_TABLE).map_err(|_| ())?;
@@ -1303,7 +1187,6 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 			let mut packed_offsets = write.open_table(PACKED_RESOURCE_OFFSETS_TABLE).map_err(|_| ())?;
 			#[cfg(debug_assertions)]
 			let mut references_table = write.open_table(RESOURCE_REFERENCES_TABLE).map_err(|_| ())?;
-			// Opened for the first resource that has a producer.
 			let mut provenance = None;
 
 			for (resource_id, packed_range, producer, references, resource, serialized) in &prepared {
@@ -1317,7 +1200,7 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 							u64::try_from(existing.stored_size()).map_err(|_| ())?,
 						));
 					}
-					remove_indexes(&mut class_table, &mut property_table, &existing, resource_id.0);
+					update_indexes(&mut class_table, &mut property_table, &existing, resource_id.0, false);
 				}
 				replaced_ranges.push(replaced_range);
 
@@ -1327,15 +1210,13 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 				} else {
 					let _ = packed_offsets.remove(resource_id);
 				}
-				insert_indexes(&mut class_table, &mut property_table, resource, resource_id.0);
+				update_indexes(&mut class_table, &mut property_table, resource, resource_id.0, true);
 
-				// In the same write as the resource, so a query never finds it before the records that tie it to its
-				// producer.
 				if let Some(producer) = producer {
-					if provenance.is_none() {
-						provenance = Some(ProvenanceTables::open(&write).map_err(|error| log::warn!("{error}"))?);
-					}
-					let tables = provenance.as_mut().expect("the tables were just opened");
+					let tables = match provenance.as_mut() {
+						Some(tables) => tables,
+						None => provenance.insert(ProvenanceTables::open(&write).map_err(|error| log::warn!("{error}"))?),
+					};
 					tables.tie(resource.id(), producer).map_err(|error| log::warn!("{error}"))?;
 				}
 
@@ -1365,47 +1246,35 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 			allocator.warn_if_fragmented();
 		}
 
-		// File mode retains replaced content-addressed extents so a reader that
-		// observed old metadata can still open its payload.
+		// File mode keeps replaced content-addressed files so concurrent readers still open old metadata.
 		Ok(prepared.into_iter().map(|(.., resource, _)| resource).collect())
 	}
 }
 
-/// The `StorageUsage` struct describes the disk space a resource store occupies, so tools can find space that no
-/// resource uses.
-///
-/// Read it with [`ReDBStorageBackend::usage`]. The default is the usage of an empty files-mode store.
+/// Disk usage of a resource store, returned by [`ReDBStorageBackend::usage`].
 #[derive(Clone, Debug, Default)]
 pub struct StorageUsage {
-	/// The size of the resources database in bytes.
 	pub database_size: u64,
-	/// Every payload file in the directory. A files-mode store writes one per payload.
 	pub payload_files: Vec<PayloadFile>,
-	/// The number and total size of staging files that interrupted writes left behind.
+	/// Count and total bytes of leftover staging files.
 	pub staging_files: (usize, u64),
-	/// The pack's size and free space in packed mode, or `None` in files mode.
+	/// Pack size and free space in packed mode, or `None` in files mode.
 	pub pack: Option<PackedFragmentation>,
 }
 
-/// The `PayloadFile` struct names one payload file by what it stores, so a tool can tell whether any resource still
-/// records it.
-///
-/// A resource records the file when its UID, [`SerializableResource::hash`], and
+/// Metadata parsed from a payload file name; matches a resource when UID, [`SerializableResource::hash`], and
 /// [`SerializableResource::encoding`] all match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PayloadFile {
-	/// The UID of the resource the file was written for.
 	pub uid: ResourceId,
-	/// The hash of the decoded payload.
 	pub hash: u64,
-	/// The payload encoding.
 	pub encoding: ResourcePayloadEncoding,
-	/// The file size in bytes.
 	pub size: u64,
 }
 
 /// Selects how one resource store persists binary payloads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "beld", derive(clap::ValueEnum))]
 pub enum ResourceStorageMode {
 	/// Stores each resource payload in its own resource-and-content-hash-named file.
 	#[default]
@@ -1436,24 +1305,22 @@ impl ResourceStorageMode {
 	}
 }
 
-/// Selects whether a file-mode store prepares ordinary textures for native GPU I/O, and which native API they target.
-///
-/// This policy selects the final [`ResourcePayloadEncoding`]; it is not stored as
-/// separate per-resource compression state.
+/// Native GPU I/O texture compression policy; selects the final [`ResourcePayloadEncoding`] in file mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "beld", derive(clap::ValueEnum))]
 pub enum ResourceGpuCompressionPolicy {
 	#[default]
+	#[cfg_attr(feature = "beld", value(name = "none"))]
 	Disabled,
-	/// Bakes textures for Metal I/O on macOS.
+	/// Metal I/O LZ4, which macOS decodes while streaming textures to the GPU.
 	MetalIoLz4,
-	/// Bakes textures for DirectStorage GPU GDeflate decompression on Windows.
+	/// DirectStorage GDeflate, which Windows decompresses on the GPU while streaming textures.
+	#[cfg_attr(feature = "beld", value(name = "dstorage-gdeflate"))]
 	DirectStorageGDeflate,
 }
 
 impl ResourceGpuCompressionPolicy {
-	/// Returns the GPU image compression this build can store and load: Metal I/O LZ4 on macOS and DirectStorage
-	/// GDeflate on Windows, both with GPU processing, and none elsewhere. [`ReDBStorageBackend::new_writable`] rejects
-	/// any other choice the build can't serve.
+	/// Returns the native GPU image compression supported by this build; [`ReDBStorageBackend::new_writable`] rejects others.
 	pub fn native() -> Self {
 		if cfg!(all(target_os = "macos", feature = "gpu-processing")) {
 			Self::MetalIoLz4
@@ -1491,8 +1358,7 @@ impl ResourceGpuCompressionPolicy {
 	}
 }
 
-/// The `ResourceStorageSettings` struct holds the payload layout and native texture compression one store uses, which
-/// must be compatible with each other and with this build.
+/// Store-wide payload layout and native texture compression settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ResourceStorageSettings {
 	storage_mode: ResourceStorageMode,
@@ -1526,7 +1392,31 @@ impl ResourceStorageSettings {
 	}
 }
 
-/// Reads the payload storage mode, when one is stored, and the image compression a store's configuration table holds.
+/// Reads and validates persisted store-wide settings from a read transaction.
+fn read_persisted_settings(
+	read: &redb::ReadTransaction,
+	base_path: &Path,
+) -> Result<ResourceStorageSettings, ResourceStoreOpenError> {
+	let table = read
+		.open_table(STORE_CONFIGURATION_TABLE)
+		.map_err(|error| store_open_error(base_path, "read the store configuration", error))?;
+	let (storage_mode, image_compression) = read_configuration(&table, base_path)?;
+	let storage_mode = storage_mode.ok_or_else(|| ResourceStoreOpenError::Corrupt {
+		path: base_path.to_path_buf(),
+		detail: "the persisted payload storage mode is missing".to_string(),
+	})?;
+	let settings = ResourceStorageSettings {
+		storage_mode,
+		image_compression,
+	};
+	settings.validate().map_err(|reason| ResourceStoreOpenError::Incompatible {
+		path: base_path.to_path_buf(),
+		reason,
+	})?;
+	Ok(settings)
+}
+
+/// Reads the optional payload storage mode and image compression from the configuration table.
 fn read_configuration(
 	table: &impl redb::ReadableTable<&'static str, &'static [u8]>,
 	base_path: &Path,
@@ -1631,42 +1521,32 @@ fn validate_resource_management_signature(base_path: &Path) -> Result<(), String
 	}
 }
 
+fn io_open_error(base_path: &Path, action: &'static str) -> impl FnOnce(std::io::Error) -> ResourceStoreOpenError {
+	let path = base_path.to_path_buf();
+	move |source| ResourceStoreOpenError::Io { path, action, source }
+}
+
 /// Writes one cache-owner signature beside the resource database.
 fn write_resource_cache_signature(
 	base_path: &Path,
 	signature_file: &str,
 	signature: &str,
 ) -> Result<(), ResourceStoreOpenError> {
-	std::fs::write(base_path.join(signature_file), signature).map_err(|source| ResourceStoreOpenError::Io {
-		path: base_path.to_path_buf(),
-		action: "write the resource-management signature",
-		source,
-	})
+	std::fs::write(base_path.join(signature_file), signature)
+		.map_err(io_open_error(base_path, "write the resource-management signature"))
 }
 
-/// Removes every persisted value after a cache owner reports an incompatible signature. Only debug builds call it.
+/// Resets an incompatible store directory (debug builds only).
 fn reset_resource_cache(base_path: &Path) -> Result<(), ResourceStoreOpenError> {
-	std::fs::remove_dir_all(base_path).map_err(|source| ResourceStoreOpenError::Io {
-		path: base_path.to_path_buf(),
-		action: "delete the stale resources directory",
-		source,
-	})?;
+	std::fs::remove_dir_all(base_path).map_err(io_open_error(base_path, "delete the stale resources directory"))?;
 	create_resources_directory(base_path)
 }
 
 fn create_resources_directory(base_path: &Path) -> Result<(), ResourceStoreOpenError> {
-	std::fs::create_dir_all(base_path).map_err(|source| ResourceStoreOpenError::Io {
-		path: base_path.to_path_buf(),
-		action: "create the resources directory",
-		source,
-	})
+	std::fs::create_dir_all(base_path).map_err(io_open_error(base_path, "create the resources directory"))
 }
 
-/// Synchronizes the resource-management implementation marker shared by every database opener.
-///
-/// A matching signature leaves every file in place, so a corrupt database is reported by the open that follows. A
-/// missing or changed signature beside an existing store means its values come from another schema: debug builds
-/// delete the directory so on-demand baking refills it, and release builds leave it for the user to replace.
+/// Synchronizes the resource-management signature marker; resets stale stores in debug and rejects them in release.
 fn sync_resource_management_signature(base_path: &Path) -> Result<(), ResourceStoreOpenError> {
 	create_resources_directory(base_path)?;
 
@@ -1696,21 +1576,16 @@ fn sync_resource_management_signature(base_path: &Path) -> Result<(), ResourceSt
 	write_resource_cache_signature(base_path, RESOURCE_MANAGEMENT_SIGNATURE_FILE, RESOURCE_MANAGEMENT_CODE_HASH)
 }
 
-/// Sorts a redb failure during an open into the cause a caller can act on.
-///
-/// `action` completes "could not ..." for file-system failures, such as "open 'resources.db'".
+/// Maps a redb open failure to [`ResourceStoreOpenError`]; `action` completes `"could not ..."` for I/O errors.
 fn store_open_error(base_path: &Path, action: &'static str, error: impl Into<redb::Error>) -> ResourceStoreOpenError {
 	let path = base_path.to_path_buf();
 	match error.into() {
 		redb::Error::DatabaseAlreadyOpen => ResourceStoreOpenError::InUse { path },
-		// redb reports a file without a valid header, such as one another tool wrote, as invalid data.
 		redb::Error::Io(source) if source.kind() == std::io::ErrorKind::InvalidData => ResourceStoreOpenError::Corrupt {
 			path,
 			detail: source.to_string(),
 		},
 		redb::Error::Io(source) => ResourceStoreOpenError::Io { path, action, source },
-		// Damaged pages, an old file format, a refused repair, and missing or mistyped tables all mean that this
-		// file cannot serve as the store's database.
 		error => ResourceStoreOpenError::Corrupt {
 			path,
 			detail: error.to_string(),
@@ -1718,18 +1593,34 @@ fn store_open_error(base_path: &Path, action: &'static str, error: impl Into<red
 	}
 }
 
-/// Begins a write whose commit reaches the disk.
-///
-/// The commit also saves which pages of the file are in use. A store whose program stopped without closing it then
-/// opens at once; without that record, opening it reads and checks every page, which takes minutes for a large store.
+/// Begins a durable write with quick-repair enabled so crash recovery avoids full-database scans.
 fn begin_durable_write(db: &redb::Database) -> Result<redb::WriteTransaction, redb::TransactionError> {
 	let mut write = db.begin_write()?;
 	write.set_quick_repair(true);
 	Ok(write)
 }
 
-/// The `ProvenanceTables` struct keeps the two tables that hold provenance in step within one write: the records, and the
-/// outputs of each bake.
+fn clear_table<K: redb::Key + 'static, V: redb::Value + 'static>(
+	table: &mut redb::Table<'_, K, V>,
+	label: &str,
+) -> Result<(), String> {
+	table
+		.retain(|_, _| false)
+		.map_err(|error| resource_clear_error(&format!("clear {label}"), error))
+}
+
+fn open_and_clear<K: redb::Key + 'static, V: redb::Value + 'static>(
+	write: &redb::WriteTransaction,
+	definition: redb::TableDefinition<'_, K, V>,
+	label: &str,
+) -> Result<(), String> {
+	let mut table = write
+		.open_table(definition)
+		.map_err(|error| resource_clear_error(&format!("open {label}"), error))?;
+	clear_table(&mut table, label)
+}
+
+/// Keeps the provenance records and bake-outputs tables in sync within one write transaction.
 struct ProvenanceTables<'a> {
 	records: redb::Table<'a, [u8; 16], &'static [u8]>,
 	outputs: redb::Table<'a, [u8; 32], &'static str>,
@@ -2019,43 +1910,25 @@ fn extract_string(value: &QueryableValue) -> Option<&str> {
 	}
 }
 
-fn remove_indexes(
+fn update_indexes(
 	class_table: &mut redb::Table<&[u8], [u8; 16]>,
 	property_table: &mut redb::Table<&[u8], [u8; 16]>,
 	resource: &SerializableResource,
 	resource_key: [u8; 16],
+	insert: bool,
 ) {
-	let class_key = class_index_key(&resource.class, resource_key);
-	let _ = class_table.remove(class_key.as_slice());
-
-	for property in &resource.queryable_properties {
-		let QueryableProperty { name, value } = property;
-		let Some(value) = extract_string(value) else {
-			continue;
-		};
-
-		let property_key = property_index_key(&resource.class, name, value, resource_key);
-		let _ = property_table.remove(property_key.as_slice());
-	}
-}
-
-fn insert_indexes(
-	class_table: &mut redb::Table<&[u8], [u8; 16]>,
-	property_table: &mut redb::Table<&[u8], [u8; 16]>,
-	resource: &SerializableResource,
-	resource_key: [u8; 16],
-) {
-	let class_key = class_index_key(&resource.class, resource_key);
-	class_table.insert(class_key.as_slice(), resource_key).unwrap();
-
-	for property in &resource.queryable_properties {
-		let QueryableProperty { name, value } = property;
-		let Some(value) = extract_string(value) else {
-			continue;
-		};
-
-		let property_key = property_index_key(&resource.class, name, value, resource_key);
-		property_table.insert(property_key.as_slice(), resource_key).unwrap();
+	let apply = |table: &mut redb::Table<&[u8], [u8; 16]>, key: &[u8]| {
+		if insert {
+			table.insert(key, resource_key).unwrap();
+		} else {
+			let _ = table.remove(key);
+		}
+	};
+	apply(class_table, &class_index_key(&resource.class, resource_key));
+	for QueryableProperty { name, value } in &resource.queryable_properties {
+		if let Some(value) = extract_string(value) {
+			apply(property_table, &property_index_key(&resource.class, name, value, resource_key));
+		}
 	}
 }
 
@@ -2070,19 +1943,16 @@ const RESOURCE_PROPERTY_INDEX_TABLE: redb::TableDefinition<&[u8], [u8; 16]> =
 const RESOURCE_TRACES_TABLE: redb::TableDefinition<[u8; 16], &[u8]> = redb::TableDefinition::new("resource-traces");
 #[cfg(debug_assertions)]
 const RESOURCE_REFERENCES_TABLE: redb::TableDefinition<[u8; 16], &[u8]> = redb::TableDefinition::new("resource-references");
-/// What the store remembers about how each resource ID came to be stored: its ID and its [`Provenance`].
+/// Stores `(id, Provenance)` per resource UID.
 const RESOURCE_PROVENANCE_TABLE: redb::TableDefinition<[u8; 16], &[u8]> = redb::TableDefinition::new("resource-provenance");
-/// The tables besides the resources table that hold at most one record per resource UID and lose it when the resource
-/// is deleted.
+/// Per-UID record tables cleared/deleted alongside `RESOURCES_TABLE`.
 #[cfg(debug_assertions)]
 const RECORD_TABLES: [redb::TableDefinition<[u8; 16], &[u8]>; 3] =
 	[RESOURCE_PROVENANCE_TABLE, RESOURCE_TRACES_TABLE, RESOURCE_REFERENCES_TABLE];
 #[cfg(not(debug_assertions))]
 const RECORD_TABLES: [redb::TableDefinition<[u8; 16], &[u8]>; 1] = [RESOURCE_PROVENANCE_TABLE];
 
-/// The other resources each ID's bake stored, one row for each: the UID of the bake, then the UID of the resource, and
-/// the resource's ID. A row for each, instead of one list in the record, keeps the cost of storing a resource the same
-/// however many its bake stored before.
+/// Per-output rows `(producer_uid || output_uid) -> output_id` so appending outputs stays O(1).
 const RESOURCE_OUTPUTS_TABLE: redb::TableDefinition<[u8; 32], &str> = redb::TableDefinition::new("resource-outputs");
 
 const RESOURCE_MANAGEMENT_CODE_HASH: &str = env!("RESOURCE_MANAGEMENT_CODE_HASH");
@@ -2098,19 +1968,15 @@ const RESOURCE_STORE_RECOVERY_DOCS_PATH: &str = "use/resources/bake#fix-a-resour
 #[cfg(test)]
 mod tests;
 
-/// How many payload syncs a flush runs at once. Each sync opens and closes its file, and running several hides those
-/// round trips, while the bound keeps the blocking pool's threads free for other work.
+/// Bounded concurrent payload syncs per flush to hide open/close latency without saturating the blocking pool.
 const PAYLOAD_SYNCS_IN_FLIGHT: usize = 16;
 
-/// Writes one payload file's data to the drive.
-///
-/// Compio syncs with a plain `fsync` on Apple platforms, where the standard library's `sync_data` also flushes the
-/// whole drive cache, once per payload. The durable commit that follows flushes that cache once for every payload.
+/// Syncs one payload file; uses compio's `fsync` on Apple so the following durable commit flushes the drive cache once.
 async fn sync_payload(path: &std::path::Path) -> std::io::Result<()> {
-	// Windows flushes only through a handle opened for writing; nothing is written.
+	// Windows requires a writable handle to flush.
 	let file = match compio::fs::OpenOptions::new().write(true).open(path).await {
 		Ok(file) => file,
-		// The resource was replaced or deleted after it was published, so no record names this file anymore.
+		// Replaced or deleted after publishing.
 		Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
 		Err(error) => return Err(error),
 	};
@@ -2134,12 +2000,12 @@ use self::packed_allocator::{PackedRange, PackedResourceAllocator};
 use super::transaction::ResourceReservation;
 use super::{
 	Query, QueryCursor, QueryError, QueryPage, ReadStorageBackend, ResourceTransaction, ResourceTransactionCommit,
-	ResourceWriteOutput, ResourceWriter, StagedResourceFile, WriteStorageBackend, WrittenResource,
+	ResourceWriter, StagedResourceFile, WriteStorageBackend, WrittenResource,
 };
 #[cfg(debug_assertions)]
 use crate::ResourceTraceItem;
 use crate::{
-	ProcessedAsset, QueryableProperty, QueryableValue, SerializableResource, asset,
+	ProcessedAsset, QueryableProperty, QueryableValue, SerializableResource,
 	asset::Provenance,
 	r#async::{self, BoxedFuture, File as AsyncFile},
 	resource::{

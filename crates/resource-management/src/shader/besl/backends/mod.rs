@@ -737,6 +737,138 @@ pub(crate) struct IntrinsicRequirements {
 	pub(crate) uses_texture_size: bool,
 }
 
+/// Validates stage-specific storage, raster builtins, and subgroup usage, returning the shader's intrinsic requirements.
+pub(crate) fn prepare_shader_requirements(
+	program: &besl::Program,
+	stage: crate::shader::generator::Stages,
+	order: &[besl::NodeId],
+	allow_tile_subgroups: bool,
+) -> Result<IntrinsicRequirements, ()> {
+	crate::shader::generator::validate_workgroup_storage_stage(program, &stage, order)?;
+	crate::shader::generator::validate_raster_builtins(program, &stage, order)?;
+	let requirements = intrinsic_requirements(program, order);
+	let subgroups_allowed = matches!(
+		stage,
+		crate::shader::generator::Stages::Compute { .. }
+			| crate::shader::generator::Stages::Task { .. }
+			| crate::shader::generator::Stages::Mesh { .. }
+	) || (allow_tile_subgroups && matches!(stage, crate::shader::generator::Stages::Tile { .. }));
+	if requirements.uses_subgroup_intrinsics && !subgroups_allowed {
+		return Err(());
+	}
+	Ok(requirements)
+}
+
+/// Reports whether the shader needs ray tracing support: it is a ray tracing stage, runs ray queries, or
+/// declares a `Hit` or an acceleration structure.
+pub(crate) fn uses_ray_tracing(
+	program: &besl::Program,
+	stage: crate::shader::generator::Stages,
+	order: &[besl::NodeId],
+	requirements: &IntrinsicRequirements,
+) -> bool {
+	stage.is_ray_tracing()
+		|| requirements.uses_intersect
+		|| requirements.uses_trace_occlusion
+		|| order.iter().any(|node| declares_ray_tracing(program, node))
+}
+
+/// Returns the payload struct name for ray tracing stages (`invoke` payload for ray generation, return type for closest hit).
+pub(crate) fn ray_tracing_payload_name(
+	program: &besl::Program,
+	stage: crate::shader::generator::Stages,
+	main: &besl::NodeId,
+	order: &[besl::NodeId],
+) -> Option<besl::Name> {
+	let payload = match stage {
+		crate::shader::generator::Stages::RayGeneration => invoke_payload(program, order),
+		crate::shader::generator::Stages::ClosestHit => match program[main].node() {
+			besl::Nodes::Function { return_type, .. } => Some(*return_type),
+			_ => None,
+		},
+		_ => None,
+	};
+	payload.and_then(|payload| program[payload].get_name())
+}
+
+/// Names the struct a ray generation shader and the closest hits it runs exchange: the payload, then the hit.
+pub(crate) const CALL_STRUCT: &str = "_besl_call";
+
+/// Names the callable data variable holding one [`CALL_STRUCT`] in GLSL and HLSL ray tracing stages.
+pub(crate) const CALL_DATA: &str = "_besl_call_data";
+
+/// Names the function that runs a closest hit's `main`, which the ray tracing entry point calls.
+pub(crate) const CLOSEST_HIT_MAIN: &str = "_besl_closest_hit_main";
+
+/// Emits a closest-hit stage value (`hit_distance`, etc.) as a member of [`CALL_DATA`]'s hit.
+pub(crate) fn emit_call_data_hit_value<'a, G: crate::shader::generator::NodeEmitter<'a>>(
+	string: &mut String,
+	name: &str,
+) {
+	let _ = std::fmt::Write::write_fmt(string, format_args!("{CALL_DATA}.hit.{}", G::identifier(hit_member(name))));
+}
+
+/// Emits the ray-tracing `Hit` struct using `emit_member_type` for each field's backend type.
+pub(crate) fn emit_hit_struct<'a, G: crate::shader::generator::NodeEmitter<'a>>(
+	generator: &G,
+	string: &mut String,
+	emit_member_type: impl Fn(&mut String, &str),
+) {
+	generator.emit_named_struct_start(string, besl::HIT_STRUCT);
+	for (name, r#type) in besl::HIT_MEMBERS {
+		generator.emit_indentation(string, 1);
+		emit_member_type(string, r#type);
+		string.push(' ');
+		G::identifier(name).push_to(string);
+		generator.emit_statement_end(string);
+	}
+	generator.emit_struct_declaration_end(string);
+}
+
+/// Emits `VertexOutput` and `PrimitiveOutput` mesh structs, placing `position_field` first, optional `layer_field`
+/// first in `PrimitiveOutput`, and delegating each per-vertex / per-primitive output to `emit_field`.
+pub(crate) fn emit_mesh_output_structs<'a, 'b, G: crate::shader::generator::NodeEmitter<'a>>(
+	generator: &G,
+	string: &mut String,
+	outputs: impl IntoIterator<Item = &'b besl::NodeId> + Clone,
+	position_field: &str,
+	layer_field: Option<&str>,
+	emit_field: impl Fn(&mut String, &str, &besl::NodeId, u8),
+) {
+	let program = generator.program();
+	let emit_rate = |string: &mut String, vertex_rate: bool| {
+		for output in outputs.clone() {
+			if let besl::Nodes::Output {
+				name,
+				location,
+				format,
+				count: Some(_),
+				per_vertex,
+			} = program[output].node()
+				&& *per_vertex == vertex_rate
+			{
+				emit_field(string, program.text(*name), format, *location);
+			}
+		}
+	};
+
+	generator.emit_named_struct_start(string, "VertexOutput");
+	generator.emit_indentation(string, 1);
+	string.push_str(position_field);
+	generator.emit_statement_end(string);
+	emit_rate(string, true);
+	generator.emit_struct_declaration_end(string);
+
+	generator.emit_named_struct_start(string, "PrimitiveOutput");
+	if let Some(layer_field) = layer_field {
+		generator.emit_indentation(string, 1);
+		string.push_str(layer_field);
+		generator.emit_statement_end(string);
+	}
+	emit_rate(string, false);
+	generator.emit_struct_declaration_end(string);
+}
+
 /// Records the intrinsics that the code of every node in `order` calls, walking each body once.
 ///
 /// It does not search the bodies of called functions, so pass every emitted function, as
@@ -755,7 +887,7 @@ fn intrinsic_requirements(program: &besl::Program, order: &[besl::NodeId]) -> In
 					"sincos" => requirements.uses_sincos = true,
 					"find_lsb" => requirements.uses_find_lsb = true,
 					"fma" => requirements.uses_fma = true,
-					"f16" | "vec2f16" | "vec3f16" | "vec4f16" => requirements.uses_f16 = true,
+					name if crate::shader::generator::is_f16_besl_type(name) => requirements.uses_f16 = true,
 					"subgroup_lane_index" => {
 						requirements.uses_subgroup_intrinsics = true;
 						requirements.uses_simd_lane_id = true;

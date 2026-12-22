@@ -10,9 +10,9 @@ use super::{
 	UI_BLUR_GAUSSIAN_SUPPORT, UI_BLUR_HALF_DOWNSCALE, UI_KIND_BLUR,
 	UI_KIND_CURVE, UI_KIND_IMAGE, UI_KIND_INSET_SHADOW, UI_KIND_RECT, UI_KIND_SAMPLED_SHADOW, UI_KIND_SECTOR, UI_KIND_SHADOW,
 	UI_KIND_TRAPEZOID, UI_SLUG_BAND_CAPACITY, UI_SLUG_CURVE_CAPACITY, UiBlurDrawElement, UiBlurFilterPush,
-	UiBlurHalfPathRegions, UiBlurKernel, UiBlurPathRegions, UiClipMaskEntry, UiCurveDrawElement, UiDrawElement, UiDrawList,
+	UiBlurHalfPathRegions, UiBlurKernel, UiBlurPathRegions, UiBuilt, UiClipMaskEntry, UiCurveDrawElement, UiDrawElement, UiDrawList,
 	UiDrawMotion, UiDrawPlace, UiGlyphCurves, UiImageDrawElement, UiMaskTable, UiMotionBlur, UiPaint, UiPaintEntry,
-	UiPaintTable, UiPixelRegion, UiPrimitive, UiPrimitives, UiStep, UiTextDrawElement, blur_backdrop_reads,
+	UiPaintTable, UiPixelRegion, UiPrimitive, UiStep, UiTextDrawElement, blur_backdrop_reads,
 	blur_full_dispatch_regions, blur_half_dispatch_regions, blur_half_extent, blur_half_sigma, blur_image_extent,
 	blur_resolution_mix, blur_sigma, blur_uses_full_resolution, blur_uses_half_resolution, blur_window,
 	build_ui_primitives_uncached, build_ui_slug_geometry, clear_primitive, curve_bits, curve_piece_count,
@@ -318,13 +318,13 @@ fn image_pixels(width: u32, height: u32) -> Vec<u8> {
 	vec![255; width as usize * height as usize * 4]
 }
 
-fn build<'a>(
+fn build(
 	draw_list: &UiDrawList,
 	viewport: Extent,
-	arena: &'a bumpalo::Bump,
-) -> (Vec<UiPrimitive>, UiPrimitives<'a>, UiMaskTable, UiPaintTable) {
+	arena: &bumpalo::Bump,
+) -> (Vec<UiPrimitive>, UiBuilt, UiMaskTable, UiPaintTable) {
 	let (mut masks, mut paints) = (UiMaskTable::default(), UiPaintTable::default());
-	let output = build_ui_primitives_uncached(draw_list, viewport, arena, Vec::new(), &mut masks, &mut paints);
+	let output = build_ui_primitives_uncached(draw_list, viewport, arena, &mut masks, &mut paints);
 	assert_eq!(output.primitives[0], clear_primitive(viewport));
 	(output.primitives[1..].to_vec(), output, masks, paints)
 }

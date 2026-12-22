@@ -1,6 +1,6 @@
 //! The main screen's menu: what to start with, over the game's frame drawn as text; see [`crate::editor::ascii`].
 
-use super::Shell;
+use super::{Shell, ShellAction};
 use crate::editor::ascii;
 use crate::editor::interaction::bindings::Key;
 use crate::editor::kit::theme::{ROW_HEIGHT, TEXT, TextRole, VALUE_FONT, hex, solid};
@@ -27,6 +27,10 @@ const ITEM_PADDING: f32 = 8.0;
 const SHEET: RGBA = hex(0x090A0C, 0.97);
 /// How far below its place the menu starts as it arrives.
 const RISE: f32 = 16.0;
+/// The depths of the text and of the menu over it. They're the lowest, so the drawers cover the text as they arrive, and
+/// toasts, which stack downward from depth 0, cover both.
+const PICTURE_DEPTH: i32 = i32::MIN;
+const MENU_DEPTH: i32 = PICTURE_DEPTH + 1;
 
 /// Shows the menu while the main screen is the top layer, for as long as the shell runs.
 pub(super) async fn home(ctx: &mut EvaluationContext<Shell>) {
@@ -47,6 +51,7 @@ pub(super) async fn picture(ctx: &mut EvaluationContext<Shell>) {
 		.element("sheet")
 		.container(|c| {
 			c.clip(true)
+				.depth(PICTURE_DEPTH)
 				.style([solid(SHEET)])
 				.opacity(0.0)
 				.flow(|input: FlowInput| FlowOutput::new(input.cursor(), input.cursor()))
@@ -89,6 +94,7 @@ async fn menu(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
 		.container(|c| {
 			c.role(crate::ui::Role::Group)
 				.label("Main screen")
+				.depth(MENU_DEPTH)
 				.width(WIDTH.into())
 				.height(HEIGHT.into())
 				.flow(flow::column_with_gap(GAP))
@@ -125,8 +131,9 @@ async fn menu(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
 			_ = anything.clicked() => Some(Scope::All),
 			_ = level.clicked() => Some(Scope::Folders(Create::Level)),
 		};
-		if asked.is_some() {
-			ctx.with(move |shell: &mut Shell| shell.ask_palette = asked).await;
+		if let Some(scope) = asked {
+			ctx.with(move |shell: &mut Shell| shell.queue(ShellAction::OpenPalette(scope)))
+				.await;
 		}
 		let open = open.latest().copied().unwrap_or(true);
 		shown

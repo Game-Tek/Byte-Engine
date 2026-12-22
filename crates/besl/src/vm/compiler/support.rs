@@ -19,63 +19,75 @@ pub(super) struct ResolvedStageOutput {
 	pub(super) count: usize,
 }
 
-pub(super) struct ResolvedTaskPayloadAccess {
-	pub(super) name: String,
-	pub(super) index_expression: NodeId,
-	pub(super) count: usize,
-	pub(super) value_type: ValueType,
+/// Distinguishes workgroup-shared memory from mesh/task payload storage.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SharedStorageKind {
+	Workgroup,
+	TaskPayload,
 }
 
-/// The `ResolvedWorkgroupAccess` struct carries one typed workgroup value into instruction lowering.
-pub(super) struct ResolvedWorkgroupAccess {
+/// The `ResolvedSharedAccess` struct carries one typed workgroup or task-payload reference into instruction lowering.
+pub(super) struct ResolvedSharedAccess {
+	pub(super) kind: SharedStorageKind,
 	pub(super) name: String,
 	pub(super) index_expression: Option<NodeId>,
 	pub(super) count: usize,
 	pub(super) value_type: ValueType,
 }
 
-/// Resolves a workgroup reference without confusing it with descriptor-backed memory.
-pub(super) fn resolve_workgroup_access(
+/// Resolves a workgroup or task-payload reference without confusing it with descriptor-backed memory.
+pub(super) fn resolve_shared_access(
 	program: &Program,
 	expression: &NodeId,
-) -> Result<Option<ResolvedWorkgroupAccess>, VmError> {
-	let (workgroup, index_expression) = {
-		let borrowed = &program[expression];
-		match borrowed.node() {
-			Nodes::Expression(Expressions::Accessor { left, right }) => {
-				let Some(workgroup) = extract_workgroup_reference(program, left) else {
-					return Ok(None);
-				};
-				(workgroup, Some(*right))
-			}
-			_ => {
-				let Some(workgroup) = extract_workgroup_reference(program, expression) else {
-					return Ok(None);
-				};
-				(workgroup, None)
-			}
+) -> Result<Option<ResolvedSharedAccess>, VmError> {
+	let is_shared = |node: &Nodes| matches!(node, Nodes::Workgroup { .. } | Nodes::TaskPayload { .. });
+	let (declaration, index_expression) = match program[expression].node() {
+		Nodes::Expression(Expressions::Accessor { left, right }) => {
+			let Some(declaration) = extract_declaration_reference(program, left, is_shared) else {
+				return Ok(None);
+			};
+			(declaration, Some(*right))
+		}
+		_ => {
+			let Some(declaration) = extract_declaration_reference(program, expression, is_shared) else {
+				return Ok(None);
+			};
+			(declaration, None)
 		}
 	};
-	let workgroup = &program[workgroup];
-	let Nodes::Workgroup {
-		name,
-		format,
-		count: declared_count,
-	} = workgroup.node()
-	else {
-		unreachable!(
+	match program[declaration].node() {
+		Nodes::Workgroup {
+			name,
+			format,
+			count: declared_count,
+		} => {
+			if index_expression.is_some() && declared_count.is_none() {
+				return Ok(None);
+			}
+			Ok(Some(ResolvedSharedAccess {
+				kind: SharedStorageKind::Workgroup,
+				name: program.text(*name).to_string(),
+				index_expression,
+				count: declared_count.map_or(1, |count| count.get()),
+				value_type: resolve_value_type(program, format)?,
+			}))
+		}
+		Nodes::TaskPayload { name, format, count } => {
+			if index_expression.is_none() {
+				return Ok(None);
+			}
+			Ok(Some(ResolvedSharedAccess {
+				kind: SharedStorageKind::TaskPayload,
+				name: program.text(*name).to_string(),
+				index_expression,
+				count: count.get(),
+				value_type: resolve_value_type(program, format)?,
+			}))
+		}
+		_ => unreachable!(
 			"Invalid resolved workgroup reference. The most likely cause is that workgroup reference extraction returned a different node kind."
-		)
-	};
-	if index_expression.is_some() && declared_count.is_none() {
-		return Ok(None);
+		),
 	}
-	Ok(Some(ResolvedWorkgroupAccess {
-		name: program.text(*name).to_string(),
-		index_expression,
-		count: declared_count.map_or(1, |count| count.get()),
-		value_type: resolve_value_type(program, format)?,
-	}))
 }
 
 /// Peels single-element expression groups and member wrappers around a declaration node matched by `matches`.
@@ -88,32 +100,6 @@ fn extract_declaration_reference(program: &Program, expression: &NodeId, matches
 		Nodes::Expression(Expressions::Member { source, .. }) if matches(program[source].node()) => Some(*source),
 		_ => None,
 	}
-}
-
-/// Peels expression wrappers around a directly referenced workgroup declaration.
-pub(super) fn extract_workgroup_reference(program: &Program, expression: &NodeId) -> Option<NodeId> {
-	extract_declaration_reference(program, expression, |node| matches!(node, Nodes::Workgroup { .. }))
-}
-
-pub(super) fn resolve_task_payload_access(
-	program: &Program,
-	expression: &NodeId,
-) -> Result<Option<ResolvedTaskPayloadAccess>, VmError> {
-	let Nodes::Expression(Expressions::Accessor { left, right }) = program[expression].node() else {
-		return Ok(None);
-	};
-	let Some(payload) = extract_declaration_reference(program, left, |node| matches!(node, Nodes::TaskPayload { .. })) else {
-		return Ok(None);
-	};
-	let Nodes::TaskPayload { name, format, count } = program[payload].node() else {
-		unreachable!("Task-payload references are validated before resolving their layout")
-	};
-	Ok(Some(ResolvedTaskPayloadAccess {
-		name: program.text(*name).to_string(),
-		index_expression: *right,
-		count: count.get(),
-		value_type: resolve_value_type(program, format)?,
-	}))
 }
 
 /// The `FunctionParameter` struct links one lexical parameter identity to its portable VM value type.

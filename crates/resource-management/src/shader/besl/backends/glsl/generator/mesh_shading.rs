@@ -37,7 +37,7 @@ impl<'p> Generator<'p> {
 	/// Invocation zero clears the count first, so a workgroup that never sets it emits no mesh workgroups. The
 	/// barriers order that clear and the count BESL sets against the reads around them.
 	pub(super) fn emit_task_entry_point(&mut self, string: &mut String, main: &besl::NodeId) -> Result<(), ()> {
-		self.emit_main_as(string, main, TASK_MAIN, 0)?;
+		self.emit_function_as(string, main, TASK_MAIN, 0)?;
 		let _ = write!(
 			string,
 			"void main(){{if(gl_LocalInvocationIndex==0u){{{TASK_MESH_COUNT}=0u;}}barrier();{TASK_MAIN}();barrier();EmitMeshTasksEXT({TASK_MESH_COUNT},1u,1u);}}{}",

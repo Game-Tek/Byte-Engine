@@ -230,7 +230,7 @@ mod tests {
 	use crate::ui::{
 		EdgeFeather,
 		components::{curve::CurveSegment, path::FillRule},
-		render_pass::{UI_KIND_PATH, UI_KIND_SAMPLED_SHADOW, UiBlurSource, UiShapeShadow, UiStep, build_ui_primitives},
+		render_pass::{UI_KIND_PATH, UI_KIND_SAMPLED_SHADOW, UiBlurSource, UiBuilt, UiShapeShadow, UiStep, build_ui_primitives},
 	};
 
 	fn shape(id: u64, segments: Vec<CurveSegment>) -> UiPathShape {
@@ -312,11 +312,12 @@ mod tests {
 			]
 		);
 
-		let output = build_ui_primitives(
+		let mut output = UiBuilt::default();
+		build_ui_primitives(
 			&draw_list,
 			viewport,
 			&arena,
-			Vec::new(),
+			&mut output,
 			None,
 			&mut masks,
 			&mut UiPaintTable::default(),

@@ -1,9 +1,5 @@
-//! Reads gamepads and joysticks over HID and records their sticks, triggers, and buttons as input.
-//!
-//! [`GamepadSystem`] finds the connected controllers when the application starts, scans again when the operating
-//! system reports that a device connected or disconnected, and decodes each controller's reports into `Gamepad.*`
-//! triggers. It also sends the outputs an application sets with [`SetDeviceOutput`](super::super::SetDeviceOutput), such as
-//! rumble and light color, encoded in each controller's own output report.
+//! HID gamepad/joystick polling and output encoding via [`GamepadSystem`].
+//! Decodes controller reports into `Gamepad.*` triggers and sends [`SetDeviceOutput`](super::super::SetDeviceOutput) rumble/lights per protocol.
 
 use std::time::{Duration, Instant};
 
@@ -94,8 +90,7 @@ const MAX_OUTPUT_REPORT_SIZE: usize = 78;
 /// How often Xbox One rumble is sent again while a motor runs, inside the 2.55 s the controller runs it for.
 const XBOX_ONE_RUMBLE_REFRESH: Duration = Duration::from_secs(1);
 
-/// The output names a gamepad accepts, as `SetDeviceOutput` names them. See
-/// [device outputs](/docs/reference/input/outputs).
+/// Output names accepted by `SetDeviceOutput` on gamepads.
 const LOW_FREQUENCY_RUMBLE: &str = "Gamepad.LowFrequencyRumble";
 const HIGH_FREQUENCY_RUMBLE: &str = "Gamepad.HighFrequencyRumble";
 const LIGHT: &str = "Gamepad.Light";
@@ -106,8 +101,7 @@ const SET_RUMBLE: u8 = 1 << 0;
 const SET_LIGHT: u8 = 1 << 1;
 const SET_PLAYER_LIGHTS: u8 = 1 << 2;
 
-/// The `GamepadOutput` struct holds the outputs an application set on one controller, so they can be encoded into
-/// that controller's output report once per frame.
+/// Desired per-controller outputs flushed into a protocol-specific HID report once per frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct GamepadOutput {
 	/// The heavy motor's strength, from 0 to 1.
@@ -118,13 +112,11 @@ struct GamepadOutput {
 	light: [u8; 3],
 	/// One bit for each player indicator light, the leftmost first.
 	player_lights: u8,
-	/// Which outputs the application has set. A report enables only those, so the controller keeps showing its own
-	/// state for the rest.
+	/// Bitmask of outputs set by the app so untouched controller features keep their native state.
 	set: u8,
 }
 
-/// The `OutputProtocol` enum names the output report format a connected controller takes, which depends on its kind
-/// and on how it is connected.
+/// Controller- and transport-specific HID output report format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputProtocol {
 	DualShock4Usb,
@@ -138,11 +130,7 @@ enum OutputProtocol {
 	Xbox360,
 }
 
-/// The `GamepadSystem` struct owns every connected controller so the application can turn their reports into input.
-///
-/// Create it when the application starts, then call [`GamepadSystem::poll`] once per frame. Pass
-/// [`GamepadSystem::monitor`] to `ghi::platform::window::App::wake_on_hid_changes` so a connecting controller wakes an idle
-/// application.
+/// Owns connected HID controllers; call [`GamepadSystem::poll`] per frame and pass [`GamepadSystem::monitor`] to wake idle loops.
 pub(crate) struct GamepadSystem {
 	scanner: Scanner,
 	/// Reports device changes; `None` when the operating system refused the subscription.
@@ -155,9 +143,7 @@ pub(crate) struct GamepadSystem {
 }
 
 impl GamepadSystem {
-	/// Subscribes to device changes, then opens the controllers connected now.
-	///
-	/// Next, call [`GamepadSystem::poll`] once per frame.
+	/// Subscribes to HID hotplug notifications, then opens currently connected controllers.
 	pub(crate) fn new() -> Self {
 		// Subscribing first means a controller that connects during the scan is reported as a change.
 		let monitor = Monitor::new().map_err(|error| warn!("{error}")).ok();
@@ -177,16 +163,12 @@ impl GamepadSystem {
 		self.monitor.as_ref()
 	}
 
-	/// Reports whether the application must poll on a timer: controllers report input only when read, and without
-	/// a monitor new controllers only appear through timed scans.
+	/// True when polling is required (connected controllers need reads, or no hotplug monitor requires timed rescans).
 	pub(crate) fn needs_polling(&self) -> bool {
 		!self.devices.is_empty() || self.monitor.is_none()
 	}
 
-	/// Applies device changes, then records every controller's state changes into `input`.
-	///
-	/// New controllers become devices of `device_class`. Without a device class, they are dropped with a warning,
-	/// because the application never called `GraphicsApplication::setup_default_input`.
+	/// Handles hotplug rescans, attaches new devices to `device_class`, records input deltas, and flushes outputs.
 	pub(crate) fn poll(&mut self, input: &mut InputCollector, device_class: Option<DeviceClassHandle>) {
 		let changed = match &mut self.monitor {
 			Some(monitor) => monitor.take_changed(),
@@ -231,18 +213,14 @@ impl GamepadSystem {
 		}
 	}
 
-	/// Reports whether `device_handle` is a connected controller that takes at least one output, so outputs sent to a
-	/// seat skip the placeholder Gamepad device, read-only controllers, and joysticks without motors.
+	/// True if `device_handle` is a writable connected controller supporting at least one output.
 	pub(crate) fn takes_outputs(&self, device_handle: DeviceHandle) -> bool {
 		self.devices.iter().any(|device| {
 			device.device_handle == Some(device_handle) && device.can_write() && supported_outputs(device.kind) != 0
 		})
 	}
 
-	/// Records an output an application set on a controller, to send on the next [`GamepadSystem::poll`].
-	///
-	/// An output the controller doesn't take, a value of the wrong type, or a device that isn't a connected
-	/// controller logs one warning for each device and output name, and is ignored.
+	/// Queues an output for the next [`GamepadSystem::poll`]; invalid/unsupported targets warn once and are ignored.
 	pub(crate) fn set_output(&mut self, device_handle: DeviceHandle, name: &'static str, value: Value) {
 		let Some(device) = self
 			.devices
@@ -298,9 +276,7 @@ impl GamepadSystem {
 		device.queue_output(output);
 	}
 
-	/// Logs `warning` the first time it happens for `device_handle` and `name`, so a value set every frame logs once.
-	///
-	/// Outputs of other devices, such as XR controllers, report through it too, so every device output warns the same way.
+	/// Logs `warning` at most once per `(device_handle, name)` (shared with other device types like XR).
 	pub(crate) fn warn_output_once(&mut self, device_handle: DeviceHandle, name: &'static str, warning: &str) {
 		if self.warned_outputs.contains(&(device_handle, name)) {
 			return;
@@ -312,11 +288,7 @@ impl GamepadSystem {
 		);
 	}
 
-	/// Scans the connected controllers, opens new ones, and drops the ones that disconnected.
-	///
-	/// Known controllers are matched by borrowed path, so a scan allocates only for new controllers. A controller
-	/// that fails to open is skipped and retried on the next change. On Linux that change comes when udev grants
-	/// access to a node it reported too early.
+	/// Reconciles connected controllers by borrowed path (allocating only for new ones); failed opens retry on next change.
 	fn rescan(&mut self) {
 		self.last_scan = Instant::now();
 		self.devices.iter_mut().for_each(GamepadDevice::begin_scan);
@@ -371,8 +343,7 @@ impl GamepadDevice {
 		self.device_handle.is_some()
 	}
 
-	/// Creates the controller's input device in `input` when it has none yet. Each physical controller gets its own,
-	/// so player and device routing keep them apart.
+	/// Lazily registers a dedicated input device in `input` so per-controller routing stays separate.
 	fn attach_input_device(&mut self, input: &mut InputCollector, device_class: &DeviceClassHandle) {
 		if self.device_handle.is_none() {
 			self.device_handle = Some(input.create_device(device_class));
@@ -479,10 +450,7 @@ impl GamepadDevice {
 		}
 	}
 
-	/// Sends the outputs when they changed, or when Xbox One rumble needs its resend.
-	///
-	/// A busy device keeps the outputs marked as changed, so the next frame sends them. A write error is logged once
-	/// and the outputs wait for the next change.
+	/// Writes dirty outputs (or Xbox One rumble keepalives); busy writes retry next frame while errors clear dirty.
 	fn flush(&mut self, now: Instant) {
 		let Some(protocol) = self.protocol else {
 			// The controller hasn't reported yet, so its report format is unknown; keep the outputs for later.
@@ -523,8 +491,7 @@ fn transition_gamepad_state(
 	emit: &mut impl FnMut(GamepadEvent),
 ) {
 	if !*initialized {
-		// The first HID report is the physical device's current state. Treat it as
-		// baseline so neutral axes or held buttons do not replay as startup input.
+		// Treat the first HID report as baseline so resting axes/held buttons don't fire as startup events.
 		*previous = state;
 		*initialized = true;
 		return;
@@ -640,8 +607,7 @@ const SONY_BUTTONS: &[(u32, u32)] = &[
 	(0x1_0000, BUTTON_GUIDE),
 ];
 
-/// The engine buttons of each bit of a generic joystick's button word. The low nibble holds the hat, so buttons
-/// start at bit 4, where neutral metadata can't look like held buttons.
+/// Generic joystick button bit layout (bits 0..4 hold the hat switch, so buttons start at bit 4).
 const GENERIC_BUTTONS: &[(u32, u32)] = &[
 	(1 << 4, BUTTON_A),
 	(1 << 5, BUTTON_B),
@@ -715,8 +681,7 @@ fn hat_buttons(hat: u8) -> u32 {
 	HAT.get(usize::from(hat)).copied().unwrap_or(0)
 }
 
-/// Decodes a DualShock 4 or DualSense report. USB reports start with ID 1; Bluetooth ones start with `bluetooth_id`
-/// and a marker byte.
+/// Decodes a DualShock 4 or DualSense report (USB prefix `0x01`, Bluetooth prefix `[bluetooth_id, marker]`).
 fn parse_sony(report: &[u8], bluetooth_id: u8) -> Option<GamepadState> {
 	let report = match report {
 		[0x01, rest @ ..] => rest,
@@ -780,15 +745,13 @@ fn parse_generic_joystick(report: &[u8]) -> Option<GamepadState> {
 	})
 }
 
-/// Hardware Xbox sticks report up as a positive Y. Steam's virtual `GamePad-*` pad
-/// already stores up as negative, so only that source needs another flip.
+/// Steam's virtual `GamePad-*` already reports stick-up as negative, unlike hardware Xbox pads.
 fn stick_up_is_negative(kind: GamepadKind, product_name: Option<&str>) -> bool {
 	matches!(kind, GamepadKind::Xbox) && product_name.is_some_and(|name| name.starts_with("GamePad-"))
 }
 
 fn parse_xbox(report: &[u8], negate_y: bool) -> Option<GamepadState> {
-	// Xbox One and Series pads send a GIP input command. Reading that packet with the
-	// Xbox 360 offsets places the physical left stick in the right-stick fields.
+	// Xbox One/Series USB sends GIP (0x20), whose stick offsets differ from Xbox 360.
 	if report.first().copied() == Some(0x20) {
 		return parse_xbox_one(report, negate_y);
 	}
@@ -834,8 +797,7 @@ fn parse_xbox_one(report: &[u8], negate_y: bool) -> Option<GamepadState> {
 	})
 }
 
-/// The engine buttons of each bit of an Xbox One Bluetooth report's two button bytes, where bit `n` is HID button
-/// `n + 1`. Bits 2, 5, 8, and 9 are unused.
+/// Xbox One Bluetooth button bit layout (bit `n` = HID button `n + 1`; bits 2, 5, 8, 9 unused).
 const XBOX_ONE_BLUETOOTH_BUTTONS: &[(u32, u32)] = &[
 	(1 << 0, BUTTON_A),
 	(1 << 1, BUTTON_B),
@@ -850,11 +812,7 @@ const XBOX_ONE_BLUETOOTH_BUTTONS: &[(u32, u32)] = &[
 	(1 << 14, BUTTON_RIGHT_STICK),
 ];
 
-/// Decodes the state of an Xbox One or Series Bluetooth report, after its report ID.
-///
-/// The layout is the controller's report descriptor: four unsigned 16-bit stick axes centered on 32768 with down as
-/// the larger value, two 10-bit triggers in 16-bit fields, a hat switch from 1 for up clockwise to 8 with 0 for
-/// none, and 15 buttons.
+/// Decodes a 16-byte Xbox One/Series Bluetooth report (four u16 sticks, two 10-bit triggers, 1-based hat, 15 buttons).
 fn parse_xbox_one_bluetooth(state: &[u8; 16]) -> GamepadState {
 	let axis = |at: usize| normalize_axis_u16(u16::from_le_bytes([state[at], state[at + 1]]));
 	GamepadState {
@@ -905,11 +863,7 @@ fn parse_xbox_360(report: &[u8], negate_y: bool) -> Option<GamepadState> {
 	})
 }
 
-/// Returns the output report format a controller of `kind` takes, judging how it is connected from one input report.
-///
-/// Sony controllers start a USB report with ID 0x01 and send 64 bytes. Over Bluetooth they first send short 0x01
-/// reports, then full 0x11 (DualShock 4) or 0x31 (DualSense) reports. Xbox One reports start with the GIP input
-/// command 0x20 over USB, and are 17-byte 0x01 reports over Bluetooth.
+/// Infers controller output transport (USB vs Bluetooth) from its kind and first input report header/length.
 fn output_protocol(kind: GamepadKind, report: &[u8]) -> Option<OutputProtocol> {
 	let usb = report.len() >= 64 && report[0] == 0x01;
 	match (kind, report.first()?) {
@@ -934,13 +888,8 @@ fn supported_outputs(kind: GamepadKind) -> u8 {
 	}
 }
 
-/// Builds the output report that gives a controller speaking `protocol` the outputs in `output`, and returns it with
-/// its length.
-///
-/// The report starts with its report ID, or with 0 for controllers that don't number their reports, as
-/// [`ghi::platform::hid::Device::write`] takes it. `sequence` numbers the report for the protocols that count them, and
-/// `release_light` stops the DualSense startup light animation so the light shows the set color. The layouts follow
-/// the Linux `hid-sony`, `hid-playstation`, and `xpad` drivers and SDL's HIDAPI drivers.
+/// Encodes `output` into a protocol-specific HID report for [`ghi::platform::hid::Device::write`] (following Linux `hid-sony`/`hid-playstation`/`xpad` and SDL).
+/// `release_light` fades the DualSense startup animation so custom light colors take effect.
 fn encode_output(
 	protocol: OutputProtocol,
 	output: &GamepadOutput,
@@ -1009,8 +958,7 @@ fn encode_output(
 			}
 		}
 		OutputProtocol::XboxOne => {
-			// The GIP rumble command: every motor enabled, trigger motors off, the longest duration, no delay, and
-			// the longest repeat. Motor strengths run from 0 to 127.
+			// GIP rumble: main motors on (0..=127), triggers off, max duration/repeat, zero delay.
 			let strength = |value: f32| (value * 127.0).round() as u8;
 			report[..13].copy_from_slice(&[
 				0x09,
@@ -1030,8 +978,7 @@ fn encode_output(
 			13
 		}
 		OutputProtocol::XboxOneBluetooth => {
-			// Report 0x03: every motor enabled, trigger motors off, the longest duration, no delay, and the longest
-			// repeat SDL sends. Motor strengths run from 0 to 100.
+			// Bluetooth report 0x03: main motors on (0..=100), triggers off, max duration/repeat, zero delay.
 			let strength = |value: f32| (value.clamp(0.0, 1.0) * 100.0).round() as u8;
 			report[..9].copy_from_slice(&[0x03, 0x0F, 0x00, 0x00, strength(low), strength(high), 0xFF, 0x00, 0xEB]);
 			9
@@ -1045,10 +992,7 @@ fn encode_output(
 	(report, length)
 }
 
-/// Writes the CRC-32 that Sony controllers check on Bluetooth output reports into the last four bytes, and returns the
-/// report length.
-///
-/// The checksum covers the Bluetooth HID output header byte 0xA2 followed by the report without its checksum.
+/// Appends the Sony Bluetooth HID CRC-32 (over `[0xA2, report..74]`) and returns the 78-byte report length.
 fn seal_sony_bluetooth_report(report: &mut [u8; MAX_OUTPUT_REPORT_SIZE]) -> usize {
 	let checksum = !crc32_update(crc32_update(!0, &[0xA2]), &report[..MAX_OUTPUT_REPORT_SIZE - 4]);
 	report[MAX_OUTPUT_REPORT_SIZE - 4..].copy_from_slice(&checksum.to_le_bytes());
@@ -1290,8 +1234,7 @@ mod tests {
 
 	#[test]
 	fn generic_reports_keep_packed_buttons_aligned_and_decode_active_low_x() {
-		// The low nibble is the hat, the high nibble starts the contiguous button mask,
-		// and bit 14 is the active-low X input used by AppleUserHIDDevice.
+		// Low nibble = hat, high nibble+ = buttons, bit 14 = active-low X (AppleUserHIDDevice).
 		let released_x = [0, 255, 128, 128, 0x11, 0x40, 0];
 		let state = parse_generic_joystick(&released_x).expect("valid generic report");
 

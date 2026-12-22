@@ -84,20 +84,13 @@ impl Registration {
 /// final target (or fall back to making the last node terminal when no replacer or scene `main` exists).
 fn main_places(overlays: &[bool], scene_main: bool) -> SmallVec<[MainPlace; 16]> {
 	let replacers = overlays.iter().rposition(|overlay| !overlay).map_or(0, |last| last + 1);
-	if replacers == 0 && !scene_main {
-		let last = overlays.len().saturating_sub(1);
-		return (0..overlays.len())
-			.map(|node| {
-				if node == last {
-					MainPlace::Terminal
-				} else {
-					MainPlace::Before
-				}
-			})
-			.collect();
-	}
+	let terminal = if replacers == 0 && !scene_main {
+		overlays.len()
+	} else {
+		replacers
+	};
 	(0..overlays.len())
-		.map(|node| match (node + 1).cmp(&replacers) {
+		.map(|node| match (node + 1).cmp(&terminal) {
 			std::cmp::Ordering::Less => MainPlace::Before,
 			std::cmp::Ordering::Equal => MainPlace::Terminal,
 			std::cmp::Ordering::Greater => MainPlace::Over,
@@ -136,13 +129,30 @@ type SinkId = usize;
 type PassNodeId = usize;
 type PipelineManagerId = usize;
 
-/// Tracks a scene sink's active and previously shown camera to detect temporal history cuts.
-struct SinkCamera {
-	sink: SinkId,
-	/// The camera the sink's next frame shows; a `SetWindowCamera` message changes it.
-	camera: Handle,
-	/// The camera the sink's last frame showed, or `None` when the sink skipped its last frame or hasn't shown one.
-	last_shown: Option<Handle>,
+/// Whether a sink renders a scene from a camera or owns a camera-less window pass graph.
+enum SinkMode {
+	/// A sink that renders a scene from a camera.
+	Scene {
+		/// The camera the sink's next frame shows; a `SetWindowCamera` or `SetXrCamera` message changes it.
+		camera: Handle,
+		/// The camera the sink's last frame showed, or `None` when the sink skipped its last frame or hasn't shown one.
+		last_shown: Option<Handle>,
+		/// Whether scene pipelines and post-scene passes have not yet been built for this sink.
+		pending_init: bool,
+	},
+	/// A window without a camera whose own passes render directly over black.
+	WindowGraph {
+		/// Whether the window's registered passes have been built, closing its graph.
+		built: bool,
+	},
+}
+
+/// All per-sink state owned by the renderer, indexed by [`SinkId`].
+struct SinkEntry {
+	target: SinkTarget,
+	mode: SinkMode,
+	/// The nodes this sink records after its post-scene passes.
+	tails: SmallVec<[SinkTail; 2]>,
 }
 
 /// How one sink takes part in the frame being prepared.
@@ -225,8 +235,8 @@ impl SinkTarget {
 }
 
 /// The scene sink `sink_id` of `sinks` shows. A removed sink shows nothing, so it sorts with the world.
-fn scene_of(sinks: &[Option<SinkTarget>], sink_id: SinkId) -> SceneId {
-	sinks[sink_id].as_ref().map_or(SceneId::WORLD, SinkTarget::scene)
+fn scene_of(sinks: &[Option<SinkEntry>], sink_id: SinkId) -> SceneId {
+	sinks[sink_id].as_ref().map_or(SceneId::WORLD, |entry| entry.target.scene())
 }
 
 /// The `NodeWork` enum is what one post-scene node of a sink records.
@@ -268,6 +278,11 @@ struct PassNode {
 }
 
 impl PassNode {
+	/// Returns `sink` at output extent when this node runs at or after upscaling.
+	fn sink_for(&self, sink: &Sink) -> Sink {
+		if self.at_output { sink.at_output() } else { *sink }
+	}
+
 	/// Effective pass state: enabled for a run if any of its steps is enabled.
 	fn state(&self, registrations: &[Registration]) -> RenderPassState {
 		match &self.work {
@@ -366,6 +381,136 @@ fn radical_inverse(mut index: u64, base: u64) -> f32 {
 	result
 }
 
+/// Render-graph building state grouped apart from registrations, pipeline managers, and fusions so
+/// [`RenderPassBuilder`] and post-build registration can borrow it disjointly.
+struct GraphState {
+	render_targets: RenderTargets,
+	/// Every sink's post-scene nodes, in the order each sink records them. A node's index is its [`PassNodeId`].
+	pass_nodes: SmallVec<[PassNode; 64]>,
+	/// Which debug views exist and which pool slot each shown one holds; see [`crate::rendering::debug::debug_views`].
+	debug_views: DebugViewRegistry,
+	/// The registry index of the debug views each scene pipeline declared, by the pipeline's id.
+	scene_debug_views: SmallVec<[Option<usize>; 16]>,
+	debug_view_settings: DebugViewSettings,
+	/// The port `render.debug.view.<pass>.<view>` arrives on.
+	debug_view_configuration: ConfigurationPort,
+	pipeline_compilation_client: crate::rendering::PipelineManagerClient,
+	/// The GHI queue where graphics commands are submitted. The main rendering operations occur on this queue.
+	graphics_queue_handle: ghi::QueueHandle,
+	/// Where the renderer reports the GPU time of completed frames.
+	metrics: Arc<Metrics>,
+	/// The counter around each pipeline manager's scene commands on each sink, reported as `scene.<manager>`.
+	scene_counters: SmallVec<[(PipelineManagerId, SinkId, GpuCounter); 16]>,
+	/// The counters scene pipelines and render passes created around their own stages, reported as `stage.<name>`.
+	stage_counters: SmallVec<[GpuCounter; 32]>,
+	/// One-shot GPU commands queued during pass or pipeline setup, recorded at the start of the next frame.
+	pending_commands: crate::rendering::render_pass::PendingCommands,
+
+	/// Render-thread GHI context; declared after graph subsystems so pending GPU work drains before destruction.
+	context: ghi::implementation::Context,
+	/// Per-sink state (`None` preserves ids on removal); declared after `context` so swapchain teardown can still query windows.
+	sinks: SmallVec<[Option<SinkEntry>; 16]>,
+}
+
+impl GraphState {
+	/// Whether any open scene sink is still waiting to initialize its pipelines and passes.
+	fn has_pending_sinks(&self) -> bool {
+		self.sinks
+			.iter()
+			.flatten()
+			.any(|entry| matches!(entry.mode, SinkMode::Scene { pending_init: true, .. }))
+	}
+
+	/// Final target written by `sink_id`'s terminal pass (swapchain or render image).
+	fn final_target(&self, sink_id: SinkId) -> MainRenderTarget {
+		let target = match &self.sinks[sink_id].as_ref().expect("Only open sinks build passes.").target {
+			SinkTarget::Window { swapchain, .. } | SinkTarget::XrView { swapchain, .. } => {
+				ghi::ImageOrSwapchain::Swapchain(*swapchain)
+			}
+			SinkTarget::Image { image, .. } => (*image).into(),
+		};
+		MainRenderTarget::new(target, self.context.swapchain_format())
+	}
+
+	/// Starts a [`RenderPassBuilder`] for one node of `sink_id` at `place` relative to its terminal pass.
+	fn sink_builder(&mut self, sink_id: SinkId, node: RenderNode, place: MainPlace) -> RenderPassBuilder<'_> {
+		let final_target = self.final_target(sink_id);
+		RenderPassBuilder::new(
+			&mut self.context,
+			&mut self.pending_commands,
+			&mut self.render_targets,
+			sink_id,
+			final_target,
+			self.pipeline_compilation_client.clone(),
+			node,
+			place,
+			self.debug_view_settings,
+		)
+	}
+
+	/// Creates a timing counter for one node of `sink_id` under [`gpu_metric_name`].
+	fn create_gpu_counter(&mut self, kind: &str, name: &str, sink_id: SinkId) -> Option<GpuCounter> {
+		let metric_name = gpu_metric_name(kind, name, sink_id);
+		let metric = self.metrics.register(MetricKind::Gpu, &metric_name)?;
+		Some((
+			self.context.create_counter(Some(&metric_name), ghi::CounterKind::Timing),
+			metric,
+		))
+	}
+
+	/// Registers `stage.<name>` metrics from [`RenderPassBuilder::take_gpu_counters`] for [`Renderer::publish_gpu_metrics`].
+	fn adopt_stage_counters(&mut self, counters: Vec<(String, ghi::CounterHandle)>, sink_id: SinkId) {
+		for (name, counter) in counters {
+			if let Some(metric) = self
+				.metrics
+				.register(MetricKind::Gpu, &gpu_metric_name("stage", &name, sink_id))
+			{
+				self.stage_counters.push((counter, metric));
+			}
+		}
+	}
+
+	/// Registers debug views from [`RenderPassBuilder::take_debug_views`] under `name` and returns their registry index.
+	fn register_debug_views(&mut self, name: &str, views: Option<&'static [&'static str]>) -> Option<usize> {
+		let index = self.debug_views.register(name, views?);
+		self.debug_view_configuration.declare(self.debug_views.parameters());
+		Some(index)
+	}
+
+	/// Initializes a scene pipeline's sink state and builds any requested scene background/environment into the same node.
+	fn create_manager_sink(
+		&mut self,
+		registrations: &mut [Registration],
+		scene_background: Option<usize>,
+		pipeline_manager: &mut dyn PipelineManager,
+		pipeline_manager_id: PipelineManagerId,
+		sink_id: SinkId,
+	) {
+		let scene = scene_of(&self.sinks, sink_id);
+		let mut builder = self.sink_builder(sink_id, RenderNode::Scene(pipeline_manager_id), MainPlace::Before);
+		pipeline_manager.create_sink(sink_id, &mut builder);
+		if let Some(background) = scene_background.map(|index| registrations[index].background()) {
+			if builder.asks_for_scene_background() {
+				background.create_pass(pipeline_manager_id, sink_id, &mut builder);
+			}
+			background.create_environment(scene, &mut builder);
+		}
+		builder.record_node();
+		let stage_counters = builder.take_gpu_counters();
+		let debug_views = builder.take_debug_views();
+		if let Some(index) = self.register_debug_views(pipeline_manager.name(), debug_views) {
+			if self.scene_debug_views.len() <= pipeline_manager_id {
+				self.scene_debug_views.resize(pipeline_manager_id + 1, None);
+			}
+			self.scene_debug_views[pipeline_manager_id] = Some(index);
+		}
+		self.adopt_stage_counters(stage_counters, sink_id);
+		if let Some(counter) = self.create_gpu_counter("scene", pipeline_manager.name(), sink_id) {
+			self.scene_counters.push((pipeline_manager_id, sink_id, counter));
+		}
+	}
+}
+
 /// Owns graphics queues, render targets, scene [`PipelineManager`]s, and per-sink [`RenderPass`]es.
 /// Prefer `crate::application::graphics::GraphicsApplication` to compose it with compilation servers and resources.
 pub struct Renderer {
@@ -382,8 +527,6 @@ pub struct Renderer {
 	motion: crate::accessibility::MotionPreference,
 	/// The swapchain image count requested for every window; `None` keeps the backend default.
 	swapchain_images: Option<u8>,
-	/// The camera every scene sink shows.
-	sink_cameras: SmallVec<[SinkCamera; 16]>,
 	/// Cameras and their stable handles. Each one is placed at its handle's shown transform.
 	cameras: SmallVec<[(Handle, Camera); 16]>,
 	/// The sun and fog of every scene, by [`SceneId`]; the world's comes first.
@@ -391,15 +534,10 @@ pub struct Renderer {
 	/// The transforms every frame shows, sampled after each simulation step and resolved before each frame.
 	shown_transforms: ShownTransforms,
 
-	render_targets: RenderTargets,
 	resource_updates: Option<resource_management::resource::ResourceUpdateListener>,
 
-	/// Every sink's post-scene nodes, in the order each sink records them. A node's index is its [`PassNodeId`].
-	pass_nodes: SmallVec<[PassNode; 64]>,
 	/// Registered features in post-scene recording order (index = [`RenderFeatureId`]); single-window passes build on first open frame.
 	registrations: SmallVec<[Registration; 16]>,
-	/// The sinks of windows without a camera whose own passes are built, which closes their graphs.
-	window_graphs: SmallVec<[SinkId; 16]>,
 	/// The fusions runs of pixel steps use, and the passes they group the registrations into.
 	fusions: FusionCatalog,
 	/// Whether runs of pixel steps use fusions; `render.fusion`.
@@ -408,18 +546,8 @@ pub struct Renderer {
 	resource_manager: Option<EntityHandle<ResourceManager>>,
 	/// The registration of the scene background, when the application set one; see [`Self::set_scene_background`].
 	scene_background: Option<usize>,
-	/// The nodes every sink records after its post-scene passes.
-	sink_tails: SmallVec<[(SinkId, SinkTail); 16]>,
-	pending_sink_initializations: SmallVec<[SinkId; 16]>,
 	configuration: ConfigurationPort,
 	pending_configuration: PendingUpdates<(String, RenderPassState)>,
-	/// Which debug views exist and which pool slot each shown one holds; see [`crate::rendering::debug::debug_views`].
-	debug_views: DebugViewRegistry,
-	/// The registry index of the debug views each scene pipeline declared, by the pipeline's id.
-	scene_debug_views: SmallVec<[Option<usize>; 16]>,
-	debug_view_settings: DebugViewSettings,
-	/// The port `render.debug.view.<pass>.<view>` arrives on.
-	debug_view_configuration: ConfigurationPort,
 	pending_debug_view_configuration: PendingUpdates<PendingDebugView>,
 
 	/// The application's vector fields, lent to every scene pipeline and brought up to date before any of them records.
@@ -430,11 +558,7 @@ pub struct Renderer {
 
 	/// Every scene pipeline with the scene it draws. A manager's index is its [`PipelineManagerId`].
 	pipeline_managers: SmallVec<[(SceneId, Box<dyn PipelineManager>); 16]>,
-	pipeline_compilation_client: crate::rendering::PipelineManagerClient,
 	pipeline_compilation_manager: crate::rendering::pipelines::pipeline_compilation::PipelineManager,
-
-	/// The GHI queue where graphics commands are submitted. The main rendering operations occur on this queue.
-	graphics_queue_handle: ghi::QueueHandle,
 
 	render_command_buffer: ghi::CommandBufferHandle,
 	render_finished_synchronizer: ghi::SynchronizerHandle,
@@ -442,26 +566,17 @@ pub struct Renderer {
 	/// Whether renderer state changed in a way that the last presented frame does not show.
 	redraw_requested: bool,
 
-	/// Where the renderer reports the GPU time of completed frames.
-	metrics: Arc<Metrics>,
 	/// The counter around every command of a frame, reported as `frame`.
 	frame_counter: Option<GpuCounter>,
-	/// The counter around each pipeline manager's scene commands on each sink, reported as `scene.<manager>`.
-	scene_counters: SmallVec<[(PipelineManagerId, SinkId, GpuCounter); 16]>,
-	/// The counters scene pipelines and render passes created around their own stages, reported as `stage.<name>`.
-	stage_counters: SmallVec<[GpuCounter; 32]>,
 
 	/// Where the compiled pipeline cache is saved when the renderer drops. `None` leaves caching to the GPU driver.
 	pipeline_cache_path: Option<std::path::PathBuf>,
 
-	/// Render-thread GHI context; declared after subsystems so pending GPU work drains before destruction.
-	context: ghi::implementation::Context,
-
-	/// Per-sink targets (`None` preserves ids on removal); declared after `context` so swapchain teardown can still query windows.
-	sinks: SmallVec<[Option<SinkTarget>; 16]>,
+	/// Graph state (context, render targets, passes, sinks); declared after subsystems so GPU work drains before teardown.
+	graph: GraphState,
 	/// The sink of the first window opened, the main window, which stays its sink after it closes.
 	main_window: Option<SinkId>,
-	/// The windowing connection that pumps every window's events. Declared after `sinks` so they drop first.
+	/// The windowing connection that pumps every window's events. Declared after `graph` so sinks drop first.
 	app: Option<ghi::platform::window::App>,
 }
 
@@ -471,7 +586,7 @@ impl Drop for Renderer {
 		let Some(path) = &self.pipeline_cache_path else {
 			return;
 		};
-		if let Err(error) = self.context.pipeline_cache_data(|data| save_pipeline_cache(path, data)) {
+		if let Err(error) = self.graph.context.pipeline_cache_data(|data| save_pipeline_cache(path, data)) {
 			log::warn!(
 				"Failed to save the pipeline cache at {}: {error}. The most likely cause is that the directory does not exist or is not writable. The next run will compile its pipelines again.",
 				path.display()
@@ -516,12 +631,10 @@ impl Renderer {
 		let debug_view_settings = DebugViewSettings::from_parameters(parameters);
 		let defer_first_frame_sink_setup = parameters
 			.get_parameter("startup.defer-sink-setup")
-			.map(|parameter| parameter.as_bool_simple())
-			.unwrap_or(false);
+			.is_some_and(|parameter| parameter.as_bool_simple());
 		let fusion_enabled = parameters
 			.get_parameter("fusion")
-			.map(|parameter| parameter.as_bool_simple())
-			.unwrap_or(true);
+			.is_none_or(|parameter| parameter.as_bool_simple());
 		let swapchain_images = parameters
 			.get_parameter("swapchain.images")
 			.and_then(|parameter| parameter.parse::<u8>().ok())
@@ -566,11 +679,8 @@ impl Renderer {
 			.map(|metric| (context.create_counter(Some("Frame"), ghi::CounterKind::Timing), metric));
 
 		let renderer = Renderer {
-			context,
-
 			started_frame_count: 0,
 
-			sinks: SmallVec::with_capacity(16),
 			main_window: None,
 			app: None,
 			acquisitions: (0, SmallVec::with_capacity(16)),
@@ -578,81 +688,53 @@ impl Renderer {
 			unattended,
 			motion: crate::accessibility::MotionPreference::Full,
 			swapchain_images,
-			sink_cameras: SmallVec::with_capacity(16),
 			cameras: SmallVec::with_capacity(16),
 			scenes: smallvec::smallvec![SceneLighting::default()],
 			shown_transforms: ShownTransforms::new(world),
 
-			render_targets: RenderTargets::new(),
 			resource_updates: None,
 
-			pass_nodes: SmallVec::with_capacity(64),
 			registrations: SmallVec::with_capacity(16),
-			window_graphs: SmallVec::new(),
 			fusions: FusionCatalog::Unread,
 			fusion_enabled,
 			resource_manager: None,
 			scene_background: None,
-			sink_tails: SmallVec::with_capacity(16),
-			pending_sink_initializations: SmallVec::with_capacity(16),
 			configuration: render_pass_configuration,
 			pending_configuration: VecDeque::new(),
-			debug_views: DebugViewRegistry::new(debug_view_settings, debug_views),
-			scene_debug_views: SmallVec::new(),
-			debug_view_settings,
-			debug_view_configuration,
 			pending_debug_view_configuration: VecDeque::new(),
 
 			fields,
 			build_allocator: bumpalo::Bump::new(),
 			pipeline_managers: SmallVec::with_capacity(8),
-			pipeline_compilation_client,
 			pipeline_compilation_manager,
-
-			graphics_queue_handle,
 
 			render_command_buffer,
 			render_finished_synchronizer,
 			defer_first_frame_sink_setup,
 			redraw_requested: true,
 
-			metrics,
 			frame_counter,
-			scene_counters: SmallVec::new(),
-			stage_counters: SmallVec::new(),
 
 			pipeline_cache_path,
+
+			graph: GraphState {
+				render_targets: RenderTargets::new(),
+				pass_nodes: SmallVec::with_capacity(64),
+				debug_views: DebugViewRegistry::new(debug_view_settings, debug_views),
+				scene_debug_views: SmallVec::new(),
+				debug_view_settings,
+				debug_view_configuration,
+				pipeline_compilation_client,
+				graphics_queue_handle,
+				metrics,
+				scene_counters: SmallVec::new(),
+				stage_counters: SmallVec::new(),
+				pending_commands: crate::rendering::render_pass::PendingCommands::default(),
+				context,
+				sinks: SmallVec::with_capacity(16),
+			},
 		};
 		(renderer, pipeline_compilation_servers)
-	}
-
-	/// Creates a timing counter for one node of `sink_id` under [`gpu_metric_name`].
-	fn create_gpu_counter(&mut self, kind: &str, name: &str, sink_id: SinkId) -> Option<GpuCounter> {
-		let metric_name = gpu_metric_name(kind, name, sink_id);
-		let metric = self.metrics.register(MetricKind::Gpu, &metric_name)?;
-		Some((
-			self.context.create_counter(Some(&metric_name), ghi::CounterKind::Timing),
-			metric,
-		))
-	}
-
-	/// Registers `stage.<name>` metrics from [`RenderPassBuilder::take_gpu_counters`] for [`Self::publish_gpu_metrics`].
-	fn adopt_stage_counters(&mut self, counters: Vec<(String, ghi::CounterHandle)>, sink_id: SinkId) {
-		for (name, counter) in counters {
-			if let Some(metric) = self
-				.metrics
-				.register(MetricKind::Gpu, &gpu_metric_name("stage", &name, sink_id))
-			{
-				self.stage_counters.push((counter, metric));
-			}
-		}
-	}
-
-	/// Registers debug views from [`RenderPassBuilder::take_debug_views`] under `name` and returns their registry index.
-	fn register_debug_views(&mut self, name: &str, views: Option<&'static [&'static str]>) -> Option<usize> {
-		let index = self.debug_views.register(name, views?);
-		self.debug_view_configuration.declare(self.debug_views.parameters());
-		Some(index)
 	}
 
 	/// Reports the GPU time every counter measured in `frame`, now that the frame completed.
@@ -660,15 +742,15 @@ impl Renderer {
 		let counters = self
 			.frame_counter
 			.iter()
-			.chain(self.scene_counters.iter().map(|(_, _, counter)| counter))
-			.chain(self.stage_counters.iter())
-			.chain(self.pass_nodes.iter().filter_map(|node| node.counter.as_ref()));
+			.chain(self.graph.scene_counters.iter().map(|(_, _, counter)| counter))
+			.chain(self.graph.stage_counters.iter())
+			.chain(self.graph.pass_nodes.iter().filter_map(|node| node.counter.as_ref()));
 		for (counter, metric) in counters {
-			if let Some(duration) = self.context.counter_duration(*counter) {
-				self.metrics.set_gpu(frame, *metric, duration);
+			if let Some(duration) = self.graph.context.counter_duration(*counter) {
+				self.graph.metrics.set_gpu(frame, *metric, duration);
 			}
 		}
-		self.metrics.complete_frame(frame);
+		self.graph.metrics.complete_frame(frame);
 	}
 
 	/// Connects the resource manager for fusion loading and hot-reload recompilation; pass the returned refreshes to each
@@ -693,21 +775,28 @@ impl Renderer {
 		);
 		// Existing sinks initialize immediately; deferred sinks do so on their first active frame.
 		let sinks: SmallVec<[SinkId; 16]> = self
-			.sink_cameras
+			.graph
+			.sinks
 			.iter()
-			.map(|shown| shown.sink)
-			.filter(|sink_id| !self.pending_sink_initializations.contains(sink_id) && scene_of(&self.sinks, *sink_id) == scene)
+			.enumerate()
+			.filter_map(|(sink_id, entry)| {
+				let entry = entry.as_ref()?;
+				(matches!(entry.mode, SinkMode::Scene { pending_init: false, .. }) && entry.target.scene() == scene)
+					.then_some(sink_id)
+			})
 			.collect();
-		self.pipeline_managers.push((scene, Box::new(pipeline_manager)));
-		if !sinks.is_empty() {
-			// The manager builds through `self`, so it steps out of the list while it does.
-			let (scene, mut pipeline_manager) = self.pipeline_managers.pop().expect("the manager was just added");
-			let pipeline_manager_id = self.pipeline_managers.len();
-			for sink_id in sinks {
-				self.create_manager_sink(&mut *pipeline_manager, pipeline_manager_id, sink_id);
-			}
-			self.pipeline_managers.push((scene, pipeline_manager));
+		let pipeline_manager_id = self.pipeline_managers.len();
+		let mut pipeline_manager = pipeline_manager;
+		for sink_id in sinks {
+			self.graph.create_manager_sink(
+				&mut self.registrations,
+				self.scene_background,
+				&mut pipeline_manager,
+				pipeline_manager_id,
+				sink_id,
+			);
 		}
+		self.pipeline_managers.push((scene, Box::new(pipeline_manager)));
 	}
 
 	/// Adds an empty scene; attach pipelines with [`Self::add_pipeline_manager`] and show it with [`Self::create_render_image`].
@@ -717,68 +806,20 @@ impl Renderer {
 		SceneId::new(self.scenes.len() - 1)
 	}
 
-	/// Starts a [`RenderPassBuilder`] for one node of `sink_id` at `place` relative to its terminal pass.
-	fn sink_builder(&mut self, sink_id: SinkId, node: RenderNode, place: MainPlace) -> RenderPassBuilder<'_> {
-		let final_target = self.final_target(sink_id);
-		RenderPassBuilder::new(
-			&mut self.context,
-			self.graphics_queue_handle,
-			&mut self.render_targets,
-			sink_id,
-			final_target,
-			self.pipeline_compilation_client.clone(),
-			node,
-			place,
-			self.debug_view_settings,
-		)
-	}
-
-	/// Initializes a scene pipeline's sink state and builds any requested scene background/environment into the same node.
-	fn create_manager_sink(
-		&mut self,
-		pipeline_manager: &mut dyn PipelineManager,
-		pipeline_manager_id: PipelineManagerId,
-		sink_id: SinkId,
-	) {
-		let scene = scene_of(&self.sinks, sink_id);
-		let background = self.scene_background;
-		// The registrations step aside while the builder borrows `self`.
-		let mut registrations = std::mem::take(&mut self.registrations);
-		let mut builder = self.sink_builder(sink_id, RenderNode::Scene(pipeline_manager_id), MainPlace::Before);
-		pipeline_manager.create_sink(sink_id, &mut builder);
-		if let Some(background) = background.map(|index| registrations[index].background()) {
-			if builder.asks_for_scene_background() {
-				background.create_pass(pipeline_manager_id, sink_id, &mut builder);
-			}
-			background.create_environment(scene, &mut builder);
-		}
-		builder.record_node();
-		let stage_counters = builder.take_gpu_counters();
-		let debug_views = builder.take_debug_views();
-		self.registrations = registrations;
-		if let Some(index) = self.register_debug_views(pipeline_manager.name(), debug_views) {
-			if self.scene_debug_views.len() <= pipeline_manager_id {
-				self.scene_debug_views.resize(pipeline_manager_id + 1, None);
-			}
-			self.scene_debug_views[pipeline_manager_id] = Some(index);
-		}
-		self.adopt_stage_counters(stage_counters, sink_id);
-		if let Some(counter) = self.create_gpu_counter("scene", pipeline_manager.name(), sink_id) {
-			self.scene_counters.push((pipeline_manager_id, sink_id, counter));
-		}
-	}
-
 	fn initialize_scene_sink(&mut self, sink_id: SinkId) {
 		let _span = debug_span!("Renderer::initialize_scene_sink").entered();
-		// Every manager builds through `self`, so the list steps aside while they do.
-		let scene = scene_of(&self.sinks, sink_id);
-		let mut pipeline_managers = std::mem::take(&mut self.pipeline_managers);
-		for (pipeline_manager_id, (manager_scene, pipeline_manager)) in pipeline_managers.iter_mut().enumerate() {
+		let scene = scene_of(&self.graph.sinks, sink_id);
+		for (pipeline_manager_id, (manager_scene, pipeline_manager)) in self.pipeline_managers.iter_mut().enumerate() {
 			if *manager_scene == scene {
-				self.create_manager_sink(&mut **pipeline_manager, pipeline_manager_id, sink_id);
+				self.graph.create_manager_sink(
+					&mut self.registrations,
+					self.scene_background,
+					&mut **pipeline_manager,
+					pipeline_manager_id,
+					sink_id,
+				);
 			}
 		}
-		self.pipeline_managers = pipeline_managers;
 
 		self.add_post_scene_render_passes_for_sink(sink_id);
 	}
@@ -804,7 +845,7 @@ impl Renderer {
 	/// Reports whether a new frame is needed; passes adopt pending inputs while answering, so call after tick publication.
 	pub(crate) fn needs_frame(&mut self) -> bool {
 		let mut needs_frame = self.redraw_requested
-			|| !self.pending_sink_initializations.is_empty()
+			|| self.graph.has_pending_sinks()
 			|| self.unbuilt_window_graph().is_some()
 			|| self.pipeline_managers.iter().any(|(_, manager)| !manager.is_ready());
 		// Ask every registration so each adopts its inputs this tick, even when an earlier one already answered.
@@ -828,7 +869,7 @@ impl Renderer {
 	pub(crate) fn update(&mut self) {
 		self.shown_transforms.adopt();
 		for (_, pipeline_manager) in &mut self.pipeline_managers {
-			if pipeline_manager.try_build(&mut self.context) {
+			if pipeline_manager.try_build(&mut self.graph.context, &mut self.graph.pending_commands) {
 				pipeline_manager.update(&self.shown_transforms);
 			}
 		}
@@ -864,37 +905,51 @@ impl Renderer {
 		let _span = debug_span!(
 			"Renderer::prepare",
 			frame = self.started_frame_count,
-			sinks = self.sinks.len()
+			sinks = self.graph.sinks.len()
 		)
 		.entered();
 
 		self.shown_transforms.resolve(display_time);
 
-		let Some(_) = self.sinks.iter().flatten().next() else {
+		if !self.graph.sinks.iter().any(Option::is_some) {
 			log::debug!("No window or render image is open. Skipping rendering!");
 			let screenshots = screenshot_requests
 				.iter()
 				.map(|_| Err(RendererScreenshotError::SinkNotFound))
 				.collect();
 			return (self.started_frame_count, screenshots);
-		};
+		}
 		// Catch up acquisition for unhoisted, newly adopted, or screenshot-captured hidden windows.
 		self.acquire_swapchain_images(|sink| screenshot_requests.iter().any(|(captured, _)| *captured == sink));
 		self.redraw_requested = false;
 
 		// Build any pipeline manager whose layout-provider shaders published since `update`.
 		for (_, pipeline_manager) in &mut self.pipeline_managers {
-			if !pipeline_manager.is_ready() && pipeline_manager.try_build(&mut self.context) {
+			if !pipeline_manager.is_ready()
+				&& pipeline_manager.try_build(&mut self.graph.context, &mut self.graph.pending_commands)
+			{
 				pipeline_manager.update(&self.shown_transforms);
 			}
 		}
 
 		// Sinks wait for the fusion catalog, and deferred sinks also for the first frame to be presented.
 		if (self.started_frame_count > 0 || !self.defer_first_frame_sink_setup)
-			&& !self.pending_sink_initializations.is_empty()
+			&& self.graph.has_pending_sinks()
 			&& self.fusions_planned()
 		{
-			for sink_id in std::mem::take(&mut self.pending_sink_initializations) {
+			let pending: SmallVec<[SinkId; 16]> = self
+				.graph
+				.sinks
+				.iter_mut()
+				.enumerate()
+				.filter_map(|(sink_id, entry)| {
+					let SinkMode::Scene { pending_init, .. } = &mut entry.as_mut()?.mode else {
+						return None;
+					};
+					std::mem::replace(pending_init, false).then_some(sink_id)
+				})
+				.collect();
+			for sink_id in pending {
 				self.initialize_scene_sink(sink_id);
 			}
 		}
@@ -907,14 +962,14 @@ impl Renderer {
 			set_render_pass_state(registration_states(registrations), name, state)
 		});
 		if apply_debug_view_configuration(
-			&self.debug_view_configuration,
+			&self.graph.debug_view_configuration,
 			&mut self.pending_debug_view_configuration,
-			&mut self.debug_views,
+			&mut self.graph.debug_views,
 		) {
 			self.redraw_requested = true;
 		}
 		// Slots a view holds get the sink extent this frame; the rest stay tiny.
-		let debug_slots_taken = self.debug_views.taken();
+		let debug_slots_taken = self.graph.debug_views.taken();
 
 		// Resolve names outside command recording so the hot path only compares pass IDs and transfers handles.
 		let screenshot_captures = screenshot_requests
@@ -922,7 +977,7 @@ impl Renderer {
 			.map(|(sink, capture)| self.resolve_screenshot_capture(*sink, capture))
 			.collect::<Vec<_>>();
 
-		let mut queue = self.context.queue(self.graphics_queue_handle);
+		let mut queue = self.graph.context.queue(self.graph.graphics_queue_handle);
 		let frame = ghi::submission::queue::FrameRequest::new_in(
 			self.started_frame_count,
 			self.render_finished_synchronizer,
@@ -938,7 +993,7 @@ impl Renderer {
 			.iter()
 			.map(|capture| capture.err().map(Err))
 			.collect::<Vec<_>>();
-		let scene_counters = &self.scene_counters;
+		let scene_counters = &self.graph.scene_counters;
 		let frame_counter = self.frame_counter;
 		let transforms = &self.shown_transforms;
 		let mut completed_frame = None;
@@ -949,7 +1004,7 @@ impl Renderer {
 				completed_frame = execution.completed_frame();
 				if let Some(resource_updates) = &self.resource_updates {
 					while let Some(update) = resource_updates.read() {
-						self.pipeline_compilation_client.resource_updated(update.id());
+						self.graph.pipeline_compilation_client.resource_updated(update.id());
 					}
 				}
 				self.pipeline_compilation_manager.publish(execution.frame().expect(
@@ -969,113 +1024,81 @@ impl Renderer {
 
 				{
 					let _span = debug_span!("Renderer::build_sinks", cameras = self.cameras.len()).entered();
-					for SinkCamera {
-						sink: sink_id,
-						camera: camera_handle,
-						last_shown,
-					} in self.sink_cameras.iter_mut()
-					{
-						// History continues only for the same camera without a discontinuous placement (e.g. seek cut).
-						let history_continues = *last_shown == Some(*camera_handle) && !transforms.placed(*camera_handle);
-						// A sink that skips this frame has no history to continue in its next one.
-						*last_shown = None;
-						let (pose, extent) = match swapchains[*sink_id] {
-							SinkFrame::Acquired(_, extent, _, pose) => (pose, extent),
-							SinkFrame::Image(extent, _) => (None, extent),
-							_ => continue,
-						};
-						let Some((_, camera)) = self.cameras.iter().find(|(handle, _)| handle == camera_handle) else {
+					for (sink_id, entry) in self.graph.sinks.iter_mut().enumerate() {
+						let Some(entry) = entry.as_mut() else {
 							continue;
 						};
-						*last_shown = Some(*camera_handle);
+						match &mut entry.mode {
+							SinkMode::Scene {
+								camera: camera_handle,
+								last_shown,
+								..
+							} => {
+								// History continues only for the same camera without a discontinuous placement (e.g. seek cut).
+								let history_continues = *last_shown == Some(*camera_handle) && !transforms.placed(*camera_handle);
+								// A sink that skips this frame has no history to continue in its next one.
+								*last_shown = None;
+								let (pose, extent) = match swapchains[sink_id] {
+									SinkFrame::Acquired(_, extent, _, pose) => (pose, extent),
+									SinkFrame::Image(extent, _) => (None, extent),
+									_ => continue,
+								};
+								let Some((_, camera)) = self.cameras.iter().find(|(handle, _)| handle == camera_handle) else {
+									continue;
+								};
+								*last_shown = Some(*camera_handle);
 
-						let shown = |handle: Handle| transforms.get(handle).cloned().unwrap_or_default();
-						// An XR view renders from the pose its image was acquired for, with the camera as the tracking space.
-						let view = match pose {
-							Some(pose) => crate::rendering::make_xr_view_from_camera(camera, &shown(*camera_handle), &pose),
-							None => make_perspective_view_from_camera(camera, &shown(*camera_handle), extent),
-						};
-						let scene = scene_of(&self.sinks, *sink_id);
-						let lighting = &self.scenes[scene.index()];
-						let sink = Sink::new(view, extent, *sink_id)
-							.with_camera(*camera_handle)
-							.with_history(history_continues)
-							.with_scene(scene)
-							.with_exposure_scale(camera.exposure_scale())
-							.with_auto_exposure(camera.auto_exposure())
-							.with_detail_level(camera.detail_level())
-							.with_lens(camera.f_number(), camera.focus_distance(), camera.sensor_height())
-							.with_frame_interval(frame_interval)
-							.with_motion(self.motion)
-							.with_sun(lighting.sun_light.as_ref().map(|(handle, light)| Sun::new(light, &shown(*handle))))
-							.with_fog(lighting.fog);
-						let registrations = &self.registrations;
-						let mut jitters_view = false;
-						// The narrowest bounds of every pass that blurs by the lens, so shading never coarsens past any of them.
-						let mut lens_blur: Option<[f32; 2]> = None;
-						// The weakest smear of every pass that blurs by motion, for the same reason.
-						let mut motion_blur: Option<crate::rendering::MotionBlurReach> = None;
-						// Every overlay hides its share of the scene, in pass order while the rectangles fit.
-						let mut coverage = crate::rendering::ScreenCoverage::default();
-						// Scene pipelines write only the targets an enabled pass reads.
-						let mut read_targets = crate::rendering::TargetSet::default();
-						// The scene renders at the scale the enabled upscaling pass asks for; any other pass asks for 1.
-						let mut render_scale = 1.0f32;
-						// Last metering pass in graph order overrides auto-exposure.
-						let mut metered_exposure: Option<f32> = None;
-						for node in self.pass_nodes.iter().filter(|node| node.sink == *sink_id) {
-							let hints = node.hints(registrations);
-							jitters_view |= hints.jitters_view;
-							if let Some([other_low, other_high]) = hints.lens_blur {
-								lens_blur = Some(match lens_blur {
-									Some([low, high]) => [low.min(other_low), high.min(other_high)],
-									None => [other_low, other_high],
-								});
+								let shown = |handle: Handle| transforms.get(handle).cloned().unwrap_or_default();
+								// An XR view renders from the pose its image was acquired for, with the camera as the tracking space.
+								let view = match pose {
+									Some(pose) => crate::rendering::make_xr_view_from_camera(camera, &shown(*camera_handle), &pose),
+									None => make_perspective_view_from_camera(camera, &shown(*camera_handle), extent),
+								};
+								let scene = entry.target.scene();
+								let lighting = &self.scenes[scene.index()];
+								let sink = Sink::new(view, extent, sink_id)
+									.with_camera(*camera_handle)
+									.with_history(history_continues)
+									.with_scene(scene)
+									.with_exposure_scale(camera.exposure_scale())
+									.with_auto_exposure(camera.auto_exposure())
+									.with_detail_level(camera.detail_level())
+									.with_lens(camera.f_number(), camera.focus_distance(), camera.sensor_height())
+									.with_frame_interval(frame_interval)
+									.with_motion(self.motion)
+									.with_sun(lighting.sun_light.as_ref().map(|(handle, light)| Sun::new(light, &shown(*handle))))
+									.with_fog(lighting.fog);
+								sinks.push(apply_pass_node_hints(
+									sink,
+									sink_id,
+									&self.graph.pass_nodes,
+									&self.registrations,
+									camera.auto_exposure().is_some(),
+									self.started_frame_count,
+								));
 							}
-							if let Some(other) = hints.motion_blur {
-								motion_blur = Some(match motion_blur {
-									Some(reach) => crate::rendering::MotionBlurReach {
-										shutter: reach.shutter.min(other.shutter),
-										max_radius: reach.max_radius.min(other.max_radius),
-									},
-									None => other,
-								});
+							// A window with its own graph shows no scene, so its sink has no camera and an identity view.
+							SinkMode::WindowGraph { built: true } => {
+								let SinkFrame::Acquired(_present_key, extent, _swapchain, _) = swapchains[sink_id] else {
+									continue;
+								};
+								sinks.push(
+									Sink::new(View::identity(), extent, sink_id)
+										.with_frame_interval(frame_interval)
+										.with_motion(self.motion),
+								);
 							}
-							coverage.extend(&hints.coverage);
-							render_scale = render_scale.min(hints.render_scale);
-							metered_exposure = hints.metered_exposure.or(metered_exposure);
-							if node.state(registrations) == RenderPassState::Enabled {
-								read_targets = read_targets.union(node.reads);
-							}
+							SinkMode::WindowGraph { built: false } => {}
 						}
-						// Ignore metered exposure immediately when auto-exposure is off.
-						let exposure_scale = metered_exposure
-							.filter(|_| camera.auto_exposure().is_some())
-							.unwrap_or(camera.exposure_scale());
-						let sink = sink
-							.with_exposure_scale(exposure_scale)
-							.with_read_targets(read_targets)
-							.with_lens_blur(lens_blur)
-							.with_motion_blur(motion_blur)
-							.with_coverage(coverage)
-							.with_render_scale(render_scale);
-						let jitter = jitters_view.then(|| jitter_offset(self.started_frame_count, render_scale));
-						sinks.push(sink.with_jitter(jitter.unwrap_or_default()));
-					}
-					// A window with its own graph shows no scene, so its sink has no camera and an identity view.
-					for sink_id in &self.window_graphs {
-						let SinkFrame::Acquired(_present_key, extent, _swapchain, _) = swapchains[*sink_id] else {
-							continue;
-						};
-						sinks.push(
-							Sink::new(View::identity(), extent, *sink_id)
-								.with_frame_interval(frame_interval)
-								.with_motion(self.motion),
-						);
 					}
 				}
 				// Group sinks by scene in creation order so each scene pipeline gets a contiguous slice led by its first sink.
-				sinks.sort_by_key(|sink| scene_of(&self.sinks, sink.index()).index());
+				sinks.sort_by_key(|sink| {
+					let entry = self.graph.sinks[sink.index()].as_ref();
+					let scene = entry.map_or(SceneId::WORLD, |entry| entry.target.scene()).index();
+					let window_graph = entry.is_some_and(|entry| matches!(entry.mode, SinkMode::WindowGraph { .. }));
+					(scene, window_graph)
+				});
 
 				{
 					let _span = debug_span!("Renderer::resize_render_targets", sinks = sinks.len()).entered();
@@ -1085,12 +1108,9 @@ impl Renderer {
 							frame.resize_image(image.into(), sink.output_extent());
 						}
 						// Targets before the upscaling pass follow the render extent, and the rest the output extent.
-						let extents = SinkExtents {
-							render: sink.render_extent(),
-							output: sink.output_extent(),
-						};
+						let extents = SinkExtents { render: sink.render_extent(), output: sink.output_extent() };
 						// Resize the sink's images to their extent, divided for reduced-resolution targets.
-						for (image, extent) in self.render_targets.get_images_for_sink(sink.index(), extents, debug_slots_taken) {
+						for (image, extent) in self.graph.render_targets.get_images_for_sink(sink.index(), extents, debug_slots_taken) {
 							frame.resize_image(image, extent);
 						}
 					}
@@ -1113,11 +1133,11 @@ impl Renderer {
 						// Each pass builds for the sink its node prepares with, apart from the debug views it shows.
 						let sink_of = |sink_id: SinkId| {
 							let node = self
+								.graph
 								.pass_nodes
 								.iter()
 								.find(|node| node.sink == sink_id && matches!(node.work, NodeWork::Pass(pass) if pass == index))?;
-							let sink = sinks.iter().find(|sink| sink.index() == sink_id)?;
-							Some(if node.at_output { sink.at_output() } else { *sink })
+							Some(node.sink_for(sinks.iter().find(|sink| sink.index() == sink_id)?))
 						};
 						passes.build(&sink_of, frame_allocator, &mut builds);
 					}
@@ -1135,8 +1155,8 @@ impl Renderer {
 				type ManagerCommands<'a> = (std::ops::Range<usize>, SmallVec<[(SinkId, RenderPassReturn<'a>); 16]>);
 				let fields = &mut self.fields;
 				let pipeline_managers = &mut self.pipeline_managers;
-				let (debug_view_registry, scene_debug_views) = (&self.debug_views, &self.scene_debug_views);
-				let renderer_sinks = &self.sinks;
+				let (debug_view_registry, scene_debug_views) = (&self.graph.debug_views, &self.graph.scene_debug_views);
+				let renderer_sinks = &self.graph.sinks;
 				let sinks_mut = &mut sinks;
 				let scene_frame = &mut *frame;
 				let prepare_scenes = move |alley: &mut crate::core::execution::alley::Alley| {
@@ -1198,13 +1218,14 @@ impl Renderer {
 				> = {
 					let _span = debug_span!("Renderer::prepare_render_passes").entered();
 					let registrations = &mut self.registrations;
-					let debug_view_registry = &self.debug_views;
-					self.pass_nodes
+					let debug_view_registry = &self.graph.debug_views;
+					self.graph
+						.pass_nodes
 						.iter_mut()
 						.enumerate()
 						.filter_map(|(node_id, node)| {
-							let sink = sinks.iter().find(|sink| sink.index() == node.sink)?;
-							let sink = if node.at_output { sink.at_output() } else { *sink }
+							let sink = node
+								.sink_for(sinks.iter().find(|sink| sink.index() == node.sink)?)
 								.with_debug_views(debug_view_registry.shown(node.debug_views));
 							let counter = node.counter;
 							Some((
@@ -1222,24 +1243,22 @@ impl Renderer {
 				{
 					let _span = debug_span!("Renderer::place_render_targets", sinks = sinks.len()).entered();
 					for sink in &sinks {
-						let extents = SinkExtents {
-							render: sink.render_extent(),
-							output: sink.output_extent(),
-						};
+						let extents = SinkExtents { render: sink.render_extent(), output: sink.output_extent() };
 						// Placement waits for pass prep so idle nodes alias incoming `main` and stand-ins redirect it.
 						let idle = render_pass_commands
 							.iter()
 							.filter(|(commands, _, of, _)| *of == sink.index() && commands.iter().all(Option::is_none))
-							.map(|(_, node, ..)| self.pass_nodes[*node].node)
+							.map(|(_, node, ..)| self.graph.pass_nodes[*node].node)
 							.collect::<SmallVec<[RenderNode; 16]>>();
 						// Alias non-overlapping targets; re-plan only when extents, uses, or idle/stand-in sets change.
 						let standing_in = self
+							.graph
 							.pass_nodes
 							.iter()
 							.filter(|node| node.sink == sink.index() && node.hints(&self.registrations).writes_main_stand_in)
 							.map(|node| node.node)
 							.collect::<SmallVec<[RenderNode; 2]>>();
-						if let Some(plan) = self.render_targets.plan(sink.index(), extents, &idle, &standing_in) {
+						if let Some(plan) = self.graph.render_targets.plan(sink.index(), extents, &idle, &standing_in) {
 							frame.place_image_group(plan.group, &plan.members);
 							first_uses.extend(plan.first_uses.into_iter().map(|first_use| (sink.index(), first_use)));
 						}
@@ -1247,24 +1266,29 @@ impl Renderer {
 				}
 
 				// The tiling of the shown debug views records only while a view is shown.
-				let tail_commands: SmallVec<[(Option<RenderPassReturn>, SinkId, RenderNode); 16]> = self
-					.sink_tails
-					.iter_mut()
-					.filter_map(|(sink_id, tail)| {
-						let sink = sinks.iter().find(|sink| sink.index() == *sink_id)?;
-						Some(match tail {
+				let mut tail_commands: SmallVec<[(Option<RenderPassReturn>, SinkId, RenderNode); 16]> = SmallVec::new();
+				for (sink_id, entry) in self.graph.sinks.iter_mut().enumerate() {
+					let Some(entry) = entry.as_mut() else {
+						continue;
+					};
+					let Some(sink) = sinks.iter().find(|sink| sink.index() == sink_id) else {
+						continue;
+					};
+					for tail in &mut entry.tails {
+						let command = match tail {
 							SinkTail::Presentation(copy) => {
-								(copy.prepare(frame, sink, frame_allocator), *sink_id, RenderNode::Presentation)
+								(copy.prepare(frame, sink, frame_allocator), sink_id, RenderNode::Presentation)
 							}
-							SinkTail::DebugView(_) if debug_slots_taken == 0 => return None,
+							SinkTail::DebugView(_) if debug_slots_taken == 0 => continue,
 							SinkTail::DebugView(present) => (
 								present.prepare(frame, sink, frame_allocator, debug_slots_taken),
-								*sink_id,
+								sink_id,
 								RenderNode::DebugView,
 							),
-						})
-					})
-					.collect();
+						};
+						tail_commands.push(command);
+					}
+				}
 
 				let present_keys = swapchains
 					.iter()
@@ -1280,6 +1304,7 @@ impl Renderer {
 					if let Some((counter, _)) = frame_counter {
 						command_buffer_recording.start_counter(counter);
 					}
+					self.graph.pending_commands.drain_into(command_buffer_recording);
 					if let Some(fields_command) = fields_command {
 						fields_command(command_buffer_recording);
 					}
@@ -1299,8 +1324,10 @@ impl Renderer {
 						}
 					}
 
-					let at = CapturePoint::AfterScene;
-					record_captures(command_buffer_recording, &screenshot_captures, &mut screenshot_transfers, at);
+					let mut capture_at = |recording: &mut ghi::implementation::CommandBufferRecording, at| {
+						record_captures(recording, &screenshot_captures, &mut screenshot_transfers, at);
+					};
+					capture_at(command_buffer_recording, CapturePoint::AfterScene);
 
 					{
 						let _span = debug_span!("Renderer::record_render_pass_commands").entered();
@@ -1310,13 +1337,12 @@ impl Renderer {
 						for (images, over) in [(true, false), (true, true), (false, false), (false, true)] {
 							for (commands, render_pass_id, sink, counter) in render_pass_commands
 								.iter()
-								.filter(|(_, node, sink, _)| in_phase(*sink, images) && self.pass_nodes[*node].node.is_over() == over)
+								.filter(|(_, node, sink, _)| in_phase(*sink, images) && self.graph.pass_nodes[*node].node.is_over() == over)
 							{
-								let node = self.pass_nodes[*render_pass_id].node;
+								let node = self.graph.pass_nodes[*render_pass_id].node;
 								let counter = counter.as_ref().map(|(counter, _)| *counter);
 								record_node(command_buffer_recording, &first_uses, *sink, node, commands, counter);
-								let at = CapturePoint::AfterPass(*render_pass_id);
-								record_captures(command_buffer_recording, &screenshot_captures, &mut screenshot_transfers, at);
+								capture_at(command_buffer_recording, CapturePoint::AfterPass(*render_pass_id));
 							}
 							// Presentation copies fill the final target before overlays; debug views tile last.
 							let tails = tail_commands
@@ -1329,8 +1355,7 @@ impl Renderer {
 					}
 
 					// Final captures remain after every pass; duplicate requests receive independent transfer handles.
-					let at = CapturePoint::Final;
-					record_captures(command_buffer_recording, &screenshot_captures, &mut screenshot_transfers, at);
+					capture_at(command_buffer_recording, CapturePoint::Final);
 					if let Some((counter, _)) = frame_counter {
 						command_buffer_recording.end_counter(counter);
 					}
@@ -1344,14 +1369,14 @@ impl Renderer {
 		}
 
 		if screenshot_transfers.iter().any(|transfer| matches!(transfer, Some(Ok(_)))) {
-			self.context.wait_for_synchronizer(self.render_finished_synchronizer);
+			self.graph.context.wait_for_synchronizer(self.render_finished_synchronizer);
 		}
 
 		let screenshots = screenshot_transfers
 			.into_iter()
 			.map(|transfer| {
 				let handle = transfer.unwrap_or(Err(RendererScreenshotError::SinkUnavailable))?;
-				self.context.get_image_data(handle).map_err(RendererScreenshotError::Transfer)
+				self.graph.context.get_image_data(handle).map_err(RendererScreenshotError::Transfer)
 			})
 			.collect();
 		(submitted_frame, screenshots)
@@ -1363,7 +1388,7 @@ impl Renderer {
 		sink: usize,
 		capture: &ScreenshotCapture,
 	) -> Result<ResolvedScreenshotCapture, RendererScreenshotError> {
-		if self.sinks.get(sink).is_none_or(Option::is_none) {
+		if self.graph.sinks.get(sink).is_none_or(Option::is_none) {
 			return Err(RendererScreenshotError::SinkNotFound);
 		}
 		let resolved = |at, target| ResolvedScreenshotCapture {
@@ -1386,27 +1411,31 @@ impl Renderer {
 			ScreenshotCapture::SceneTarget { target } => {
 				// A target the scene does not use gets its contents later, after its memory served other targets.
 				let image = self
+					.graph
 					.render_targets
 					.get(target, sink)
-					.filter(|_| self.render_targets.holds_scene_output(target, sink))
+					.filter(|_| self.graph.render_targets.holds_scene_output(target, sink))
 					.map(|(image, _)| image)
 					.ok_or(RendererScreenshotError::TargetNotWritten)?;
 				return Ok(resolved(CapturePoint::AfterScene, image.into()));
 			}
 			ScreenshotCapture::PreviousSceneTarget { target } => {
-				return match self.render_targets.history(target, sink) {
+				return match self.graph.render_targets.history(target, sink) {
 					// No pass writes the previous frame's copy, so any point in the frame reads the same data.
 					Some(image) => Ok(ResolvedScreenshotCapture {
 						previous_frame: true,
 						..resolved(CapturePoint::AfterScene, image.into())
 					}),
-					None if self.render_targets.get(target, sink).is_some() => Err(RendererScreenshotError::TargetHasNoHistory),
+					None if self.graph.render_targets.get(target, sink).is_some() => {
+						Err(RendererScreenshotError::TargetHasNoHistory)
+					}
 					None => Err(RendererScreenshotError::TargetNotWritten),
 				};
 			}
 			ScreenshotCapture::AfterPass { pass, target } => (pass, target),
 		};
 		let mut matches = self
+			.graph
 			.pass_nodes
 			.iter()
 			.enumerate()
@@ -1428,17 +1457,17 @@ impl Renderer {
 
 	/// Returns the queue frames record on, where setup work records its one-time uploads.
 	pub fn graphics_queue(&self) -> ghi::QueueHandle {
-		self.graphics_queue_handle
+		self.graph.graphics_queue_handle
 	}
 
 	/// Borrows the render thread's GHI context for setup work that must run before the first frame.
 	pub fn context_mut(&mut self) -> &mut ghi::implementation::Context {
-		&mut self.context
+		&mut self.graph.context
 	}
 
 	/// Returns a client for requesting renderer-owned asynchronous pipelines.
 	pub fn pipeline_manager_client(&self) -> crate::rendering::PipelineManagerClient {
-		self.pipeline_compilation_client.clone()
+		self.graph.pipeline_compilation_client.clone()
 	}
 
 	/// Closes the window for `handle`, draining in-flight GPU work before destroying its swapchain and native window.
@@ -1446,14 +1475,16 @@ impl Renderer {
 		let Some(sink_id) = self.sink_of(handle) else {
 			return;
 		};
-		let Some(SinkTarget::Window { window, swapchain, .. }) =
-			self.sinks[sink_id].take_if(|target| matches!(target, SinkTarget::Window { .. }))
+		let Some(SinkEntry {
+			target: SinkTarget::Window { window, swapchain, .. },
+			..
+		}) = self.graph.sinks[sink_id].take_if(|entry| matches!(entry.target, SinkTarget::Window { .. }))
 		else {
 			return;
 		};
 		self.forget_sink(sink_id);
 		// The swapchain goes before its window, since destroying its surface may still talk to the window.
-		self.context.destroy_swapchain(swapchain);
+		self.graph.context.destroy_swapchain(swapchain);
 		if let Some(app) = &mut self.app {
 			app.destroy_window(window);
 		}
@@ -1462,8 +1493,8 @@ impl Renderer {
 	/// Stops rendering the render image for `handle`; targets stay allocated until the renderer drops.
 	pub fn remove_render_image(&mut self, handle: Handle) {
 		if let Some(sink_id) = self.sink_of(handle)
-			&& self.sinks[sink_id]
-				.take_if(|target| matches!(target, SinkTarget::Image { .. }))
+			&& self.graph.sinks[sink_id]
+				.take_if(|entry| matches!(entry.target, SinkTarget::Image { .. }))
 				.is_some()
 		{
 			self.forget_sink(sink_id);
@@ -1473,7 +1504,11 @@ impl Renderer {
 	/// Resizes the render image for `handle` to `extent` from the next frame on, logging if unknown.
 	pub fn set_render_image_extent(&mut self, handle: Handle, extent: Extent) {
 		let sink_id = self.sink_of(handle);
-		let Some(SinkTarget::Image { extent: current, .. }) = sink_id.and_then(|sink_id| self.sinks[sink_id].as_mut()) else {
+		let Some(SinkEntry {
+			target: SinkTarget::Image { extent: current, .. },
+			..
+		}) = sink_id.and_then(|sink_id| self.graph.sinks[sink_id].as_mut())
+		else {
 			log::warn!(
 				"The render image was not resized. The most likely cause is a handle that names no open render image, or one the renderer hasn't opened yet. Send the change after the renderer answered with `RenderImageReady`."
 			);
@@ -1493,9 +1528,6 @@ impl Renderer {
 		if let Some(sink_frame) = self.acquisitions.1.get_mut(sink_id) {
 			*sink_frame = SinkFrame::Removed;
 		}
-		self.sink_cameras.retain(|shown| shown.sink != sink_id);
-		self.window_graphs.retain(|sink| *sink != sink_id);
-		self.pending_sink_initializations.retain(|sink| *sink != sink_id);
 		// Every feature drops what it built for the sink, and the window's own registrations reach nothing now.
 		for registration in &mut self.registrations {
 			registration.installed().remove_sink(sink_id);
@@ -1517,14 +1549,19 @@ impl Renderer {
 
 	/// The handle of the main window: the first one opened, while it's open.
 	pub fn main_window(&self) -> Option<Handle> {
-		self.sinks.get(self.main_window?)?.as_ref().map(SinkTarget::handle)
+		self.graph
+			.sinks
+			.get(self.main_window?)?
+			.as_ref()
+			.map(|entry| entry.target.handle())
 	}
 
 	/// The sink of the open window or render image created with `handle`.
 	fn sink_of(&self, handle: Handle) -> Option<SinkId> {
-		self.sinks
+		self.graph
+			.sinks
 			.iter()
-			.position(|target| target.as_ref().is_some_and(|target| target.handle() == handle))
+			.position(|entry| entry.as_ref().is_some_and(|entry| entry.target.handle() == handle))
 	}
 
 	/// Whether any window is open.
@@ -1534,25 +1571,20 @@ impl Renderer {
 
 	/// Every open window with its sink.
 	fn open_windows(&self) -> impl Iterator<Item = (SinkId, ghi::platform::window::WindowId, Handle)> {
-		self.sinks
+		self.graph
+			.sinks
 			.iter()
 			.enumerate()
-			.filter_map(|(sink_id, target)| match target.as_ref()? {
+			.filter_map(|(sink_id, entry)| match &entry.as_ref()?.target {
 				SinkTarget::Window { window, handle, .. } => Some((sink_id, *window, *handle)),
 				SinkTarget::Image { .. } | SinkTarget::XrView { .. } => None,
 			})
 	}
 
-	/// Final target written by `sink_id`'s terminal pass (swapchain or render image).
-	fn final_target(&self, sink_id: SinkId) -> MainRenderTarget {
-		match self.sinks[sink_id].as_ref().expect("Only open sinks build passes.") {
-			SinkTarget::Window { swapchain, .. } | SinkTarget::XrView { swapchain, .. } => {
-				MainRenderTarget::new(ghi::ImageOrSwapchain::Swapchain(*swapchain), self.context.swapchain_format())
-			}
-			SinkTarget::Image { image, .. } => MainRenderTarget::new((*image).into(), self.context.swapchain_format()),
-		}
+	/// Installs a pre-connected windowing app so the first [`Self::create_window`] skips connecting.
+	pub(crate) fn set_window_app(&mut self, app: ghi::platform::window::App) {
+		self.app = Some(app);
 	}
-
 	/// Creates a window's swapchain and sink; pair with [`Self::create_camera`] and update via [`Self::set_window_features`].
 	pub fn create_window(&mut self, handle: Handle, window: Window) {
 		let _span = tracing::debug_span!("Renderer::create_window").entered();
@@ -1574,7 +1606,7 @@ impl Renderer {
 		let presentation_mode = if self.unattended {
 			features |= ghi::platform::window::Features::BACKGROUND;
 			ghi::PresentationModes::Inmediate
-		} else if self.context.xr_display().is_some() {
+		} else if self.graph.context.xr_display().is_some() {
 			ghi::PresentationModes::Inmediate
 		} else {
 			ghi::PresentationModes::FIFO
@@ -1592,52 +1624,64 @@ impl Renderer {
 			Ok((window, handles, app.extent(window).unwrap_or(extent)))
 		});
 
-		match window {
-			Ok((window, handles, window_extent)) => {
-				// Tile functions write swapchains as render attachments, so only compute-backed tiles or debug views need `Storage`.
-				// A UI drawn over the window samples it for its backdrop blurs.
-				let mut swapchain_uses = ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::TransferSource;
-				if !self.context.supports_tile_functions() || self.debug_view_settings.enabled {
-					swapchain_uses |= ghi::Uses::Storage;
-				}
-				let swapchain_handle = self.context.bind(
-					ghi::context::SwapchainTarget::Window {
-						handles: &handles,
-						presentation_mode,
-						desired_image_count: self.swapchain_images,
-						fallback_extent: window_extent,
-					},
-					swapchain_uses,
-				);
-				if self.present_interval.is_some() {
-					self.context.set_present_interval(swapchain_handle, self.present_interval);
-				}
-
-				let sink_id = self.sinks.len();
-				self.sinks.push(Some(SinkTarget::Window {
-					scene: SceneId::WORLD,
-					window,
-					swapchain: swapchain_handle,
-					warned: false,
-					handle,
-					features: requested_features,
-				}));
-				self.main_window.get_or_insert(sink_id);
-				tracing::info!(name, "Window opened");
-				if let Some(camera) = camera {
-					self.open_scene_sink(sink_id, *camera);
-				} else {
-					// A window without a camera still closes the render graph.
-					self.redraw_requested = true;
-					self.start_fusion_catalog();
-				}
-			}
+		let (window, handles, window_extent) = match window {
+			Ok(opened) => opened,
 			Err(msg) => {
 				log::error!(
 					"Failed to create GHI window: {msg}. The most likely cause is missing platform graphics support or an incomplete environment setup. See {}.",
 					crate::online_docs_url("use/setup/environment")
 				);
+				return;
 			}
+		};
+		// Tile functions write swapchains as render attachments, so only compute-backed tiles or debug views need `Storage`.
+		// A UI drawn over the window samples it for its backdrop blurs.
+		let mut swapchain_uses = ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::TransferSource;
+		if !self.graph.context.supports_tile_functions() || self.graph.debug_view_settings.enabled {
+			swapchain_uses |= ghi::Uses::Storage;
+		}
+		let swapchain_handle = self.graph.context.bind(
+			ghi::context::SwapchainTarget::Window {
+				handles: &handles,
+				presentation_mode,
+				desired_image_count: self.swapchain_images,
+				fallback_extent: window_extent,
+			},
+			swapchain_uses,
+		);
+		if self.present_interval.is_some() {
+			self.graph.context.set_present_interval(swapchain_handle, self.present_interval);
+		}
+
+		let sink_id = self.graph.sinks.len();
+		let mode = match camera {
+			Some(camera) => SinkMode::Scene {
+				camera: *camera,
+				last_shown: None,
+				pending_init: false,
+			},
+			None => SinkMode::WindowGraph { built: false },
+		};
+		self.graph.sinks.push(Some(SinkEntry {
+			target: SinkTarget::Window {
+				scene: SceneId::WORLD,
+				window,
+				swapchain: swapchain_handle,
+				warned: false,
+				handle,
+				features: requested_features,
+			},
+			mode,
+			tails: SmallVec::new(),
+		}));
+		self.main_window.get_or_insert(sink_id);
+		tracing::info!(name, "Window opened");
+		if camera.is_some() {
+			self.open_scene_sink(sink_id);
+		} else {
+			// A window without a camera still closes the render graph.
+			self.redraw_requested = true;
+			self.start_fusion_catalog();
 		}
 	}
 
@@ -1646,9 +1690,9 @@ impl Renderer {
 	pub fn create_render_image(&mut self, handle: Handle, render_image: RenderImage) -> ghi::ImageHandle {
 		let extent = render_image.extent();
 		// Match swapchain uses for terminal passes, plus `Image` so window passes can sample it.
-		let image = self.context.build_image(
+		let image = self.graph.context.build_image(
 			ghi::resources::image::Builder::new(
-				self.context.swapchain_format(),
+				self.graph.context.swapchain_format(),
 				ghi::Uses::RenderTarget | ghi::Uses::Storage | ghi::Uses::TransferSource | ghi::Uses::Image,
 			)
 			.name("Render image")
@@ -1659,14 +1703,22 @@ impl Renderer {
 			scene.index() < self.scenes.len(),
 			"Render image names an unknown scene. The most likely cause is a scene id from another application. Show `SceneId::WORLD` or a scene `GraphicsApplication::create_scene` returned."
 		);
-		let sink_id = self.sinks.len();
-		self.sinks.push(Some(SinkTarget::Image {
-			handle,
-			scene,
-			image,
-			extent,
+		let sink_id = self.graph.sinks.len();
+		self.graph.sinks.push(Some(SinkEntry {
+			target: SinkTarget::Image {
+				handle,
+				scene,
+				image,
+				extent,
+			},
+			mode: SinkMode::Scene {
+				camera: render_image.camera(),
+				last_shown: None,
+				pending_init: false,
+			},
+			tails: SmallVec::new(),
 		}));
-		self.open_scene_sink(sink_id, render_image.camera());
+		self.open_scene_sink(sink_id);
 		image
 	}
 
@@ -1674,68 +1726,78 @@ impl Renderer {
 	/// change camera via [`Self::set_xr_camera`] and close via [`Self::remove_xr_display`].
 	pub fn create_xr_display(&mut self, handle: Handle, display: XrDisplay) -> Option<&[ghi::platform::xr::Control]> {
 		if self
+			.graph
 			.sinks
 			.iter()
 			.flatten()
-			.any(|target| matches!(target, SinkTarget::XrView { .. }))
+			.any(|entry| matches!(entry.target, SinkTarget::XrView { .. }))
 		{
 			log::warn!(
 				"The XR display was not opened. The most likely cause is that one is already open. Change the open display's camera with `SetXrCamera` instead."
 			);
 			return None;
 		}
-		let Some(xr_display) = self.context.xr_display() else {
+		let Some(xr_display) = self.graph.context.xr_display() else {
 			log::warn!(
 				"The XR display was not opened. The most likely cause is that the device has no XR runtime or headset. Set `render.ghi.features.xr` to `true`, start the runtime, and connect the headset."
 			);
 			return None;
 		};
 		for view in 0..xr_display.views.len() {
-			let swapchain = self.context.bind(
+			let swapchain = self.graph.context.bind(
 				ghi::context::SwapchainTarget::XrView(view),
 				ghi::Uses::RenderTarget | ghi::Uses::Storage | ghi::Uses::Image | ghi::Uses::TransferSource,
 			);
-			let sink_id = self.sinks.len();
-			self.sinks.push(Some(SinkTarget::XrView {
-				handle,
-				scene: SceneId::WORLD,
-				swapchain,
+			let sink_id = self.graph.sinks.len();
+			self.graph.sinks.push(Some(SinkEntry {
+				target: SinkTarget::XrView {
+					handle,
+					scene: SceneId::WORLD,
+					swapchain,
+				},
+				mode: SinkMode::Scene {
+					camera: display.camera(),
+					last_shown: None,
+					pending_init: false,
+				},
+				tails: SmallVec::new(),
 			}));
-			self.open_scene_sink(sink_id, display.camera());
+			self.open_scene_sink(sink_id);
 		}
-		Some(self.context.xr_controls())
+		Some(self.graph.context.xr_controls())
 	}
 
 	/// Switches all views of the XR display `handle` to `camera` from the next frame on, logging if unknown.
 	pub fn set_xr_camera(&mut self, handle: Handle, camera: Handle) {
-		let views = self
-			.sinks
-			.iter()
-			.enumerate()
-			.filter(|(_, target)| matches!(target, Some(SinkTarget::XrView { handle: view, .. }) if *view == handle))
-			.map(|(sink_id, _)| sink_id)
-			.collect::<SmallVec<[SinkId; 2]>>();
-		if views.is_empty() {
+		let mut changed = false;
+		for entry in self.graph.sinks.iter_mut().flatten() {
+			if matches!(entry.target, SinkTarget::XrView { handle: view, .. } if view == handle)
+				&& let SinkMode::Scene { camera: current, .. } = &mut entry.mode
+			{
+				*current = camera;
+				changed = true;
+			}
+		}
+		if !changed {
 			log::warn!(
 				"The XR display's camera was not changed. The most likely cause is a handle that names no open XR display. Send the change after the tick that created the display."
 			);
 			return;
-		}
-		for shown in &mut self.sink_cameras {
-			if views.contains(&shown.sink) {
-				shown.camera = camera;
-			}
 		}
 		self.redraw_requested = true;
 	}
 
 	/// Closes the XR display for `handle` and destroys its view swapchains.
 	pub fn remove_xr_display(&mut self, handle: Handle) {
-		for sink_id in 0..self.sinks.len() {
-			let taken = self.sinks[sink_id]
-				.take_if(|target| matches!(target, SinkTarget::XrView { handle: view, .. } if *view == handle));
-			if let Some(SinkTarget::XrView { swapchain, .. }) = taken {
-				self.context.destroy_swapchain(swapchain);
+		for sink_id in 0..self.graph.sinks.len() {
+			let taken = self.graph.sinks[sink_id]
+				.take_if(|entry| matches!(entry.target, SinkTarget::XrView { handle: view, .. } if view == handle));
+			if let Some(SinkEntry {
+				target: SinkTarget::XrView { swapchain, .. },
+				..
+			}) = taken
+			{
+				self.graph.context.destroy_swapchain(swapchain);
 				self.forget_sink(sink_id);
 			}
 		}
@@ -1743,28 +1805,26 @@ impl Renderer {
 
 	/// Appends XR events from [`ghi::context::Context::poll_xr`]; call after [`Self::acquire_swapchain_images`].
 	pub(crate) fn poll_xr(&mut self, events: &mut Vec<ghi::platform::xr::Event>) {
-		self.context.poll_xr(events);
+		self.graph.context.poll_xr(events);
 	}
 
 	/// Sets an output of the XR display, such as `LeftHand.Vibration`; see [`ghi::context::Context::set_xr_output`].
 	pub(crate) fn set_xr_output(&mut self, output: &str, value: ghi::platform::xr::ControlValue) -> bool {
-		self.context.set_xr_output(output, value)
+		self.graph.context.set_xr_output(output, value)
 	}
 
-	/// Shows `camera`'s scene on the new sink `sink_id` and closes the render graph, which the first sink does.
-	fn open_scene_sink(&mut self, sink_id: SinkId, camera: Handle) {
+	/// Closes the render graph and initializes `sink_id`'s scene pipelines and passes (or defers until ready).
+	fn open_scene_sink(&mut self, sink_id: SinkId) {
 		self.redraw_requested = true;
 		// The first sink closes the render graph, so the fusions its steps group with can be read.
 		self.start_fusion_catalog();
-		self.sink_cameras.push(SinkCamera {
-			sink: sink_id,
-			camera,
-			last_shown: None,
-		});
-		let ready = self.fusions_planned();
-		if (self.defer_first_frame_sink_setup && self.started_frame_count == 0) || !ready {
+		if (self.defer_first_frame_sink_setup && self.started_frame_count == 0) || !self.fusions_planned() {
 			// Defer pipeline warmup so first-paint window presentation stays fast.
-			self.pending_sink_initializations.push(sink_id);
+			if let Some(SinkMode::Scene { pending_init, .. }) =
+				self.graph.sinks[sink_id].as_mut().map(|entry| &mut entry.mode)
+			{
+				*pending_init = true;
+			}
 		} else {
 			self.initialize_scene_sink(sink_id);
 		}
@@ -1795,6 +1855,53 @@ impl Renderer {
 		self.redraw_requested = true;
 	}
 }
+/// Aggregates per-sink hints (jitter, blur bounds, coverage, scale, metered exposure) and read targets from post-scene pass nodes.
+fn apply_pass_node_hints(
+	sink: Sink,
+	sink_id: SinkId,
+	pass_nodes: &[PassNode],
+	registrations: &[Registration],
+	auto_exposure: bool,
+	frame: u64,
+) -> Sink {
+	let (mut jitters_view, mut render_scale) = (false, 1.0f32);
+	let (mut lens_blur, mut motion_blur, mut metered_exposure): (Option<[f32; 2]>, Option<crate::rendering::MotionBlurReach>, Option<f32>) =
+		(None, None, None);
+	let (mut coverage, mut read_targets) = (crate::rendering::ScreenCoverage::default(), crate::rendering::TargetSet::default());
+	for node in pass_nodes.iter().filter(|node| node.sink == sink_id) {
+		let hints = node.hints(registrations);
+		jitters_view |= hints.jitters_view;
+		lens_blur = match (lens_blur, hints.lens_blur) {
+			(Some([a, b]), Some([c, d])) => Some([a.min(c), b.min(d)]),
+			(left, right) => left.or(right),
+		};
+		motion_blur = match (motion_blur, hints.motion_blur) {
+			(Some(a), Some(b)) => Some(crate::rendering::MotionBlurReach {
+				shutter: a.shutter.min(b.shutter),
+				max_radius: a.max_radius.min(b.max_radius),
+			}),
+			(left, right) => left.or(right),
+		};
+		coverage.extend(&hints.coverage);
+		render_scale = render_scale.min(hints.render_scale);
+		metered_exposure = hints.metered_exposure.or(metered_exposure);
+		if node.state(registrations) == RenderPassState::Enabled {
+			read_targets = read_targets.union(node.reads);
+		}
+	}
+	let sink = match metered_exposure.filter(|_| auto_exposure) {
+		Some(exposure) => sink.with_exposure_scale(exposure),
+		None => sink,
+	};
+	let jitter = jitters_view.then(|| jitter_offset(frame, render_scale)).unwrap_or_default();
+	sink.with_read_targets(read_targets)
+		.with_lens_blur(lens_blur)
+		.with_motion_blur(motion_blur)
+		.with_coverage(coverage)
+		.with_render_scale(render_scale)
+		.with_jitter(jitter)
+}
+
 /// Formats `<kind>.<name>`, appending `@<sink>` on secondary sinks to keep metric names unique.
 fn gpu_metric_name(kind: &str, name: &str, sink_id: SinkId) -> String {
 	if sink_id == 0 {
@@ -1818,7 +1925,8 @@ fn record_node(
 		.iter()
 		.filter(|(first_use_sink, first_use)| *first_use_sink == sink && first_use.node == node)
 		.map(|(_, first_use)| first_use);
-	if commands.iter().any(Option::is_some) {
+	let active = commands.iter().any(Option::is_some);
+	if active {
 		let images = first_uses.map(|first_use| first_use.image).collect::<SmallVec<[_; 8]>>();
 		if !images.is_empty() {
 			recording.discard_images(&images);
@@ -1837,7 +1945,7 @@ fn record_node(
 			command(recording);
 		}
 	};
-	match counter.filter(|_| commands.iter().any(Option::is_some)) {
+	match counter.filter(|_| active) {
 		Some(counter) => recording.counter(counter, record),
 		None => record(recording),
 	}

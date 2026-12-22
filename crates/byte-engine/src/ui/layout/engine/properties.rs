@@ -1,10 +1,5 @@
-//! Fluent element properties written straight into the engine's retained elements.
-//!
-//! Declaring or editing an element returns a future that completes on its first poll. During that poll the engine
-//! lends its tree to the task, so the future creates the element in the tree's own storage and runs the component's
-//! [`Setup`] function on it. Every [`Properties`] setter is a plain field write into the element
-//! in its final place: no element value or property list is built on the component's side, moved, or sent. The heap
-//! buffers of removed elements are kept in [`Spares`], so a new element reuses them instead of allocating.
+//! Fluent in-place element property setters ([`Properties`], [`Setup`]) writing directly into the retained tree during poll.
+//! Reuses pooled buffers from [`Spares`] so declarations and edits avoid intermediate allocations.
 
 use std::fmt::Write as _;
 
@@ -21,82 +16,109 @@ use crate::ui::{
 	style::{Color, ConcreteLayer, LayerKind},
 };
 
-/// The `ElementKind` trait names the element kinds a component can declare, such as [`Container`] and [`Text`].
-///
-/// It lets [`Properties`] and the declaration futures reach the element of that kind inside the engine's tree. The
-/// engine implements it for every built-in element; you only use it as a type parameter.
+/// Built-in UI element kind (e.g. [`Container`], [`Text`]) addressable by [`Properties`].
 pub trait ElementKind: Sized {
 	fn from_primitive(primitive: &mut Primitives) -> Option<&mut Self>;
+
+	#[doc(hidden)]
+	fn warns_on_material(_kind: &LayerKind) -> bool {
+		false
+	}
 }
 
-/// Implements [`ElementKind`] and the setters every element has.
-///
-/// `$undrawn_material` tells, from a layer's kind, whether the UI pass leaves a material on that layer undrawn, so the
-/// style setters report it.
-macro_rules! element_kinds {
-	($($kind:ident: $undrawn_material:expr),*) => {$(
-		impl ElementKind for $kind {
-			fn from_primitive(primitive: &mut Primitives) -> Option<&mut Self> {
-				match primitive {
-					Primitives::$kind(element) => Some(element),
-					_ => None,
-				}
-			}
+// Materials only render on container fills; strokes, shadows, curves, and paths warn when given one.
+impl ElementKind for Container {
+	fn from_primitive(primitive: &mut Primitives) -> Option<&mut Self> {
+		match primitive {
+			Primitives::Container(element) => Some(element),
+			_ => None,
 		}
+	}
 
-		impl Properties<'_, $kind> {
-			/// Replaces the element's style layers, keeping the element's layer storage.
-			///
-			/// Pass one [`ConcreteLayer`], an array of layers, or a [`crate::ui::ConcreteStyle`]. Layers paint in order.
-			pub fn style(self, layers: impl IntoIterator<Item = ConcreteLayer>) -> Self {
-				let layers = layers.into_iter();
-				let style = &mut self.style.layers;
-				style.clear();
-				self.spares.fit_layers(style, layers.size_hint().0);
-				style.extend(layers);
-				style.iter().for_each(|layer| warn_undrawn_material(layer, $undrawn_material));
-				self
-			}
-
-			/// Adds one layer on top of the element's current style. A new element starts with one white fill layer,
-			/// so call [`Self::style`] first to start from an empty style.
-			pub fn layer(self, layer: ConcreteLayer) -> Self {
-				let style = &mut self.style.layers;
-				self.spares.fit_layers(style, style.len() + 1);
-				warn_undrawn_material(&layer, $undrawn_material);
-				style.push(layer);
-				self
-			}
-
-			pub fn transform(self, transform: impl Into<Transform>) -> Self {
-				*self.transform = transform.into();
-				self
-			}
-
-			pub fn opacity(self, opacity: f32) -> Self {
-				*self.opacity = opacity;
-				self
-			}
-		}
-	)*};
+	fn warns_on_material(kind: &LayerKind) -> bool {
+		!matches!(kind, LayerKind::Fill)
+	}
 }
 
-// A material computes a container fill's color. Strokes, shadows, curves, and paths have no material pipeline, and image
-// and text elements draw no style colors at all.
-element_kinds!(
-	Container: |kind: &LayerKind| !matches!(kind, LayerKind::Fill),
-	Curve: |_: &LayerKind| true,
-	Path: |_: &LayerKind| true,
-	Image: |_: &LayerKind| false,
-	Text: |_: &LayerKind| false
-);
+impl ElementKind for Curve {
+	fn from_primitive(primitive: &mut Primitives) -> Option<&mut Self> {
+		match primitive {
+			Primitives::Curve(element) => Some(element),
+			_ => None,
+		}
+	}
 
-/// Warns when `layer` paints with a material that `undrawn` says its element leaves undrawn.
-///
-/// The style setters call it, so the warning comes once per declaration or edit that sets the layer, not once per
-/// frame the UI pass skips it.
-fn warn_undrawn_material(layer: &ConcreteLayer, undrawn: impl Fn(&LayerKind) -> bool) {
-	if matches!(layer.color, Color::Material(_)) && undrawn(&layer.kind) {
+	fn warns_on_material(_kind: &LayerKind) -> bool {
+		true
+	}
+}
+
+impl ElementKind for Path {
+	fn from_primitive(primitive: &mut Primitives) -> Option<&mut Self> {
+		match primitive {
+			Primitives::Path(element) => Some(element),
+			_ => None,
+		}
+	}
+
+	fn warns_on_material(_kind: &LayerKind) -> bool {
+		true
+	}
+}
+
+impl ElementKind for Image {
+	fn from_primitive(primitive: &mut Primitives) -> Option<&mut Self> {
+		match primitive {
+			Primitives::Image(element) => Some(element),
+			_ => None,
+		}
+	}
+}
+
+impl ElementKind for Text {
+	fn from_primitive(primitive: &mut Primitives) -> Option<&mut Self> {
+		match primitive {
+			Primitives::Text(element) => Some(element),
+			_ => None,
+		}
+	}
+}
+
+impl<K: ElementKind> Properties<'_, K> {
+	/// Replaces style layers in order (accepts a [`ConcreteLayer`], array, or [`crate::ui::ConcreteStyle`]), reusing storage.
+	pub fn style(self, layers: impl IntoIterator<Item = ConcreteLayer>) -> Self {
+		let layers = layers.into_iter();
+		let style = &mut self.style.layers;
+		style.clear();
+		self.spares.fit_layers(style, layers.size_hint().0);
+		style.extend(layers);
+		style.iter().for_each(warn_undrawn_material::<K>);
+		self
+	}
+
+	/// Appends a layer on top of the current style (call [`Self::style`] first to clear the default white fill).
+	pub fn layer(self, layer: ConcreteLayer) -> Self {
+		let style = &mut self.style.layers;
+		self.spares.fit_layers(style, style.len() + 1);
+		warn_undrawn_material::<K>(&layer);
+		style.push(layer);
+		self
+	}
+
+	pub fn transform(self, transform: impl Into<Transform>) -> Self {
+		*self.transform = transform.into();
+		self
+	}
+
+	pub fn opacity(self, opacity: f32) -> Self {
+		*self.opacity = opacity;
+		self
+	}
+}
+
+/// Logs once at set-time when a material is assigned to a layer kind the UI pass does not draw.
+fn warn_undrawn_material<K: ElementKind>(layer: &ConcreteLayer) {
+	if matches!(layer.color, Color::Material(_)) && K::warns_on_material(&layer.kind) {
 		log::warn!(
 			"A UI layer paints with a material, but it isn't a container's fill, so it isn't drawn. The most likely cause is a material given to a stroke, a shadow, a curve, or a path. Paint those with a color or a gradient, and give the material to a container's fill layer. See {}.",
 			crate::online_docs_url("reference/assets/bemx#ui-domain")
@@ -104,11 +126,7 @@ fn warn_undrawn_material(layer: &ConcreteLayer, undrawn: impl Fn(&LayerKind) -> 
 	}
 }
 
-/// The `Setup` trait is a function that sets the properties of a `K` element, such as
-/// `|frame| frame.width(240.into()).clip(false)`.
-///
-/// Declarations and edits take one. Every function from [`Properties`] to [`Properties`] is one, so a plain function
-/// can hold a reusable look; see [`Properties`].
+/// Setup closure `FnOnce(Properties<'_, K>) -> Properties<'_, K>` shared across element declarations and edits; see [`Properties`].
 pub trait Setup<K>: for<'s> FnOnce(Properties<'s, K>) -> Properties<'s, K> {}
 
 impl<K, F: for<'s> FnOnce(Properties<'s, K>) -> Properties<'s, K>> Setup<K> for F {}
@@ -134,22 +152,7 @@ pub(super) fn properties<'a, K: ElementKind>(
 	})
 }
 
-/// The `Properties` struct lets a component set the properties of one element with chained calls.
-///
-/// A declaration's or an edit's setup function receives one, such as `|frame| frame.width(240.into()).clip(false)`.
-/// It borrows the element inside the engine's tree, so each setter writes the value straight into its final place.
-/// The type parameter is the element kind, so only the setters that kind supports are available. Because the proxy
-/// knows nothing about the application context or whether it declares or edits, a plain function can hold a reusable
-/// look and apply it in both places:
-///
-/// ```ignore
-/// fn card(card: Properties<'_, Container>) -> Properties<'_, Container> {
-///     card.corner_radius(8.0).clip(false)
-/// }
-///
-/// let mut panel = ctx.element("panel").container(|panel| card(panel).width(240.into())).await;
-/// panel.update_container(|panel| card(panel).opacity(0.5)).await;
-/// ```
+/// Fluent in-place property writer borrowing a retained `K` element directly inside the tree (usable for both declaration and edits).
 pub struct Properties<'a, K> {
 	/// The kind-specific state of the element.
 	target: &'a mut K,
@@ -191,11 +194,7 @@ box_setters! {
 }
 
 impl Properties<'_, Container> {
-	/// Sets the width the container is painted and clips its descendants at, resolved against its logical width.
-	///
-	/// The logical [`width`](Self::width) still places the container, sizes its children, and takes pointer hits, so
-	/// animate this one, such as with [`crate::ui::EvaluationContext::animation`], to resize what is seen without reflowing. Pass
-	/// [`Sizing::full`] to match the logical width again.
+	/// Sets painted/clipped width relative to logical [`Self::width`] for reflow-free animation (e.g. [`crate::ui::EvaluationContext::animation`]; [`Sizing::full`] restores match).
 	pub fn display_width(self, width: Sizing) -> Self {
 		self.target.display_width = width;
 		self
@@ -212,8 +211,7 @@ impl Properties<'_, Container> {
 		self.display_width(sizing).display_height(sizing)
 	}
 
-	/// Keeps `across` layout units free inside the left and right edges and `down` inside the top and bottom ones,
-	/// before the flow children, such as the room around a button's label. A [`Sizing::fit`] axis counts it.
+	/// Insets flow children by `across` horizontally and `down` vertically on each side (included in [`Sizing::fit`]).
 	pub fn padding(self, across: f32, down: f32) -> Self {
 		self.target.padding = crate::ui::flow::Size::new(across.max(0.0), down.max(0.0));
 		self
@@ -224,8 +222,7 @@ impl Properties<'_, Container> {
 		self.corner_radii([corner_radius; 4])
 	}
 
-	/// Rounds each corner by its own radius, top left, top right, bottom right, then bottom left, such as a tab rounded
-	/// only on top. Radii that overlap on a side scale down together, as CSS does.
+	/// Sets per-corner radii `[TL, TR, BR, BL]`; overlapping radii scale down proportionally like CSS.
 	pub fn corner_radii(self, corner_radii: [f32; 4]) -> Self {
 		self.target.corner_radii = corner_radii;
 		self
@@ -236,82 +233,57 @@ impl Properties<'_, Container> {
 		self
 	}
 
-	/// Selects whether this surface takes pointer input: clicks, hovers, drags, and drops. Containers start with it
-	/// off, so the pointer passes through them; turn it on for a button, a drag source, or a drop target. Children
-	/// keep their own policy.
+	/// Enables pointer hit testing (clicks, hovers, drags, drops); defaults off so containers pass events through.
 	pub fn hit_testable(self, enabled: bool) -> Self {
 		self.target.hit_testable = enabled;
 		self
 	}
 
-	/// Selects whether a directional focus move can focus this container, such as a menu tile a gamepad's D-pad moves
-	/// between. Containers start with it off. Children keep their own policy. Next, have the host call
-	/// [`crate::ui::Engine::move_focus`] for each direction pressed, and await
-	/// [`crate::ui::EvaluationContext::focus_change`] to draw the focused state. See
-	/// [Directional moves](/docs/reference/gui/focus#directional-moves).
+	/// Allows directional focus ([`crate::ui::Engine::move_focus`]) to land on this container; observe via [`crate::ui::EvaluationContext::focus_change`].
 	pub fn focusable(self, enabled: bool) -> Self {
 		self.target.focusable = enabled;
 		self
 	}
 
-	/// Selects whether a directional move past the last child of this container comes back at its first, and the
-	/// other way, such as a carousel or a menu that loops. It applies when the container's flow is a sequence, such as
-	/// a row or a column; containers start with it off. See [Sequences](/docs/reference/gui/focus#sequences).
+	/// Wraps directional focus between first and last child in sequential flows (row/column); defaults off.
 	pub fn focus_wraps(self, enabled: bool) -> Self {
 		self.target.focus_wraps = enabled;
 		self
 	}
 
-	/// Selects what this container is to a screen reader, such as [`crate::ui::Role::Button`] or
-	/// [`crate::ui::Role::List`]. `None`, the default, makes it a group, and leaves a container without a label, focus,
-	/// or scroll out of the tree. Give it a name with [`Self::label`]. See
-	/// [Accessibility tree](/docs/reference/gui/accessibility).
+	/// Sets accessibility role (e.g. [`crate::ui::Role::Button`]); `None` omits unlabeled/non-interactive containers from the tree (pair with [`Self::label`]).
 	pub fn role(self, role: impl Into<Option<crate::ui::Role>>) -> Self {
 		self.target.role = role.into();
 		self
 	}
 
-	/// Selects whether this container, a control that's on or off such as a switch or a tool button that stays
-	/// pressed, is on now, so a screen reader reads its state. `None`, the default, is a control that isn't either.
-	/// Change it with [`crate::ui::EvaluationContext::update_container`] as the state changes. See
-	/// [Accessibility tree](/docs/reference/gui/accessibility).
+	/// Sets accessibility toggled state for switches/toggle buttons (`None` if non-toggleable).
 	pub fn toggled(self, toggled: impl Into<Option<bool>>) -> Self {
 		self.target.toggled = toggled.into();
 		self
 	}
 
-	/// Sets the name a screen reader reads for this container, such as a button's action or a list's title. An empty
-	/// label is none, which containers start with; a button without one takes its name from the text inside it. See
-	/// [Accessibility tree](/docs/reference/gui/accessibility).
+	/// Sets screen-reader label (empty clears to `None`; unlabeled buttons fall back to child text).
 	pub fn label(self, label: impl Into<std::borrow::Cow<'static, str>>) -> Self {
 		let label = label.into();
 		self.target.label = (!label.is_empty()).then_some(label);
 		self
 	}
 
-	/// Sets what this container, a control that holds a setting such as a slider or a picker, is set to now, in the
-	/// words a screen reader reads, such as `High`. An empty value is none, which containers start with. Change it with
-	/// [`crate::ui::EvaluationContext::update_container`] as the setting changes. See
-	/// [Accessibility tree](/docs/reference/gui/accessibility).
+	/// Sets screen-reader value text for sliders/pickers (empty clears to `None`).
 	pub fn value(self, value: impl Into<std::borrow::Cow<'static, str>>) -> Self {
 		let value = value.into();
 		self.target.value = (!value.is_empty()).then_some(value);
 		self
 	}
 
-	/// Selects whether a press on this container can become a drag, such as a slider's thumb, a card a player moves,
-	/// or a canvas that pans. Containers start with it off, so a press on a button stays a click however far the
-	/// pointer moves over it. Children keep their own policy. Next, await [`crate::ui::Events::Dragged`] for the
-	/// motion and [`crate::ui::Events::DragEnded`] for the end. See
-	/// [Press, click, and drag](/docs/reference/gui/interaction#press-click-and-drag).
+	/// Allows presses to become drags ([`crate::ui::Events::Dragged`] / [`crate::ui::Events::DragEnded`]); defaults off so buttons stay clicks.
 	pub fn draggable(self, enabled: bool) -> Self {
 		self.target.draggable = enabled;
 		self
 	}
 
-	/// Shows `pointer` while the pointer is over this container or a descendant that sets none, or while the container
-	/// is held, such as a two-headed arrow over a splitter that stays while it is dragged. `None` takes the parent's
-	/// shape again. The host sends the shape to the window; see [`crate::ui::Engine::take_pointer_change`].
+	/// Overrides cursor shape while hovered or held (`None` inherits parent; read via [`crate::ui::Engine::take_pointer_change`]).
 	pub fn pointer(self, pointer: impl Into<Option<crate::rendering::Pointer>>) -> Self {
 		self.target.pointer = pointer.into();
 		self
@@ -339,9 +311,7 @@ impl Properties<'_, Container> {
 		self
 	}
 
-	/// Places this container at an offset from its parent's top-left corner
-	/// instead of in the parent's flow. To pin it to another edge or the
-	/// center, pass [`Position::anchored`] to [`Self::position`].
+	/// Places this container out of flow at `(x, y)` from parent's top-left; use [`Self::position`] with [`Position::anchored`] for other anchors.
 	pub fn absolute_position(self, x: impl Into<f64>, y: impl Into<f64>) -> Self {
 		self.position(Position::absolute(x, y))
 	}
@@ -358,29 +328,19 @@ impl Properties<'_, Container> {
 		self
 	}
 
-	/// Moves the children to where the flow places them with `spring`, such as list items that slide into a new order
-	/// or make room for a new item, instead of jumping there. `None` makes them jump again. Hits, focus moves, and
-	/// geometry reads use where the flow placed a child at once; only the drawing glides. See
-	/// [Placement motion](/docs/reference/gui/layout#placement-motion).
+	/// Springs children's drawn positions to their flow slots without delaying hit/focus/geometry updates (`None` snaps).
 	pub fn placement(self, spring: impl Into<Option<crate::ui::Spring>>) -> Self {
 		self.target.placement = spring.into();
 		self
 	}
 
-	/// Lets the player and components scroll the flow children along `scroll`'s axes, such as a list longer than its
-	/// panel: the wheel, a drag, and a fling move them, with momentum and an elastic edge. `None` keeps them in place
-	/// and forgets the position. A scroll makes the container hit testable. Next, follow the position with
-	/// [`Context::scroll_change`](crate::ui::EvaluationContext::scroll_change). See
-	/// [Scrolling](/docs/reference/gui/layout#scrolling).
+	/// Enables wheel/drag/fling scrolling (implies hit-testable; observe via [`Context::scroll_change`](crate::ui::EvaluationContext::scroll_change)); `None` disables and resets.
 	pub fn scroll(self, scroll: impl Into<Option<crate::ui::Scroll>>) -> Self {
 		self.target.scroll = scroll.into();
 		self
 	}
 
-	/// Makes centering flows line up `center` instead of the middle of the box: a point given as fractions of the
-	/// width and height from the top-left corner, such as the optical center of the icon the container holds. `None`
-	/// lines up the middle again. [`crate::ui::draw_vector`] sets it from a vector image's optical shift. See
-	/// [Visual center](/docs/reference/gui/layout#visual-center).
+	/// Optical alignment fraction `(0..1, 0..1)` used by centering flows instead of box midpoint (set by [`crate::ui::draw_vector`]).
 	pub fn visual_center(self, center: impl Into<Option<[f32; 2]>>) -> Self {
 		self.target.visual_center = center.into().filter(|[x, y]| x.is_finite() && y.is_finite());
 		self
@@ -389,8 +349,7 @@ impl Properties<'_, Container> {
 
 /// Setters for text elements: static labels and text fields.
 impl Properties<'_, Text> {
-	/// Replaces the text by formatting `content` into the element's own string storage, so a label that fits
-	/// allocates nothing. Pass a `&str`, a number, or `format_args!` instead of a formatted `String`.
+	/// Formats `content` directly into the element's string buffer to avoid allocating when capacity fits.
 	pub fn content(self, content: impl std::fmt::Display) -> Self {
 		self.target.content.clear();
 		// Writing to a string fails only when `content`'s own formatting fails, which leaves what it wrote.
@@ -403,17 +362,13 @@ impl Properties<'_, Text> {
 		self
 	}
 
-	/// Draws the text with the font named `font`, such as `"Inter-SemiBold.ttf"`, to set its weight or family.
-	///
-	/// The name must be one of the [`Fonts`](crate::ui::Fonts) given to the engine and the render pass; any other
-	/// name draws with the default font and logs a warning once.
+	/// Selects a registered font from [`Fonts`](crate::ui::Fonts); unknown names warn once and fall back to default.
 	pub fn font(self, font: &'static str) -> Self {
 		self.target.settings.font = Some(font);
 		self
 	}
 
-	/// Breaks the text's lines at spaces to fit the width its parent offers, such as a message in a toast, and makes
-	/// the text that wide. A text field never wraps. See [Wrapping](/docs/reference/gui#wrapping).
+	/// Wraps lines at word boundaries to the parent's offered width (ignored on editable text fields).
 	pub fn wrap(self, wrap: bool) -> Self {
 		self.target.settings.wrap = wrap;
 		self
@@ -508,12 +463,7 @@ macro_rules! segment_setters {
 segment_setters!(Curve, Path);
 
 impl Properties<'_, Curve> {
-	/// Lets the pointer find this curve within `width` layout units of its stroke,
-	/// so a wire can be clicked, hovered, and dropped on like a container.
-	/// `None` makes the curve ignore the pointer again.
-	///
-	/// The width is measured before any inherited scale. Pass a width wider than
-	/// the stroke for a comfortable target.
+	/// Enables pointer hit testing within `width` pre-scale layout units of the stroke (`None` disables).
 	pub fn hit_width(self, width: impl Into<Option<f32>>) -> Self {
 		self.target.hit_width = width.into().filter(|width| width.is_finite() && *width > 0.0);
 		self
@@ -534,9 +484,7 @@ impl Properties<'_, Path> {
 }
 
 impl Properties<'_, Image> {
-	/// Replaces the picture with `source`, `width` by `height` pixels: RGBA pixels, copied into the engine's storage,
-	/// which must hold exactly `width * height * 4` bytes, or a GPU image, such as the one a
-	/// [`crate::rendering::RenderImageReady`] names.
+	/// Replaces image with `width × height` RGBA bytes (`width * height * 4`) or a GPU image (e.g. [`crate::rendering::RenderImageReady`]).
 	#[track_caller]
 	pub fn source(self, width: u32, height: u32, source: impl Into<ImageSource>) -> Self {
 		let source = source.into();
@@ -558,9 +506,7 @@ pub(super) fn assert_rgba_len(width: u32, height: u32, source: &ImageSource) {
 	}
 }
 
-/// Builds a container outside any engine from `setup`'s properties, for tests that lay out elements directly.
-///
-/// Only the container's own properties are kept: style, transform, and opacity belong to the tree node.
+/// Builds a standalone `Container` for layout unit tests (style, transform, and opacity live on the tree node).
 #[cfg(test)]
 pub(in super::super) fn detached_container(setup: impl Setup<Container>) -> Container {
 	let mut element = IdedElement::new(Id::MIN, 0, 0, Primitives::Container(Container::default()));

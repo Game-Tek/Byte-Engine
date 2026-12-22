@@ -9,31 +9,11 @@
 
 use std::fmt::Write as _;
 
-use super::super::super::IntrinsicRequirements;
+use super::super::super::{CALL_DATA, CALL_STRUCT, CLOSEST_HIT_MAIN, IntrinsicRequirements};
 use super::Generator;
 use crate::shader::generator::{NodeEmitter, ShaderFormatting, Stages};
 
-/// Names the struct a ray generation shader and the closest hits it runs exchange: the payload, then the hit.
-pub(crate) const CALL_STRUCT: &str = "_besl_call";
-
-/// Names the callable data of a ray tracing stage, which holds one [`CALL_STRUCT`].
-pub(crate) const CALL_DATA: &str = "_besl_call_data";
-
-/// Names the function that runs a closest hit's `main`, which the callable entry point calls.
-pub(crate) const CLOSEST_HIT_MAIN: &str = "_besl_closest_hit_main";
-
 impl<'p> Generator<'p> {
-	/// Reports whether the shader needs GLSL's ray tracing support: it is a ray tracing stage, runs ray queries, or
-	/// declares a `Hit` or an acceleration structure.
-	pub(super) fn uses_ray_tracing(&self, stage: Stages, order: &[besl::NodeId], uses_ray_queries: bool) -> bool {
-		let program = self.program;
-		stage.is_ray_tracing()
-			|| uses_ray_queries
-			|| order
-				.iter()
-				.any(|node| super::super::super::declares_ray_tracing(program, node))
-	}
-
 	/// Reports whether the shader needs ray queries: it declares an acceleration structure, or tests rays against one.
 	pub(super) fn uses_ray_queries(&self, order: &[besl::NodeId], requirements: &IntrinsicRequirements) -> bool {
 		let program = self.program;
@@ -55,15 +35,7 @@ impl<'p> Generator<'p> {
 	///
 	/// The shader's own emission skips the `Hit` node, so the struct is declared once, before the helpers return it.
 	pub(super) fn emit_ray_tracing_prelude(&self, string: &mut String, requirements: &IntrinsicRequirements) {
-		self.emit_named_struct_start(string, besl::HIT_STRUCT);
-		for (name, r#type) in besl::HIT_MEMBERS {
-			self.emit_indentation(string, 1);
-			Self::emit_type_name(string, r#type);
-			string.push(' ');
-			Self::identifier(name).push_to(string);
-			self.emit_statement_end(string);
-		}
-		self.emit_struct_declaration_end(string);
+		super::super::super::emit_hit_struct(self, string, Self::emit_type_name);
 
 		let hit = besl::HIT_STRUCT;
 		if requirements.uses_intersect {
@@ -136,18 +108,12 @@ impl<'p> Generator<'p> {
 	pub(super) fn emit_closest_hit_entry_point(&mut self, string: &mut String, main: &besl::NodeId) -> Result<(), ()> {
 		// Entry normalization leaves the payload as the only parameter of a `main` that returns it. `main` stays a
 		// function of its own, so its `return` statements keep returning the payload.
-		self.emit_main_as(string, main, CLOSEST_HIT_MAIN, 1)?;
+		self.emit_function_as(string, main, CLOSEST_HIT_MAIN, 1)?;
 		let _ = write!(
 			string,
 			"void main(){{{CALL_DATA}.payload={CLOSEST_HIT_MAIN}({CALL_DATA}.payload);}}{}",
 			ShaderFormatting::new(self.minified).break_str()
 		);
 		Ok(())
-	}
-
-	/// Writes the value of a closest hit's stage value `name`, such as `hit_distance`: a member of the hit it shades.
-	pub(super) fn emit_hit_value(string: &mut String, name: &str) {
-		let member = super::super::super::hit_member(name);
-		let _ = write!(string, "{CALL_DATA}.hit.{}", Self::identifier(member));
 	}
 }

@@ -15,7 +15,7 @@ impl Renderer {
 		&mut self,
 		wait: ghi::platform::window::Wait,
 	) -> impl Iterator<Item = ghi::platform::window::Event> + '_ {
-		let (context, sinks) = (&mut self.context, &self.sinks);
+		let (context, sinks) = (&mut self.graph.context, &self.graph.sinks);
 		self.app.iter_mut().flat_map(move |app| app.poll(wait)).inspect(move |event| {
 			let &ghi::platform::window::Event::Window {
 				window,
@@ -24,10 +24,10 @@ impl Renderer {
 			else {
 				return;
 			};
-			let swapchain = sinks.iter().find_map(|target| match target {
-				Some(SinkTarget::Window {
+			let swapchain = sinks.iter().find_map(|entry| match &entry.as_ref()?.target {
+				SinkTarget::Window {
 					window: open, swapchain, ..
-				}) if *open == window => Some(*swapchain),
+				} if *open == window => Some(*swapchain),
 				_ => None,
 			});
 			if let Some(swapchain) = swapchain {
@@ -51,8 +51,11 @@ impl Renderer {
 			Some(app) => app,
 			app => app.insert(ghi::platform::window::App::new("main_window").map_err(ghi::platform::window::DialogError::Os)?),
 		};
-		let owner = self.main_window.and_then(|sink_id| match &self.sinks[sink_id] {
-			Some(SinkTarget::Window { window, .. }) => Some(*window),
+		let owner = self.main_window.and_then(|sink_id| match &self.graph.sinks[sink_id] {
+			Some(SinkEntry {
+				target: SinkTarget::Window { window, .. },
+				..
+			}) => Some(*window),
 			_ => None,
 		});
 		app.open_dialog(dialog, owner)
@@ -83,8 +86,11 @@ impl Renderer {
 	/// Only [`window::Features::CAPTURE_CURSOR`] changes on an open window; a change to another feature is logged and
 	/// left out.
 	pub fn set_window_features(&mut self, handle: Handle, features: window::Features) {
-		let open = self.sink_of(handle).and_then(|sink_id| match &mut self.sinks[sink_id] {
-			Some(SinkTarget::Window { window, features, .. }) => Some((window, features)),
+		let open = self.sink_of(handle).and_then(|sink_id| match &mut self.graph.sinks[sink_id] {
+			Some(SinkEntry {
+				target: SinkTarget::Window { window, features, .. },
+				..
+			}) => Some((window, features)),
 			_ => None,
 		});
 		let Some((window, current)) = open else {
@@ -136,16 +142,19 @@ impl Renderer {
 	///
 	/// Only a window created with a camera shows a scene, so a window without one is left out with a warning.
 	pub fn set_window_camera(&mut self, handle: Handle, camera: Handle) {
-		let shown = self
-			.sink_of(handle)
-			.and_then(|sink_id| self.sink_cameras.iter_mut().find(|shown| shown.sink == sink_id));
+		let shown = self.sink_of(handle).and_then(|sink_id| {
+			match &mut self.graph.sinks[sink_id].as_mut()?.mode {
+				SinkMode::Scene { camera, .. } => Some(camera),
+				SinkMode::WindowGraph { .. } => None,
+			}
+		});
 		let Some(shown) = shown else {
 			log::warn!(
 				"The window's camera was not changed. The most likely cause is a handle that names no open window, or a window created without a camera. Attach a camera to the window before creating it, and send the change after the tick that created it."
 			);
 			return;
 		};
-		shown.camera = camera;
+		*shown = camera;
 		self.redraw_requested = true;
 	}
 
@@ -153,9 +162,9 @@ impl Renderer {
 	/// including windows created later. `None` removes the cap so frames present on every refresh.
 	pub fn set_present_interval(&mut self, interval: Option<std::time::Duration>) {
 		self.present_interval = interval;
-		for target in self.sinks.iter().flatten() {
-			if let SinkTarget::Window { swapchain, .. } = target {
-				self.context.set_present_interval(*swapchain, interval);
+		for entry in self.graph.sinks.iter().flatten() {
+			if let SinkTarget::Window { swapchain, .. } = &entry.target {
+				self.graph.context.set_present_interval(*swapchain, interval);
 			}
 		}
 	}
@@ -177,12 +186,17 @@ impl Renderer {
 	/// images without a display.
 	pub(crate) fn displays_ready(&self) -> bool {
 		self.unattended
-			|| self.sinks.iter().all(|target| match target {
-				Some(SinkTarget::Window { window, swapchain, .. }) => {
-					!self.app.as_ref().is_some_and(|app| app.is_visible(*window)) || self.context.swapchain_ready(*swapchain)
-				}
-				_ => true,
-			})
+			|| self
+				.graph
+				.sinks
+				.iter()
+				.all(|entry| match entry.as_ref().map(|entry| &entry.target) {
+					Some(SinkTarget::Window { window, swapchain, .. }) => {
+						!self.app.as_ref().is_some_and(|app| app.is_visible(*window))
+							|| self.graph.context.swapchain_ready(*swapchain)
+					}
+					_ => true,
+				})
 	}
 
 	/// Acquires the swapchain image of every window for the next frame and returns the primary window's display time,
@@ -211,14 +225,14 @@ impl Renderer {
 			None => true,
 			Some(sink_frame) => matches!(sink_frame, SinkFrame::Hidden) && captured(index),
 		};
-		if !(0..self.sinks.len()).any(|index| undecided(&self.acquisitions.1, index)) {
+		if !(0..self.graph.sinks.len()).any(|index| undecided(&self.acquisitions.1, index)) {
 			return None;
 		}
 
 		let _span = debug_span!(
 			"Renderer::acquire_swapchains",
 			frame = self.started_frame_count,
-			sinks = self.sinks.len()
+			sinks = self.graph.sinks.len()
 		)
 		.entered();
 
@@ -227,12 +241,12 @@ impl Renderer {
 		let mut xr_present_time = None;
 		let app = self.app.as_ref();
 
-		for (index, target) in self.sinks.iter_mut().enumerate() {
+		for (index, entry) in self.graph.sinks.iter_mut().enumerate() {
 			if !undecided(&self.acquisitions.1, index) {
 				continue;
 			}
 			// Only a window can be hidden, so a removed sink or a render image is decided the first time it's seen.
-			let (window, swapchain, warned) = match target {
+			let (window, swapchain, warned) = match entry.as_mut().map(|entry| &mut entry.target) {
 				None => {
 					self.acquisitions.1.push(SinkFrame::Removed);
 					continue;
@@ -245,7 +259,7 @@ impl Renderer {
 				// time wins over a window's. It has no image while the display is hidden or skips a frame, which isn't a
 				// problem worth reporting.
 				Some(SinkTarget::XrView { swapchain, .. }) => {
-					let sink_frame = match self.context.acquire_swapchain_image(frame, *swapchain) {
+					let sink_frame = match self.graph.context.acquire_swapchain_image(frame, *swapchain) {
 						Some(acquisition) => {
 							xr_present_time = xr_present_time.or(acquisition.target_present_time());
 							SinkFrame::Acquired(
@@ -275,7 +289,7 @@ impl Renderer {
 				continue;
 			}
 
-			let acquisition = self.context.acquire_swapchain_image(frame, *swapchain);
+			let acquisition = self.graph.context.acquire_swapchain_image(frame, *swapchain);
 			if index == 0 {
 				present_time = acquisition
 					.as_ref()

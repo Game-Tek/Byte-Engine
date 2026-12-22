@@ -1,9 +1,5 @@
-//! Worker-side conversion of mesh sources into the exact bytes the visibility geometry buffers store.
-//!
-//! Preparation loads or generates a mesh into one leased region of the upload arena and converts attributes into
-//! the runtime formats (octahedral normals, half-float UVs, [`ShaderMeshletData`] and [`ShaderPrimitiveLod`] records). It
-//! never assigns renderer slots or buffer offsets; that happens in [`GeometryBuffers::append_mesh`], which moves the
-//! records to their place with [`PreparedMesh::place_records`].
+//! Worker-side conversion of mesh sources into visibility geometry buffer bytes inside one staging lease.
+//! Never assigns buffer offsets; `GeometryBuffers::append_mesh` relocates records via [`PreparedMesh::place_records`].
 
 #![expect(
 	clippy::disallowed_types,
@@ -82,8 +78,7 @@ pub(super) struct PreparedStreams {
 pub(crate) struct PreparedPrimitive {
 	/// `material_index` and `skinning_source_vertex_offset` are finalized by [`GeometryBuffers::append_mesh`].
 	pub(crate) primitive: ResidentPrimitive,
-	/// The primitive's elements of each prepared stream, so it can be placed apart from the rest of the mesh. Its
-	/// level bases count from the start of the prepared streams, like these ranges.
+	/// Prepared stream ranges for this primitive (relative to stream starts so primitives can be placed independently).
 	pub(crate) elements: MeshRanges,
 	pub(super) skinning: Option<SkinningCopy>,
 }
@@ -223,9 +218,7 @@ impl PreparedMesh {
 		})
 	}
 
-	/// Measures the geometry [`Self::resource`] would prepare from `mesh` with the same settings, from the mesh's
-	/// metadata alone, so a caller can size the geometry buffers before any mesh loads. Returns `None` for a mesh
-	/// [`Self::resource`] would reject.
+	/// Measures buffer counts from metadata alone to pre-size geometry buffers; `None` if [`Self::resource`] would reject it.
 	pub(crate) fn resource_counts(
 		mesh: &Mesh,
 		levels: PreparedLevels<'_>,
@@ -235,14 +228,8 @@ impl PreparedMesh {
 		ResourcePlan::new(mesh, levels, flat_triangles, meshlet_vertices).map(|plan| plan.counts)
 	}
 
-	/// Loads the detail `levels` of a baked mesh resource and converts them into the runtime geometry formats, with
-	/// flat triangle lists of each primitive's traced level when `flat_triangles` is set: its coarsest for
-	/// [`PreparedLevels::Coarsest`] and its full detail for [`PreparedLevels::Finest`].
-	///
-	/// The prepared mesh holds each primitive's meshlets of the levels `levels` names, and every vertex they index: the
-	/// primitive's vertices from its coarsest level down to the finest level held. Its primitives' level tables mark
-	/// those levels as resident. Each needed level stream loads into the front of the staging lease, and every runtime
-	/// stream is gathered behind them, primitive by primitive.
+	/// Loads requested `levels` of a baked mesh into staging and converts them to runtime streams (plus flat triangles for ray tracing when set).
+	/// Loads source streams into the front of the lease and packs converted per-primitive streams behind them.
 	pub(crate) async fn resource(
 		mut resource: Reference<Mesh>,
 		upload_staging: Arc<UploadStagingArena>,
@@ -256,8 +243,7 @@ impl PreparedMesh {
 			.skeleton
 			.as_ref()
 			.map_or(0, |skeleton| skeleton.resource().nodes.len() as u32);
-		// The bindings move out of the resource, which this function drops: nothing below reads its skins. Only a
-		// preparation that holds a skinned primitive needs them.
+		// Move skins out before dropping the resource; only needed if a held primitive is skinned.
 		let skins = match plan.skinning {
 			Some(_) => std::mem::take(&mut resource.resource_mut().skins).into_boxed_slice(),
 			None => Box::default(),
@@ -273,8 +259,7 @@ impl PreparedMesh {
 		Self::from_loaded(plan, resource.resource(), levels, staging, skins, skeleton_node_count)
 	}
 
-	/// Converts the level streams `plan` loaded into the front of `staging` into the runtime geometry formats behind
-	/// them. [`Self::resource`] calls it once the streams are loaded.
+	/// Converts loaded level streams at the front of `staging` into runtime streams behind them.
 	fn from_loaded(
 		plan: ResourcePlan,
 		mesh: &Mesh,
@@ -304,12 +289,7 @@ impl PreparedMesh {
 	}
 }
 
-/// The `PreparedSurface` struct is one prepared primitive's full-detail triangles, read back from the staging lease
-/// before it uploads: what the lightmap bake rasterizes into texels.
-///
-/// [`PreparedMesh::surface`] returns it. Its streams are in the runtime formats; decode normals with
-/// [`decode_octahedral_normal`](resource_management::resources::geometry::streams::decode_octahedral_normal)
-/// and lightmap UVs by dividing by 65,535.
+/// One primitive's full-detail runtime triangles borrowed from staging before upload, for lightmap rasterization.
 pub(crate) struct PreparedSurface<'a> {
 	/// Object-space positions of the primitive's vertices.
 	pub(crate) positions: &'a [[f32; 3]],
@@ -322,10 +302,7 @@ pub(crate) struct PreparedSurface<'a> {
 }
 
 impl PreparedMesh {
-	/// Returns the full-detail triangles of primitive `index`, or `None` when the mesh holds no flat triangle list for
-	/// it: it was prepared without one, or the primitive is skinned.
-	///
-	/// Only a mesh prepared with [`PreparedLevels::Finest`] or generated holds every triangle of its primitives here.
+	/// Returns full-detail triangles of primitive `index`, or `None` if unflattened or skinned (only `Finest`/generated have all triangles).
 	pub(crate) fn surface(&self, index: usize) -> Option<PreparedSurface<'_>> {
 		let flat = self.streams.flat_triangles.as_ref()?;
 		let prepared = self.primitives.get(index)?;
@@ -355,15 +332,8 @@ impl PreparedMesh {
 }
 
 impl PreparedMesh {
-	/// Rewrites the meshlet and level records of the prepared `elements` for the buffer elements `placed`, where the
-	/// geometry buffers put those elements, so the records name buffer elements instead of prepared ones.
-	///
-	/// `coarsest` is the record the coarsest level of the elements links to as its next coarser level: for one
-	/// primitive's block of finer levels, the record of the primitive's coarsest level in its base block, and
-	/// [`NO_COARSER_LEVEL`] otherwise.
-	///
-	/// [`super::GeometryBuffers`] calls it once per placement, before it copies the records, for the whole mesh or for
-	/// one primitive's block. Each record moves exactly once, so never pass a record's elements twice.
+	/// Relocates level records from prepared offsets to `placed` buffer offsets, linking the coarsest held level to `coarsest`.
+	/// Called once per placement by [`super::GeometryBuffers`] before upload; never pass the same elements twice.
 	pub(crate) fn place_records(&mut self, elements: &MeshRanges, placed: &MeshRanges, coarsest: u32) {
 		let shift = |from: &Range<u32>, to: &Range<u32>| to.start.wrapping_sub(from.start);
 		let (vertex_indices, triangles) = (
@@ -408,18 +378,14 @@ async fn allocate_staging(upload_staging: &Arc<UploadStagingArena>, byte_count: 
 
 /* Resource meshes */
 
-/// The `PreparedLevels` enum chooses which detail levels of each primitive a prepared mesh holds.
-///
-/// Primitives have different level counts, so each one's coarsest level is its own last level, not a level number the
-/// mesh shares. That keeps a primitive with few levels from pulling the other primitives' finer levels in with it.
+/// Selects which LODs of each primitive to prepare; coarsest is per-primitive so few-LOD primitives don't pull in others' finer levels.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PreparedLevels<'a> {
 	/// Each primitive's coarsest level, which every instance of the mesh can draw.
 	Coarsest,
 	/// Each primitive's full-detail level, with every vertex. The lightmap bake traces and rasterizes it.
 	Finest,
-	/// For each listed primitive, in ascending primitive order, its levels from [`LodLoad::finest`] down to,
-	/// but not including, its coarsest. Nothing of an unlisted primitive.
+	/// Listed primitives' levels (sorted by primitive) from [`LodLoad::finest`] up to, excluding, their coarsest.
 	Finer(&'a [LodLoad]),
 }
 
@@ -437,9 +403,7 @@ impl PreparedLevels<'_> {
 		}
 	}
 
-	/// Returns whether level `level` of a primitive with `level_count` levels is the one whose triangles this
-	/// preparation flattens for rays: the coarsest for [`Self::Coarsest`], full detail for [`Self::Finest`], and none
-	/// for finer levels.
+	/// True if `level` is flattened for ray tracing (coarsest for `Coarsest`, level 0 for `Finest`, none for `Finer`).
 	fn traced(self, level: usize, level_count: usize) -> bool {
 		match self {
 			Self::Coarsest => level + 1 == level_count,
@@ -449,10 +413,7 @@ impl PreparedLevels<'_> {
 	}
 }
 
-/// Vertex attribute streams the visibility format reads, in the order each level loads them.
-///
-/// Only positions are required. [`ResourcePlan::convert`] fills in what a primitive has none of: zeros for UVs and
-/// lightmap UVs, and for normals ones computed from its triangles.
+/// Visibility vertex streams in load order; only positions are required (missing UVs zero-fill, missing normals derive from triangles).
 const VERTEX_SEMANTICS: [VertexSemantics; 4] = [
 	VertexSemantics::Position,
 	VertexSemantics::Normal,
@@ -481,14 +442,10 @@ macro_rules! level_stream_names {
 		]),*]
 	};
 }
-/// Each level's position, normal, UV, lightmap UV, meshlet vertex-index, triangle-index, record, and level position
-/// stream names, in the order a [`ResourcePlan`] lays them out.
+/// Per-level stream names matching [`ResourcePlan`]'s layout order.
 const LEVEL_STREAM_NAMES: [[&str; 8]; MAX_PRIMITIVE_LODS] = level_stream_names!(0, 1, 2, 3, 4, 5, 6, 7);
 
-/// The `ResourcePlan` struct lays out one preparation of a baked mesh: which level streams load where in the front of
-/// the staging lease, and where each runtime stream lands behind them.
-///
-/// It reads only the mesh's metadata, so every size is known before the payload loads.
+/// Metadata-only staging layout placing source level streams at the front and converted runtime streams behind them.
 struct ResourcePlan {
 	/// Where each level's position, normal, UV, and lightmap UV streams load, indexed by level; empty where none loads.
 	vertex_sources: [[Range<usize>; 4]; MAX_PRIMITIVE_LODS],
@@ -511,8 +468,7 @@ struct ResourcePlan {
 }
 
 impl ResourcePlan {
-	/// Validates the streams of `mesh` that `levels` needs and lays out the preparation, with room for each primitive's
-	/// coarsest triangles when `flat_triangles` is set, and for the meshlet vertex stream when `meshlet_vertices` is.
+	/// Validates required streams and computes staging layout for `levels` (plus optional flat triangles and meshlet vertices).
 	fn new(mesh: &Mesh, levels: PreparedLevels<'_>, flat_triangles: bool, meshlet_vertices: bool) -> Option<Self> {
 		let format = |semantic| {
 			let mut components = mesh.vertex_components.iter();
@@ -686,10 +642,7 @@ impl ResourcePlan {
 		})
 	}
 
-	/// Splits `source`, the front of the staging lease, into one named read target per stream the plan loads.
-	///
-	/// The plan lays its sources out level by level, then the skinning streams, so walking them in that order meets
-	/// their ranges in ascending order, which splitting needs.
+	/// Splits the staging `source` prefix into named read targets in ascending layout order.
 	fn read_targets<'b>(&self, source: &'b mut [u8]) -> Vec<StreamMut<'b>> {
 		let levels = self
 			.vertex_sources
@@ -717,14 +670,8 @@ impl ResourcePlan {
 		targets
 	}
 
-	/// Gathers and converts every held level of every primitive from the loaded `source` into `output`, the lease
-	/// after the source region, and returns the prepared primitives with the number of flat triangles written.
-	///
-	/// Each primitive's vertices follow one another, coarsest level first, the order its meshlets index them in. A held
-	/// level with its own positions draws a copy of that run's first vertices with its positions, after the run, or the
-	/// run itself when [`draws_own_run`] says nothing else needs it. Meshlet and level records count from the start of
-	/// the prepared streams, and each held level names its record, so [`PreparedMesh::place_records`] can move any
-	/// primitive on its own.
+	/// Converts loaded `source` streams into runtime `output` streams (coarsest vertices first) and returns primitives plus flat-triangle count.
+	/// Records stay relative to prepared stream starts so [`PreparedMesh::place_records`] can relocate any primitive independently.
 	fn convert(
 		&self,
 		mesh: &Mesh,
@@ -955,8 +902,7 @@ impl ResourcePlan {
 					first_triangle: triangle_start as u32,
 					vertex_base,
 					error: primitive.lods[level].error,
-					// Held levels follow one another from fine to coarse, so the next record is the next coarser
-					// level. The coarsest held one gets its link when the records are placed.
+					// Link fine-to-coarse; the coarsest held level gets linked on placement.
 					coarser: if level + 1 < held.end {
 						level_record as u32 + 1
 					} else {
@@ -1108,18 +1054,13 @@ impl ResourcePlan {
 	}
 }
 
-/// Returns whether `level` of `primitive` draws its own positions from a copy of its vertices, when the levels in `held`
-/// are prepared together.
-///
-/// Only a level with positions of its own can, and the finest held one writes them over the shared vertices instead,
-/// unless a coarser held level draws those as they are.
+/// True when `level` needs a copied vertex run for its own positions instead of overwriting the shared run.
 fn draws_own_run(primitive: &Primitive, held: &Range<usize>, level: usize) -> bool {
 	let has_own = |level| primitive.stream(Streams::LevelPositions, level as u8).is_some();
 	has_own(level) && (level > held.start || !held.clone().all(has_own))
 }
 
-/// Adds the normal of `triangle`'s front face, as long as twice its area, to the sum of each of its vertices in `sums`,
-/// so larger triangles weigh more where several meet. `positions` holds each vertex's position as three floats.
+/// Accumulates area-weighted front-face normal into each corner's sum in `sums`.
 fn add_face_normal(sums: &mut [math::Vector<ModelSpace>], positions: &[[u8; F32_VEC3_STRIDE]], triangle: [u16; 3]) {
 	let corners = triangle.map(usize::from);
 	if corners.iter().any(|&corner| corner >= positions.len()) {
@@ -1135,8 +1076,7 @@ fn add_face_normal(sums: &mut [math::Vector<ModelSpace>], positions: &[[u8; F32_
 	}
 }
 
-/// Copies the normals, UVs, and lightmap UVs of `count` vertices from vertex `from` to vertex `to` of the prepared
-/// `streams` in `output`, whose ranges `rebase` maps into it.
+/// Copies normals, UVs, and lightmap UVs for `count` vertices between runs in `output`.
 fn copy_vertex_run(
 	output: &mut [u8],
 	streams: &PreparedStreams,
@@ -1154,8 +1094,7 @@ fn copy_vertex_run(
 	}
 }
 
-/// Reserves the meshlet vertex stream of a mesh with `vertex_indices` meshlet vertices, or nothing when the pipeline
-/// keeps none.
+/// Reserves the meshlet vertex stream when `kept` is set, else an empty range.
 fn take_meshlet_vertices(cursor: &mut usize, vertex_indices: usize, kept: bool) -> Range<usize> {
 	take_range(
 		cursor,
@@ -1167,11 +1106,7 @@ fn take_meshlet_vertices(cursor: &mut usize, vertex_indices: usize, kept: bool) 
 	)
 }
 
-/// Fills the meshlet vertex stream of a prepared mesh from its other streams, and marks every meshlet that has its
-/// vertices there. Does nothing when the stream is empty.
-///
-/// Each meshlet vertex takes the position and UV of the vertex its index names, with the position stored within its
-/// level's sphere. The records count from the start of the prepared streams, as they do until the mesh is placed.
+/// Populates meshlet-local packed vertices (quantized to level bounds) and flags each meshlet; no-op if stream is empty.
 fn write_meshlet_vertices(backing: &mut [u8], streams: &PreparedStreams) {
 	const LEVEL_STRIDE: usize = std::mem::size_of::<ShaderPrimitiveLod>();
 	const MESHLET_STRIDE: usize = std::mem::size_of::<ShaderMeshletData>();
@@ -1230,8 +1165,7 @@ fn read_f32(bytes: &[u8], offset: usize) -> f32 {
 
 /* Generated meshes */
 
-/// Greedily packs a generated triangle list into meshlets that respect the shader's vertex and triangle limits, and
-/// returns them with the record of the one level they make.
+/// Greedily packs a generated triangle list into meshlets within shader limits, returning them with their single LOD record.
 fn build_generated_meshlets(
 	indices: &[u16],
 	positions: &[(f32, f32, f32)],
@@ -1334,9 +1268,7 @@ fn corner_and_extent((low, high): ([f32; 3], [f32; 3])) -> ([f32; 3], [f32; 3]) 
 	(low, std::array::from_fn(|axis| high[axis] - low[axis]))
 }
 
-/// Computes `(aabb_min, aabb_extent, sphere_radius)` enclosing the box with the given corners and every meshlet sphere's
-/// center in `spheres`. The sphere is centered at `aabb_min + aabb_extent * 0.5` and its radius is grown with
-/// [`level_sphere_radius`] so quantized meshlet spheres round conservatively within it.
+/// Enclosing `(aabb_min, aabb_extent, sphere_radius)` grown via [`level_sphere_radius`] for conservative meshlet quantization.
 fn level_bounds(corners: ([f32; 3], [f32; 3]), spheres: impl Iterator<Item = [f32; 4]> + Clone) -> ([f32; 3], [f32; 3], f32) {
 	let corners = extend_corners(corners, spheres.clone().map(|[cx, cy, cz, _]| [cx, cy, cz]));
 	let (min, extent) = corner_and_extent(corners);
@@ -1350,11 +1282,7 @@ fn level_bounds(corners: ([f32; 3], [f32; 3]), spheres: impl Iterator<Item = [f3
 	(min, extent, level_sphere_radius(radius))
 }
 
-/// Returns a sphere, as xyz center and w radius, that contains every sphere in `spheres`. Points are spheres of radius
-/// zero.
-///
-/// It centers on the box around the spheres, which keeps it close to the smallest one for the elongated shapes meshes
-/// usually have. No spheres give a zero sphere.
+/// Bounding sphere `[x, y, z, r]` enclosing `spheres`, centered on their AABB for tight fits on elongated meshes.
 fn sphere_around(spheres: impl Iterator<Item = [f32; 4]> + Clone) -> [f32; 4] {
 	use maths_rs::{Vec3f, dist, max, min};
 
@@ -1429,8 +1357,7 @@ mod tests {
 	use super::*;
 	use crate::rendering::pipelines::visibility::layout::MESHLET_LOCAL_VERTICES;
 
-	/// A rippled square of quads, one unit wide, facing +Z, with this many quads to a side. The ripples leave coarser
-	/// levels an error.
+	/// Unit rippled quad grid (+Z) whose ripples give coarser LODs non-zero error.
 	struct Ripples(u32);
 
 	/// The rippled square with positions alone.
@@ -1502,8 +1429,7 @@ mod tests {
 		}
 	}
 
-	/// Bakes a rippled square with `side` quads to a side with `settings`, and returns the mesh, its payload, and
-	/// its stream descriptions.
+	/// Bakes a `side`x`side` rippled square with `settings`.
 	fn bake(side: u32, settings: MeshSettings) -> (Mesh, Box<[u8]>, Vec<resource_management::StreamDescription>) {
 		bake_source(&Ripples(side), settings)
 	}
@@ -1563,14 +1489,12 @@ mod tests {
 		assert_eq!(sphere_around(std::iter::empty()), [0.0; 4]);
 	}
 
-	/// Prepares `levels` of the rippled square baked with every coarser level storing its own positions, and checks the
-	/// result with the mesh and payload it came from.
+	/// Prepares `levels` of a preserve-area rippled square and runs `check`.
 	fn prepared_preserving_area(levels: PreparedLevels<'_>, check: impl FnOnce(&Mesh, &[u8], &mut PreparedMesh)) {
 		prepared(bake(32, preserving_area()), levels, check);
 	}
 
-	/// Prepares `levels` of a baked square, filling the plan's read targets straight from the payload, and checks the
-	/// result with the mesh and payload it came from.
+	/// Prepares `levels` directly from a baked payload on a poisoned staging arena and runs `check`.
 	fn prepared(
 		(mesh, payload, descriptions): (Mesh, Box<[u8]>, Vec<resource_management::StreamDescription>),
 		levels: PreparedLevels<'_>,
@@ -1624,8 +1548,7 @@ mod tests {
 		bytemuck::pod_collect_to_vec(&prepared.staging.bytes()[prepared.streams.levels.clone()])
 	}
 
-	/// Verifies a placed block's records carry their levels' errors and link each level to the next coarser one where
-	/// it landed, and the block's coarsest to the record it was placed with.
+	/// Verifies placed block records carry errors and chain fine-to-coarse ending at the base record.
 	#[test]
 	fn a_placed_blocks_levels_link_from_fine_to_coarse_and_end_at_the_base_record() {
 		prepared_preserving_area(PreparedLevels::Finer(&FINER), |mesh, _, prepared| {
@@ -1691,8 +1614,7 @@ mod tests {
 		});
 	}
 
-	/// Verifies the finest held level leaves the shared positions alone while a coarser held level draws them, as one a
-	/// model authors does.
+	/// Verifies a level with own positions leaves shared positions intact for coarser levels that draw them.
 	#[test]
 	fn a_level_with_its_own_positions_leaves_a_coarser_level_the_shared_ones() {
 		let (mut mesh, payload, descriptions) = bake(64, preserving_area());
@@ -1754,8 +1676,7 @@ mod tests {
 		assert_eq!(octahedral, normals(NormalPrecision::Full));
 	}
 
-	/// Verifies a base block's coarsest level alone draws its own positions in the shared run, and once placed carries
-	/// its error and links to no coarser level.
+	/// Verifies a positions-only mesh derives smooth normals, zero UVs, and sets `face_normals`.
 	#[test]
 	fn a_mesh_with_positions_alone_gets_smooth_normals_and_zero_uvs_and_shades_by_face() {
 		for settings in [MeshSettings::default(), preserving_area()] {

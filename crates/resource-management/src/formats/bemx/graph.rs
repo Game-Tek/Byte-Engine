@@ -5,10 +5,7 @@ use std::fmt::{Display, Formatter};
 use super::BEMX_DOCS_PATH;
 use crate::online_docs_url;
 
-/// The `Type` enum names the value a BEMX node produces, so connections can be checked before anything evaluates them.
-///
-/// MaterialX separates colours from vectors only to pick node overloads; BEMX folds them together because a colour
-/// and a vector of the same width are evaluated the same way.
+/// Value type a BEMX node produces; folds MaterialX colours into vectors since they evaluate identically.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Type {
 	Float,
@@ -127,10 +124,7 @@ impl Value {
 	}
 }
 
-/// The `NodeId` struct names one node of a [`Graph`] so other nodes can read its value.
-///
-/// A node can only read nodes added before it, so the order of identifiers is also an order in which the graph can
-/// be evaluated.
+/// Index of a node in a [`Graph`]; nodes may only read earlier IDs, so ID order is a valid evaluation order.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub struct NodeId(u32);
 
@@ -229,9 +223,7 @@ impl BinaryOperator {
 		})
 	}
 
-	/// Returns the value MaterialX gives the right operand, `in2`, when nothing writes it.
-	///
-	/// For every operator but `atan2` it leaves the left operand unchanged.
+	/// Default MaterialX `in2` operand (identity for every operator except `atan2`).
 	pub const fn default_right(self) -> f32 {
 		match self {
 			BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Minimum | BinaryOperator::Maximum => 0.0,
@@ -309,10 +301,7 @@ impl Channel {
 	}
 }
 
-/// The `Surface` struct describes the metallic-roughness surface a material shades with.
-///
-/// Every BEMX graph ends in one. An input left as `None` takes the default the field documents, so a graph only
-/// spells out what differs from a plain dielectric.
+/// Metallic-roughness surface ending every BEMX graph; `None` inputs fall back to plain dielectric defaults.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Surface {
 	/// The colour the surface reflects, a `vector3`. Defaults to [`Surface::DEFAULT_BASE_COLOR`].
@@ -329,25 +318,15 @@ pub struct Surface {
 	pub emission: Option<NodeId>,
 	/// How much ambient light reaches the surface, a `float` from zero to one. Defaults to one.
 	pub occlusion: Option<NodeId>,
-	/// The light that passes through the surface toward the viewer, a `vector3` in the units of `emission`, such as
-	/// the scene behind water tinted by the water it crossed. Defaults to none.
+	/// Light transmitted toward the viewer (`vector3`, emission units); defaults to none.
 	pub transmission: Option<NodeId>,
-	/// The share of the light entering one face of the surface that leaves the other, a `vector3` from zero to one
-	/// per channel, such as a leaf's. A graph that sets it makes a translucent material, which a renderer may shade
-	/// with code other materials don't carry. Defaults to none.
+	/// Share of light passing through the surface (`vector3` in 0..1), enabling translucent shading; defaults to none.
 	pub translucency: Option<NodeId>,
-	/// The mean free path of light under the surface, a `vector3` in meters per channel, such as skin's. A graph that
-	/// sets it makes a subsurface material, whose diffuse light a renderer spreads around where it entered. Defaults
-	/// to none.
+	/// Subsurface mean free path per channel (`vector3`, meters), enabling diffuse light spreading; defaults to none.
 	pub subsurface_radius: Option<NodeId>,
-	/// The distance light crosses through a subsurface material, a `float` in meters, such as an ear's width. A graph
-	/// that sets it makes a translucent material whose far-side light is attenuated over this distance by the
-	/// subsurface profile. It needs [`Surface::subsurface_radius`] and excludes [`Surface::translucency`]. Defaults
-	/// to none.
+	/// Subsurface transmission distance (`float`, meters); needs [`Surface::subsurface_radius`] and excludes [`Surface::translucency`].
 	pub thickness: Option<NodeId>,
-	/// The offset each vertex of the surface moves by, a `vector3` in meters in world space, such as foliage swaying in
-	/// the wind. A renderer evaluates it once per vertex, before it draws the surface, with only the inputs a vertex
-	/// carries; see [`Graph::displaces`]. Defaults to none.
+	/// Per-vertex world-space offset (`vector3`, meters) evaluated before draw; see [`Graph::displaces`].
 	pub displacement: Option<NodeId>,
 }
 
@@ -366,8 +345,7 @@ impl Surface {
 	pub const DEFAULT_THICKNESS: Value = Value::Float(0.0);
 	pub const DEFAULT_DISPLACEMENT: Value = Value::Vector3([0.0, 0.0, 0.0]);
 
-	/// Lists every input with its name, the type it has to carry, and the value it takes when the graph leaves it
-	/// out, in declaration order. The normal has no constant default: it falls back to the geometric normal.
+	/// Lists every input's name, type, and constant default (`None` for normal, which falls back to geometric normal).
 	pub fn inputs(&self) -> [(&'static str, Option<NodeId>, Type, Option<Value>); 12] {
 		[
 			("base_color", self.base_color, Type::Vector3, Some(Self::DEFAULT_BASE_COLOR)),
@@ -406,10 +384,7 @@ impl Surface {
 	}
 }
 
-/// The `Node` enum lists the operations a BEMX graph is built from.
-///
-/// The set follows the MaterialX standard library, with one node per operation instead of one per overload: a node
-/// whose inputs may be floats or vectors takes its type from them. Geometric values are in world space.
+/// BEMX graph operations (MaterialX standard library, overloaded by input types; geometric values in world space).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Node {
 	/// A constant value.
@@ -430,24 +405,17 @@ pub enum Node {
 	TexCoord { index: u32 },
 	/// The frame clock's elapsed time in seconds, a `float` that drives motion such as scrolling coordinates.
 	Time,
-	/// Where the shaded point lies on the screen, a `vector2` from zero at the top-left corner to one at the
-	/// bottom-right one.
+	/// Normalized screen position (`vector2`, 0 at top-left to 1 at bottom-right).
 	ScreenPosition,
-	/// A named property of the shaded geometry that the material's domain supplies, such as a UI element's `size`, as
-	/// MaterialX's `geompropvalue` reads one. Each domain lists the names it carries; see [`crate::formats::bemx::besl::Stage::property`].
+	/// Domain-supplied geometry property (MaterialX `geompropvalue`); see [`crate::formats::bemx::besl::Stage::property`].
 	GeometricProperty { name: String, r#type: Type },
-	/// The light of the opaque scene behind the surface, a `vector3` in the units of emission, at the screen position
-	/// `texcoord` gives, which defaults to [`Node::ScreenPosition`]. Only blended materials can read it.
+	/// Opaque scene radiance behind the surface (`vector3`, defaults to [`Node::ScreenPosition`]); blended materials only.
 	SceneColor { texcoord: Option<NodeId> },
-	/// The world-space position of the nearest opaque surface behind the shaded one, a `vector3`, at the screen
-	/// position `texcoord` gives, which defaults to [`Node::ScreenPosition`]. Only blended materials can read it.
+	/// Nearest opaque world position behind the surface (`vector3`, defaults to [`Node::ScreenPosition`]); blended materials only.
 	ScenePosition { texcoord: Option<NodeId> },
-	/// A read of one of the application's vector fields, a `vector4`: the vector in its first three components and the
-	/// field's fourth channel. `name` is the field's name and `position` the world-space position to read at, which
-	/// defaults to [`Node::Position`]. See [vector fields](/docs/reference/rendering/vector-fields).
+	/// Vector field sample (`vector4`, defaults to [`Node::Position`]); see [vector fields](/docs/reference/rendering/vector-fields).
 	Field { name: String, position: Option<NodeId> },
-	/// A texture sample. `texture` names the material texture parameter to sample, `type` how many of its channels
-	/// to keep, and `texcoord` the coordinates, which default to set zero.
+	/// Texture sample of material parameter `texture` narrowed to `type`; `texcoord` defaults to set 0.
 	Image {
 		texture: String,
 		r#type: Type,
@@ -491,8 +459,7 @@ pub enum Node {
 	Swizzle { value: NodeId, channels: Vec<Channel> },
 	/// The components of every value joined into one, first to last.
 	Combine { values: Vec<NodeId> },
-	/// `value` converted to another width. A `float` fills every component; a narrower vector gains ones and a wider
-	/// one loses its last components.
+	/// Width conversion: floats broadcast, narrower vectors pad with ones, wider vectors truncate.
 	Convert { value: NodeId, r#type: Type },
 	/// The luminance of a colour, written to each of its colour channels. Alpha passes through.
 	Luminance { value: NodeId, weights: [f32; 3] },
@@ -512,15 +479,8 @@ pub enum Node {
 	},
 	/// The value at position `which`, rounded to the nearest whole number, counting from zero.
 	Switch { which: NodeId, values: Vec<NodeId> },
-	/// The world-space normal a tangent-space normal map encodes.
-	///
-	/// `value` holds the map's texel in the zero-to-one range. Only its first two channels are read: the third is
-	/// rebuilt from them, so maps stored with two channels decode the same as maps stored with three. `scale` scales
-	/// the tangent-plane components, as glTF's normal scale does.
-	///
-	/// `frame` holds the world-space tangent, bitangent and normal the texel is turned out of, each defaulting to the
-	/// geometry's own axis when `None`. A map sampled at world-space coordinates names the world axes those coordinates
-	/// follow, so its normals turn with the coordinates instead of with the mesh's texture layout.
+	/// Tangent-space normal map decoded to world space (`value` XY in 0..1 with Z reconstructed, scaled by `scale`).
+	/// `frame` overrides the tangent/bitangent/normal basis (e.g. for world-space UVs), defaulting to geometry axes.
 	NormalMap {
 		value: NodeId,
 		scale: NodeId,
@@ -528,13 +488,8 @@ pub enum Node {
 	},
 	/// The unit world-space normal that `value`, a `vector3`, is in the object space of the instance being shaded.
 	TransformNormal { value: NodeId },
-	/// The texture coordinate where the view ray meets the relief a height texture carves into the surface, a
-	/// `vector2`.
-	///
-	/// `texture` names the material texture parameter whose first channel holds the height: one on the surface, zero
-	/// `scale` below it in texture-coordinate units. `texcoord` is where the ray enters, which defaults to set zero, and
-	/// `frame` is the frame of [`Node::NormalMap`]. The march takes from `min_steps`, seen head-on, to `max_steps`, at a
-	/// grazing angle. Sample the surface's images at the result to show the relief.
+	/// Parallax-occluded UV (`vector2`) marched `min_steps`..`max_steps` into height `texture` (1 surface, 0 at depth `scale`).
+	/// `texcoord` defaults to set 0; `frame` matches [`Node::NormalMap`].
 	Parallax {
 		texture: String,
 		texcoord: Option<NodeId>,
@@ -644,16 +599,8 @@ impl Node {
 	}
 }
 
-/// The `Graph` struct holds one material expression: the nodes that compute its surface and the surface they feed.
-///
-/// A graph is always well typed: [`GraphBuilder`] checks every node as it is added, so a renderer can evaluate a
-/// graph without checking it again. Build one with [`GraphBuilder`], read one from JSON with
-/// [`super::json::parse`], or convert one from MaterialX with
-/// [`materialx::bemx::convert`](crate::formats::materialx::bemx::convert).
-///
-/// Next, give the graph to a renderer's
-/// [`ProgramGenerator`](crate::shader::program::ProgramGenerator), or lower it yourself
-/// with [`super::besl::Lowering`].
+/// Well-typed material expression graph validated at build time so renderers can evaluate it unchecked.
+/// Build via [`GraphBuilder`], [`super::json::parse`], or [`materialx::bemx::convert`](crate::formats::materialx::bemx::convert); lower via [`ProgramGenerator`](crate::shader::program::ProgramGenerator) or [`super::besl::Lowering`].
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "SerializedGraph")]
 pub struct Graph {
@@ -665,35 +612,30 @@ pub struct Graph {
 }
 
 impl Graph {
-	/// Reports whether the surface sets [`Surface::translucency`], whatever it computes. A renderer keeps the code that
-	/// lights a surface from its far side to the materials this reports, so the others don't pay for it.
+	/// Reports whether the surface sets [`Surface::translucency`] or [`Surface::thickness`], gating far-side lighting code.
 	pub fn is_translucent(&self) -> bool {
 		let surface = self.surface();
 		surface.translucency.is_some() || surface.thickness.is_some()
 	}
 
-	/// Reports whether the surface sets [`Surface::subsurface_radius`], whatever it computes. A renderer spreads the
-	/// diffuse light of the materials this reports beneath their surface.
+	/// Reports whether the surface sets [`Surface::subsurface_radius`], enabling subsurface diffuse scattering.
 	pub fn is_subsurface(&self) -> bool {
 		self.surface().subsurface_radius.is_some()
 	}
 
-	/// Reports whether the surface sets [`Surface::displacement`], whatever it computes. A renderer moves the vertices
-	/// of the materials this reports before it draws them, and grows their bounds by the material's displacement bound.
+	/// Reports whether the surface sets [`Surface::displacement`], requiring vertex displacement and expanded bounds.
 	pub fn displaces(&self) -> bool {
 		self.surface().displacement.is_some()
 	}
 
-	/// Reports whether a node reads the opaque scene behind the surface, which only a blended surface has drawn
-	/// behind it.
+	/// Reports whether any node reads the opaque backdrop (valid only on blended materials).
 	pub fn reads_backdrop(&self) -> bool {
 		self.nodes
 			.iter()
 			.any(|node| matches!(node, Node::SceneColor { .. } | Node::ScenePosition { .. }))
 	}
 
-	/// Returns the name of every vector field the graph reads, once each, in the order its nodes first name them. A
-	/// renderer numbers a material's fields in this order.
+	/// Unique vector field names in first-use order, matching how renderers index a material's fields.
 	pub fn fields(&self) -> impl Iterator<Item = &str> {
 		let names = self.nodes.iter().filter_map(|node| match node {
 			Node::Field { name, .. } => Some(name.as_str()),
@@ -730,12 +672,7 @@ impl Graph {
 		}
 	}
 
-	/// Moves reads of image channels to the channels a packed texture stores them in.
-	///
-	/// Importers call this when the image processor bakes a texture with fewer channels than it was authored with.
-	/// `stored_channel` receives a texture parameter name and an authored channel, and returns the channel the baked
-	/// texture holds it in, `Ok(None)` when the texture is not packed, or an error when the packing drops it. Only
-	/// [`Node::Extract`] reads of an [`Node::Image`] move, because those are the reads a packing describes.
+	/// Remaps [`Node::Extract`] reads of [`Node::Image`] nodes to their baked packed channel indices.
 	pub(crate) fn pack_texture_channels<E>(
 		&mut self,
 		mut stored_channel: impl FnMut(&str, u8) -> Result<Option<u8>, E>,
@@ -761,10 +698,7 @@ impl Graph {
 	}
 }
 
-/// The `SerializedGraph` struct is the stored form of a [`Graph`]: its nodes and its surface, without the types they
-/// derive.
-///
-/// Reading a graph back adds every node through [`GraphBuilder`] again, so a stored graph is checked like a built one.
+/// Serialized form of [`Graph`] without derived types; deserialization re-validates through [`GraphBuilder`].
 #[derive(serde::Deserialize)]
 struct SerializedGraph {
 	nodes: Vec<Node>,
@@ -783,10 +717,7 @@ impl TryFrom<SerializedGraph> for Graph {
 	}
 }
 
-/// The `GraphBuilder` struct assembles a [`Graph`] one node at a time, checking each node as it is added.
-///
-/// Add the nodes a value depends on before the node that reads them, then call [`GraphBuilder::finish`] with the
-/// surface node.
+/// Assembles a [`Graph`] node by node in dependency order, type-checking each node before [`GraphBuilder::finish`].
 #[derive(Debug, Default)]
 pub struct GraphBuilder {
 	nodes: Vec<Node>,
@@ -798,9 +729,7 @@ impl GraphBuilder {
 		Self::default()
 	}
 
-	/// Adds a node after checking that it reads existing nodes of the types it accepts.
-	///
-	/// The error names the node by the identifier it would have had, which is the number of nodes added before it.
+	/// Validates and appends `node`; errors identify it by its would-be index.
 	pub fn add(&mut self, node: Node) -> Result<NodeId, GraphError> {
 		let id = NodeId(u32::try_from(self.nodes.len()).map_err(|_| GraphError::TooManyNodes)?);
 		let r#type = infer(id, &node, &self.types)?;
@@ -836,9 +765,7 @@ impl GraphBuilder {
 	}
 }
 
-/// Returns the type `node` produces, after checking every input it reads against the types it accepts.
-///
-/// `types` holds the type of every node added before `node`, whose identifier is `id`.
+/// Validates `node` against earlier node `types` and returns its output type (`None` for a surface).
 fn infer(id: NodeId, node: &Node, types: &[Option<Type>]) -> Result<Option<Type>, GraphError> {
 	let input = |input: NodeId, name: &'static str| -> Result<Type, GraphError> {
 		match types.get(input.index()) {
@@ -883,8 +810,7 @@ fn infer(id: NodeId, node: &Node, types: &[Option<Type>]) -> Result<Option<Type>
 			Err(mismatch(name, Expected::TypeOrFloat(like), found))
 		}
 	};
-	// Checks two inputs that must agree on their type, unless one of them is a float that applies to every
-	// component of the other, and returns the wider one.
+	// Two inputs must match unless one is a scalar float that broadcasts to the other's width.
 	let agree = |first: (NodeId, &'static str), second: (NodeId, &'static str)| -> Result<Type, GraphError> {
 		let left = input(first.0, first.1)?;
 		let right = input(second.0, second.1)?;
@@ -1137,8 +1063,7 @@ fn infer(id: NodeId, node: &Node, types: &[Option<Type>]) -> Result<Option<Type>
 					exactly(value, name, r#type)?;
 				}
 			}
-			// Thickness attenuates light by the subsurface profile and stands in for `translucency`, so it needs the
-			// one and excludes the other.
+			// Thickness attenuates subsurface light and replaces `translucency`, so it requires the former and forbids the latter.
 			if surface.thickness.is_some() && (surface.subsurface_radius.is_none() || surface.translucency.is_some()) {
 				return Err(GraphError::LoneThickness { node: id });
 			}
@@ -1169,9 +1094,7 @@ impl Display for Expected {
 	}
 }
 
-/// The `GraphError` enum explains why a node cannot join a BEMX graph.
-///
-/// Each variant names the node by its [`NodeId`]; the JSON reader reports the node's name instead.
+/// Why a node failed validation; identifies the node by [`NodeId`] (JSON reader substitutes its name).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GraphError {
 	/// An input names a node that was not added before the node reading it.

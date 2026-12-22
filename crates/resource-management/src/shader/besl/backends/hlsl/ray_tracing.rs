@@ -9,21 +9,9 @@
 
 use std::fmt::Write as _;
 
-use super::super::{IntrinsicRequirements, hit_member};
+use super::super::{CALL_DATA, CALL_STRUCT, CLOSEST_HIT_MAIN, IntrinsicRequirements};
 use super::Generator;
 use crate::shader::generator::{NodeEmitter, ShaderFormatting, Stages};
-
-/// Names the struct a ray generation shader and the closest hits it runs exchange: the payload, then the hit.
-pub(crate) const CALL_STRUCT: &str = "_besl_call";
-
-/// Names a closest hit's copy of the call it shades, which its helpers read the hit from.
-///
-/// DXR passes a callable shader its data as an entry point parameter, which helpers can't reach, so the entry point
-/// copies it into this static and back.
-pub(crate) const CALL_DATA: &str = "_besl_call_data";
-
-/// Names the function that runs a closest hit's `main`, which the callable entry point calls.
-pub(crate) const CLOSEST_HIT_MAIN: &str = "_besl_closest_hit_main";
 
 /// Names the form a payload takes inside [`CALL_STRUCT`]: the payload with each 16-bit member widened to 32 bits.
 ///
@@ -74,30 +62,13 @@ fn holds_16_bit_values(program: &besl::Program, type_node: &besl::NodeId) -> boo
 }
 
 impl<'p> Generator<'p> {
-	/// Reports whether the shader needs the ray tracing prelude: it is a ray tracing stage, runs ray queries, or
-	/// declares a `Hit` or an acceleration structure.
-	pub(crate) fn uses_ray_tracing(&self, stage: Stages, order: &[besl::NodeId], requirements: &IntrinsicRequirements) -> bool {
-		let program = self.program;
-		stage.is_ray_tracing()
-			|| requirements.uses_intersect
-			|| requirements.uses_trace_occlusion
-			|| order.iter().any(|node| super::super::declares_ray_tracing(program, node))
-	}
-
 	/// Emits what a shader that uses ray tracing declares before its own code: the `Hit` struct and the helpers of the
 	/// ray queries the shader runs.
 	///
 	/// The shader's own emission skips the `Hit` node, so the struct is declared once, before the helpers return it.
 	pub(crate) fn emit_ray_tracing_prelude(&self, string: &mut String, requirements: &IntrinsicRequirements) {
+		super::super::emit_hit_struct(self, string, Self::emit_type_name);
 		let hit = besl::HIT_STRUCT;
-		let _ = write!(string, "struct {hit}{{");
-		for (name, r#type) in besl::HIT_MEMBERS {
-			Self::emit_type_name(string, r#type);
-			string.push(' ');
-			Self::identifier(name).push_to(string);
-			string.push(';');
-		}
-		string.push_str("};\n");
 
 		let member = |name: &str| Self::identifier(name).to_string();
 		let fill_hit = |record: &str, distance: &str, custom: &str, geometry: &str, primitive: &str, barycentrics: &str| {
@@ -245,30 +216,9 @@ impl<'p> Generator<'p> {
 	///
 	/// Fails when `main` doesn't take the payload as its only parameter.
 	pub(crate) fn emit_closest_hit_entry_point(&mut self, string: &mut String, main: &besl::NodeId) -> Result<(), ()> {
-		let program = self.program;
 		// Entry normalization leaves the payload as the only parameter of a `main` that returns it. `main` stays a
 		// function of its own, so its `return` statements keep returning the payload.
-		{
-			let node = &program[main];
-			let besl::Nodes::Function {
-				params,
-				return_type,
-				statements,
-				..
-			} = node.node()
-			else {
-				return Err(());
-			};
-			if params.len() != 1 {
-				return Err(());
-			}
-			Self::emit_type_name(string, program.name(*return_type).ok_or(())?);
-			let _ = write!(string, " {CLOSEST_HIT_MAIN}(");
-			self.emit_function_parameters(string, params);
-			ShaderFormatting::new(self.minified).push_block_start(string);
-			self.emit_function_statement_block(string, statements, 1);
-			self.emit_block_end(string);
-		}
+		self.emit_function_as(string, main, CLOSEST_HIT_MAIN, 1)?;
 		let break_str = ShaderFormatting::new(self.minified).break_str();
 		let _ = write!(string, "[shader(\"callable\")]{break_str}void ");
 		Self::identifier("main").push_to(string);
@@ -277,10 +227,5 @@ impl<'p> Generator<'p> {
 			"(inout {CALL_STRUCT} data){{{CALL_DATA}=data;{CALL_DATA}.payload={WIDEN_PAYLOAD}({CLOSEST_HIT_MAIN}({NARROW_PAYLOAD}({CALL_DATA}.payload)));data={CALL_DATA};}}{break_str}"
 		);
 		Ok(())
-	}
-
-	/// Writes the value of a closest hit's stage value `name`, such as `hit_distance`: a member of the hit it shades.
-	pub(crate) fn emit_hit_value(string: &mut String, name: &str) {
-		let _ = write!(string, "{CALL_DATA}.hit.{}", Self::identifier(hit_member(name)));
 	}
 }

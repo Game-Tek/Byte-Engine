@@ -233,7 +233,7 @@ impl DebugDataStreamWriter {
 			data,
 		};
 		serde_json::to_writer(&mut self.line, &record).expect("stream records serialize to JSON");
-		self.output.retained.retain(self.entity.id(), stream, &self.line);
+		self.output.retained.retain(stream, &self.line);
 		let writer = match &self.output.destination {
 			None => return,
 			Some(Destination::Log) => {
@@ -252,19 +252,18 @@ impl DebugDataStreamWriter {
 	}
 }
 
-/// The `RetainedStreams` struct keeps the latest record of each entity's stream, so the inspector can show the state
+/// The `RetainedStreams` struct keeps the latest record of each stream, so the inspector can show the state
 /// systems last reported, such as the console's bakes view.
 #[derive(Default)]
 pub(crate) struct RetainedStreams {
-	/// Each entity's streams, by entity handle; an entity has a few streams at most, so they're searched in order.
-	records: Mutex<HashMap<u32, Vec<RetainedRecord>>>,
+	/// Latest record per stream name.
+	records: Mutex<HashMap<String, RetainedRecord>>,
 	/// Counts every record retained, so readers redraw only when one arrived.
 	revision: AtomicU64,
 }
 
 /// One stream's latest record.
 struct RetainedRecord {
-	stream: String,
 	/// The whole record, as the destination receives it, without its line feed. Reused, so steady state allocates
 	/// nothing.
 	line: Vec<u8>,
@@ -272,37 +271,31 @@ struct RetainedRecord {
 }
 
 impl RetainedStreams {
-	/// Keeps `line` as the latest record of `entity`'s `stream`.
-	fn retain(&self, entity: u32, stream: &str, line: &[u8]) {
+	/// Keeps `line` as the latest record of `stream`.
+	fn retain(&self, stream: &str, line: &[u8]) {
 		let mut records = self.records.lock();
-		let streams = records.entry(entity).or_default();
-		let index = match streams.iter().position(|record| record.stream == stream) {
-			Some(index) => index,
-			None => {
-				streams.push(RetainedRecord {
-					stream: stream.to_string(),
-					line: Vec::new(),
-					received: Instant::now(),
-				});
-				streams.len() - 1
-			}
-		};
-		let record = &mut streams[index];
-		record.line.clear();
-		record.line.extend_from_slice(line);
-		record.received = Instant::now();
+		let now = Instant::now();
+		if let Some(record) = records.get_mut(stream) {
+			record.line.clear();
+			record.line.extend_from_slice(line);
+			record.received = now;
+		} else {
+			records.insert(
+				stream.to_string(),
+				RetainedRecord {
+					line: line.to_vec(),
+					received: now,
+				},
+			);
+		}
 		self.revision.fetch_add(1, Ordering::SeqCst);
 	}
 
-	/// Returns the newest record any entity wrote to `stream`, parsed, with when it arrived.
+	/// Returns the newest record written to `stream`, parsed, with when it arrived.
 	#[cfg_attr(not(feature = "headed"), allow(dead_code))]
 	pub(crate) fn latest(&self, stream: &str) -> Option<(Instant, serde_json::Value)> {
 		let records = self.records.lock();
-		let newest = records
-			.values()
-			.flatten()
-			.filter(|record| record.stream == stream)
-			.max_by_key(|record| record.received)?;
+		let newest = records.get(stream)?;
 		let value = serde_json::from_slice(&newest.line).expect("retained records are the JSON the writer serialized");
 		Some((newest.received, value))
 	}

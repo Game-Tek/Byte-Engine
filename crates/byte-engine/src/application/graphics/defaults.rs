@@ -57,8 +57,7 @@ impl GraphicsApplication {
 
 	/// Creates the 1920x1080 window used by the default headed setup.
 	pub fn setup_default_window(&mut self) {
-		self.window_factory
-			.0
+		self.window_factory()
 			.create(Window::new(self.get_name(), Extent::rectangle(1920, 1080)));
 	}
 
@@ -118,13 +117,13 @@ impl GraphicsApplication {
 	/// values.
 	pub fn setup_default_input(&mut self) {
 		let _span = tracing::debug_span!("GraphicsApplication::setup_default_input").entered();
-		let input = &mut self.input;
+		let input = &mut self.input.collector;
 		let pointer = register_pointer_device_class(input);
 		let mouse = register_mouse_device_class(input);
 		let keyboard = register_keyboard_device_class(input);
 		let gamepad = register_gamepad_device_class(input);
-		self.gamepad_device_class_handle = Some(gamepad);
-		self.keyboard_device_class_handle = Some(keyboard);
+		self.input.gamepad_class = Some(gamepad);
+		self.input.keyboard_class = Some(keyboard);
 		// The first preferences report may come before input is set up, so the keyboard takes it here too.
 		input.set_repeat(keyboard, super::keyboard_repeat(&self.system_preferences));
 		input.create_device(&pointer);
@@ -148,7 +147,7 @@ impl GraphicsApplication {
 
 		let layout = self.parameters().get_parameter("audio.speakers").and_then(speaker_layout);
 		// No one listens to an unattended run, so it never plays on the machine's speakers.
-		let audible = self.unattended.is_none();
+		let audible = self.clock.unattended.is_none();
 		let (mut router, link) = AudioRouter::new(self.world());
 		// Scenes created before audio was set up are heard too; `create_scene` adds the later ones.
 		for scene in &self.scenes[1..] {

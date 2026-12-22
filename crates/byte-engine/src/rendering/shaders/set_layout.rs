@@ -142,7 +142,7 @@ impl AsRef<str> for Layer {
 }
 
 /// The `SetLayouts` struct maps BESL layer paths to their [`SetLayout`]s, populated from compiled pipelines or
-/// offline shader reads via [`SetLayouts::read`].
+/// offline shader reads via `SetLayouts::read`.
 #[derive(Default)]
 pub struct SetLayouts(HashMap<&'static str, SetLayout>);
 

@@ -10,8 +10,78 @@
 /// Configure via [`GraphicsApplication::default_setup`] (or individual passes) and drive with [`Self::do_loop`], [`Self::tick_with`], or [`Self::tick_stepped_with`].
 pub struct GraphicsApplication {
 	application: BaseApplication,
-	window_events: DefaultChannel<ghi::platform::window::Event>,
 
+	clock: FrameClock,
+	close: bool,
+
+	inspector: InspectorState,
+	configuration: Configuration,
+
+	targets: TargetRoutes,
+	/// The handle the open XR display was created with.
+	xr_display: Option<crate::core::handle::Handle>,
+	/// The devices of the XR display's tracked devices, whose outputs go to the display instead of to a gamepad.
+	xr_devices: smallvec::SmallVec<[input::DeviceHandle; 3]>,
+	/// This tick's XR display events, kept between ticks so polling allocates nothing.
+	polled_xr_events: Vec<ghi::platform::xr::Event>,
+	/// This tick's window events, kept between ticks so polling allocates nothing.
+	polled_window_events: Vec<ghi::platform::window::Event>,
+	/// Last reported pixel size and display scale per window, used by [`Self::layout_size`].
+	window_scales: Vec<(ghi::platform::window::WindowId, crate::ui::Size, f32)>,
+	/// The `ui.scale` setting, which multiplies every window's display scale, and the route that changes it.
+	ui_scale: (f32, crate::configuration::ConfigurationPort),
+	/// The text scale in effect.
+	text_scale: f32,
+	/// The `accessibility.` settings the player chose, and the route that changes them.
+	accessibility: (crate::accessibility::Choices, crate::configuration::ConfigurationPort),
+	/// The operating system's presentation preferences, as last reported.
+	system_preferences: ghi::platform::window::Preferences,
+
+	generator_factory: Factory<std::boxed::Box<dyn Generator>>,
+	/// Routes every scene's playbacks to the audio worker once per tick, when `setup_default_audio` started one.
+	audio_router: Option<crate::audio::routing::AudioRouter>,
+
+	/// Per-[`SceneId`] message scope and camera/sun/fog routes; index 0 is the world scene.
+	scenes: Vec<SceneRoutes>,
+
+	input: InputState,
+	/// `EntityHandle`-shared with pipeline compilers, loader lanes, and inspector threads.
+	resource_manager: EntityHandle<ResourceManager>,
+	renderer: Renderer,
+	/// The UI material loader every UI pass shares, spawned by the first [`GraphicsApplication::setup_ui_render_pass`] call.
+	ui_materials: Option<crate::ui::material::UiMaterials>,
+	/// The loading timeline and whether it already moved to the loading thread.
+	loader: LoaderState,
+	/// Setup-time loading work executed in order once [`GraphicsApplication::launch_deferred_tasks_thread`] starts.
+	deferred_tasks: Vec<defaults::DeferredTask>,
+
+	threads: SmallVec<[Thread; 64]>,
+	/// Persistent worker lanes; temporarily `None` during [`Self::run_lanes`] to prevent nested borrows.
+	alley: Option<crate::core::execution::alley::Alley>,
+
+	/// Where the metrics summary or rows are written when the application closes, until written.
+	metrics_out: Option<std::path::PathBuf>,
+	/// Observes world-spawned DDS entities and supplies writers when a debug destination is configured.
+	streams: crate::inspector::DebugDataStreams,
+
+	kill_after: Option<u64>,
+
+	/// The device every context comes from. Declared last so the renderer's and the loader's contexts drop first.
+	graphics_device: rendering::GraphicsDevice,
+}
+
+impl Drop for GraphicsApplication {
+	fn drop(&mut self) {
+		// An application closed from outside a tick still gets its metrics written and its event waiters released.
+		self.inspector.events.close();
+		self.write_metrics_out();
+		// Join workers before dropping the renderer and its GHI context, since workers may hold transferred views.
+		self.stop_worker_threads();
+	}
+}
+
+/// Frame timing, fixed-step simulation accumulation, and idle loop pacing.
+struct FrameClock {
 	tick_count: u64,
 	start_time: std::time::Instant,
 	/// Accumulated frame deltas; kept separate from the wall clock so it stays consistent with paced deltas.
@@ -47,124 +117,120 @@ pub struct GraphicsApplication {
 	waker: LoopWaker,
 	/// Whether the window system's waker reached [`Self::waker`].
 	platform_waker_set: bool,
-	/// The earliest tick the application asked for; see [`Self::schedule_tick`].
+	/// The earliest tick the application asked for; see [`GraphicsApplication::schedule_tick`].
 	requested_tick: Option<std::time::Instant>,
+}
 
-	close: bool,
+impl FrameClock {
+	/// Advances the clock using display present timestamps when available (falling back to wall time without double-counting).
+	/// Caps deltas at one pace after idle waits and [`STALL_FRAMES`] paces after stalls so simulation does not jump.
+	fn sample_frame_time(&mut self, present_time: Option<std::time::Instant>, waited: bool) -> Time {
+		// Unattended runs step by a fixed period regardless of wall time for deterministic replays.
+		if let Some(period) = self.unattended {
+			let delta = MediaTime::from_std(period);
+			self.elapsed += delta;
+			return Time::new(self.elapsed, delta);
+		}
+		let now = std::time::Instant::now();
+		// Ignore stale present timestamps from before an idle/hidden stretch so we don't fold that gap into the next delta.
+		let present_time =
+			present_time.filter(|present_time| *present_time + self.skipped_frame_pace >= self.last_tick_instant);
+		let interval = match (present_time, self.last_present_time) {
+			(Some(current), Some(previous)) if current > previous => {
+				let target = self.elapsed_at_last_present + MediaTime::from_std(current - previous);
+				target.max(self.elapsed) - self.elapsed
+			}
+			_ => MediaTime::from_std(now - self.last_tick_instant),
+		};
+		let (delta, advance) = frame_delta(interval, MediaTime::from_std(self.skipped_frame_pace), waited);
+		self.last_tick_instant = now;
+		self.elapsed += advance;
+		if present_time.is_some() && present_time != self.last_present_time {
+			self.last_present_time = present_time;
+			self.elapsed_at_last_present = self.elapsed;
+		}
+		Time::new(self.elapsed, delta)
+	}
+}
 
-	/// Shared via `EntityHandle` because console and HTTP `'static` handler threads outlive [`Self::new`]'s by-value return.
+/// Runtime inspector, HTTP server, screenshot broker, and event signal.
+struct InspectorState {
+	/// Shared via `EntityHandle` because console and HTTP `'static` handler threads outlive [`GraphicsApplication::new`]'s by-value return.
 	inspector: EntityHandle<DefaultInspector>,
 	/// Keeps the HTTP inspector transport listening while the application lives.
-	_http_inspector: HttpInspectorServer,
+	_http: HttpInspectorServer,
 	/// Inspector screenshot requests answered by the loop; `Arc`-shared for `'static` handler threads.
-	screenshot_broker: std::sync::Arc<crate::inspector::screenshot::ScreenshotBroker>,
+	screenshots: std::sync::Arc<crate::inspector::screenshot::ScreenshotBroker>,
 	/// Wakes inspector event waiters after each tick and on close; `Arc`-shared for `'static` handler threads.
-	inspector_events: std::sync::Arc<crate::inspector::EventSignal>,
-	configuration: Configuration,
+	events: std::sync::Arc<crate::inspector::EventSignal>,
+}
 
-	/// Input layers pulled before the world sink in registration order; see [`Self::add_input_layer`].
-	input_layers: Vec<Box<dyn FnMut(&mut input::InputCollector)>>,
+/// Message routes for windows, offscreen render images, and XR displays adopted before each frame.
+struct TargetRoutes {
+	window_events: DefaultChannel<ghi::platform::window::Event>,
 	window_factory: (Factory<Window>, DefaultListener<CreateMessage<Window>>),
-	/// Feature changes for open windows, which the renderer applies before each frame.
 	window_features: DefaultListener<rendering::SetWindowFeatures>,
-	/// Pointer shape changes for open windows, which the renderer applies before each frame.
 	window_pointers: DefaultListener<rendering::SetWindowPointer>,
-	/// Accessibility tree updates for open windows, which the renderer hands to their platform adapters.
 	window_accessibility: DefaultListener<rendering::SetWindowAccessibility>,
-	device_outputs: DefaultListener<input::SetDeviceOutput>,
-	/// Camera changes for open windows, which the renderer applies before each frame.
 	window_cameras: DefaultListener<rendering::SetWindowCamera>,
-	/// Windows the application closes, which the renderer removes before each frame.
 	window_closes: DefaultListener<rendering::CloseWindow>,
-	/// Render images the application creates, which the renderer opens before each frame.
 	render_image_factory: (
 		Factory<rendering::RenderImage>,
 		DefaultListener<CreateMessage<rendering::RenderImage>>,
 	),
-	/// Where the application learns which image the renderer draws each render image into.
 	render_images_ready: DefaultChannel<rendering::RenderImageReady>,
-	/// Size changes for open render images, which the renderer applies before each frame.
 	render_image_extents: DefaultListener<rendering::SetRenderImageExtent>,
-	/// Removals on the application's message scope, which stop the render images and XR displays they name.
 	render_image_deletes: DefaultListener<DeleteMessage>,
-	/// XR displays the application creates, which the renderer opens before each frame.
 	xr_display_factory: (
 		Factory<rendering::XrDisplay>,
 		DefaultListener<CreateMessage<rendering::XrDisplay>>,
 	),
-	/// Camera changes for the open XR display, which the renderer applies before each frame.
 	xr_cameras: DefaultListener<rendering::SetXrCamera>,
-	/// The handle the open XR display was created with.
-	xr_display: Option<crate::core::handle::Handle>,
-	/// The devices of the XR display's tracked devices, whose outputs go to the display instead of to a gamepad.
-	xr_devices: smallvec::SmallVec<[input::DeviceHandle; 3]>,
-	/// This tick's XR display events, kept between ticks so polling allocates nothing.
-	polled_xr_events: Vec<ghi::platform::xr::Event>,
-	/// This tick's window events, kept between ticks so polling allocates nothing.
-	polled_window_events: Vec<ghi::platform::window::Event>,
-	/// Last reported pixel size and display scale per window, used by [`Self::layout_size`].
-	window_scales: Vec<(ghi::platform::window::WindowId, crate::ui::Size, f32)>,
-	/// The `ui.scale` setting, which multiplies every window's display scale, and the route that changes it.
-	ui_scale: (f32, crate::configuration::ConfigurationPort),
-	/// The text scale in effect.
-	text_scale: f32,
-	/// The `accessibility.` settings the player chose, and the route that changes them.
-	accessibility: (crate::accessibility::Choices, crate::configuration::ConfigurationPort),
-	/// The operating system's presentation preferences, as last reported.
-	system_preferences: ghi::platform::window::Preferences,
-
-	generator_factory: Factory<std::boxed::Box<dyn Generator>>,
-	/// Routes every scene's playbacks to the audio worker once per tick, when `setup_default_audio` started one.
-	audio_router: Option<crate::audio::routing::AudioRouter>,
-
-	/// Per-[`SceneId`] message scope and camera/sun/fog routes; index 0 is the world scene.
-	scenes: Vec<SceneRoutes>,
-
-	/// Every window and gamepad event ends up here before the world's actions pull it.
-	input: input::InputCollector,
-	/// The sink for actions declared through the world. It captures nothing.
-	actions: input::InputSink,
-	gamepad_system: input::devices::gamepad::GamepadSystem,
-	/// The held values and running pulses of every device output, which end pulses on time for the gamepad and XR layers.
-	output_state: input::devices::outputs::DeviceOutputs,
-	gamepad_device_class_handle: Option<input::devices::device::DeviceClassHandle>,
-	/// The keyboard's class, whose repeat timing follows the operating system's keyboard settings.
-	keyboard_device_class_handle: Option<input::devices::device::DeviceClassHandle>,
-	/// Default `input.gamepad.` dead zone/curve settings and their configuration port.
-	gamepad_analog: (GamepadAnalog, crate::configuration::ConfigurationPort),
-	/// `EntityHandle`-shared with pipeline compilers, loader lanes, and inspector threads.
-	resource_manager: EntityHandle<ResourceManager>,
-	renderer: Renderer,
-	/// The UI material loader every UI pass shares, spawned by the first [`GraphicsApplication::setup_ui_render_pass`] call.
-	ui_materials: Option<crate::ui::material::UiMaterials>,
-	/// The loading timeline and whether it already moved to the loading thread.
-	loader: LoaderState,
-	/// Setup-time loading work executed in order once [`GraphicsApplication::launch_deferred_tasks_thread`] starts.
-	deferred_tasks: Vec<defaults::DeferredTask>,
-
-	threads: SmallVec<[Thread; 64]>,
-	/// Persistent worker lanes; temporarily `None` during [`Self::run_lanes`] to prevent nested borrows.
-	alley: Option<crate::core::execution::alley::Alley>,
-
-	/// Where the metrics summary or rows are written when the application closes, until written.
-	metrics_out: Option<std::path::PathBuf>,
-	/// Observes world-spawned DDS entities and supplies writers when a debug destination is configured.
-	streams: crate::inspector::DebugDataStreams,
-
-	kill_after: Option<u64>,
-
-	/// The device every context comes from. Declared last so the renderer's and the loader's contexts drop first.
-	graphics_device: rendering::GraphicsDevice,
 }
 
-impl Drop for GraphicsApplication {
-	fn drop(&mut self) {
-		// An application closed from outside a tick still gets its metrics written and its event waiters released.
-		self.inspector_events.close();
-		self.write_metrics_out();
-		// Join workers before dropping the renderer and its GHI context, since workers may hold transferred views.
-		self.stop_worker_threads();
+impl TargetRoutes {
+	fn new(messages: &MessageScope) -> Self {
+		let window_factory = messages.factory();
+		let window_listener = window_factory.listener();
+		let render_image_factory = messages.factory();
+		let render_image_listener = render_image_factory.listener();
+		let xr_display_factory = messages.factory();
+		let xr_display_listener = xr_display_factory.listener();
+		Self {
+			window_events: messages.channel(),
+			window_factory: (window_factory, window_listener),
+			window_features: messages.channel().listener(),
+			window_pointers: messages.channel().listener(),
+			window_accessibility: messages.channel().listener(),
+			window_cameras: messages.channel().listener(),
+			window_closes: messages.channel().listener(),
+			render_image_factory: (render_image_factory, render_image_listener),
+			render_images_ready: messages.channel(),
+			render_image_extents: messages.channel().listener(),
+			render_image_deletes: messages.channel().listener(),
+			xr_display_factory: (xr_display_factory, xr_display_listener),
+			xr_cameras: messages.channel().listener(),
+		}
 	}
+}
+
+/// Input collector, world action sink, gamepad polling/outputs, and input layers.
+struct InputState {
+	/// Every window and gamepad event ends up here before the world's actions pull it.
+	collector: input::InputCollector,
+	/// The sink for actions declared through the world. It captures nothing.
+	actions: input::InputSink,
+	/// Input layers pulled before the world sink in registration order; see [`GraphicsApplication::add_input_layer`].
+	layers: Vec<Box<dyn FnMut(&mut input::InputCollector)>>,
+	gamepad_system: input::devices::gamepad::GamepadSystem,
+	/// The held values and running pulses of every device output, which end pulses on time for the gamepad and XR layers.
+	outputs: input::devices::outputs::DeviceOutputs,
+	device_outputs: DefaultListener<input::SetDeviceOutput>,
+	gamepad_class: Option<input::devices::device::DeviceClassHandle>,
+	/// The keyboard's class, whose repeat timing follows the operating system's keyboard settings.
+	keyboard_class: Option<input::devices::device::DeviceClassHandle>,
+	/// Default `input.gamepad.` dead zone/curve settings and their configuration port.
+	gamepad_analog: (GamepadAnalog, crate::configuration::ConfigurationPort),
 }
 
 /// The `LoaderState` enum tracks the application's loader from setup until the loading thread owns it.
@@ -199,34 +265,6 @@ impl SceneRoutes {
 	}
 }
 
-/// CPU-side services built on a setup lane of [`GraphicsApplication::new`], named to avoid type-swap bugs.
-struct Services {
-	input: input::InputCollector,
-	actions: input::InputSink,
-	/// The world's scene routes.
-	world: SceneRoutes,
-	inspector: EntityHandle<DefaultInspector>,
-	http_inspector: HttpInspectorServer,
-	/// The console's thread, when the terminal console started; it joins the application's workers.
-	console: Option<Thread>,
-	/// Where the inspector keeps each debug data stream's latest record.
-	retained_streams: std::sync::Arc<crate::inspector::RetainedStreams>,
-	screenshot_broker: std::sync::Arc<crate::inspector::screenshot::ScreenshotBroker>,
-	inspector_events: std::sync::Arc<crate::inspector::EventSignal>,
-	waker: LoopWaker,
-	window_factory: Factory<Window>,
-	window_factory_listener: DefaultListener<CreateMessage<Window>>,
-	window_features: DefaultListener<rendering::SetWindowFeatures>,
-	window_pointers: DefaultListener<rendering::SetWindowPointer>,
-	/// Accessibility tree updates for open windows, which the renderer hands to their platform adapters.
-	window_accessibility: DefaultListener<rendering::SetWindowAccessibility>,
-	device_outputs: DefaultListener<input::SetDeviceOutput>,
-	window_cameras: DefaultListener<rendering::SetWindowCamera>,
-	window_closes: DefaultListener<rendering::CloseWindow>,
-	generator_factory: Factory<std::boxed::Box<dyn Generator>>,
-	window_events: DefaultChannel<ghi::platform::window::Event>,
-}
-
 impl GraphicsApplication {
 	/// Creates the headed runtime and starts pipeline compilation servers; parameters follow `config.json` -> `BE_*` -> CLI override order.
 	pub fn new(name: &str, parameters: &[Parameter]) -> Self {
@@ -248,13 +286,19 @@ impl GraphicsApplication {
 		let configuration = Configuration::new();
 		let metrics = Arc::clone(application.metrics());
 		let mut alley = crate::core::execution::alley::Alley::new();
-		// Subscribe renderer config ports before startup parameters are queued below.
+		let waker = LoopWaker::default();
+		// Subscribe config ports before startup parameters are queued below.
 		let render_pass_configuration = configuration.register(RENDER_PASS_CONFIGURATION);
 		let debug_view_configuration = configuration.register(DEBUG_VIEW_CONFIGURATION);
+		let gamepad_analog = configuration.register(GAMEPAD_CONFIGURATION);
 		let debug_views = Arc::new(rendering::DebugViewCatalog::default());
 		let renderer_debug_views = Arc::clone(&debug_views);
-		// The store and the CPU services open on the alley's workers while graphics creation stays on the caller.
-		let ((resource_storage, services), (graphics_device, mut renderer, pipeline_compilation_servers)) = alley
+		// The store and CPU services open on worker lanes while the windowing system and graphics device initialize
+		// on the main thread (which AppKit requires and Metal's `!Send` device handles live on).
+		let (
+			(resource_storage, (inspector, console, retained_streams, targets, world, generator_factory)),
+			(graphics_device, mut renderer, pipeline_compilation_servers),
+		) = alley
 			.join(
 				(
 					|| {
@@ -268,10 +312,6 @@ impl GraphicsApplication {
 						.unwrap_or_else(|error| panic!("{error}"))
 					},
 					|| {
-						let action_events = world_messages.channel();
-						let mut input = input::InputCollector::new();
-						let actions = input::InputSink::new(input.add_sink(), action_events.clone())
-							.with_declarations(world_messages.factory::<Action>().listener());
 						let world = SceneRoutes::new(world_messages.clone());
 
 						let mut inspector = DefaultInspector::new(
@@ -295,58 +335,35 @@ impl GraphicsApplication {
 							DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE,
 							scope.channel::<rendering::DirectionalLightUpdate>(),
 						);
-						inspector.register_actions(action_events);
+						inspector.register_actions(world_messages.channel());
 						let inspector = EntityHandle::from(inspector);
-						let screenshot_broker = inspector.screenshot_broker();
-						let inspector_events = inspector.event_signal();
+						let screenshots = inspector.screenshot_broker();
+						let events = inspector.event_signal();
 						let retained_streams = std::sync::Arc::clone(inspector.streams());
-						let waker = LoopWaker::default();
 						let console = crate::inspector::console::spawn(
 							inspector.clone(),
 							waker.clone(),
 							application_events.listener(),
 							parameters.scope("console"),
 						);
-						let http_inspector =
-							HttpInspectorServer::new(inspector.clone(), waker.clone(), parameters.scope("inspector"));
-
-						let window_factory = messages.factory();
-						let window_factory_listener = window_factory.listener();
-						let window_features = messages.channel().listener();
-						let window_pointers = messages.channel().listener();
-						let window_accessibility = messages.channel().listener();
-						let device_outputs = messages.channel().listener();
-						let window_cameras = messages.channel().listener();
-						let window_closes = messages.channel().listener();
-
-						let generator_factory = messages.factory();
-
-						let window_events = messages.channel();
-						Services {
-							input,
-							actions,
-							world,
+						let http = HttpInspectorServer::new(inspector.clone(), waker.clone(), parameters.scope("inspector"));
+						let inspector = InspectorState {
 							inspector,
-							http_inspector,
-							console,
-							retained_streams,
-							screenshot_broker,
-							inspector_events,
-							waker,
-							window_factory,
-							window_factory_listener,
-							window_features,
-							window_pointers,
-							window_accessibility,
-							device_outputs,
-							window_cameras,
-							window_closes,
-							generator_factory,
-							window_events,
-						}
+							_http: http,
+							screenshots,
+							events,
+						};
+
+						let targets = TargetRoutes::new(&messages);
+						let generator_factory = messages.factory();
+						(inspector, console, retained_streams, targets, world, generator_factory)
 					},
 				),
 				|| {
+					let window_app = debug_span!("GraphicsApplication::connect_window_app").in_scope(|| {
+						// Headless or non-main-thread callers fall back to lazy connection on first window creation.
+						ghi::platform::window::App::new("main_window").ok()
+					});
 					let graphics_device = debug_span!("GraphicsDevice::new").in_scope(|| {
 						rendering::GraphicsDevice::new(
 							render_parameters,
@@ -355,7 +372,7 @@ impl GraphicsApplication {
 						)
 					});
 					let _span = debug_span!("Renderer::new").entered();
-					let (renderer, servers) = rendering::renderer::Renderer::new(
+					let (mut renderer, servers) = rendering::renderer::Renderer::new(
 						&graphics_device,
 						&world_messages,
 						render_parameters,
@@ -365,10 +382,29 @@ impl GraphicsApplication {
 						Arc::clone(&metrics),
 						unattended.is_some(),
 					);
+					if let Some(app) = window_app {
+						renderer.set_window_app(app);
+					}
 					(graphics_device, renderer, servers)
 				},
 			)
 			.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+
+		// InputState holds !Send platform handles (gamepad scanner, input layers), so construct it on the main thread.
+		let mut collector = input::InputCollector::new();
+		let actions = input::InputSink::new(collector.add_sink(), world_messages.channel())
+			.with_declarations(world_messages.factory::<Action>().listener());
+		let input = InputState {
+			collector,
+			actions,
+			layers: Vec::new(),
+			gamepad_system: input::devices::gamepad::GamepadSystem::new(),
+			outputs: input::devices::outputs::DeviceOutputs::default(),
+			device_outputs: messages.channel().listener(),
+			gamepad_class: None,
+			keyboard_class: None,
+			gamepad_analog: (GamepadAnalog::DEFAULT, gamepad_analog),
+		};
 
 		// Debug builds keep the store on a host thread, so the asset manager installed later bakes into it.
 		#[cfg(debug_assertions)]
@@ -378,22 +414,22 @@ impl GraphicsApplication {
 
 		let refreshes = renderer.set_resource_manager(&resource_manager);
 		// Register reflected posts after the renderer's shown-transforms listeners exist.
-		services.inspector.register_message(
+		inspector.inspector.register_message(
 			TRANSFORMATION_UPDATE_MESSAGE_TYPE,
 			world_messages.channel::<TransformationUpdate>(),
 		);
 		for message_type in [DELETE_MESSAGE_TYPE, DESTROY_MESSAGE_TYPE] {
-			services
+			inspector
 				.inspector
 				.register_message(message_type, world_messages.channel::<DeleteMessage>());
 		}
 		// The inspector lists stored resources, and it was created before the store finished opening.
-		services.inspector.set_resource_manager(resource_manager.clone());
+		inspector.inspector.set_resource_manager(resource_manager.clone());
 		// Every server compiles from the first request on, so no setup function has to start them.
 		let mut threads = SmallVec::new();
 		// Join console on close to restore the terminal; its presence also opens debug data streams.
-		let console_running = services.console.is_some();
-		threads.extend(services.console);
+		let console_running = console.is_some();
+		threads.extend(console);
 		for server in pipeline_compilation_servers {
 			let resources = resource_manager.clone();
 			threads.push(Thread::new(application.events().listener(), move |mut events| {
@@ -429,8 +465,7 @@ impl GraphicsApplication {
 				.map(|setting| setting.parameter(1.0)),
 		);
 		queue_startup_parameters(application.parameters(), &configuration, UI_CONFIGURATION);
-		let gamepad_analog = configuration.register(GAMEPAD_CONFIGURATION);
-		gamepad_analog.declare(
+		input.gamepad_analog.1.declare(
 			GAMEPAD_SETTINGS
 				.iter()
 				.map(|setting| setting.parameter(GamepadAnalog::DEFAULT)),
@@ -455,7 +490,7 @@ impl GraphicsApplication {
 			let changes_only = application
 				.get_parameter("debug.streams.changes-only")
 				.is_some_and(|parameter| parameter.as_bool_simple());
-			let output = crate::inspector::StreamOutput::open(destination, changes_only, start_time, services.retained_streams)
+			let output = crate::inspector::StreamOutput::open(destination, changes_only, start_time, retained_streams)
 				.unwrap_or_else(|error| {
 					panic!(
 						"Data stream destination could not be opened. The most likely cause is that the `debug.streams` path '{}' names a directory that does not exist: {error}",
@@ -467,38 +502,36 @@ impl GraphicsApplication {
 
 		let streams = crate::inspector::DebugDataStreams::new(&world_messages, streams);
 
-		let render_image_factory = application.messages().factory();
-		let render_image_factory_listener = render_image_factory.listener();
-		let render_images_ready = application.messages().channel();
-		let render_image_extents = application.messages().channel().listener();
-		let render_image_deletes = application.messages().channel().listener();
-		let xr_display_factory = application.messages().factory();
-		let xr_display_factory_listener = xr_display_factory.listener();
-		let xr_cameras = application.messages().channel().listener();
-
 		GraphicsApplication {
 			application,
-			window_events: services.window_events,
+			clock: FrameClock {
+				tick_count: 0,
+				start_time,
+				elapsed: MediaTime::from_std(start_time.elapsed()),
+				last_tick_instant: std::time::Instant::now(),
+				last_present_time: None,
+				present_interval,
+				simulation_step,
+				simulation_pending: MediaTime::ZERO,
+				simulation_elapsed: MediaTime::ZERO,
+				simulation_alpha: 1.0,
+				display_time: MediaTime::ZERO,
+				skipped_frame_pace: skipped_frame_pace(present_interval, None),
+				elapsed_at_last_present: MediaTime::ZERO,
+				render_on_demand,
+				unattended,
+				next_frame_at: std::time::Instant::now(),
+				rendering_active: true,
+				waker,
+				platform_waker_set: false,
+				requested_tick: None,
+			},
+			close: false,
 
-			inspector: services.inspector,
-			_http_inspector: services.http_inspector,
-			screenshot_broker: services.screenshot_broker,
-			inspector_events: services.inspector_events,
+			inspector,
 			configuration,
 
-			window_factory: (services.window_factory, services.window_factory_listener),
-			window_features: services.window_features,
-			window_pointers: services.window_pointers,
-			window_accessibility: services.window_accessibility,
-			device_outputs: services.device_outputs,
-			window_cameras: services.window_cameras,
-			window_closes: services.window_closes,
-			render_image_factory: (render_image_factory, render_image_factory_listener),
-			render_images_ready,
-			render_image_extents,
-			render_image_deletes,
-			xr_display_factory: (xr_display_factory, xr_display_factory_listener),
-			xr_cameras,
+			targets,
 			xr_display: None,
 			xr_devices: smallvec::SmallVec::new(),
 			polled_xr_events: Vec::new(),
@@ -508,20 +541,13 @@ impl GraphicsApplication {
 			text_scale: 1.0,
 			accessibility: (crate::accessibility::Choices::default(), accessibility),
 			system_preferences: ghi::platform::window::Preferences::default(),
-			input_layers: Vec::new(),
 
-			generator_factory: services.generator_factory,
+			generator_factory,
 			audio_router: None,
 
-			scenes: vec![services.world],
+			scenes: vec![world],
 
-			input: services.input,
-			actions: services.actions,
-			gamepad_system: input::devices::gamepad::GamepadSystem::new(),
-			output_state: input::devices::outputs::DeviceOutputs::default(),
-			gamepad_device_class_handle: None,
-			keyboard_device_class_handle: None,
-			gamepad_analog: (GamepadAnalog::DEFAULT, gamepad_analog),
+			input,
 			resource_manager,
 			renderer,
 			ui_materials: None,
@@ -530,29 +556,6 @@ impl GraphicsApplication {
 
 			threads,
 			alley: Some(alley),
-
-			close: false,
-
-			tick_count: 0,
-			start_time,
-			elapsed: MediaTime::from_std(start_time.elapsed()),
-			last_tick_instant: std::time::Instant::now(),
-			last_present_time: None,
-			present_interval,
-			simulation_step,
-			simulation_pending: MediaTime::ZERO,
-			simulation_elapsed: MediaTime::ZERO,
-			simulation_alpha: 1.0,
-			display_time: MediaTime::ZERO,
-			skipped_frame_pace: skipped_frame_pace(present_interval, None),
-			elapsed_at_last_present: MediaTime::ZERO,
-			render_on_demand,
-			unattended,
-			next_frame_at: std::time::Instant::now(),
-			rendering_active: true,
-			waker: services.waker,
-			platform_waker_set: false,
-			requested_tick: None,
 
 			metrics_out,
 			streams,
@@ -580,42 +583,12 @@ impl GraphicsApplication {
 
 	/// Returns the frame's blend factor (`0..=1`) between the two most recent simulation steps; match this for UI tracking [`crate::rendering::ShownTransforms`].
 	pub fn simulation_alpha(&self) -> f32 {
-		self.simulation_alpha
+		self.clock.simulation_alpha
 	}
 
 	/// Returns the configuration exchange used to inspect startup update results.
 	pub fn configuration(&self) -> &Configuration {
 		&self.configuration
-	}
-
-	/// Advances the clock using display present timestamps when available (falling back to wall time without double-counting).
-	/// Caps deltas at one pace after idle waits and [`STALL_FRAMES`] paces after stalls so simulation does not jump.
-	fn sample_frame_time(&mut self, present_time: Option<std::time::Instant>, waited: bool) -> Time {
-		// Unattended runs step by a fixed period regardless of wall time for deterministic replays.
-		if let Some(period) = self.unattended {
-			let delta = MediaTime::from_std(period);
-			self.elapsed += delta;
-			return Time::new(self.elapsed, delta);
-		}
-		let now = std::time::Instant::now();
-		// Ignore stale present timestamps from before an idle/hidden stretch so we don't fold that gap into the next delta.
-		let present_time =
-			present_time.filter(|present_time| *present_time + self.skipped_frame_pace >= self.last_tick_instant);
-		let interval = match (present_time, self.last_present_time) {
-			(Some(current), Some(previous)) if current > previous => {
-				let target = self.elapsed_at_last_present + MediaTime::from_std(current - previous);
-				target.max(self.elapsed) - self.elapsed
-			}
-			_ => MediaTime::from_std(now - self.last_tick_instant),
-		};
-		let (delta, advance) = frame_delta(interval, MediaTime::from_std(self.skipped_frame_pace), waited);
-		self.last_tick_instant = now;
-		self.elapsed += advance;
-		if present_time.is_some() && present_time != self.last_present_time {
-			self.last_present_time = present_time;
-			self.elapsed_at_last_present = self.elapsed;
-		}
-		Time::new(self.elapsed, delta)
 	}
 
 	/// Closes `window`; closing the main window quits the application on the next tick.
@@ -662,9 +635,9 @@ impl GraphicsApplication {
 		redraw |= *scale != before;
 		let (choices, port) = &mut self.accessibility;
 		port.drain(choices, crate::accessibility::SETTINGS);
-		let (analog, port) = &mut self.gamepad_analog;
+		let (analog, port) = &mut self.input.gamepad_analog;
 		port.drain(analog, GAMEPAD_SETTINGS);
-		if let Some(gamepad) = self.gamepad_device_class_handle {
+		if let Some(gamepad) = self.input.gamepad_class {
 			// Defaults that change nothing are left out, so stick values skip them.
 			let GamepadAnalog {
 				stick_dead_zone,
@@ -673,10 +646,11 @@ impl GraphicsApplication {
 				actuation,
 			} = *analog;
 			let set = |dead_zone| (dead_zone != input::DeadZone::OFF).then_some(dead_zone);
-			self.input.set_vector_dead_zone(gamepad, set(stick_dead_zone));
-			self.input.set_float_dead_zone(gamepad, set(trigger_dead_zone));
-			self.input.set_response_curve(gamepad, (curve != 1.0).then_some(curve));
+			self.input.collector.set_vector_dead_zone(gamepad, set(stick_dead_zone));
+			self.input.collector.set_float_dead_zone(gamepad, set(trigger_dead_zone));
+			self.input.collector.set_response_curve(gamepad, (curve != 1.0).then_some(curve));
 			self.input
+				.collector
 				.set_actuation(gamepad, (actuation != input::Actuation::DEFAULT).then_some(actuation));
 		}
 		// The events are taken out of the renderer first, since a closed window is removed from it while they're read.
@@ -691,8 +665,8 @@ impl GraphicsApplication {
 				ghi::platform::window::Event::Accessibility { .. } => {}
 				ghi::platform::window::Event::App(ghi::platform::window::AppEvents::Preferences(preferences)) => {
 					self.system_preferences = *preferences;
-					if let Some(keyboard) = self.keyboard_device_class_handle {
-						self.input.set_repeat(keyboard, keyboard_repeat(preferences));
+					if let Some(keyboard) = self.input.keyboard_class {
+						self.input.collector.set_repeat(keyboard, keyboard_repeat(preferences));
 					}
 				}
 				&ghi::platform::window::Event::Window { window: id, event } => {
@@ -725,12 +699,12 @@ impl GraphicsApplication {
 							| ghi::platform::window::Events::DisplayChanged { .. }
 							| ghi::platform::window::Events::VisibilityChanged(true)
 					);
-					if process_default_window_input(&mut self.input, event, window) {
-						self.actions.cancel_seat(input::SeatHandle::stub());
+					if process_default_window_input(&mut self.input.collector, event, window) {
+						self.input.actions.cancel_seat(input::SeatHandle::stub());
 					}
 				}
 			}
-			self.window_events.send(event);
+			self.targets.window_events.send(event);
 		}
 		self.polled_window_events = events;
 		// Recompute motion/text-scale preferences so UI animation, motion blur, and text sizing stay in sync.
@@ -744,7 +718,7 @@ impl GraphicsApplication {
 			self.renderer.request_redraw();
 		}
 		if display_changed {
-			self.skipped_frame_pace = skipped_frame_pace(self.present_interval, self.renderer.refresh_interval());
+			self.clock.skipped_frame_pace = skipped_frame_pace(self.clock.present_interval, self.renderer.refresh_interval());
 		}
 		close
 	}
@@ -752,7 +726,7 @@ impl GraphicsApplication {
 	/// Pumps window events while waiting for displays to accept a frame (capped at [`STALL_FRAMES`] periods to avoid hanging).
 	fn wait_for_displays(&mut self) -> bool {
 		let _span = debug_span!("GraphicsApplication::wait_for_displays").entered();
-		let deadline = std::time::Instant::now() + self.skipped_frame_pace * STALL_FRAMES as u32;
+		let deadline = std::time::Instant::now() + self.clock.skipped_frame_pace * STALL_FRAMES as u32;
 		let mut close = false;
 		while !close && !self.renderer.displays_ready() && std::time::Instant::now() < deadline {
 			close |= self.process_window_events(ghi::platform::window::Wait::Until(deadline));
@@ -767,33 +741,33 @@ impl GraphicsApplication {
 			return ghi::platform::window::Wait::Immediate;
 		}
 		// Unattended runs pace themselves in the tick, so they never wait for events either.
-		if !self.render_on_demand || self.rendering_active || self.unattended.is_some() {
+		if !self.clock.render_on_demand || self.clock.rendering_active || self.clock.unattended.is_some() {
 			return ghi::platform::window::Wait::Immediate;
 		}
-		if !self.platform_waker_set {
+		if !self.clock.platform_waker_set {
 			let Some(platform_waker) = self.renderer.app_waker() else {
 				// Without a window there is no event queue to wait in.
 				return ghi::platform::window::Wait::Immediate;
 			};
-			self.waker.set_platform_waker(move || platform_waker.wake());
-			self.platform_waker_set = true;
+			self.clock.waker.set_platform_waker(move || platform_waker.wake());
+			self.clock.platform_waker_set = true;
 			// Connecting controllers report nothing through windows, so the event queue also wakes on device changes.
-			if let Some(monitor) = self.gamepad_system.monitor()
+			if let Some(monitor) = self.input.gamepad_system.monitor()
 				&& let Err(error) = self.renderer.wake_on_hid_changes(monitor)
 			{
 				log::warn!("{error}");
 			}
 		}
 
-		let woken = self.waker.begin_wait();
+		let woken = self.clock.waker.begin_wait();
 		let now = std::time::Instant::now();
 		// Gamepads report nothing through the window system, so they are polled once per frame when they need it.
-		let poll_at = self.gamepad_system.needs_polling().then(|| now + self.skipped_frame_pace);
+		let poll_at = self.input.gamepad_system.needs_polling().then(|| now + self.clock.skipped_frame_pace);
 		// A running pulse must end on time even when nothing else wakes the application.
-		let poll_at = poll_at.into_iter().chain(self.output_state.next_deadline()).min();
-		let wait = idle_wait(woken, self.requested_tick.take(), poll_at, now);
+		let poll_at = poll_at.into_iter().chain(self.input.outputs.next_deadline()).min();
+		let wait = idle_wait(woken, self.clock.requested_tick.take(), poll_at, now);
 		if wait == ghi::platform::window::Wait::Immediate {
-			self.waker.end_wait();
+			self.clock.waker.end_wait();
 		}
 		wait
 	}
@@ -803,15 +777,15 @@ impl GraphicsApplication {
 		let _span = debug_span!("GraphicsApplication::process_gamepad_events").entered();
 		let now = std::time::Instant::now();
 
-		let (gamepad_system, xr_devices) = (&self.gamepad_system, &self.xr_devices);
+		let (gamepad_system, xr_devices) = (&self.input.gamepad_system, &self.xr_devices);
 		let takes_outputs = |device| xr_devices.contains(&device) || gamepad_system.takes_outputs(device);
 		// Forget devices that disconnected, so a pulse that ends later never reaches them.
-		self.output_state.retain(takes_outputs);
+		self.input.outputs.retain(takes_outputs);
 
-		while let Some(message) = self.device_outputs.read() {
+		while let Some(message) = self.input.device_outputs.read() {
 			let (output, value, duration) = (message.output(), message.value(), message.duration());
 			match message.target() {
-				input::OutputTarget::Device(device) => self.output_state.set(device, output, value, duration, now),
+				input::OutputTarget::Device(device) => self.input.outputs.set(device, output, value, duration, now),
 				input::OutputTarget::Seat(seat) => {
 					// Every device records under the stub seat until platform seats are wired through.
 					if seat != input::SeatHandle::stub() {
@@ -819,23 +793,23 @@ impl GraphicsApplication {
 					}
 					// The output name's class picks the devices, such as `Gamepad` for `Gamepad.LowFrequencyRumble`.
 					let class = output.split_once('.').map_or(output, |(class, _)| class);
-					let Some(devices) = self.input.devices_by_class_name(class) else {
+					let Some(devices) = self.input.collector.devices_by_class_name(class) else {
 						continue;
 					};
 					for device in devices.filter(|&device| takes_outputs(device)) {
-						self.output_state.set(device, output, value, duration, now);
+						self.input.outputs.set(device, output, value, duration, now);
 					}
 				}
 			}
 		}
 
 		// Only values that changed this tick, including pulses that ended, reach the devices.
-		self.output_state.resolve(now, |device, output, value| {
+		self.input.outputs.resolve(now, |device, output, value| {
 			if self.xr_devices.contains(&device) {
 				let accepted =
 					integrations::xr_output_value(value).is_some_and(|value| self.renderer.set_xr_output(output, value));
 				if !accepted {
-					self.gamepad_system.warn_output_once(
+					self.input.gamepad_system.warn_output_once(
 						device,
 						output,
 						"Ignored an XR output. The most likely cause is that the XR display has no output of that name, or that the value isn't a Float. Set `LeftHand.Vibration` or `RightHand.Vibration` to a Float from 0 to 1",
@@ -843,9 +817,11 @@ impl GraphicsApplication {
 				}
 				return;
 			}
-			self.gamepad_system.set_output(device, output, value);
+			self.input.gamepad_system.set_output(device, output, value);
 		});
-		self.gamepad_system.poll(&mut self.input, self.gamepad_device_class_handle);
+		self.input
+			.gamepad_system
+			.poll(&mut self.input.collector, self.input.gamepad_class);
 	}
 
 	/// Polls XR input/lifecycle events; returns true to close if the XR display closed and no windows remain.
@@ -854,8 +830,8 @@ impl GraphicsApplication {
 		self.renderer.poll_xr(&mut events);
 		let mut close = false;
 		for event in events.drain(..) {
-			if integrations::process_default_xr_input(&mut self.input, event) {
-				self.actions.cancel_seat(input::SeatHandle::stub());
+			if integrations::process_default_xr_input(&mut self.input.collector, event) {
+				self.input.actions.cancel_seat(input::SeatHandle::stub());
 			}
 			if event == ghi::platform::xr::Event::Closed
 				&& let Some(display) = self.xr_display.take()
@@ -871,46 +847,48 @@ impl GraphicsApplication {
 	/// Adopts newly created windows, cameras, lights, fogs, render images, and XR displays before rendering.
 	fn prepare_renderer_state(&mut self) {
 		let _span = debug_span!("GraphicsApplication::prepare_renderer_state").entered();
-		while let Some(message) = self.window_factory.1.read() {
+		while let Some(message) = self.targets.window_factory.1.read() {
 			self.renderer.create_window(message.handle(), message.into_data());
 		}
-		while let Some(change) = self.window_features.read() {
+		while let Some(change) = self.targets.window_features.read() {
 			self.renderer.set_window_features(change.window(), change.features());
 		}
-		while let Some(change) = self.window_pointers.read() {
+		while let Some(change) = self.targets.window_pointers.read() {
 			self.renderer.set_window_pointer(change.window(), change.pointer());
 		}
-		while let Some(change) = self.window_accessibility.read() {
+		while let Some(change) = self.targets.window_accessibility.read() {
 			let (window, update) = change.into_parts();
 			self.renderer.set_window_accessibility(window, update);
 		}
-		while let Some(close) = self.window_closes.read() {
+		while let Some(close) = self.targets.window_closes.read() {
 			self.close_window(close.window());
 		}
-		while let Some(message) = self.render_image_factory.1.read() {
+		while let Some(message) = self.targets.render_image_factory.1.read() {
 			let handle = message.handle();
 			let image = self.renderer.create_render_image(handle, message.into_data());
-			self.render_images_ready.send(rendering::RenderImageReady::new(handle, image));
+			self.targets
+				.render_images_ready
+				.send(rendering::RenderImageReady::new(handle, image));
 		}
-		while let Some(change) = self.render_image_extents.read() {
+		while let Some(change) = self.targets.render_image_extents.read() {
 			self.renderer.set_render_image_extent(change.render_image(), change.extent());
 		}
-		while let Some(delete) = self.render_image_deletes.read() {
+		while let Some(delete) = self.targets.render_image_deletes.read() {
 			self.renderer.remove_render_image(*delete.handle());
 			if self.xr_display == Some(*delete.handle()) {
 				self.renderer.remove_xr_display(*delete.handle());
 				self.xr_display = None;
 			}
 		}
-		while let Some(message) = self.xr_display_factory.1.read() {
+		while let Some(message) = self.targets.xr_display_factory.1.read() {
 			let handle = message.handle();
 			if let Some(controls) = self.renderer.create_xr_display(handle, message.into_data()) {
 				// The display's devices exist from now on, so actions bound to them resolve.
-				self.xr_devices = integrations::register_xr_input(&mut self.input, controls);
+				self.xr_devices = integrations::register_xr_input(&mut self.input.collector, controls);
 				self.xr_display = Some(handle);
 			}
 		}
-		while let Some(change) = self.xr_cameras.read() {
+		while let Some(change) = self.targets.xr_cameras.read() {
 			self.renderer.set_xr_camera(change.display(), change.camera());
 		}
 		for (index, scene) in self.scenes.iter_mut().enumerate() {
@@ -926,7 +904,7 @@ impl GraphicsApplication {
 				self.renderer.create_fog(id, message.into_data());
 			}
 		}
-		while let Some(change) = self.window_cameras.read() {
+		while let Some(change) = self.targets.window_cameras.read() {
 			self.renderer.set_window_camera(change.window(), change.camera());
 		}
 	}
@@ -946,7 +924,7 @@ impl GraphicsApplication {
 			"Alley is not available to render. The most likely cause is that a frame rendered from a lane of a run_lanes execution, which holds the lanes.",
 		);
 		let (frame, results) = self.renderer.prepare(
-			self.display_time,
+			self.clock.display_time,
 			&self.application.frame_allocator,
 			alley,
 			&captures,
@@ -968,13 +946,14 @@ impl GraphicsApplication {
 
 	/// Panics if `simulation-rate` disagrees with presentation cadence under [`Self::tick_with`]; rechecked every tick because display refresh can change.
 	fn assert_tied_simulation_rate(&self) {
-		let Some(step) = self.simulation_step else {
+		let Some(step) = self.clock.simulation_step else {
 			return;
 		};
 		// Frames arrive at the unattended rate, or otherwise no faster than the slower of the cap and the display.
 		let Some(present_interval) = self
+			.clock
 			.unattended
-			.or_else(|| self.present_interval.max(self.renderer.refresh_interval()))
+			.or_else(|| self.clock.present_interval.max(self.renderer.refresh_interval()))
 		else {
 			return;
 		};
@@ -988,23 +967,23 @@ impl GraphicsApplication {
 
 	/// Runs the whole fixed steps this frame owes and schedules the tick the next one is due in.
 	fn run_simulation_steps<S: FnMut(&mut Self, Time)>(&mut self, delta: MediaTime, simulate: &mut S) {
-		let step = self.simulation_step.unwrap_or(DEFAULT_SIMULATION_STEP);
-		self.simulation_pending += delta;
-		let (steps, remainder) = simulation_steps(self.simulation_pending, step, MAX_SIMULATION_STEPS_PER_FRAME);
-		self.simulation_pending = remainder;
+		let step = self.clock.simulation_step.unwrap_or(DEFAULT_SIMULATION_STEP);
+		self.clock.simulation_pending += delta;
+		let (steps, remainder) = simulation_steps(self.clock.simulation_pending, step, MAX_SIMULATION_STEPS_PER_FRAME);
+		self.clock.simulation_pending = remainder;
 		for _ in 0..steps {
 			let _span = debug_span!("GraphicsApplication::simulation_step").entered();
-			self.simulation_elapsed += step;
-			let time = Time::new(self.simulation_elapsed, step);
+			self.clock.simulation_elapsed += step;
+			let time = Time::new(self.clock.simulation_elapsed, step);
 			simulate(self, time);
 			// The step's state is complete once the callback has stepped its systems.
 			self.renderer.step(time);
 		}
 		// Display one step behind so frames interpolate smoothly between the two latest simulation steps.
-		self.simulation_alpha = self.simulation_pending.as_seconds_f32() / step.as_seconds_f32();
-		self.display_time = self.simulation_elapsed - step + self.simulation_pending;
+		self.clock.simulation_alpha = self.clock.simulation_pending.as_seconds_f32() / step.as_seconds_f32();
+		self.clock.display_time = self.clock.simulation_elapsed - step + self.clock.simulation_pending;
 		// Wake idle on-demand loops in time for the next fixed simulation step.
-		self.schedule_tick(Some(std::time::Instant::now() + (step - self.simulation_pending).to_std()));
+		self.schedule_tick(Some(std::time::Instant::now() + (step - self.clock.simulation_pending).to_std()));
 	}
 
 	/// Runs one tick simulating once per frame; panics if `simulation-rate` disagrees with presentation rate (use [`Self::tick_stepped_with`] instead).
@@ -1014,8 +993,8 @@ impl GraphicsApplication {
 			let result = debug_span!("GraphicsApplication::user_tick").in_scope(|| f(application, time));
 			// The step's state is complete once the callback has stepped its systems.
 			application.renderer.step(time);
-			application.simulation_alpha = 1.0;
-			application.display_time = time.elapsed();
+			application.clock.simulation_alpha = 1.0;
+			application.clock.display_time = time.elapsed();
 			result
 		})
 	}
@@ -1056,10 +1035,10 @@ impl GraphicsApplication {
 		self.application.metrics().end_tick(clock);
 		// Raised after the row exists, so a woken request reads this tick and the configuration states it settled.
 		if self.close {
-			self.inspector_events.close();
+			self.inspector.events.close();
 			self.write_metrics_out();
 		} else {
-			self.inspector_events.notify();
+			self.inspector.events.notify();
 		}
 		result
 	}
@@ -1088,26 +1067,26 @@ impl GraphicsApplication {
 		let waited = wait != ghi::platform::window::Wait::Immediate;
 		let mut close = self.process_window_events(wait);
 		if waited {
-			self.waker.end_wait();
+			self.clock.waker.end_wait();
 		}
 		close |= matches!(self.application.next_event(), Some(Events::Close));
 
 		// Hoist swapchain acquisition only when actively rendering (acquired images must be presented; new windows adopt after `run`).
-		let present_time = if self.rendering_active {
+		let present_time = if self.clock.rendering_active {
 			close |= self.wait_for_displays();
 			self.renderer.acquire_swapchain_images(|_| false)
 		} else {
 			None
 		};
-		if let Some(period) = self.unattended {
+		if let Some(period) = self.clock.unattended {
 			// Unattended runs render every window and nothing waits on a display, so the loop holds their rate here.
-			std::thread::sleep(self.next_frame_at.saturating_duration_since(std::time::Instant::now()));
-			self.next_frame_at = next_frame_deadline(self.next_frame_at, period, std::time::Instant::now());
-		} else if self.tick_count > 0 && !waited && !self.renderer.presents_this_frame() {
+			std::thread::sleep(self.clock.next_frame_at.saturating_duration_since(std::time::Instant::now()));
+			self.clock.next_frame_at = next_frame_deadline(self.clock.next_frame_at, period, std::time::Instant::now());
+		} else if self.clock.tick_count > 0 && !waited && !self.renderer.presents_this_frame() {
 			// Skip sleeping on tick 0; sleep on later non-presenting, non-waiting ticks to avoid spinning a core.
-			std::thread::sleep(self.skipped_frame_pace);
+			std::thread::sleep(self.clock.skipped_frame_pace);
 		}
-		let time = self.sample_frame_time(present_time, waited);
+		let time = self.clock.sample_frame_time(present_time, waited);
 
 		// Acquisition sampled the XR display's input for the frame it began, so it's recorded with the gamepads'.
 		close |= self.process_xr_events();
@@ -1116,11 +1095,11 @@ impl GraphicsApplication {
 		// Input layers pull first; the world sink pulls last without capturing.
 		debug_span!("GraphicsApplication::update_input").in_scope(|| {
 			// Held actions repeat against the frame's time, the same for every sink.
-			self.input.set_time(time.elapsed().to_std());
-			for layer in &mut self.input_layers {
-				layer(&mut self.input);
+			self.input.collector.set_time(time.elapsed().to_std());
+			for layer in &mut self.input.layers {
+				layer(&mut self.input.collector);
 			}
-			self.actions.pull(&mut self.input, |_| input::Capture::Passed)
+			self.input.actions.pull(&mut self.input.collector, |_| input::Capture::Passed)
 		});
 
 		// Levels the inspector's transports asked for spawn here, on this thread before the tick's code, so no system sees
@@ -1128,7 +1107,7 @@ impl GraphicsApplication {
 		let alley = self.alley.as_mut().expect(
 			"Alley is not available to spawn requested levels. The most likely cause is that a tick ran from a lane of a run_lanes execution, which holds the lanes.",
 		);
-		self.inspector.spawn_requested_levels(alley);
+		self.inspector.inspector.spawn_requested_levels(alley);
 
 		self.streams.update();
 		let result = run(self, time);
@@ -1137,11 +1116,11 @@ impl GraphicsApplication {
 		// Drain transforms every tick so publishers never block even when rendering is idle.
 		self.renderer.update();
 		self.prepare_renderer_state();
-		let screenshot_requests = self.screenshot_broker.drain();
+		let screenshot_requests = self.inspector.screenshots.drain();
 		// Ask the renderer even when rendering anyway so passes adopt this tick's inputs before deciding next tick.
 		let changed = self.renderer.needs_frame() || !screenshot_requests.is_empty();
-		self.rendering_active = changed || !self.render_on_demand || self.unattended.is_some();
-		let frame = (self.rendering_active || self.renderer.presents_this_frame())
+		self.clock.rendering_active = changed || !self.clock.render_on_demand || self.clock.unattended.is_some();
+		let frame = (self.clock.rendering_active || self.renderer.presents_this_frame())
 			.then(|| self.render_frame(screenshot_requests, time));
 		// Step audio after transforms are adopted so playbacks match shown positions.
 		if let Some(router) = &mut self.audio_router {
@@ -1151,17 +1130,17 @@ impl GraphicsApplication {
 		let presented = frame.is_some_and(|frame| self.renderer.frame_acquired(frame));
 
 		let clock = TickClock {
-			tick: self.tick_count,
+			tick: self.clock.tick_count,
 			frame,
-			time: self.start_time.elapsed(),
+			time: self.clock.start_time.elapsed(),
 			delta: time.delta().to_std(),
 			presented,
 		};
-		self.tick_count += 1;
-		self.streams.set_tick(self.tick_count);
+		self.clock.tick_count += 1;
+		self.streams.set_tick(self.clock.tick_count);
 
 		if let Some(kill_after) = self.kill_after
-			&& self.tick_count >= kill_after
+			&& self.clock.tick_count >= kill_after
 		{
 			close = true;
 		}
@@ -1209,12 +1188,12 @@ impl GraphicsApplication {
 
 	/// Returns a cross-thread waker to wake an idle `render-on-demand` loop when non-window state changes.
 	pub fn waker(&self) -> LoopWaker {
-		self.waker.clone()
+		self.clock.waker.clone()
 	}
 
 	/// Requests a tick at `at` (earliest request wins per tick) so idle `render-on-demand` loops wake for timers/UI.
 	pub fn schedule_tick(&mut self, at: Option<std::time::Instant>) {
-		self.requested_tick = self.requested_tick.into_iter().chain(at).min();
+		self.clock.requested_tick = self.clock.requested_tick.into_iter().chain(at).min();
 	}
 
 	/// Borrows the persistent worker alley for systems and frame work; panics if called inside [`Self::run_lanes`].
@@ -1226,17 +1205,17 @@ impl GraphicsApplication {
 
 	/// Returns the input collector owning registered devices; declared [`Action`] events publish on the world channel.
 	pub fn input(&self) -> &input::InputCollector {
-		&self.input
+		&self.input.collector
 	}
 
 	/// Returns mutable access to the input collector and world action sink for rebinding or adding custom sinks.
 	pub fn actions_mut(&mut self) -> (&mut input::InputCollector, &mut input::InputSink) {
-		(&mut self.input, &mut self.actions)
+		(&mut self.input.collector, &mut self.input.actions)
 	}
 
 	/// Adds an input layer run before the world sink each tick (in registration order) so overlays/tools can capture input first.
 	pub fn add_input_layer(&mut self, layer: impl FnMut(&mut input::InputCollector) + 'static) {
-		self.input_layers.push(Box::new(layer));
+		self.input.layers.push(Box::new(layer));
 	}
 
 	/// Returns the renderer used by setup functions and advanced render integrations.
@@ -1316,17 +1295,17 @@ impl GraphicsApplication {
 
 	/// Returns the factory used to request new windows.
 	pub fn window_factory(&self) -> &Factory<Window> {
-		&self.window_factory.0
+		&self.targets.window_factory.0
 	}
 
 	/// Factory for offscreen [`rendering::RenderImage`] targets; listen for [`rendering::RenderImageReady`] on [`Self::messages`].
 	pub fn render_image_factory(&self) -> &Factory<rendering::RenderImage> {
-		&self.render_image_factory.0
+		&self.targets.render_image_factory.0
 	}
 
 	/// Factory for the [`rendering::XrDisplay`] (requires `render.ghi.features.xr`); registers `Headset`/`LeftHand`/`RightHand` devices.
 	pub fn xr_display_factory(&self) -> &Factory<rendering::XrDisplay> {
-		&self.xr_display_factory.0
+		&self.targets.xr_display_factory.0
 	}
 
 	/// Application-level message scope for custom routes and [`ghi::platform::window::Event`] (subscribe before creating windows).
@@ -1413,7 +1392,7 @@ impl GraphicsApplication {
 
 	/// Shared inspector handle for in-process tools (e.g. editors) to query entities and post messages.
 	pub fn inspector(&self) -> &EntityHandle<DefaultInspector> {
-		&self.inspector
+		&self.inspector.inspector
 	}
 
 	/// Returns the audio generator factory used by default audio setup.
@@ -1771,7 +1750,7 @@ use crate::{
 use crate::{core::execution::thread::Events, simulation::time::Time};
 impl Creator<Window> for GraphicsApplication {
 	fn publish(&self, handle: crate::core::handle::Handle, window: Window) {
-		self.window_factory.0.derive(handle, window);
+		self.targets.window_factory.0.derive(handle, window);
 	}
 }
 

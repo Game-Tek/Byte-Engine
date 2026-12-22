@@ -319,11 +319,14 @@ pub(crate) struct CortaoTables {
 }
 
 impl CortaoTables {
-	/// Builds both tables and uploads them through `queue`. Next, pass them to [`CortaoPass::new`] for each sink.
-	pub(crate) fn new(context: &mut ghi::implementation::Context, queue: ghi::QueueHandle) -> Self {
+	/// Builds both tables and queues their uploads onto `pending`. Next, pass them to [`CortaoPass::new`] for each sink.
+	pub(crate) fn new(
+		context: &mut ghi::implementation::Context,
+		pending: &mut crate::rendering::render_pass::PendingCommands,
+	) -> Self {
 		let occluders = create_lookup_texture(
 			context,
-			queue,
+			pending,
 			ghi::resources::image::Builder::new(ghi::Formats::U16, ghi::Uses::Image)
 				.name("CORTAO Occluder Table")
 				.extent(Extent::new(
@@ -335,7 +338,7 @@ impl CortaoTables {
 		);
 		let bent_normals = create_lookup_texture(
 			context,
-			queue,
+			pending,
 			ghi::resources::image::Builder::new(ghi::Formats::RG8SNORM, ghi::Uses::Image)
 				.name("CORTAO Bent Normal Table")
 				.extent(Extent::square(BENT_NORMAL_SIDE as u32)),

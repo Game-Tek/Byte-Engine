@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use crate::{
 	processing::processors::{
 		image::{ImageProcessorSettings, ImageSource, Semantic, gamma_from_semantic},
-		impostor::{IMPOSTOR_FRAGMENT, ImpostorLayer, ImpostorProjection, ImpostorSettings},
+		impostor::{IMPOSTOR_FRAGMENT, ImpostorLayer, ImpostorSettings},
 		mesh::{LightmapUvSettings, LightmapUvSource, MeshLodSettings, MeshPrecision, MeshSettings},
 	},
 	resources::geometry::mesh::MAX_PRIMITIVE_LODS,
@@ -111,7 +111,7 @@ impl Default for MeshLodsManifest {
 #[serde(default, deny_unknown_fields)]
 struct LightmapUvsManifest {
 	enabled: bool,
-	source: LightmapUvSourceManifest,
+	source: LightmapUvSource,
 	resolution: u32,
 }
 
@@ -119,18 +119,10 @@ impl Default for LightmapUvsManifest {
 	fn default() -> Self {
 		Self {
 			enabled: true,
-			source: LightmapUvSourceManifest::Generated,
+			source: LightmapUvSource::Generated,
 			resolution: LightmapUvSettings::default().resolution,
 		}
 	}
-}
-
-/// The `LightmapUvSourceManifest` enum is the `lightmap_uvs.source` value of a BEAD manifest.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum LightmapUvSourceManifest {
-	Generated,
-	Texture,
 }
 
 /// Reads the mesh settings an FBX or glTF BEAD manifest gives its meshes, or the defaults when it gives none.
@@ -150,10 +142,7 @@ pub(crate) fn mesh_settings(spec: Option<&BEADType>, lightmap_uvs: bool) -> Resu
 	Ok(MeshSettings {
 		lods,
 		lightmap_uvs: (lightmap_uvs && manifest.enabled).then_some(LightmapUvSettings {
-			source: match manifest.source {
-				LightmapUvSourceManifest::Generated => LightmapUvSource::Generated,
-				LightmapUvSourceManifest::Texture => LightmapUvSource::Texture,
-			},
+			source: manifest.source,
 			resolution: manifest.resolution,
 		}),
 		precision: mesh_precision(spec)?,
@@ -176,58 +165,13 @@ pub(crate) fn mesh_precision(spec: Option<&BEADType>) -> Result<MeshPrecision, S
 	Ok(precision)
 }
 
-/// The `ImpostorManifest` struct is the `impostor` object of a model's BEAD manifest, before it is checked.
-#[derive(serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct ImpostorManifest {
-	projection: ImpostorProjectionManifest,
-	frames: u32,
-	resolution: u32,
-	alpha_cutoff: f32,
-	switch_size: f32,
-	material: String,
-}
-
-impl Default for ImpostorManifest {
-	fn default() -> Self {
-		let defaults = ImpostorSettings::default();
-		Self {
-			projection: ImpostorProjectionManifest::HemiOctahedral,
-			frames: defaults.frames,
-			resolution: defaults.resolution,
-			alpha_cutoff: defaults.alpha_cutoff,
-			switch_size: defaults.switch_size,
-			material: defaults.material,
-		}
-	}
-}
-
-/// The `ImpostorProjectionManifest` enum is the `impostor.projection` value of a BEAD manifest.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ImpostorProjectionManifest {
-	HemiOctahedral,
-	Octahedral,
-}
-
 /// Reads the impostor an FBX or glTF BEAD manifest asks for, or `None` when it has no `impostor` object.
 pub(crate) fn impostor_settings(spec: Option<&BEADType>) -> Result<Option<ImpostorSettings>, String> {
 	let Some(value) = spec.and_then(|spec| spec.get("impostor")) else {
 		return Ok(None);
 	};
-	let manifest = <ImpostorManifest as serde::Deserialize>::deserialize(value)
+	let settings = <ImpostorSettings as serde::Deserialize>::deserialize(value)
 		.map_err(|error| format!("`impostor` is invalid: {error}"))?;
-	let settings = ImpostorSettings {
-		projection: match manifest.projection {
-			ImpostorProjectionManifest::HemiOctahedral => ImpostorProjection::HemiOctahedral,
-			ImpostorProjectionManifest::Octahedral => ImpostorProjection::Octahedral,
-		},
-		frames: manifest.frames,
-		resolution: manifest.resolution,
-		alpha_cutoff: manifest.alpha_cutoff,
-		switch_size: manifest.switch_size,
-		material: manifest.material,
-	};
 	match settings.invalid_reason() {
 		Some(reason) => Err(reason.to_string()),
 		None => Ok(Some(settings)),

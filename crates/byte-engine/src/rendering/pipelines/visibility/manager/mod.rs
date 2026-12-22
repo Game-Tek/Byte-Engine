@@ -47,8 +47,8 @@ use super::layout::{
 };
 use super::lightmaps::Lightmaps;
 use super::loader::{
-	FailedSlot, MaterialDisplacement, MaterialEvaluator, ResidentEnvironment, ResidentMaterial, ResidentTexture, TextureArray,
-	VisibilityLoaderClient, VisibilityLoaderEvent,
+	AssembledShaderKind, CompiledAssembledShader, FailedSlot, MaterialDisplacement, MaterialEvaluator, ResidentEnvironment,
+	ResidentMaterial, ResidentTexture, TextureArray, VisibilityLoaderClient, VisibilityLoaderEvent,
 };
 use super::materials::features::{
 	CONTACT_SHADOWS_ENABLED_PARAMETER, DECALS_ENABLED_PARAMETER, DIRECTIONAL_LIGHTS_MAX_PARAMETER, MaterialEvaluationMode,
@@ -96,7 +96,7 @@ use crate::rendering::fields::{FieldKind, Fields};
 use crate::rendering::lighting::csm::{self, CascadeFitting, CascadeSplits};
 use crate::rendering::lighting::lights::{ConeLight, DirectionalLight, Lights, LocalEmission, PointLight};
 use crate::rendering::pipelines::pipeline_manager::PipelineManager;
-use crate::rendering::render_pass::{RenderPassBuilder, RenderPassReturn, allocate_render_command};
+use crate::rendering::render_pass::{PendingCommands, RenderPassBuilder, RenderPassReturn, allocate_render_command};
 use crate::rendering::scene::renderable::mesh::MeshKey;
 use crate::rendering::shaders::lookup_textures::{blue_noise_slice, create_blue_noise_texture, create_lookup_texture};
 use crate::rendering::shaders::set_layout::SetLayouts;
@@ -195,13 +195,17 @@ impl VisibilityPipelineSettings {
 				.get_parameter(name)
 				.map(|parameter| parameter.parse().unwrap_or_else(|error| panic!("{error}")))
 		}
+		fn set<T: std::str::FromStr>(parameters: &impl Parameters, name: &str, target: &mut T)
+		where
+			T::Err: std::fmt::Display,
+		{
+			if let Some(value) = parse(parameters, name) {
+				*target = value;
+			}
+		}
 		let mut settings = Self::default();
-		if let Some(mebibytes) = parse(&parameters, SHADOW_MAP_BUDGET_PARAMETER) {
-			settings.shadow_map_budget_mib = mebibytes;
-		}
-		if let Some(texels) = parse(&parameters, SHADOW_UPDATE_TEXELS_PARAMETER) {
-			settings.shadow_update_texels = texels;
-		}
+		set(&parameters, SHADOW_MAP_BUDGET_PARAMETER, &mut settings.shadow_map_budget_mib);
+		set(&parameters, SHADOW_UPDATE_TEXELS_PARAMETER, &mut settings.shadow_update_texels);
 		// Geometry capacity: each parameter overrides one scene-wide geometry buffer's element count.
 		let geometry_capacity = &mut settings.geometry_capacity;
 		for (stream, capacity) in [
@@ -212,9 +216,11 @@ impl VisibilityPipelineSettings {
 			("level", &mut geometry_capacity.levels),
 			("skinning-vertex", &mut geometry_capacity.skinning_vertices),
 		] {
-			if let Some(value) = parse(&parameters, &format!("{GEOMETRY_CAPACITY_PARAMETER_PREFIX}{stream}-capacity")) {
-				*capacity = value;
-			}
+			set(
+				&parameters,
+				&format!("{GEOMETRY_CAPACITY_PARAMETER_PREFIX}{stream}-capacity"),
+				capacity,
+			);
 		}
 		if let Some(value) = parse(
 			&parameters,
@@ -225,17 +231,13 @@ impl VisibilityPipelineSettings {
 			// Scale default deformed prefix to 1/4 of raised `vertex-capacity` so skinned/displaced scenes still fit.
 			geometry_capacity.deformed_vertices = geometry_capacity.deformed_vertices.max(geometry_capacity.vertices / 4);
 		}
-		if let Some(kept) = parse(&parameters, MESHLET_VERTICES_PARAMETER) {
-			geometry_capacity.meshlet_vertices = kept;
-		}
+		set(&parameters, MESHLET_VERTICES_PARAMETER, &mut geometry_capacity.meshlet_vertices);
 		let instance_capacity = &mut settings.instance_capacity;
 		for (table, capacity) in [
 			("capacity", &mut instance_capacity.instances),
 			("meshlet-group-capacity", &mut instance_capacity.meshlet_groups),
 		] {
-			if let Some(value) = parse(&parameters, &format!("{INSTANCE_CAPACITY_PARAMETER_PREFIX}{table}")) {
-				*capacity = value;
-			}
+			set(&parameters, &format!("{INSTANCE_CAPACITY_PARAMETER_PREFIX}{table}"), capacity);
 		}
 		settings.instance_rebuild_lanes = parse(&parameters, INSTANCE_REBUILD_LANES_PARAMETER);
 		// Directional shadow coverage: each parameter overrides one part of the default splits.
@@ -245,15 +247,17 @@ impl VisibilityPipelineSettings {
 			parse(&parameters, DIRECTIONAL_SHADOW_SPLIT_BLEND_PARAMETER).unwrap_or(default_splits.logarithmic_share()),
 		)
 		.unwrap_or_else(|reason| panic!("{reason}"));
-		if let Some(fitting) = parse(&parameters, DIRECTIONAL_SHADOW_FITTING_PARAMETER) {
-			settings.cascade_fitting = fitting;
-		}
-		if let Some(resolution) = parse(&parameters, DIRECTIONAL_SHADOW_RESOLUTION_PARAMETER) {
-			settings.directional_shadow_map_resolution = resolution;
-		}
-		if let Some(technique) = parse(&parameters, DIRECTIONAL_SHADOW_TECHNIQUE_PARAMETER) {
-			settings.directional_shadow_technique = technique;
-		}
+		set(&parameters, DIRECTIONAL_SHADOW_FITTING_PARAMETER, &mut settings.cascade_fitting);
+		set(
+			&parameters,
+			DIRECTIONAL_SHADOW_RESOLUTION_PARAMETER,
+			&mut settings.directional_shadow_map_resolution,
+		);
+		set(
+			&parameters,
+			DIRECTIONAL_SHADOW_TECHNIQUE_PARAMETER,
+			&mut settings.directional_shadow_technique,
+		);
 		// Virtual shadow map sizing: each parameter overrides one part of the defaults.
 		let virtual_defaults = settings.virtual_shadows;
 		settings.virtual_shadows = VirtualShadowSettings::new(
@@ -262,21 +266,39 @@ impl VisibilityPipelineSettings {
 			parse(&parameters, VIRTUAL_SHADOW_POOL_PAGES_PARAMETER).unwrap_or(virtual_defaults.pool_pages()),
 		)
 		.unwrap_or_else(|reason| panic!("{reason}"));
-		if let Some(capacity) = parse(&parameters, SURFEL_CAPACITY_PARAMETER) {
-			settings.surfel_capacity = capacity;
-		}
-		if let Some(rays) = parse(&parameters, SURFEL_RAY_BUDGET_PARAMETER) {
-			settings.surfel_ray_budget = rays;
-		}
-		if let Some(rays) = parse(&parameters, PROBE_RAY_BUDGET_PARAMETER) {
-			settings.probe_ray_budget = rays;
-		}
-		if let Some(spacing) = parse(&parameters, PROBE_SPACING_PARAMETER) {
-			settings.probe_spacing = spacing;
-		}
+		set(&parameters, SURFEL_CAPACITY_PARAMETER, &mut settings.surfel_capacity);
+		set(&parameters, SURFEL_RAY_BUDGET_PARAMETER, &mut settings.surfel_ray_budget);
+		set(&parameters, PROBE_RAY_BUDGET_PARAMETER, &mut settings.probe_ray_budget);
+		set(&parameters, PROBE_SPACING_PARAMETER, &mut settings.probe_spacing);
 		settings.features = VisibilityFeatures::from_parameters(parameters);
 		settings.validate().unwrap_or_else(|reason| panic!("{reason}"));
 		settings
+	}
+
+	/// Clamps geometry, instance, shadow, and GI capacities for a small preview scene (such as the editor's resource
+	/// preview stage) while preserving every shader-baked feature flag.
+	pub(crate) fn for_preview(mut self) -> Self {
+		self.geometry_capacity = GeometryCapacity {
+			vertices: self.geometry_capacity.vertices.min(65536),
+			deformed_vertices: self.geometry_capacity.deformed_vertices.min(16384),
+			vertex_indices: self.geometry_capacity.vertex_indices.min(65536 * 2),
+			triangles: self.geometry_capacity.triangles.min(65536 * 2),
+			meshlets: self.geometry_capacity.meshlets.min(2048),
+			levels: self.geometry_capacity.levels.min(1024),
+			skinning_vertices: self.geometry_capacity.skinning_vertices.min(16384),
+			meshlet_vertices: self.geometry_capacity.meshlet_vertices,
+		};
+		self.instance_capacity = InstanceCapacity {
+			instances: self.instance_capacity.instances.min(64),
+			meshlet_groups: self.instance_capacity.meshlet_groups.min(4096),
+		};
+		self.shadow_map_budget_mib = self.shadow_map_budget_mib.min(4);
+		self.directional_shadow_map_resolution = self.directional_shadow_map_resolution.min(512);
+		self.surfel_capacity = self.surfel_capacity.min(*SURFEL_CAPACITY_RANGE.start());
+		self.surfel_ray_budget = self.surfel_ray_budget.min(SURFEL_RAY_BUDGET_STEP);
+		self.probe_ray_budget = self.probe_ray_budget.min(*PROBE_RAY_BUDGET_RANGE.start());
+		self.validate().unwrap_or_else(|reason| panic!("{reason}"));
+		self
 	}
 
 	/// Validates cross-field and range invariants, returning an error on the first violation.
@@ -366,25 +388,150 @@ impl VisibilityPipelineSettings {
 
 use self::readiness::ResourceReadiness;
 
-/// Tracks a shared assembled shader (coverage or displacement) so materials wait until their arm is published.
-struct PublishedArms {
-	/// The arm keys of the published shader, in ascending order, once it compiled.
-	keys: Option<Box<[u32]>>,
+/// Runtime-configurable pass settings drained each frame before sink recording.
+pub(crate) struct VisibilityRuntimeSettings {
+	ambient_occlusion: Configured<AmbientOcclusionSettings>,
+	gtao: Configured<GtaoSettings>,
+	cortao: Configured<CortaoSettings>,
+	gi: Configured<GiSettings>,
+	surfel_gi: Configured<SurfelGiSettings>,
+	probe_gi: Configured<ProbeGiSettings>,
+	contact_shadow: Configured<ContactShadowSettings>,
+	reflections: Configured<ReflectionSettings>,
+	shading_rate: Configured<ShadingRateSettings>,
+	lod: Configured<LodSettings>,
+}
+
+impl VisibilityRuntimeSettings {
+	/// Registers all visibility runtime configuration ports through `configure` with defaults matching `settings`.
+	pub(crate) fn new(
+		mut configure: impl FnMut(&str) -> ConfigurationPort,
+		settings: &VisibilityPipelineSettings,
+	) -> Self {
+		Self {
+			ambient_occlusion: Configured::new(
+				configure("render.ambient-occlusion."),
+				AmbientOcclusionSettings::SETTINGS,
+				AmbientOcclusionSettings::new(settings.features()),
+			),
+			gtao: Configured::new(
+				configure("render.gtao."),
+				GtaoSettings::SETTINGS,
+				GtaoSettings::new(settings.features().gtao),
+			),
+			cortao: Configured::new(
+				configure("render.cortao."),
+				CortaoSettings::SETTINGS,
+				CortaoSettings::new(settings.features().cortao),
+			),
+			gi: Configured::new(
+				configure("render.gi."),
+				GiSettings::SETTINGS,
+				GiSettings::new(settings.features()),
+			),
+			surfel_gi: Configured::new(
+				configure("render.surfel-gi."),
+				SurfelGiSettings::SETTINGS,
+				SurfelGiSettings::new(
+					settings.features().surfel_gi,
+					settings.surfel_capacity,
+					settings.surfel_ray_budget,
+				),
+			),
+			probe_gi: Configured::new(
+				configure("render.probe-gi."),
+				ProbeGiSettings::SETTINGS,
+				ProbeGiSettings::new(
+					settings.features().probe_gi,
+					settings.probe_ray_budget,
+					settings.probe_spacing,
+				),
+			),
+			contact_shadow: Configured::new(
+				configure("render.contact-shadows."),
+				ContactShadowSettings::SETTINGS,
+				ContactShadowSettings::default(),
+			),
+			reflections: Configured::new(
+				configure("render.reflections."),
+				ReflectionSettings::SETTINGS,
+				ReflectionSettings::default(),
+			),
+			shading_rate: Configured::new(
+				configure("render.shading-rate."),
+				ShadingRateSettings::SETTINGS,
+				ShadingRateSettings::default(),
+			),
+			lod: Configured::new(configure("render.lod."), LodSettings::SETTINGS, LodSettings::default()),
+		}
+	}
+
+	/// Drains every runtime configuration port, constraining features left out of the baked shaders.
+	fn drain(&mut self, features: VisibilityFeatures) {
+		self.lod.drain();
+		self.ambient_occlusion.drain();
+		self.gtao.drain();
+		self.cortao.drain();
+		self.gi.drain();
+		self.surfel_gi.drain();
+		self.probe_gi.drain();
+		self.reflections.drain();
+		self.shading_rate.drain();
+		// A feature left out of the shaders stays off, whatever the runtime asks for.
+		self.contact_shadow.drain_constrained(|mut settings| {
+			settings.enabled = built_in_or_off(settings.enabled, features.contact_shadows, CONTACT_SHADOWS_ENABLED_PARAMETER);
+			settings
+		});
+	}
+}
+
+/// Tracks one-shot diagnostic warnings while their triggering condition holds.
+#[derive(Default)]
+struct ReportedWarnings {
+	light_limit: bool,
+	shadow_budget: bool,
+	instance_limit: bool,
+	surfel_gi_fallback: bool,
+	sink_cameras: bool,
+	decal_overflow: bool,
+	decals_left_out: bool,
+}
+
+/// Tracks a shared assembled shader (coverage, displacement, or uber) so materials wait until their arm is published.
+struct PublishedArms<T = ()> {
+	/// The sorted arm keys and payload of the published shader once it compiled.
+	published: Option<(Box<[u32]>, T)>,
 	/// Prevents duplicate rebakes while the shader is already loading or baking.
 	loading: bool,
 }
 
-impl PublishedArms {
+impl<T> PublishedArms<T> {
 	/// A shader that is loading and holds no arm yet.
 	const LOADING: Self = Self {
-		keys: None,
+		published: None,
 		loading: true,
 	};
 
-	/// Publishes the newly compiled shader, which holds the arms of `keys`.
-	fn publish(&mut self, keys: Box<[u32]>) {
-		self.keys = Some(keys);
+	/// A shader that is not loading and holds no arm.
+	const IDLE: Self = Self {
+		published: None,
+		loading: false,
+	};
+
+	/// Creates a tracker in the initial `loading` state with no published arms.
+	const fn new(loading: bool) -> Self {
+		if loading { Self::LOADING } else { Self::IDLE }
+	}
+
+	/// Publishes the newly compiled shader, which holds the sorted arms of `keys` and `payload`.
+	fn publish(&mut self, keys: Box<[u32]>, payload: T) {
+		self.published = Some((keys, payload));
 		self.loading = false;
+	}
+
+	/// Returns the published payload, if the shader has compiled.
+	fn payload(&self) -> Option<&T> {
+		self.published.as_ref().map(|(_, payload)| payload)
 	}
 
 	/// Returns whether the shader is loading, or baking again, so a material it lacks waits for it.
@@ -410,7 +557,11 @@ impl PublishedArms {
 
 	/// Returns whether the published shader holds `arm`: always for a material without one.
 	fn holds(&self, arm: Option<u32>) -> bool {
-		arm.is_none_or(|arm| self.keys.as_ref().is_some_and(|keys| keys.binary_search(&arm).is_ok()))
+		arm.is_none_or(|arm| {
+			self.published
+				.as_ref()
+				.is_some_and(|(keys, _)| keys.binary_search(&arm).is_ok())
+		})
 	}
 }
 
@@ -436,10 +587,8 @@ struct LoadedMaterial {
 	scatters: bool,
 }
 
-/// Compiled uber material-evaluation shader for one phase and its sorted arm keys.
-struct UberShader {
-	/// The keys of its arms, in ascending order.
-	keys: Box<[u32]>,
+/// Compiled uber material-evaluation shader pipeline and dispatch name for one phase.
+struct UberShaderPayload {
 	pipeline: ghi::PipelineHandle,
 	/// The name of its dispatch in the material lists, made once so rebuilding the lists does not allocate it.
 	name: Arc<str>,
@@ -458,14 +607,14 @@ impl ResidentEnvironment {
 /// Creates the opaque black environment sampled while no HDR environment is configured or its upload is pending.
 pub(crate) fn create_fallback_environment(
 	context: &mut ghi::implementation::Context,
-	queue: ghi::QueueHandle,
+	pending: &mut PendingCommands,
 	sampler: ghi::SamplerHandle,
 ) -> ResidentEnvironment {
 	// Opaque alpha keeps evaluation on this black map instead of the transparent-texel analytical fallback.
 	const FACE: [u8; 4] = [0, 0, 0, u8::MAX];
 	let image = create_lookup_texture(
 		context,
-		queue,
+		pending,
 		ghi::resources::image::Builder::new(ghi::Formats::RGBA8UNORM, ghi::Uses::Image)
 			.name("Visibility Environment Fallback")
 			.extent(Extent::square(1))
@@ -651,6 +800,7 @@ impl SkinningFrame {
 
 /// The `Deforming` struct is an instance that deforms this frame, kept between choosing it and finishing its record
 /// once the frame's palettes are written.
+#[derive(Clone, Copy)]
 struct Deforming {
 	deferred: Deferred,
 	/// The instance's record before the frame touched it, to tell whether it changed.
@@ -769,7 +919,7 @@ pub struct VisibilityPipelineManager {
 	/// `(layer_path, pipeline_ref)` pairs whose published layouts build [`Self::world`].
 	layout_pipelines: Vec<(&'static str, crate::rendering::PipelineRef)>,
 	/// Builds [`Self::world`] from what [`Self::new`] started. Taken by [`PipelineManager::try_build`].
-	build: Option<Box<dyn FnOnce(&mut ghi::implementation::Context, SetLayouts) -> VisibilityWorld>>,
+	build: Option<Box<dyn FnOnce(&mut ghi::implementation::Context, &mut PendingCommands, SetLayouts) -> VisibilityWorld>>,
 	/// Sinks created before [`Self::world`] was built; promoted in [`PipelineManager::try_build`].
 	pending_sinks: Vec<PendingSink>,
 	world: Option<VisibilityWorld>,
@@ -869,9 +1019,7 @@ struct VisibilityWorld {
 	/// Adopted materials indexed by material table slot.
 	loaded_materials: Vec<Option<LoadedMaterial>>,
 	/// Compiled uber shaders in [`UberVariant::ALL`] order (uber evaluation mode only).
-	uber_shaders: [Option<UberShader>; 4],
-	/// Prevents duplicate uber rebakes while a variant is already loading/baking.
-	uber_shaders_loading: [bool; 4],
+	uber_shaders: [PublishedArms<UberShaderPayload>; 4],
 	/// The coverage shaders, which test masked materials.
 	coverage_arms: PublishedArms,
 	/// The displacement shader, which moves displacing materials' vertices.
@@ -897,13 +1045,8 @@ struct VisibilityWorld {
 	/// Instance range and prior count changed since the last VSM update so removals also invalidate pages.
 	virtual_shadow_changes: std::ops::Range<usize>,
 	virtual_shadow_records: usize,
-	/// Whether a technique evaluates ambient occlusion, and which one.
-	ambient_occlusion: Configured<AmbientOcclusionSettings>,
-	gtao: Configured<GtaoSettings>,
-	cortao: Configured<CortaoSettings>,
-	gi: Configured<GiSettings>,
-	surfel_gi: Configured<SurfelGiSettings>,
-	probe_gi: Configured<ProbeGiSettings>,
+	/// Runtime-configurable pass settings drained before sink recording.
+	runtime_settings: VisibilityRuntimeSettings,
 	/// Whether the device traces rays, which surfel GI and probe GI need to light a frame.
 	ray_tracing: bool,
 	/// Shared surfel GI pool; `None` if stripped from shaders or ray tracing is unavailable.
@@ -924,30 +1067,18 @@ struct VisibilityWorld {
 	rebuild_scratch: Vec<LaneScratch>,
 	/// Slot-ordered instances finished per frame by [`Self::deform_instances`] (skinned, displaced, or pending parameter blocks).
 	deformed: Vec<Deferred>,
-	/// Suppresses duplicate ray-traced GI fallback warnings while selected.
-	reported_surfel_gi_fallback: bool,
-	contact_shadow: Configured<ContactShadowSettings>,
-	reflections: Configured<ReflectionSettings>,
-	shading_rate: Configured<ShadingRateSettings>,
-	lod: Configured<LodSettings>,
 	/// Decides which meshes load finer detail levels and whose finer levels to release for room.
 	mesh_residencies: MeshResidencies,
 	/// Sinks recorded last frame with their view/extent; per-frame history is only valid while extent matches.
 	recorded_sinks: SmallVec<[Sink; 4]>,
-	/// Whether a scene showed in more sinks than it has camera views for, so that's logged once.
-	warned_sink_cameras: bool,
 	/// The exposure the previous frame's light was multiplied by. Every recorded sink shares it.
 	recorded_exposure: f32,
 	/// The exposure the surfel pool's light was stored at by the last frame surfel GI lit.
 	surfel_exposure: f32,
 	/// Previous frame's indirect-diffuse source, determining which history images are valid.
 	recorded_indirect_diffuse: Option<IndirectDiffuseSource>,
-	/// Whether the light-count, shadow-budget, and left-out-feature warnings were reported while their condition holds.
-	reported_limits: [bool; 3],
-	/// Whether the warning that the scene holds more than [`MAX_DECALS`] decals was reported while it does.
-	reported_decal_overflow: bool,
-	/// Whether the warning that decals exist in a project that left them out of its shaders was reported while they do.
-	reported_decals_left_out: bool,
+	/// Suppresses duplicate diagnostic warnings while each triggering condition holds.
+	warnings: ReportedWarnings,
 	pub(crate) scene: VisibilityScene,
 	/// Each sink's visibility render pass, by sink id.
 	sink_states: Vec<SinkState>,
@@ -962,73 +1093,13 @@ impl VisibilityPipelineManager {
 	/// scene needs. The scene's buffers and sets follow in [`PipelineManager::try_build`].
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
-		queue: ghi::QueueHandle,
 		world: &MessageScope,
 		geometry: GeometryHandles,
 		mut loader: VisibilityLoaderClient,
 		pipeline_manager: PipelineManagerClient,
-		ambient_occlusion_configuration: ConfigurationPort,
-		gtao_configuration: ConfigurationPort,
-		cortao_configuration: ConfigurationPort,
-		gi_configuration: ConfigurationPort,
-		surfel_gi_configuration: ConfigurationPort,
-		probe_gi_configuration: ConfigurationPort,
-		contact_shadow_configuration: ConfigurationPort,
-		reflection_configuration: ConfigurationPort,
-		shading_rate_configuration: ConfigurationPort,
-		lod_configuration: ConfigurationPort,
+		runtime_settings: VisibilityRuntimeSettings,
 		settings: VisibilityPipelineSettings,
 	) -> Self {
-		let ambient_occlusion = Configured::new(
-			ambient_occlusion_configuration,
-			AmbientOcclusionSettings::SETTINGS,
-			AmbientOcclusionSettings::new(settings.features()),
-		);
-		let gtao = Configured::new(
-			gtao_configuration,
-			GtaoSettings::SETTINGS,
-			GtaoSettings::new(settings.features().gtao),
-		);
-		let cortao = Configured::new(
-			cortao_configuration,
-			CortaoSettings::SETTINGS,
-			CortaoSettings::new(settings.features().cortao),
-		);
-		let gi = Configured::new(gi_configuration, GiSettings::SETTINGS, GiSettings::new(settings.features()));
-		let surfel_gi = Configured::new(
-			surfel_gi_configuration,
-			SurfelGiSettings::SETTINGS,
-			SurfelGiSettings::new(
-				settings.features().surfel_gi,
-				settings.surfel_capacity,
-				settings.surfel_ray_budget,
-			),
-		);
-		let probe_gi = Configured::new(
-			probe_gi_configuration,
-			ProbeGiSettings::SETTINGS,
-			ProbeGiSettings::new(
-				settings.features().probe_gi,
-				settings.probe_ray_budget,
-				settings.probe_spacing,
-			),
-		);
-		let contact_shadow = Configured::new(
-			contact_shadow_configuration,
-			ContactShadowSettings::SETTINGS,
-			ContactShadowSettings::default(),
-		);
-		let reflections = Configured::new(
-			reflection_configuration,
-			ReflectionSettings::SETTINGS,
-			ReflectionSettings::default(),
-		);
-		let shading_rate = Configured::new(
-			shading_rate_configuration,
-			ShadingRateSettings::SETTINGS,
-			ShadingRateSettings::default(),
-		);
-		let lod = Configured::new(lod_configuration, LodSettings::SETTINGS, LodSettings::default());
 		// Every mode draws the transparent phase with its uber shaders; only the uber modes shade the opaque one with them.
 		for variant in UberVariant::ALL
 			.into_iter()
@@ -1067,10 +1138,10 @@ impl VisibilityPipelineManager {
 				.map(|(layer, pipeline)| (layer, pipeline_manager.request_pipeline(pipeline)))
 				.collect();
 		let manager_pipeline_client = pipeline_manager.clone();
-		let build = move |context: &mut ghi::implementation::Context, layouts: SetLayouts| {
-			let environment = create_fallback_environment(context, queue, loader.environment_sampler);
-			let blue_noise = create_blue_noise_texture(context, queue);
-			let cortao_tables = settings.features().cortao.then(|| CortaoTables::new(context, queue));
+		let build = move |context: &mut ghi::implementation::Context, pending: &mut PendingCommands, layouts: SetLayouts| {
+			let environment = create_fallback_environment(context, pending, loader.environment_sampler);
+			let blue_noise = create_blue_noise_texture(context, pending);
+			let cortao_tables = settings.features().cortao.then(|| CortaoTables::new(context, pending));
 			let skinning_pass = SkinningPass::new(context, &layouts, &pipeline_manager, &geometry);
 			let displacement_pass = DisplacementPass::new(context);
 			// The CPU writes each table into each frame's copy; the ones it copies whole are transfer destinations too.
@@ -1237,8 +1308,8 @@ impl VisibilityPipelineManager {
 				geometry,
 				posed_uv_copies_recorded: false,
 				loaded_materials: Vec::new(),
-				uber_shaders: [None, None, None, None],
-				uber_shaders_loading: UberVariant::ALL.map(|variant| variant.loads_in(settings.features().material_evaluation)),
+				uber_shaders: UberVariant::ALL
+					.map(|variant| PublishedArms::new(variant.loads_in(settings.features().material_evaluation))),
 				coverage_arms: PublishedArms::LOADING,
 				displacement_arms: PublishedArms::LOADING,
 				loaded_ies_profiles: HashMap::default(),
@@ -1258,12 +1329,7 @@ impl VisibilityPipelineManager {
 				virtual_shadow_levels: None,
 				virtual_shadow_changes: 0..0,
 				virtual_shadow_records: 0,
-				ambient_occlusion,
-				gtao,
-				cortao,
-				gi,
-				surfel_gi,
-				probe_gi,
+				runtime_settings,
 				ray_tracing,
 				surfel_pool,
 				probe_volume,
@@ -1274,20 +1340,12 @@ impl VisibilityPipelineManager {
 				traced_primitives: Vec::new(),
 				rebuild_scratch: Vec::new(),
 				deformed: Vec::new(),
-				reported_surfel_gi_fallback: false,
-				contact_shadow,
-				reflections,
-				shading_rate,
-				lod,
 				mesh_residencies: MeshResidencies::default(),
 				recorded_sinks: SmallVec::new(),
-				warned_sink_cameras: false,
 				recorded_exposure: 1.0,
 				surfel_exposure: 1.0,
 				recorded_indirect_diffuse: None,
-				reported_limits: [false; 3],
-				reported_decal_overflow: false,
-				reported_decals_left_out: false,
+				warnings: ReportedWarnings::default(),
 				scene: VisibilityScene {
 					scene_mesh_instances: StableVec::new(),
 					skinning_poses: HashMap::default(),
@@ -1350,11 +1408,10 @@ impl VisibilityWorld {
 			}
 		}
 		self.instances_moved |= moved;
-		let mut changes = std::mem::take(&mut self.terrain_changes);
 		while let Some(message) = self.deletions_listener.read() {
 			changed = true;
 			let handle = message.into_handle();
-			self.terrains.remove(handle, &mut changes);
+			self.terrains.remove(handle, &mut self.terrain_changes);
 			self.scene.remove_light(handle);
 			self.scene.remove_decal(handle);
 			// A deleted renderable also drops the material parameters set on it.
@@ -1364,8 +1421,7 @@ impl VisibilityWorld {
 				self.refresh_instance_lightmaps();
 			}
 		}
-		self.apply_terrain_changes(&mut changes, transforms);
-		self.terrain_changes = changes;
+		self.flush_terrain_changes(transforms);
 		if changed {
 			self.instances_changed();
 		}
@@ -1399,14 +1455,14 @@ impl VisibilityWorld {
 	/// Uploads resident decals to the frame's decal table and returns the count (warns once on overflow, or when the project left decals out).
 	fn write_decals(&mut self, frame: &mut ghi::implementation::Frame) -> u32 {
 		let decals = self.scene.decals.len();
-		crate::rendering::warn_once(&mut self.reported_decal_overflow, decals > MAX_DECALS, || {
+		crate::rendering::warn_once(&mut self.warnings.decal_overflow, decals > MAX_DECALS, || {
 			format!(
 				"Drew only the first {MAX_DECALS} of the scene's {decals} decals. The most likely cause is that the application creates decals without deleting old ones. Delete the oldest decal's handle when you create a new one, for example by keeping the last 64 handles in a ring. See {}.",
 				crate::online_docs_url("use/decals#place-a-decal")
 			)
 		});
 		let built_in = self.settings.features().decals;
-		crate::rendering::warn_once(&mut self.reported_decals_left_out, decals > 0 && !built_in, || {
+		crate::rendering::warn_once(&mut self.warnings.decals_left_out, decals > 0 && !built_in, || {
 			format!(
 				"Decals were not drawn. The most likely cause is `{RENDER_PARAMETERS}.{DECALS_ENABLED_PARAMETER} = false` at startup, which leaves decals out of the project's shaders. Use `{RENDER_PARAMETERS}.{DECALS_ENABLED_PARAMETER} = true` in `config.json`, then bake again with `beld bake`. See {}.",
 				crate::online_docs_url("use/decals#leave-decals-out-of-the-bake")
@@ -1423,15 +1479,13 @@ impl VisibilityWorld {
 			// A material keeps its table slot once it has one, so each decal looks its material up until it loads.
 			let slot = match decal.material {
 				Some(slot) => slot,
-				None => {
-					let slot = loaded_materials
+				None => *decal.material.insert(
+					loaded_materials
 						.iter()
 						.flatten()
 						.find(|material| *material.name == *decal.decal.material)?
-						.index;
-					decal.material = Some(slot);
-					slot
-				}
+						.index,
+				),
 			};
 			// Only a `Decal` domain material has an arm in the decal loop; a decal that names another never draws.
 			let material = loaded_materials[slot as usize].as_ref().filter(|material| material.decal)?;
@@ -1563,13 +1617,11 @@ impl VisibilityWorld {
 
 	/// Starts drawing the renderable terrain `handle`, and requests its node tree when no other terrain drew it yet.
 	fn create_terrain(&mut self, handle: Handle, terrain: RenderableTerrain, transforms: &ShownTransforms) {
-		let mut changes = std::mem::take(&mut self.terrain_changes);
 		let id = terrain.resource_id().clone();
-		if self.terrains.add(handle, id.clone(), &mut changes) {
+		if self.terrains.add(handle, id.clone(), &mut self.terrain_changes) {
 			self.loader.request_terrain(id);
 		}
-		self.apply_terrain_changes(&mut changes, transforms);
-		self.terrain_changes = changes;
+		self.flush_terrain_changes(transforms);
 	}
 
 	/// Selects every terrain's nodes for frame `frame` from `lod_view`'s camera, adds and removes their instances,
@@ -1578,7 +1630,6 @@ impl VisibilityWorld {
 		let Some(lod_view) = lod_view else {
 			return;
 		};
-		let mut changes = std::mem::take(&mut self.terrain_changes);
 		let mut requests = std::mem::take(&mut self.terrain_requests);
 		let loader = &self.loader;
 		self.terrains.select(
@@ -1586,7 +1637,7 @@ impl VisibilityWorld {
 			|terrain| Some(lod_view.in_space(&model_of(terrain, transforms))),
 			|source| requests.push(source),
 			|key| loader.mesh(key).is_some(),
-			&mut changes,
+			&mut self.terrain_changes,
 		);
 		// A wanted node uses its mesh without an instance, since it may be refined or still loading.
 		for source in requests.drain(..) {
@@ -1594,6 +1645,12 @@ impl VisibilityWorld {
 			self.scene.renderables.uses.add(mesh);
 		}
 		self.terrain_requests = requests;
+		self.flush_terrain_changes(transforms);
+	}
+
+	/// Applies queued [`Self::terrain_changes`] while preserving its allocated capacity.
+	fn flush_terrain_changes(&mut self, transforms: &ShownTransforms) {
+		let mut changes = std::mem::take(&mut self.terrain_changes);
 		self.apply_terrain_changes(&mut changes, transforms);
 		self.terrain_changes = changes;
 	}
@@ -1669,26 +1726,13 @@ impl VisibilityWorld {
 
 	/// Drains runtime AO/GI/shadow/LOD configuration ports before sink recording.
 	fn apply_runtime_settings(&mut self) {
-		self.lod.drain();
-		self.ambient_occlusion.drain();
-		self.gtao.drain();
-		self.cortao.drain();
-		self.gi.drain();
-		self.surfel_gi.drain();
-		self.probe_gi.drain();
-		self.reflections.drain();
-		self.shading_rate.drain();
-		let features = self.settings.features();
-		// A feature left out of the shaders stays off, whatever the runtime asks for.
-		self.contact_shadow.drain_constrained(|mut settings| {
-			settings.enabled = built_in_or_off(settings.enabled, features.contact_shadows, CONTACT_SHADOWS_ENABLED_PARAMETER);
-			settings
-		});
+		self.runtime_settings.drain(self.settings.features());
+		let gi = self.runtime_settings.gi.settings();
 		crate::rendering::warn_once(
-			&mut self.reported_surfel_gi_fallback,
-			self.gi.settings().enabled && self.gi.settings().technique.traces_rays() && !self.ray_tracing,
+			&mut self.warnings.surfel_gi_fallback,
+			gi.enabled && gi.technique.traces_rays() && !self.ray_tracing,
 			|| {
-				let technique = match self.gi.settings().technique {
+				let technique = match gi.technique {
 					IndirectDiffuseSource::Probes => "Probe GI",
 					_ => "Surfel GI",
 				};
@@ -1750,51 +1794,45 @@ impl VisibilityWorld {
 
 		let lanes = rebuild_lanes(sources.entities.slots_len(), self.settings.instance_rebuild_lanes());
 		let render_info = &mut self.scene.render_info;
-		/// Returns the phase lists and the evaluation masks of `render_info`, in the order the rebuild fills them.
-		fn outputs(
-			render_info: &mut RenderInfo,
-		) -> (
-			[&mut Vec<super::scene::DrawnMeshInstance>; super::geometry::instance_rebuild::PHASES],
-			[&mut super::layout::ActiveEvaluationMask; 2],
-		) {
-			let RenderInfo {
-				opaque_instances,
-				masked_instances,
-				double_sided_instances,
-				double_sided_masked_instances,
-				transparent_instances,
-				impostor_instances,
-				opaque_evaluation_mask,
-				transparent_evaluation_mask,
-				..
-			} = render_info;
-			(
-				[
-					opaque_instances,
-					masked_instances,
-					double_sided_instances,
-					double_sided_masked_instances,
-					transparent_instances,
-					impostor_instances,
+		fn instance_outputs<'a>(
+			render_info: &'a mut RenderInfo,
+			mesh_instances: &'a mut [ShaderMeshInstance],
+			traced: &'a mut Vec<TracedPrimitive>,
+			lanes: &'a mut Vec<LaneScratch>,
+			kept: &'a mut Vec<Kept>,
+		) -> InstanceOutputs<'a> {
+			InstanceOutputs {
+				mesh_instances,
+				traced,
+				phases: [
+					&mut render_info.opaque_instances,
+					&mut render_info.masked_instances,
+					&mut render_info.double_sided_instances,
+					&mut render_info.double_sided_masked_instances,
+					&mut render_info.transparent_instances,
+					&mut render_info.impostor_instances,
 				],
-				[opaque_evaluation_mask, transparent_evaluation_mask],
-			)
+				masks: [
+					&mut render_info.opaque_evaluation_mask,
+					&mut render_info.transparent_evaluation_mask,
+				],
+				lanes,
+				kept,
+			}
 		}
 		// Following measures each kept pick against the camera, so a frame without one rebuilds.
-		if follow && lod_view.is_some() {
-			let (phases, masks) = outputs(render_info);
+		let followed = if follow && lod_view.is_some() {
 			let followed = follow_instances(
 				alley,
 				&sources,
 				lanes,
-				InstanceOutputs {
-					mesh_instances: &mut self.instance_records,
-					traced: &mut self.traced_primitives,
-					phases,
-					masks,
-					lanes: &mut self.rebuild_scratch,
-					kept: &mut self.instance_kept,
-				},
+				instance_outputs(
+					render_info,
+					&mut self.instance_records,
+					&mut self.traced_primitives,
+					&mut self.rebuild_scratch,
+					&mut self.instance_kept,
+				),
 			);
 			if !followed.outdated {
 				// A picked-again instance replaces its entry, or joins the list where its slot goes.
@@ -1804,43 +1842,45 @@ impl VisibilityWorld {
 						Err(index) => self.deformed.insert(index, *picked),
 					}
 				}
-				self.mesh_residencies
-					.end_frame(|key, primitives| self.loader.request_mesh_levels(key, primitives));
-				return followed;
+				Some(followed)
+			} else {
+				None
 			}
-		}
-
-		render_info.clear_active_instances();
-		let (phases, masks) = outputs(render_info);
-		let left_out = rebuild_instances(
-			alley,
-			&sources,
-			lanes,
-			InstanceOutputs {
-				mesh_instances: &mut self.instance_records,
-				traced: &mut self.traced_primitives,
-				phases,
-				masks,
-				lanes: &mut self.rebuild_scratch,
-				kept: &mut self.instance_kept,
-			},
-		);
-		self.scene.render_info.instance_slots = self.instance_kept.len() as u32;
-		self.deformed.clear();
-		self.deformed
-			.extend(self.rebuild_scratch.iter().flat_map(|lane| &lane.deferred).copied());
-		crate::rendering::warn_once(&mut self.reported_limits[2], left_out > 0, || {
-			format!(
-				"Visibility left {left_out} instances out of a frame. The most likely cause is that the scene shows more mesh primitives than the {capacity} instances the pipeline holds; raise `render.instances.capacity`."
-			)
+		} else {
+			None
+		};
+		let result = followed.unwrap_or_else(|| {
+			render_info.clear_active_instances();
+			let left_out = rebuild_instances(
+				alley,
+				&sources,
+				lanes,
+				instance_outputs(
+					render_info,
+					&mut self.instance_records,
+					&mut self.traced_primitives,
+					&mut self.rebuild_scratch,
+					&mut self.instance_kept,
+				),
+			);
+			render_info.instance_slots = self.instance_kept.len() as u32;
+			self.deformed.clear();
+			self.deformed
+				.extend(self.rebuild_scratch.iter().flat_map(|lane| &lane.deferred).copied());
+			crate::rendering::warn_once(&mut self.warnings.instance_limit, left_out > 0, || {
+				format!(
+					"Visibility left {left_out} instances out of a frame. The most likely cause is that the scene shows more mesh primitives than the {capacity} instances the pipeline holds; raise `render.instances.capacity`."
+				)
+			});
+			Followed {
+				records: 0..self.instance_kept.len(),
+				relisted: true,
+				outdated: false,
+			}
 		});
 		self.mesh_residencies
 			.end_frame(|key, primitives| self.loader.request_mesh_levels(key, primitives));
-		Followed {
-			records: 0..self.instance_kept.len(),
-			relisted: true,
-			outdated: false,
-		}
+		result
 	}
 
 	/// Resolves parameter blocks and queues skinning/displacement for visible [`Self::deformed`] instances, returning
@@ -1992,7 +2032,7 @@ impl VisibilityWorld {
 			}
 		}
 		let palettes = self.skinning_frame.write(&sources, alley, frame_allocator);
-		for Deforming {
+		for &Deforming {
 			deferred,
 			before,
 			palette,
@@ -2000,7 +2040,6 @@ impl VisibilityWorld {
 			vertex_count,
 		} in &deforming
 		{
-			let (vertex_start, vertex_count) = (*vertex_start, *vertex_count);
 			let slot = deferred.slot as usize;
 			let entity = self
 				.scene
@@ -2010,7 +2049,7 @@ impl VisibilityWorld {
 			let shader_mesh_instance = &mut mesh_data[slot];
 			let previous_valid = entity.deformed_last_frame;
 			let mut posed = false;
-			if let Some(index) = *palette
+			if let Some(index) = palette
 				&& let Some((palette_base, kind)) = palettes[index]
 				&& let Some(skin) = &entity.skinning
 			{
@@ -2067,7 +2106,7 @@ impl VisibilityWorld {
 			if posed || displaced.is_some() {
 				moved = range_union(moved, slot..slot + 1);
 			}
-			if bytemuck::bytes_of(&*shader_mesh_instance) != bytemuck::bytes_of(before) {
+			if bytemuck::bytes_of(&*shader_mesh_instance) != bytemuck::bytes_of(&before) {
 				rewritten = range_union(rewritten, slot..slot + 1);
 			}
 		}

@@ -89,93 +89,16 @@ impl<C: 'static> FusedFuture for RenderFuture<C> {
 	}
 }
 
-/// The `Follows` trait names what layout or input decides about an element that a component can wait to change, as the
-/// runtime that decides it answers for each kind of value; see [`ChangeFuture`]. `K` tells apart kinds that share a
-/// value type, such as focus and the pressed state.
-pub trait Follows<T: Copy + PartialEq + 'static, K = T> {
-	/// Returns the value for `target` now, or `None` while it has none, such as an element that isn't laid out.
-	#[doc(hidden)]
-	fn current(&self, target: Id) -> Option<T>;
-
-	/// Registers `task` to be woken when the value for `target` may have moved from `known`.
-	#[doc(hidden)]
-	fn wait(&mut self, task: TaskId, target: Id, known: T, poll: u64);
-}
-
-impl Follows<LayoutExtent> for Runtime {
-	fn current(&self, target: Id) -> Option<LayoutExtent> {
-		self.geometry.get(&target).map(|published| published.extent)
-	}
-
-	fn wait(&mut self, task: TaskId, target: Id, known: LayoutExtent, poll: u64) {
-		self.wait_for_extent(task, target, known, poll);
-	}
-}
-
-/// The `Focused` type is the kind a [`FocusChangeFuture`] follows: whether an element holds its layer's focus.
-#[doc(hidden)]
-pub enum Focused {}
-
-/// The `Pressed` type is the kind a [`PressChangeFuture`] follows: whether a release would actuate an element.
-#[doc(hidden)]
-pub enum Pressed {}
-
-/// The `Scrolled` type is the kind a [`ScrollChangeFuture`] follows: where a container's scroll stands.
-#[doc(hidden)]
-pub enum Scrolled {}
-
-impl Follows<crate::ui::Values<crate::ui::Offset>, Scrolled> for Runtime {
-	fn current(&self, target: Id) -> Option<crate::ui::Values<crate::ui::Offset>> {
-		Some(self.scroll.values(target))
-	}
-
-	fn wait(&mut self, task: TaskId, _: Id, _: crate::ui::Values<crate::ui::Offset>, poll: u64) {
-		self.wait_for_state(task, poll);
-	}
-}
-
-/// The `FocusBox` type is the kind a [`FocusBoxChangeFuture`] follows: the boxes of the element keys reach.
-#[doc(hidden)]
-pub enum FocusBox {}
-
-impl Follows<Option<ElementGeometry>, FocusBox> for Runtime {
-	fn current(&self, _: Id) -> Option<Option<ElementGeometry>> {
-		Some(self.focus_box())
-	}
-
-	fn wait(&mut self, task: TaskId, _: Id, _: Option<ElementGeometry>, poll: u64) {
-		self.wait_for_state(task, poll);
-	}
-}
-
-impl Follows<bool, Focused> for Runtime {
-	fn current(&self, target: Id) -> Option<bool> {
-		Some(self.holds_focus(target))
-	}
-
-	fn wait(&mut self, task: TaskId, _: Id, _: bool, poll: u64) {
-		self.wait_for_state(task, poll);
-	}
-}
-
-impl Follows<bool, Pressed> for Runtime {
-	fn current(&self, target: Id) -> Option<bool> {
-		Some(self.pressed.contains(&Some(target)))
-	}
-
-	fn wait(&mut self, task: TaskId, _: Id, _: bool, poll: u64) {
-		self.wait_for_state(task, poll);
-	}
-}
-
 /// The `ChangeFuture` struct resolves with what the engine decided about an element once it differs from the value the
 /// component last knew. It checks on every poll and after every change, so a change before the first poll resolves it
 /// at once.
-pub struct ChangeFuture<C, T, K = T> {
+pub struct ChangeFuture<C, T> {
 	pub(super) target: Id,
 	pub(super) known: T,
+	pub(super) read: fn(&Runtime, Id) -> Option<T>,
+	pub(super) wait: fn(&mut Runtime, TaskId, Id, T, u64),
 	pub(super) complete: bool,
-	pub(super) ctx: PhantomData<fn() -> (C, K)>,
+	pub(super) ctx: PhantomData<fn() -> C>,
 }
 
 /// The `ExtentChangeFuture` type lets a component follow what layout decides about an element's size, such as the
@@ -191,45 +114,56 @@ pub type ExtentChangeFuture<C = ()> = ChangeFuture<C, LayoutExtent>;
 /// that ends typing once a press elsewhere takes it, without checking the pointer every frame.
 ///
 /// Get one from [`EvaluationContext::focus_change`] and await it beside the field's inputs.
-pub type FocusChangeFuture<C = ()> = ChangeFuture<C, bool, Focused>;
+pub type FocusChangeFuture<C = ()> = ChangeFuture<C, bool>;
 
 /// The `PressChangeFuture` type lets a component follow whether its element is pressed, such as a button that sinks
 /// while the pointer or the Enter key holds it and rises however the press ends.
 ///
 /// Get one from [`EvaluationContext::press_change`] and await it beside [`EvaluationContext::on`] for
 /// [`Events::Actuated`](crate::ui::Events::Actuated). See [Pressed state](/docs/reference/gui/interaction#pressed-state).
-pub type PressChangeFuture<C = ()> = ChangeFuture<C, bool, Pressed>;
+pub type PressChangeFuture<C = ()> = ChangeFuture<C, bool>;
 
 /// The `FocusBoxChangeFuture` type lets a component follow where the element keys reach is, such as a focus ring that
 /// glides from one tile to the next.
 ///
 /// Get one from [`EvaluationContext::focus_box_change`] and await it in a loop. See [Focus](/docs/reference/gui/focus).
-pub type FocusBoxChangeFuture<C = ()> = ChangeFuture<C, Option<ElementGeometry>, FocusBox>;
+pub type FocusBoxChangeFuture<C = ()> = ChangeFuture<C, Option<ElementGeometry>>;
 
 /// The `ScrollChangeFuture` type lets a component follow a container's scroll, such as a scroll bar that tracks a
 /// list or a header that fades as the content moves under it.
 ///
 /// Get one from [`EvaluationContext::scroll_change`] and await it in a loop. Its target is the position, which hits follow, and
 /// its current value is where the content is drawn. See [Scrolling](/docs/reference/gui/layout#scrolling).
-pub type ScrollChangeFuture<C = ()> = ChangeFuture<C, crate::ui::Values<crate::ui::Offset>, Scrolled>;
+pub type ScrollChangeFuture<C = ()> = ChangeFuture<C, crate::ui::Values<crate::ui::Offset>>;
 
-impl<C, T, K> ChangeFuture<C, T, K> {
-	pub(super) fn new(target: Id, known: T) -> Self {
+impl<C, T> ChangeFuture<C, T> {
+	pub(super) fn new(
+		target: Id,
+		known: T,
+		read: fn(&Runtime, Id) -> Option<T>,
+		wait: fn(&mut Runtime, TaskId, Id, T, u64),
+	) -> Self {
 		Self {
 			target,
 			known,
+			read,
+			wait,
 			complete: false,
 			ctx: PhantomData,
 		}
 	}
+
+	/// Creates a change future registered on the runtime's general state-change wait queue.
+	pub(super) fn state(target: Id, known: T, read: fn(&Runtime, Id) -> Option<T>) -> Self {
+		Self::new(target, known, read, |runtime, task, _, _, poll| {
+			runtime.wait_for_state(task, poll);
+		})
+	}
 }
 
-impl<C, T, K> Unpin for ChangeFuture<C, T, K> {}
+impl<C, T> Unpin for ChangeFuture<C, T> {}
 
-impl<C: 'static, T: Copy + PartialEq + 'static, K> Future for ChangeFuture<C, T, K>
-where
-	Runtime: Follows<T, K>,
-{
+impl<C: 'static, T: Copy + PartialEq + 'static> Future for ChangeFuture<C, T> {
 	type Output = T;
 
 	fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
@@ -238,21 +172,18 @@ where
 		}
 		let access = lent_state::<UiPoll<C>>(cx);
 		let (task, poll) = access.current();
-		if let Some(current) = Follows::<T, K>::current(&access.runtime, self.target)
+		if let Some(current) = (self.read)(&access.runtime, self.target)
 			&& current != self.known
 		{
 			self.complete = true;
 			return Poll::Ready(current);
 		}
-		Follows::<T, K>::wait(&mut access.runtime, task, self.target, self.known, poll);
+		(self.wait)(&mut access.runtime, task, self.target, self.known, poll);
 		Poll::Pending
 	}
 }
 
-impl<C: 'static, T: Copy + PartialEq + 'static, K> FusedFuture for ChangeFuture<C, T, K>
-where
-	Runtime: Follows<T, K>,
-{
+impl<C: 'static, T: Copy + PartialEq + 'static> FusedFuture for ChangeFuture<C, T> {
 	fn is_terminated(&self) -> bool {
 		self.complete
 	}

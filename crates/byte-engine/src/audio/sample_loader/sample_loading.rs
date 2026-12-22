@@ -370,7 +370,7 @@ impl AudioSampleLoader {
 			},
 		};
 
-		let looping = graph.playback_mode == SamplePlaybackMode::Loop;
+		let looping = graph.plan.playback_mode == SamplePlaybackMode::Loop;
 		match self.load(&graph.resource_id, looping).await {
 			Ok(AudioSamplePoolLoad::Ready(sample)) => AudioLoadCompletion::Ready {
 				voice,

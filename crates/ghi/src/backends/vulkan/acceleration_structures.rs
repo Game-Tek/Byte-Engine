@@ -101,13 +101,8 @@ pub(crate) struct BottomLevel {
 	pub(crate) build_state: BuildState,
 }
 
-/// The `TopLevel` struct owns the copies of one top-level acceleration structure, one for each frame in flight.
-pub(crate) struct TopLevel {
-	/// The copy a frame builds and reads, by the frame's sequence index.
-	pub(crate) copies: SmallVec<[TopLevelCopy; MAX_FRAMES_IN_FLIGHT]>,
-	pub(crate) max_instance_count: u32,
-	pub(crate) build_scratch_size: u64,
-}
+/// The `TopLevel` type owns the copies of one top-level acceleration structure, one for each frame in flight.
+pub(crate) type TopLevel = crate::resources::rt::TopLevel<TopLevelCopy>;
 
 /// The `TopLevelCopy` struct is the copy of a top-level structure that one frame sequence builds and traces.
 pub(crate) struct TopLevelCopy {
@@ -244,7 +239,7 @@ impl AccelerationStructures {
 	/// A copy names a replaced structure until a build that executed after the replacement writes it again.
 	pub(crate) fn take_released_compaction_sources(&mut self) -> impl Iterator<Item = CompactionSource> + '_ {
 		self.store
-			.take_released_compaction_sources(|top_level| top_level.copies.iter().filter_map(|copy| copy.built_epoch).min())
+			.take_released_compaction_sources(|top_level| top_level.min_built_epoch(|copy| copy.built_epoch))
 	}
 }
 

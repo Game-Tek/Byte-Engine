@@ -53,35 +53,24 @@ impl GraphicsApplication {
 	/// Installs the visibility-buffer PBR pipeline once per `scene` and queues its mesh/material/texture loader lanes.
 	/// Start the loading thread with [`GraphicsApplication::launch_deferred_tasks_thread`], then create an [`Environment`](crate::rendering::Environment) on `scene`.
 	pub fn setup_pbr_visibility_shading_render_pipeline(&mut self, scene: SceneId) {
-		let _span = tracing::debug_span!("GraphicsApplication::setup_pbr_visibility_shading_render_pipeline").entered();
-		let scope = self.scene_messages(scene).clone();
 		let visibility_pipeline_settings = VisibilityPipelineSettings::from_parameters(
 			self.parameters().scope(rendering::pipelines::visibility::RENDER_PARAMETERS),
 		);
-		let [
-			ambient_occlusion_configuration,
-			gtao_configuration,
-			cortao_configuration,
-			gi_configuration,
-			surfel_gi_configuration,
-			probe_gi_configuration,
-			contact_shadow_configuration,
-			reflection_configuration,
-			shading_rate_configuration,
-			lod_configuration,
-		] = [
-			"render.ambient-occlusion.",
-			"render.gtao.",
-			"render.cortao.",
-			"render.gi.",
-			"render.surfel-gi.",
-			"render.probe-gi.",
-			"render.contact-shadows.",
-			"render.reflections.",
-			"render.shading-rate.",
-			"render.lod.",
-		]
-		.map(|prefix| self.configure(prefix));
+		self.setup_pbr_visibility_shading_render_pipeline_with(scene, visibility_pipeline_settings);
+	}
+
+	/// Installs the visibility-buffer PBR pipeline for `scene` with explicit `visibility_pipeline_settings`.
+	pub(crate) fn setup_pbr_visibility_shading_render_pipeline_with(
+		&mut self,
+		scene: SceneId,
+		visibility_pipeline_settings: VisibilityPipelineSettings,
+	) {
+		let _span = tracing::debug_span!("GraphicsApplication::setup_pbr_visibility_shading_render_pipeline").entered();
+		let scope = self.scene_messages(scene).clone();
+		let runtime_settings = rendering::pipelines::visibility::VisibilityRuntimeSettings::new(
+			|prefix| self.configure(prefix),
+			&visibility_pipeline_settings,
+		);
 
 		let application_resource_manager = self.resource_manager.clone();
 		let (loader, renderer) = self.loader_and_renderer_mut();
@@ -107,24 +96,13 @@ impl GraphicsApplication {
 
 		self.run_on_loading_thread(visibility_loader_lanes.into_iter().map(|lane| lane.run()));
 
-		let graphics_queue = self.renderer.graphics_queue();
 		let visibility_pipeline_manager = VisibilityPipelineManager::new(
 			self.renderer.context_mut(),
-			graphics_queue,
 			&scope,
 			geometry,
 			visibility_loader,
 			pipeline_manager,
-			ambient_occlusion_configuration,
-			gtao_configuration,
-			cortao_configuration,
-			gi_configuration,
-			surfel_gi_configuration,
-			probe_gi_configuration,
-			contact_shadow_configuration,
-			reflection_configuration,
-			shading_rate_configuration,
-			lod_configuration,
+			runtime_settings,
 			visibility_pipeline_settings,
 		);
 		self.renderer.add_pipeline_manager(scene, visibility_pipeline_manager);

@@ -287,8 +287,6 @@ pub struct AnimationSystem {
 	players: Vec<AnimationGraphPlayer>,
 	/// Each animator's entity to its index in `animated` and `players`.
 	player_indices: std::collections::HashMap<Handle, usize>,
-	/// Each DDS writer's owner to its index in `streams`.
-	stream_indices: std::collections::HashMap<Handle, usize>,
 	bone_anchor_creations: DefaultListener<CreateMessage<Anchor<Bone, Handle>>>,
 	parented: DefaultChannel<ParentedTransformationUpdate>,
 	unparented: DefaultChannel<UnparentTransformation>,
@@ -338,7 +336,6 @@ impl AnimationSystem {
 			animated: Vec::new(),
 			players: Vec::new(),
 			player_indices: std::collections::HashMap::new(),
-			stream_indices: std::collections::HashMap::new(),
 			bone_anchor_creations: scope.factory().listener(),
 			parented: scope.channel::<ParentedTransformationUpdate>(),
 			unparented: scope.channel::<UnparentTransformation>(),
@@ -481,14 +478,6 @@ impl AnimationSystem {
 		self.player_indices.get(&handle).copied()
 	}
 
-	/// Points `stream_indices` at the stream that `swap_remove` moved into `index`.
-	fn reindex_stream(&mut self, index: usize) {
-		let moved = self.streams.get(index).map(|(owner, _)| *owner);
-		if let Some(owner) = moved {
-			self.stream_indices.insert(owner, index);
-		}
-	}
-
 	/// Takes the latest sequenced clip sent to each animator; a release hands it back to its graph.
 	fn apply_sequences(&mut self) {
 		while let Some(message) = self.sequence_requests.read() {
@@ -542,14 +531,8 @@ impl AnimationSystem {
 			// A DDS has its own entity lifetime; deleting it detaches its writer even when its target remains alive.
 			let mut index = 0;
 			while index < self.streams.len() {
-				let removed_here = {
-					let (owner, stream) = &self.streams[index];
-					*owner == deleted || stream.entity() == deleted
-				};
-				if removed_here {
-					let (owner, removed) = self.streams.swap_remove(index);
-					self.stream_indices.remove(&owner);
-					self.reindex_stream(index);
+				if self.streams[index].0 == deleted || self.streams[index].1.entity() == deleted {
+					let (_, removed) = self.streams.remove(index);
 					if let Some(player) = self.index_of(removed.entity()) {
 						let replacement = self
 							.streams
@@ -571,9 +554,8 @@ impl AnimationSystem {
 		while let Some(created) = self.stream_creations.read() {
 			let owner = created.handle();
 			let stream = created.data().clone();
-			if let Some(index) = self.stream_indices.remove(&owner) {
-				let previous = self.streams.swap_remove(index).1;
-				self.reindex_stream(index);
+			if let Some(index) = self.streams.iter().position(|(k, _)| *k == owner) {
+				let previous = self.streams.remove(index).1;
 				if previous.entity() != stream.entity()
 					&& let Some(player) = self.index_of(previous.entity())
 				{
@@ -583,7 +565,6 @@ impl AnimationSystem {
 			if let Some(index) = self.index_of(stream.entity()) {
 				self.players[index].set_stream(Some(stream.clone()));
 			}
-			self.stream_indices.insert(owner, self.streams.len());
 			self.streams.push((owner, stream));
 		}
 	}
@@ -660,16 +641,10 @@ mod tests {
 			packed::PackedAnimationData,
 			test_node,
 		},
-		core::{Creator as _, messaging::message_bus::MessageBus, messaging::targeted_message::MessageTargeter as _},
+		core::{Creator as _, messaging::targeted_message::MessageTargeter as _},
 		math,
 	};
 
-	/// Packs a one-node clip that moves its root along x at `speed` for a second.
-	fn moving_clip(name: &str, speed: f32) -> PackedAnimationData {
-		clip_with_events(name, speed, &[])
-	}
-
-	/// Packs [`moving_clip`] with `events`, each a name and a time in seconds.
 	fn clip_with_events(name: &str, speed: f32, events: &[(&str, f32)]) -> PackedAnimationData {
 		let skeleton = Skeleton {
 			nodes: vec![test_node(Some("root"), None, LocalTransform::identity())],
@@ -698,330 +673,11 @@ mod tests {
 		PackedAnimationData::from_resource(animation, Some(skeleton))
 	}
 
-	/// Steps a system that plays one animator of `graph` from `pool`, and returns the event names it fires.
-	struct EventRig {
-		scope: MessageScope,
-		system: AnimationSystem,
-		entity: Handle,
-		events: DefaultListener<AnimationEvent>,
-		alley: Alley,
-		now: MediaTime,
+	fn moving_clip(name: &str, speed: f32) -> PackedAnimationData {
+		clip_with_events(name, speed, &[])
 	}
 
-	impl EventRig {
-		fn new(pool: AnimationPool, graph: AnimationGraph) -> Self {
-			let scope = MessageScope::standalone("animation events");
-			let mut system = AnimationSystem::with_pool(&scope, pool);
-			let graph = system.register(graph);
-			let events = scope.channel::<AnimationEvent>().listener();
-			let entity = scope.create(Animator::new(graph)).handle();
-			Self {
-				scope,
-				system,
-				entity,
-				events,
-				alley: Alley::new(),
-				now: MediaTime::ZERO,
-			}
-		}
-
-		/// Steps by `seconds` and returns the events the step posted.
-		fn step(&mut self, seconds: f32) -> Vec<AnimationEvent> {
-			let delta = MediaTime::from_seconds_f32(seconds);
-			self.now += delta;
-			self.system.step(Time::new(self.now, delta), &mut self.alley);
-			self.events.to_vec()
-		}
-	}
-
-	/// Returns which of `names` each event is.
-	fn names<'a>(events: &[AnimationEvent], names: &[&'a str]) -> Vec<&'a str> {
-		events
-			.iter()
-			.map(|fired| {
-				*names
-					.iter()
-					.find(|name| AnimationEventId::named(name) == fired.event())
-					.expect("every event fired is one of the clip's")
-			})
-			.collect()
-	}
-
-	/// Returns a pool holding `clips`, each under its resource ID.
-	fn pool_of(clips: Vec<(&str, PackedAnimationData)>) -> AnimationPool {
-		let bytes = clips.iter().map(|(_, clip)| clip.resident_bytes()).sum();
-		let mut pool = AnimationPool::detached(bytes);
-		for (id, clip) in clips {
-			pool.admit(id.into(), clip);
-		}
-		pool
-	}
-
-	#[test]
-	fn a_looping_clip_fires_its_events_as_playback_passes_them() {
-		let steps = ["start", "left", "right"];
-		let clip = clip_with_events("walk", 1.0, &[("right", 0.75), ("start", 0.0), ("left", 0.25)]);
-		let builder = AnimationGraph::builder();
-		let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
-		let mut rig = EventRig::new(pool_of(vec![("walk.animation", clip)]), builder.build(walk).unwrap());
-
-		// The first advance fires the event at the start; later ones fire what they pass, in order, across the wrap.
-		let mut fired = Vec::new();
-		for _ in 0..13 {
-			fired.extend(rig.step(0.1));
-		}
-		assert_eq!(names(&fired, &steps)[..5], ["start", "left", "right", "start", "left"]);
-		assert!(
-			fired
-				.iter()
-				.all(|event| event.handle() == rig.entity && event.state() == walk.id())
-		);
-		assert!(fired.iter().all(|event| event.weight() == 1.0));
-
-		// One step across two whole cycles fires each event twice, and one across three stops at the step's limit.
-		assert_eq!(
-			names(&rig.step(2.0), &steps),
-			["right", "start", "left", "right", "start", "left"]
-		);
-		assert_eq!(rig.step(3.0).len(), crate::animation::event::EVENTS_PER_STEP);
-	}
-
-	#[test]
-	fn a_one_shot_fires_its_end_once() {
-		let clip = clip_with_events("jump", 1.0, &[("land", 1.0)]);
-		let builder = AnimationGraph::builder();
-		let jump = builder.state("jump").with(AnimationClip::once("jump.animation"));
-		let mut rig = EventRig::new(pool_of(vec![("jump.animation", clip)]), builder.build(jump).unwrap());
-
-		let fired: Vec<_> = (0..20).flat_map(|_| rig.step(0.1)).collect();
-		assert_eq!(names(&fired, &["land"]), ["land"]);
-	}
-
-	#[test]
-	fn only_the_heaviest_clip_of_a_blend_fires() {
-		let clips = vec![
-			("walk.animation", clip_with_events("walk", 1.0, &[("walk", 0.5)])),
-			("run.animation", clip_with_events("run", 2.0, &[("run", 0.5)])),
-		];
-		let builder = AnimationGraph::builder();
-		let speed = builder.state("speed").linear(
-			AnimationBlend::new()
-				.sample(0.0, AnimationClip::looping("walk.animation"))
-				.sample(1.0, AnimationClip::looping("run.animation")),
-		);
-		let mut rig = EventRig::new(pool_of(clips), builder.build(speed).unwrap());
-
-		let walking: Vec<_> = (0..12).flat_map(|_| rig.step(0.1)).collect();
-		assert_eq!(names(&walking, &["walk", "run"]), ["walk"]);
-
-		rig.scope.set(speed.id().at(0.75)).on(rig.entity);
-		let running: Vec<_> = (0..20).flat_map(|_| rig.step(0.1)).collect();
-		assert!(!running.is_empty());
-		assert!(names(&running, &["walk", "run"]).iter().all(|name| *name == "run"));
-		assert!(running.iter().all(|event| event.weight() == 0.75));
-	}
-
-	#[test]
-	fn a_transition_fires_its_source_for_the_first_half_then_its_destination() {
-		// Each clip fires every tenth of a second, so every step of a tenth fires exactly one event.
-		let ticks = |name| (0..10).map(move |tick| (name, tick as f32 / 10.0 + 0.05)).collect::<Vec<_>>();
-		let clips = vec![
-			("idle.animation", clip_with_events("idle", 1.0, &ticks("idle"))),
-			("walk.animation", clip_with_events("walk", 1.0, &ticks("walk"))),
-		];
-		let builder = AnimationGraph::builder();
-		let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
-		let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
-		idle.to(walk).anytime(MediaTime::from_seconds_f32(1.0));
-		let mut rig = EventRig::new(pool_of(clips), builder.build(idle).unwrap());
-		rig.step(0.1);
-		rig.step(0.1);
-
-		rig.scope.set(AnimationRequest::from(walk.id())).on(rig.entity);
-		let fired: Vec<_> = (0..15).flat_map(|_| rig.step(0.1)).collect();
-		let sides = names(&fired, &["idle", "walk"]);
-		let switch = sides.iter().position(|name| *name == "walk").expect("the destination fires");
-		assert!(switch > 0, "the source fires first: {sides:?}");
-		assert!(sides[switch..].iter().all(|name| *name == "walk"), "only once: {sides:?}");
-		assert!(fired[..switch].iter().all(|event| event.weight() > 0.5));
-		assert!(fired[switch..].iter().all(|event| event.weight() >= 0.5));
-	}
-
-	fn frame(n: u32) -> Time {
-		Time::new(MediaTime::from_millis(100 * i64::from(n)), MediaTime::from_millis(100))
-	}
-
-	#[test]
-	fn one_jump_request_waits_for_takeoff_plays_the_clip_and_lands() {
-		let scope = MessageScope::standalone("one jump request");
-		let walking_clip = moving_clip("walking", 1.0);
-		let jump_clip = moving_clip("jumping", 2.0);
-		let mut pool = AnimationPool::detached(walking_clip.resident_bytes() + jump_clip.resident_bytes());
-		pool.admit("walking.animation".into(), walking_clip);
-		pool.admit("jumping.animation".into(), jump_clip);
-		let builder = AnimationGraph::builder();
-		let walking = builder.state("walking").with(AnimationClip::looping("walking.animation"));
-		let landed = builder.state("landed").with(AnimationClip::looping("walking.animation"));
-		let jumping = walking
-			.to(landed)
-			.at_frame(5)
-			.with(AnimationClip::once("jumping.animation"))
-			.when(MediaTime::ZERO)
-			.id();
-		let mut system = AnimationSystem::with_pool(&scope, pool);
-		let graph = system.register(builder.build(walking).unwrap());
-		let entity = scope.create(Animator::new(graph)).handle();
-		let mut motion = scope.channel::<RootMotionUpdate>().listener();
-		let mut alley = Alley::new();
-		system.step(frame(1), &mut alley);
-		system.step(frame(2), &mut alley);
-		motion.to_vec();
-
-		// Request once. Subsequent steps receive no requests from gameplay.
-		scope.set(AnimationRequest::from(landed.id())).on(entity);
-		system.step(frame(3), &mut alley);
-		let waiting = motion.to_vec().pop().unwrap();
-		assert_eq!(waiting.state(), Some(walking.id()));
-		assert_eq!(waiting.waiting_for(), Some(landed.id()));
-		let mut saw_jump = false;
-		let mut last = waiting;
-		for tick in 4..25 {
-			system.step(frame(tick), &mut alley);
-			for update in motion.to_vec() {
-				saw_jump |= update.state() == Some(jumping);
-				last = update;
-			}
-		}
-		assert!(saw_jump);
-		assert_eq!(last.state(), Some(landed.id()));
-		assert_eq!(last.waiting_for(), None);
-	}
-
-	#[test]
-	fn world_streams_attach_before_or_after_animators_and_follow_their_lifetime() {
-		use std::{sync::Arc, time::Instant};
-
-		use crate::inspector::{DebugDataStream, DebugDataStreams, StreamOutput};
-
-		// A DDS may precede its animator by a step, accompany it, or join an already playing animator.
-		for arrival in 0..3 {
-			let scope = MessageScope::standalone("animation streams");
-			let clip = moving_clip("idle", 1.0);
-			let mut pool = AnimationPool::detached(clip.resident_bytes());
-			pool.admit("idle.animation".into(), clip);
-			let builder = AnimationGraph::builder();
-			let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
-			let mut system = AnimationSystem::with_pool(&scope, pool);
-			let graph = system.register(builder.build(idle).expect("graph builds"));
-			let entity = Handle::new();
-			let path = std::env::temp_dir().join(format!("animation-dds-{}-{}.ndjson", std::process::id(), entity.id()));
-			let output = Arc::new(StreamOutput::open(path.to_str(), false, Instant::now(), Arc::default()).unwrap());
-			let mut debug = DebugDataStreams::new(&scope, Some(output));
-			let mut alley = Alley::new();
-			let mut publish_stream = || {
-				let created = scope.create(DebugDataStream::new(entity, "Character"));
-				debug.update();
-				created.handle()
-			};
-			if arrival == 0 {
-				publish_stream();
-				system.step(frame(0), &mut alley);
-				assert!(std::fs::read_to_string(&path).unwrap().is_empty());
-			}
-			scope.factory::<Animator>().derive(entity, Animator::new(graph));
-			if arrival == 2 {
-				system.step(frame(0), &mut alley);
-				assert!(std::fs::read_to_string(&path).unwrap().is_empty());
-			}
-			if arrival != 0 {
-				publish_stream();
-			}
-			system.step(frame(1), &mut alley);
-			let records = std::fs::read_to_string(&path).unwrap();
-			let record: serde_json::Value = serde_json::from_str(records.trim()).unwrap();
-			assert_eq!(record["entity"], entity.id());
-			assert_eq!(record["name"], "Character");
-			assert_eq!(record["stream"], "animation");
-
-			// Replacing the animator keeps the DDS; deleting the entity ends the subscription.
-			scope.factory::<Animator>().derive(entity, Animator::new(graph));
-			system.step(frame(2), &mut alley);
-			assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
-			scope.channel::<DeleteMessage>().send(DeleteMessage::new(entity));
-			system.step(frame(3), &mut alley);
-			scope.factory::<Animator>().derive(entity, Animator::new(graph));
-			system.step(frame(4), &mut alley);
-			assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
-			// A fresh DDS can be removed independently of the still-playing animator.
-			let active = scope.create(DebugDataStream::new(entity, "Replacement")).handle();
-			debug.update();
-			system.step(frame(5), &mut alley);
-			assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
-			scope.channel::<DeleteMessage>().send(DeleteMessage::new(active));
-			system.step(frame(6), &mut alley);
-			assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
-			// A DDS created and deleted before output adoption must never begin reporting.
-			let cancelled = scope.create(DebugDataStream::new(entity, "Cancelled")).handle();
-			scope.channel::<DeleteMessage>().send(DeleteMessage::new(cancelled));
-			debug.update();
-			system.step(frame(7), &mut alley);
-			assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
-			std::fs::remove_file(path).unwrap();
-		}
-	}
-
-	#[test]
-	fn system_plays_animators_created_after_it_and_posts_their_root_motion() {
-		let bus = MessageBus::default();
-		let scope = bus.new_scope("world");
-		let idle_clip = moving_clip("idle", 1.0);
-		let walk_clip = moving_clip("walk", 2.0);
-		let mut pool = AnimationPool::detached(idle_clip.resident_bytes() + walk_clip.resident_bytes());
-		pool.admit("idle.animation".into(), idle_clip);
-		pool.admit("walk.animation".into(), walk_clip);
-		let builder = AnimationGraph::builder();
-		let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
-		let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
-		idle.to(walk).anytime(MediaTime::ZERO);
-		walk.to(idle).anytime(MediaTime::ZERO);
-		let graph = builder.build(idle).expect("graph should build");
-		let mut alley = Alley::new();
-
-		let mut system = AnimationSystem::with_pool(&scope, pool);
-		let graph = system.register(graph);
-		let mut root_motion = scope.channel::<RootMotionUpdate>().listener();
-		let entity = scope
-			.create(Animator::new(graph).with_root_motion(RootMotionSettings::full("root")))
-			.handle();
-
-		// The first step adopts the animator and starts its initial clip; the next posts a frame of root motion.
-		system.step(frame(1), &mut alley);
-		system.step(frame(2), &mut alley);
-		let update = root_motion.to_vec();
-		let last = update.last().expect("the step posts root motion");
-		assert_eq!(last.handle(), entity);
-		assert_eq!(last.state(), Some(idle.id()));
-		math::assert_float_eq!(last.delta().translation.x(), 0.1);
-
-		// A request sent to the handle is applied by the next step, and the root motion follows the new clip.
-		scope.set(AnimationRequest::from(walk.id())).on(entity);
-		system.step(frame(3), &mut alley);
-		system.step(frame(4), &mut alley);
-		let last = root_motion.to_vec().pop().expect("the step posts root motion");
-		assert_eq!(last.state(), Some(walk.id()));
-		math::assert_float_eq!(last.delta().translation.x(), 0.2);
-
-		// An animator created again on the handle starts over; a deleted entity leaves and posts nothing more.
-		scope.factory::<Animator>().derive(entity, Animator::new(graph));
-		system.step(frame(5), &mut alley);
-		system.step(frame(6), &mut alley);
-		assert_eq!(root_motion.to_vec().last().and_then(|update| update.state()), Some(idle.id()));
-		scope.channel::<DeleteMessage>().send(DeleteMessage::new(entity));
-		system.step(frame(7), &mut alley);
-		assert!(root_motion.to_vec().iter().all(|update| update.handle() != entity));
-	}
-
-	/// Packs a clip over a skeleton of a moving root, a `hand` one unit above it, and two nodes named `twin`.
+	/// Clip over a skeleton with a moving `root`, a `hand` at y = 1, and two nodes named `twin`.
 	fn armed_clip() -> PackedAnimationData {
 		let hand = LocalTransform {
 			translation: math::Vector::new(0.0, 1.0, 0.0),
@@ -1056,121 +712,413 @@ mod tests {
 		PackedAnimationData::from_resource(animation, Some(skeleton))
 	}
 
-	/// A system playing [`armed_clip`] on one animator, and the routes bone anchors post on.
-	struct AnchorRig {
+	fn pool_of(clips: Vec<(&str, PackedAnimationData)>) -> AnimationPool {
+		let bytes = clips.iter().map(|(_, clip)| clip.resident_bytes()).sum();
+		let mut pool = AnimationPool::detached(bytes);
+		for (id, clip) in clips {
+			pool.admit(id.into(), clip);
+		}
+		pool
+	}
+
+	fn frame(n: u32) -> Time {
+		Time::new(MediaTime::from_millis(100 * i64::from(n)), MediaTime::from_millis(100))
+	}
+
+	fn event_names<'a>(events: &[AnimationEvent], names: &[&'a str]) -> Vec<&'a str> {
+		events
+			.iter()
+			.map(|fired| {
+				*names
+					.iter()
+					.find(|name| AnimationEventId::named(name) == fired.event())
+					.expect("unexpected event")
+			})
+			.collect()
+	}
+
+	struct SystemRig {
 		scope: MessageScope,
 		system: AnimationSystem,
-		owner: Handle,
+		graph: AnimationGraphId,
+		entity: Handle,
+		events: DefaultListener<AnimationEvent>,
+		motion: DefaultListener<RootMotionUpdate>,
 		parented: DefaultListener<ParentedTransformationUpdate>,
 		unparented: DefaultListener<UnparentTransformation>,
 		alley: Alley,
-		tick: u32,
+		now: MediaTime,
 	}
 
-	impl AnchorRig {
-		fn new() -> Self {
-			let scope = MessageScope::standalone("bone anchors");
-			let clip = armed_clip();
-			let mut pool = AnimationPool::detached(clip.resident_bytes());
-			pool.admit("armed.animation".into(), clip);
-			let builder = AnimationGraph::builder();
-			let armed = builder.state("armed").with(AnimationClip::looping("armed.animation"));
-			let mut system = AnimationSystem::with_pool(&scope, pool);
-			let graph = system.register(builder.build(armed).expect("graph builds"));
-			let owner = scope.create(Animator::new(graph)).handle();
+	impl SystemRig {
+		fn with_animator(
+			clips: Vec<(&str, PackedAnimationData)>,
+			graph: AnimationGraph,
+			make_animator: impl FnOnce(AnimationGraphId) -> Animator,
+		) -> Self {
+			let scope = MessageScope::standalone("animation system test");
+			let mut system = AnimationSystem::with_pool(&scope, pool_of(clips));
+			let graph = system.register(graph);
+			let events = scope.channel::<AnimationEvent>().listener();
+			let motion = scope.channel::<RootMotionUpdate>().listener();
+			let parented = scope.channel::<ParentedTransformationUpdate>().listener();
+			let unparented = scope.channel::<UnparentTransformation>().listener();
+			let entity = scope.create(make_animator(graph)).handle();
 			Self {
-				parented: scope.channel::<ParentedTransformationUpdate>().listener(),
-				unparented: scope.channel::<UnparentTransformation>().listener(),
 				scope,
 				system,
-				owner,
+				graph,
+				entity,
+				events,
+				motion,
+				parented,
+				unparented,
 				alley: Alley::new(),
-				tick: 0,
+				now: MediaTime::ZERO,
 			}
 		}
 
-		fn step(&mut self) -> Vec<ParentedTransformationUpdate> {
-			self.tick += 1;
-			self.system.step(frame(self.tick), &mut self.alley);
-			self.parented.to_vec()
+		fn new(clips: Vec<(&str, PackedAnimationData)>, graph: AnimationGraph) -> Self {
+			Self::with_animator(clips, graph, Animator::new)
+		}
+
+		fn with_root_motion(clips: Vec<(&str, PackedAnimationData)>, graph: AnimationGraph) -> Self {
+			Self::with_animator(clips, graph, |g| {
+				Animator::new(g).with_root_motion(RootMotionSettings::full("root"))
+			})
+		}
+
+		fn armed() -> Self {
+			let builder = AnimationGraph::builder();
+			let armed = builder.state("armed").with(AnimationClip::looping("armed.animation"));
+			Self::new(vec![("armed.animation", armed_clip())], builder.build(armed).unwrap())
+		}
+
+		fn step_seconds(&mut self, seconds: f32) -> Vec<AnimationEvent> {
+			let delta = MediaTime::from_seconds_f32(seconds);
+			self.now += delta;
+			self.system.step(Time::new(self.now, delta), &mut self.alley);
+			self.events.to_vec()
+		}
+
+		fn step_100ms(&mut self) {
+			let delta = MediaTime::from_millis(100);
+			self.now += delta;
+			self.system.step(Time::new(self.now, delta), &mut self.alley);
 		}
 	}
 
 	#[test]
-	fn a_bone_anchor_posts_its_node_composed_with_its_offset_relative_to_the_owner() {
-		let mut rig = AnchorRig::new();
+	fn looping_clip_fires_events_in_order_across_wraps_and_respects_step_cap() {
+		let steps = ["start", "left", "right"];
+		let clip = clip_with_events("walk", 1.0, &[("right", 0.75), ("start", 0.0), ("left", 0.25)]);
+		let builder = AnimationGraph::builder();
+		let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
+		let mut rig = SystemRig::new(vec![("walk.animation", clip)], builder.build(walk).unwrap());
+
+		let fired: Vec<_> = (0..13).flat_map(|_| rig.step_seconds(0.1)).collect();
+		assert_eq!(event_names(&fired, &steps)[..5], ["start", "left", "right", "start", "left"]);
+		assert!(fired.iter().all(|e| e.handle() == rig.entity && e.state() == walk.id()));
+		assert!(fired.iter().all(|e| e.weight() == 1.0));
+
+		assert_eq!(
+			event_names(&rig.step_seconds(2.0), &steps),
+			["right", "start", "left", "right", "start", "left"]
+		);
+		assert_eq!(rig.step_seconds(3.0).len(), crate::animation::event::EVENTS_PER_STEP);
+	}
+
+	#[test]
+	fn one_shot_clip_fires_end_event_once() {
+		let clip = clip_with_events("jump", 1.0, &[("land", 1.0)]);
+		let builder = AnimationGraph::builder();
+		let jump = builder.state("jump").with(AnimationClip::once("jump.animation"));
+		let mut rig = SystemRig::new(vec![("jump.animation", clip)], builder.build(jump).unwrap());
+
+		let fired: Vec<_> = (0..20).flat_map(|_| rig.step_seconds(0.1)).collect();
+		assert_eq!(event_names(&fired, &["land"]), ["land"]);
+	}
+
+	#[test]
+	fn blend_fires_events_only_from_heaviest_clip() {
+		let clips = vec![
+			("walk.animation", clip_with_events("walk", 1.0, &[("walk", 0.5)])),
+			("run.animation", clip_with_events("run", 2.0, &[("run", 0.5)])),
+		];
+		let builder = AnimationGraph::builder();
+		let speed = builder.state("speed").linear(
+			AnimationBlend::new()
+				.sample(0.0, AnimationClip::looping("walk.animation"))
+				.sample(1.0, AnimationClip::looping("run.animation")),
+		);
+		let mut rig = SystemRig::new(clips, builder.build(speed).unwrap());
+
+		let walking: Vec<_> = (0..12).flat_map(|_| rig.step_seconds(0.1)).collect();
+		assert_eq!(event_names(&walking, &["walk", "run"]), ["walk"]);
+
+		rig.scope.set(speed.id().at(0.75)).on(rig.entity);
+		let running: Vec<_> = (0..20).flat_map(|_| rig.step_seconds(0.1)).collect();
+		assert!(!running.is_empty());
+		assert!(event_names(&running, &["walk", "run"]).iter().all(|n| *n == "run"));
+		assert!(running.iter().all(|e| e.weight() == 0.75));
+	}
+
+	#[test]
+	fn transition_switches_event_firing_from_source_to_destination_at_midpoint() {
+		let ticks = |name| (0..10).map(move |t| (name, t as f32 / 10.0 + 0.05)).collect::<Vec<_>>();
+		let clips = vec![
+			("idle.animation", clip_with_events("idle", 1.0, &ticks("idle"))),
+			("walk.animation", clip_with_events("walk", 1.0, &ticks("walk"))),
+		];
+		let builder = AnimationGraph::builder();
+		let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
+		let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
+		idle.to(walk).anytime(MediaTime::from_seconds_f32(1.0));
+		let mut rig = SystemRig::new(clips, builder.build(idle).unwrap());
+		rig.step_seconds(0.1);
+		rig.step_seconds(0.1);
+
+		rig.scope.set(AnimationRequest::from(walk.id())).on(rig.entity);
+		let fired: Vec<_> = (0..15).flat_map(|_| rig.step_seconds(0.1)).collect();
+		let sides = event_names(&fired, &["idle", "walk"]);
+		let switch = sides.iter().position(|n| *n == "walk").expect("destination fires");
+		assert!(switch > 0, "{sides:?}");
+		assert!(sides[switch..].iter().all(|n| *n == "walk"), "{sides:?}");
+		assert!(fired[..switch].iter().all(|e| e.weight() > 0.5));
+		assert!(fired[switch..].iter().all(|e| e.weight() >= 0.5));
+	}
+
+	#[test]
+	fn queued_jump_request_waits_for_takeoff_plays_clip_and_lands() {
+		let clips = vec![
+			("walking.animation", moving_clip("walking", 1.0)),
+			("jumping.animation", moving_clip("jumping", 2.0)),
+		];
+		let builder = AnimationGraph::builder();
+		let walking = builder.state("walking").with(AnimationClip::looping("walking.animation"));
+		let landed = builder.state("landed").with(AnimationClip::looping("walking.animation"));
+		let jumping = walking
+			.to(landed)
+			.at_frame(5)
+			.with(AnimationClip::once("jumping.animation"))
+			.when(MediaTime::ZERO)
+			.id();
+		let mut rig = SystemRig::new(clips, builder.build(walking).unwrap());
+		rig.step_100ms();
+		rig.step_100ms();
+		rig.motion.to_vec();
+
+		rig.scope.set(AnimationRequest::from(landed.id())).on(rig.entity);
+		rig.step_100ms();
+		let waiting = rig.motion.to_vec().pop().unwrap();
+		assert_eq!(waiting.state(), Some(walking.id()));
+		assert_eq!(waiting.waiting_for(), Some(landed.id()));
+
+		let mut saw_jump = false;
+		let mut last = waiting;
+		for _ in 4..25 {
+			rig.step_100ms();
+			for update in rig.motion.to_vec() {
+				saw_jump |= update.state() == Some(jumping);
+				last = update;
+			}
+		}
+		assert!(saw_jump);
+		assert_eq!(last.state(), Some(landed.id()));
+		assert_eq!(last.waiting_for(), None);
+	}
+
+	#[test]
+	fn debug_data_streams_attach_in_any_order_and_track_entity_lifetime() {
+		use std::{sync::Arc, time::Instant};
+
+		use crate::inspector::{DebugDataStream, DebugDataStreams, StreamOutput};
+
+		// Test DDS arriving before, alongside, and after its animator.
+		for arrival in 0..3 {
+			let scope = MessageScope::standalone("animation streams");
+			let builder = AnimationGraph::builder();
+			let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
+			let mut system = AnimationSystem::with_pool(&scope, pool_of(vec![("idle.animation", moving_clip("idle", 1.0))]));
+			let graph = system.register(builder.build(idle).unwrap());
+			let entity = Handle::new();
+			let path = std::env::temp_dir().join(format!("animation-dds-{}-{}.ndjson", std::process::id(), entity.id()));
+			let output = Arc::new(StreamOutput::open(path.to_str(), false, Instant::now(), Arc::default()).unwrap());
+			let mut debug = DebugDataStreams::new(&scope, Some(output));
+			let mut alley = Alley::new();
+			let mut publish_stream = || {
+				let created = scope.create(DebugDataStream::new(entity, "Character"));
+				debug.update();
+				created.handle()
+			};
+
+			if arrival == 0 {
+				publish_stream();
+				system.step(frame(0), &mut alley);
+				assert!(std::fs::read_to_string(&path).unwrap().is_empty());
+			}
+			scope.factory::<Animator>().derive(entity, Animator::new(graph));
+			if arrival == 2 {
+				system.step(frame(0), &mut alley);
+				assert!(std::fs::read_to_string(&path).unwrap().is_empty());
+			}
+			if arrival != 0 {
+				publish_stream();
+			}
+			system.step(frame(1), &mut alley);
+			let records = std::fs::read_to_string(&path).unwrap();
+			let record: serde_json::Value = serde_json::from_str(records.trim()).unwrap();
+			assert_eq!(record["entity"], entity.id());
+			assert_eq!(record["name"], "Character");
+			assert_eq!(record["stream"], "animation");
+
+			// Replacing animator keeps DDS; deleting entity ends subscription.
+			scope.factory::<Animator>().derive(entity, Animator::new(graph));
+			system.step(frame(2), &mut alley);
+			assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
+			scope.channel::<DeleteMessage>().send(DeleteMessage::new(entity));
+			system.step(frame(3), &mut alley);
+			scope.factory::<Animator>().derive(entity, Animator::new(graph));
+			system.step(frame(4), &mut alley);
+			assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
+
+			// Fresh DDS can be deleted independently; cancelled DDS before adoption never reports.
+			let active = scope.create(DebugDataStream::new(entity, "Replacement")).handle();
+			debug.update();
+			system.step(frame(5), &mut alley);
+			assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
+			scope.channel::<DeleteMessage>().send(DeleteMessage::new(active));
+			system.step(frame(6), &mut alley);
+			assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
+
+			let cancelled = scope.create(DebugDataStream::new(entity, "Cancelled")).handle();
+			scope.channel::<DeleteMessage>().send(DeleteMessage::new(cancelled));
+			debug.update();
+			system.step(frame(7), &mut alley);
+			assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
+			std::fs::remove_file(path).unwrap();
+		}
+	}
+
+	#[test]
+	fn animator_posts_root_motion_follows_requests_restarts_and_retires_on_delete() {
+		let clips = vec![
+			("idle.animation", moving_clip("idle", 1.0)),
+			("walk.animation", moving_clip("walk", 2.0)),
+		];
+		let builder = AnimationGraph::builder();
+		let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
+		let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
+		idle.to(walk).anytime(MediaTime::ZERO);
+		walk.to(idle).anytime(MediaTime::ZERO);
+		let mut rig = SystemRig::with_root_motion(clips, builder.build(idle).unwrap());
+
+		rig.step_100ms();
+		rig.step_100ms();
+		let last = rig.motion.to_vec().pop().expect("root motion");
+		assert_eq!(last.handle(), rig.entity);
+		assert_eq!(last.state(), Some(idle.id()));
+		math::assert_float_eq!(last.delta().translation.x(), 0.1);
+
+		rig.scope.set(AnimationRequest::from(walk.id())).on(rig.entity);
+		rig.step_100ms();
+		rig.step_100ms();
+		let last = rig.motion.to_vec().pop().expect("walk root motion");
+		assert_eq!(last.state(), Some(walk.id()));
+		math::assert_float_eq!(last.delta().translation.x(), 0.2);
+
+		// Re-deriving Animator restarts at initial state; deleting entity stops updates.
+		rig.scope.factory::<Animator>().derive(rig.entity, Animator::new(rig.graph));
+		rig.step_100ms();
+		rig.step_100ms();
+		assert_eq!(rig.motion.to_vec().last().and_then(|u| u.state()), Some(idle.id()));
+
+		rig.scope.channel::<DeleteMessage>().send(DeleteMessage::new(rig.entity));
+		rig.step_100ms();
+		assert!(rig.motion.to_vec().iter().all(|u| u.handle() != rig.entity));
+	}
+
+	#[test]
+	fn bone_anchor_posts_composed_transform_and_cleans_up_on_delete() {
+		let mut rig = SystemRig::armed();
 		let weapon = Handle::new();
 		let offset = Transform::from_position(math::Point::new(0.0, 0.0, 2.0));
 		let anchor = rig
 			.scope
-			.create(Anchor::new(Bone::new(rig.owner, "hand"), weapon).with_offset(offset))
+			.create(Anchor::new(Bone::new(rig.entity, "hand"), weapon).with_offset(offset))
 			.handle();
-		// An entity anchor is the anchor system's, not the animation system's.
-		rig.scope.create(Anchor::new(rig.owner, Handle::new()));
-		rig.step();
-		let posted = rig.step();
+		// Entity anchors are ignored by the animation system.
+		rig.scope.create(Anchor::new(rig.entity, Handle::new()));
+		rig.step_100ms();
+		rig.parented.to_vec();
+		rig.step_100ms();
+		let posted = rig.parented.to_vec();
 		let [update] = posted.as_slice() else {
-			panic!("one update per bone anchor: {posted:?}");
+			panic!("expected 1 update, got {posted:?}");
 		};
-		assert_eq!((update.handle(), update.parent()), (weapon, rig.owner));
-		let position = update.local().get_position();
-		// The root moves one unit per second along x, and two steps of a tenth have played.
-		math::assert_float_eq!(position.x(), 0.2);
-		math::assert_float_eq!(position.y(), 1.0);
-		math::assert_float_eq!(position.z(), 2.0);
+		assert_eq!((update.handle(), update.parent()), (weapon, rig.entity));
+		let pos = update.local().get_position();
+		math::assert_float_eq!(pos.x(), 0.2);
+		math::assert_float_eq!(pos.y(), 1.0);
+		math::assert_float_eq!(pos.z(), 2.0);
 
-		// Deleting the anchor unparents its target; deleting the owner of another one stops it quietly.
+		// Deleting anchor unparents target; deleting owner stops quietly without unparenting.
 		rig.scope.channel::<DeleteMessage>().send(DeleteMessage::new(anchor));
-		assert!(rig.step().is_empty());
+		rig.step_100ms();
+		assert!(rig.parented.to_vec().is_empty());
 		assert_eq!(rig.unparented.to_vec(), [UnparentTransformation::new(weapon)]);
-		rig.scope.create(Anchor::new(Bone::new(rig.owner, "root"), weapon));
-		assert_eq!(rig.step().len(), 1);
-		rig.scope.channel::<DeleteMessage>().send(DeleteMessage::new(rig.owner));
-		assert!(rig.step().is_empty());
+
+		rig.scope.create(Anchor::new(Bone::new(rig.entity, "root"), weapon));
+		rig.step_100ms();
+		assert_eq!(rig.parented.to_vec().len(), 1);
+		rig.scope.channel::<DeleteMessage>().send(DeleteMessage::new(rig.entity));
+		rig.step_100ms();
+		assert!(rig.parented.to_vec().is_empty());
 		assert!(rig.unparented.to_vec().is_empty());
 	}
 
 	#[test]
-	fn a_bone_anchor_naming_a_missing_or_ambiguous_node_posts_nothing() {
-		let mut rig = AnchorRig::new();
-		rig.scope.create(Anchor::new(Bone::new(rig.owner, "tail"), Handle::new()));
-		rig.scope.create(Anchor::new(Bone::new(rig.owner, "twin"), Handle::new()));
-		rig.step();
-		assert!(rig.step().is_empty());
-		assert!(rig.step().is_empty());
+	fn bone_anchor_ignores_missing_or_ambiguous_nodes() {
+		let mut rig = SystemRig::armed();
+		rig.scope.create(Anchor::new(Bone::new(rig.entity, "tail"), Handle::new()));
+		rig.scope.create(Anchor::new(Bone::new(rig.entity, "twin"), Handle::new()));
+		rig.step_100ms();
+		rig.parented.to_vec();
+		rig.step_100ms();
+		assert!(rig.parented.to_vec().is_empty());
+		rig.step_100ms();
+		assert!(rig.parented.to_vec().is_empty());
 	}
 
 	#[cfg(feature = "headed")]
 	#[test]
-	fn a_sequenced_clip_poses_the_animator_at_the_senders_time_over_its_graph_until_released() {
-		// The graph stands still; the sequenced clip moves the root two units along x per second.
+	fn sequenced_clip_overrides_pose_at_sender_time_until_released() {
 		let clips = vec![
 			("idle.animation", moving_clip("idle", 0.0)),
 			("bow.animation", moving_clip("bow", 2.0)),
 		];
 		let builder = AnimationGraph::builder();
 		let idle = builder.state("idle").with(AnimationClip::looping("idle.animation"));
-		let mut rig = EventRig::new(pool_of(clips), builder.build(idle).unwrap());
+		let mut rig = SystemRig::new(clips, builder.build(idle).unwrap());
 		let mut poses = rig.scope.channel::<UpdatePose>().listener();
-		// The root's x in the last pose posted.
-		let mut root_x = |rig: &mut EventRig, seconds: f32| {
-			rig.step(seconds);
-			let pose = poses.to_vec().pop().expect("the animator posts a pose");
-			let (_, _, translation) = pose.global_matrices()[0]
+		let mut root_x = |rig: &mut SystemRig, seconds: f32| {
+			rig.step_seconds(seconds);
+			let pose = poses.to_vec().pop().expect("pose");
+			let (_, _, t) = pose.global_matrices()[0]
 				.to_scale_rotation_translation::<math::WorldSpace>()
-				.expect("a pose of rigid transforms");
-			translation.x()
+				.unwrap();
+			t.x()
 		};
 
-		let bow = AnimationSequence::Play {
-			clip: "bow.animation".into(),
-			time: 0.5,
-			weight: 1.0,
-		};
-		rig.scope.set(bow).on(rig.entity);
+		rig.scope
+			.set(AnimationSequence::Play {
+				clip: "bow.animation".into(),
+				time: 0.5,
+				weight: 1.0,
+			})
+			.on(rig.entity);
 		math::assert_float_eq!(root_x(&mut rig, 0.1), 1.0);
 
-		// The sender owns the time, so it can go backward, and the weight blends over the graph.
 		rig.scope
 			.set(AnimationSequence::At { time: 0.25, weight: 0.5 })
 			.on(rig.entity);
@@ -1181,51 +1129,42 @@ mod tests {
 	}
 
 	#[test]
-	fn a_driven_animator_posts_no_root_motion_until_released_and_a_sequenced_pose_keeps_the_graphs() {
+	fn driven_suppresses_root_motion_while_sequenced_pose_keeps_graph_root_motion() {
 		use crate::simulation::space::Driven;
 
-		// The graph walks the root one unit along x per second; the sequenced clip would move it two.
 		let clips = vec![
 			("walk.animation", moving_clip("walk", 1.0)),
 			("bow.animation", moving_clip("bow", 2.0)),
 		];
 		let builder = AnimationGraph::builder();
 		let walk = builder.state("walk").with(AnimationClip::looping("walk.animation"));
-		let scope = MessageScope::standalone("driven animator");
-		let mut system = AnimationSystem::with_pool(&scope, pool_of(clips));
-		let graph = system.register(builder.build(walk).unwrap());
-		let mut root_motion = scope.channel::<RootMotionUpdate>().listener();
-		let entity = scope
-			.create(Animator::new(graph).with_root_motion(RootMotionSettings::full("root")))
-			.handle();
-		let mut alley = Alley::new();
-		let mut tick = 0;
-		// The root motion along x of the last update the next step posts.
-		let mut step = |system: &mut AnimationSystem| {
-			tick += 1;
-			system.step(frame(tick), &mut alley);
-			let update = root_motion.to_vec().pop().expect("the animator posts root motion");
-			assert_eq!(update.handle(), entity);
+		let mut rig = SystemRig::with_root_motion(clips, builder.build(walk).unwrap());
+		let step_dx = |rig: &mut SystemRig| {
+			rig.step_100ms();
+			let update = rig.motion.to_vec().pop().expect("root motion");
+			assert_eq!(update.handle(), rig.entity);
 			update.delta().translation.x()
 		};
-		step(&mut system);
-		math::assert_float_eq!(step(&mut system), 0.1);
 
-		// A sequenced pose on an undriven animator only blends the pose: the graph's root motion still moves it.
-		let bow = AnimationSequence::Play {
-			clip: "bow.animation".into(),
-			time: 0.5,
-			weight: 1.0,
-		};
-		scope.set(bow).on(entity);
-		math::assert_float_eq!(step(&mut system), 0.1);
+		step_dx(&mut rig);
+		math::assert_float_eq!(step_dx(&mut rig), 0.1);
 
-		// The driver places a driven entity, so its animator posts no root motion until it's released.
-		scope.factory::<Driven>().derive(entity, Driven::by(Handle::new()));
-		math::assert_float_eq!(step(&mut system), 0.0);
-		scope.set(AnimationSequence::Release).on(entity);
-		math::assert_float_eq!(step(&mut system), 0.0);
-		scope.factory::<Driven>().derive(entity, Driven::released());
-		math::assert_float_eq!(step(&mut system), 0.1);
+		// Sequenced pose blends pose only; graph root motion continues.
+		rig.scope
+			.set(AnimationSequence::Play {
+				clip: "bow.animation".into(),
+				time: 0.5,
+				weight: 1.0,
+			})
+			.on(rig.entity);
+		math::assert_float_eq!(step_dx(&mut rig), 0.1);
+
+		// Driven suppresses root motion until explicitly released.
+		rig.scope.factory::<Driven>().derive(rig.entity, Driven::by(Handle::new()));
+		math::assert_float_eq!(step_dx(&mut rig), 0.0);
+		rig.scope.set(AnimationSequence::Release).on(rig.entity);
+		math::assert_float_eq!(step_dx(&mut rig), 0.0);
+		rig.scope.factory::<Driven>().derive(rig.entity, Driven::released());
+		math::assert_float_eq!(step_dx(&mut rig), 0.1);
 	}
 }

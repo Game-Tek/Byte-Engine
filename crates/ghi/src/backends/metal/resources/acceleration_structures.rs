@@ -12,7 +12,7 @@ use objc2_metal::{MTLAccelerationStructure as _, MTLBuffer as _, MTLDevice as _}
 use smallvec::SmallVec;
 
 use crate::resources::rt::{BuildState, index_bytes};
-use crate::{BottomLevelAccelerationStructureHandle, MAX_FRAMES_IN_FLIGHT, TopLevelAccelerationStructureHandle};
+use crate::{BottomLevelAccelerationStructureHandle, TopLevelAccelerationStructureHandle};
 
 /// The byte size of one instance record Metal reads while building an instance acceleration structure.
 pub(crate) const INSTANCE_DESCRIPTOR_SIZE: usize = size_of::<mtl::MTLIndirectAccelerationStructureInstanceDescriptor>();
@@ -31,13 +31,8 @@ pub(crate) struct BottomLevel {
 	pub(crate) build_state: BuildState,
 }
 
-/// The `TopLevel` struct owns the copies of one top-level acceleration structure, one for each frame in flight.
-pub(crate) struct TopLevel {
-	/// The copy a frame builds and reads, by the frame's sequence index.
-	pub(crate) copies: SmallVec<[TopLevelCopy; MAX_FRAMES_IN_FLIGHT]>,
-	pub(crate) max_instance_count: u32,
-	pub(crate) build_scratch_size: usize,
-}
+/// The `TopLevel` type owns the copies of one top-level acceleration structure, one for each frame in flight.
+pub(crate) type TopLevel = crate::resources::rt::TopLevel<TopLevelCopy>;
 
 /// The `TopLevelCopy` struct is the copy of a top-level structure that one frame sequence builds and traces.
 pub(crate) struct TopLevelCopy {
@@ -114,7 +109,7 @@ impl AccelerationStructures {
 	) {
 		for structure in self
 			.store
-			.take_released_compaction_sources(|top_level| top_level.copies.iter().filter_map(|copy| copy.built_epoch).min())
+			.take_released_compaction_sources(|top_level| top_level.min_built_epoch(|copy| copy.built_epoch))
 		{
 			unpin(&structure);
 		}

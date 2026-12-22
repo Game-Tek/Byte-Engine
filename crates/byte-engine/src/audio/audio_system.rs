@@ -1325,58 +1325,110 @@ mod tests {
 	use crate::audio::{
 		generator::{Generator, PlaybackSettings, PlaybackState},
 		graph::{AudioGraphRenderPlan, AudioProcessContext, AudioProcessor, PlaybackRate, SamplePlaybackMode},
-		sample_loader::AudioSampleLease,
+		sample_loader::{AudioSampleLease, TestStream},
 		spatial::{self, Placement},
 		voice::Voice,
 	};
 
-	/// A point source at `position` in its microphone's space, heard by a microphone without a front.
-	fn point(position: [f32; 3]) -> Placement {
-		Placement::at(position, spatial::Front::POINT)
-	}
+	const UNITY: PlaybackRate = PlaybackRate::UNITY;
+
+	fn point(pos: [f32; 3]) -> Placement { Placement::at(pos, spatial::Front::POINT) }
+	fn rate(numerator: u64, denominator: u64) -> PlaybackRate { PlaybackRate { numerator, denominator } }
 
 	#[derive(Clone)]
 	struct ConstantGenerator {
 		value: f32,
-		// Leaked so the `'static` boxed generator can report back to the test without shared ownership.
 		observed: &'static Mutex<Vec<(u32, u64)>>,
-	}
-
-	fn observations() -> &'static Mutex<Vec<(u32, u64)>> {
-		Box::leak(Box::new(Mutex::new(Vec::new())))
 	}
 
 	impl Generator for ConstantGenerator {
 		fn render<'a>(&self, settings: PlaybackSettings, state: PlaybackState, buffer: &'a mut [f32]) -> Option<&'a [f32]> {
-			self.observed
-				.lock()
-				.expect("expected test value")
-				.push((settings.sample_rate, state.current_sample));
-			for sample in buffer.iter_mut() {
-				*sample += self.value;
-			}
+			self.observed.lock().unwrap().push((settings.sample_rate, state.current_sample));
+			for s in buffer.iter_mut() { *s += self.value; }
 			Some(buffer)
 		}
+		fn done(&self, _: PlaybackSettings, _: PlaybackState) -> bool { false }
+	}
 
-		fn done(&self, _settings: PlaybackSettings, _state: PlaybackState) -> bool {
-			false
+	fn sample_node(samples: &[f32], src_rate: u32, mode: SamplePlaybackMode, rate: PlaybackRate) -> SampleNode {
+		SampleNode::new(AudioSampleLease::for_test(src_rate, samples.to_vec().into_boxed_slice()), mode, rate)
+	}
+
+	fn render_node(node: &mut SampleNode, out_rate: u32, len: usize) -> Vec<f32> {
+		let mut buf = vec![0.0; len];
+		for dst in &mut buf {
+			let Some(s) = node.next(out_rate) else { break };
+			*dst += s;
 		}
+		buf
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn player(
+		layout: ChannelLayout, placement: Placement, channels: usize, samples: &[f32],
+		src_rate: u32, mode: SamplePlaybackMode, rate: PlaybackRate, processors: impl IntoIterator<Item = AudioProcessor>,
+	) -> AudioGraphPlayer {
+		let plan = AudioGraphRenderPlan {
+			playback_mode: mode, playback_rate: rate, processors: processors.into_iter().collect(), muted: false, muted_drain_latency: 0,
+		}.prepare(channels);
+		let pan = spatial::pan(layout, placement, channels);
+		let gains = Gains::new(pan.scaled(plan.output_gain));
+		AudioGraphPlayer::new(
+			Voice::new(0, 0),
+			AudioSampleLease::for_test_with_channels(src_rate, channels, samples.to_vec().into_boxed_slice()),
+			plan, pan, spatial::mix_inputs(layout, placement, channels), gains,
+		)
+	}
+
+	fn mono(samples: &[f32], src_rate: u32, mode: SamplePlaybackMode, rate: PlaybackRate, procs: impl IntoIterator<Item = AudioProcessor>) -> AudioGraphPlayer {
+		player(ChannelLayout::Mono, Placement::NonDiegetic, 1, samples, src_rate, mode, rate, procs)
+	}
+
+	fn one_shot(layout: ChannelLayout, placement: Placement, ch: usize, samples: &[f32], procs: impl IntoIterator<Item = AudioProcessor>) -> AudioGraphPlayer {
+		player(layout, placement, ch, samples, 48_000, SamplePlaybackMode::Once, UNITY, procs)
+	}
+
+	fn render_mono(p: &mut AudioGraphPlayer, out_rate: u32, buf: &mut [f32]) {
+		let scratch_len = buf.len() * 2;
+		p.render(&mut AudioProcessContext::new(), out_rate, buf.as_chunks_mut::<1>().0, &mut vec![0.0; scratch_len]);
+	}
+
+	fn render_frames<const C: usize>(p: &mut AudioGraphPlayer, frames: usize) -> Vec<[f32; C]> {
+		let mut buf = vec![[0.0; C]; frames];
+		p.render(&mut AudioProcessContext::new(), 48_000, &mut buf, &mut vec![0.0; frames * 2]);
+		buf
+	}
+
+	fn assert_close(actual: &[f32], expected: &[f32]) {
+		assert_eq!(actual.len(), expected.len());
+		for (a, e) in actual.iter().zip(expected) { assert!((a - e).abs() < 1e-5, "expected {e}, got {a}"); }
+	}
+
+	fn render_unity(node: &mut SampleNode, frames: usize) -> Vec<f32> {
+		let mut out = Vec::new();
+		node.process_unity_runs::<1>(frames, |_, run| out.extend(run.iter().map(|[s]| s)));
+		out
+	}
+
+	fn normalized(samples: impl IntoIterator<Item = i16>) -> Vec<f32> {
+		samples.into_iter().map(|s| f32::from(s) / 32_768.0).collect()
+	}
+
+	fn test_stream(looping: bool) -> (TestStream, SampleNode, Vec<i16>) {
+		let samples: Vec<i16> = (0..10).map(|f| f * 100).collect();
+		let (stream, lease) = TestStream::new(&samples, 4, looping);
+		let mode = if looping { SamplePlaybackMode::Loop } else { SamplePlaybackMode::Once };
+		(stream, SampleNode::new(lease, mode, UNITY), samples)
 	}
 
 	#[test]
 	fn a_period_mixes_every_generator_at_its_own_timeline_position() {
-		let observed = observations();
+		let observed: &'static Mutex<Vec<(u32, u64)>> = Box::leak(Box::new(Mutex::new(Vec::new())));
 		let mut mixer = Mixer {
 			sample_rate: 48_000,
 			sources: vec![
-				Source {
-					generator: Box::new(ConstantGenerator { value: 0.25, observed }),
-					current_sample: 128,
-				},
-				Source {
-					generator: Box::new(ConstantGenerator { value: -0.1, observed }),
-					current_sample: u64::from(u32::MAX) + 3,
-				},
+				Source { generator: Box::new(ConstantGenerator { value: 0.25, observed }), current_sample: 128 },
+				Source { generator: Box::new(ConstantGenerator { value: -0.1, observed }), current_sample: u64::from(u32::MAX) + 3 },
 			],
 			generator_gains: Gains::new(spatial::pan(ChannelLayout::Mono, Placement::NonDiegetic, 1)),
 			audio_graphs: Vec::new(),
@@ -1384,509 +1436,197 @@ mod tests {
 			scratch: vec![0.0; 8],
 		};
 		let mut buffer = [[0.5]; 4];
-
 		mixer.mix(&mut buffer);
-
-		assert_samples_close(buffer.as_flattened(), &[0.15; 4]);
-		assert_eq!(
-			*observed.lock().expect("expected test value"),
-			[(48_000, 128), (48_000, u64::from(u32::MAX) + 3)]
-		);
-	}
-
-	fn sample_node(samples: &[f32], source_rate: u32, playback_mode: SamplePlaybackMode) -> SampleNode {
-		SampleNode::new(
-			AudioSampleLease::for_test(source_rate, samples.to_vec().into_boxed_slice()),
-			playback_mode,
-			PlaybackRate::UNITY,
-		)
-	}
-
-	fn render_sample_node(node: &mut SampleNode, output_sample_rate: u32, buffer: &mut [f32]) {
-		for destination in buffer {
-			let Some(sample) = node.next(output_sample_rate) else {
-				break;
-			};
-			*destination += sample;
-		}
-	}
-
-	fn plan(
-		playback_mode: SamplePlaybackMode,
-		playback_rate: PlaybackRate,
-		processors: impl IntoIterator<Item = AudioProcessor>,
-		channels: usize,
-	) -> crate::audio::graph::PreparedAudioGraphRenderPlan {
-		AudioGraphRenderPlan {
-			playback_mode,
-			playback_rate,
-			processors: processors.into_iter().collect(),
-			muted: false,
-			muted_drain_latency: 0,
-		}
-		.prepare(channels)
-	}
-
-	/// A player of `channels`-channel `samples` heard from `placement` on `layout`, at its plan's output gain.
-	fn placed_player(
-		layout: ChannelLayout,
-		placement: Placement,
-		channels: usize,
-		samples: &[f32],
-		plan: crate::audio::graph::PreparedAudioGraphRenderPlan,
-		source_rate: u32,
-	) -> AudioGraphPlayer {
-		let pan = spatial::pan(layout, placement, channels);
-		let gains = Gains::new(pan.scaled(plan.output_gain));
-		AudioGraphPlayer::new(
-			Voice::new(0, 0),
-			AudioSampleLease::for_test_with_channels(source_rate, channels, samples.to_vec().into_boxed_slice()),
-			plan,
-			pan,
-			spatial::mix_inputs(layout, placement, channels),
-			gains,
-		)
-	}
-
-	/// A player on a mono output, heard non-diegetic at its plan's output gain.
-	fn graph_player(
-		samples: &[f32],
-		source_rate: u32,
-		playback_mode: SamplePlaybackMode,
-		playback_rate: PlaybackRate,
-		processors: impl IntoIterator<Item = AudioProcessor>,
-	) -> AudioGraphPlayer {
-		let plan = plan(playback_mode, playback_rate, processors, 1);
-		placed_player(ChannelLayout::Mono, Placement::NonDiegetic, 1, samples, plan, source_rate)
-	}
-
-	/// A one-shot player at the device rate heard from `placement` on `layout`.
-	fn one_shot(
-		layout: ChannelLayout,
-		placement: Placement,
-		channels: usize,
-		samples: &[f32],
-		processors: impl IntoIterator<Item = AudioProcessor>,
-	) -> AudioGraphPlayer {
-		let plan = plan(SamplePlaybackMode::Once, PlaybackRate::UNITY, processors, channels);
-		placed_player(layout, placement, channels, samples, plan, 48_000)
-	}
-
-	fn muted_graph_player(
-		samples: &[f32],
-		source_rate: u32,
-		playback_mode: SamplePlaybackMode,
-		playback_rate: PlaybackRate,
-		drain_latency: usize,
-	) -> AudioGraphPlayer {
-		let mut player = graph_player(samples, source_rate, playback_mode, playback_rate, []);
-		player.muted = true;
-		player.drain_latency = drain_latency;
-		player
-	}
-
-	fn render_graph(player: &mut AudioGraphPlayer, output_sample_rate: u32, buffer: &mut [f32]) {
-		let mut graph_buffer = vec![0.0; buffer.len() * 2];
-		player.render(
-			&mut AudioProcessContext::new(),
-			output_sample_rate,
-			buffer.as_chunks_mut::<1>().0,
-			&mut graph_buffer,
-		);
-	}
-
-	fn render_frames<const C: usize>(player: &mut AudioGraphPlayer, frames: usize) -> Vec<[f32; C]> {
-		let mut buffer = vec![[0.0; C]; frames];
-		let mut graph_buffer = vec![0.0; frames * 2];
-		player.render(&mut AudioProcessContext::new(), 48_000, &mut buffer, &mut graph_buffer);
-		buffer
-	}
-
-	fn assert_samples_close(actual: &[f32], expected: &[f32]) {
-		assert_eq!(actual.len(), expected.len());
-		for (actual, expected) in actual.iter().zip(expected) {
-			assert!((actual - expected).abs() < 0.000_01, "expected {expected}, got {actual}");
-		}
+		assert_close(buffer.as_flattened(), &[0.15; 4]);
+		assert_eq!(*observed.lock().unwrap(), [(48_000, 128), (48_000, u64::from(u32::MAX) + 3)]);
 	}
 
 	#[test]
 	fn looping_sample_continues_across_output_periods() {
-		let mut player = sample_node(&[0.0, 1.0, 2.0], 48_000, SamplePlaybackMode::Loop);
-		let mut first = [0.0; 2];
-		let mut second = [0.0; 5];
-
-		render_sample_node(&mut player, 48_000, &mut first);
-		render_sample_node(&mut player, 48_000, &mut second);
-
-		assert_eq!(first, [0.0, 1.0]);
-		assert_eq!(second, [2.0, 0.0, 1.0, 2.0, 0.0]);
-		assert!(!player.finished);
+		let mut node = sample_node(&[0.0, 1.0, 2.0], 48_000, SamplePlaybackMode::Loop, UNITY);
+		assert_eq!(render_node(&mut node, 48_000, 2), [0.0, 1.0]);
+		assert_eq!(render_node(&mut node, 48_000, 5), [2.0, 0.0, 1.0, 2.0, 0.0]);
+		assert!(!node.finished);
 	}
 
 	#[test]
 	fn one_shot_clamps_its_last_resampled_frame_then_finishes() {
-		let mut same_rate = sample_node(&[0.0, 1.0, 2.0], 48_000, SamplePlaybackMode::Once);
-		let mut same_rate_output = [0.0; 5];
-		render_sample_node(&mut same_rate, 48_000, &mut same_rate_output);
-
-		assert_eq!(same_rate_output, [0.0, 1.0, 2.0, 0.0, 0.0]);
-		assert!(same_rate.finished);
-
-		let mut upsampled = sample_node(&[0.0, 1.0, 2.0], 2, SamplePlaybackMode::Once);
-		let mut upsampled_output = [0.0; 6];
-		render_sample_node(&mut upsampled, 4, &mut upsampled_output);
-
-		assert_eq!(upsampled_output, [0.0, 0.5, 1.0, 1.5, 2.0, 2.0]);
-		assert!(upsampled.finished);
+		for (src, out, expected) in [(48_000, 48_000, [0.0, 1.0, 2.0, 0.0, 0.0].as_slice()), (2, 4, &[0.0, 0.5, 1.0, 1.5, 2.0, 2.0])] {
+			let mut node = sample_node(&[0.0, 1.0, 2.0], src, SamplePlaybackMode::Once, UNITY);
+			assert_eq!(render_node(&mut node, out, expected.len()), expected);
+			assert!(node.finished);
+		}
 	}
 
 	#[test]
 	fn downsampling_advances_over_intermediate_source_frames() {
-		let mut player = sample_node(&[0.0, 1.0, 2.0, 3.0, 4.0], 4, SamplePlaybackMode::Once);
-		let mut output = [0.0; 3];
-
-		render_sample_node(&mut player, 2, &mut output);
-
-		assert_eq!(output, [0.0, 2.0, 4.0]);
-		assert!(player.finished);
+		let mut node = sample_node(&[0.0, 1.0, 2.0, 3.0, 4.0], 4, SamplePlaybackMode::Once, UNITY);
+		assert_eq!(render_node(&mut node, 2, 3), [0.0, 2.0, 4.0]);
+		assert!(node.finished);
 	}
 
 	#[test]
 	fn rational_resampling_is_stable_across_period_boundaries() {
 		let expected = [0.0, 6.666_666_5, 13.333_333, 20.0, 6.666_666_5, 3.333_333_3, 10.0, 16.666_666];
-		let mut split = sample_node(&[0.0, 10.0, 20.0], 2, SamplePlaybackMode::Loop);
-		let mut first = [0.0; 3];
-		let mut second = [0.0; 5];
-		render_sample_node(&mut split, 3, &mut first);
-		render_sample_node(&mut split, 3, &mut second);
-
-		let mut contiguous = sample_node(&[0.0, 10.0, 20.0], 2, SamplePlaybackMode::Loop);
-		let mut whole = [0.0; 8];
-		render_sample_node(&mut contiguous, 3, &mut whole);
-
-		assert_samples_close(&first, &expected[..3]);
-		assert_samples_close(&second, &expected[3..]);
-		assert_samples_close(&whole, &expected);
-
-		assert_eq!(split.playhead.source_frame, contiguous.playhead.source_frame);
-		assert_eq!(split.playhead.rate_phase, contiguous.playhead.rate_phase);
+		let (mut split, mut contiguous) = (
+			sample_node(&[0.0, 10.0, 20.0], 2, SamplePlaybackMode::Loop, UNITY),
+			sample_node(&[0.0, 10.0, 20.0], 2, SamplePlaybackMode::Loop, UNITY),
+		);
+		assert_close(&render_node(&mut split, 3, 3), &expected[..3]);
+		assert_close(&render_node(&mut split, 3, 5), &expected[3..]);
+		assert_close(&render_node(&mut contiguous, 3, 8), &expected);
+		assert_eq!((split.playhead.source_frame, split.playhead.rate_phase), (contiguous.playhead.source_frame, contiguous.playhead.rate_phase));
 	}
 
 	#[test]
 	fn rational_phase_has_no_long_term_44100_to_48000_drift() {
-		let samples = vec![0.0; 50_000];
-		let mut player = sample_node(&samples, 44_100, SamplePlaybackMode::Once);
-		let mut output = vec![0.0; 48_000];
-
-		render_sample_node(&mut player, 48_000, &mut output);
-
-		assert_eq!(player.playhead.source_frame, 44_100);
-		assert_eq!(player.playhead.rate_phase, 0);
-		assert!(!player.finished);
+		let mut node = sample_node(&vec![0.0; 50_000], 44_100, SamplePlaybackMode::Once, UNITY);
+		render_node(&mut node, 48_000, 48_000);
+		assert_eq!((node.playhead.source_frame, node.playhead.rate_phase, node.finished), (44_100, 0, false));
 	}
 
 	#[test]
 	fn varispeed_changes_playback_duration_and_sample_pitch_together() {
-		let mut faster = graph_player(
-			&[0.0, 1.0, 2.0, 3.0, 4.0],
-			4,
-			SamplePlaybackMode::Once,
-			PlaybackRate {
-				numerator: 2,
-				denominator: 1,
-			},
-			[],
-		);
-		let mut faster_output = [0.0; 5];
-		render_graph(&mut faster, 4, &mut faster_output);
-
-		assert_eq!(faster_output, [0.0, 2.0, 4.0, 0.0, 0.0]);
-		assert!(faster.finished());
-
-		let mut slower = graph_player(
-			&[0.0, 1.0, 2.0],
-			4,
-			SamplePlaybackMode::Once,
-			PlaybackRate {
-				numerator: 1,
-				denominator: 2,
-			},
-			[],
-		);
-		let mut slower_output = [0.0; 6];
-		render_graph(&mut slower, 4, &mut slower_output);
-
-		assert_eq!(slower_output, [0.0, 0.5, 1.0, 1.5, 2.0, 2.0]);
-		assert!(slower.finished());
+		for (samples, r, expected) in [
+			([0.0, 1.0, 2.0, 3.0, 4.0].as_slice(), rate(2, 1), [0.0, 2.0, 4.0, 0.0, 0.0].as_slice()),
+			(&[0.0, 1.0, 2.0], rate(1, 2), &[0.0, 0.5, 1.0, 1.5, 2.0, 2.0]),
+		] {
+			let mut p = mono(samples, 4, SamplePlaybackMode::Once, r, []);
+			let mut out = vec![0.0; expected.len()];
+			render_mono(&mut p, 4, &mut out);
+			assert_eq!(out, expected);
+			assert!(p.finished());
+		}
 	}
 
 	#[test]
 	fn muted_graph_advances_timing_without_touching_the_mix_buffer() {
-		let mut player = muted_graph_player(
-			&[1.0, 2.0, 3.0],
-			4,
-			SamplePlaybackMode::Once,
-			PlaybackRate {
-				numerator: 1,
-				denominator: 2,
-			},
-			2,
-		);
-		let mut buffer = [0.25; 8];
-
-		render_graph(&mut player, 4, &mut buffer);
-
-		assert_eq!(buffer, [0.25; 8]);
-		assert!(player.sample.finished);
-		assert_eq!(player.drain_remaining, Some(0));
-		assert!(player.finished());
+		let mut p = mono(&[1.0, 2.0, 3.0], 4, SamplePlaybackMode::Once, rate(1, 2), []);
+		(p.muted, p.drain_latency) = (true, 2);
+		let mut buf = [0.25; 8];
+		render_mono(&mut p, 4, &mut buf);
+		assert_eq!(buf, [0.25; 8]);
+		assert_eq!((p.sample.finished, p.drain_remaining, p.finished()), (true, Some(0), true));
 	}
 
 	#[test]
 	fn muted_one_shot_bulk_advance_matches_sample_by_sample_timing() {
-		let rate = PlaybackRate {
-			numerator: 3,
-			denominator: 2,
-		};
-		let mut expected = SampleNode::new(
-			AudioSampleLease::for_test(5, vec![0.0; 7].into_boxed_slice()),
-			SamplePlaybackMode::Once,
-			rate,
+		let (mut expected, mut actual) = (
+			sample_node(&[0.0; 7], 5, SamplePlaybackMode::Once, rate(3, 2)),
+			sample_node(&[0.0; 7], 5, SamplePlaybackMode::Once, rate(3, 2)),
 		);
-		let mut actual = SampleNode::new(
-			AudioSampleLease::for_test(5, vec![0.0; 7].into_boxed_slice()),
-			SamplePlaybackMode::Once,
-			rate,
+		let count = (0..16).take_while(|_| expected.next(8).is_some()).count();
+		assert_eq!(actual.advance_muted(8, 16), count);
+		assert_eq!(
+			(actual.playhead.source_frame, actual.playhead.rate_phase, actual.finished),
+			(expected.playhead.source_frame, expected.playhead.rate_phase, expected.finished)
 		);
-
-		let expected_count = (0..16).take_while(|_| expected.next(8).is_some()).count();
-		let actual_count = actual.advance_muted(8, 16);
-
-		assert_eq!(actual_count, expected_count);
-		assert_eq!(actual.playhead.source_frame, expected.playhead.source_frame);
-		assert_eq!(actual.playhead.rate_phase, expected.playhead.rate_phase);
-		assert_eq!(actual.finished, expected.finished);
 	}
 
 	#[test]
 	fn unheard_loops_keep_their_place_in_the_loop() {
-		let rate = PlaybackRate {
-			numerator: 3,
-			denominator: 2,
-		};
-		let mut expected = SampleNode::new(
-			AudioSampleLease::for_test(5, vec![0.0; 7].into_boxed_slice()),
-			SamplePlaybackMode::Loop,
-			rate,
+		let (mut expected, mut actual) = (
+			sample_node(&[0.0; 7], 5, SamplePlaybackMode::Loop, rate(3, 2)),
+			sample_node(&[0.0; 7], 5, SamplePlaybackMode::Loop, rate(3, 2)),
 		);
-		let mut actual = SampleNode::new(
-			AudioSampleLease::for_test(5, vec![0.0; 7].into_boxed_slice()),
-			SamplePlaybackMode::Loop,
-			rate,
-		);
-
-		for _ in 0..37 {
-			expected.next(8);
-		}
-
+		for _ in 0..37 { expected.next(8); }
 		assert_eq!(actual.advance_muted(8, 37), 37);
-		assert_eq!(
-			(actual.playhead.source_frame, actual.playhead.rate_phase),
-			(expected.playhead.source_frame, expected.playhead.rate_phase)
-		);
+		assert_eq!((actual.playhead.source_frame, actual.playhead.rate_phase), (expected.playhead.source_frame, expected.playhead.rate_phase));
 	}
 
 	#[test]
 	fn block_processing_stops_at_the_end_of_a_one_shot_source() {
-		let mut graph = graph_player(
-			&[1.0, 2.0],
-			48_000,
-			SamplePlaybackMode::Once,
-			PlaybackRate::UNITY,
-			[AudioProcessor::Gain(0.5)],
-		);
-		let mut output = [1.0; 4];
-
-		render_graph(&mut graph, 48_000, &mut output);
-
-		assert_eq!(output, [1.5, 2.0, 1.0, 1.0]);
+		let mut graph = mono(&[1.0, 2.0], 48_000, SamplePlaybackMode::Once, UNITY, [AudioProcessor::Gain(0.5)]);
+		let mut out = [1.0; 4];
+		render_mono(&mut graph, 48_000, &mut out);
+		assert_eq!(out, [1.5, 2.0, 1.0, 1.0]);
 		assert!(graph.finished());
 	}
 
 	#[test]
 	fn block_processing_preserves_a_stateful_processor_tail() {
-		let mut graph = graph_player(
-			&[1.0, 2.0],
-			48_000,
-			SamplePlaybackMode::Once,
-			PlaybackRate::UNITY,
-			[AudioProcessor::PitchShift(2.0)],
-		);
-		let drain_latency = graph.drain_latency;
-		let mut first = [0.0; 4];
-		render_graph(&mut graph, 48_000, &mut first);
-
-		assert_eq!(graph.drain_remaining, Some(drain_latency - 2));
-		assert!(!graph.finished());
-
-		let mut tail = vec![0.0; drain_latency - 2];
-		render_graph(&mut graph, 48_000, &mut tail);
-
-		assert_eq!(graph.drain_remaining, Some(0));
-		assert!(graph.finished());
-	}
-
-	/// A stereo sample whose left channel is `left` and right channel is `right` in every frame.
-	fn stereo(frames: usize, left: f32, right: f32) -> Vec<f32> {
-		(0..frames).flat_map(|_| [left, right]).collect()
+		let mut graph = mono(&[1.0, 2.0], 48_000, SamplePlaybackMode::Once, UNITY, [AudioProcessor::PitchShift(2.0)]);
+		let drain = graph.drain_latency;
+		render_mono(&mut graph, 48_000, &mut [0.0; 4]);
+		assert_eq!((graph.drain_remaining, graph.finished()), (Some(drain - 2), false));
+		render_mono(&mut graph, 48_000, &mut vec![0.0; drain - 2]);
+		assert_eq!((graph.drain_remaining, graph.finished()), (Some(0), true));
 	}
 
 	#[test]
 	fn stereo_playbacks_keep_their_sides_through_either_mixing_path() {
-		let mut direct = one_shot(ChannelLayout::Stereo, Placement::NonDiegetic, 2, &stereo(1, 1.0, 0.5), []);
-		assert_samples_close(render_frames::<2>(&mut direct, 1).as_flattened(), &[1.0, 0.5]);
+		let mut direct = one_shot(ChannelLayout::Stereo, Placement::NonDiegetic, 2, &[1.0, 0.5], []);
+		assert_close(render_frames::<2>(&mut direct, 1).as_flattened(), &[1.0, 0.5]);
 
-		// Processed stereo goes through the planar block.
-		let mut processed = one_shot(
-			ChannelLayout::FivePointOne,
-			Placement::NonDiegetic,
-			2,
-			&stereo(1, 1.0, 0.5),
-			[AudioProcessor::Gain(0.5), AudioProcessor::PitchShift(1.0)],
-		);
-		let frames = render_frames::<6>(&mut processed, 1);
-		assert_eq!(frames[0][2..], [0.0; 4]);
+		let mut processed = one_shot(ChannelLayout::FivePointOne, Placement::NonDiegetic, 2, &[1.0, 0.5], [AudioProcessor::Gain(0.5), AudioProcessor::PitchShift(1.0)]);
+		assert_eq!(render_frames::<6>(&mut processed, 1)[0][2..], [0.0; 4]);
 	}
 
 	#[test]
 	fn positioned_stereo_plays_as_one_point() {
-		let mut player = one_shot(ChannelLayout::Stereo, point([0.0, 0.0, 2.0]), 2, &stereo(1, 1.0, 0.0), []);
 		let gain = 0.5 * 0.5 * std::f32::consts::FRAC_1_SQRT_2;
-
-		assert_samples_close(render_frames::<2>(&mut player, 1).as_flattened(), &[gain, gain]);
-
-		// Processed stereo averages its planar runs the same way.
-		let placement = point([0.0, 0.0, 2.0]);
-		let mut processed = one_shot(
-			ChannelLayout::Stereo,
-			placement,
-			2,
-			&stereo(1, 1.0, 0.0),
-			[AudioProcessor::Gain(1.0)],
-		);
-
-		assert_samples_close(render_frames::<2>(&mut processed, 1).as_flattened(), &[gain, gain]);
+		for procs in [vec![], vec![AudioProcessor::Gain(1.0)]] {
+			let mut p = one_shot(ChannelLayout::Stereo, point([0.0, 0.0, 2.0]), 2, &[1.0, 0.0], procs);
+			assert_close(render_frames::<2>(&mut p, 1).as_flattened(), &[gain, gain]);
+		}
 	}
 
 	#[test]
 	fn a_turned_stereo_volume_plays_each_channel_on_the_other_side() {
-		let turned = Placement::Around {
-			gain: 1.0,
-			left: [1.0, 0.0],
-		};
-		let mut player = one_shot(ChannelLayout::Stereo, turned, 2, &stereo(1, 1.0, 0.25), []);
-
-		assert_samples_close(render_frames::<2>(&mut player, 1).as_flattened(), &[0.25, 1.0]);
+		let mut p = one_shot(ChannelLayout::Stereo, Placement::Around { gain: 1.0, left: [1.0, 0.0] }, 2, &[1.0, 0.25], []);
+		assert_close(render_frames::<2>(&mut p, 1).as_flattened(), &[0.25, 1.0]);
 	}
 
 	#[test]
 	fn volume_changes_ramp_across_one_period() {
-		let mut player = graph_player(&[1.0; 8], 48_000, SamplePlaybackMode::Loop, PlaybackRate::UNITY, []);
-		player
-			.gains
-			.retarget(spatial::pan(ChannelLayout::Mono, Placement::NonDiegetic, 1).scaled(0.0));
-
-		assert_samples_close(render_frames::<1>(&mut player, 4).as_flattened(), &[1.0, 0.75, 0.5, 0.25]);
-		assert_samples_close(render_frames::<1>(&mut player, 4).as_flattened(), &[0.0; 4]);
+		let mut p = mono(&[1.0; 8], 48_000, SamplePlaybackMode::Loop, UNITY, []);
+		p.gains.retarget(spatial::pan(ChannelLayout::Mono, Placement::NonDiegetic, 1).scaled(0.0));
+		assert_close(render_frames::<1>(&mut p, 4).as_flattened(), &[1.0, 0.75, 0.5, 0.25]);
+		assert_close(render_frames::<1>(&mut p, 4).as_flattened(), &[0.0; 4]);
 	}
 
 	#[test]
 	fn a_silent_positioned_playback_keeps_its_timeline_without_mixing() {
-		let mut player = one_shot(ChannelLayout::Stereo, Placement::Silent, 1, &[1.0; 6], []);
-
-		assert_eq!(render_frames::<2>(&mut player, 4), [[0.0; 2]; 4]);
-		assert_eq!(player.sample.playhead.source_frame, 4);
-
-		player
-			.gains
-			.retarget(spatial::pan(ChannelLayout::Stereo, point([0.0, 0.0, 1.0]), 1));
-		let heard = render_frames::<2>(&mut player, 2);
-
-		assert!(heard[1][0] > 0.0);
-		assert!(player.finished());
+		let mut p = one_shot(ChannelLayout::Stereo, Placement::Silent, 1, &[1.0; 6], []);
+		assert_eq!(render_frames::<2>(&mut p, 4), [[0.0; 2]; 4]);
+		assert_eq!(p.sample.playhead.source_frame, 4);
+		p.gains.retarget(spatial::pan(ChannelLayout::Stereo, point([0.0, 0.0, 1.0]), 1));
+		assert!(render_frames::<2>(&mut p, 2)[1][0] > 0.0 && p.finished());
 	}
 
 	#[test]
 	fn crossing_into_another_speaker_pair_fades_one_pair_out_and_the_other_in() {
 		let mut gains = Gains::new(spatial::pan(ChannelLayout::FivePointOne, point([0.0, 0.0, 1.0]), 1));
 		gains.retarget(spatial::pan(ChannelLayout::FivePointOne, point([0.0, 0.0, -1.0]), 1));
-
 		let period = gains.period(4);
-
-		assert!(period.ramp);
-		assert_eq!(period.taps.as_slice().len(), 4);
-		assert!(!gains.period(4).ramp);
-	}
-
-	/// Renders `frames` frames of a mono node at its own rate and returns the ones it rendered.
-	fn render_unity(node: &mut SampleNode, frames: usize) -> Vec<f32> {
-		let mut rendered = Vec::new();
-		node.process_unity_runs::<1>(frames, |_, run| rendered.extend(run.iter().map(|[sample]| sample)));
-		rendered
-	}
-
-	/// The decoded values of the 16-bit `samples`.
-	fn normalized(samples: impl IntoIterator<Item = i16>) -> Vec<f32> {
-		samples.into_iter().map(|sample| f32::from(sample) / 32_768.0).collect()
+		assert!(period.ramp && period.taps.as_slice().len() == 4 && !gains.period(4).ramp);
 	}
 
 	#[test]
 	fn a_stream_that_runs_out_holds_its_place_in_silence_until_its_frames_are_decoded() {
-		let samples: Vec<i16> = (0..10).map(|frame| frame * 100).collect();
-		let (mut stream, lease) = crate::audio::sample_loader::TestStream::new(&samples, 4, false);
-		let mut node = SampleNode::new(lease, SamplePlaybackMode::Once, PlaybackRate::UNITY);
-
+		let (mut stream, mut node, samples) = test_stream(false);
 		assert_eq!(render_unity(&mut node, 6), normalized(samples[..4].iter().copied()));
-		assert!(node.take_refill_request());
-
-		// Nothing more is decoded, so the playback stays where it is.
-		assert!(render_unity(&mut node, 6).is_empty());
-		assert!(!node.finished);
-
+		assert!(node.take_refill_request() && render_unity(&mut node, 6).is_empty() && !node.finished);
 		stream.refill();
-
 		assert_eq!(render_unity(&mut node, 3), normalized(samples[4..7].iter().copied()));
 	}
 
 	#[test]
 	fn a_muted_stream_resumes_where_its_timeline_is() {
-		let samples: Vec<i16> = (0..10).map(|frame| frame * 100).collect();
-		let (mut stream, lease) = crate::audio::sample_loader::TestStream::new(&samples, 4, true);
-		let mut node = SampleNode::new(lease, SamplePlaybackMode::Loop, PlaybackRate::UNITY);
-
-		// Two passes and seven frames of the loop go by unheard.
+		let (mut stream, mut node, samples) = test_stream(true);
 		assert_eq!(node.advance_muted(48_000, 27), 27);
 		stream.refill();
-
-		let expected = [7, 8, 9, 0].map(|frame| samples[frame]);
-		assert_eq!(render_unity(&mut node, 4), normalized(expected));
+		assert_eq!(render_unity(&mut node, 4), normalized([7, 8, 9, 0].map(|i| samples[i])));
 	}
 
 	#[test]
 	fn a_resampled_stream_reads_only_decoded_frames() {
-		let samples: Vec<i16> = (0..10).map(|frame| frame * 100).collect();
-		let (mut stream, lease) = crate::audio::sample_loader::TestStream::new(&samples, 4, false);
-		let mut node = SampleNode::new(lease, SamplePlaybackMode::Once, PlaybackRate::UNITY);
-		let mut rendered = Vec::new();
-
-		// At half the source rate, each output interpolates a frame and the next; with four decoded frames, outputs
-		// stop before frame 3 needs frame 4.
-		node.process_block::<1>(24_000, 10, |_, [sample]| rendered.push(sample));
-
-		assert_eq!(rendered, normalized([0, 200]));
+		let (mut stream, mut node, _) = test_stream(false);
+		let mut out = Vec::new();
+		node.process_block::<1>(24_000, 10, |_, [s]| out.push(s));
+		assert_eq!(out, normalized([0, 200]));
 		stream.refill();
-		node.process_block::<1>(24_000, 1, |_, [sample]| rendered.push(sample));
-
-		assert_eq!(rendered, normalized([0, 200, 400]));
+		node.process_block::<1>(24_000, 1, |_, [s]| out.push(s));
+		assert_eq!(out, normalized([0, 200, 400]));
 	}
 }

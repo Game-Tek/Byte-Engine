@@ -44,6 +44,21 @@ use crate::ui::{Anchor, Curve, Id, LayoutExtent, Position, Properties, Size, Siz
 use crate::utils::RGBA;
 use crate::utils::r#async::select;
 
+/// One-shot commands queued by UI components on [`Shell`] for [`Editor`](crate::editor::Editor) to drain each frame.
+pub(crate) enum ShellAction {
+	EditEntity(Handle, Change),
+	DeleteEntity(Handle),
+	PostMessage(Handle, &'static str, String),
+	PlaceGym,
+	SaveGraph,
+	EditTexture(resource_management::asset::ImageSetting),
+	EditVariant(String, serde_json::Value),
+	OpenPalette(crate::editor::views::palette::Scope),
+	CopyText(String),
+	TurnPreview([f32; 2], [f32; 2]),
+	ZoomPreview(f32),
+}
+
 /// Reactive UI state updated by [`Editor::frame`](crate::editor::Editor::frame); custom app panels access it via [`Panel`](crate::editor::Panel) inside [`EvaluationContext`].
 pub struct Shell {
 	/// The window's layout size, its pixels over [`Self::scale`]; see [Scale](/docs/reference/gui#scale).
@@ -72,28 +87,16 @@ pub struct Shell {
 	pub(crate) layers: Layers,
 	/// What the gizmo does to the selection, as the toolbar picked it.
 	pub(crate) tool: Tool,
-	/// The last change made in the entity's drawer, and the entity it changed, until the editor posts it to the game.
-	pub(crate) edit: Option<(Handle, Change)>,
-	/// Whether the canvas asked to save the open graph, until the editor writes it through the inspector.
-	pub(crate) save_graph: bool,
-	/// The setting the texture's properties panel changed, until the editor writes it to the texture's sidecar.
-	pub(crate) texture_edit: Option<resource_management::asset::ImageSetting>,
+	/// Queued UI→Editor commands drained once per frame.
+	pub(crate) pending: smallvec::SmallVec<[ShellAction; 4]>,
 	/// The editor's own camera, while the game window shows it instead of the game's.
 	pub(crate) view_camera: Option<Handle>,
-	/// Pending variant parameter edit `(name, value)` queued for the editor to write to disk.
-	pub(crate) variant_edit: Option<(String, serde_json::Value)>,
-	/// The palette a panel asked for, such as the textures a variant's parameter can show, until the editor opens it.
-	pub(crate) ask_palette: Option<crate::editor::views::palette::Scope>,
+	/// The camera the game opened its window with, which other cameras in the scene don't replace.
+	pub(crate) game_camera: Option<Handle>,
 	/// The image the gym being browsed is drawn into, once the renderer opened it.
 	pub(crate) gym_image: Option<crate::ghi::ImageHandle>,
-	/// Whether the gym's Place button was clicked, until the editor carries the pick into the scene.
-	pub(crate) place_gym: bool,
 	/// The image the window's preview is drawn into, once the renderer opened it.
 	pub(crate) preview: Option<crate::ghi::ImageHandle>,
-	/// Pending arcball drag `(start, end)` to rotate the preview subject; see [`crate::editor::views::preview::Framing::turn`].
-	pub(crate) turn: Option<([f32; 2], [f32; 2])>,
-	/// How many steps the preview was scrolled closer, until the editor moves its camera by them.
-	pub(crate) zoom: f32,
 	/// Whether the preview window's drawers should show: while what the window shows fits between them.
 	pub(crate) drawer_open: bool,
 	/// Preview drawer visibility `[0, 1]` used to center the preview subject in the remaining room.
@@ -102,18 +105,12 @@ pub struct Shell {
 	pub(crate) drawers: [f32; 2],
 	/// Forced mesh preview LOD from the level slider, or `None` for automatic distance selection.
 	pub(crate) detail_level: Option<u32>,
-	/// The entity deleted with the trash button in its drawer, until the editor posts the deletion to the game.
-	pub(crate) delete: Option<Handle>,
 	/// The game's warnings and errors, shown as toasts.
 	pub(crate) toasts: crate::editor::views::toasts::Toasts,
 	/// Currently held keys (e.g. Alt+click on a material name copies its resource ID).
 	pub(crate) held: crate::editor::interaction::bindings::Held,
-	/// Text a click asked to put on the clipboard, until the editor puts it there.
-	pub(crate) copy: Option<String>,
 	/// The panels the application registered for its component types, which the entity's drawer shows at its bottom.
 	pub(crate) panels: Vec<panels::Registration>,
-	/// Queued custom panel inspector messages `(entity, type, json)` waiting to be posted.
-	pub(crate) posts: Vec<(Handle, &'static str, String)>,
 	/// Normalized pointer position while dragging the gizmo (written only on change so the hint bar stays asleep).
 	pub(crate) dragged: Option<[f32; 2]>,
 	/// The name of the asset picked last that still loads or bakes, which the shell says it waits for.
@@ -153,27 +150,18 @@ impl Shell {
 			shown: Vec::new(),
 			layers: Layers::default(),
 			tool: Tool::Move,
-			edit: None,
-			delete: None,
-			save_graph: false,
-			texture_edit: None,
-			variant_edit: None,
-			ask_palette: None,
+			pending: smallvec::SmallVec::new(),
 			gym_image: None,
-			place_gym: false,
 			view_camera: None,
+			game_camera: None,
 			preview: None,
-			turn: None,
-			zoom: 0.0,
 			drawer_open: true,
 			drawer_shown: 0.0,
 			drawers: [0.0; 2],
 			detail_level: None,
 			toasts: Default::default(),
 			held: Default::default(),
-			copy: None,
 			panels: Vec::new(),
-			posts: Vec::new(),
 			dragged: None,
 			preparing: None,
 			finished: false,
@@ -186,7 +174,12 @@ impl Shell {
 		}
 	}
 
-	/// Removes the selected entity from local state immediately and queues [`Self::delete`] for the game.
+	/// Queues a one-shot UI→Editor command to be drained on the editor's next pass.
+	pub(crate) fn queue(&mut self, action: ShellAction) {
+		self.pending.push(action);
+	}
+
+	/// Removes the selected entity from local state immediately and queues its deletion for the game.
 	fn delete_selection(&mut self) {
 		let Some(selected) = self.selected.take() else {
 			return;
@@ -194,24 +187,26 @@ impl Shell {
 		self.scene.retain(|entity| entity.handle != selected);
 		self.shown.retain(|handle| *handle != selected);
 		self.scene_revision += 1;
-		self.delete = Some(selected);
+		self.queue(ShellAction::DeleteEntity(selected));
 	}
 
-	/// Queues `change` in [`Self::edit`] for the selected entity to be applied and posted by the editor.
+	/// Queues `change` for the selected entity to be applied and posted by the editor.
 	fn edit_selection(&mut self, change: Change) {
 		if let Some(selected) = self.selected {
-			self.edit = Some((selected, change));
+			self.queue(ShellAction::EditEntity(selected, change));
 		}
 	}
 
 	/// Active viewport camera for picking and gizmo rendering: the editor's fly camera if active, else the game's.
 	pub(crate) fn camera(&self) -> Option<Handle> {
-		self.view_camera.or_else(|| {
-			self.scene
-				.iter()
-				.find(|entity| entity.camera.is_some())
-				.map(|entity| entity.handle)
-		})
+		self.view_camera.or_else(|| self.game_view().map(|entity| entity.handle))
+	}
+
+	/// The camera the game shows: its window's, or else the first of the scene.
+	pub(crate) fn game_view(&self) -> Option<&SceneEntity> {
+		let mut cameras = self.scene.iter().filter(|entity| entity.camera.is_some());
+		let first = cameras.clone().next();
+		cameras.find(|entity| Some(entity.handle) == self.game_camera).or(first)
 	}
 
 	/// Bitmask of the first 64 [`Self::panels`] whose component type `entity` possesses.
@@ -279,10 +274,6 @@ const TOOLBAR_HEIGHT: f32 = TOOL_HEIGHT + (CORNER - CONTROL_CORNER) * 2.0;
 
 /// Builds the chrome, then follows the scene, the selection, and whether the editor is open.
 pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
-	// The main screen's text goes under everything, so the drawers cover it as they arrive. A component adds its elements
-	// after its siblings', so the text gets a layer of its own, declared first.
-	let mut behind = root.element("behind").container(|c| c).await;
-	behind.element("picture").component(async |ctx| home::picture(ctx).await).await;
 	// The scene drawer goes over the entity's, and over the name beside its icons.
 	let (entity, mut fields) = entity_drawer(root).await;
 	name_tag(root).await;
@@ -324,6 +315,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 		})
 		.await;
 	root.element("toolbar").component(async |ctx| toolbar(ctx).await).await;
+	root.element("picture").component(async |ctx| home::picture(ctx).await).await;
 	root.element("home").component(async |ctx| home::home(ctx).await).await;
 
 	// The gym's panel goes under the palette, which finds the gym's waypoints over it.
@@ -932,7 +924,8 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		| palette::Kind::BrowseGym
 		| palette::Kind::Gym
 		| palette::Kind::Waypoint(_)
-		| palette::Kind::SaveWaypoint => [hex(0xC9A4FF, 1.0), hex(0x8B5CF6, 1.0)],
+		| palette::Kind::SaveWaypoint
+		| palette::Kind::SaveCamera => [hex(0xC9A4FF, 1.0), hex(0x8B5CF6, 1.0)],
 	}
 }
 

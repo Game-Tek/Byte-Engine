@@ -3,19 +3,8 @@ use super::storage_layout::{
 	reflected_storage_type_layout,
 };
 
-/// The `BindingUsage` struct provides reflection metadata for one binding used by a BESL program.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BindingUsage {
-	pub name: String,
-	pub kind: BindingKind,
-	pub count: u32,
-	pub slot: u32,
-	pub buffer_stride: Option<u32>,
-	pub read: bool,
-	pub write: bool,
-	/// The layer that declares the binding, by its path, or `None` for the program's own layout. See [`SetUsage`].
-	pub layout: Option<String>,
-}
+/// Reflected metadata for one binding used by a BESL program; identical to persisted [`crate::resources::shading::material::Binding`].
+pub type BindingUsage = crate::resources::shading::material::Binding;
 
 /// The `SetUsage` struct describes one descriptor set layout a BESL program declares, so a backend can lay the set
 /// out once for every program that shares it, and the renderer can bind it as a whole.
@@ -326,10 +315,16 @@ fn describe_ray_payload(program: &besl::Program, payload_type: &besl::NodeId) ->
 pub(crate) fn collect_bindings(program: &besl::Program, node: &besl::NodeId) -> Result<Vec<BindingUsage>, String> {
 	let mut bindings = collect_binding_nodes(program, node)?
 		.iter()
-		.map(|node| reflect_binding(program, node))
-		.collect::<Result<Vec<_>, _>>()?;
-	bindings.sort_by(|a, b| (a.layout.as_deref(), a.slot).cmp(&(b.layout.as_deref(), b.slot)));
-	Ok(bindings)
+		.map(|node| {
+			let layout = match program[node].node() {
+				besl::Nodes::Binding { layout, .. } => layout.as_deref(),
+				_ => None,
+			};
+			Ok((layout, reflect_binding(program, node)?))
+		})
+		.collect::<Result<Vec<_>, String>>()?;
+	bindings.sort_by(|(a_layout, a), (b_layout, b)| (*a_layout, a.slot).cmp(&(*b_layout, b.slot)));
+	Ok(bindings.into_iter().map(|(_, binding)| binding).collect())
 }
 
 /// Groups every binding declared under `scope` into the descriptor set layouts it declares, and reflects them.
@@ -447,7 +442,6 @@ fn reflect_binding(program: &besl::Program, node: &besl::NodeId) -> Result<Bindi
 		write,
 		r#type,
 		count,
-		layout,
 		..
 	} = node.node()
 	else {
@@ -497,16 +491,15 @@ fn reflect_binding(program: &besl::Program, node: &besl::NodeId) -> Result<Bindi
 		&besl::BindingTypes::InputAttachment { attachment, .. } => (BindingKind::InputAttachment { attachment }, None),
 	};
 
-	Ok(BindingUsage {
-		name: program.text(*name).to_string(),
+	Ok(BindingUsage::named(
+		program.text(*name),
+		*slot,
 		kind,
-		count: count.map_or(1, |count| count.get()),
-		slot: *slot,
+		count.map_or(1, |count| count.get()),
 		buffer_stride,
-		read: *read,
-		write: *write,
-		layout: layout.clone(),
-	})
+		*read,
+		*write,
+	))
 }
 
 // This is the exhaustive BESL-node traversal contract for reflection; splitting it would duplicate child-edge rules.

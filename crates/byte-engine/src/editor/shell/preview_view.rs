@@ -62,9 +62,9 @@ async fn picture(ctx: &mut EvaluationContext<Shell>) {
 				if let Some(delta) = event.delta {
 					let to = ball.point([pressed[0] + delta.x, pressed[1] + delta.y]);
 					let from = std::mem::replace(&mut reached, to);
-					// Drags the editor hasn't taken yet join this one, from where the first of them started.
+					// Drags the editor hasn't taken yet are coalesced when drained.
 					ctx.with(move |shell: &mut Shell| {
-						shell.turn = Some((shell.turn.map_or(from, |(start, _)| start), to));
+						shell.queue(super::ShellAction::TurnPreview(from, to));
 					})
 					.await;
 				}
@@ -72,7 +72,8 @@ async fn picture(ctx: &mut EvaluationContext<Shell>) {
 			event = mat.on(Events::Scrolled) => {
 				// One step per scroll, as the graph canvas zooms, so a trackpad and a wheel move alike.
 				if let Some(delta) = event.delta.filter(|delta| delta.y != 0.0) {
-					ctx.with(move |shell: &mut Shell| shell.zoom += delta.y.signum()).await;
+					ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::ZoomPreview(delta.y.signum())))
+						.await;
 				}
 			},
 		}

@@ -15,12 +15,8 @@ use crate::ui::{
 	layout::slot_path,
 };
 
-/// The `EvaluationContext` struct lets a mounted asynchronous UI component declare and edit its part of the tree.
-///
-/// It holds no engine state, only the identifiers that place its declarations. Every declaration, edit, and change is
-/// a future that completes on its first poll, writing straight into the engine the task is polled by; reads such as
-/// [`Self::geometry`] and [`Self::with`] complete the same way. Get one from [`Engine::mount`] or from an
-/// [`ElementSlot`] of another context.
+/// Handle for a mounted async UI component to declare and edit its subtree.
+/// Operations return futures that apply on first poll against the owning engine ([`Engine::mount`], [`ElementSlot`]).
 pub struct EvaluationContext<C = ()> {
 	/// The element this context edits, or for a component scope the element it was declared under.
 	pub(super) id: Id,
@@ -55,31 +51,19 @@ impl<C: 'static> EvaluationContext<C> {
 		direct(move |poll: &mut UiPoll<C>| poll.apply(command))
 	}
 
-	/// Moves this element under another parent as its last child, keeping its
-	/// id, path, and properties. Await it. The new parent's flow lays it out from
-	/// the next frame. An unknown parent, or a parent that is this element or one
-	/// of its descendants, is logged and changes nothing.
+	/// Moves this element to the end of `parent`'s children (no-op with log if invalid or cyclic).
 	pub fn reparent(&mut self, parent: Id) -> impl Future<Output = ()> {
-		Self::change(UiCommand::Reparent { child: self.id, parent })
+		let child = self.id;
+		direct(move |poll: &mut UiPoll<C>| poll.tree.reparent(child, parent))
 	}
 
-	/// Moves another retained element under this element as its last child, so a
-	/// drop target can take in the source it was given. Await it. An unknown
-	/// element, or one that is this element or one of its ancestors, is logged and
-	/// changes nothing.
+	/// Moves `child` to the end of this element's children (no-op with log if invalid or cyclic).
 	pub fn adopt(&mut self, child: Id) -> impl Future<Output = ()> {
-		Self::change(UiCommand::Reparent { child, parent: self.id })
+		let parent = self.id;
+		direct(move |poll: &mut UiPoll<C>| poll.tree.reparent(child, parent))
 	}
 
-	/// Removes this element, everything declared under it, and the components started
-	/// there. Await it.
-	///
-	/// Awaited in a component's own context, it removes that component's elements
-	/// and ends the component, so return right after. The context stays usable only
-	/// to declare again: a later declaration of the same key under the same parent
-	/// gets the same id. A mounted component awaited from outside the removed element
-	/// keeps running until its own future ends; its elements are gone, so its updates
-	/// change nothing.
+	/// Removes this element, its descendants, and child components; re-declaring the same key later reuses its id.
 	pub fn remove(&mut self) -> impl Future<Output = ()> {
 		Self::change(UiCommand::Remove {
 			path: self.path,
@@ -87,18 +71,12 @@ impl<C: 'static> EvaluationContext<C> {
 		})
 	}
 
-	/// Edits this container with `setup`. Await it. The engine compares the container before and after the whole
-	/// edit, so writing values it already has changes nothing.
+	/// Edits this container in place; unchanged values are skipped via diffing.
 	pub fn update_container(&mut self, setup: impl Setup<Container>) -> impl Future<Output = ()> {
 		update::<C, Container>(self.id, setup)
 	}
 
-	/// Hands `animation` to the engine, which moves it on every frame until it settles and calls `frame` with each
-	/// frame's values, to edit the elements it drives through [`AnimationFrame::update_container`]. Await it for the
-	/// handle that heads it somewhere; dropping the handle stops it.
-	///
-	/// Next, call [`AnimationHandle::set_target`], and await [`AnimationHandle::settled`] where what follows needs it at
-	/// rest.
+	/// Registers `animation` to step each frame until settled, invoking `frame` to update elements via [`AnimationFrame::update_container`]; dropping the handle stops it.
 	pub fn animation<V: Animatable + 'static, M: Motion + 'static>(
 		&self,
 		animation: Animation<V, M>,
@@ -112,11 +90,7 @@ impl<C: 'static> EvaluationContext<C> {
 		update::<C, Text>(self.id, setup)
 	}
 
-	/// Edits a retained curve in place, such as re-routing a wire while its ends move.
-	///
-	/// Changing only the segments keeps the layout placement, and re-routing with
-	/// [`Properties::clear_segments`] reuses the segment storage. Changing its size or
-	/// transform replays placement like any other element edit.
+	/// Edits a retained curve in place; segment-only edits keep layout placement and [`Properties::clear_segments`] reuses storage.
 	pub fn update_curve(&mut self, setup: impl Setup<Curve>) -> impl Future<Output = ()> {
 		update::<C, Curve>(self.id, setup)
 	}
@@ -131,18 +105,8 @@ impl<C: 'static> EvaluationContext<C> {
 		update::<C, Image>(self.id, setup)
 	}
 
-	/// Declares one `component` per item of the list `items` borrows from the application context, keyed by each item's
-	/// own hash, such as a row per entity handle in a list of handles.
-	///
-	/// The list is read again whenever the application context is written, without allocating; an item is cloned only
-	/// when its key is new. An item with a new key gets its component,
-	/// given the item; one whose key left the list loses its component and every element it declared; one that stays
-	/// keeps its component untouched. The elements each component declares directly under this element follow the
-	/// list's order. Equal items are one item. Use [`Self::each_by`] for items that don't hash, or whose identity isn't
-	/// their whole value. See [Collections](/docs/reference/gui#collections).
-	///
-	/// Every item's component owns a copy of `component`, and the list's read owns copies of `items` and the key, so the
-	/// closures must be [`Clone`]: capture handles and plain values rather than state.
+	/// Mounts one `component` per item in `items` keyed by item hash, preserving existing components and list order.
+	/// Closures must be [`Clone`] (capture handles/values); use [`Self::each_by`] for custom keys.
 	pub fn each<T>(
 		&mut self,
 		items: impl Fn(&C) -> &[T] + Clone + 'static,
@@ -154,11 +118,7 @@ impl<C: 'static> EvaluationContext<C> {
 		self.keyed(items, hash_of::<T>, component)
 	}
 
-	/// Declares one `component` per item of the list `items` borrows from the application context, keyed by what `key`
-	/// returns for the item, such as a toast's id; see [`Self::each`].
-	///
-	/// `key` is called for every item each time the list is read. An item keeps its component while its key stays in
-	/// the list, so a component that shows data that changes under one key reads it by that key.
+	/// Like [`Self::each`], but keys each item by `key(item)` so components persist across value updates under the same key.
 	pub fn each_by<T, K>(
 		&mut self,
 		items: impl Fn(&C) -> &[T] + Clone + 'static,
@@ -195,12 +155,7 @@ impl<C: 'static> EvaluationContext<C> {
 		self.id
 	}
 
-	/// Reads or changes the engine's application context, which the engine lends mutably while it polls this
-	/// component.
-	///
-	/// Await the result: `let value = ctx.with(|app: &mut App| app.value).await;`. The closure runs to completion
-	/// before the future resolves, so the borrow never spans an `.await`. The host reaches the same value
-	/// through [`crate::ui::Engine::ctx`] and [`crate::ui::Engine::ctx_mut`].
+	/// Mutably accesses the engine's application context (also reachable via [`crate::ui::Engine::ctx`] / [`crate::ui::Engine::ctx_mut`]) without holding a borrow across `.await`.
 	pub fn with<F, T>(&self, read: F) -> With<C, F>
 	where
 		F: FnOnce(&mut C) -> T,
@@ -211,10 +166,7 @@ impl<C: 'static> EvaluationContext<C> {
 		}
 	}
 
-	/// Declares a keyed slot under this context for an element, component, or mount.
-	///
-	/// The slot's id is computed from this context's path and `key`, so declaring the same key in a later frame
-	/// finds the same element. See [`ElementKey`] for the keys you can pass and the rule for siblings.
+	/// Declares a keyed slot under this context; path + [`ElementKey`] yields a stable id across frames.
 	pub fn element<'a>(&'a mut self, key: impl Into<ElementKey>) -> ElementSlot<'a, C> {
 		ElementSlot {
 			parent: self,
@@ -248,8 +200,7 @@ impl<C: 'static> EvaluationContext<C> {
 		self.element("path").path(setup)
 	}
 
-	/// Waits for the next frame and resolves with its time, which a component steps its own animations by, such as
-	/// with [`Animation::step`](crate::ui::Animation::step).
+	/// Waits for the next frame and resolves with its timestamp for manual stepping (e.g. [`Animation::step`](crate::ui::Animation::step)).
 	pub fn render(&mut self) -> RenderFuture<C> {
 		RenderFuture {
 			wait: None,
@@ -258,42 +209,24 @@ impl<C: 'static> EvaluationContext<C> {
 		}
 	}
 
-	/// Reads this element's logical and display boxes from the last layout, or `None` before it was laid out.
-	///
-	/// Use [`ElementGeometry::logical`] for interaction and [`ElementGeometry::display`] to follow what is seen.
+	/// Reads last-layout [`ElementGeometry::logical`] (interaction) and [`ElementGeometry::display`] (visual) boxes, or `None` before layout.
 	pub fn geometry(&self) -> Read<C, Option<ElementGeometry>> {
 		self.read(|runtime, id| runtime.geometry.get(&id).map(|published| published.geometry))
 	}
 
-	/// Reads which place the last layout took for this absolutely positioned container, or `None` before it was laid
-	/// out: 0 for its position's own anchors, then 1 to 3 for the places added with
-	/// [`Position::or`](crate::ui::Position::or), in order. A component reads it to follow where its container landed,
-	/// such as a notification that enters from the edge it's against.
-	///
-	/// Await the first [`Self::extent_change`] before reading, so the container has been laid out. Next, to keep the
-	/// container at that place whatever moves later, set its position to that place alone with
-	/// [`Self::update_container`].
+	/// Reads which [`Position::or`](crate::ui::Position::or) fallback index (0..=3) layout chose, or `None` before layout; await [`Self::extent_change`] first.
 	pub fn position_choice(&self) -> Read<C, Option<u8>> {
 		self.read(|runtime, id| runtime.geometry.get(&id).map(|published| published.position_choice))
 	}
 
-	/// Waits until this element's [`LayoutExtent`] differs from `known`, then resolves with the new one.
-	///
-	/// Use it to follow what the engine decides about a container's size:
-	/// - The size a [`Sizing::Fit`](crate::ui::Sizing::Fit) container takes, to animate its display size toward
-	///   [`LayoutExtent::size`] with an [`Animation`](crate::ui::Animation).
-	/// - How far its children overflow it, [`LayoutExtent::overflow`], to fade a list's edges, size a scrollbar, or clamp
-	///   how far the component scrolls its content.
-	///
-	/// Pass the extent you last acted on, so a change between two waits is never missed. The extent is the one layout
-	/// resolved, before visual transforms, so neither a transform, such as the one that scrolls the content, nor a
-	/// display size edit completes the wait.
-	///
-	/// Next, retarget the animation with [`AnimationHandle::set_target`], writing its current value to
-	/// [`crate::ui::Properties::display_width`]; or restyle the container's
-	/// [`EdgeFeather`](crate::ui::style::EdgeFeather) for the new overflow.
+	/// Waits until resolved pre-transform [`LayoutExtent`] (size and overflow, e.g. for [`Sizing::Fit`](crate::ui::Sizing::Fit) or scrollbars) differs from `known`.
 	pub fn extent_change(&self, known: LayoutExtent) -> ExtentChangeFuture<C> {
-		ChangeFuture::new(self.id, known)
+		ChangeFuture::new(
+			self.id,
+			known,
+			|runtime, target| runtime.geometry.get(&target).map(|published| published.extent),
+			Runtime::wait_for_extent,
+		)
 	}
 
 	/// Reads the pointer state the engine last synchronized.
@@ -306,78 +239,52 @@ impl<C: 'static> EvaluationContext<C> {
 		self.read(|runtime, _| runtime.drag.capture())
 	}
 
-	/// Makes this element its layer's focused element, so key and text input reach it while no higher layer has one.
-	/// Await it. Each absolute-depth layer keeps its own focused element, so a modal that requests focus leaves the
-	/// screen under it focused as it was.
-	///
-	/// Next, await the element's [`Self::on_text_edit`] or [`Self::on_key`], beside [`Self::focus_change`] to learn
-	/// when a press elsewhere takes the focus away.
+	/// Focuses this element within its depth layer so key/text input reaches it while no higher layer is focused.
 	pub fn request_focus(&mut self) -> impl Future<Output = ()> {
-		Self::change(UiCommand::Focus {
-			target: self.id,
-			focused: true,
-		})
+		let target = self.id;
+		direct(move |poll: &mut UiPoll<C>| poll.runtime.request_focus(target, poll.tree.layer_of(target)))
 	}
 
 	/// Leaves this element's layer without a focused element, if this element was it. Await it.
 	pub fn release_focus(&mut self) -> impl Future<Output = ()> {
-		Self::change(UiCommand::Focus {
-			target: self.id,
-			focused: false,
+		let target = self.id;
+		direct(move |poll: &mut UiPoll<C>| poll.runtime.release_focus(target))
+	}
+
+	/// Resolves when this element's layer focus state differs from `known`.
+	pub fn focus_change(&self, known: bool) -> FocusChangeFuture<C> {
+		ChangeFuture::state(self.id, known, |runtime, target| Some(runtime.holds_focus(target)))
+	}
+
+	/// Resolves when this element's pressed state differs from `known` (distinct from [`Events::Actuated`](crate::ui::Events::Actuated) on release).
+	pub fn press_change(&self, known: bool) -> PressChangeFuture<C> {
+		ChangeFuture::state(self.id, known, |runtime, target| {
+			Some(runtime.pressed.contains(&Some(target)))
 		})
 	}
 
-	/// Resolves with whether this element is its layer's focused element, once that differs from `known`, what the
-	/// component last knew. A text field being typed into awaits `focus_change(true)` to end the typing when a press
-	/// elsewhere in its layer, a release, or its removal takes the focus away.
-	pub fn focus_change(&self, known: bool) -> FocusChangeFuture<C> {
-		ChangeFuture::new(self.id, known)
-	}
-
-	/// Resolves with whether this element is pressed, once that differs from `known`, what the component last knew: a
-	/// release by the pointer or the Enter key would actuate it now. A button awaits it to sink on the press and rise
-	/// however the press ends, and awaits [`Events::Actuated`](crate::ui::Events::Actuated) for what the press does.
-	/// See [Pressed state](/docs/reference/gui/interaction#pressed-state).
-	pub fn press_change(&self, known: bool) -> PressChangeFuture<C> {
-		ChangeFuture::new(self.id, known)
-	}
-
-	/// Resolves with this container's scroll once it differs from `known`, what the component last knew: the position
-	/// as the target, which hits follow, and where the content is drawn as the current value. A container without a
-	/// scroll stands at 0. A scroll bar awaits it in a loop to follow its list. See
-	/// [Scrolling](/docs/reference/gui/layout#scrolling).
+	/// Resolves when this container's scroll target or drawn offset differs from `known`.
 	pub fn scroll_change(&self, known: Values<Offset>) -> ScrollChangeFuture<C> {
-		ChangeFuture::new(self.id, known)
+		ChangeFuture::state(self.id, known, |runtime, target| Some(runtime.scroll.values(target)))
 	}
 
-	/// Resolves with the boxes of the element keys reach, as [`Self::geometry`] reports them, or `None` when no layer
-	/// has a placed focused element, once that differs from `known`, what the component last knew. A focus ring awaits
-	/// it in a loop and springs to the new box, whether focus moved or the focused element scrolled or glided. See
-	/// [Focus](/docs/reference/gui/focus).
+	/// Resolves when the focused element's [`Self::geometry`] (or `None`) differs from `known`.
 	pub fn focus_box_change(&self, known: Option<ElementGeometry>) -> FocusBoxChangeFuture<C> {
-		ChangeFuture::new(self.id, known)
+		ChangeFuture::state(self.id, known, |runtime, _| Some(runtime.focus_box()))
 	}
 
-	/// Heads this container's scroll to `offset`, kept within its range, such as a "back to top" button. The content
-	/// springs there from where it's drawn, bending a fling in progress. Await it. See
-	/// [Scrolling](/docs/reference/gui/layout#scrolling).
+	/// Springs this container's scroll to `offset` (clamped to its scrollable range).
 	pub fn scroll_to(&mut self, offset: Offset) -> impl Future<Output = ()> {
-		Self::change(UiCommand::ScrollTo { target: self.id, offset })
+		let target = self.id;
+		direct(move |poll: &mut UiPoll<C>| poll.runtime.scroll.scroll_to(target, offset))
 	}
 
-	/// Follows a value that tells when it changes, such as a [`Watch`](crate::ui::Watch) subscriber.
-	///
-	/// Await [`Reactive::next`] in a loop or a `select!`: it resolves at once with the current value, then on each
-	/// change. For a value you read from the application context, use [`Self::proactive`].
+	/// Follows a push-notified source (e.g. [`Watch`](crate::ui::Watch)) via [`Reactive::next`]; use [`Self::proactive`] for context reads.
 	pub fn reactive<S: Source<C>>(&self, source: S) -> Reactive<S, C> {
 		Reactive::new(source)
 	}
 
-	/// Follows a value read from the application context by `read`, such as whether an item is selected.
-	///
-	/// Await [`Reactive::next`] like a [`Self::reactive`] value. `read` runs in evaluations after the context was
-	/// written, and a read equal to the last one is not a change. It never asks for a frame, so a component that
-	/// waits only on these leaves the interface idle. Keep the value small; see [`Polled`].
+	/// Follows a small `PartialEq` value read from context after writes via [`Reactive::next`] without requesting frames; see [`Polled`].
 	pub fn proactive<T, F>(&self, read: F) -> Reactive<Polled<F>, C>
 	where
 		T: PartialEq + 'static,
@@ -408,14 +315,8 @@ impl<C: 'static> EvaluationContext<C> {
 	}
 }
 
-/// The `ElementSlot` struct declares what fills a keyed slot: an element, a component, or a mount.
-///
-/// Each element declaration takes a [`Setup`] function that sets the new element's properties through
-/// [`Properties`](crate::ui::layout::engine::Properties), such as `|frame| frame.width(240.into()).clip(false)`, and
-/// returns a future. Await it: the engine creates the element in its tree and runs setup on it in place. Setup runs
-/// only when the declaration creates the element; an element that already exists keeps its properties. The future
-/// resolves to the element's own context, where you declare children and edit the element with an `update_*` method
-/// such as [`EvaluationContext::update_container`].
+/// Keyed slot for declaring an element, component, or mount.
+/// Element [`Setup`] runs only on creation via [`Properties`](crate::ui::layout::engine::Properties); existing elements keep their properties.
 pub struct ElementSlot<'a, C: 'static = ()> {
 	pub(crate) parent: &'a mut EvaluationContext<C>,
 	pub(crate) key: ElementKey,
@@ -426,9 +327,7 @@ impl<C: 'static> ElementSlot<'_, C> {
 		declare(self, |_, _| Primitives::Container(Container::default()), setup)
 	}
 
-	/// Declares a text element showing `content`, formatted straight into the new element's storage.
-	///
-	/// Pass a `&str`, a number, or `format_args!("{name} {score}")`: none of them allocates a string of its own.
+	/// Declares a text element, formatting `content` directly into pooled storage without intermediate allocation.
 	pub fn text(self, content: impl Display, setup: impl Setup<Text>) -> impl Future<Output = EvaluationContext<C>> {
 		declare(
 			self,
@@ -437,10 +336,7 @@ impl<C: 'static> ElementSlot<'_, C> {
 		)
 	}
 
-	/// Declares a text field showing `content`, the current value of an application-owned string.
-	///
-	/// It is a [`Text`] the pointer can hit and that receives backward deletes while focused. Edit it with
-	/// [`EvaluationContext::update_text`] once the application changed its string.
+	/// Declares a hit-testable [`Text`] field that handles backward deletes while focused; edit via [`EvaluationContext::update_text`].
 	pub fn text_field(self, content: impl Display, setup: impl Setup<Text>) -> impl Future<Output = EvaluationContext<C>> {
 		declare(
 			self,
@@ -449,8 +345,7 @@ impl<C: 'static> ElementSlot<'_, C> {
 		)
 	}
 
-	/// Declares a stroked curve. It starts full size with no segments; add them with [`Properties::line`](crate::ui::layout::engine::Properties::line) and the
-	/// other segment setters.
+	/// Declares an empty stroked curve; add segments via [`Properties::line`](crate::ui::layout::engine::Properties::line) and sibling setters.
 	pub fn curve(self, setup: impl Setup<Curve>) -> impl Future<Output = EvaluationContext<C>> {
 		let create = |_, spares: &mut Spares| {
 			let mut curve = Curve::new();
@@ -460,15 +355,8 @@ impl<C: 'static> ElementSlot<'_, C> {
 		declare(self, create, setup)
 	}
 
-	/// Declares an image of `width` by `height` pixels, shown at its pixel size until setup sizes it.
-	///
-	/// `source` is RGBA pixels, which are copied into the engine's storage, or a GPU image, such as the one a
-	/// [`crate::rendering::RenderImageReady`] names. The UI samples a GPU image where it is, every frame it draws, so the
-	/// element follows what the GPU writes into it; the image needs the [`ghi::Uses::Image`] use.
-	///
-	/// # Panics
-	///
-	/// Awaiting it panics when pixels don't hold exactly `width * height * 4` bytes.
+	/// Declares an image from copied RGBA bytes or a live GPU image (needs [`ghi::Uses::Image`]).
+	/// Panics on await if RGBA byte length is not `width * height * 4`.
 	pub fn image(
 		self,
 		width: u32,
@@ -484,8 +372,7 @@ impl<C: 'static> ElementSlot<'_, C> {
 		declare(self, create, setup)
 	}
 
-	/// Declares a filled path. It starts full size with no contours; give it one with [`Properties::outline`](crate::ui::layout::engine::Properties::outline) or the
-	/// segment setters.
+	/// Declares an empty filled path; populate via [`Properties::outline`](crate::ui::layout::engine::Properties::outline) or segment setters.
 	pub fn path(self, setup: impl Setup<Path>) -> impl Future<Output = EvaluationContext<C>> {
 		let create = |content_id, spares: &mut Spares| {
 			let mut path = Path::new(content_id);
@@ -495,10 +382,7 @@ impl<C: 'static> ElementSlot<'_, C> {
 		declare(self, create, setup)
 	}
 
-	/// Starts `component` as a task of its own, such as a widget that reacts to its own events. Await the start.
-	///
-	/// Pass an async function or closure, such as `async move |ctx| { ... }`. The component gets a context of its
-	/// own that declares under this slot, and it runs until its future ends or the enclosing scope is removed.
+	/// Spawns `component` as an independent task under this slot until it finishes or its enclosing scope is removed.
 	pub fn component(self, component: impl AsyncFnOnce(&mut EvaluationContext<C>) + 'static) -> impl Future<Output = ()> {
 		let EvaluationContext {
 			id,
@@ -508,8 +392,7 @@ impl<C: 'static> ElementSlot<'_, C> {
 			..
 		} = *self.parent;
 		let path = slot_path(declared_in, self.key).get();
-		// The task belongs to the enclosing mounted scope and ends when that scope is removed,
-		// or earlier when the element it was declared under is removed.
+		// Owned by the enclosing mounted scope; ends when that scope or its declaring element is removed.
 		direct(move |poll: &mut UiPoll<C>| {
 			poll.tree.declare_scope(path, declared_in);
 			let mut ctx = EvaluationContext::new(id, parent, path, owner);
@@ -519,9 +402,7 @@ impl<C: 'static> ElementSlot<'_, C> {
 		})
 	}
 
-	/// Runs `component` inside the awaiting task and returns its output, such as a dialog that resolves to the
-	/// button the player pressed. Its elements and tasks are removed when it returns or the future is dropped. See
-	/// [`MountedComponentFuture`].
+	/// Runs `component` inline and returns its output, removing its scope on completion or drop; see [`MountedComponentFuture`].
 	pub fn mount<F, T>(self, component: F) -> MountedComponentFuture<F, T, C>
 	where
 		F: AsyncFnOnce(&mut EvaluationContext<C>) -> T + 'static,
@@ -551,10 +432,7 @@ fn hash_of<T: std::hash::Hash + ?Sized>(value: &T) -> u64 {
 	hasher.finish()
 }
 
-/// Keeps one `component` per key of `items` under `ctx`'s element, for as long as the collection's task runs.
-///
-/// It wakes when the sequence of keys changes, then removes the scopes of keys that left, ranks every item's scope in
-/// list order, which the tree keeps its elements in, and declares a component for each new key.
+/// Maintains one child component per key of `items`, diffing removals, reordering ranks, and spawning new keys.
 async fn follow_collection<C: 'static, T: Clone + 'static>(
 	ctx: &mut EvaluationContext<C>,
 	items: impl Fn(&C) -> &[T] + Clone + 'static,
@@ -562,9 +440,7 @@ async fn follow_collection<C: 'static, T: Clone + 'static>(
 	component: impl AsyncFn(&mut EvaluationContext<C>, T) + Clone + 'static,
 ) {
 	use std::hash::Hasher;
-	// One hash of every key in order: the collection wakes only when that sequence changes, and reading it allocates
-	// nothing.
-	// The read owns its own copies of the closures, since it outlives every borrow of this task's locals.
+	// Hash key order so changes wake without allocating; closures are cloned to outlive local borrows.
 	let mut sequence = {
 		let (items, key) = (items.clone(), key.clone());
 		ctx.proactive(move |app: &C| {
@@ -632,8 +508,7 @@ async fn follow_collection<C: 'static, T: Clone + 'static>(
 	}
 }
 
-/// Returns a future that declares the element `slot` names. Its first poll creates the element with `create` when the
-/// tree does not hold it yet, then runs `setup` on it in place, and resolves to the element's context.
+/// Creates the element at `slot` if absent, runs `setup` in place, and resolves to its context.
 pub(super) fn declare<C: 'static, K: ElementKind>(
 	slot: ElementSlot<'_, C>,
 	create: impl FnOnce(u64, &mut Spares) -> Primitives,
@@ -649,8 +524,7 @@ pub(super) fn declare<C: 'static, K: ElementKind>(
 	})
 }
 
-/// Returns a future that edits element `id` with `setup` on its first poll. The tree compares the element before and
-/// after the whole edit, so writing values it already has changes nothing.
+/// Edits element `id` on first poll; unchanged values are skipped via tree diffing.
 pub(super) fn update<C: 'static, K: ElementKind>(id: Id, setup: impl Setup<K>) -> impl Future<Output = ()> {
 	direct(move |poll: &mut UiPoll<C>| {
 		let updated = poll
@@ -669,10 +543,7 @@ pub(super) fn update<C: 'static, K: ElementKind>(id: Id, setup: impl Setup<K>) -
 
 type BoxedMountedUiFuture<T> = Pin<Box<dyn Future<Output = T> + 'static>>;
 
-/// The `MountedComponentFuture` struct runs a component inside the awaiting task and removes its scope when it ends.
-///
-/// Get one from [`ElementSlot::mount`] and await it. The scope starts on the first poll, and its elements and the
-/// components spawned inside it are removed when the component returns or this future is dropped.
+/// Runs a mounted component inline (from [`ElementSlot::mount`]) and removes its scope on completion or drop.
 pub struct MountedComponentFuture<F, T, C = ()> {
 	pub(super) component: Option<F>,
 	pub(super) future: Option<BoxedMountedUiFuture<T>>,
@@ -682,8 +553,7 @@ pub struct MountedComponentFuture<F, T, C = ()> {
 	pub(super) parent_path: u64,
 	/// The path of the mounted scope, computed from the parent's path and the slot key.
 	pub(super) path: u64,
-	/// The started scope's task owner, and the channel its removal goes through when this future is dropped before
-	/// the component ends; a destructor cannot reach the engine any other way.
+	/// Scope owner and removal channel used by `Drop` when cancelled before completion.
 	pub(super) scope: Option<(ScopeId, Sender<UiCommand>)>,
 	pub(super) complete: bool,
 	pub(super) output: PhantomData<fn() -> (T, C)>,

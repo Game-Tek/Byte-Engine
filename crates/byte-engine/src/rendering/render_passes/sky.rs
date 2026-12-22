@@ -21,34 +21,23 @@ const TRANSMITTANCE_LUT_EXTENT: Extent = Extent::rectangle(256, 64);
 const SKY_VIEW_LUT_EXTENT: Extent = Extent::square(256);
 /// Light scattered more than once varies smoothly with altitude and sun angle, so a small LUT holds it.
 const MULTIPLE_SCATTERING_LUT_EXTENT: Extent = Extent::square(32);
-/// Half-float render targets overflow above 65,504. Even after exposure, the sun disk's physical radiance can pass that,
-/// so it's capped at half the limit, which leaves room for passes that add samples together.
+/// Capped at half the `f16` max (65,504) so exposed sun-disk radiance never overflows or breaks additive passes.
 const SUN_DISK_MAX_RADIANCE: f32 = 32_768.0;
 
-/// Returns the top `screen_height` of `extent`'s rows, rounded up, for the sky composite to dispatch over.
-///
-/// Each composite thread writes its own pixel, so dispatching only these rows launches only the workgroups that
-/// cover the sky.
+/// Top `screen_height` fraction of `extent`'s rows so the composite only dispatches workgroups covering the sky.
 fn sky_composite_extent(extent: Extent, screen_height: f32) -> Extent {
 	let rows = (extent.height() as f32 * screen_height.clamp(0.0, 1.0)).ceil() as u32;
 	Extent::rectangle(extent.width(), rows)
 }
 
-/// Returns the radiance of a sun disk that delivers `illuminance` from a disk of `angular_radius` radians.
-///
-/// A disk's radiance is its illuminance divided by its solid angle, `π r²`, so the disk brightens with the sun light.
-/// Pass exposed illuminance: each channel is capped at [`SUN_DISK_MAX_RADIANCE`] so the disk stays finite in
-/// half-float render targets.
+/// Sun disk radiance (`illuminance / (pi * r^2)`), capped at [`SUN_DISK_MAX_RADIANCE`] for `f16` render targets.
 fn sun_disk_radiance(illuminance: Vec3f, angular_radius: f32) -> Vec3f {
 	let solid_angle = std::f32::consts::PI * angular_radius * angular_radius;
 	let radiance = |channel: f32| (channel / solid_angle).min(SUN_DISK_MAX_RADIANCE);
 	Vec3f::new(radiance(illuminance.x), radiance(illuminance.y), radiance(illuminance.z))
 }
 
-/// The `AtmosphereSkyRenderPassSettings` struct configures the physical atmosphere and sun disk for the sky pass.
-///
-/// The sun's brightness, color, direction, and disk size come from the scene's [`DirectionalLight`], not from these
-/// settings.
+/// Physical atmosphere settings for the sky pass (sun brightness, color, direction, and disk size come from [`DirectionalLight`]).
 #[derive(Clone, Copy, Debug)]
 pub struct AtmosphereSkyRenderPassSettings {
 	pub ground_radius: f32,
@@ -56,24 +45,15 @@ pub struct AtmosphereSkyRenderPassSettings {
 	pub rayleigh_scale_height: f32,
 	pub mie_scale_height: f32,
 	pub mie_anisotropy: f32,
-	/// How much haze the air holds: the aerosol optical depth looking straight up from the ground. Haze scatters every
-	/// color alike and mostly forward, so more of it puts a white glow around the sun and pales the rest of the sky a
-	/// little, most near the horizon. The default, `0.05`, is a clear day; `0.02` is very clean air, `0.15` an
-	/// average day over land, and `0.4` a hazy day. The `render.sky.haze` parameter changes it at runtime.
+	/// Vertical aerosol optical depth (`0.02` clean, `0.05` clear default, `0.4` hazy); tunable via `render.sky.haze`.
 	pub haze: f32,
 	pub ozone_strength: f32,
-	/// The fraction of sunlight the planet's surface reflects back into the atmosphere. Multiple scattering adds that
-	/// light to the sky.
+	/// Fraction of sunlight reflected by the ground back into multiple scattering.
 	pub ground_albedo: f32,
-	/// Whether directions below the horizon keep the scene's clear color instead of the sky. The default, `false`,
-	/// draws a full sky around the camera, as a model viewer or a material preview wants: below the horizon, each
-	/// direction shows the sky at the horizon in the same heading. Set it for a game whose ground covers everything
-	/// below the horizon.
+	/// If `true`, keeps the clear color below the horizon (for grounded worlds); `false` extends horizon sky downward.
 	pub skip_below_horizon: bool,
 	pub planet_center: Point,
-	/// The fraction of the screen's height, from the top, that the sky covers, clamped to `0.0..=1.0`. The default,
-	/// `1.0`, covers the full screen; `0.5` covers the upper half, which is enough for a camera that skips below the
-	/// horizon and never looks far down. Rows below keep the scene's clear color.
+	/// Top fraction of screen height (`0.0..=1.0`) covered by sky; lower rows keep the clear color.
 	pub screen_height: f32,
 }
 
@@ -100,13 +80,7 @@ impl AtmosphereSkyRenderPassSettings {
 	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[field_setting!("haze", f32 >= 0.0, haze)];
 }
 
-/// The `AtmosphereSky` struct is the atmosphere sky as a scene background: it holds the settings every sink's
-/// [`AtmosphereSkyRenderPass`] and every scene's [`AtmosphereSkyEnvironment`] draw with, so a runtime parameter changes
-/// the sky of every window, and the light it gives every scene, at once.
-///
-/// Create it with [`Self::new`] from a [`ConfigurationPort`] registered for the prefix the application gives the sky,
-/// and set it with `crate::rendering::Renderer::set_scene_background`, or with
-/// `crate::application::graphics::GraphicsApplication::setup_atmosphere_sky_render_pass`.
+/// Scene-background feature sharing [`AtmosphereSkyRenderPassSettings`] across every sink's sky pass and scene environment.
 pub struct AtmosphereSky {
 	configured: Configured<AtmosphereSkyRenderPassSettings>,
 }
@@ -168,11 +142,7 @@ struct SkyShaderData {
 	sun_disk_radiance: [f32; 4],
 }
 
-/// The `AtmosphereTables` struct holds the lookup tables one view of the atmosphere reads: the transmittance and
-/// multiple-scattering tables, which depend on the air alone, and the sky-view table, which depends on where the view
-/// stands and where the sun is. Each user rebuilds them only when their inputs change.
-///
-/// The sky pass keeps one for its sink's camera, and the sky environment one for the view it captures.
+/// Cached transmittance, multiple-scattering, and sky-view LUTs rebuilt only when haze, camera height, or sun direction change.
 struct AtmosphereTables {
 	transmittance_pass: simple_compute::Pass,
 	multiple_scattering_pass: simple_compute::Pass,
@@ -186,13 +156,11 @@ struct AtmosphereTables {
 	counters: [ghi::CounterHandle; 3],
 	/// The haze the transmittance and multiple-scattering tables were built for, or `None` before their first build.
 	tables_haze: Option<f32>,
-	/// The camera height and the direction toward the sun that the sky-view table was built for, or `None` before its
-	/// first build.
+	/// Cached `(camera_height, sun_direction)` for the sky-view LUT, or `None` before first build.
 	sky_view_key: Option<(f32, [f32; 3])>,
 }
 
-/// The `ReadyTables` struct is one frame's recording state for [`AtmosphereTables`]: the compiled passes and which
-/// tables the frame rebuilds.
+/// Per-frame recording state for [`AtmosphereTables`] indicating which LUTs need rebuilding.
 #[derive(Clone, Copy)]
 struct ReadyTables {
 	transmittance_pass: simple_compute::ReadyPass,
@@ -204,8 +172,7 @@ struct ReadyTables {
 }
 
 impl AtmosphereTables {
-	/// Creates the tables, with a constants buffer named `parameters_name`, and names their counters
-	/// `stage.<counter_prefix>-<table>`.
+	/// Creates the LUTs, parameter buffer, and `stage.<counter_prefix>-<table>` GPU counters.
 	fn new(render_pass_builder: &mut RenderPassBuilder, parameters_name: &str, counter_prefix: &str) -> Self {
 		let [transmittance_pipeline, multiple_scattering_pipeline, sky_view_pipeline] = [
 			("Sky Transmittance LUT", "byte_engine/rendering/sky-transmittance.pipeline"),
@@ -286,11 +253,7 @@ impl AtmosphereTables {
 		}
 	}
 
-	/// Returns the passes for a frame whose air holds `haze` and whose sky-view table is for `data`, and which of the
-	/// tables the frame rebuilds, or `None` while a table's pipeline compiles.
-	///
-	/// Horizontal movement leaves the camera-to-planet vector nearly unchanged at Earth's scale, so only the camera's
-	/// height and the sun's direction rebuild the sky-view table. A change of haze rebuilds every table.
+	/// Prepares LUT passes and dirties transmittance/MS on haze change or sky-view on height/sun change; `None` while compiling.
 	fn prepare(&mut self, frame: &mut ghi::implementation::Frame, haze: f32, data: &SkyShaderData) -> Option<ReadyTables> {
 		let transmittance_pass = self.transmittance_pass.ready(frame)?;
 		let multiple_scattering_pass = self.multiple_scattering_pass.ready(frame)?;
@@ -315,8 +278,7 @@ impl AtmosphereTables {
 }
 
 impl ReadyTables {
-	/// Records the rebuilds this frame needs. A table times itself only in frames that rebuild it, so a cached table
-	/// reports no time.
+	/// Records needed LUT rebuilds, timing only rebuilt tables so cached frames report zero time.
 	fn record(&self, command_buffer: &mut ghi::implementation::CommandBufferRecording) {
 		let [transmittance_counter, multiple_scattering_counter, sky_view_counter] = self.counters;
 		// Multiple scattering reads the transmittance LUT and depends only on the atmosphere, so both rebuild together.
@@ -337,8 +299,7 @@ impl ReadyTables {
 	}
 }
 
-/// Returns the sink's sun, or a dark one when the scene has no directional light, which leaves the sky black whatever
-/// direction the tables take.
+/// Returns the sink's sun or a zero-illuminance fallback so a sunless scene renders a black sky.
 fn sink_sun(sink: &Sink) -> Sun {
 	sink.sun().unwrap_or(Sun {
 		illuminance: Vec3f::new(0.0, 0.0, 0.0),
@@ -347,10 +308,7 @@ fn sink_sun(sink: &Sink) -> Sun {
 	})
 }
 
-/// The `AtmosphereSkyRenderPass` struct fills scene color with an atmosphere wherever opaque depth remains at infinity.
-///
-/// It is a scene background: scene pipelines record it after opaque surfaces and before transparent ones, so
-/// transparent surfaces composite over the sky and scene color needs no coverage channel.
+/// Scene-background pass drawing atmosphere sky where opaque depth is at infinity (before transparents).
 pub struct AtmosphereSkyRenderPass {
 	tables: AtmosphereTables,
 	composite_pass: simple_compute::Pass,
@@ -361,14 +319,7 @@ pub struct AtmosphereSkyRenderPass {
 impl Entity for AtmosphereSkyRenderPass {}
 
 impl AtmosphereSkyRenderPass {
-	/// Creates one sink's sky pass, which draws with the settings of its [`AtmosphereSky`].
-	///
-	/// The sky's sun is the sink's [`Sun`], the scene's newest directional light: its illuminance sets the sky's
-	/// brightness and color, and its transform sets the sun's direction. That illuminance is the sunlight that reaches
-	/// the camera, as it is for the surfaces the light shines on, so author it as measured on the ground: dimmer and
-	/// warmer as the sun gets low. Without a directional light, the sky stays black. The sky writes `targets.color` in
-	/// place wherever `targets.depth` holds no surface, within the top
-	/// [`AtmosphereSkyRenderPassSettings::screen_height`] of the screen, and leaves every other pixel untouched.
+	/// Creates a sink's sky pass driven by the sink's [`Sun`], writing `targets.color` where `targets.depth` is empty within `screen_height`.
 	pub fn new(render_pass_builder: &mut RenderPassBuilder, targets: SceneBackgroundTargets) -> Self {
 		let SceneBackgroundTargets { color, depth } = targets;
 		let composite_pipeline = render_pass_builder.compute_pipeline("Sky Composite", "byte_engine/rendering/sky.pipeline");
@@ -404,21 +355,12 @@ impl AtmosphereSkyRenderPass {
 	}
 }
 
-/// Returns the share of the haze's scattering that dims and diffuses light, `1 - g²` for a phase function of
-/// anisotropy `g`.
-///
-/// This is the delta-Eddington approximation (Joseph, Wiscombe and Weinman, 1976): the fraction `g²` of the light a
-/// forward-scattering medium scatters goes so nearly straight on that it counts as never scattered, and the rest
-/// scatters about evenly. The sky's lookup tables assume even scattering, so they take the haze scaled by this.
+/// Delta-Eddington transport factor `1 - g²` so isotropic LUTs account for forward-scattered haze (Joseph et al., 1976).
 fn haze_transport_scale(anisotropy: f32) -> f32 {
 	1.0 - anisotropy * anisotropy
 }
 
-/// Builds one sink's sky constants from the atmosphere settings and the sun, whose illuminance is the sunlight that
-/// reaches the camera.
-///
-/// The sky is written pre-exposed like the scene: the shaders multiply by the uploaded illuminance and disk radiance,
-/// so both include the sink's camera exposure.
+/// Builds pre-exposed per-sink sky constants from atmosphere settings and ground-level `sun` illuminance.
 fn sky_shader_data(settings: &AtmosphereSkyRenderPassSettings, sun: &Sun, sink: &Sink) -> SkyShaderData {
 	let Sun {
 		illuminance: sun_illuminance,
@@ -429,8 +371,7 @@ fn sky_shader_data(settings: &AtmosphereSkyRenderPassSettings, sun: &Sun, sink: 
 	let camera_position = view.eye();
 	let planet_center = settings.planet_center.into_maths();
 	let exposed_illuminance = sun_illuminance * sink.exposure_scale();
-	// Haze thins with height like `exp(-altitude / mie_scale_height)`, so its optical depth straight up is its
-	// scattering per meter at the ground times that height.
+	// Exponentially thinning haze has ground scattering = optical_depth / mie_scale_height.
 	let haze_scattering = settings.haze / settings.mie_scale_height;
 	let disk_radiance = sun_disk_radiance(exposed_illuminance, sun_angular_radius.value());
 
@@ -503,20 +444,17 @@ impl RenderPass<AtmosphereSky> for AtmosphereSkyRenderPass {
 
 use crate::rendering::shaders::set_layout::CUBE_FACES;
 
-/// The face size, in texels, of the sky environment's radiance and specular cubes: the smallest that holds the eight
-/// specular levels the visibility pipeline reads, one per roughness step of 1/7.
+/// Smallest cubemap face size holding the 8 specular roughness mips (1/7 steps) read by visibility shading.
 const SKY_ENVIRONMENT_FACE_SIZE: u32 = 128;
 /// The specular cube's levels, and the radiance cube's, which the prefilter reads: as many as a baked environment has.
 const SKY_ENVIRONMENT_LEVELS: u32 = resource_management::resources::image::IBL_PREFILTERED_SPECULAR_MIP_COUNT;
 /// The face size of the irradiance cube, as the offline bake makes it.
 const SKY_ENVIRONMENT_IRRADIANCE_FACE_SIZE: u32 = 8;
-/// The Hammersley samples each specular texel takes, and each irradiance texel. The offline bake takes 1,024; filtered
-/// importance sampling reads each sample from the pyramid level its solid angle covers, which keeps fewer smooth.
+/// Hammersley samples per specular/irradiance texel (filtered importance sampling keeps counts below offline 1,024).
 const SKY_ENVIRONMENT_SPECULAR_SAMPLES: u32 = 64;
 const SKY_ENVIRONMENT_DIFFUSE_SAMPLES: u32 = 256;
 
-/// The push constant the prefilter shader takes: the level a dispatch fills on every face, the mode, `0` for specular
-/// and `1` for irradiance, and the samples per texel.
+/// Prefilter push constant: mip `level`, `mode` (`0` specular, `1` irradiance), and `sample_count`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct EnvironmentDispatch {
@@ -525,17 +463,10 @@ struct EnvironmentDispatch {
 	sample_count: u32,
 }
 
-/// The `AtmosphereSkyEnvironment` struct generates the scene's environment from the atmosphere sky, so global
-/// illumination, reflections, and every other user of the environment see the sky the camera sees.
-///
-/// [`AtmosphereSky`] builds one for each scene; scene pipelines light with it while the scene selects no
-/// [`crate::rendering::Environment`]. It captures the sky from the first sink's camera height into a radiance cube, in
-/// unexposed physical units and without the sun's disk, then prefilters it into the layout a baked environment has. It
-/// does all of that in a frame where the sun, the haze, or that height changes, and nothing in the frames between.
+/// Captures and prefilters the atmosphere sky into IBL cubemaps when camera height, sun, or haze change.
 pub struct AtmosphereSkyEnvironment {
 	tables: AtmosphereTables,
-	/// Fills level 0 of the radiance cube. Each pass fills a level of all six faces in one dispatch, a face per
-	/// `thread_layer`.
+	/// Captures level 0 of all 6 radiance cube faces (one face per `thread_layer`).
 	capture: simple_compute::Pass,
 	/// One pass per radiance level after the first, by `level - 1`.
 	downsample: [simple_compute::Pass; SKY_ENVIRONMENT_LEVELS as usize - 1],
@@ -547,8 +478,7 @@ pub struct AtmosphereSkyEnvironment {
 	counters: [ghi::CounterHandle; 2],
 	/// The peak sun illuminance (in lux) factored out of the captured cubemaps so `RGBA16F` storage stays in range.
 	intensity: f32,
-	/// The camera height, the sun's direction and normalized illuminance, and the haze that the maps hold, or `None`
-	/// before their first build.
+	/// Cached `(height, sun_dir, norm_illuminance, haze)` for skipping redundant rebuilds.
 	key: Option<(f32, [f32; 3], [f32; 3], f32)>,
 }
 
@@ -658,14 +588,11 @@ impl RenderPass<AtmosphereSky> for AtmosphereSkyEnvironment {
 	) -> Option<RenderPassReturn<'a>> {
 		let settings = feature.settings();
 		let sun = sink_sun(sink);
-		// Factor the sun's peak illuminance out into `self.intensity` so the `RGBA16F` cubemaps stay well inside
-		// half-float range even for bright daylight suns, and readers restore physical radiance via
-		// `environment_intensity`.
+		// Factor peak sun illuminance into `self.intensity` so RGBA16F cubemaps don't overflow; readers multiply it back.
 		let peak = sun.illuminance.x.max(sun.illuminance.y).max(sun.illuminance.z);
 		self.intensity = if peak > 0.0 { peak } else { 1.0 };
 		let mut data = sky_shader_data(&settings, &sun, &sink.with_exposure_scale(1.0 / self.intensity));
-		// The sky barely changes over a meter of height, so the capture follows the camera in whole meters and a camera
-		// that bobs doesn't regenerate the environment every frame.
+		// Round height to whole meters so minor camera bobbing doesn't rebuild IBL every frame.
 		data.camera_position[1] = data.camera_position[1].round();
 		let key = (
 			data.camera_position[1],
@@ -760,8 +687,7 @@ mod tests {
 		}
 	}
 
-	/// Uploads the production sky constants for `settings`, `sun`, and a camera with `exposure_scale` looking along +Z,
-	/// so every shader test reads exactly what the pass writes.
+	/// Uploads production sky constants for a +Z camera so shader tests read exact pass outputs.
 	fn sky_parameters(
 		program: &besl::vm::ExecutableProgram,
 		descriptor: &str,
@@ -789,8 +715,7 @@ mod tests {
 		parameters
 	}
 
-	/// Runs one sky-view texel under `settings` and a sun toward `sun_direction`, through air whose transmittance toward
-	/// the sun is `sun_transmittance` everywhere, with a multiple-scattering LUT holding `higher_orders`.
+	/// Runs one sky-view texel with constant `sun_transmittance` and `higher_orders` multiple scattering.
 	fn run_sky_view(
 		settings: &super::AtmosphereSkyRenderPassSettings,
 		sun_direction: UnitVector,
@@ -813,8 +738,7 @@ mod tests {
 		rgba(&output, [0, 0])
 	}
 
-	/// Verifies that haze glows around the sun: it scatters sunlight mostly forward, so a view toward the sun
-	/// brightens in every color.
+	/// Verifies forward-scattering haze brightens the sky around the sun in all channels.
 	#[test]
 	fn haze_glows_around_the_sun() {
 		let sky = |haze| {
@@ -855,8 +779,7 @@ mod tests {
 		rgba(&output, texel)
 	}
 
-	/// Verifies the delta-Eddington scaling: haze that scatters forward with anisotropy `g` dims the sun like evenly
-	/// scattering haze `1 - g²` times as thick, because the light it throws forward still arrives with the sun.
+	/// Verifies delta-Eddington scaling: anisotropic haze `g` dims the sun like isotropic haze scaled by `1 - g²`.
 	#[test]
 	fn forward_scattering_haze_dims_the_sun_like_thinner_even_haze() {
 		let clean = overhead_sun_transmittance(0.0, 0.76);
@@ -870,8 +793,7 @@ mod tests {
 		);
 	}
 
-	/// Verifies that the `haze` runtime parameter takes numbers of 0 or more, as numbers or as startup text, and
-	/// refuses anything else.
+	/// Verifies `haze` accepts non-negative numbers/text and rejects negatives, booleans, and unknown keys.
 	#[test]
 	fn haze_parameter_takes_numbers_of_zero_or_more() {
 		let settings = super::AtmosphereSkyRenderPassSettings::default();
@@ -944,9 +866,7 @@ mod tests {
 		);
 	}
 
-	/// Verifies that surfaces keep their color, and that the background receives scene-linear HDR sky, pre-exposed like
-	/// the scene it's composited behind, whose brightness and color the sun light's RGB illuminance sets, so no light
-	/// gives no sky.
+	/// Verifies composite preserves opaque surfaces and writes pre-exposed HDR sky scaled by sun illuminance.
 	#[test]
 	fn sky_besl_vm_preserves_surfaces_and_writes_exposed_sky() {
 		let program = compile_source(SKY_SHADER_BESL);
@@ -982,8 +902,7 @@ mod tests {
 		);
 	}
 
-	/// Composites one background pixel whose view misses the sun disk, over a sky-view LUT of `sky_scattering` per lux,
-	/// through air that lets all of the sunlight reach the camera.
+	/// Composites one background pixel off the sun disk under full transmittance.
 	fn composite_background(sky_scattering: [f32; 4], sun_illuminance: [f32; 3], exposure_scale: f32) -> [f32; 4] {
 		composite(
 			&Default::default(),
@@ -995,8 +914,7 @@ mod tests {
 		)
 	}
 
-	/// Composites one background pixel under `settings` and a sun toward `sun_direction`, over a sky-view LUT of
-	/// `sky_scattering` per lux, through air whose transmittance from the camera toward the sun is `sun_transmittance`.
+	/// Composites one background pixel along +Z with the given settings, sun, LUTs, and exposure.
 	fn composite(
 		settings: &super::AtmosphereSkyRenderPassSettings,
 		sun_direction: UnitVector,
@@ -1017,8 +935,7 @@ mod tests {
 		)
 	}
 
-	/// Composites one background pixel as [`composite`] does, over the sky-view LUT `sky_view`, for a camera looking
-	/// along `looking`, whose single pixel looks that way.
+	/// Composites one background pixel for a camera looking along `looking`.
 	fn composite_looking(
 		settings: &super::AtmosphereSkyRenderPassSettings,
 		sun: crate::rendering::Sun,
@@ -1043,8 +960,7 @@ mod tests {
 		rgba(&result, [0, 0])
 	}
 
-	/// Verifies that a full sky shows below the horizon the sky at the horizon in the same heading, and that skipping
-	/// below the horizon leaves those pixels as the scene cleared them.
+	/// Verifies full sky mirrors the horizon below it while `skip_below_horizon` preserves clear color.
 	#[test]
 	fn below_the_horizon_a_full_sky_shows_the_horizon() {
 		// Every texel holds its own index, so the pixel shows which direction it sampled.
@@ -1071,9 +987,7 @@ mod tests {
 		assert_rgba_close(shown(&skipping, Vector::new(0.0, -1.0, 1.0)), [0.0; 4], 0.0);
 	}
 
-	/// Verifies that the light's illuminance is the sunlight that reaches the camera. Light scattered once reaches the
-	/// eye from sunlight the same air dimmed, so it doesn't change with that air. Light scattered more than once is
-	/// stored per lux entering the atmosphere, so it brightens by as much as the air dims the sun, at most 16 times.
+	/// Verifies single scattering is independent of sun transmittance while multiple scattering scales up to 16x.
 	#[test]
 	fn sky_view_takes_the_light_as_the_sunlight_that_reaches_the_camera() {
 		let higher_orders = [0.01, 0.02, 0.04, 1.0];
@@ -1104,8 +1018,7 @@ mod tests {
 		}
 	}
 
-	/// Verifies that the sun disk carries the light's illuminance over its solid angle until the half-float cap, and
-	/// shows that radiance through air that dims the sun, since the light is already what reaches the camera.
+	/// Verifies sun disk radiance equals `illuminance / solid_angle` up to the `f16` cap without double-attenuating.
 	#[test]
 	fn sun_disk_keeps_the_light_radiance_until_the_half_float_cap() {
 		let radius = crate::rendering::DirectionalLight::SUN_ANGULAR_RADIUS.value();
@@ -1144,9 +1057,7 @@ mod tests {
 	const ENVIRONMENT_DOWNSAMPLE_SHADER_BESL: &str = include_str!("../../../assets/rendering/environment-downsample.besl");
 	const ENVIRONMENT_PREFILTER_SHADER_BESL: &str = include_str!("../../../assets/rendering/environment-prefilter.besl");
 
-	/// Verifies that the sky environment holds the sky's light, the sky-view LUT's light per lux in a texel's
-	/// direction times the sunlight, unexposed, and lights from all around under a full sky: straight down it holds
-	/// the horizon's sky, and black only when the sky skips below the horizon.
+	/// Verifies sky environment captures unexposed sky-view radiance and extends the horizon downward unless skipped.
 	#[test]
 	fn sky_environment_holds_the_sky_view_light_and_the_horizon_below_it() {
 		let program = compile_source(SKY_ENVIRONMENT_SHADER_BESL);
@@ -1226,8 +1137,7 @@ mod tests {
 		assert_rgba_close(rgba(&result, [0, 0]), [2.0, 3.0, 3.0, 1.0], 1e-6);
 	}
 
-	/// Prefilters one texel of face 2 of an environment whose radiance is `radiance` in every direction, in `mode`
-	/// (`0` for a specular `level`, `1` for irradiance) with `sample_count` samples.
+	/// Prefilters face 2 of a uniform `radiance` environment (`mode` 0 = specular, 1 = irradiance).
 	fn prefilter_uniform_environment(radiance: [f32; 4], mode: u32, level: u32, sample_count: u32) -> [f32; 4] {
 		let program = compile_source(ENVIRONMENT_PREFILTER_SHADER_BESL);
 		// The VM reads a cube at its direction as a volume, so a one-texel volume is a uniform environment.
@@ -1248,8 +1158,7 @@ mod tests {
 		rgba(&result, [1, 2])
 	}
 
-	/// Verifies that an environment of the same radiance everywhere prefilters to that radiance at every specular level,
-	/// and to irradiance over π equal to it, as a lobe or a cosine that integrates to one must.
+	/// Verifies a uniform environment prefilters back to its own radiance for all specular levels and irradiance.
 	#[test]
 	fn uniform_environment_prefilters_to_itself() {
 		let radiance = [3.0, 2.0, 1.0, 1.0];

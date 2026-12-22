@@ -134,7 +134,8 @@ fn is_builtin_function(name: &str) -> bool {
 /// `main` and `push_constant` are absent on purpose: BESL names the entry point and the push-constant block
 /// that way itself, and the backend emits them unchanged.
 fn is_backend_name(name: &str) -> bool {
-	use super::{mesh_shading, ray_tracing};
+	use super::super::super::{CALL_DATA, CALL_STRUCT, CLOSEST_HIT_MAIN};
+	use super::mesh_shading;
 	matches!(
 		name,
 		"PI" | "PushConstant"
@@ -143,9 +144,9 @@ fn is_backend_name(name: &str) -> bool {
 			| "_besl_intersect"
 			| "_besl_trace_occlusion"
 			| "_besl_invoke"
-			| ray_tracing::CALL_STRUCT
-			| ray_tracing::CALL_DATA
-			| ray_tracing::CLOSEST_HIT_MAIN
+			| CALL_STRUCT
+			| CALL_DATA
+			| CLOSEST_HIT_MAIN
 			| mesh_shading::TASK_MAIN
 			| mesh_shading::TASK_MESH_COUNT
 			| mesh_shading::TASK_PAYLOAD

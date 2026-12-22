@@ -253,8 +253,15 @@ impl Stage {
 	/// Creates the stage's scene, its visibility pipeline, and its sun. Call it before the loading thread starts,
 	/// since the pipeline loads on it.
 	pub(crate) fn install(app: &mut GraphicsApplication) -> Self {
+		use crate::application::parameters::Parameters as _;
+
 		let scene = app.create_scene("editor preview");
-		app.setup_pbr_visibility_shading_render_pipeline(scene);
+		let settings = crate::rendering::pipelines::visibility::VisibilityPipelineSettings::from_parameters(
+			app.parameters()
+				.scope(crate::rendering::pipelines::visibility::RENDER_PARAMETERS),
+		)
+		.for_preview();
+		app.setup_pbr_visibility_shading_render_pipeline_with(scene, settings);
 		let scope = app.scene_messages(scene).clone();
 		let sun = DirectionalLight::new(LightColor::kelvin(6000.0), PhotometricIntensity::illuminance(SUN_ILLUMINANCE))
 			.expect("The preview's sun is a valid light.");

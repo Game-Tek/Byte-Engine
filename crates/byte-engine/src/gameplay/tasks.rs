@@ -261,7 +261,8 @@ impl<C: 'static> Runtime<C> {
 		for id in ticking.drain(..) {
 			tasks.wake_if(id, |task, poll| {
 				task.unmark_listed(active);
-				// Common case: one live tick wait registered in the latest poll.
+				// Performance: manually unrolled `len() == 1` fast path avoids `SmallVec::retain` overhead on the
+				// common single-wait case (measured ~19% faster together with `Tick::poll` in `benches/tasks.rs::tick_waits`).
 				if task.ticks.len() == 1 {
 					let wait = &task.ticks[0];
 					if wait.poll == poll {
@@ -475,7 +476,9 @@ impl<C: 'static> Future for Tick<C> {
 		let (id, poll) = state.tasks.current();
 		let clock = state.loops[on].clock;
 
-		// Fast path: resolve reached tick without touching `StableVec`; track `(poll, token)` so a subsequent `Tick` overwrites in place.
+		// Performance: resolve reached tick without touching `StableVec`, and track `(poll, token)` so the next
+		// `Tick` polled in the same poll overwrites `task.ticks[0]` in place. Removing this fast path regresses
+		// `benches/tasks.rs::tick_waits` by ~19% (~67 µs -> ~80 µs).
 		if let Some((token, since, since_elapsed)) = this.wait
 			&& clock.tick > since
 		{
@@ -916,6 +919,8 @@ impl TaskState {
 	}
 
 	/// Drops stale tick waits from earlier polls and reports whether any sleep wait is stale and needs loop cleanup.
+	// Performance: `len() == 1` fast paths avoid `SmallVec::retain`/iterator overhead on the common single-wait case
+	// (verified via `benches/tasks.rs::tick_waits`).
 	#[inline]
 	fn sweep_ticks_and_check_sleeps(&mut self, poll: u64) -> bool {
 		if self.ticks.len() == 1 {

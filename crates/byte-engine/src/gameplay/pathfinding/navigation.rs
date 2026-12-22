@@ -123,8 +123,6 @@ struct PlacedAgent {
 	displacement: Vector,
 	/// The endpoint agent and clockwise side of the current pass, retained while that agent is ahead.
 	passing: Option<(u32, bool)>,
-	/// Whether an outside driver places the agent, so its steering holds still.
-	driven: bool,
 }
 
 /// The `Navigation` struct keeps the navigation mesh of a world's areas for the path searches that run on it, and
@@ -148,10 +146,9 @@ pub struct Navigation {
 	/// created, so keying by them iterates in creation order, which decides who keeps overlaps.
 	areas_by_id: BTreeMap<u32, (NavigationArea, Option<Transform>)>,
 	agents_by_id: BTreeMap<u32, PlacedAgent>,
-	driven: DefaultListener<CreateMessage<crate::simulation::space::Driven>>,
-	/// The handle ids of the entities an outside driver places that aren't agents yet. An agent keeps whether it is
-	/// driven itself, in [`PlacedAgent::driven`].
-	driven_without_agent: Vec<u32>,
+	drivers: DefaultListener<CreateMessage<crate::simulation::space::Driven>>,
+	/// Handle ids of entities placed by an outside driver (whose steering holds still); tracked separately so driving can precede agent creation.
+	driven: utils::hash::HashSet<u32>,
 	mesh: NavigationMesh,
 	#[cfg(feature = "headed")]
 	drawing: Option<Drawing>,
@@ -232,8 +229,8 @@ impl Navigation {
 			deletions: world.channel::<DeleteMessage>().listener(),
 			areas_by_id: BTreeMap::new(),
 			agents_by_id: BTreeMap::new(),
-			driven: world.factory().listener(),
-			driven_without_agent: Vec::new(),
+			drivers: world.factory().listener(),
+			driven: utils::hash::HashSet::default(),
 			mesh: NavigationMesh::new(Vec::new(), Vec::new()).expect("an empty mesh is valid"),
 			#[cfg(feature = "headed")]
 			drawing: debug.then(|| Drawing {
@@ -263,39 +260,23 @@ impl Navigation {
 		while let Some(message) = self.agents.read() {
 			let agent = *message.data();
 			let id = message.handle().id();
-			let driven_without_agent = &mut self.driven_without_agent;
 			self.agents_by_id
 				.entry(id)
-				.or_insert_with(|| {
-					// An entity that was driven before it became an agent is driven from the start.
-					let pending = driven_without_agent.iter().position(|&pending| pending == id);
-					let driven = pending.map(|pending| driven_without_agent.swap_remove(pending)).is_some();
-					PlacedAgent {
-						agent,
-						position: None,
-						velocity: Vector::new(0.0, 0.0, 0.0),
-						displacement: Vector::new(0.0, 0.0, 0.0),
-						passing: None,
-						driven,
-					}
+				.or_insert_with(|| PlacedAgent {
+					agent,
+					position: None,
+					velocity: Vector::new(0.0, 0.0, 0.0),
+					displacement: Vector::new(0.0, 0.0, 0.0),
+					passing: None,
 				})
 				.agent = agent;
 		}
-		while let Some(message) = self.driven.read() {
+		while let Some(message) = self.drivers.read() {
 			let id = message.handle().id();
-			let driven = message.data().driver().is_some();
-			if let Some(agent) = self.agents_by_id.get_mut(&id) {
-				agent.driven = driven;
-				continue;
-			}
-			// Without an agent, only remember whether to hold the agent once it is created.
-			let pending = self.driven_without_agent.iter().position(|&pending| pending == id);
-			match (driven, pending) {
-				(true, None) => self.driven_without_agent.push(id),
-				(false, Some(pending)) => {
-					self.driven_without_agent.swap_remove(pending);
-				}
-				_ => {}
+			if message.data().driver().is_some() {
+				self.driven.insert(id);
+			} else {
+				self.driven.remove(&id);
 			}
 		}
 		// The route carries every entity's transforms, so only the areas' own count as changes.
@@ -341,7 +322,7 @@ impl Navigation {
 		}
 		while let Some(message) = self.deletions.read() {
 			let id = message.handle().id();
-			self.driven_without_agent.retain(|&driven| driven != id);
+			self.driven.remove(&id);
 			changed |= self.areas_by_id.remove(&id).is_some();
 			let agent_removed = self.agents_by_id.remove(&id).is_some();
 			#[cfg(feature = "headed")]
@@ -412,11 +393,7 @@ impl Navigation {
 	pub fn steer(&mut self, agent: Handle, velocity: Vector) -> NavigationSteering {
 		let id = agent.id();
 		// A driven agent's driver moves it, so its steering holds still.
-		let driven = match self.agents_by_id.get(&id) {
-			Some(placed) => placed.driven,
-			None => self.driven_without_agent.contains(&id),
-		};
-		if driven {
+		if self.driven.contains(&id) {
 			return NavigationSteering {
 				velocity: Vector::new(0.0, 0.0, 0.0),
 				following_speed: f32::INFINITY,
@@ -495,311 +472,300 @@ const PATH_COLOR: RGBA = RGBA::new(1.0, 0.8, 0.1, 1.0);
 #[cfg(test)]
 mod tests {
 	use math::{Orientation, Scale, distance_xz};
+	use resource_management::parameters::Parameter;
 
 	use super::*;
 	use crate::core::{
 		factory::Creator as _,
-		messaging::channel::Channel as _,
-		messaging::message_bus::{MessageBus, MessageBusConfig},
+		messaging::{
+			channel::Channel as _,
+			message_bus::{MessageBus, MessageBusConfig},
+		},
 	};
 
-	fn navigation(world: &MessageScope) -> Navigation {
-		Navigation::new(world, &[][..] as &[resource_management::parameters::Parameter])
-	}
-
-	fn place(world: &MessageScope, area: NavigationArea, transform: Transform) -> Handle {
-		world.create(area).with(transform).handle()
-	}
+	const WALK_TICKS: usize = 60;
+	const WALK: f32 = 1.4;
 
 	fn tick() -> MediaTime {
 		MediaTime::from_seconds_f32(1.0 / 60.0)
 	}
 
-	/// Returns a world with a 10 m square floor and the navigation system that reads it, adopted.
-	fn floor() -> (MessageBus, MessageScope, Navigation) {
-		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
-		let world = bus.new_scope("world");
-		let mut navigation = navigation(&world);
-		bus.begin_tick();
-		place(&world, NavigationArea::walkable(5.0, 5.0), Transform::identity());
-		navigation.update(tick()).expect("a floor");
-		(bus, world, navigation)
-	}
-
-	fn agent(world: &MessageScope, x: f32, z: f32) -> Handle {
-		world
-			.create(NavigationAgent::new(0.35))
-			.with(Transform::from_position(Point::new(x, 0.0, z)))
-			.handle()
-	}
-
-	fn moved(world: &MessageScope, agent: Handle, x: f32, z: f32) {
-		world.channel::<TransformationUpdate>().send(TransformationUpdate::new(
-			agent,
-			Transform::from_position(Point::new(x, 0.0, z)),
-		));
-	}
-
-	/// Walks each agent at its velocity for a second of ticks, ending at its point, so its averaged velocity settles.
-	///
-	/// Create each agent where the walk starts, a second's travel before its point.
-	fn walk(bus: &MessageBus, world: &MessageScope, navigation: &mut Navigation, walks: &[(Handle, [f32; 2], Vector)]) {
-		for step in (0..WALK_TICKS).rev() {
-			bus.begin_tick();
-			for &(agent, [x, z], velocity) in walks {
-				let behind = velocity * (step as f32 / WALK_TICKS as f32);
-				moved(world, agent, x - behind.x(), z - behind.z());
-			}
-			navigation.update(tick()).expect("the agents walked");
-		}
-	}
-
-	const WALK_TICKS: usize = 60;
-
-	const WALK: f32 = 1.4;
 	fn east() -> Vector {
 		Vector::new(1.0, 0.0, 0.0)
 	}
 
-	#[test]
-	fn a_driven_agent_holds_still_until_released_and_others_still_steer_around_it() {
-		let (bus, world, mut navigation) = floor();
-		let driven = agent(&world, 0.0, 0.0);
-		let walker = agent(&world, -1.0, 0.0);
-		bus.begin_tick();
-		world
-			.factory::<crate::simulation::space::Driven>()
-			.derive(driven, crate::simulation::space::Driven::by(walker));
-		navigation.update(tick()).expect("the agents stand");
+	fn wrap(angle: f32) -> f32 {
+		let pi = std::f32::consts::PI;
+		(angle + pi).rem_euclid(2.0 * pi) - pi
+	}
 
-		let held = navigation.steer(driven, east() * WALK);
-		assert_eq!(held.velocity, Vector::new(0.0, 0.0, 0.0));
-		assert!(!held.queued);
-		let around = navigation.steer(walker, east() * WALK);
-		assert!(
-			around.velocity.z().abs() > 0.0,
-			"the walker passes the driven agent: {:?}",
-			around.velocity
-		);
+	struct NavRig {
+		bus: MessageBus,
+		world: MessageScope,
+		navigation: Navigation,
+	}
 
-		bus.begin_tick();
-		world
-			.factory::<crate::simulation::space::Driven>()
-			.derive(driven, crate::simulation::space::Driven::released());
-		navigation.update(tick()).expect("the agents stand");
-		assert_eq!(navigation.steer(driven, east() * WALK).velocity, east() * WALK);
+	impl NavRig {
+		fn with_params(params: &[Parameter]) -> Self {
+			let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("valid bus");
+			let world = bus.new_scope("world");
+			let navigation = Navigation::new(&world, params);
+			Self { bus, world, navigation }
+		}
+
+		fn empty() -> Self {
+			Self::with_params(&[])
+		}
+
+		/// World with an adopted 10 m square walkable floor.
+		fn floor() -> Self {
+			let mut rig = Self::empty();
+			rig.bus.begin_tick();
+			rig.place(NavigationArea::walkable(5.0, 5.0), Transform::identity());
+			rig.update();
+			rig
+		}
+
+		fn place(&self, area: NavigationArea, transform: Transform) -> Handle {
+			self.world.create(area).with(transform).handle()
+		}
+
+		fn agent(&self, x: f32, z: f32) -> Handle {
+			self.agent_with(NavigationAgent::new(0.35), x, z)
+		}
+
+		fn agent_with(&self, agent: NavigationAgent, x: f32, z: f32) -> Handle {
+			self.world
+				.create(agent)
+				.with(Transform::from_position(Point::new(x, 0.0, z)))
+				.handle()
+		}
+
+		fn set_transform(&self, handle: Handle, transform: Transform) {
+			self.world
+				.channel::<TransformationUpdate>()
+				.send(TransformationUpdate::new(handle, transform));
+		}
+
+		fn move_to(&self, handle: Handle, x: f32, z: f32) {
+			self.set_transform(handle, Transform::from_position(Point::new(x, 0.0, z)));
+		}
+
+		fn delete(&self, handle: Handle) {
+			self.world.channel::<DeleteMessage>().send(DeleteMessage::new(handle));
+		}
+
+		fn update(&mut self) {
+			self.navigation.update(tick()).expect("navigation update");
+		}
+
+		fn steer(&mut self, agent: Handle, velocity: Vector) -> NavigationSteering {
+			self.navigation.steer(agent, velocity)
+		}
+
+		/// Walks each agent at its velocity for 1 second ending at `[x, z]` so velocity averaging settles.
+		fn walk(&mut self, walks: &[(Handle, [f32; 2], Vector)]) {
+			for step in (0..WALK_TICKS).rev() {
+				self.bus.begin_tick();
+				for &(agent, [x, z], velocity) in walks {
+					let behind = velocity * (step as f32 / WALK_TICKS as f32);
+					self.move_to(agent, x - behind.x(), z - behind.z());
+				}
+				self.update();
+			}
+		}
 	}
 
 	#[test]
-	fn the_mesh_follows_areas_as_they_are_created_moved_and_deleted() {
-		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
-		let world = bus.new_scope("world");
-		let mut navigation = navigation(&world);
+	fn driven_agent_holds_still_until_released_while_others_steer_around_it() {
+		let mut rig = NavRig::floor();
+		let driven = rig.agent(0.0, 0.0);
+		let walker = rig.agent(-1.0, 0.0);
+		rig.bus.begin_tick();
+		rig.world
+			.factory::<crate::simulation::space::Driven>()
+			.derive(driven, crate::simulation::space::Driven::by(walker));
+		rig.update();
 
-		bus.begin_tick();
-		place(&world, NavigationArea::walkable(5.0, 5.0), Transform::identity());
-		let wall = place(
-			&world,
+		let held = rig.steer(driven, east() * WALK);
+		assert_eq!(held.velocity, Vector::zero());
+		assert!(!held.queued);
+		assert!(rig.steer(walker, east() * WALK).velocity.z().abs() > 0.0);
+
+		rig.bus.begin_tick();
+		rig.world
+			.factory::<crate::simulation::space::Driven>()
+			.derive(driven, crate::simulation::space::Driven::released());
+		rig.update();
+		assert_eq!(rig.steer(driven, east() * WALK).velocity, east() * WALK);
+	}
+
+	#[test]
+	fn mesh_tracks_area_creation_movement_and_deletion() {
+		let mut rig = NavRig::empty();
+
+		rig.bus.begin_tick();
+		rig.place(NavigationArea::walkable(5.0, 5.0), Transform::identity());
+		let wall = rig.place(
 			NavigationArea::obstacle(0.5, 6.0),
 			Transform::from_position(Point::new(2.0, 0.0, 0.0)),
 		);
-		navigation.update(tick()).expect("a floor with a wall");
+		rig.update();
 
-		let mesh = navigation.mesh();
+		let mesh = rig.navigation.mesh();
 		assert_eq!(mesh.locate_polygon(Point::new(2.0, 0.0, 0.0)), None);
 		assert!(mesh.locate_polygon(Point::new(-2.0, 0.0, 0.0)).is_some());
 		assert!(mesh.find_path(Point::new(0.0, 0.0, 0.0), Point::new(4.0, 0.0, 0.0)).is_err());
 
-		bus.begin_tick();
-		world.channel::<TransformationUpdate>().send(TransformationUpdate::new(
-			wall,
-			Transform::from_position(Point::new(-2.0, 0.0, 0.0)),
-		));
-		navigation.update(tick()).expect("the wall moved");
-
-		let mesh = navigation.mesh();
+		rig.bus.begin_tick();
+		rig.move_to(wall, -2.0, 0.0);
+		rig.update();
+		let mesh = rig.navigation.mesh();
 		assert!(mesh.locate_polygon(Point::new(2.0, 0.0, 0.0)).is_some());
 		assert_eq!(mesh.locate_polygon(Point::new(-2.0, 0.0, 0.0)), None);
 
-		bus.begin_tick();
-		world.channel::<DeleteMessage>().send(DeleteMessage::new(wall));
-		navigation.update(tick()).expect("the wall is gone");
-
-		assert!(navigation.mesh().locate_polygon(Point::new(-2.0, 0.0, 0.0)).is_some());
+		rig.bus.begin_tick();
+		rig.delete(wall);
+		rig.update();
+		assert!(rig.navigation.mesh().locate_polygon(Point::new(-2.0, 0.0, 0.0)).is_some());
 	}
 
 	#[test]
-	fn an_area_is_placed_by_its_transform_position_and_orientation() {
-		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
-		let world = bus.new_scope("world");
-		let mut navigation = navigation(&world);
+	fn area_respects_transform_position_and_orientation() {
+		let mut rig = NavRig::empty();
 		let quarter_turn = Orientation::try_from_axis_angle(
 			crate::configuration::constants::up(),
 			math::Radians::new(std::f32::consts::FRAC_PI_2),
 		)
-		.expect("a rotation");
+		.unwrap();
 
-		bus.begin_tick();
-		// Four meters along local X turn to four meters along world Z.
-		place(
-			&world,
+		rig.bus.begin_tick();
+		rig.place(
 			NavigationArea::walkable(4.0, 1.0),
 			Transform::new(Point::new(10.0, 2.0, 0.0), Scale::identity(), quarter_turn),
 		);
-		// An area without a transform isn't part of the mesh.
-		world.create(NavigationArea::walkable(1.0, 1.0));
-		navigation.update(tick()).expect("a turned area");
+		// Areas without a transform are excluded from the mesh.
+		rig.world.create(NavigationArea::walkable(1.0, 1.0));
+		rig.update();
 
-		let mesh = navigation.mesh();
+		let mesh = rig.navigation.mesh();
 		assert!(mesh.locate_polygon(Point::new(10.0, 2.0, 3.5)).is_some());
 		assert_eq!(mesh.locate_polygon(Point::new(13.5, 2.0, 0.0)), None);
 		assert_eq!(mesh.locate_polygon(Point::new(0.0, 0.0, 0.0)), None);
-		assert_eq!(
-			mesh.project_point(Point::new(10.0, 2.0, -3.5)).map(|point| point.y()),
-			Some(2.0)
-		);
+		assert_eq!(mesh.project_point(Point::new(10.0, 2.0, -3.5)).map(|p| p.y()), Some(2.0));
 	}
 
 	#[test]
-	fn an_area_is_stretched_by_its_transform_scale_as_it_changes() {
-		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
-		let world = bus.new_scope("world");
-		let mut navigation = navigation(&world);
+	fn area_respects_dynamic_transform_scale_including_zero() {
+		let mut rig = NavRig::empty();
 
-		bus.begin_tick();
-		// Twice as wide along X, mirrored along Z: a 4 m by 1 m half extent rectangle.
-		let floor = place(
-			&world,
+		rig.bus.begin_tick();
+		let floor = rig.place(
 			NavigationArea::walkable(2.0, 1.0),
-			Transform::new(Point::new(0.0, 0.0, 0.0), Scale::new(2.0, 1.0, -1.0), Orientation::identity()),
+			Transform::new(Point::origin(), Scale::new(2.0, 1.0, -1.0), Orientation::identity()),
 		);
-		navigation.update(tick()).expect("a scaled area");
-
-		let mesh = navigation.mesh();
+		rig.update();
+		let mesh = rig.navigation.mesh();
 		assert!(mesh.locate_polygon(Point::new(3.5, 0.0, 0.5)).is_some());
 		assert_eq!(mesh.locate_polygon(Point::new(4.5, 0.0, 0.0)), None);
 		assert_eq!(mesh.locate_polygon(Point::new(0.0, 0.0, 1.5)), None);
 
-		bus.begin_tick();
-		world.channel::<TransformationUpdate>().send(TransformationUpdate::new(
+		rig.bus.begin_tick();
+		rig.set_transform(
 			floor,
-			Transform::new(Point::new(0.0, 0.0, 0.0), Scale::new(0.5, 1.0, 3.0), Orientation::identity()),
-		));
-		navigation.update(tick()).expect("the area was resized");
-
-		let mesh = navigation.mesh();
+			Transform::new(Point::origin(), Scale::new(0.5, 1.0, 3.0), Orientation::identity()),
+		);
+		rig.update();
+		let mesh = rig.navigation.mesh();
 		assert_eq!(mesh.locate_polygon(Point::new(3.5, 0.0, 0.0)), None);
 		assert!(mesh.locate_polygon(Point::new(0.5, 0.0, 2.5)).is_some());
 
-		bus.begin_tick();
-		// A scale of zero along X flattens the area out of the mesh.
-		world.channel::<TransformationUpdate>().send(TransformationUpdate::new(
+		rig.bus.begin_tick();
+		rig.set_transform(
 			floor,
-			Transform::new(Point::new(0.0, 0.0, 0.0), Scale::new(0.0, 1.0, 1.0), Orientation::identity()),
-		));
-		navigation.update(tick()).expect("the area was flattened");
-
-		assert_eq!(navigation.mesh().locate_polygon(Point::new(0.0, 0.0, 0.0)), None);
-	}
-
-	#[test]
-	fn an_agent_with_open_ground_keeps_its_velocity() {
-		let (bus, world, mut navigation) = floor();
-		bus.begin_tick();
-		let walker = agent(&world, 0.0, 0.0);
-		agent(&world, 0.0, 3.0);
-		navigation.update(tick()).expect("two agents");
-
-		assert_eq!(navigation.steer(walker, east() * WALK).velocity, east() * WALK);
-		assert_eq!(
-			navigation.steer(walker, Vector::new(0.0, 0.0, 0.0)).velocity,
-			Vector::new(0.0, 0.0, 0.0)
+			Transform::new(Point::origin(), Scale::new(0.0, 1.0, 1.0), Orientation::identity()),
 		);
+		rig.update();
+		assert_eq!(rig.navigation.mesh().locate_polygon(Point::origin()), None);
 	}
 
 	#[test]
-	fn an_agent_keeps_walking_when_neighbors_only_block_sideways() {
-		let (bus, world, mut navigation) = floor();
-		bus.begin_tick();
-		let walker = agent(&world, 0.0, 0.0);
-		agent(&world, 0.0, 0.7);
-		agent(&world, 0.0, -0.7);
-		navigation.update(tick()).unwrap();
-		assert_eq!(navigation.steer(walker, east() * WALK).velocity, east() * WALK);
+	fn open_ground_and_sideways_neighbors_preserve_velocity() {
+		let mut rig = NavRig::floor();
+		rig.bus.begin_tick();
+		let open = rig.agent(0.0, 0.0);
+		rig.agent(0.0, 3.0);
+		rig.update();
+		assert_eq!(rig.steer(open, east() * WALK).velocity, east() * WALK);
+		assert_eq!(rig.steer(open, Vector::zero()).velocity, Vector::zero());
+
+		let mut rig = NavRig::floor();
+		rig.bus.begin_tick();
+		let flanked = rig.agent(0.0, 0.0);
+		rig.agent(0.0, 0.7);
+		rig.agent(0.0, -0.7);
+		rig.update();
+		assert_eq!(rig.steer(flanked, east() * WALK).velocity, east() * WALK);
 	}
 
 	#[test]
-	fn an_agent_steps_aside_from_a_standing_one_in_its_way_and_keeps_going() {
-		let (bus, world, mut navigation) = floor();
-		bus.begin_tick();
-		let walker = agent(&world, 0.0, 0.0);
-		agent(&world, 1.5, 0.0);
-		navigation.update(tick()).expect("two agents");
+	fn agent_sidesteps_standing_blocker_at_gait_speed_toward_existing_offset() {
+		let mut rig = NavRig::floor();
+		rig.bus.begin_tick();
+		let center = rig.agent(0.0, 0.0);
+		rig.agent(1.5, 0.0);
+		rig.update();
+		let steered = rig.steer(center, east() * WALK).velocity;
+		assert!(steered.z().abs() > 0.0);
+		assert!((steered.length() - WALK).abs() < 0.001);
 
-		let steered = navigation.steer(walker, east() * WALK).velocity;
-		assert!(steered.z().abs() > 0.0, "it steps aside instead of walking into the other");
-		assert!((steered.length() - WALK).abs() < 0.001, "passing keeps the gait speed");
+		let mut rig = NavRig::floor();
+		rig.bus.begin_tick();
+		let left = rig.agent(0.0, 0.1);
+		let right = rig.agent(0.0, -0.1);
+		rig.agent(1.5, 0.0);
+		rig.update();
+		assert!(rig.steer(left, east() * WALK).velocity.z() > 0.0);
+		assert!(rig.steer(right, east() * WALK).velocity.z() < 0.0);
 	}
 
 	#[test]
-	fn an_agent_passes_on_the_side_it_is_already_offset_to() {
-		let (bus, world, mut navigation) = floor();
-		bus.begin_tick();
-		let left = agent(&world, 0.0, 0.1);
-		let right = agent(&world, 0.0, -0.1);
-		agent(&world, 1.5, 0.0);
-		navigation.update(tick()).expect("three agents");
-
-		assert!(navigation.steer(left, east() * WALK).velocity.z() > 0.0);
-		assert!(navigation.steer(right, east() * WALK).velocity.z() < 0.0);
-	}
-
-	#[test]
-	fn an_agent_steps_aside_from_one_that_crosses_its_way_but_not_from_one_that_has_passed() {
-		let (bus, world, mut navigation) = floor();
-		bus.begin_tick();
-		let walker = agent(&world, 0.0, 0.0);
-		// Standing, the crosser would be 2 m aside. Walking north, it reaches the walker's line when the walker does.
-		let crosser = agent(&world, 2.0, -2.0 - WALK);
-		let passed = agent(&world, -1.0, -1.0 - WALK);
+	fn agent_avoids_crossing_neighbor_but_ignores_one_that_has_passed() {
+		let mut rig = NavRig::floor();
+		rig.bus.begin_tick();
+		let walker = rig.agent(0.0, 0.0);
+		let crosser = rig.agent(2.0, -2.0 - WALK);
+		let passed = rig.agent(-1.0, -1.0 - WALK);
 		let north = Vector::new(0.0, 0.0, WALK);
-		walk(
-			&bus,
-			&world,
-			&mut navigation,
-			&[(crosser, [2.0, -2.0], north), (passed, [-1.0, -1.0], north)],
-		);
+		rig.walk(&[(crosser, [2.0, -2.0], north), (passed, [-1.0, -1.0], north)]);
 
-		assert_ne!(navigation.steer(walker, east() * WALK).velocity, east() * WALK);
-		world.channel::<DeleteMessage>().send(DeleteMessage::new(crosser));
-		bus.begin_tick();
-		navigation.update(tick()).expect("the crosser is gone");
-		// The one behind and to the side moves away from the walker's way.
-		assert_eq!(navigation.steer(walker, east() * WALK).velocity, east() * WALK);
+		assert_ne!(rig.steer(walker, east() * WALK).velocity, east() * WALK);
+		rig.delete(crosser);
+		rig.bus.begin_tick();
+		rig.update();
+		assert_eq!(rig.steer(walker, east() * WALK).velocity, east() * WALK);
 	}
 
 	#[test]
-	fn an_agent_goes_around_a_pair_in_its_way_instead_of_between_them() {
-		let (bus, world, mut navigation) = floor();
-		bus.begin_tick();
-		let walker = agent(&world, 0.0, 0.0);
-		// Two standing shoulder to shoulder, a second ahead; sidesteps from each alone would cancel.
-		agent(&world, 1.5, 0.35);
-		agent(&world, 1.5, -0.35);
-		navigation.update(tick()).expect("three agents");
-
-		let steered = navigation.steer(walker, east() * WALK).velocity;
-		assert!(steered.z().abs() > 0.3, "it swerves around the pair");
+	fn agent_swerves_around_shoulder_to_shoulder_pair() {
+		let mut rig = NavRig::floor();
+		rig.bus.begin_tick();
+		let walker = rig.agent(0.0, 0.0);
+		rig.agent(1.5, 0.35);
+		rig.agent(1.5, -0.35);
+		rig.update();
+		assert!(rig.steer(walker, east() * WALK).velocity.z().abs() > 0.3);
 	}
 
 	#[test]
-	fn route_distance_and_fixed_speed_passing_agree_through_a_crowd() {
-		let (bus, world, mut navigation) = floor();
-		bus.begin_tick();
-		let walker = agent(&world, -3.0, 0.0);
-		agent(&world, 0.0, 0.35);
-		agent(&world, 0.0, -0.35);
-		navigation.update(tick()).expect("three agents");
+	fn fixed_speed_crowd_passing_preserves_route_distance_clearance_and_direction() {
+		let mut rig = NavRig::floor();
+		rig.bus.begin_tick();
+		let walker = rig.agent(-3.0, 0.0);
+		rig.agent(0.0, 0.35);
+		rig.agent(0.0, -0.35);
+		rig.update();
+
 		let target = Point::new(3.0, 0.0, 0.0);
 		let mut position = Point::new(-3.0, 0.0, 0.0);
 		let mut heading = std::f32::consts::FRAC_PI_2;
@@ -809,26 +775,21 @@ mod tests {
 		let mut previous_turn = 0.0_f32;
 		let mut reversals = 0;
 		let mut closest = f32::INFINITY;
+
 		for frame in 0..360 {
-			bus.begin_tick();
-			moved(&world, walker, position.x(), position.z());
-			navigation.update(tick()).expect("the walker moved");
+			rig.bus.begin_tick();
+			rig.move_to(walker, position.x(), position.z());
+			rig.update();
 			if distance_xz(position, target) < 0.3 {
 				break;
 			}
 			if frame % 6 == 0 {
-				let found = navigation.find_path(walker, target, &mut path).expect("a route");
+				let found = rig.navigation.find_path(walker, target, &mut path).expect("route");
 				let remaining: f32 = found.windows(2).map(|p| distance_xz(p[0], p[1])).sum();
-				assert!(
-					(remaining - distance_xz(position, target)).abs() < 0.001,
-					"crowd avoidance must not change the distance used for arrival and gait"
-				);
+				assert!((remaining - distance_xz(position, target)).abs() < 0.001);
 				let toward = (target - position).normalized().unwrap().into_vector() * WALK;
-				planned = navigation.steer(walker, toward).velocity;
-				assert!(
-					(planned.length() - WALK).abs() < 0.001,
-					"passing must work at the requested gait's speed"
-				);
+				planned = rig.steer(walker, toward).velocity;
+				assert!((planned.length() - WALK).abs() < 0.001);
 				let angle = planned.x().atan2(planned.z());
 				if let Some(last) = last_plan {
 					let turn = wrap(angle - last);
@@ -839,7 +800,7 @@ mod tests {
 				}
 				last_plan = Some(angle);
 			}
-			// Match a root-motion controller: fixed walking speed and a bounded turn, with plans at 10 Hz.
+			// Root-motion controller: fixed walking speed and bounded turn rate.
 			let turn = wrap(planned.x().atan2(planned.z()) - heading).clamp(-2.6 / 60.0, 2.6 / 60.0);
 			heading += turn;
 			position += Vector::new(heading.sin(), 0.0, heading.cos()) * (WALK / 60.0);
@@ -847,163 +808,129 @@ mod tests {
 				closest = closest.min(distance_xz(position, Point::new(0.0, 0.0, z)));
 			}
 		}
-		assert!(distance_xz(position, target) < 0.3, "the walker must get around the pair");
-		assert!(closest >= 0.7, "fixed-speed passing must keep bodies apart: {closest}");
-		assert_eq!(reversals, 0, "passing must not alternate its turn each plan");
-	}
-
-	fn wrap(angle: f32) -> f32 {
-		let pi = std::f32::consts::PI;
-		(angle + pi).rem_euclid(2.0 * pi) - pi
+		assert!(distance_xz(position, target) < 0.3);
+		assert!(closest >= 0.7, "closest: {closest}");
+		assert_eq!(reversals, 0);
 	}
 
 	#[test]
-	fn a_follower_yields_speed_to_a_leader_but_passes_it_after_it_stops() {
-		let (bus, world, mut navigation) = floor();
-		bus.begin_tick();
-		let follower = agent(&world, -2.0, 0.0);
-		let leader = agent(&world, -WALK, 0.0);
-		walk(&bus, &world, &mut navigation, &[(leader, [0.0, 0.0], east() * WALK)]);
-		let following = navigation.steer(follower, east() * 6.5).velocity;
-		assert!(
-			following.x() >= WALK && following.x() < 6.5,
-			"a faster follower leaves headway"
-		);
-		assert!(following.z().abs() < 0.001, "it follows instead of beginning an overtake");
+	fn follower_yields_to_moving_leader_and_passes_after_it_stops() {
+		let mut rig = NavRig::floor();
+		rig.bus.begin_tick();
+		let follower = rig.agent(-2.0, 0.0);
+		let leader = rig.agent(-WALK, 0.0);
+		rig.walk(&[(leader, [0.0, 0.0], east() * WALK)]);
+
+		let following = rig.steer(follower, east() * 6.5).velocity;
+		assert!(following.x() >= WALK && following.x() < 6.5);
+		assert!(following.z().abs() < 0.001);
+
 		for _ in 0..120 {
-			bus.begin_tick();
-			navigation.update(tick()).unwrap();
+			rig.bus.begin_tick();
+			rig.update();
 		}
-		let passing = navigation.steer(follower, east() * WALK).velocity;
-		assert!(
-			(passing.length() - WALK).abs() < 0.001,
-			"a standing leader can be passed at walking speed"
-		);
-		assert!(
-			passing.z().abs() > 0.1,
-			"the follower must not queue forever behind a standing agent"
-		);
+		let passing = rig.steer(follower, east() * WALK).velocity;
+		assert!((passing.length() - WALK).abs() < 0.001);
+		assert!(passing.z().abs() > 0.1);
 	}
 
 	#[test]
-	fn a_closed_forward_range_waits_and_resumes_when_a_pass_opens() {
-		let (bus, world, mut navigation) = floor();
-		bus.begin_tick();
-		let walker = agent(&world, 0.0, 0.0);
-		let left = agent(&world, 0.3, 0.2);
-		let right = agent(&world, 0.3, -0.2);
-		navigation.update(tick()).unwrap();
-		let blocked = navigation.steer(walker, east() * WALK);
+	fn closed_forward_range_queues_until_gap_opens_and_ignores_trailing_neighbor() {
+		let mut rig = NavRig::floor();
+		rig.bus.begin_tick();
+		let walker = rig.agent(0.0, 0.0);
+		let left = rig.agent(0.3, 0.2);
+		let right = rig.agent(0.3, -0.2);
+		rig.update();
+
+		let blocked = rig.steer(walker, east() * WALK);
 		assert!(blocked.queued);
-		assert_eq!(blocked.velocity, Vector::new(0.0, 0.0, 0.0));
-		bus.begin_tick();
-		moved(&world, left, 2.0, 0.2);
-		moved(&world, right, 2.0, -0.2);
-		navigation.update(tick()).unwrap();
-		let passing = navigation.steer(walker, east() * WALK);
-		assert!(!passing.queued);
-		assert!(passing.velocity.x() > 0.0, "the walker resumes forward progress");
-	}
+		assert_eq!(blocked.velocity, Vector::zero());
 
-	#[test]
-	fn a_trailing_neighbor_within_contact_distance_does_not_queue_the_leader() {
-		let (bus, world, mut navigation) = floor();
-		bus.begin_tick();
-		let leader = agent(&world, 0.0, 0.0);
-		let _trailer = agent(&world, -0.3, 0.15);
-		navigation.update(tick()).unwrap();
-		let steered = navigation.steer(leader, east() * WALK);
-		assert!(!steered.queued, "a neighbor behind the leader must not queue it");
+		rig.bus.begin_tick();
+		rig.move_to(left, 2.0, 0.2);
+		rig.move_to(right, 2.0, -0.2);
+		rig.update();
+		let passing = rig.steer(walker, east() * WALK);
+		assert!(!passing.queued);
+		assert!(passing.velocity.x() > 0.0);
+
+		// A neighbor behind the leader must not queue it.
+		let mut rig = NavRig::floor();
+		rig.bus.begin_tick();
+		let leader = rig.agent(0.0, 0.0);
+		rig.agent(-0.3, 0.15);
+		rig.update();
+		let steered = rig.steer(leader, east() * WALK);
+		assert!(!steered.queued);
 		assert_eq!(steered.velocity, east() * WALK);
 	}
 
 	#[test]
-	fn standing_agents_too_close_step_apart_and_lone_ones_stay() {
-		let (bus, world, mut navigation) = floor();
-		bus.begin_tick();
-		let alone = agent(&world, -3.0, 0.0);
-		let crowded = agent(&world, 2.0, 0.0);
-		agent(&world, 2.5, 0.0);
-		navigation.update(tick()).expect("three agents");
-		let still = Vector::new(0.0, 0.0, 0.0);
+	fn standing_agents_separate_when_crowded_and_respect_precedence() {
+		let mut rig = NavRig::floor();
+		rig.bus.begin_tick();
+		let alone = rig.agent(-3.0, 0.0);
+		let crowded = rig.agent(2.0, 0.0);
+		rig.agent(2.5, 0.0);
+		rig.update();
 
-		assert_eq!(navigation.steer(alone, still).velocity, still);
-		let step = navigation.steer(crowded, still).velocity;
-		assert!(step.x() < 0.0, "it steps away from the one beside it");
-		assert!(step.length() <= 2.0, "at a bounded speed");
+		assert_eq!(rig.steer(alone, Vector::zero()).velocity, Vector::zero());
+		let step = rig.steer(crowded, Vector::zero()).velocity;
+		assert!(step.x() < 0.0 && step.length() <= 2.0);
+
+		let mut rig = NavRig::floor();
+		rig.bus.begin_tick();
+		let settled = rig.agent_with(NavigationAgent::new(0.35).with_precedence(1.0), 2.0, 0.0);
+		let late = rig.agent(2.5, 0.0);
+		rig.update();
+		assert_eq!(rig.steer(settled, Vector::zero()).velocity, Vector::zero());
+		assert!(rig.steer(late, Vector::zero()).velocity.x() > 0.0);
 	}
 
 	#[test]
-	fn an_agent_heading_at_the_edge_slows_to_a_slide_and_one_heading_along_it_keeps_going() {
-		let (bus, world, mut navigation) = floor();
-		bus.begin_tick();
-		let walker = agent(&world, 4.9, 0.0);
-		navigation.update(tick()).expect("an agent at the edge");
+	fn mesh_boundary_slides_inward_approaches_and_allows_reentry_from_outside() {
+		let mut rig = NavRig::floor();
+		rig.bus.begin_tick();
+		let walker = rig.agent(4.9, 0.0);
+		rig.update();
 		let north = Vector::new(0.0, 0.0, WALK);
 
-		// A tenth of a meter from the edge, most of the approach is given up; the rest goes the next time around.
-		let into = navigation.steer(walker, east() * WALK).velocity;
+		let into = rig.steer(walker, east() * WALK).velocity;
 		assert!(into.x() < 0.25 * WALK && into.x() >= 0.0);
-		assert_eq!(navigation.steer(walker, north).velocity, north);
-		// Approaching at a slant keeps the part along the edge.
+		assert_eq!(rig.steer(walker, north).velocity, north);
 		let along = WALK / 2f32.sqrt();
-		let slant = navigation.steer(walker, Vector::new(along, 0.0, along)).velocity;
+		let slant = rig.steer(walker, Vector::new(along, 0.0, along)).velocity;
 		assert_eq!(slant.z(), along);
 		assert!(slant.x() < 0.25 * WALK);
 
-		// Off the mesh, heading back across the edge loses nothing, and the boundary is one way: the part of a velocity
-		// that leads farther out is removed, while the part along the edge stays.
-		bus.begin_tick();
-		let outside = agent(&world, 5.5, 3.0);
-		navigation.update(tick()).expect("an agent off the mesh");
-		assert_eq!(navigation.steer(outside, -east() * WALK).velocity, -east() * WALK);
-		assert_eq!(navigation.steer(outside, (east() + north) * WALK).velocity, north * WALK);
-	}
-
-	#[test]
-	fn an_agent_holds_its_course_for_those_of_less_precedence_and_they_step_aside_for_it() {
-		let (bus, world, mut navigation) = floor();
-		bus.begin_tick();
-		let settled: Handle = world
-			.create(NavigationAgent::new(0.35).with_precedence(1.0))
-			.with(Transform::from_position(Point::new(2.0, 0.0, 0.0)))
-			.handle();
-		let late = agent(&world, 2.5, 0.0);
-		navigation.update(tick()).expect("two agents too close");
-		let still = Vector::new(0.0, 0.0, 0.0);
-
-		assert_eq!(navigation.steer(settled, still).velocity, still);
-		assert!(navigation.steer(late, still).velocity.x() > 0.0, "the late one steps away");
+		rig.bus.begin_tick();
+		let outside = rig.agent(5.5, 3.0);
+		rig.update();
+		assert_eq!(rig.steer(outside, -east() * WALK).velocity, -east() * WALK);
+		assert_eq!(rig.steer(outside, (east() + north) * WALK).velocity, north * WALK);
 	}
 
 	#[cfg(feature = "headed")]
 	#[test]
-	fn an_agent_finds_its_path_from_where_it_stands_and_shows_it_when_drawing() {
-		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
-		let world = bus.new_scope("world");
-		let mut navigation = Navigation::new(
-			&world,
-			&[resource_management::parameters::Parameter::new("debug", "true")][..],
-		);
-		let mut meshes = world.factory::<DebugMesh>().listener();
-		bus.begin_tick();
-		place(&world, NavigationArea::walkable(5.0, 5.0), Transform::identity());
-		let walker = agent(&world, -3.0, 0.0);
-		let unplaced: Handle = world.create(NavigationAgent::new(0.35)).handle();
-		navigation.update(tick()).expect("a floor and an agent");
+	fn pathfinding_clamps_target_rejects_unplaced_and_emits_debug_meshes() {
+		let mut rig = NavRig::with_params(&[Parameter::new("debug", "true")]);
+		let mut meshes = rig.world.factory::<DebugMesh>().listener();
+		rig.bus.begin_tick();
+		rig.place(NavigationArea::walkable(5.0, 5.0), Transform::identity());
+		let walker = rig.agent(-3.0, 0.0);
+		let unplaced: Handle = rig.world.create(NavigationAgent::new(0.35)).handle();
+		rig.update();
 		let mut path = Vec::new();
 
-		// The target off the edge is pulled onto it.
-		let found = navigation
-			.find_path(walker, Point::new(7.0, 0.0, 0.0), &mut path)
-			.expect("a path");
+		let found = rig.navigation.find_path(walker, Point::new(7.0, 0.0, 0.0), &mut path).unwrap();
 		assert_eq!(found, [Point::new(-3.0, 0.0, 0.0), Point::new(5.0, 0.0, 0.0)]);
 		assert_eq!(
-			navigation.find_path(unplaced, Point::new(0.0, 0.0, 0.0), &mut path),
+			rig.navigation.find_path(unplaced, Point::origin(), &mut path),
 			Err(NavigationPathError::StartOutsideMesh)
 		);
 
-		// Four boundary edges, the agent's radius, and one path segment were drawn.
+		// 4 boundary edges + 1 agent radius + 1 path segment.
 		let mut drawn = 0;
 		while meshes.read().is_some() {
 			drawn += 1;
@@ -1012,11 +939,10 @@ mod tests {
 	}
 
 	#[test]
-	fn an_unknown_agent_gets_its_velocity_back() {
-		let (_bus, world, mut navigation) = floor();
-		let unplaced: Handle = world.create(NavigationAgent::new(0.35)).handle();
-
-		assert_eq!(navigation.steer(unplaced, east() * 2.0).velocity, east() * 2.0);
+	fn unknown_agent_keeps_requested_velocity() {
+		let mut rig = NavRig::floor();
+		let unplaced: Handle = rig.world.create(NavigationAgent::new(0.35)).handle();
+		assert_eq!(rig.steer(unplaced, east() * 2.0).velocity, east() * 2.0);
 	}
 }
 

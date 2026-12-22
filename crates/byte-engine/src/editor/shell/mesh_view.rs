@@ -331,7 +331,7 @@ async fn material_name(ctx: &mut EvaluationContext<Shell>, id: &str, width: f32)
 		row.on(Events::Actuated).await;
 		ctx.with(|shell: &mut Shell| {
 			if shell.held.contains(crate::editor::interaction::bindings::Key::Alt) {
-				shell.copy = Some(id.to_owned());
+				shell.queue(super::ShellAction::CopyText(id.to_owned()));
 			}
 		})
 		.await;

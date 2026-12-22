@@ -46,14 +46,7 @@ impl<'p> Generator<'p> {
 		self.stage = shader_compilation_settings.stage;
 		let mut string = String::with_capacity(2048);
 		let order = ordered_shader_nodes(program, main_function_node, "HLSL");
-		crate::shader::generator::validate_workgroup_storage_stage(program, &shader_compilation_settings.stage, &order)?;
-		crate::shader::generator::validate_raster_builtins(program, &shader_compilation_settings.stage, &order)?;
-		let requirements = intrinsic_requirements(program, &order);
-		if requirements.uses_subgroup_intrinsics
-			&& !matches!(self.stage, Stages::Compute { .. } | Stages::Task { .. } | Stages::Mesh { .. })
-		{
-			return Err(());
-		}
+		let requirements = prepare_shader_requirements(program, self.stage, &order, false)?;
 		self.mesh_uses_render_target_array_index = requirements.uses_render_target_array_index;
 		self.task_payloads.clear();
 		self.mesh_outputs.clear();
@@ -81,7 +74,7 @@ impl<'p> Generator<'p> {
 		self.raster_outputs.sort_by_key(|node| io_order(program, node));
 		self.mesh_outputs.sort_by_key(|node| io_order(program, node));
 		self.generate_hlsl_header_block(&mut string, shader_compilation_settings, &requirements);
-		if self.uses_ray_tracing(self.stage, &order, &requirements) {
+		if uses_ray_tracing(program, self.stage, &order, &requirements) {
 			self.emit_ray_tracing_prelude(&mut string, &requirements);
 		}
 		emit_set_bases(program, &mut string, &order, ShaderFormatting::new(self.minified).break_str())?;
@@ -94,15 +87,7 @@ impl<'p> Generator<'p> {
 		}
 
 		// Ray tracing stages exchange the payload in a call struct, which is declared right after the payload's struct.
-		let payload = match self.stage {
-			Stages::RayGeneration => super::super::invoke_payload(program, &order),
-			Stages::ClosestHit => match program[main_function_node].node() {
-				besl::Nodes::Function { return_type, .. } => Some(*return_type),
-				_ => None,
-			},
-			_ => None,
-		};
-		let payload = payload.and_then(|payload| program[payload].get_name());
+		let payload = ray_tracing_payload_name(program, self.stage, main_function_node, &order);
 
 		// Each constructed user struct gets its factory right after its declaration. Constructor calls are emitted after
 		// the struct they construct, so the factories are inserted once emission has recorded every call.
@@ -163,20 +148,6 @@ impl<'p> Generator<'p> {
 		let program = self.program;
 		let formatting = ShaderFormatting::new(self.minified);
 		let return_type_name = program.name(*return_type).unwrap().to_string();
-		if self.task_payloads.is_empty() {
-			self.emit_function_attributes(string, node, "main");
-			Self::emit_type_name(string, &return_type_name);
-			string.push(' ');
-			// `main` is reserved, so the entry point is written as `besl_main` like any other escaped name.
-			Self::identifier("main").push_to(string);
-			string.push('(');
-			self.emit_call_arguments(string, params);
-			self.emit_function_extra_parameters(string, node, "main", !params.is_empty());
-			formatting.push_block_start(string);
-			self.emit_function_statement_block(string, statements, 1);
-			self.emit_block_end(string);
-			return;
-		}
 
 		// Every amplification lane contributes to one payload, so it must use group-shared storage.
 		string.push_str("groupshared ObjectPayload payload;");
@@ -395,7 +366,7 @@ impl<'p> Generator<'p> {
 				..
 			} => {
 				// The shared emitter escapes the reserved `main` to the `besl_main` entry point.
-				if program.text(*name) == "main" && matches!(self.stage, Stages::Task { .. }) {
+				if program.text(*name) == "main" && matches!(self.stage, Stages::Task { .. }) && !self.task_payloads.is_empty() {
 					self.emit_hlsl_task_entry(string, this_node, statements, return_type, params);
 				} else if program.text(*name) == "main" && matches!(self.stage, Stages::RayGeneration) {
 					self.emit_ray_generation_entry_point(string, statements);
@@ -415,12 +386,8 @@ impl<'p> Generator<'p> {
 				if !self.minified {
 					string.push_str("// Root constants\n");
 				}
-				self.emit_named_struct_start(string, "PushConstant");
 				let members = self.windowed_members(members);
-				emit_statement_block(string, formatting, &members, 1, |string, member| {
-					self.emit_node_string(string, member)
-				});
-				self.emit_struct_declaration_end(string);
+				self.emit_named_struct(string, "PushConstant", &members);
 				let _ = write!(
 					string,
 					"ConstantBuffer<PushConstant> push_constant : register(b0, space0);{break_char}"
@@ -505,16 +472,7 @@ impl<'p> Generator<'p> {
 				}
 			}
 			besl::Nodes::Workgroup { name, format, count } => {
-				let _ = write!(
-					string,
-					"groupshared {} {}",
-					Self::type_identifier(program.name(*format).unwrap()),
-					Self::identifier(program.text(*name))
-				);
-				if let Some(count) = count {
-					let _ = write!(string, "[{count}]");
-				}
-				let _ = write!(string, ";{break_char}");
+				self.emit_workgroup_declaration(string, "groupshared", 0, program.text(*name), format, *count);
 			}
 			besl::Nodes::Binding {
 				name,
@@ -539,12 +497,8 @@ impl<'p> Generator<'p> {
 
 				match r#type {
 					besl::BindingTypes::Buffer { members } => {
-						self.emit_named_struct_start(string, format_args!("_{name}", name = program.text(*name)));
 						let members = self.windowed_members(members);
-						emit_statement_block(string, formatting, &members, 1, |string, member| {
-							self.emit_node_string(string, member)
-						});
-						self.emit_struct_declaration_end(string);
+						self.emit_named_struct(string, format_args!("_{name}", name = program.text(*name)), &members);
 
 						emit_descriptor_declaration(
 							string,
@@ -690,7 +644,7 @@ impl<'p> Generator<'p> {
 				}
 			}
 			besl::Nodes::Const { name, r#type, value } => {
-				self.emit_const_node(string, program.text(*name), r#type, value);
+				self.emit_c_const_node(string, "static const", program.text(*name), r#type, value);
 			}
 			_ => self.emit_common_node(string, this_node),
 		}

@@ -75,7 +75,7 @@ pub const BROWSE_GYMS: &str = "browse-gyms";
 pub const OPEN_GYM: &str = "open-gym";
 /// The palette entry that moves the camera to a waypoint.
 pub const GO_TO_WAYPOINT: &str = "go-to-waypoint";
-/// The palette entry that saves a waypoint where the camera stands.
+/// The palette entries that save a waypoint or a camera where the camera stands.
 pub const SAVE_WAYPOINT: &str = "save-waypoint";
 /// The palette entry that finds an entity of the scene and turns the camera onto it.
 pub const FIND_ENTITY: &str = "find-entity";

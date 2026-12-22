@@ -342,28 +342,6 @@ pub(crate) struct ComputeKernel {
 	pub(crate) layout: ghi::DescriptorSetLayout,
 }
 
-/// Compiles one native compute kernel that samples [`SOURCE_SLOT`] and writes the storage image at [`OUTPUT_SLOT`], and
-/// builds its pipeline.
-///
-/// `label` names the shader and pipeline in tools, and `push_constant_size` is the size of the kernel's push constants.
-pub(crate) fn create_compute_kernel(
-	context: &mut ghi::implementation::Context,
-	label: &'static str,
-	source: ghi::resources::shader::ShaderSource<'_>,
-	push_constant_size: usize,
-) -> Result<ComputeKernel, GpuWorkerError> {
-	let compiled = ghi::resources::shader::compile(label, source).map_err(GpuWorkerError::ShaderCompilation)?;
-	let resources = [
-		ghi::ShaderResourceDescriptor::single(
-			SOURCE_SLOT,
-			ghi::ResourceKind::CombinedImageSampler,
-			ghi::AccessPolicies::READ,
-		),
-		ghi::ShaderResourceDescriptor::single(OUTPUT_SLOT, ghi::ResourceKind::StorageImage, ghi::AccessPolicies::WRITE),
-	];
-	build_compute_pipeline(context, label, &compiled, resources, push_constant_size)
-}
-
 /// Compiles a BESL compute kernel for the active graphics backend and builds its pipeline.
 ///
 /// `resources` must describe every binding the kernel declares, and `workgroup` is the local size the kernel is

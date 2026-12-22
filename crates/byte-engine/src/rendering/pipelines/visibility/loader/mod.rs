@@ -388,6 +388,44 @@ pub(crate) enum VisibilityResident {
 	},
 }
 
+/// Identifies one of the shared assembled shaders loaded by [`VisibilityLoaderClient`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AssembledShaderKind {
+	Uber(UberVariant),
+	Coverage,
+	Displacement,
+	Lighting,
+}
+
+/// Compiled pipeline payload of a shared assembled shader published via [`VisibilityLoaderEvent::AssembledShaderReady`].
+pub(crate) enum CompiledAssembledShader {
+	/// An uber shader compiled. It holds the arms of `keys`, in ascending order.
+	Uber {
+		variant: UberVariant,
+		keys: Box<[u32]>,
+		pipeline: ghi::PipelineHandle,
+	},
+	/// Masked/impostor raster pipelines compiled with sorted arm `keys`.
+	Coverage {
+		keys: Box<[u32]>,
+		pipelines: CoveragePipelines<ghi::PipelineHandle>,
+	},
+	/// The displacement shader compiled. It holds the arms of `keys`, in ascending order.
+	Displacement {
+		keys: Box<[u32]>,
+		pipeline: ghi::PipelineHandle,
+		/// The layout of the pass's own set; see [`set_layouts::DISPLACEMENT`].
+		layout: SetLayout,
+	},
+	/// The deferred lighting shaders compiled.
+	Lighting {
+		pipeline: ghi::PipelineHandle,
+		local_pipeline: ghi::PipelineHandle,
+		/// The layout of the G-buffer's set, which both pipelines take; see [`set_layouts::GBUFFER`].
+		gbuffer_layout: SetLayout,
+	},
+}
+
 /// The `VisibilityLoaderEvent` enum is the renderer's complete view of visibility resource loading.
 pub(crate) enum VisibilityLoaderEvent {
 	/// `key`'s mesh is resident; read it with [`VisibilityLoaderClient::mesh`].
@@ -411,46 +449,11 @@ pub(crate) enum VisibilityLoaderEvent {
 	},
 	/// A material that can be drawn, with what evaluates it: its compiled pipeline or its uber shader arm.
 	MaterialReady(ResidentMaterial, MaterialEvaluator<ghi::PipelineHandle>),
-	/// An uber shader compiled. It holds the arms of `keys`, in ascending order.
-	UberShaderReady {
-		variant: UberVariant,
-		keys: Box<[u32]>,
-		pipeline: ghi::PipelineHandle,
-	},
-	/// An uber shader failed to load or compile. Its materials keep the shader they had.
-	UberShaderUnavailable {
-		variant: UberVariant,
-		error: LoadError,
-	},
-	/// Masked/impostor raster pipelines compiled with sorted arm `keys`.
-	CoverageShadersReady {
-		keys: Box<[u32]>,
-		pipelines: CoveragePipelines<ghi::PipelineHandle>,
-	},
-	/// The coverage shaders failed to load or compile. The masked passes keep the pipelines they had.
-	CoverageShadersUnavailable {
-		error: LoadError,
-	},
-	/// The displacement shader compiled. It holds the arms of `keys`, in ascending order.
-	DisplacementShaderReady {
-		keys: Box<[u32]>,
-		pipeline: ghi::PipelineHandle,
-		/// The layout of the pass's own set; see [`set_layouts::DISPLACEMENT`].
-		layout: SetLayout,
-	},
-	/// The displacement shader failed to load or compile. Displaced instances keep the shader they had.
-	DisplacementShaderUnavailable {
-		error: LoadError,
-	},
-	/// The deferred lighting shaders compiled.
-	LightingShaderReady {
-		pipeline: ghi::PipelineHandle,
-		local_pipeline: ghi::PipelineHandle,
-		/// The layout of the G-buffer's set, which both pipelines take; see [`set_layouts::GBUFFER`].
-		gbuffer_layout: SetLayout,
-	},
-	/// The deferred lighting shader failed to load or compile. A deferred bake draws no frame without it.
-	LightingShaderUnavailable {
+	/// A shared assembled shader compiled and is ready to adopt.
+	AssembledShaderReady(CompiledAssembledShader),
+	/// A shared assembled shader failed to load or compile.
+	AssembledShaderUnavailable {
+		kind: AssembledShaderKind,
 		error: LoadError,
 	},
 	MaterialUnavailable {
@@ -519,13 +522,13 @@ pub(crate) struct VisibilityLoaderClient {
 	environments: HashMap<String, ResidentEnvironment>,
 	materials: HashMap<u32, MaterialPublication>,
 	/// Each variant's latest uber shader, in the order of [`UberVariant::ALL`], until its pipeline compiles.
-	uber_shaders: [Option<UberShaderPublication>; 4],
+	uber_shaders: [Option<(Box<[u32]>, PipelineRef)>; 4],
 	/// The latest coverage shaders' keys and masked pipelines, until every pipeline compiles.
 	coverage_shaders: Option<(Box<[u32]>, CoveragePipelines<PipelineRef>)>,
 	/// The latest displacement shader, until its pipeline compiles.
-	displacement_shader: Option<UberShaderPublication>,
-	/// The deferred lighting pipeline, until it compiles.
-	lighting_shader: Option<[PipelineRef; 2]>,
+	displacement_shader: Option<(Box<[u32]>, PipelineRef)>,
+	/// The deferred lighting pipelines, until both compile.
+	lighting_shader: Option<((), [PipelineRef; 2])>,
 	/// Reports rebaked material variants, so their materials load again.
 	resource_updates: resource_management::resource::ResourceUpdateListener,
 	/// Variants rebaked mid-load so they reload once resident (avoiding stale stored data).
@@ -538,12 +541,6 @@ pub(crate) struct VisibilityLoaderClient {
 struct MaterialPublication {
 	material: ResidentMaterial,
 	published: Option<PipelineState>,
-}
-
-/// The `UberShaderPublication` struct holds one uber shader until its pipeline compiles.
-struct UberShaderPublication {
-	keys: Box<[u32]>,
-	pipeline: PipelineRef,
 }
 
 /// Returns or assigns a stable shader-table slot for `id`, failing once `limit` slots exist.
@@ -686,12 +683,12 @@ impl VisibilityLoaderClient {
 		self.client.request(VisibilityLoadRequest::IesProfile(id));
 	}
 
-	/// Requests uber shader `variant` (arrives as [`VisibilityLoaderEvent::UberShaderReady`]).
+	/// Requests uber shader `variant` (arrives as [`VisibilityLoaderEvent::AssembledShaderReady`]).
 	pub(crate) fn request_uber_shader(&mut self, variant: UberVariant) {
 		self.client.request(VisibilityLoadRequest::UberShader { variant });
 	}
 
-	/// Requests coverage and impostor shaders (arrives as [`VisibilityLoaderEvent::CoverageShadersReady`]).
+	/// Requests coverage and impostor shaders (arrives as [`VisibilityLoaderEvent::AssembledShaderReady`]).
 	pub(crate) fn request_coverage_shaders(&mut self) {
 		self.client.request(VisibilityLoadRequest::CoverageShaders);
 	}
@@ -702,12 +699,12 @@ impl VisibilityLoaderClient {
 		self.client.reload(VisibilityLoadRequest::CoverageShaders);
 	}
 
-	/// Requests the displacement shader (arrives as [`VisibilityLoaderEvent::DisplacementShaderReady`]).
+	/// Requests the displacement shader (arrives as [`VisibilityLoaderEvent::AssembledShaderReady`]).
 	pub(crate) fn request_displacement_shader(&mut self) {
 		self.client.request(VisibilityLoadRequest::DisplacementShader);
 	}
 
-	/// Requests the deferred lighting shaders (arrives as [`VisibilityLoaderEvent::LightingShaderReady`]).
+	/// Requests the deferred lighting shaders (arrives as [`VisibilityLoaderEvent::AssembledShaderReady`]).
 	pub(crate) fn request_lighting_shader(&mut self) {
 		self.client.request(VisibilityLoadRequest::LightingShader);
 	}
@@ -803,16 +800,11 @@ impl VisibilityLoaderClient {
 					VisibilityResident::Material(material) => {
 						// Uber materials have no per-material pipeline to wait on; keep listed so rebakes still reload them.
 						let ready = match material.evaluation {
-							MaterialEvaluator::Arm(key) => Some(VisibilityLoaderEvent::MaterialReady(
-								material.clone(),
-								MaterialEvaluator::Arm(key),
-							)),
-							MaterialEvaluator::Embedded(key) => Some(VisibilityLoaderEvent::MaterialReady(
-								material.clone(),
-								MaterialEvaluator::Embedded(key),
-							)),
+							MaterialEvaluator::Arm(key) => Some(MaterialEvaluator::Arm(key)),
+							MaterialEvaluator::Embedded(key) => Some(MaterialEvaluator::Embedded(key)),
 							MaterialEvaluator::Pipeline(_) => None,
-						};
+						}
+						.map(|evaluation| VisibilityLoaderEvent::MaterialReady(material.clone(), evaluation));
 						if self.rebaked_while_loading.remove(&material.id) {
 							self.client.reload(VisibilityLoadRequest::Material(material.id.clone()));
 						}
@@ -823,13 +815,13 @@ impl VisibilityLoaderClient {
 								published: None,
 							},
 						);
-						match ready {
-							Some(ready) => ready,
-							None => continue,
-						}
+						let Some(ready) = ready else {
+							continue;
+						};
+						ready
 					}
 					VisibilityResident::UberShader { variant, keys, pipeline } => {
-						self.uber_shaders[variant.index()] = Some(UberShaderPublication { keys, pipeline });
+						self.uber_shaders[variant.index()] = Some((keys, pipeline));
 						continue;
 					}
 					VisibilityResident::CoverageShaders { keys, pipelines } => {
@@ -837,14 +829,14 @@ impl VisibilityLoaderClient {
 						continue;
 					}
 					VisibilityResident::DisplacementShader { keys, pipeline } => {
-						self.displacement_shader = Some(UberShaderPublication { keys, pipeline });
+						self.displacement_shader = Some((keys, pipeline));
 						continue;
 					}
 					VisibilityResident::LightingShader {
 						pipeline,
 						local_pipeline,
 					} => {
-						self.lighting_shader = Some([pipeline, local_pipeline]);
+						self.lighting_shader = Some(((), [pipeline, local_pipeline]));
 						continue;
 					}
 					VisibilityResident::Texture {
@@ -899,10 +891,22 @@ impl VisibilityLoaderClient {
 					}
 				},
 				LoaderEvent::Failed { key, error } => match key {
-					VisibilityLoadKey::UberShader(variant) => VisibilityLoaderEvent::UberShaderUnavailable { variant, error },
-					VisibilityLoadKey::CoverageShaders => VisibilityLoaderEvent::CoverageShadersUnavailable { error },
-					VisibilityLoadKey::DisplacementShader => VisibilityLoaderEvent::DisplacementShaderUnavailable { error },
-					VisibilityLoadKey::LightingShader => VisibilityLoaderEvent::LightingShaderUnavailable { error },
+					VisibilityLoadKey::UberShader(variant) => VisibilityLoaderEvent::AssembledShaderUnavailable {
+						kind: AssembledShaderKind::Uber(variant),
+						error,
+					},
+					VisibilityLoadKey::CoverageShaders => VisibilityLoaderEvent::AssembledShaderUnavailable {
+						kind: AssembledShaderKind::Coverage,
+						error,
+					},
+					VisibilityLoadKey::DisplacementShader => VisibilityLoaderEvent::AssembledShaderUnavailable {
+						kind: AssembledShaderKind::Displacement,
+						error,
+					},
+					VisibilityLoadKey::LightingShader => VisibilityLoaderEvent::AssembledShaderUnavailable {
+						kind: AssembledShaderKind::Lighting,
+						error,
+					},
 					VisibilityLoadKey::MeshLevels(key) => VisibilityLoaderEvent::MeshLevelsUnavailable { key, error },
 					VisibilityLoadKey::Mesh(key) => VisibilityLoaderEvent::MeshUnavailable { key, error },
 					key => VisibilityLoaderEvent::Unavailable {
@@ -916,97 +920,54 @@ impl VisibilityLoaderClient {
 		// Poll all pending pipelines under one read lock, visiting each material once.
 		let pipelines = self.pipeline_manager.compute_pipelines();
 		for (variant, slot) in UberVariant::ALL.into_iter().zip(&mut self.uber_shaders) {
-			let Some(publication) = slot else {
-				continue;
-			};
-			match pipelines.state(publication.pipeline) {
-				PipelineState::Pending => {}
-				PipelineState::Ready(pipeline) => {
-					// The publication ends here, so its keys move into the event.
-					if let Some(UberShaderPublication { keys, .. }) = slot.take() {
-						events.push(VisibilityLoaderEvent::UberShaderReady { variant, keys, pipeline });
-					}
-				}
-				PipelineState::Failed => {
-					events.push(VisibilityLoaderEvent::UberShaderUnavailable {
-						variant,
-						error: LoadError(
-							"Its pipeline failed to compile. The most likely cause is a material whose surface code the platform compiler rejects. Check the shader compilation errors logged above, fix that material, and bake again.".to_string(),
-						),
-					});
-					*slot = None;
-				}
+			if let Some(event) = poll_assembled_shader(
+				slot,
+				AssembledShaderKind::Uber(variant),
+				|pipeline| pipelines.state(pipeline),
+				|keys, _, pipeline| CompiledAssembledShader::Uber { variant, keys, pipeline },
+				"Its pipeline failed to compile. The most likely cause is a material whose surface code the platform compiler rejects. Check the shader compilation errors logged above, fix that material, and bake again.",
+			) {
+				events.push(event);
 			}
 		}
-		if let Some(publication) = &self.displacement_shader {
-			match pipelines.state(publication.pipeline) {
-				PipelineState::Pending => {}
-				PipelineState::Ready(pipeline) => {
-					// The publication ends here, so its keys move into the event.
-					let layout = pipelines
-						.layout(publication.pipeline, set_layouts::DISPLACEMENT)
-						.expect("Expected the displacement pipeline to take the `DisplacementVertices` layer. The most likely cause is that the shader the bake assembles no longer lists it in `main`.");
-					if let Some(UberShaderPublication { keys, .. }) = self.displacement_shader.take() {
-						events.push(VisibilityLoaderEvent::DisplacementShaderReady { keys, pipeline, layout });
-					}
-				}
-				PipelineState::Failed => {
-					events.push(VisibilityLoaderEvent::DisplacementShaderUnavailable {
-						error: LoadError(
-							"Its pipeline failed to compile. The most likely cause is a material whose displacement code the platform compiler rejects. Check the shader compilation errors logged above, fix that material, and bake again.".to_string(),
-						),
-					});
-					self.displacement_shader = None;
-				}
-			}
+		if let Some(event) = poll_assembled_shader(
+			&mut self.displacement_shader,
+			AssembledShaderKind::Displacement,
+			|pipeline| pipelines.state(pipeline),
+			|keys, pipeline_ref, pipeline| CompiledAssembledShader::Displacement {
+				keys,
+				pipeline,
+				layout: pipelines
+					.layout(pipeline_ref, set_layouts::DISPLACEMENT)
+					.expect("Expected the displacement pipeline to take the `DisplacementVertices` layer. The most likely cause is that the shader the bake assembles no longer lists it in `main`."),
+			},
+			"Its pipeline failed to compile. The most likely cause is a material whose displacement code the platform compiler rejects. Check the shader compilation errors logged above, fix that material, and bake again.",
+		) {
+			events.push(event);
 		}
-		if let Some([primary, local]) = self.lighting_shader {
-			match (pipelines.state(primary), pipelines.state(local)) {
-				(PipelineState::Ready(pipeline), PipelineState::Ready(local_pipeline)) => {
-					events.push(VisibilityLoaderEvent::LightingShaderReady {
-						pipeline,
-						local_pipeline,
-						gbuffer_layout: pipelines
-							.layout(primary, set_layouts::GBUFFER)
-							.expect("Expected the deferred lighting pipeline to take the `GBuffer` layer. The most likely cause is that the shader the bake assembles no longer lists it in `main`."),
-					});
-					self.lighting_shader = None;
-				}
-				(PipelineState::Failed, _) | (_, PipelineState::Failed) => {
-					events.push(VisibilityLoaderEvent::LightingShaderUnavailable {
-						error: LoadError(
-							"Its pipeline failed to compile. The most likely cause is a lighting feature whose code the platform compiler rejects. Check the shader compilation errors logged above, fix that feature's lighting code, and bake again.".to_string(),
-						),
-					});
-					self.lighting_shader = None;
-				}
-				_ => {}
-			}
+		if let Some(event) = poll_assembled_shader(
+			&mut self.lighting_shader,
+			AssembledShaderKind::Lighting,
+			|pipeline| pipelines.state(pipeline),
+			|(), [primary, _], [pipeline, local_pipeline]| CompiledAssembledShader::Lighting {
+				pipeline,
+				local_pipeline,
+				gbuffer_layout: pipelines
+					.layout(primary, set_layouts::GBUFFER)
+					.expect("Expected the deferred lighting pipeline to take the `GBuffer` layer. The most likely cause is that the shader the bake assembles no longer lists it in `main`."),
+			},
+			"Its pipeline failed to compile. The most likely cause is a lighting feature whose code the platform compiler rejects. Check the shader compilation errors logged above, fix that feature's lighting code, and bake again.",
+		) {
+			events.push(event);
 		}
-		if let Some((_, requested)) = &self.coverage_shaders {
-			// The scan stops at the first pipeline that isn't ready, so a failure reports once the ones before it resolve.
-			let mut failed = false;
-			let ready = requested.try_map(|pipeline| match pipelines.state(pipeline) {
-				PipelineState::Ready(pipeline) => Some(pipeline),
-				PipelineState::Pending => None,
-				PipelineState::Failed => {
-					failed = true;
-					None
-				}
-			});
-			if failed {
-				events.push(VisibilityLoaderEvent::CoverageShadersUnavailable {
-					error: LoadError(
-						"A masked raster pipeline failed to compile. The most likely cause is a masked material whose opacity code the platform compiler rejects. Check the shader compilation errors logged above, fix that material, and bake again.".to_string(),
-					),
-				});
-				self.coverage_shaders = None;
-			} else if let Some(ready) = ready
-				&& let Some((keys, _)) = self.coverage_shaders.take()
-			{
-				// Every pipeline compiled, so the publication ends and its keys move into the event.
-				events.push(VisibilityLoaderEvent::CoverageShadersReady { keys, pipelines: ready });
-			}
+		if let Some(event) = poll_assembled_shader(
+			&mut self.coverage_shaders,
+			AssembledShaderKind::Coverage,
+			|pipeline| pipelines.state(pipeline),
+			|keys, _, pipelines| CompiledAssembledShader::Coverage { keys, pipelines },
+			"A masked raster pipeline failed to compile. The most likely cause is a masked material whose opacity code the platform compiler rejects. Check the shader compilation errors logged above, fix that material, and bake again.",
+		) {
+			events.push(event);
 		}
 		for publication in self.materials.values_mut() {
 			let MaterialEvaluator::Pipeline(pipeline) = publication.material.evaluation else {
@@ -1050,6 +1011,79 @@ impl VisibilityLoaderClient {
 			} else {
 				self.rebaked_while_loading.insert(update.id().to_string());
 			}
+		}
+	}
+}
+
+/// A fixed set of [`PipelineRef`]s that resolves together once every pipeline compiles or any fails.
+trait PipelineGroup: Copy {
+	type Ready;
+
+	fn try_resolve(self, state: &mut impl FnMut(PipelineRef) -> PipelineState) -> Result<Option<Self::Ready>, ()>;
+}
+
+impl PipelineGroup for PipelineRef {
+	type Ready = ghi::PipelineHandle;
+
+	fn try_resolve(self, state: &mut impl FnMut(PipelineRef) -> PipelineState) -> Result<Option<Self::Ready>, ()> {
+		match state(self) {
+			PipelineState::Ready(handle) => Ok(Some(handle)),
+			PipelineState::Pending => Ok(None),
+			PipelineState::Failed => Err(()),
+		}
+	}
+}
+
+impl PipelineGroup for [PipelineRef; 2] {
+	type Ready = [ghi::PipelineHandle; 2];
+
+	fn try_resolve(self, state: &mut impl FnMut(PipelineRef) -> PipelineState) -> Result<Option<Self::Ready>, ()> {
+		match (state(self[0]), state(self[1])) {
+			(PipelineState::Ready(a), PipelineState::Ready(b)) => Ok(Some([a, b])),
+			(PipelineState::Failed, _) | (_, PipelineState::Failed) => Err(()),
+			_ => Ok(None),
+		}
+	}
+}
+
+impl PipelineGroup for CoveragePipelines<PipelineRef> {
+	type Ready = CoveragePipelines<ghi::PipelineHandle>;
+
+	fn try_resolve(self, state: &mut impl FnMut(PipelineRef) -> PipelineState) -> Result<Option<Self::Ready>, ()> {
+		let mut failed = false;
+		let ready = self.try_map(|pipeline| match state(pipeline) {
+			PipelineState::Ready(handle) => Some(handle),
+			PipelineState::Pending => None,
+			PipelineState::Failed => {
+				failed = true;
+				None
+			}
+		});
+		if failed { Err(()) } else { Ok(ready) }
+	}
+}
+
+/// Polls one pending assembled-shader slot and consumes it once all its pipelines resolve or any fails.
+fn poll_assembled_shader<M, P: PipelineGroup>(
+	slot: &mut Option<(M, P)>,
+	kind: AssembledShaderKind,
+	mut state: impl FnMut(PipelineRef) -> PipelineState,
+	ready: impl FnOnce(M, P, P::Ready) -> CompiledAssembledShader,
+	error_message: &str,
+) -> Option<VisibilityLoaderEvent> {
+	let (_, pipelines) = slot.as_ref()?;
+	match pipelines.try_resolve(&mut state) {
+		Ok(None) => None,
+		Ok(Some(resolved)) => {
+			let (meta, refs) = slot.take()?;
+			Some(VisibilityLoaderEvent::AssembledShaderReady(ready(meta, refs, resolved)))
+		}
+		Err(()) => {
+			*slot = None;
+			Some(VisibilityLoaderEvent::AssembledShaderUnavailable {
+				kind,
+				error: LoadError(error_message.to_string()),
+			})
 		}
 	}
 }
@@ -1341,8 +1375,6 @@ impl VisibilityLoader {
 			.program
 			.graph()
 			.is_ok_and(|graph| graph.surface().subsurface_radius.is_some());
-		// A material bakes its evaluation shader, then a closest-hit shader when the project traces rays.
-		let shader_of = |stage| material.shader(stage).map(|shader| shader.to_string());
 		// Pipelines mode compiles opaque materials individually; all transparent and uber materials key into uber shaders.
 		let blended = matches!(alpha_mode, AlphaMode::Blend);
 		let evaluation = match self.material_evaluation {
@@ -1356,7 +1388,10 @@ impl VisibilityLoader {
 				}
 			}
 			MaterialEvaluationMode::Pipelines | MaterialEvaluationMode::PipelineTiles { .. } if !blended => {
-				let Some(shader_id) = shader_of(resource_management::types::ShaderTypes::Compute) else {
+				let Some(shader_id) = material
+					.shader(resource_management::types::ShaderTypes::Compute)
+					.map(|id| id.to_string())
+				else {
 					return Err(LoadError(format!(
 						"Visibility material shader is missing for {id}. The most likely cause is that the material was baked with `render.material-evaluation` set to `uber`. Bake it again with `beld bake --force`."
 					)));
@@ -1422,14 +1457,33 @@ impl VisibilityLoader {
 		}))
 	}
 
+	/// Loads one assembled shader resource, formatting a uniform failure message with `cause`.
+	async fn load_assembled_shader(&self, id: &str, cause: &str) -> Result<Reference<AssembledShader>, LoadError> {
+		self.resource_manager.request(id).await.map_err(|error| {
+			LoadError(format!(
+				"Visibility could not load {id}. The most likely cause is {cause} Request error: {error}"
+			))
+		})
+	}
+
+	/// Requests an unspecialized compute pipeline with a single push-constant block at offset 0.
+	fn request_compute_shader(&self, shader: &str, push_constant_size: u32) -> PipelineRef {
+		self.pipeline_manager
+			.request_specialized_compute_pipeline(SpecializedComputePipelineRequest::new(
+				shader.to_string(),
+				Vec::new(),
+				vec![ghi::resources::pipelines::PushConstantRange::new(0, push_constant_size)],
+			))
+	}
+
 	/// Loads an uber shader and requests its pipeline (rebaking in dev builds if materials changed).
 	async fn load_uber_shader(&self, variant: UberVariant) -> Result<VisibilityResident, LoadError> {
-		let id = variant.shader();
-		let reference: Reference<AssembledShader> = self.resource_manager.request(id).await.map_err(|error| {
-			LoadError(format!(
-				"Visibility could not load {id}. The most likely cause is resources baked with `render.material-evaluation` set to `pipelines`. Bake them again with `beld bake`. Request error: {error}"
-			))
-		})?;
+		let reference = self
+			.load_assembled_shader(
+				variant.shader(),
+				"resources baked with `render.material-evaluation` set to `pipelines`. Bake them again with `beld bake`.",
+			)
+			.await?;
 		let assembled = reference.resource();
 		// Transparent and deferred opaque uber shaders run as raster fragments; compute uber shaders run as compute.
 		let pipeline = if variant.transparent {
@@ -1440,15 +1494,7 @@ impl VisibilityLoader {
 				.request_pipeline_with_fragment(super::render_pass::DEFERRED_SURFACE_PIPELINE, &assembled.shader)
 		} else {
 			// The uber shaders push the same five u32s as a material's own pipeline; the evaluation index goes unread.
-			self.pipeline_manager
-				.request_specialized_compute_pipeline(SpecializedComputePipelineRequest::new(
-					assembled.shader.to_string(),
-					Vec::new(),
-					vec![ghi::resources::pipelines::PushConstantRange::new(
-						0,
-						MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE,
-					)],
-				))
+			self.request_compute_shader(&assembled.shader, MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE)
 		};
 		Ok(VisibilityResident::UberShader {
 			variant,
@@ -1459,27 +1505,15 @@ impl VisibilityLoader {
 
 	/// Loads the displacement shader and requests its compute pipeline (rebaking in dev builds like [`Self::load_uber_shader`]).
 	async fn load_displacement_shader(&self) -> Result<VisibilityResident, LoadError> {
-		let reference: Reference<AssembledShader> =
-			self.resource_manager
-				.request(DISPLACEMENT_SHADER)
-				.await
-				.map_err(|error| {
-					LoadError(format!(
-						"Visibility could not load {DISPLACEMENT_SHADER}. The most likely cause is resources baked before materials could displace their vertices. Bake them again with `beld bake`. Request error: {error}"
-					))
-				})?;
+		let reference = self
+			.load_assembled_shader(
+				DISPLACEMENT_SHADER,
+				"resources baked before materials could displace their vertices. Bake them again with `beld bake`.",
+			)
+			.await?;
 		let assembled = reference.resource();
-		let pipeline = self
-			.pipeline_manager
-			.request_specialized_compute_pipeline(SpecializedComputePipelineRequest::new(
-				assembled.shader.to_string(),
-				Vec::new(),
-				// The frame's chunk count, which `DisplacementPass::record` pushes.
-				vec![ghi::resources::pipelines::PushConstantRange::new(
-					0,
-					std::mem::size_of::<u32>() as u32,
-				)],
-			));
+		// The frame's chunk count, which `DisplacementPass::record` pushes.
+		let pipeline = self.request_compute_shader(&assembled.shader, std::mem::size_of::<u32>() as u32);
 		Ok(VisibilityResident::DisplacementShader {
 			keys: assembled.keys.as_slice().into(),
 			pipeline,
@@ -1488,20 +1522,18 @@ impl VisibilityLoader {
 
 	/// Loads primary and additive local deferred lighting shaders and requests their raster pipelines.
 	async fn load_lighting_shader(&self) -> Result<VisibilityResident, LoadError> {
-		let reference: Reference<AssembledShader> = self.resource_manager.request(LIGHTING_SHADER).await.map_err(|error| {
-			LoadError(format!(
-				"Visibility could not load {LIGHTING_SHADER}. The most likely cause is resources baked with `render.material-evaluation` set to another mode. Bake them again with `render.material-evaluation` set to `deferred`. Request error: {error}"
-			))
-		})?;
-		let local_reference: Reference<AssembledShader> = self
-			.resource_manager
-			.request(LIGHTING_LOCAL_SHADER)
-			.await
-			.map_err(|error| {
-				LoadError(format!(
-					"Visibility could not load {LIGHTING_LOCAL_SHADER}. The most likely cause is resources baked before deferred local lights were split into their own shader. Bake them again with `render.material-evaluation` set to `deferred`. Request error: {error}"
-				))
-			})?;
+		let reference = self
+			.load_assembled_shader(
+				LIGHTING_SHADER,
+				"resources baked with `render.material-evaluation` set to another mode. Bake them again with `render.material-evaluation` set to `deferred`.",
+			)
+			.await?;
+		let local_reference = self
+			.load_assembled_shader(
+				LIGHTING_LOCAL_SHADER,
+				"resources baked before deferred local lights were split into their own shader. Bake them again with `render.material-evaluation` set to `deferred`.",
+			)
+			.await?;
 		let pipeline = self
 			.pipeline_manager
 			.request_pipeline_with_fragment(super::render_pass::DEFERRED_LIGHTING_PIPELINE, &reference.resource().shader);
@@ -1519,11 +1551,12 @@ impl VisibilityLoader {
 	async fn load_coverage_shaders(&self) -> Result<VisibilityResident, LoadError> {
 		let mut shaders = Vec::with_capacity(COVERAGE_SHADERS.len() + IMPOSTOR_SHADERS.len());
 		for id in COVERAGE_SHADERS.into_iter().chain(IMPOSTOR_SHADERS) {
-			let reference: Reference<AssembledShader> = self.resource_manager.request(id).await.map_err(|error| {
-				LoadError(format!(
-					"Visibility could not load {id}. The most likely cause is resources baked before masked materials were tested in coverage shaders. Bake them again with `beld bake`. Request error: {error}"
-				))
-			})?;
+			let reference = self
+				.load_assembled_shader(
+					id,
+					"resources baked before masked materials were tested in coverage shaders. Bake them again with `beld bake`.",
+				)
+				.await?;
 			shaders.push(reference.resource().clone());
 		}
 		let [visibility, depth, impostor_visibility, impostor_depth] =
@@ -1540,12 +1573,11 @@ impl VisibilityLoader {
 			})
 			.collect::<Box<[u32]>>();
 		keys.sort_unstable();
-		let request = |pipelines: [&str; 2], fragment: &str| {
-			pipelines.map(|pipeline| {
-				self.pipeline_manager
-					.request_pipeline_with_fragment(&format!("byte_engine/rendering/visibility/{pipeline}.pipeline"), fragment)
-			})
+		let request_one = |pipeline: &str, fragment: &str| {
+			self.pipeline_manager
+				.request_pipeline_with_fragment(&format!("byte_engine/rendering/visibility/{pipeline}.pipeline"), fragment)
 		};
+		let request = |pipelines: [&str; 2], fragment: &str| pipelines.map(|pipeline| request_one(pipeline, fragment));
 		Ok(VisibilityResident::CoverageShaders {
 			keys,
 			pipelines: CoveragePipelines {
@@ -1562,12 +1594,7 @@ impl VisibilityLoader {
 					("impostor-directional-shadow", &impostor_depth.shader),
 					("impostor-cone-shadow", &impostor_depth.shader),
 				]
-				.map(|(pipeline, fragment)| {
-					self.pipeline_manager.request_pipeline_with_fragment(
-						&format!("byte_engine/rendering/visibility/{pipeline}.pipeline"),
-						fragment,
-					)
-				}),
+				.map(|(pipeline, fragment)| request_one(pipeline, fragment)),
 			},
 		})
 	}

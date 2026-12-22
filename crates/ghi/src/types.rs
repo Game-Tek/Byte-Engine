@@ -48,8 +48,7 @@ pub enum SamplerAddressingModes {
 	Clamp,
 	/// Border mode addressing: a coordinate outside the image reads zero in every channel but alpha.
 	Border {
-		/// Whether the sampler reads an image of integer texels, such as one of [`Formats::U32`]. A border reads zero
-		/// either way, but Vulkan types the border color, and it must match the image the sampler reads.
+		/// Whether the sampled image uses integer texels (e.g. [`Formats::U32`]), required for Vulkan typed border color.
 		integer: bool,
 	},
 }
@@ -74,18 +73,11 @@ bitflags::bitflags! {
 		const RenderTarget = 1 << 6;
 		/// Resource will be used as an input attachment.
 		const InputAttachment = 1 << 15;
-		/// A storage image that shaders update with image atomics, such as `image_atomic_max`. Combine it with
-		/// [`Self::Storage`]; only unsigned 32-bit images support it.
+		/// Storage image updated via atomics (`image_atomic_max`); combine with [`Self::Storage`] (u32 images only).
 		const Atomic = 1 << 16;
-		/// An image whose values live only inside one render pass, such as a G-buffer that the pass writes and later
-		/// draws read back through [`crate::submission::command_buffer::RasterizationRenderPassMode::read_attachments`]. Combine it
-		/// with [`Self::RenderTarget`], and with [`Self::InputAttachment`] when a draw reads it. Attach it with a clear
-		/// or discard load and a discard store; it has one copy and no contents outside the pass.
+		/// Pass-local attachment (discard load/store, single copy) read via [`crate::submission::command_buffer::RasterizationRenderPassMode::read_attachments`]; combine with [`Self::RenderTarget`] and [`Self::InputAttachment`].
 		const Transient = 1 << 17;
-		/// A `U8` image a render pass reads as its shading-rate attachment, one texel per tile of pixels, which sets
-		/// how coarsely each tile shades. GPU commands write it first, usually through [`Self::Storage`]. Check
-		/// [`crate::context::Context::shading_rate_support`] first, and attach it with
-		/// [`crate::AttachmentInformation::shading_rate`].
+		/// `U8` per-tile shading-rate attachment (check [`crate::context::Context::shading_rate_support`], attach via [`crate::AttachmentInformation::shading_rate`], write via [`Self::Storage`]).
 		const ShadingRate = 1 << 18;
 		/// Resource will be used as a depth stencil.
 		const DepthStencil = 1 << 7;
@@ -170,8 +162,7 @@ macro_rules! define_formats {
 		}
 
 		impl Formats {
-			/// Every format, for backends that prepare per-format state when a device is created, such as the DX12 format
-			/// support table.
+			/// Every format, for backends building per-format device tables (e.g. DX12).
 			pub const ALL: [Self; { 0 $(+ { let _ = Self::$variant; 1 })* }] = [$(Self::$variant),*];
 
 			const fn info(self) -> FormatInfo {
@@ -192,13 +183,8 @@ macro_rules! define_formats {
 
 define_formats! {
 	#[derive(PartialEq, Eq, Hash, Clone, Copy, Debug)]
-	/// The `Formats` enum names how an image stores its texels, so the application picks one format that every backend
-	/// can create.
-	///
-	/// Formats cover one to four channels at 8, 16, and 32 bits in float, unsigned normalized, signed normalized, and sRGB
-	/// encodings, plus the packed [`Self::RGBu11u11u10`], the swapchain's [`Self::BGRAu8`] and [`Self::BGRAsRGB`], the depth
-	/// formats, the unsigned integer formats, and the block-compressed BC5 and BC7 formats. Metal stores three-channel
-	/// formats as their four-channel equivalents, and some 8-bit and 32-bit formats as the nearest native format.
+	/// Backend-agnostic texel storage format (1–4ch 8/16/32-bit float/norm/sRGB, [`Self::RGBu11u11u10`], swapchain [`Self::BGRAu8`]/[`Self::BGRAsRGB`], depth, uint, BC5/BC7).
+	/// Metal widens 3-channel formats to 4 channels and maps some 8/32-bit formats to nearest native equivalents.
 	pub enum Formats {
 		/// 8 bit unsigned per component floating point R.
 		R8F => (Some(Encodings::FloatingPoint), Bits8, R, 1),
@@ -314,8 +300,7 @@ impl Formats {
 		matches!(self, Self::Depth16 | Self::Depth32)
 	}
 
-	/// Returns whether this format holds unsigned integer texels, which shaders read unfiltered: bind such an image
-	/// with a sampler whose filters are [`FilteringModes::Closest`].
+	/// Returns whether texels are unsigned integers (must be sampled unfiltered via [`FilteringModes::Closest`]).
 	pub const fn is_unsigned_integer(self) -> bool {
 		matches!(self, Self::U32 | Self::U16 | Self::U8)
 	}
@@ -328,10 +313,7 @@ impl Formats {
 		}
 	}
 
-	/// Returns compact row bytes, row count, and image bytes for one texture level.
-	///
-	/// A BC format has one row per 4x4 block row and at least one block. An uncompressed empty level has no bytes.
-	/// Returns `None` when a size overflows.
+	/// Compact `(bytes_per_row, rows, total_bytes)` for one level (BC rounds up to 4x4 blocks, min 1); `None` on overflow.
 	fn checked_compact_copy_layout(&self, width: u32, height: u32) -> Option<(usize, usize, usize)> {
 		let (bytes_per_row, row_count) = match self.bc_bytes_per_block() {
 			Some(bytes_per_block) => (
@@ -348,19 +330,14 @@ impl Formats {
 		Some((bytes_per_row, row_count, bytes_per_row.checked_mul(row_count)?))
 	}
 
-	/// Returns compact row bytes, row count, and image bytes for one texture level.
-	///
-	/// An uncompressed empty level has no bytes. Use [`Self::copy_layout`] for an extent that may be empty.
+	/// Compact `(bytes_per_row, rows, total_bytes)` for one level; use [`Self::copy_layout`] if extent may be empty.
 	pub fn compact_copy_layout(&self, width: u32, height: u32) -> (usize, usize, usize) {
 		self.checked_compact_copy_layout(width, height).expect(
 			"Texture copy layout overflowed. The most likely cause is an image extent too large for the host address space.",
 		)
 	}
 
-	/// Returns compact row bytes, row count, and image bytes for copying one 2D level of `extent`.
-	///
-	/// An empty width or height counts as one texel, so every copy moves at least one row. Returns `None` when a size
-	/// overflows. Pad the result with `image::aligned_copy_pitches` for GPU copy buffers.
+	/// Compact 2D copy layout clamping empty extents to 1 texel (returns `None` on overflow; pad with `image::aligned_copy_pitches`).
 	pub fn copy_layout(&self, extent: utils::Extent) -> Option<(usize, usize, usize)> {
 		self.checked_compact_copy_layout(extent.width().max(1), extent.height().max(1))
 	}
@@ -454,38 +431,26 @@ impl Size for DataTypes {
 	}
 }
 
-/// The `HostAccess` enum declares how the CPU accesses a buffer, so the backend can place its memory without the
-/// application knowing the GPU's memory architecture.
-///
-/// Pass it to [`crate::resources::buffer::Builder::host_access`]. Next, choose the buffer's [`Copies`].
+/// Declares CPU buffer access for backend memory placement; pass to [`crate::resources::buffer::Builder::host_access`], then pick [`Copies`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum HostAccess {
 	/// Only GPU commands read and write the buffer.
 	#[default]
 	None,
-	/// The CPU writes the buffer and never reads it back. Its memory may be write-combined or across the bus on the
-	/// GPU, where CPU reads are orders of magnitude slower than writes. With [`Copies::PerFrame`], map each frame's copy
-	/// with [`crate::submission::frame::Frame::map`]; with one copy, use [`crate::context::Context::map_unsynchronized`].
+	/// CPU write-only (may be write-combined/across bus, so reads are very slow); map via [`crate::submission::frame::Frame::map`] or [`crate::context::Context::map_unsynchronized`].
 	Write,
-	/// The CPU reads the buffer, either what GPU commands wrote or what the CPU wrote itself, such as a decoder that
-	/// copies from its own output. Its memory is cached for the CPU. With [`Copies::PerFrame`], read a completed
-	/// frame's copy with [`crate::submission::frame::Frame::read`]; with one copy, use
-	/// [`crate::context::Context::map_unsynchronized`].
+	/// CPU-cached for readback or self-reads; read via [`crate::submission::frame::Frame::read`] or [`crate::context::Context::map_unsynchronized`].
 	Read,
 }
 
-/// The `Copies` enum declares how many copies of a buffer or image exist, so frames in flight never share data the
-/// CPU or a later frame rewrites.
-///
-/// Copy `i` belongs to the frames whose sequence index is `i`. Pass it to [`crate::resources::buffer::Builder::copies`] or
-/// [`crate::resources::image::Builder::copies`].
+/// Number of resource copies so in-flight frames never race on CPU/GPU rewrites (copy `i` belongs to sequence `i`).
+/// Pass to [`crate::resources::buffer::Builder::copies`] or [`crate::resources::image::Builder::copies`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Copies {
 	/// One copy that every frame uses.
 	#[default]
 	One,
-	/// One copy per frame in flight. A frame's commands use its copy, and a descriptor written with a frame offset
-	/// names another frame's copy.
+	/// One copy per frame in flight; frame commands use their own copy and frame-offset descriptors address others.
 	PerFrame,
 }
 
@@ -514,8 +479,7 @@ pub enum ShaderTypes {
 	RayGen,
 	/// The shader a ray tracing pipeline's hit group runs on a hit.
 	ClosestHit,
-	/// A tile function: a compute-like shader a render pass runs once per tile, which writes the pass's color
-	/// attachments. Only backends whose [`crate::context::Context::supports_tile_functions`] is `true` create them.
+	/// Per-tile render-pass compute shader; requires [`crate::context::Context::supports_tile_functions`].
 	Tile,
 }
 
@@ -605,8 +569,7 @@ mod tests {
 
 bitflags::bitflags! {
 	#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-	/// The `WorkloadTypes` struct names the kinds of work a queue runs, so a [`crate::QueueSelection`] can ask for a
-	/// queue by what the application submits on it: rasterization, ray tracing, compute, transfers, video, or I/O.
+	/// Queue workload capabilities requested via [`crate::QueueSelection`] (raster, ray tracing, compute, transfer, video, I/O).
 	pub struct WorkloadTypes: u16 {
 		const RASTER = 1 << 0;
 		const RAY_TRACING = 1 << 1;

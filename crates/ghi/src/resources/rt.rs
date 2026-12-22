@@ -121,6 +121,21 @@ struct CompactionSource<S> {
 	epoch: u64,
 }
 
+/// A top-level acceleration structure with one frame-in-flight copy per slot.
+pub(crate) struct TopLevel<C> {
+	/// The copy a frame builds and reads, by the frame's sequence index.
+	pub(crate) copies: smallvec::SmallVec<[C; crate::MAX_FRAMES_IN_FLIGHT]>,
+	pub(crate) max_instance_count: u32,
+	pub(crate) build_scratch_size: u64,
+}
+
+impl<C> TopLevel<C> {
+	/// Returns the oldest recorded build epoch among copies that have been built at least once.
+	pub(crate) fn min_built_epoch(&self, built_epoch: impl Fn(&C) -> Option<u64>) -> Option<u64> {
+		self.copies.iter().filter_map(built_epoch).min()
+	}
+}
+
 /// Pairs an executed compaction size query with its completion token.
 pub(crate) struct PendingCompaction<Q, C> {
 	pub(crate) query: Q,

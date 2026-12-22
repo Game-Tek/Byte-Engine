@@ -169,9 +169,8 @@ impl DepthOfFieldPass {
 		let counters = ["depth-of-field-prepare", "depth-of-field-gather", "depth-of-field-filter"]
 			.map(|name| render_pass_builder.create_gpu_counter(name));
 
-		let queue = render_pass_builder.queue();
 		let parameters = render_pass_builder.create_parameters("Depth of Field Parameters");
-		let context = render_pass_builder.context();
+		let (context, pending) = render_pass_builder.context_and_pending();
 		let tile_reaches = context.build_buffer::<[f32]>(
 			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 				.name("Depth of Field Tile Reaches")
@@ -180,7 +179,7 @@ impl DepthOfFieldPass {
 		// The prepare pass fetches texels by coordinate; the gather's far taps blend between texels, and
 		// the clamp keeps taps past the image's edge on its edge texels.
 		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
-		let blue_noise = crate::rendering::shaders::lookup_textures::create_blue_noise_texture(context, queue);
+		let blue_noise = crate::rendering::shaders::lookup_textures::create_blue_noise_texture(context, pending);
 		let read = |name, image| simple_compute::Resource::combined_image_sampler(name, image, sampler, ghi::Layouts::Read);
 
 		let prepare_pass = prepare.bind(

@@ -1,14 +1,5 @@
-//! Detail level selection: which of a primitive's baked levels each instance wants this frame, and which resident one
-//! it draws.
-//!
-//! A mesh keeps only some of its levels resident. [`ResidentLods`] carries where each resident level lives from the loaded
-//! mesh to each scene mesh instance, and [`LodView`] picks the level each instance wants from the main camera. An instance
-//! draws that level when it is resident, or the finest resident level coarser than it otherwise.
-//!
-//! That level is the camera's. A shadow view draws the same instance at the coarsest resident level whose error its
-//! own texels hide, never a finer one: the task shader walks there from the camera's level through the links of the
-//! levels' [`super::super::layout::ShaderPrimitiveLod`] records, with the allowance [`LodSettings::shadow_level_error`] gives
-//! the frame. Coarser levels are always resident, so a shadow view never waits for a load.
+//! Detail-level selection: picks each instance's wanted LOD from the main camera via [`LodView`] and maps it to a resident level via [`ResidentLods`].
+//! Shadow views walk coarser resident [`super::super::layout::ShaderPrimitiveLod`] links in the task shader using [`LodSettings::shadow_level_error`], never waiting on loads.
 
 /// Fraction of the viewport's shorter side a level's error may span at the default bias before a finer one is drawn.
 const LOD_SCREEN_ERROR: f32 = 1e-3;
@@ -16,11 +7,7 @@ const LOD_SCREEN_ERROR: f32 = 1e-3;
 /// Error, in texels of a shadow view, a level may show at the default bias before a finer one is drawn.
 const LOD_SHADOW_TEXEL_ERROR: f32 = 1.0;
 
-/// The `ResidentLod` struct names the record an instance reads one detail level of its primitive from.
-///
-/// A prepared mesh counts [`Self::level`] from the start of its own level records;
-/// [`super::super::geometry::GeometryBuffers::append_mesh`] turns it into a buffer element once it places the mesh. Levels that
-/// are not resident keep only their meshlet count and error.
+/// Record index and bounds for one primitive LOD; [`Self::level`] is mesh-relative until [`super::super::geometry::GeometryBuffers::append_mesh`] places it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ResidentLod {
 	/// The level's [`super::super::layout::ShaderPrimitiveLod`] record, which names its meshlets and vertices.
@@ -36,15 +23,8 @@ pub(crate) struct ResidentLod {
 	pub(crate) resident: bool,
 }
 
-/// The `ResidentLods` struct keeps a primitive's detail levels, finest first, in storage the frame loop can copy freely.
-///
-/// A fixed table avoids a heap allocation per scene mesh instance. Build one with [`Self::new`] for a baked primitive or
-/// [`Self::single`] for geometry without coarser levels, then let [`LodView::select`] choose from it.
-///
-/// A primitive isn't always drawn. One that other primitives of its mesh replace past an error, set with
-/// [`Self::replaced_at`], is hidden once that error is allowed. One whose finest level has an error, such as a
-/// billboard, [takes over](Self::takes_over) from others and is hidden until that error is allowed. The two errors are
-/// equal, so exactly one side shows.
+/// Fixed-size, copyable table of a primitive's LODs (finest first), avoiding per-instance heap allocation.
+/// Handles mutually exclusive LOD handoff: [`Self::replaced_at`] hides a primitive once a [takeover](Self::takes_over) primitive (e.g. billboard) appears at the same error.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ResidentLods {
 	levels: [ResidentLod; MAX_PRIMITIVE_LODS],
@@ -60,8 +40,7 @@ impl Default for ResidentLods {
 }
 
 impl ResidentLods {
-	/// Returns the table of a primitive that only has full detail, of `meshlet_count` meshlets and `vertex_count`
-	/// vertices.
+	/// Table for a full-detail-only primitive with `meshlet_count` meshlets and `vertex_count` vertices.
 	pub(crate) fn single(meshlet_count: u32, vertex_count: u32) -> Self {
 		Self::new(&[ResidentLod {
 			meshlet_count,
@@ -71,8 +50,7 @@ impl ResidentLods {
 		}])
 	}
 
-	/// Collects a primitive's levels, finest first. Each level names its own record, so levels need not follow one
-	/// another.
+	/// Collects a primitive's levels finest-first; levels may be non-contiguous since each names its own record.
 	pub(crate) fn new(lods: &[ResidentLod]) -> Self {
 		assert!(
 			(1..=MAX_PRIMITIVE_LODS).contains(&lods.len()),
@@ -87,15 +65,13 @@ impl ResidentLods {
 		}
 	}
 
-	/// Returns the table of a primitive that other primitives of its mesh replace once `error` is allowed, or never
-	/// for `None`.
+	/// Sets the error threshold at which other primitives replace this one (`None` = never).
 	pub(crate) fn replaced_at(mut self, error: Option<f32>) -> Self {
 		self.replaced_at = error.unwrap_or(f32::INFINITY);
 		self
 	}
 
-	/// Returns whether the primitive takes the place of other primitives of its mesh: its finest level has an error,
-	/// so it's drawn only once that error is allowed.
+	/// True when the finest level has non-zero error, meaning this primitive only draws once that error is allowed.
 	pub(crate) fn takes_over(&self) -> bool {
 		self.levels[0].error > 0.0
 	}
@@ -108,11 +84,7 @@ impl ResidentLods {
 		&mut self.levels[..self.count as usize]
 	}
 
-	/// Returns the level an instance that wants `wanted` draws: that level when it is resident, or else the finest
-	/// resident level coarser than it, or else the coarsest resident level finer than it.
-	///
-	/// A resource mesh always holds its coarsest levels, so its instances always draw. `None` only for a table that
-	/// holds no resident level.
+	/// Returns `wanted` if resident, else finest coarser resident level, else coarsest finer; `None` only if none is resident.
 	pub(crate) fn drawn(&self, wanted: usize) -> Option<ResidentLod> {
 		let levels = self.levels();
 		let wanted = wanted.min(levels.len() - 1);
@@ -132,11 +104,7 @@ impl ResidentLods {
 		}
 	}
 
-	/// Returns the coarsest level whose error is at most `allowed_error`, or full detail when none is. Returns `None`
-	/// when the primitive isn't drawn at that allowance: others have replaced it, or it hasn't taken over yet.
-	///
-	/// Errors never fall as levels get coarser, so the first match from the coarse end is the answer. A NaN allowance
-	/// matches nothing: it gives full detail, and hides a primitive that takes over.
+	/// Picks the coarsest level with `error <= allowed_error` (monotonic), or `None` if replaced/not taken over; NaN falls back to 0 or hides takeovers.
 	fn select(&self, allowed_error: f32) -> Option<usize> {
 		if self.replaced_at <= allowed_error {
 			return None;
@@ -147,8 +115,7 @@ impl ResidentLods {
 		}
 	}
 
-	/// Returns the allowed errors between which [`Self::select`] gives what it gives for `allowed_error`: at least the
-	/// first, less than the second.
+	/// Half-open `[min, max)` allowed-error interval over which [`Self::select`] keeps returning the same result.
 	fn held_errors(&self, allowed_error: f32) -> [f32; 2] {
 		if self.replaced_at <= allowed_error {
 			return [self.replaced_at, f32::INFINITY];
@@ -170,11 +137,7 @@ impl ResidentLods {
 	}
 }
 
-/// The `Held` struct is the level an instance wants and how far the camera can move before it wants another.
-///
-/// [`LodView::held`] makes one when it picks an instance's level. While [`Self::holds`] for a later view that
-/// [`LodView::scales_alike`], the pick stands, so following a camera that moves or zooms costs one distance for each
-/// instance.
+/// Cached LOD pick and validity error range so camera motion/zoom re-checks in one distance test while [`LodView::scales_alike`] holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Held {
 	/// What [`LodView::select`] returned.
@@ -183,9 +146,7 @@ pub(crate) struct Held {
 	center: [f32; 3],
 	/// The world-space radius of the bounding sphere, which the allowed error's distance starts from.
 	reach: f32,
-	/// The world-space errors, allowed per unit of distance from the sphere's surface times that distance, between
-	/// which `wanted` holds: more than the first, less than the second. Storing errors instead of distances keeps the
-	/// pick valid when the field of view or the sink's size changes the error allowed per unit of distance.
+	/// World-space error bounds `[min, max)` where `wanted` stays valid; storing errors (not distances) survives FOV and resize changes.
 	range: [f32; 2],
 }
 
@@ -210,8 +171,7 @@ impl Held {
 		}
 	}
 
-	/// Returns whether the instance still wants the same level from `view`, which
-	/// [`LodView::scales_alike`] the view that made this pick.
+	/// True while `wanted` remains valid from `view` (which must satisfy [`LodView::scales_alike`]).
 	pub(crate) fn holds(&self, view: &LodView) -> bool {
 		let [x, y, z] = self.center;
 		let offset = Vec3f::new(x, y, z) - view.eye;
@@ -228,22 +188,16 @@ impl Held {
 pub(crate) struct LodSettings {
 	/// Multiplies the on-screen error a level may show. Above one draws coarser levels sooner; zero allows no error.
 	pub(crate) bias: f32,
-	/// Draws this level for every instance instead of selecting by distance. Primitives with fewer levels draw their
-	/// coarsest one, and primitives that take over from others aren't drawn.
+	/// Forces this LOD for all instances (clamped to coarsest); hides takeover primitives.
 	pub(crate) force: Option<u32>,
-	/// The radius, as a fraction of the viewport's shorter side, at which an instance's allowed error doubles,
-	/// scaling smoothly as `1 + small_radius / screen_radius` across all sizes. Zero disables small-instance scaling.
+	/// Viewport-fraction radius where allowed error doubles via `1 + small_radius / screen_radius` (0 disables).
 	pub(crate) small_radius: f32,
-	/// Counts the meshlets the task stage keeps for each view and logs them, to measure what a view draws. Counting
-	/// slows the task stage, so leave it off while timing a frame.
+	/// Logs task-stage surviving meshlets per view; slows the task stage so keep off when profiling.
 	pub(crate) count_meshlets: bool,
 }
 
 impl Default for LodSettings {
-	/// 0.1 % of the viewport's shorter side for allowed error, multiplied smoothly by `1 + small_radius / screen_radius`
-	/// with `small_radius = 1.5 %` of the viewport's shorter side. Measuring relative to the viewport keeps detail
-	/// levels consistent across display resolutions while pushing tiny distant scatter geometry smoothly toward
-	/// simplified levels with no discontinuity.
+	/// Viewport-relative defaults keep LOD consistent across resolutions while smoothly simplifying tiny distant scatter.
 	fn default() -> Self {
 		Self {
 			bias: 1.0,
@@ -255,10 +209,7 @@ impl Default for LodSettings {
 }
 
 impl LodSettings {
-	/// Returns the error, in texels of a shadow view, that the detail level the view draws may show: the bias, since a
-	/// level may show one texel of error at the default bias. Returns zero, which makes every shadow view draw the
-	/// camera's levels, in a frame that forces a level: `sink_level` is the one the frame's first sink forces, which
-	/// overrides the runtime setting as it does in [`LodView::new`].
+	/// Shadow-view texel error allowance, or 0 (matching camera LODs) when `sink_level` or `self.force` pins a level.
 	pub(crate) fn shadow_level_error(&self, sink_level: Option<u32>) -> f32 {
 		match sink_level.or(self.force) {
 			Some(_) => 0.0,
@@ -287,10 +238,7 @@ impl LodSettings {
 	];
 }
 
-/// The `LodView` struct holds what detail level selection needs for one frame: the camera terms, worked out once, and
-/// the level to force when one is set.
-///
-/// Create one with [`Self::new`] from the frame's main sink, then call [`Self::select`] for each instance.
+/// Precomputed per-frame camera terms and forced-LOD state for [`Self::select`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LodView {
 	/// World-space camera position.
@@ -299,8 +247,7 @@ pub(crate) struct LodView {
 	error_per_distance: f32,
 	/// World-space error allowed at any distance. Zero for a perspective view.
 	constant_error: f32,
-	/// Inverse of the world-space error, per unit of an instance's world-space radius, at which the smooth
-	/// small-instance factor `1 + error * inv_small_error_per_reach / reach` doubles. Zero when disabled.
+	/// Inverse world-space error-per-radius scaling `1 + error * inv_small_error_per_reach / reach` (0 when disabled).
 	inv_small_error_per_reach: f32,
 	force: Option<u32>,
 }
@@ -310,9 +257,7 @@ impl LodView {
 	pub(crate) fn new(sink: &Sink, settings: LodSettings) -> Self {
 		let view = sink.view();
 		let projection = view.projection();
-		// Fraction of the viewport a unit length spans at unit depth, or at any depth for an orthographic view. NDC
-		// spans [-1, 1] (length 2), so half the larger projection axis measures against the viewport's shorter side,
-		// independent of output resolution.
+		// NDC spans [-1, 1], so half the larger projection axis measures viewport-shorter-side fraction independent of resolution.
 		let screen_per_unit = projection[0].abs().max(projection[5].abs()) * 0.5;
 		let error = LOD_SCREEN_ERROR * settings.bias / screen_per_unit;
 		let perspective = view.y_fov() > math::Degrees::new(0.0);
@@ -331,9 +276,7 @@ impl LodView {
 		}
 	}
 
-	/// Returns the level an instance wants, given its bounding `sphere` in the world, or `None` when the instance isn't drawn from here: other primitives of its mesh have
-	/// replaced it, or it hasn't taken over from them yet. Pass the level to [`ResidentLods::drawn`] for the level the
-	/// instance can draw now.
+	/// Returns the wanted LOD for `sphere`, or `None` if hidden by replacement/takeover; map via [`ResidentLods::drawn`].
 	pub(crate) fn select(&self, lods: &ResidentLods, sphere: WorldSphere) -> Option<usize> {
 		match self.force {
 			Some(level) => (!lods.takes_over()).then_some((level as usize).min(lods.levels().len() - 1)),
@@ -347,8 +290,7 @@ impl LodView {
 		Self { eye, ..self }
 	}
 
-	/// Returns a perspective view, for tests, from a camera at the origin whose pixel covers `error_per_distance`
-	/// units at each unit of distance.
+	/// Test helper: perspective view at origin with `error_per_distance` per unit distance.
 	#[cfg(test)]
 	pub(crate) fn for_test(error_per_distance: f32) -> Self {
 		Self {
@@ -360,10 +302,7 @@ impl LodView {
 		}
 	}
 
-	/// Returns whether a [`Held`] pick made for `other` can be tested against this view. Perspective views that
-	/// differ in where the camera is, where it faces, its field of view, or the sink's size scale alike: a pick
-	/// stores errors, which [`Held::holds`] turns into distances for the view it tests. A forced level, a switch
-	/// between perspective and orthographic, or another orthographic error picks every level anew.
+	/// True when a [`Held`] pick from `other` can be tested against `self` (perspective FOV/resize/motion still match; ortho/force/small-radius changes invalidate).
 	pub(crate) fn scales_alike(&self, other: &Self) -> bool {
 		(self.error_per_distance > 0.0) == (other.error_per_distance > 0.0)
 			&& self.constant_error == other.constant_error
@@ -372,11 +311,7 @@ impl LodView {
 			&& self.force == other.force
 	}
 
-	/// Returns the level an instance wants, as [`Self::select`] does, with the camera distances over which it keeps
-	/// wanting it.
-	///
-	/// The allowed error grows with the distance from the camera to the instance's bounding sphere, so each pick holds
-	/// between two distances. A forced level and an orthographic view pick the same level from anywhere.
+	/// Picks the wanted LOD and the distance-error range over which it stays valid (always valid if forced or orthographic).
 	pub(crate) fn held(&self, lods: &ResidentLods, sphere: WorldSphere) -> Held {
 		let wanted = self.select(lods, sphere);
 		let WorldSphere {
@@ -385,8 +320,7 @@ impl LodView {
 			scale,
 		} = sphere;
 		let center = [center.x, center.y, center.z];
-		// The pick doesn't follow distance: it's forced, the view is orthographic, or the instance has no usable
-		// scale or place and allows no error wherever the camera is.
+		// Non-distance picks (forced, ortho, or degenerate sphere/scale) hold everywhere.
 		let follows_distance = self.force.is_none()
 			&& self.error_per_distance > 0.0
 			&& scale > 0.0
@@ -397,11 +331,7 @@ impl LodView {
 			return Held::always(wanted);
 		}
 		let [low, high] = lods.held_errors(self.allowed_error(sphere));
-		// `allowed_error` is the error per unit of distance times the distance from the sphere's surface, raised for
-		// a small instance and divided by the scale, so the scaled errors bound that product through
-		// `error_reaching`. The range stops a little short of each switch: there
-		// the inverse and `allowed_error` can round to different sides, and an instance that close is picked again,
-		// so following always agrees with picking.
+		// Invert `allowed_error` with a small inward margin so rounding near boundaries re-picks instead of disagreeing.
 		const MARGIN: f32 = 1e-4;
 		let near = if low * scale <= 0.0 {
 			f32::NEG_INFINITY
@@ -421,10 +351,7 @@ impl LodView {
 		}
 	}
 
-	/// Carries the allowed error into the model space of `model`, so many boxes of one model, such as a terrain's
-	/// nodes, measure against the camera without transforming each box. Next, call [`LodSpace::allowed_error`].
-	///
-	/// A model without a usable inverse, such as one with a zero scale, allows no error.
+	/// Transforms error allowance into `model` space to test many boxes cheaply via [`LodSpace::allowed_error`]; singular models allow 0.
 	pub(crate) fn in_space(&self, model: &Mat4x3f) -> LodSpace {
 		let [x_axis, y_axis, z_axis, translation] = <[[f32; 3]; 4]>::from(*model).map(|[x, y, z]| Vec3f::new(x, y, z));
 		let scales = [x_axis, y_axis, z_axis].map(|axis| dot(axis, axis).sqrt());
@@ -441,8 +368,7 @@ impl LodView {
 		if !(determinant.abs() > 0.0 && largest.is_finite() && smallest > 0.0) {
 			return LodSpace::new([0.0; 3], 0.0, 0.0);
 		}
-		// A model-space distance is at least the smallest scale's share of the world-space one, and a model-space
-		// error at most the largest scale's, so the allowance never shows more than the allowed pixels.
+		// Scale conservatively (min axis for distance, max axis for error) so model-space bounds never exceed screen error.
 		LodSpace::new(
 			eye,
 			self.error_per_distance * smallest / largest,
@@ -450,12 +376,7 @@ impl LodView {
 		)
 	}
 
-	/// Returns the largest model-space error that stays within the allowed pixels for an instance.
-	///
-	/// The distance runs from the camera to the nearest point of the instance's bounding sphere, so the level suits
-	/// the part of the instance that looks largest. It is a straight-line distance, not a view depth: turning the
-	/// camera in place never switches a level. An instance that contains the camera, or whose model matrix has no
-	/// usable scale, allows no error.
+	/// Largest model-space error allowed for `sphere`; uses straight-line surface distance so camera rotation never flips LODs.
 	fn allowed_error(&self, sphere: WorldSphere) -> f32 {
 		let WorldSphere { center, radius, scale } = sphere;
 		let distance = dist(center, self.eye) - radius;
@@ -466,8 +387,7 @@ impl LodView {
 		self.allowed_world_error(self.error_per_distance * distance + self.constant_error, radius) / scale
 	}
 
-	/// Returns the smooth inverse-size weight `k = inv_small_error_per_reach / reach` for an instance of world-space
-	/// radius `reach`, or `0.0` when small-instance scaling is disabled or `reach` is non-positive.
+	/// Smooth inverse-size weight `k = inv_small_error_per_reach / reach`, or 0 when disabled or `reach <= 0`.
 	fn small_weight(&self, reach: f32) -> f32 {
 		if self.inv_small_error_per_reach > 0.0 && reach > 0.0 {
 			self.inv_small_error_per_reach / reach
@@ -476,33 +396,27 @@ impl LodView {
 		}
 	}
 
-	/// Returns the world-space error allowed for an instance of world-space radius `reach` where a level may show
-	/// `error` at the default allowance: `error * (1 + small_radius / screen_radius) = error * (1 + k * error)`.
-	/// Smooth ($C^\infty$) across all sizes with no threshold jump or slope kink.
+	/// Smooth (`C^inf`) world-space error `error * (1 + k * error)` for small-instance scaling with no threshold kink.
 	fn allowed_world_error(&self, error: f32, reach: f32) -> f32 {
 		let k = self.small_weight(reach);
 		error * (1.0 + k * error)
 	}
 
-	/// Returns the exact default allowance `error` at which [`Self::allowed_world_error`] reaches `allowed` for an
-	/// instance of world-space radius `reach`: the rationalized quadratic root `2 * allowed / (1 + sqrt(1 + 4 * k * allowed))`.
+	/// Exact inverse of [`Self::allowed_world_error`] via rationalized quadratic root.
 	fn error_reaching(&self, allowed: f32, reach: f32) -> f32 {
 		let k = self.small_weight(reach);
 		(2.0 * allowed) / (1.0 + (1.0 + 4.0 * k * allowed).sqrt())
 	}
 }
 
-/// The `WorldSphere` struct places an instance's bounding sphere in the world once, so the detail tests of one instance
-/// share it instead of each taking its model matrix apart. Build it with [`WorldSphere::new`], then pass it to
-/// [`LodView::held`].
+/// Pre-transformed world-space bounding sphere so repeated LOD tests avoid decomposing the model matrix.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WorldSphere {
 	/// The sphere's world-space center.
 	center: Vec3f,
 	/// The sphere's world-space radius.
 	radius: f32,
-	/// The model's largest axis scale, which turns model-space lengths into world-space ones without underestimating
-	/// them.
+	/// Largest axis scale so model-space lengths convert to world space without underestimating.
 	scale: f32,
 }
 
@@ -528,8 +442,7 @@ impl WorldSphere {
 		self.radius
 	}
 
-	/// Returns this sphere with its world-space radius grown by `bound` meters, matching `grown_sphere` in
-	/// `scene_records.besl`.
+	/// Grows world-space radius by `bound` meters, matching `grown_sphere` in `scene_records.besl`.
 	pub(crate) fn grown(self, bound: f32) -> Self {
 		Self {
 			radius: self.radius + bound,
@@ -538,8 +451,7 @@ impl WorldSphere {
 	}
 }
 
-/// The `LodSpace` struct is a [`LodView`] carried into one model's space, for selection that measures many boxes of
-/// that model, such as the nodes of a terrain.
+/// [`LodView`] transformed into one model's space for testing many local boxes (e.g. terrain nodes).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LodSpace {
 	/// The camera position in model space.
@@ -551,8 +463,7 @@ pub(crate) struct LodSpace {
 }
 
 impl LodSpace {
-	/// Creates the allowance of a camera at `eye` in model space, which allows `error_per_distance` model units of error
-	/// per model unit of distance, plus `constant_error`. [`LodView::in_space`] makes the one a frame uses.
+	/// Creates model-space LOD allowance (typically via [`LodView::in_space`]).
 	pub(crate) fn new(eye: [f32; 3], error_per_distance: f32, constant_error: f32) -> Self {
 		Self {
 			eye: Vec3f::new(eye[0], eye[1], eye[2]),
@@ -561,8 +472,7 @@ impl LodSpace {
 		}
 	}
 
-	/// Returns the largest model-space error a box from `min` to `max` may show, measured from its point nearest the
-	/// camera. A box around the camera allows only the constant error.
+	/// Largest model-space error for `[min, max]` from its nearest point to the camera (boxes containing it get `constant_error`).
 	pub(crate) fn allowed_error(&self, min: [f32; 3], max: [f32; 3]) -> f32 {
 		let nearest = Vec3f::new(
 			self.eye.x.clamp(min[0], max[0]),
@@ -598,8 +508,7 @@ mod tests {
 		)
 	}
 
-	/// Verifies shadow views are allowed the bias in texels of error, and none in a frame that forces a level, whether
-	/// the first sink's camera or the runtime setting forces it.
+	/// Verifies shadow texel error equals bias unless a sink or runtime setting forces a level.
 	#[test]
 	fn shadow_views_are_allowed_the_bias_unless_a_level_is_forced() {
 		let settings = LodSettings {
@@ -629,8 +538,7 @@ mod tests {
 		[[scale, 0.0, 0.0], [0.0, scale, 0.0], [0.0, 0.0, scale], [x, 0.0, z]].into()
 	}
 
-	/// Selection for a camera at the origin looking down +Z, 90 degrees tall, into a 1000 pixel square: one unit at
-	/// unit depth covers 500 pixels.
+	/// Perspective view at origin (+Z, 90 deg, 1000px square): 1 unit at unit depth spans 500px.
 	fn perspective(settings: LodSettings) -> LodView {
 		let view = View::new_perspective(
 			Degrees::new(90.0),
@@ -747,8 +655,7 @@ mod tests {
 				.unwrap()
 				.meshlet_count
 		};
-		// A unit sphere 250 units away spans 0.2 % of the viewport in radius (10x below the default 2 % small radius).
-		// Its default allowance is 0.5 without small-instance scaling, and 5.0 with continuous area scaling.
+		// 250 units away => 0.2% radius; continuous small-instance scaling lifts allowance from 0.5 to 5.0.
 		assert_eq!(meshlets(NO_SMALL_INSTANCES, 251.0), 4);
 		assert_eq!(meshlets(LodSettings::default(), 251.0), 2);
 		// At 20 units it spans 2.5 % of the viewport in radius, above the default 2 % threshold.
@@ -801,8 +708,7 @@ mod tests {
 				if picks.last() != Some(&held.wanted) {
 					picks.push(held.wanted);
 				}
-				// The camera is at the origin, so an instance at another depth is the camera at another distance. A
-				// zoomed view allows another error per unit of distance.
+				// Camera at origin: shifting instance depth equals moving camera; zoom scales error_per_distance.
 				for zoom in [0.25, 1.0, 3.0] {
 					let zoomed = LodView {
 						error_per_distance: view.error_per_distance * zoom,
@@ -851,8 +757,7 @@ mod tests {
 		let view = perspective(LodSettings::default());
 		let close = |actual: f32, expected: f32| (actual - expected).abs() < 1e-6;
 
-		// The model doubles and moves 10 units ahead: its unit box's nearest point is 10 units away, where a pixel
-		// spans 0.02 units, or 0.01 model units.
+		// Doubled and 10 units ahead: nearest point is 10 units away (0.02 world / 0.01 model units per pixel).
 		let space = view.in_space(&instance(0.0, 10.0, 2.0));
 		assert!(close(space.allowed_error([0.0; 3], [1.0; 3]), 0.01));
 		// A box around the camera allows no error.
@@ -919,8 +824,7 @@ mod tests {
 
 	#[test]
 	fn orthographic_views_draw_the_same_level_at_every_distance() {
-		// A 10 unit wide view into 1000 pixels: a pixel spans 0.01 units at any depth, less than the middle level's
-		// error, until a bias of 20 allows it.
+		// 10-unit-wide ortho view into 1000px => 0.01 units/px until bias 20 allows the middle level.
 		let view = View::new_orthographic(
 			-5.0,
 			5.0,

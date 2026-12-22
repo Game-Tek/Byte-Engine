@@ -26,8 +26,8 @@ fn changing_render(count: usize, phase: usize) -> engine::Render {
 	engine.render().clone()
 }
 
-fn primitives<'a>(data: &UiDrawList, viewport: Extent, arena: &'a bumpalo::Bump) -> UiPrimitives<'a> {
-	build_ui_primitives_uncached(data, viewport, arena, Vec::new(), &mut UiMaskTable::default(), &mut UiPaintTable::default())
+fn primitives(data: &UiDrawList, viewport: Extent, arena: &bumpalo::Bump) -> UiBuilt {
+	build_ui_primitives_uncached(data, viewport, arena, &mut UiMaskTable::default(), &mut UiPaintTable::default())
 }
 
 #[test]
@@ -41,7 +41,8 @@ fn reused_adoption_and_cached_primitives_match_fresh_preparation() {
 		update_from_render(&render, &mut reused);
 		assert_eq!(reused.texts, fresh.texts);
 		let expected = primitives(&fresh, Extent::square(800), &arena);
-		let actual = build_ui_primitives(&reused, Extent::square(800), &arena, Vec::new(), Some(&mut caches), &mut UiMaskTable::default(), &mut UiPaintTable::default(), None, None, None);
+		let mut actual = UiBuilt::default();
+		build_ui_primitives(&reused, Extent::square(800), &arena, &mut actual, Some(&mut caches), &mut UiMaskTable::default(), &mut UiPaintTable::default(), None, None, None);
 		assert_eq!((actual.primitives, actual.steps), (expected.primitives, expected.steps));
 	}
 }
@@ -219,7 +220,8 @@ fn path_blur_from_a_real_tree_merges_under_its_fill_and_before_later_siblings() 
 	let mut masks = UiMaskTable::default();
 	let mut curves = UiPathCurves::new(UI_SLUG_CURVE_CAPACITY, UI_SLUG_BAND_CAPACITY);
 	let paths = build_ui_path_geometry(&data, Extent::square(100), &mut curves, &mut masks, &mut UiPaintTable::default(), &arena, None);
-	let output = build_ui_primitives(&data, Extent::square(100), &arena, Vec::new(), None, &mut masks, &mut UiPaintTable::default(), None, Some(&paths), None);
+	let mut output = UiBuilt::default();
+	build_ui_primitives(&data, Extent::square(100), &arena, &mut output, None, &mut masks, &mut UiPaintTable::default(), None, Some(&paths), None);
 	let kinds: Vec<_> = output.primitives[1..].iter().map(|p| p.kind()).collect();
 	assert_eq!(kinds, [UI_KIND_RECT, UI_KIND_PATH, UI_KIND_PATH_BLUR, UI_KIND_PATH, UI_KIND_PATH, UI_KIND_BLUR]);
 }
@@ -265,11 +267,9 @@ fn shadows_redraw_only_where_damaged() {
 	let sector = blurs_list([100.0; 2], vec![sector_shadow(3.0)]);
 	let drawn = |data: &UiDrawList, bounds| {
 		let damage = [UiPixelRegion::from_bounds(bounds, 0.0, Extent::square(100)).unwrap()];
-		build_ui_primitives(data, Extent::square(100), &arena, Vec::new(), None, &mut UiMaskTable::default(), &mut UiPaintTable::default(), None, None, Some(&damage))
-			.primitives[1..]
-			.iter()
-			.map(|p| p.kind())
-			.collect::<Vec<_>>()
+		let mut output = UiBuilt::default();
+		build_ui_primitives(data, Extent::square(100), &arena, &mut output, None, &mut UiMaskTable::default(), &mut UiPaintTable::default(), None, None, Some(&damage));
+		output.primitives[1..].iter().map(|p| p.kind()).collect::<Vec<_>>()
 	};
 	assert_eq!(drawn(&element, [28.0, 44.0, 32.0, 48.0]), [UI_KIND_SHADOW]);
 	assert!(drawn(&sector, [80.0, 80.0, 90.0, 90.0]).is_empty());

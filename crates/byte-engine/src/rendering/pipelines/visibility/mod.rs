@@ -36,6 +36,7 @@ mod tests;
 pub use geometry::GeometryCapacity;
 pub(crate) use geometry::GeometryHandles;
 pub(crate) use loader::spawn as spawn_loader;
+pub(crate) use manager::VisibilityRuntimeSettings;
 #[doc(hidden)]
 pub use manager::readiness::{RenderableMaterials, ResourceReadiness};
 pub use manager::{

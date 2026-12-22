@@ -33,7 +33,7 @@ use super::{
 use crate::{
 	processing::gpu_worker::{
 		ComputeKernel, GpuWorkerError, LazyWorker, OUTPUT_SLOT, OwnedContext, SOURCE_SLOT, WorkerThread,
-		create_besl_compute_kernel, create_compute_kernel, create_context,
+		create_besl_compute_kernel, create_context,
 	},
 	types::{Formats, Gamma},
 };
@@ -43,6 +43,9 @@ const GPU_SLOTS: usize = ghi::MAX_FRAMES_IN_FLIGHT;
 
 /// Bytes in one BC5 or BC7 block.
 const BLOCK_BYTES: usize = 16;
+
+/// Workgroup edge length for the 2D box-filter mip downsampling kernel.
+const MIP_WORKGROUP_SIZE: u32 = 8;
 
 /// The workgroup size every block encoder is compiled and dispatched with, in blocks.
 const BLOCK_WORKGROUP_SIZE: u32 = 8;
@@ -507,12 +510,35 @@ impl InFlightMip {
 	}
 }
 
+/// Lazily-compiled compute kernel cache; records compilation failure so it is logged once instead of retried.
+enum CachedKernel<T> {
+	Uninitialized,
+	Ready(T),
+	Failed,
+}
+
+impl<T: Clone> CachedKernel<T> {
+	fn get_or_init(&mut self, compile: impl FnOnce() -> Option<T>) -> Option<T> {
+		if matches!(self, Self::Uninitialized) {
+			*self = match compile() {
+				Some(kernel) => Self::Ready(kernel),
+				None => Self::Failed,
+			};
+		}
+		match self {
+			Self::Ready(kernel) => Some(kernel.clone()),
+			Self::Failed => None,
+			Self::Uninitialized => unreachable!("Kernel cache was initialized above"),
+		}
+	}
+}
+
 /// The `GPUMipProcessor` struct owns the thread-confined compute context and ring-buffered GPU pyramids.
 struct GPUMipProcessor {
 	gpu: OwnedContext,
 	mip_kernel: ComputeKernel,
-	block_kernels: [Option<Option<ComputeKernel>>; BlockEncoding::COUNT],
-	coverage_kernels: Option<Option<(ComputeKernel, ComputeKernel)>>,
+	block_kernels: [CachedKernel<ComputeKernel>; BlockEncoding::COUNT],
+	coverage_kernels: CachedKernel<(ComputeKernel, ComputeKernel)>,
 	queue: ghi::QueueHandle,
 	command_buffer: ghi::CommandBufferHandle,
 	synchronizer: ghi::SynchronizerHandle,
@@ -527,16 +553,20 @@ impl GPUMipProcessor {
 	fn try_new(upload_slots: usize) -> Result<Self, GPUMipError> {
 		let (mut gpu, queue) = create_context(ghi::WorkloadTypes::COMPUTE | ghi::WorkloadTypes::TRANSFER)?;
 		gpu.context.set_frames_in_flight(GPU_SLOTS as u8);
-		let mip_kernel = create_compute_kernel(
+		let mip_resources = [
+			ghi::ShaderResourceDescriptor::single(
+				SOURCE_SLOT,
+				ghi::ResourceKind::CombinedImageSampler,
+				ghi::AccessPolicies::READ,
+			),
+			ghi::ShaderResourceDescriptor::single(OUTPUT_SLOT, ghi::ResourceKind::StorageImage, ghi::AccessPolicies::WRITE),
+		];
+		let mip_kernel = create_besl_compute_kernel(
 			&mut gpu.context,
 			"GPU material mip generation",
-			ghi::resources::shader::ShaderSource::PlatformNative {
-				glsl: GPU_MIP_GLSL,
-				msl: GPU_MIP_MSL,
-				msl_entry_point: "generate_mip",
-				hlsl: GPU_MIP_HLSL,
-				hlsl_entry_point: "generate_mip",
-			},
+			GPU_MIP_KERNEL,
+			Extent::square(MIP_WORKGROUP_SIZE),
+			mip_resources,
 			std::mem::size_of::<PushConstants>(),
 		)?;
 		let sampler = gpu.context.build_sampler(
@@ -550,8 +580,8 @@ impl GPUMipProcessor {
 		Ok(Self {
 			gpu,
 			mip_kernel,
-			block_kernels: [None, None],
-			coverage_kernels: None,
+			block_kernels: [const { CachedKernel::Uninitialized }; BlockEncoding::COUNT],
+			coverage_kernels: CachedKernel::Uninitialized,
 			queue,
 			command_buffer,
 			synchronizer,
@@ -593,101 +623,97 @@ impl GPUMipProcessor {
 	/// Compiles and caches the block encoder kernel for `encoding` on first use.
 	fn block_kernel(&mut self, encoding: BlockEncoding) -> Option<ComputeKernel> {
 		let context = &mut self.gpu.context;
-		self.block_kernels[encoding as usize]
-			.get_or_insert_with(|| {
-				let resources = [
-					ghi::ShaderResourceDescriptor::single(
-						SOURCE_SLOT,
-						ghi::ResourceKind::CombinedImageSampler,
-						ghi::AccessPolicies::READ,
-					),
-					ghi::ShaderResourceDescriptor::single(
-						OUTPUT_SLOT,
-						ghi::ResourceKind::StorageBuffer,
-						ghi::AccessPolicies::WRITE,
-					)
-					.buffer_stride(BLOCK_BYTES as u32),
-				];
-				let (label, source) = encoding.kernel();
-				create_besl_compute_kernel(
-					context,
-					label,
-					source,
-					Extent::square(BLOCK_WORKGROUP_SIZE),
-					resources,
-					std::mem::size_of::<BlockPushConstants>(),
+		self.block_kernels[encoding as usize].get_or_init(|| {
+			let resources = [
+				ghi::ShaderResourceDescriptor::single(
+					SOURCE_SLOT,
+					ghi::ResourceKind::CombinedImageSampler,
+					ghi::AccessPolicies::READ,
+				),
+				ghi::ShaderResourceDescriptor::single(
+					OUTPUT_SLOT,
+					ghi::ResourceKind::StorageBuffer,
+					ghi::AccessPolicies::WRITE,
 				)
-				.map_err(GPUMipError::from)
-				.inspect_err(|error| {
-					log::warn!(
-						"GPU {encoding:?} encoder is unavailable; {encoding:?} textures filter on the GPU and compress on the CPU. {error}"
-					)
-				})
-				.ok()
+				.buffer_stride(BLOCK_BYTES as u32),
+			];
+			let (label, source) = encoding.kernel();
+			create_besl_compute_kernel(
+				context,
+				label,
+				source,
+				Extent::square(BLOCK_WORKGROUP_SIZE),
+				resources,
+				std::mem::size_of::<BlockPushConstants>(),
+			)
+			.map_err(GPUMipError::from)
+			.inspect_err(|error| {
+				log::warn!(
+					"GPU {encoding:?} encoder is unavailable; {encoding:?} textures filter on the GPU and compress on the CPU. {error}"
+				)
 			})
-			.clone()
+			.ok()
+		})
 	}
 
 	/// Compiles and caches the alpha coverage histogram and scale kernels on first use.
 	fn coverage_kernels(&mut self) -> Option<(ComputeKernel, ComputeKernel)> {
 		let context = &mut self.gpu.context;
-		self.coverage_kernels
-			.get_or_insert_with(|| {
-				let histogram_resources = [
-					ghi::ShaderResourceDescriptor::single(
-						SOURCE_SLOT,
-						ghi::ResourceKind::CombinedImageSampler,
-						ghi::AccessPolicies::READ,
-					),
-					ghi::ShaderResourceDescriptor::single(
-						OUTPUT_SLOT,
-						ghi::ResourceKind::StorageBuffer,
-						ghi::AccessPolicies::READ | ghi::AccessPolicies::WRITE,
-					)
-					.buffer_stride(std::mem::size_of::<u32>() as u32),
-				];
-				let scale_resources = [
-					ghi::ShaderResourceDescriptor::single(
-						SOURCE_SLOT,
-						ghi::ResourceKind::StorageImage,
-						ghi::AccessPolicies::READ | ghi::AccessPolicies::WRITE,
-					),
-					ghi::ShaderResourceDescriptor::single(
-						OUTPUT_SLOT,
-						ghi::ResourceKind::StorageBuffer,
-						ghi::AccessPolicies::READ,
-					)
-					.buffer_stride(std::mem::size_of::<u32>() as u32),
-				];
-				let histogram = create_besl_compute_kernel(
-					context,
-					"GPU material coverage histogram",
-					COVERAGE_HISTOGRAM_KERNEL,
-					Extent::square(COVERAGE_WORKGROUP_SIZE),
-					histogram_resources,
-					std::mem::size_of::<CoverageHistogramPushConstants>(),
+		self.coverage_kernels.get_or_init(|| {
+			let histogram_resources = [
+				ghi::ShaderResourceDescriptor::single(
+					SOURCE_SLOT,
+					ghi::ResourceKind::CombinedImageSampler,
+					ghi::AccessPolicies::READ,
+				),
+				ghi::ShaderResourceDescriptor::single(
+					OUTPUT_SLOT,
+					ghi::ResourceKind::StorageBuffer,
+					ghi::AccessPolicies::READ | ghi::AccessPolicies::WRITE,
 				)
-				.map_err(GPUMipError::from)
-				.inspect_err(|error| {
-					log::warn!("GPU coverage histogram kernel failed to compile; falling back to CPU. {error}");
-				})
-				.ok()?;
-				let scale = create_besl_compute_kernel(
-					context,
-					"GPU material coverage scale",
-					COVERAGE_SCALE_KERNEL,
-					Extent::square(COVERAGE_WORKGROUP_SIZE),
-					scale_resources,
-					std::mem::size_of::<CoverageScalePushConstants>(),
+				.buffer_stride(std::mem::size_of::<u32>() as u32),
+			];
+			let scale_resources = [
+				ghi::ShaderResourceDescriptor::single(
+					SOURCE_SLOT,
+					ghi::ResourceKind::StorageImage,
+					ghi::AccessPolicies::READ | ghi::AccessPolicies::WRITE,
+				),
+				ghi::ShaderResourceDescriptor::single(
+					OUTPUT_SLOT,
+					ghi::ResourceKind::StorageBuffer,
+					ghi::AccessPolicies::READ,
 				)
-				.map_err(GPUMipError::from)
-				.inspect_err(|error| {
-					log::warn!("GPU coverage scale kernel failed to compile; falling back to CPU. {error}");
-				})
-				.ok()?;
-				Some((histogram, scale))
+				.buffer_stride(std::mem::size_of::<u32>() as u32),
+			];
+			let histogram = create_besl_compute_kernel(
+				context,
+				"GPU material coverage histogram",
+				COVERAGE_HISTOGRAM_KERNEL,
+				Extent::square(COVERAGE_WORKGROUP_SIZE),
+				histogram_resources,
+				std::mem::size_of::<CoverageHistogramPushConstants>(),
+			)
+			.map_err(GPUMipError::from)
+			.inspect_err(|error| {
+				log::warn!("GPU coverage histogram kernel failed to compile; falling back to CPU. {error}");
 			})
-			.clone()
+			.ok()?;
+			let scale = create_besl_compute_kernel(
+				context,
+				"GPU material coverage scale",
+				COVERAGE_SCALE_KERNEL,
+				Extent::square(COVERAGE_WORKGROUP_SIZE),
+				scale_resources,
+				std::mem::size_of::<CoverageScalePushConstants>(),
+			)
+			.map_err(GPUMipError::from)
+			.inspect_err(|error| {
+				log::warn!("GPU coverage scale kernel failed to compile; falling back to CPU. {error}");
+			})
+			.ok()?;
+			Some((histogram, scale))
+		})
 	}
 
 	/// Waits for all in-flight GPU submissions to complete and delivers their results.
@@ -759,34 +785,42 @@ impl GPUMipProcessor {
 		}
 	}
 
-	/// Routes a submitted texture request through either the async BC5/BC7 ring or the synchronous level-readback path.
-	fn process_request(&mut self, request: ProcessRequest) {
+	/// Resolves the optional block-encoder and alpha-coverage kernels required by `request`.
+	fn resolve_request_kernels(
+		&mut self,
+		request: &ProcessRequest,
+	) -> Result<
+		(
+			Option<(BlockEncoding, ComputeKernel)>,
+			Option<(u32, u32)>,
+			Option<(ComputeKernel, ComputeKernel)>,
+		),
+		GPUMipError,
+	> {
 		let block_kernel = match BlockEncoding::of(request.output_format) {
-			Some(encoding) => match self.block_kernel(encoding) {
-				Some(kernel) => Some((encoding, kernel)),
-				None => {
-					let _ = request.reply.send(Err(GPUMipError::UnsupportedRequest));
-					let _ = request.upload_return.send(request.upload);
-					return;
-				}
-			},
+			Some(encoding) => Some((encoding, self.block_kernel(encoding).ok_or(GPUMipError::UnsupportedRequest)?)),
 			None => None,
 		};
-
 		let active_coverage = request.coverage.and_then(|coverage| {
 			let cutoff = ((coverage.cutoff * 255.0).ceil() as u32).min(255);
 			(cutoff > 0 && (request.width > 1 || request.height > 1)).then_some((coverage.channel as u32, cutoff))
 		});
 		let coverage_kernels = match active_coverage {
-			Some(_) => match self.coverage_kernels() {
-				Some(kernels) => Some(kernels),
-				None => {
-					let _ = request.reply.send(Err(GPUMipError::UnsupportedRequest));
-					let _ = request.upload_return.send(request.upload);
-					return;
-				}
-			},
+			Some(_) => Some(self.coverage_kernels().ok_or(GPUMipError::UnsupportedRequest)?),
 			None => None,
+		};
+		Ok((block_kernel, active_coverage, coverage_kernels))
+	}
+
+	/// Routes a submitted texture request through either the async BC5/BC7 ring or the synchronous level-readback path.
+	fn process_request(&mut self, request: ProcessRequest) {
+		let (block_kernel, active_coverage, coverage_kernels) = match self.resolve_request_kernels(&request) {
+			Ok(resolved) => resolved,
+			Err(error) => {
+				let _ = request.reply.send(Err(error));
+				let _ = request.upload_return.send(request.upload);
+				return;
+			}
 		};
 
 		if let Some((encoding, kernel)) = block_kernel {
@@ -983,7 +1017,7 @@ fn record_mip_pipeline(
 			);
 			command.dispatch(ghi::DispatchExtent::new(
 				Extent::rectangle(dest_width, dest_height),
-				Extent::rectangle(8, 8),
+				Extent::square(MIP_WORKGROUP_SIZE),
 			));
 		}
 	}
@@ -1329,71 +1363,80 @@ struct CoverageScalePushConstants {
 	base_texels: u32,
 }
 
-const GPU_MIP_GLSL: &str = r#"#version 460
-#pragma shader_stage(compute)
-#extension GL_EXT_descriptor_heap : require
-#extension GL_EXT_nonuniform_qualifier : require
-#extension GL_EXT_samplerless_texture_functions : require
-layout(local_size_x=8, local_size_y=8, local_size_z=1) in;
-layout(constant_id = 1984) const uint SET0 = 0u;
-layout(descriptor_heap, descriptor_stride = 64) uniform texture2D source_images[];
-layout(descriptor_heap, descriptor_stride = 64, rgba8) uniform writeonly image2D destination_images[];
-layout(push_constant) uniform PushConstants { uvec2 sets[15]; layout(offset = 128) uint source_width; uint source_height; uint destination_width; uint destination_height; uint srgb; } pc;
-vec3 srgb_to_linear(vec3 color) {
-	vec3 low = color / 12.92;
-	vec3 high = pow((color + 0.055) / 1.055, vec3(2.4));
-	return mix(high, low, lessThanEqual(color, vec3(0.04045)));
-}
-vec3 linear_to_srgb(vec3 color) {
-	vec3 low = color * 12.92;
-	vec3 high = 1.055 * pow(color, vec3(1.0 / 2.4)) - 0.055;
-	return mix(high, low, lessThanEqual(color, vec3(0.0031308)));
-}
-void generate_mip() {
-	uvec2 p=gl_GlobalInvocationID.xy; if(any(greaterThanEqual(p,uvec2(pc.destination_width,pc.destination_height)))) return;
-	uvec2 maximum=uvec2(pc.source_width-1u,pc.source_height-1u); uvec2 origin=p*2u; uint base=pc.sets[SET0].x;
-	vec4 a=texelFetch(source_images[base],ivec2(min(origin,maximum)),0); vec4 b=texelFetch(source_images[base],ivec2(min(origin+uvec2(1u,0u),maximum)),0);
-	vec4 c=texelFetch(source_images[base],ivec2(min(origin+uvec2(0u,1u),maximum)),0); vec4 d=texelFetch(source_images[base],ivec2(min(origin+uvec2(1u,1u),maximum)),0);
-	vec4 result=(a+b+c+d)*0.25;
-	if(pc.srgb!=0u) result.rgb=linear_to_srgb((srgb_to_linear(a.rgb)+srgb_to_linear(b.rgb)+srgb_to_linear(c.rgb)+srgb_to_linear(d.rgb))*0.25);
-	imageStore(destination_images[base+1u],ivec2(p),result);
-}
-void main() { generate_mip(); }"#;
+const GPU_MIP_KERNEL: &str = r#"
+source: descriptor<{ type: Texture2D, binding: 0, access: read }>;
+destination: descriptor<{ type: StorageImage<rgba8>, binding: 1, access: write }>;
 
-const GPU_MIP_MSL: &str = r#"#include <metal_stdlib>
-using namespace metal;
-// #pragma shader_stage(compute)
-// besl-threadgroup-size:8,8,1
-struct Resources { texture2d<float,access::sample> source_image [[id(0)]]; sampler source_sampler [[id(1)]]; texture2d<float,access::write> destination_image [[id(2)]]; };
-struct PushConstants { uint source_width; uint source_height; uint destination_width; uint destination_height; uint srgb; };
-float3 srgb_to_linear(float3 color) { return select(pow((color+0.055f)/1.055f,float3(2.4f)),color/12.92f,color<=0.04045f); }
-float3 linear_to_srgb(float3 color) { return select(1.055f*pow(color,float3(1.0f/2.4f))-0.055f,color*12.92f,color<=0.0031308f); }
-kernel void generate_mip(uint3 invocation_id [[thread_position_in_grid]], constant PushConstants& pc [[buffer(15)]], constant Resources& resources [[buffer(16)]]) {
-	uint2 p=invocation_id.xy; if(p.x>=pc.destination_width||p.y>=pc.destination_height) return;
-	uint2 maximum=uint2(pc.source_width-1u,pc.source_height-1u); uint2 origin=p*2u;
-	float4 a=resources.source_image.read(min(origin,maximum)); float4 b=resources.source_image.read(min(origin+uint2(1u,0u),maximum));
-	float4 c=resources.source_image.read(min(origin+uint2(0u,1u),maximum)); float4 d=resources.source_image.read(min(origin+uint2(1u,1u),maximum));
-	float4 result=(a+b+c+d)*0.25f;
-	if(pc.srgb!=0u) result.rgb=linear_to_srgb((srgb_to_linear(a.rgb)+srgb_to_linear(b.rgb)+srgb_to_linear(c.rgb)+srgb_to_linear(d.rgb))*0.25f);
-	resources.destination_image.write(result,p);
-}"#;
+push_constant: push_constant {
+	source_width: u32,
+	source_height: u32,
+	destination_width: u32,
+	destination_height: u32,
+	srgb: u32,
+}
 
-const GPU_MIP_HLSL: &str = r#"cbuffer _BeslSets : register(b1,space0) { uint4 _besl_sets[1]; };
-static Texture2D<float4> source_image = ResourceDescriptorHeap[_besl_sets[0].x];
-static RWTexture2D<float4> destination_image = ResourceDescriptorHeap[_besl_sets[0].x+1u];
-struct PushConstants { uint source_width; uint source_height; uint destination_width; uint destination_height; uint srgb; };
-ConstantBuffer<PushConstants> pc : register(b0,space0);
-float3 srgb_to_linear(float3 color) { float3 low=color/12.92; float3 high=pow((color+0.055)/1.055,2.4); return lerp(high,low,step(color,0.04045)); }
-float3 linear_to_srgb(float3 color) { float3 low=color*12.92; float3 high=1.055*pow(color,1.0/2.4)-0.055; return lerp(high,low,step(color,0.0031308)); }
-[numthreads(8,8,1)] void generate_mip(uint3 invocation_id : SV_DispatchThreadID) {
-	uint2 p=invocation_id.xy; if(p.x>=pc.destination_width||p.y>=pc.destination_height) return;
-	uint2 maximum=uint2(pc.source_width-1u,pc.source_height-1u); uint2 origin=p*2u;
-	float4 a=source_image.Load(int3(min(origin,maximum),0)); float4 b=source_image.Load(int3(min(origin+uint2(1u,0u),maximum),0));
-	float4 c=source_image.Load(int3(min(origin+uint2(0u,1u),maximum),0)); float4 d=source_image.Load(int3(min(origin+uint2(1u,1u),maximum),0));
-	float4 result=(a+b+c+d)*0.25;
-	if(pc.srgb!=0u) result.rgb=linear_to_srgb((srgb_to_linear(a.rgb)+srgb_to_linear(b.rgb)+srgb_to_linear(c.rgb)+srgb_to_linear(d.rgb))*0.25);
-	destination_image[p]=result;
-}"#;
+srgb_to_linear_channel: fn (value: f32) -> f32 {
+	return when value <= 0.04045 {
+		true => { value / 12.92 }
+		false => { pow((value + 0.055) / 1.055, 2.4) }
+	};
+}
+
+linear_to_srgb_channel: fn (value: f32) -> f32 {
+	return when value <= 0.0031308 {
+		true => { value * 12.92 }
+		false => { 1.055 * pow(value, 1.0 / 2.4) - 0.055 }
+	};
+}
+
+srgb_to_linear: fn (color: vec4f) -> vec3f {
+	return vec3f(
+		srgb_to_linear_channel(color.x),
+		srgb_to_linear_channel(color.y),
+		srgb_to_linear_channel(color.z)
+	);
+}
+
+linear_to_srgb: fn (color: vec3f) -> vec3f {
+	return vec3f(
+		linear_to_srgb_channel(color.x),
+		linear_to_srgb_channel(color.y),
+		linear_to_srgb_channel(color.z)
+	);
+}
+
+main: fn (input: StageInput) -> void {
+	let p: vec2u = input.thread_id;
+	when p.x >= push_constant.destination_width || p.y >= push_constant.destination_height {
+		true => {
+			return;
+		}
+		false => {}
+	}
+
+	let max_x: u32 = push_constant.source_width - 1;
+	let max_y: u32 = push_constant.source_height - 1;
+	let x0: u32 = min(p.x * 2, max_x);
+	let x1: u32 = min(p.x * 2 + 1, max_x);
+	let y0: u32 = min(p.y * 2, max_y);
+	let y1: u32 = min(p.y * 2 + 1, max_y);
+
+	let a: vec4f = fetch(source, vec2u(x0, y0));
+	let b: vec4f = fetch(source, vec2u(x1, y0));
+	let c: vec4f = fetch(source, vec2u(x0, y1));
+	let d: vec4f = fetch(source, vec2u(x1, y1));
+
+	let result: vec4f = (a + b + c + d) * 0.25;
+	when push_constant.srgb != 0 {
+		true => {
+			let rgb: vec3f = linear_to_srgb((srgb_to_linear(a) + srgb_to_linear(b) + srgb_to_linear(c) + srgb_to_linear(d)) * 0.25);
+			result = vec4f(rgb.x, rgb.y, rgb.z, result.w);
+		}
+		false => {}
+	}
+	write(destination, p, result);
+}
+"#;
 
 #[cfg(test)]
 mod tests {

@@ -21,15 +21,17 @@ use super::{
 	split::{LaneCells, LaneRanges, RangeSplit, check_lent, take},
 };
 
+static EMPTY_BATCHES: PairBatches = PairBatches::empty();
+
 impl<T> LaneRanges<LaneCells<T>> {
 	/// Returns the batches that the items are split by with [`Self::split_by`].
 	pub fn batches(&self) -> &PairBatches {
-		&self.batches
+		self.batches.as_deref().unwrap_or(&EMPTY_BATCHES)
 	}
 
 	/// Returns the batches, to rebuild them for the items with [`PairBatches::rebuild`] before [`Self::split_by`].
 	pub fn batches_mut(&mut self) -> &mut PairBatches {
-		&mut self.batches
+		self.batches.get_or_insert_with(Default::default)
 	}
 
 	/// Gives each of `lanes` lanes the items that its share of the groups of a batch name, to reach with
@@ -51,9 +53,10 @@ impl<T> LaneRanges<LaneCells<T>> {
 	pub fn share<'a, const W: usize>(&'a self, stage: &Stage<'_, '_>) -> impl Iterator<Item = (Claim<W>, &'a [u32])> + 'a {
 		let lane = stage.lane();
 		check_lent(self.lent_to, lane);
-		let items = self.batches.batch(stage.key() as usize);
+		let batches = self.batches();
+		let items = batches.batch(stage.key() as usize);
 		let groups = shared_range(items.len().div_ceil(W), lane.idx(), lane.lane_count);
-		self.batches.groups(
+		batches.groups(
 			stage.key(),
 			&items[(groups.start * W).min(items.len())..(groups.end * W).min(items.len())],
 			groups.start,
@@ -82,10 +85,11 @@ impl<T> LaneRanges<LaneCells<T>> {
 		};
 		take(&taken.0);
 		// The lane's share is worked out once here, so that each access only checks a claim against it.
-		let items = self.batches.batch(stage.key() as usize);
+		let batches = self.batches();
+		let items = batches.batch(stage.key() as usize);
 		BatchOwned {
 			cells: &self.items,
-			batches: &self.batches,
+			batches,
 			share: Some(LaneShare {
 				batch: stage.key(),
 				items,
@@ -100,7 +104,7 @@ impl<T> LaneRanges<LaneCells<T>> {
 	pub fn batch_mut<const W: usize>(&mut self) -> BatchOwned<'_, T, W> {
 		BatchOwned {
 			cells: &self.items,
-			batches: &self.batches,
+			batches: self.batches.as_deref().unwrap_or(&EMPTY_BATCHES),
 			share: None,
 			taken: None,
 		}

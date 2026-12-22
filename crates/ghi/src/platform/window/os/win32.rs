@@ -53,16 +53,10 @@ use crate::platform::window::{
 mod dialogs;
 mod preferences;
 
-/// The pointer every window procedure reaches the app's [`CallbackState`] through, kept in each window's
-/// `GWLP_USERDATA`.
-///
-/// Windows calls window procedures from inside the pump's own calls, such as `DispatchMessageW`, and from inside the
-/// calls a procedure makes, such as `DefWindowProcW` and `SetWindowPos`, so no `&mut` to the state may be held across
-/// one of them; see [`super::callbacks`].
+/// Shared pointer to [`CallbackState`] stored in `GWLP_USERDATA`; never hold `&mut` across re-entrant Win32 calls (see [`super::callbacks`]).
 type State = super::callbacks::Shared<CallbackState>;
 
-/// The `CallbackState` struct holds what the window procedures and the pump both change, so each has one owner: the
-/// [`App`], which frees it after it destroyed every window.
+/// State shared between window procedures and the pump, owned by [`App`] and freed after all windows are destroyed.
 struct CallbackState {
 	/// Events in arrival order, from every window procedure and the pump.
 	events: VecDeque<Event>,
@@ -70,9 +64,7 @@ struct CallbackState {
 	use_raw_keyboard: bool,
 	/// The process has one cursor, so every window shares the record of which one holds it.
 	cursor_capture: CursorCapture,
-	/// The latest absolute mouse position in pixels, from devices such as remote desktop sessions, virtual machines,
-	/// and tablets, so the next one can report the movement between them. The process has one mouse, so every window
-	/// shares it.
+	/// Process-wide latest absolute mouse position (RDP/VM/tablet) used to compute movement deltas.
 	absolute_mouse: Option<(i32, i32)>,
 	/// Every open window's state, in creation order.
 	windows: Vec<WindowSlot>,
@@ -122,8 +114,7 @@ pub struct App {
 	state: Callbacks<CallbackState>,
 }
 
-/// The `CursorCapture` struct keeps the state of the one cursor that windows created with
-/// [`Features::CAPTURE_CURSOR`] hold, so the pump can engage, follow, and release it.
+/// Manages cursor clipping and hiding for [`Features::CAPTURE_CURSOR`] windows.
 #[derive(Default)]
 struct CursorCapture {
 	/// The window holding the cursor and the one-pixel rectangle, in screen coordinates, the cursor is clipped to.
@@ -133,8 +124,7 @@ struct CursorCapture {
 impl CursorCapture {
 	/// Clips the cursor to `rect` for `window`, hiding it when the hold starts.
 	fn hold(&mut self, window: WindowId, rect: RECT) {
-		// Windows drops a clip when another application sets its own or a secure desktop shows, so it is set again
-		// whenever it differs.
+		// Re-apply if another app or secure desktop dropped our clip rect.
 		let mut clip = RECT::default();
 		if unsafe { GetClipCursor(&mut clip) }.is_err() || clip != rect {
 			let _ = unsafe { ClipCursor(Some(&rect)) };
@@ -157,10 +147,7 @@ impl CursorCapture {
 	}
 }
 
-/// The `WakeEvent` struct owns the auto-reset event a waiting poll also waits on.
-///
-/// It's shared through `Arc` because wakers signal it from any thread and may outlive the [`App`], such as one a HID
-/// monitor keeps; the handle stays valid for as long as any of them can signal it.
+/// Auto-reset wake event shared via `Arc` so cross-thread wakers may safely outlive [`App`].
 struct WakeEvent(HANDLE);
 
 // SAFETY: Event handles are process-wide kernel objects that Win32 lets any thread signal and wait on.
@@ -177,13 +164,7 @@ impl Drop for WakeEvent {
 	}
 }
 
-/// The `AppWaker` struct signals the event a waiting poll waits on.
-///
-/// An event object survives the modal loops Windows runs while moving or resizing a window, where posted
-/// thread messages are dropped.
-///
-/// It shares the event through `Arc` because wakers signal it from any thread and may outlive the [`App`], such as one
-/// a HID monitor keeps; the event handle stays open for as long as any of them can signal it.
+/// Signals the `Arc`-shared wake event so wakes survive Win32 modal move/resize loops (where thread messages drop) and outlive [`App`].
 #[derive(Clone)]
 pub struct AppWaker(Arc<WakeEvent>);
 
@@ -220,8 +201,7 @@ impl App {
 				cbWndExtra: 0,
 				hInstance: hinstance.into(),
 				hIcon: HICON::default(),
-				// Without a class cursor, the cursor keeps whatever shape it had when it entered the window, such as a
-				// resize arrow from the border.
+				// Without a class cursor, entering from the border leaves the resize arrow stuck.
 				hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or(HCURSOR::default()),
 				hbrBackground: HBRUSH::default(),
 				lpszMenuName: PCWSTR::null(),
@@ -346,8 +326,7 @@ impl App {
 
 		let id = window_id(hwnd);
 		let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-		// Creation-time sizing may have run before the procedure could report it, and a repeat of the same size or
-		// display does no harm.
+		// Creation sizing may have fired before the procedure was ready; duplicate size/display events are harmless.
 		let size = client_extent(hwnd).map(|(width, height)| Events::Resize {
 			width: width as u32,
 			height: height as u32,
@@ -379,8 +358,7 @@ impl App {
 		if !open {
 			return;
 		}
-		// `DestroyWindow` sends `WM_DESTROY` and `WM_NCDESTROY` to the procedure, which still finds the slot.
-		// Drop cannot report teardown failures, and Windows may have already destroyed the window during shutdown.
+		// `DestroyWindow` still invokes `WM_DESTROY`/`WM_NCDESTROY` while the slot exists; ignore shutdown teardown errors.
 		unsafe {
 			let _ = DestroyWindow(window_handle(id));
 		}
@@ -473,11 +451,7 @@ impl App {
 		std::iter::from_fn(move || state.with(|state| state.events.pop_front()))
 	}
 
-	/// Reads every queued raw input record in batches, instead of one `WM_INPUT` message and system call per record,
-	/// so a mouse reporting thousands of times per second does not flood the message queue.
-	///
-	/// Raw input goes to the focused window, so its records become that window's events. Records the drain misses
-	/// still arrive as `WM_INPUT` messages.
+	/// Batches queued raw input for the focused window to avoid per-packet `WM_INPUT` flood (missed records still arrive via `WM_INPUT`).
 	fn drain_raw_input(&mut self) {
 		let window = focused_window();
 		let state = self.state.pointer();
@@ -506,11 +480,7 @@ impl App {
 		}
 	}
 
-	/// Holds the cursor for the focused capturing window, follows that window's center, and releases the cursor when
-	/// no capturing window has focus.
-	///
-	/// A hold waits until no mouse button is down, so the click that focuses a window ends before the cursor
-	/// disappears.
+	/// Holds/tracks cursor capture for the focused capturing window once mouse buttons are released (so focus clicks complete).
 	fn update_cursor_capture(&mut self) {
 		let focused = focused_window();
 		let pressed = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
@@ -541,11 +511,7 @@ impl App {
 		AppWaker(Arc::clone(&self.wake_event))
 	}
 
-	/// Refuses the clipboard, which this platform doesn't have yet; see [`crate::platform::window::App::set_clipboard_text`].
-	/// Puts `text` on the clipboard as Unicode text; see [`crate::platform::window::App::set_clipboard_text`].
-	///
-	/// Windows takes clipboard text as a movable global allocation of NUL-terminated UTF-16, which the clipboard owns
-	/// once `SetClipboardData` accepts it. The clipboard needs an owner window, so this uses one of the app's windows.
+	/// Writes NUL-terminated UTF-16 `text` to the clipboard using an app window as owner; see [`crate::platform::window::App::set_clipboard_text`].
 	pub(crate) fn set_clipboard_text(&mut self, text: &str) -> Result<(), String> {
 		use windows::Win32::{
 			Foundation::{GlobalFree, HANDLE},
@@ -598,8 +564,7 @@ impl App {
 		})
 	}
 
-	/// Sets whether `window` holds the cursor while it has focus; see [`crate::platform::window::App::set_cursor_capture`].
-	/// The pump clips the cursor for a capturing window that has focus.
+	/// Toggles cursor capture for `window` while focused; see [`crate::platform::window::App::set_cursor_capture`].
 	pub(crate) fn set_cursor_capture(&mut self, window: WindowId, captures: bool) {
 		self.state.with(|state| {
 			let Some(slot) = state.slot(window) else {
@@ -612,12 +577,10 @@ impl App {
 		});
 	}
 
-	/// Drops `update`: this platform has no accessibility adapter yet; see
-	/// [`crate::platform::window::App::update_accessibility`].
+	/// No-op until Win32 accessibility is implemented; see [`crate::platform::window::App::update_accessibility`].
 	pub(crate) fn update_accessibility(&mut self, _window: WindowId, _update: accesskit::TreeUpdate) {}
 
-	/// Records the cursor `window` shows over its client area, and shows it at once when the cursor is there; see
-	/// [`crate::platform::window::App::set_pointer`]. `WM_SETCURSOR` shows it again on every move over the window.
+	/// Sets `window`'s client cursor (applied immediately if hovered, and on every `WM_SETCURSOR`); see [`crate::platform::window::App::set_pointer`].
 	pub(crate) fn set_pointer(&mut self, window: WindowId, pointer: Pointer) {
 		let cursor = system_cursor(pointer);
 		let open = self.state.with(|state| {
@@ -659,8 +622,7 @@ impl Drop for App {
 		while let Some(window) = self.state.with(|state| state.windows.iter().rev().find_map(|slot| slot.id)) {
 			self.destroy_window(window);
 		}
-		// Drop cannot report teardown failures, and the class stays registered if a window outlived the app. The
-		// callback state is freed after this, once no window procedure can reach it.
+		// Ignore unregister failures in Drop; callback state frees after this once no window procedure can reach it.
 		unsafe {
 			let _ = UnregisterClassW(&self.class_name, Some(self.hinstance));
 		}
@@ -702,10 +664,7 @@ fn window_handle(id: WindowId) -> HWND {
 	HWND(id.0.get() as usize as *mut std::ffi::c_void)
 }
 
-/// Returns this thread's window with keyboard focus, which receives raw input, unless it's minimized.
-///
-/// Focus can rest on a window this module didn't create, such as one of another thread that shares this thread's input
-/// state while a dialog it owns is open; the callers only act on windows they find among their own.
+/// Returns this thread's focused non-minimized window (may belong to a foreign dialog thread; callers filter to own slots).
 fn focused_window() -> Option<WindowId> {
 	let hwnd = unsafe { GetFocus() };
 	if hwnd.is_invalid() || unsafe { IsIconic(hwnd) }.as_bool() {
@@ -743,12 +702,7 @@ const RAW_BUTTONS: [(u32, MouseKeys, bool); 6] = [
 	(RI_MOUSE_MIDDLE_BUTTON_UP, MouseKeys::Middle, false),
 ];
 
-/// Queues the events one raw input record carries for `window`, an open window: the [`PointingDevice::Mouse`]
-/// movement, buttons, and wheel, or a key.
-///
-/// Mouse records report movement in mouse counts. Devices that report absolute positions, such as remote desktop
-/// sessions, virtual machines, and tablets, report the pixels between consecutive positions instead. Returns whether
-/// the record was keyboard or mouse input.
+/// Queues [`PointingDevice::Mouse`] (relative counts, or pixel deltas for absolute RDP/VM/tablet devices) or key events; returns whether handled.
 fn translate_raw_input(record: &RAWINPUT, state: &mut CallbackState, window: WindowId) -> bool {
 	let seat = Seat::stub();
 	if record.header.dwType == RIM_TYPEMOUSE.0 {
@@ -853,12 +807,10 @@ fn hold(held: &mut [u64; 4], key: u16, pressed: bool) -> bool {
 	pressed && was
 }
 
-/// The wheel setting that scrolls a page a notch instead of lines: WinUser.h's `WHEEL_PAGESCROLL`, which the
-/// `windows` crate doesn't define.
+/// WinUser.h `WHEEL_PAGESCROLL` sentinel (missing from `windows` crate) for page-at-a-time scrolling.
 const WHEEL_PAGESCROLL: u32 = u32::MAX;
 
-/// Returns the points a wheel turn of `delta`, in `WHEEL_DELTA` units, scrolls at the system's lines a notch, as Chromium
-/// reads them. A page-at-a-time setting, which no point distance expresses, scrolls the default lines instead.
+/// Converts `WHEEL_DELTA` notches to scroll points using system lines-per-notch (falling back to default for page-scroll).
 fn wheel_points(delta: i16) -> f32 {
 	let mut lines = 0u32;
 	// SAFETY: `lines` outlives the call, and SPI_GETWHEELSCROLLLINES writes one `u32` through the pointer.
@@ -908,8 +860,7 @@ fn normalize_client_position(hwnd: HWND, x: f32, y: f32) -> Option<(f32, f32)> {
 	Some((x / width * 2.0 - 1.0, 1.0 - y / height * 2.0))
 }
 
-/// Returns the system cursor that stands for `pointer`. Windows has no hand that grabs, so `Grab` shows the pointing
-/// hand and `Grabbing` the four-headed move arrow.
+/// Maps `pointer` to a Win32 system cursor (uses hand/move-arrow fallbacks for `Grab`/`Grabbing`).
 fn system_cursor(pointer: Pointer) -> HCURSOR {
 	let id = match pointer {
 		Pointer::Default => IDC_ARROW,
@@ -952,8 +903,7 @@ enum Reply {
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
 	unsafe {
-		// `create_window` passes the callback state as the creation parameter, so the messages creation sends after
-		// this one already find it.
+		// Store `create_window`'s callback state in `GWLP_USERDATA` so subsequent creation messages find it.
 		if msg == WM_NCCREATE {
 			let create = &*(lparam.0 as *const CREATESTRUCTW);
 			SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
@@ -962,8 +912,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 				state.with(|state| state.adopt(window_id(hwnd), monitor));
 			}
 		}
-		// SAFETY: Only `WM_NCCREATE` above sets the pointer, to the state of the app that created the window, which
-		// destroys the window before it frees the state.
+		// SAFETY: `GWLP_USERDATA` is only set in `WM_NCCREATE` to the owning app's state, which outlives the window.
 		let Some(state) = State::from_raw(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut std::ffi::c_void) else {
 			return DefWindowProcW(hwnd, msg, wparam, lparam);
 		};
@@ -974,8 +923,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 		}
 
 		let id = window_id(hwnd);
-		// The borrow covers only the translation, which sends no message. The calls below may send messages that
-		// re-enter this procedure, so they run after it ends.
+		// Release the state borrow before running Win32 calls that may re-enter `wnd_proc`.
 		let reply = state.with(|state| translate(state, id, hwnd, msg, wparam, lparam));
 		match reply {
 			Reply::Default => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1014,13 +962,11 @@ fn translate(state: &mut CallbackState, id: WindowId, hwnd: HWND, msg: u32, wpar
 	let Some(slot) = state.slot(id) else {
 		return Reply::Default;
 	};
-	// Windows asks which cursor to show on every move. Over the client area it is the window's own; over the border
-	// the default procedure shows the resize arrows.
+	// Use the window's cursor over the client area; let `DefWindowProcW` draw border resize arrows.
 	if msg == WM_SETCURSOR && (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
 		return Reply::SetCursor(slot.pointer);
 	}
-	// The window reached a display of another DPI. Windows suggests the frame that keeps its physical size there,
-	// which a per-monitor aware window must take itself; the resize then reports the new scale.
+	// Per-monitor DPI-aware windows must adopt Windows' suggested rect themselves so physical size stays constant.
 	if msg == WM_DPICHANGED {
 		// SAFETY: `WM_DPICHANGED` carries a pointer to the suggested frame in `lparam`.
 		return Reply::MoveTo(unsafe { *(lparam.0 as *const RECT) });
@@ -1035,9 +981,7 @@ fn translate(state: &mut CallbackState, id: WindowId, hwnd: HWND, msg: u32, wpar
 	}
 }
 
-/// Translates one window message to the open window `id` into an event for [`translate`].
-///
-/// Returns `None` to leave the message to `DefWindowProcW`, and `Some(None)` to consume it without an event.
+/// Translates a window message into an event (`None` => `DefWindowProcW`, `Some(None)` => consumed silently).
 fn handle_event(
 	hwnd: HWND,
 	msg: u32,
@@ -1061,9 +1005,7 @@ fn handle_event(
 				_ => MouseKeys::Right,
 			},
 		},
-		// A held cursor stays at the window's center, so its position means nothing.
-		// The cursor can't move from that pixel, so it reports no movement either, and the next movement starts from
-		// where the hold leaves it.
+		// Held cursor stays pinned at center, so suppress position/motion and reset delta baseline.
 		WM_MOUSEMOVE if captured => {
 			state.slot(id)?.cursor_position = None;
 			return Some(None);
@@ -1112,8 +1054,7 @@ fn handle_event(
 			let raw_input = unsafe { &*(raw_input.as_ptr() as *const RAWINPUT) };
 			return translate_raw_input(raw_input, state, id).then_some(None);
 		}
-		// The high word holds the wheel's signed turn in `WHEEL_DELTA` notches; positive turns away from the user, or
-		// to the right.
+		// High word is signed `WHEEL_DELTA` notches (positive away from user / right).
 		WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
 			let points = wheel_points(((wparam.0 >> 16) & 0xFFFF) as i16);
 			if msg == WM_MOUSEWHEEL {
@@ -1130,8 +1071,7 @@ fn handle_event(
 			repeat: msg == WM_KEYDOWN && lparam.0 & (1 << 30) != 0,
 			key: wparam_to_key(wparam)?,
 		},
-		// Text arrives as UTF-16 code units. A character outside the Basic Multilingual Plane takes two messages, the
-		// high surrogate first.
+		// UTF-16 code units; non-BMP characters arrive across two messages (high surrogate first).
 		WM_CHAR => {
 			let unit = wparam.0 as u16;
 			let slot = state.slot(id)?;
@@ -1145,8 +1085,7 @@ fn handle_event(
 			};
 			match character {
 				Some(Ok(character)) if !character.is_control() => Events::Character { seat, character },
-				// Keys such as Backspace and Enter also type control characters; they arrive as `Events::Key`. An
-				// unpaired surrogate carries no text.
+				// Skip control chars (handled as `Events::Key`) and unpaired surrogates.
 				_ => return Some(None),
 			}
 		}

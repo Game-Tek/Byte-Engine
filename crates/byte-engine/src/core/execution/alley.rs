@@ -1470,33 +1470,19 @@ impl Alley {
 	}
 
 	/// Runs every lane with an exclusive balanced partition of `values`; `&mut self` prevents nested collective deadlocks.
-	#[allow(unsafe_code, reason = "Each lane borrows its own balanced range of the values.")]
 	pub fn execute_shared_mut<T, F>(&mut self, values: &mut [T], f: F)
 	where
 		T: Send,
 		F: for<'dispatch, 'values> Fn(&mut SharedLane<'dispatch, 'values, T>) + Sync,
 	{
 		let lane_count = self.parallelism();
-		let len = values.len();
-		let parts = LaneParts(values.as_mut_ptr());
 		// Run all lanes even with empty partitions so every lane participates in collectives.
-		let executed = self.dispatch(
-			lane_count,
-			true,
-			|lane| {
-				// SAFETY: Balanced ranges are disjoint and in-bounds for the duration of this blocking dispatch.
-				let partition = unsafe { parts.slice(shared_range(len, lane.idx(), lane_count)) };
-				f(&mut SharedLane::new(lane, partition));
-			},
-			|| (),
-		);
-		if let Err(panic) = executed {
-			resume_unwind(panic);
-		}
+		self.dispatch_slices(values, lane_count, |lane, partition| {
+			f(&mut SharedLane::new(lane, partition));
+		});
 	}
 
 	/// Splits `items` across `min(lanes, items.len(), parallelism)` lanes (calling thread = lane 0) with exclusive mutable slices.
-	#[allow(unsafe_code, reason = "Each lane borrows its own balanced range of the items.")]
 	pub fn for_each_mut<T, F>(&mut self, items: &mut [T], lanes: usize, f: F)
 	where
 		T: Send,
@@ -1504,6 +1490,16 @@ impl Alley {
 	{
 		// Lanes without items have no work, so only as many lanes run as there are items.
 		let lane_count = self.parallelism().min(items.len()).min(lanes);
+		self.dispatch_slices(items, lane_count, f);
+	}
+
+	/// Runs `lane_count` lanes (calling thread = lane 0), each with its exclusive balanced slice of `items`, resuming any panic.
+	#[allow(unsafe_code, reason = "Each lane borrows its own balanced range of the items.")]
+	fn dispatch_slices<T, F>(&mut self, items: &mut [T], lane_count: usize, f: F)
+	where
+		T: Send,
+		F: for<'dispatch> Fn(&mut ConcreteLane<'dispatch>, &mut [T]) + Sync,
+	{
 		let len = items.len();
 		let parts = LaneParts(items.as_mut_ptr());
 		let executed = self.dispatch(
@@ -1511,8 +1507,8 @@ impl Alley {
 			true,
 			|lane| {
 				// SAFETY: Balanced ranges are disjoint and in-bounds for the duration of this blocking dispatch.
-				let chunk = unsafe { parts.slice(shared_range(len, lane.idx(), lane_count)) };
-				f(lane, chunk);
+				let slice = unsafe { parts.slice(shared_range(len, lane.idx(), lane_count)) };
+				f(lane, slice);
 			},
 			|| (),
 		);

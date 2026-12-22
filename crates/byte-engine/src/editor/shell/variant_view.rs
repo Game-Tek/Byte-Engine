@@ -98,13 +98,15 @@ async fn parameter_row(ctx: &mut EvaluationContext<Shell>, index: usize, width: 
 		// A texture is picked from the palette, by name, rather than typed.
 		if clicked && kind == Kind::Texture {
 			let scope = crate::editor::views::palette::Scope::Textures(name.clone());
-			ctx.with(move |shell: &mut Shell| shell.ask_palette = Some(scope)).await;
+			ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::OpenPalette(scope)))
+				.await;
 		} else if clicked {
 			value.update_text(|t| t.content("")).await;
 			// Text that doesn't read as the parameter's kind changes nothing.
 			if let Some(typed) = field.type_text("", typing).await.as_deref().and_then(|typed| kind.parse(typed)) {
 				let name = name.clone();
-				ctx.with(move |shell: &mut Shell| shell.variant_edit = Some((name, typed))).await;
+				ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::EditVariant(name, typed)))
+					.await;
 			}
 			shown = None;
 		}

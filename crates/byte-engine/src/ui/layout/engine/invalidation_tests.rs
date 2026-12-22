@@ -122,12 +122,12 @@ fn assert_edits_match_fresh<C: Copy + 'static>(
 	retained.evaluate(size, &arena);
 	for state in edits {
 		*retained.ctx_mut() = state;
-		let generation = retained.moved_generation;
+		let generation = retained.layout.moved_generation;
 		let (actual, mut fresh) = (retained.evaluate(size, &arena), build(state));
 		assert_same_snapshot(&actual, &fresh.evaluate(size, &arena), grid_step);
 		drop(actual);
 		if let Some(message) = no_relayout {
-			assert_eq!(retained.moved_generation, generation, "{message}");
+			assert_eq!(retained.layout.moved_generation, generation, "{message}");
 		}
 		assert_same_render(retained.render(), fresh.render());
 	}

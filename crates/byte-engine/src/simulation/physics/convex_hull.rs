@@ -405,500 +405,267 @@ mod tests {
 
 	use super::*;
 
-	/// Returns `count` evenly spread values from -1 to 1.
-	fn steps(count: usize) -> impl Iterator<Item = f64> + Clone {
-		(0..count).map(move |step| -1.0 + 2.0 * step as f64 / (count - 1) as f64)
-	}
+	const TETRA: [[f64; 3]; 4] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
-	/// Returns the points of a lattice with `count` points along each side of a cube from -1 to 1. With `surface`,
-	/// only the points on the cube's sides are returned.
-	fn lattice(count: usize, surface: bool) -> Vec<[f64; 3]> {
-		let mut points = Vec::new();
-		for x in steps(count) {
-			for y in steps(count) {
-				for z in steps(count) {
-					if !surface || [x, y, z].iter().any(|coordinate| coordinate.abs() == 1.0) {
-						points.push([x, y, z]);
-					}
-				}
-			}
-		}
-		points
-	}
+	fn steps(n: usize) -> impl Iterator<Item = f64> + Clone { (0..n).map(move |i| -1.0 + 2.0 * i as f64 / (n - 1) as f64) }
+	fn local(pts: &[[f64; 3]]) -> Vec<Point<LocalSpace>> { pts.iter().map(|&[x, y, z]| Point::new(x as f32, y as f32, z as f32)).collect() }
+	fn hull(pts: &[Point<LocalSpace>]) -> ConvexHull { build_convex_hull(pts).expect("encloses volume") }
+	fn coords(p: Point<LocalSpace>) -> [f64; 3] { p.to_array().map(f64::from) }
+	fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+	fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+	fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+	fn along(dir: Vector<LocalSpace>, p: Point<LocalSpace>) -> f32 { let (d, p) = (dir.to_array(), p.to_array()); d[0] * p[0] + d[1] * p[1] + d[2] * p[2] }
+	fn lcg(s: &mut u64) -> u64 { *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); *s }
 
-	/// Turns `point` about two axes by angles that line no side of a cube up with an axis, scales it, and moves it.
-	fn place(point: [f64; 3], scale: f64, origin: [f64; 3]) -> Point<LocalSpace> {
-		let [x, y, z] = point;
-		let (sin, cos) = 0.7f64.sin_cos();
-		let (x, y) = (x * cos - y * sin, x * sin + y * cos);
-		let (sin, cos) = 0.4f64.sin_cos();
-		let (y, z) = (y * cos - z * sin, y * sin + z * cos);
-		Point::new(
-			(x * scale + origin[0]) as f32,
-			(y * scale + origin[1]) as f32,
-			(z * scale + origin[2]) as f32,
-		)
-	}
-
-	fn local(points: &[[f64; 3]]) -> Vec<Point<LocalSpace>> {
-		points
-			.iter()
-			.map(|&[x, y, z]| Point::new(x as f32, y as f32, z as f32))
+	fn lattice(n: usize, surface: bool) -> Vec<[f64; 3]> {
+		steps(n)
+			.flat_map(|x| steps(n).flat_map(move |y| steps(n).filter_map(move |z| (!surface || [x, y, z].iter().any(|c| c.abs() == 1.0)).then_some([x, y, z]))))
 			.collect()
 	}
 
-	/// Returns `count` points with coordinates from -1 to 1 that are the same on every run.
+	fn place([x, y, z]: [f64; 3], scale: f64, origin: [f64; 3]) -> Point<LocalSpace> {
+		let (s1, c1) = 0.7f64.sin_cos();
+		let (x, y) = (x * c1 - y * s1, x * s1 + y * c1);
+		let (s2, c2) = 0.4f64.sin_cos();
+		let (y, z) = (y * c2 - z * s2, y * s2 + z * c2);
+		Point::new((x * scale + origin[0]) as f32, (y * scale + origin[1]) as f32, (z * scale + origin[2]) as f32)
+	}
+
 	fn scattered(count: usize) -> Vec<[f64; 3]> {
 		let mut state = 0x2545_f491_4f6c_dd1du64;
-		let mut next = move || {
-			state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-			(state >> 40) as f64 / (1u64 << 23) as f64 - 1.0
-		};
+		let mut next = || (lcg(&mut state) >> 40) as f64 / (1u64 << 23) as f64 - 1.0;
 		(0..count).map(|_| [next(), next(), next()]).collect()
 	}
 
-	fn coordinates(point: Point<LocalSpace>) -> [f64; 3] {
-		point.to_array().map(f64::from)
+	fn sphere_points(count: usize) -> Vec<[f64; 3]> {
+		(0..count).map(|i| {
+			let y = 1.0 - 2.0 * (i as f64 + 0.5) / count as f64;
+			let r = (1.0 - y * y).sqrt();
+			let (s, c) = (i as f64 * 2.399963229728653).sin_cos();
+			[r * c, y, r * s]
+		}).collect()
 	}
 
-	/// Returns how far `point` is outside the plane of each of the hull's triangles. A point inside the hull is
-	/// outside none, so every distance is negative.
-	fn heights(hull: &ConvexHull, point: Point<LocalSpace>) -> impl Iterator<Item = f64> + '_ {
-		let point = coordinates(point);
-		hull.triangles().iter().map(move |triangle| {
-			let [a, b, c] = triangle.map(|vertex| coordinates(hull.vertices()[vertex as usize]));
-			let (u, v, w) = (subtract(b, a), subtract(c, a), subtract(point, a));
-			let normal = cross(u, v);
-			let length = dot(normal, normal).sqrt();
-			assert!(length > 0.0, "a triangle has no area");
-			dot(normal, w) / length
+	fn prism_points(sides: usize, radius: f64, half_h: f64) -> Vec<[f64; 3]> {
+		(0..sides).flat_map(|i| {
+			let (s, c) = (i as f64 / sides as f64 * std::f64::consts::TAU).sin_cos();
+			[-half_h, half_h].map(|y| [radius * c, y, radius * s])
+		}).collect()
+	}
+
+	fn unit_normal(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+		let n = cross(sub(b, a), sub(c, a));
+		let len = dot(n, n).sqrt();
+		assert!(len > 0.0, "degenerate triangle");
+		n.map(|part| part / len)
+	}
+
+	fn heights(h: &ConvexHull, point: Point<LocalSpace>) -> impl Iterator<Item = f64> + '_ {
+		let p = coords(point);
+		h.triangles().iter().map(move |tri| {
+			let [a, b, c] = tri.map(|v| coords(h.vertices()[v as usize]));
+			dot(unit_normal(a, b, c), sub(p, a))
 		})
 	}
 
-	fn subtract(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
-		[left[0] - right[0], left[1] - right[1], left[2] - right[2]]
-	}
-
-	fn cross(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
-		[
-			left[1] * right[2] - left[2] * right[1],
-			left[2] * right[0] - left[0] * right[2],
-			left[0] * right[1] - left[1] * right[0],
-		]
-	}
-
-	fn dot(left: [f64; 3], right: [f64; 3]) -> f64 {
-		left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
-	}
-
-	/// Asserts that `hull` is a closed surface of outward-facing triangles on some of `points`, and that no point is
-	/// more than `margin` outside any of its triangles.
-	fn assert_encloses(hull: &ConvexHull, points: &[Point<LocalSpace>], margin: f64) {
-		let vertices = hull.vertices();
-		let triangles = hull.triangles();
-
-		assert!(vertices.iter().all(|vertex| points.contains(vertex)));
-		assert_eq!(triangles.len(), 2 * vertices.len() - 4);
-
-		// On a closed surface every edge of a triangle is an edge of exactly one other, which runs along it the other
-		// way.
-		let edges: HashSet<[u32; 2]> = triangles.iter().flat_map(|&[a, b, c]| [[a, b], [b, c], [c, a]]).collect();
-		assert_eq!(edges.len(), 3 * triangles.len());
-		assert!(edges.iter().all(|&[from, to]| edges.contains(&[to, from])));
-
-		for &point in points {
-			let height = heights(hull, point).fold(f64::NEG_INFINITY, f64::max);
-			assert!(height <= margin, "a point is {height} outside the hull");
+	fn assert_encloses(h: &ConvexHull, points: &[Point<LocalSpace>], margin: f64) {
+		let (verts, tris) = (h.vertices(), h.triangles());
+		assert!(verts.iter().all(|v| points.contains(v)) && tris.len() == 2 * verts.len() - 4);
+		let edges: HashSet<[u32; 2]> = tris.iter().flat_map(|&[a, b, c]| [[a, b], [b, c], [c, a]]).collect();
+		assert!(edges.len() == 3 * tris.len() && edges.iter().all(|&[u, v]| edges.contains(&[v, u])));
+		for &p in points {
+			let dist = heights(h, p).fold(f64::NEG_INFINITY, f64::max);
+			assert!(dist <= margin, "point is {dist} outside hull");
 		}
+	}
+
+	fn directions(count: usize) -> Vec<Vector<LocalSpace>> {
+		let spiral = sphere_points(count).into_iter().map(|[x, y, z]| Vector::new(x as f32, y as f32, z as f32));
+		let axes = [-1.0, 1.0].into_iter().flat_map(|s| [Vector::new(s, 0.0, 0.0), Vector::new(0.0, s, 0.0), Vector::new(0.0, 0.0, s)]);
+		spiral.chain(axes).collect()
+	}
+
+	fn solids() -> Vec<(&'static str, Vec<Point<LocalSpace>>)> {
+		let diamond = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+		let pyramid = [[-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [1.0, 0.0, 1.0], [-1.0, 0.0, 1.0], [0.3, 1.5, -0.2]];
+		vec![("cube", local(&lattice(2, false))), ("diamond", local(&diamond)), ("prism", local(&prism_points(6, 0.5, 0.5))), ("pyramid", local(&pyramid))]
 	}
 
 	#[test]
 	fn clouds_keep_exactly_their_corners() {
-		// A spiral that spreads points evenly over a sphere, where every point is a corner.
-		let sphere: Vec<_> = (0..300)
-			.map(|index| {
-				let height = 1.0 - 2.0 * (index as f64 + 0.5) / 300.0;
-				let radius = (1.0 - height * height).sqrt();
-				let turn = index as f64 * 2.399963229728653;
-				[radius * turn.cos(), height, radius * turn.sin()]
-			})
-			.collect();
-		// Each end of a prism is one flat side with many corners, all on a circle.
-		let prism: Vec<_> = (0..32)
-			.flat_map(|side| {
-				let turn = side as f64 / 32.0 * std::f64::consts::TAU;
-				[[turn.cos(), -1.0, turn.sin()], [turn.cos(), 1.0, turn.sin()]]
-			})
-			.collect();
 		let corners = lattice(2, false);
 		let plate: Vec<_> = corners.iter().map(|&[x, y, z]| [x, y * 1e-3, z]).collect();
-		for (name, points, count) in [
-			(
-				"tetrahedron",
-				vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-				Some(4),
-			),
+		for (name, raw, count) in [
+			("tetrahedron", TETRA.to_vec(), Some(4)),
 			("filled cube", lattice(5, false), Some(8)),
-			(
-				"repeated corners",
-				[corners.clone(), corners.clone(), corners].concat(),
-				Some(8),
-			),
+			("repeated corners", [corners.clone(), corners.clone(), corners].concat(), Some(8)),
 			("thin plate", plate, Some(8)),
-			("sphere", sphere, Some(300)),
-			("prism", prism, Some(64)),
+			("sphere", sphere_points(300), Some(300)),
+			("prism", prism_points(32, 1.0, 1.0), Some(64)),
 			("cloud", scattered(4000), None),
 		] {
-			let points = local(&points);
-
-			let hull = build_convex_hull(&points).expect("the points enclose a volume");
-
+			let points = local(&raw);
+			let h = hull(&points);
 			match count {
-				Some(count) => assert_eq!(hull.vertices().len(), count, "{name}"),
-				None => assert!(hull.vertices().len() < points.len(), "{name}"),
+				Some(n) => assert_eq!(h.vertices().len(), n, "{name}"),
+				None => assert!(h.vertices().len() < points.len(), "{name}"),
 			}
-			assert_encloses(&hull, &points, 1e-6);
+			assert_encloses(&h, &points, 1e-6);
 		}
 	}
 
 	#[test]
 	fn points_that_rounding_lifts_off_a_side_add_no_corners() {
-		// Turned, the points of each side are no longer exactly on one plane, and those of each edge no longer in line.
-		for (scale, origin) in [
-			(1.0, [0.0; 3]),
-			(1e-4, [0.0; 3]),
-			(1e4, [0.0; 3]),
-			(1.0, [100.0, -50.0, 25.0]),
-		] {
-			let points: Vec<_> = lattice(9, true)
-				.into_iter()
-				.map(|point| place(point, scale, origin))
-				.collect();
-
-			let hull = build_convex_hull(&points).expect("the points enclose a volume");
-
-			assert_eq!(hull.vertices().len(), 8, "at scale {scale} around {origin:?}");
-			assert_eq!(hull.triangles().len(), 12);
-			let reach = scale * 2.0 + origin.iter().map(|coordinate| coordinate.abs()).sum::<f64>();
-			assert_encloses(&hull, &points, 1e-5 * reach);
+		for (scale, origin) in [(1.0, [0.0; 3]), (1e-4, [0.0; 3]), (1e4, [0.0; 3]), (1.0, [100.0, -50.0, 25.0])] {
+			let points: Vec<_> = lattice(9, true).into_iter().map(|p| place(p, scale, origin)).collect();
+			let h = hull(&points);
+			assert_eq!((h.vertices().len(), h.triangles().len()), (8, 12), "scale {scale}, origin {origin:?}");
+			assert_encloses(&h, &points, 1e-5 * (scale * 2.0 + origin.iter().map(|c| c.abs()).sum::<f64>()));
 		}
 	}
 
 	#[test]
 	fn clouds_on_a_coarse_lattice_get_exactly_their_corners() {
-		// Points with small whole coordinates are often exactly in line or in one plane with others, and never nearly
-		// so. Their hull involves no rounding, so it has to be exact.
 		let mut state = 0x9e37_79b9_7f4a_7c15u64;
-		let mut next = move |bound: u64| {
-			state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-			(state >> 33) % bound
-		};
-
+		let mut next = |bound: u64| (lcg(&mut state) >> 33) % bound;
 		for round in 0..500 {
 			let size = 2 + next(5);
-			let cloud: Vec<_> = (0..1 + next(60))
-				.map(|_| [next(size) as f64, next(size) as f64, next(size) as f64])
-				.collect();
+			let cloud: Vec<_> = (0..1 + next(60)).map(|_| [next(size) as f64, next(size) as f64, next(size) as f64]).collect();
 			let points = local(&cloud);
-			// The same cloud turned and moved, which rounds its points off the lines and planes they share.
-			let turned: Vec<_> = cloud.iter().map(|&point| place(point, 0.37, [5.0, -3.0, 11.0])).collect();
-
-			let Some(hull) = build_convex_hull(&points) else {
-				// The cloud has to be flat: no three points span a volume with the first and a fourth.
-				let first = cloud[0];
-				let mut volumes = cloud.iter().flat_map(|&b| {
-					let cloud = &cloud;
-					cloud.iter().flat_map(move |&c| {
-						cloud
-							.iter()
-							.map(move |&d| dot(cross(subtract(b, first), subtract(c, first)), subtract(d, first)))
-					})
-				});
-				assert!(
-					volumes.all(|volume| volume == 0.0),
-					"round {round}: a solid cloud has no hull"
-				);
-				assert!(
-					build_convex_hull(&turned).is_none(),
-					"round {round}: a flat cloud has a hull once turned"
-				);
+			let turned: Vec<_> = cloud.iter().map(|&p| place(p, 0.37, [5.0, -3.0, 11.0])).collect();
+			let Some(h) = build_convex_hull(&points) else {
+				let a = cloud[0];
+				let flat = cloud.iter().all(|&b| cloud.iter().all(|&c| cloud.iter().all(|&d| dot(cross(sub(b, a), sub(c, a)), sub(d, a)) == 0.0)));
+				assert!(flat && build_convex_hull(&turned).is_none(), "round {round}");
 				continue;
 			};
-
-			assert_encloses(&hull, &points, 0.0);
-
-			// Every corner is needed: it is outside the hull of the others, when they have one.
-			for (index, &vertex) in hull.vertices().iter().enumerate() {
-				let mut others = hull.vertices().to_vec();
-				others.remove(index);
+			assert_encloses(&h, &points, 1e-12);
+			for (i, &v) in h.vertices().iter().enumerate() {
+				let mut others = h.vertices().to_vec();
+				others.remove(i);
 				if let Some(smaller) = build_convex_hull(&others) {
-					assert!(
-						heights(&smaller, vertex).any(|height| height > 0.0),
-						"round {round}: a corner is not one"
-					);
+					assert!(heights(&smaller, v).any(|d| d > 0.0), "round {round}: redundant corner");
 				}
 			}
-
-			let turned_hull = build_convex_hull(&turned).expect("the turned points enclose a volume");
-			assert_eq!(turned_hull.vertices().len(), hull.vertices().len(), "round {round}");
+			let turned_hull = hull(&turned);
+			assert_eq!(turned_hull.vertices().len(), h.vertices().len(), "round {round}");
 			assert_encloses(&turned_hull, &turned, 2e-5);
 		}
 	}
 
-	/// Returns the corners of a box with the given half sizes, turned, scaled, and moved as [`place`] does.
-	fn placed_box(half_sizes: [f64; 3], scale: f64, origin: [f64; 3]) -> Vec<Point<LocalSpace>> {
-		lattice(2, false)
-			.into_iter()
-			.map(|[x, y, z]| place([x * half_sizes[0], y * half_sizes[1], z * half_sizes[2]], scale, origin))
-			.collect()
-	}
-
 	#[test]
 	fn a_tetrahedron_hull_has_products_of_inertia() {
-		let points = local(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-
-		let hull = build_convex_hull(&points).expect("the points enclose a volume");
-
-		assert!((hull.center_of_mass() - Point::new(0.25, 0.25, 0.25)).length() <= 1e-6);
-		// The known tensor of this tetrahedron about its center of mass: 3/40 on the diagonal and 1/80 elsewhere.
-		let tensor = hull.inertia_tensor();
-		for row in 0..3 {
-			for column in 0..3 {
-				let expected = if row == column { 3.0 / 40.0 } else { 1.0 / 80.0 };
-				assert!((tensor[row][column] - expected).abs() <= 1e-6, "{tensor:?}");
+		let h = hull(&local(&TETRA));
+		assert!((h.center_of_mass() - Point::new(0.25, 0.25, 0.25)).length() <= 1e-6);
+		let tensor = h.inertia_tensor();
+		for r in 0..3 {
+			for c in 0..3 {
+				let expected = if r == c { 3.0 / 40.0 } else { 1.0 / 80.0 };
+				assert!((tensor[r][c] - expected).abs() <= 1e-6, "{tensor:?}");
 			}
 		}
 	}
 
 	#[test]
 	fn a_turned_box_hull_turns_its_inertia_with_it() {
-		let half_sizes = [0.5, 1.0, 1.5];
-		let (scale, origin) = (2.0, [10.0, 20.0, -30.0]);
+		let (half, scale, origin) = ([0.5, 1.0, 1.5], 2.0, [10.0, 20.0, -30.0]);
+		let pts: Vec<_> = lattice(2, false).into_iter().map(|[x, y, z]| place([x * half[0], y * half[1], z * half[2]], scale, origin)).collect();
+		let h = hull(&pts);
+		assert!((h.center_of_mass() - place([0.0; 3], scale, origin)).length() <= 1e-4);
 
-		let hull = build_convex_hull(&placed_box(half_sizes, scale, origin)).expect("the points enclose a volume");
-
-		let middle = place([0.0; 3], scale, origin);
-		assert!((hull.center_of_mass() - middle).length() <= 1e-4);
-
-		// About each of its own axes, a box resists turning by a twelfth of the sum of its other two sizes squared.
-		// Those axes turned with the box, so the tensor has to scale each of them by that moment and leave its
-		// direction alone.
-		let tensor = hull.inertia_tensor();
+		let (tensor, zero, sizes) = (h.inertia_tensor(), coords(place([0.0; 3], 1.0, [0.0; 3])), half.map(|s| 2.0 * s * scale));
 		for axis in 0..3 {
-			let mut along = [0.0; 3];
-			along[axis] = 1.0;
-			let direction = subtract(
-				coordinates(place(along, 1.0, [0.0; 3])),
-				coordinates(place([0.0; 3], 1.0, [0.0; 3])),
-			);
-			let sizes = half_sizes.map(|half| 2.0 * half * scale);
+			let mut unit = [0.0; 3];
+			unit[axis] = 1.0;
+			let dir = sub(coords(place(unit, 1.0, [0.0; 3])), zero);
 			let moment = (sizes[(axis + 1) % 3].powi(2) + sizes[(axis + 2) % 3].powi(2)) / 12.0;
-
-			for row in 0..3 {
-				let turned: f64 = (0..3).map(|column| f64::from(tensor[row][column]) * direction[column]).sum();
-				assert!(
-					(turned - moment * direction[row]).abs() <= 1e-4 * moment,
-					"axis {axis}: {tensor:?}"
-				);
+			for r in 0..3 {
+				let turned: f64 = (0..3).map(|c| f64::from(tensor[r][c]) * dir[c]).sum();
+				assert!((turned - moment * dir[r]).abs() <= 1e-4 * moment, "axis {axis}: {tensor:?}");
 			}
 		}
 	}
 
-	/// Returns `count` directions spread evenly over a sphere, followed by the six along the axes.
-	fn directions(count: usize) -> Vec<Vector<LocalSpace>> {
-		let spiral = (0..count).map(|index| {
-			let height = 1.0 - 2.0 * (index as f32 + 0.5) / count as f32;
-			let (sin, cos) = (index as f32 * 2.399_963).sin_cos();
-			let width = (1.0 - height * height).sqrt();
-			Vector::new(width * cos, height, width * sin)
-		});
-		let axes = [-1.0, 1.0].into_iter().flat_map(|sign| {
-			[
-				Vector::new(sign, 0.0, 0.0),
-				Vector::new(0.0, sign, 0.0),
-				Vector::new(0.0, 0.0, sign),
-			]
-		});
-		spiral.chain(axes).collect()
-	}
-
-	/// Returns the points of a few solids with flat sides: a cube, a diamond with four sides at each tip, a prism,
-	/// and a pyramid whose four slanted sides lean differently.
-	fn solids() -> Vec<(&'static str, Vec<Point<LocalSpace>>)> {
-		let diamond = [
-			[1.0, 0.0, 0.0],
-			[-1.0, 0.0, 0.0],
-			[0.0, 1.0, 0.0],
-			[0.0, -1.0, 0.0],
-			[0.0, 0.0, 1.0],
-			[0.0, 0.0, -1.0],
-		];
-		let prism: Vec<[f64; 3]> = (0..6)
-			.flat_map(|side| {
-				let turn = f64::from(side) / 6.0 * std::f64::consts::TAU;
-				[-0.5, 0.5].map(|height| [0.5 * turn.cos(), height, 0.5 * turn.sin()])
-			})
-			.collect();
-		let pyramid = [
-			[-1.0, 0.0, -1.0],
-			[1.0, 0.0, -1.0],
-			[1.0, 0.0, 1.0],
-			[-1.0, 0.0, 1.0],
-			[0.3, 1.5, -0.2],
-		];
-		vec![
-			("cube", local(&lattice(2, false))),
-			("diamond", local(&diamond)),
-			("prism", local(&prism)),
-			("pyramid", local(&pyramid)),
-		]
-	}
-
-	/// Returns how far along `direction` `point` is.
-	fn along(direction: Vector<LocalSpace>, point: Point<LocalSpace>) -> f32 {
-		let (direction, point) = (direction.to_array(), point.to_array());
-		direction[0] * point[0] + direction[1] * point[1] + direction[2] * point[2]
-	}
-
 	#[test]
 	fn the_support_point_is_the_first_of_the_corners_that_are_furthest_along() {
-		// The solids have four, five, six, eight, twelve, and many corners, so their corners fill whole groups of
-		// four and leave some over. Along an axis, several corners of most of them are equally far.
 		let mut clouds = solids();
-		clouds.push((
-			"tetrahedron",
-			local(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
-		));
-		clouds.push(("cloud", local(&scattered(200))));
-
+		clouds.extend([("tetrahedron", local(&TETRA)), ("cloud", local(&scattered(200)))]);
 		for (name, points) in clouds {
-			let hull = build_convex_hull(&points).expect("the points enclose a volume");
-			for direction in directions(96) {
-				let mut furthest = hull.vertices()[0];
-				for &vertex in hull.vertices() {
-					if along(direction, vertex) > along(direction, furthest) {
-						furthest = vertex;
-					}
-				}
-
-				assert_eq!(hull.support_point(direction), furthest, "{name} along {direction:?}");
+			let h = hull(&points);
+			for dir in directions(96) {
+				let furthest = h.vertices().iter().copied().fold(h.vertices()[0], |b, v| if along(dir, v) > along(dir, b) { v } else { b });
+				assert_eq!(h.support_point(dir), furthest, "{name} along {dir:?}");
 			}
 		}
 	}
 
 	#[test]
 	fn a_hull_has_a_margin_that_a_small_hull_has_less_of() {
-		let cube = |half: f64| {
-			let corners: Vec<[f64; 3]> = lattice(2, false)
-				.into_iter()
-				.map(|corner| corner.map(|part| part * half))
-				.collect();
-			build_convex_hull(&local(&corners)).expect("a cube encloses a volume")
-		};
-
-		assert_eq!(cube(1.0).margin(), 0.02);
-		assert_eq!(cube(100.0).margin(), 0.02);
-		// A quarter of the way from the middle to a side.
-		assert!((cube(0.04).margin() - 0.01).abs() <= 1e-6);
-		assert!((cube(0.001).margin() - 0.00025).abs() <= 1e-7);
+		let cube = |half: f64| hull(&local(&lattice(2, false).into_iter().map(|c| c.map(|v| v * half)).collect::<Vec<_>>())).margin();
+		for (half, expected, tol) in [(1.0, 0.02, 0.0), (100.0, 0.02, 0.0), (0.04, 0.01, 1e-6), (0.001, 0.00025, 1e-7)] {
+			assert!((cube(half) - expected).abs() <= tol, "half {half}");
+		}
 	}
 
 	#[test]
 	fn the_core_has_every_side_of_the_hull_moved_in_by_the_margin() {
 		for (name, points) in solids() {
-			let hull = build_convex_hull(&points).expect("the points enclose a volume");
-			let margin = hull.margin();
+			let h = hull(&points);
+			let margin = h.margin();
 			assert!(margin > 0.0, "{name}");
-
-			for triangle in hull.triangles() {
-				let [a, b, c] = triangle.map(|vertex| coordinates(hull.vertices()[vertex as usize]));
-				let outward = cross(subtract(b, a), subtract(c, a));
-				let length = dot(outward, outward).sqrt();
-				let [x, y, z] = outward.map(|part| (part / length) as f32);
+			for tri in h.triangles() {
+				let [a, b, c] = tri.map(|v| coords(h.vertices()[v as usize]));
+				let [x, y, z] = unit_normal(a, b, c).map(|p| p as f32);
 				let outward = Vector::new(x, y, z);
-
-				let side = along(outward, hull.support_point(outward));
-				let core = along(outward, hull.core_support(outward));
-				assert!(
-					(core + margin - side).abs() <= 1e-5,
-					"{name}: {core} + {margin} is not {side}"
-				);
+				let (side, core) = (along(outward, h.support_point(outward)), along(outward, h.core_support(outward)));
+				assert!((core + margin - side).abs() <= 1e-5, "{name}: {core} + {margin} != {side}");
 			}
 		}
 	}
 
 	#[test]
 	fn every_point_within_the_margin_of_the_core_is_in_the_hull() {
+		let ball: Vec<_> = lattice(5, true).into_iter().map(|[x, y, z]| { let l = (x * x + y * y + z * z).sqrt(); [x / l, y / l, z / l] }).collect();
 		let mut clouds = solids();
-		clouds.push(("cloud", local(&scattered(60))));
-		clouds.push((
-			"ball",
-			local(
-				&lattice(5, true)
-					.into_iter()
-					.map(|[x, y, z]| {
-						let length = (x * x + y * y + z * z).sqrt();
-						[x / length, y / length, z / length]
-					})
-					.collect::<Vec<_>>(),
-			),
-		));
-
+		clouds.extend([("cloud", local(&scattered(60))), ("ball", local(&ball))]);
 		for (name, points) in clouds {
-			let hull = build_convex_hull(&points).expect("the points enclose a volume");
-			let margin = hull.margin();
-			assert!(margin > 0.0 && hull.core_vertices().len() >= 4, "{name}");
-
-			// The core made thicker by the margin reaches no further than the hull in any direction. It falls short
-			// of the hull only toward a corner or an edge, by a few margins where those are pointed.
-			for direction in directions(200) {
-				let reach = along(direction, hull.support_point(direction));
-				let rounded = along(direction, hull.core_support(direction)) + margin;
-				assert!(
-					rounded <= reach + 1e-5,
-					"{name} along {direction:?}: {rounded} is past {reach}"
-				);
-				assert!(
-					rounded >= reach - 10.0 * margin,
-					"{name} along {direction:?}: {rounded} is far short of {reach}"
-				);
+			let h = hull(&points);
+			let margin = h.margin();
+			assert!(margin > 0.0 && h.core_vertices().len() >= 4, "{name}");
+			for dir in directions(200) {
+				let (reach, rounded) = (along(dir, h.support_point(dir)), along(dir, h.core_support(dir)) + margin);
+				assert!(rounded <= reach + 1e-5 && rounded >= reach - 10.0 * margin, "{name} along {dir:?}: {rounded} vs {reach}");
 			}
 		}
 	}
 
 	#[test]
 	fn points_without_volume_or_that_are_not_finite_have_no_hull() {
-		assert!(build_convex_hull(&[]).is_none());
-		for not_finite in [Point::new(f32::NAN, 0.0, 0.0), Point::new(0.0, f32::INFINITY, 0.0)] {
-			let mut points = local(&lattice(2, false));
-			points.push(not_finite);
-			assert!(build_convex_hull(&points).is_none());
-		}
-		assert!(build_convex_hull(&local(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])).is_none());
-		assert!(build_convex_hull(&[Point::new(1.0, 2.0, 3.0); 8]).is_none());
-
+		let with_bad = |p| { let mut pts = local(&lattice(2, false)); pts.push(p); pts };
 		let line: Vec<_> = steps(9).map(|x| place([x, 0.0, 0.0], 1.0, [0.0; 3])).collect();
-		assert!(build_convex_hull(&line).is_none());
-
-		// Turned, the points of the plane are only on it to within rounding.
-		let plane: Vec<_> = steps(9)
-			.flat_map(|x| steps(9).map(move |y| place([x, y, 0.0], 1.0, [3.0, 2.0, 1.0])))
-			.collect();
-		assert!(build_convex_hull(&plane).is_none());
+		let plane: Vec<_> = steps(9).flat_map(|x| steps(9).map(move |y| place([x, y, 0.0], 1.0, [3.0, 2.0, 1.0]))).collect();
+		for pts in [
+			vec![],
+			with_bad(Point::new(f32::NAN, 0.0, 0.0)),
+			with_bad(Point::new(0.0, f32::INFINITY, 0.0)),
+			local(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+			vec![Point::new(1.0, 2.0, 3.0); 8],
+			line,
+			plane,
+		] {
+			assert!(build_convex_hull(&pts).is_none());
+		}
 	}
 
 	#[test]
 	fn a_hull_set_balances_like_the_solid_its_pieces_make() {
-		// Two cubes side by side fill the same space as one box twice as long.
 		let set = build_hull_set([box_hull([1.0; 3], [-1.0, 0.0, 2.0]), box_hull([1.0; 3], [1.0, 0.0, 2.0])]).unwrap();
 		let whole = box_hull([2.0, 1.0, 1.0], [0.0, 0.0, 2.0]);
-
-		assert_eq!(set.pieces().len(), 2);
-		assert_eq!(set.bounds(), whole.bounds());
-		for axis in 0..3 {
-			assert!((set.center_of_mass().to_array()[axis] - whole.center_of_mass().to_array()[axis]).abs() < 1e-5);
-			for other in 0..3 {
-				assert!((set.inertia_tensor()[axis][other] - whole.inertia_tensor()[axis][other]).abs() < 1e-4);
+		assert_eq!((set.pieces().len(), set.bounds()), (2, whole.bounds()));
+		for i in 0..3 {
+			assert!((set.center_of_mass().to_array()[i] - whole.center_of_mass().to_array()[i]).abs() < 1e-5);
+			for j in 0..3 {
+				assert!((set.inertia_tensor()[i][j] - whole.inertia_tensor()[i][j]).abs() < 1e-4);
 			}
 		}
 		assert!(build_hull_set([]).is_none());

@@ -1,6 +1,14 @@
 use besl::sampler::Reduction;
-use besl::vm::{ExecutableProgram, ExecutionConfig, Lane, Place, ResourceSlot, Sampler, Texture, Value, VmError};
+use besl::vm::{
+	ExecutableProgram, ExecutionConfig, Lane, Place, ResourceSlot, Sampler, Texture, Value, VmError,
+};
 use besl::{BindingTypes, Builtins, Node, Program, compile_to_besl};
+
+const INTEGER_TEXTURES: &str = r#"
+	masks_texels: sampler<{ filter: nearest, mip_filter: nearest }>;
+	packed: descriptor<{ type: Texture2D<r32ui>, binding: 0, access: read }>;
+	masks: descriptor<{ type: Texture3D<r16ui>, binding: 1, access: read, sampler: masks_texels }>;
+"#;
 
 fn compile_program(source: &str, program: Program) -> Result<ExecutableProgram, VmError> {
 	let program = compile_to_besl(source, program).expect("Expected lexed program");
@@ -12,8 +20,76 @@ fn compile(source: &str) -> ExecutableProgram {
 	compile_program(source, Program::new(&builtins)).expect("Expected source to compile")
 }
 
+fn run_value_output(source: &str) -> Value {
+	let executable = compile(source);
+	let mut descriptors = executable.bindings();
+	executable.run_main(&mut descriptors).expect("Expected execution to succeed");
+	descriptors.output(0).expect("Expected output value")
+}
+
+fn pixel_lane(thread_id: [u32; 2]) -> Lane {
+	Lane {
+		thread_id,
+		..Lane::default()
+	}
+}
+
+fn add_member_buffer(
+	program: &mut Program,
+	name: &str,
+	member_name: &str,
+	type_name: &str,
+	binding: u32,
+	read: bool,
+	write: bool,
+) {
+	let ty = program.get_child(program.root(), type_name).expect("Expected type");
+	let member_ident = program.intern(member_name);
+	let member = program.add(Node::member(member_ident, ty));
+	let binding_ident = program.intern(name);
+	program.add_to_root(Node::binding(
+		binding_ident,
+		BindingTypes::Buffer { members: vec![member] },
+		binding,
+		read,
+		write,
+	));
+}
+
+/// Runs `main_source` with `INTEGER_TEXTURES` bound: `packed` is a 2x2 texture (`[[1, 2], [3, 4]]`) with a 1x1 mip
+/// (`9`) and border-zero sampling; `masks` is a 2x2x2 texture with `77` at `(1, 0, 1)` and `0` elsewhere.
+fn run_with_integer_textures(main_source: &str) -> Value {
+	let executable = compile(&format!("{INTEGER_TEXTURES}\n{main_source}"));
+
+	let mut packed = Texture::new(2, 2).expect("Expected 2x2 texture");
+	for (coord, value) in [([0, 0], 1), ([1, 0], 2), ([0, 1], 3), ([1, 1], 4)] {
+		packed.write_u32(coord, value).expect("Expected texel write");
+	}
+	let mut mip = Texture::new(1, 1).expect("Expected 1x1 mip");
+	mip.write_u32([0, 0], 9).expect("Expected mip write");
+	packed.add_mip(mip);
+
+	let mut masks = Texture::new_3d(2, 2, 2).expect("Expected 2x2x2 texture");
+	for z in 0..2 {
+		for y in 0..2 {
+			for x in 0..2 {
+				let value = if [x, y, z] == [1, 0, 1] { 77 } else { 0 };
+				masks.write_u32_3d([x, y, z], value).expect("Expected 3D texel write");
+			}
+		}
+	}
+
+	let mut descriptors = executable.bindings();
+	descriptors.bind_texture_with_sampler("packed", &mut packed, Sampler::nearest_border());
+	descriptors.bind_texture("masks", &mut masks);
+	executable.run_main(&mut descriptors).expect("Expected integer texture execution");
+	descriptors.output(0).expect("Expected output value")
+}
+
+// --- Stage inputs & outputs ---
+
 #[test]
-fn structural_interface_returns_populate_builtin_slots_without_shadowing_locals() {
+fn structural_interface_returns_populate_builtin_slots() {
 	let executable = compile(
 		r#"
 		main: fn () -> interface { position: vec4f, render_target_array_index: u32 } {
@@ -23,20 +99,15 @@ fn structural_interface_returns_populate_builtin_slots_without_shadowing_locals(
 		}
 		"#,
 	);
-
 	let mut descriptors = executable.bindings();
-	executable
-		.run_main(&mut descriptors)
-		.expect("Expected structural vertex execution");
+	executable.run_main(&mut descriptors).expect("Expected vertex execution");
 
 	assert_eq!(descriptors.position(), Some([1.0, 2.0, 3.0, 1.0]));
 	assert_eq!(descriptors.render_target_array_index(), Some(3));
 }
 
-/// Verifies a fragment's returned `depth` is the fragment's depth, not a color attachment: the color declared after it
-/// still lands at location 0.
 #[test]
-fn fragment_depth_output_is_the_fragment_depth_not_a_color() {
+fn fragment_depth_output_is_separate_from_color_locations() {
 	let executable = compile(
 		r#"
 		main: fn () -> output { depth: f32, color: vec4f } {
@@ -51,7 +122,6 @@ fn fragment_depth_output_is_the_fragment_depth_not_a_color() {
 	assert_eq!(descriptors.output(0), Some(Value::Vec4F([1.0, 0.0, 0.0, 1.0])));
 }
 
-/// Verifies a fragment `depth` of another type than `f32` fails to link, since every backend writes depth as one float.
 #[test]
 fn fragment_depth_output_must_be_f32() {
 	let builtins = Builtins::new();
@@ -63,7 +133,7 @@ fn fragment_depth_output_must_be_f32() {
 }
 
 #[test]
-fn stage_input_primitive_index_reads_the_builtin_primitive_index_slot() {
+fn stage_input_primitive_index_reads_builtin_slot() {
 	let executable = compile(
 		r#"
 		main: fn (input: StageInput) -> output { value: u32 } {
@@ -74,17 +144,13 @@ fn stage_input_primitive_index_reads_the_builtin_primitive_index_slot() {
 	);
 	let mut descriptors = executable.bindings();
 	descriptors.set_primitive_index(41);
-	executable
-		.run_main(&mut descriptors)
-		.expect("Expected primitive index fragment execution");
+	executable.run_main(&mut descriptors).expect("Expected execution");
 
-	assert_eq!(descriptors.output(0).expect("Expected output value"), Value::U32(41));
+	assert_eq!(descriptors.output(0), Some(Value::U32(41)));
 }
 
-/// Verifies `input.pixel` reads the pixel the VM runs the fragment at, its lane's `thread_id`, in `main` and in the
-/// helper `main` passes it to.
 #[test]
-fn stage_input_pixel_reads_the_pixel_the_fragment_runs_at() {
+fn stage_input_pixel_reads_fragment_thread_id() {
 	let executable = compile(
 		r#"
 		flatten: fn (pixel: vec2u) -> u32 {
@@ -98,12 +164,8 @@ fn stage_input_pixel_reads_the_pixel_the_fragment_runs_at() {
 		"#,
 	);
 	let mut descriptors = executable.bindings();
-	let lane = Lane {
-		thread_id: [7, 3],
-		..Lane::default()
-	};
 	executable
-		.run_lane(&mut descriptors, &ExecutionConfig::default(), lane)
+		.run_lane(&mut descriptors, &ExecutionConfig::default(), pixel_lane([7, 3]))
 		.expect("Expected pixel fragment execution");
 
 	assert_eq!(descriptors.output(0), Some(Value::Vec2U([7, 3])));
@@ -111,108 +173,115 @@ fn stage_input_pixel_reads_the_pixel_the_fragment_runs_at() {
 }
 
 #[test]
-fn a_resource_numbered_like_the_push_constant_does_not_alias_it() {
-	let builtins = Builtins::new();
-	let mut program = Program::new(&builtins);
-	let f32_type = program.get_child(program.root(), "f32").expect("Expected f32 type");
-	let value_name = program.intern("value");
-	let descriptor_value = program.add(Node::member(value_name, f32_type));
-	let descriptor_name = program.intern("descriptor");
-	program.add_to_root(Node::binding(
-		descriptor_name,
-		BindingTypes::Buffer {
-			members: vec![descriptor_value],
-		},
-		0,
-		true,
-		false,
-	));
-	let push_constant_value = program.add(Node::member(value_name, f32_type));
-	program.add_to_root(Node::push_constant(vec![push_constant_value]));
-	let result_value = program.add(Node::member(value_name, f32_type));
-	let result_name = program.intern("result");
-	program.add_to_root(Node::binding(
-		result_name,
-		BindingTypes::Buffer {
-			members: vec![result_value],
-		},
-		1,
-		false,
-		true,
-	));
-
-	let executable = compile_program(
+fn stage_inputs_are_typed_and_optional() {
+	let executable = compile(
 		r#"
-		main: fn () -> void {
-			result.value = descriptor.value + push_constant.value;
+		main: fn (pipeline_input: interface { weight: f32 }) -> output { value: f32 } {
+			return { value: pipeline_input.weight * 2.0 };
 		}
 		"#,
+	);
+
+	let mut descriptors = executable.bindings();
+	descriptors.set_input(0, Value::F32(1.5));
+	descriptors.set_input(7, Value::U32(9)); // Unused input location is ignored.
+	executable.run_main(&mut descriptors).expect("Expected stage input execution");
+	assert_eq!(descriptors.output(0), Some(Value::F32(3.0)));
+	assert_eq!(descriptors.output(1), None);
+
+	descriptors.set_input(0, Value::U32(1));
+	assert_eq!(
+		executable.run_main(&mut descriptors),
+		Err(VmError::TypeMismatch {
+			expected: "f32".to_string(),
+			found: "u32".to_string(),
+		})
+	);
+
+	assert_eq!(
+		executable.run_main(&mut executable.bindings()),
+		Err(VmError::MissingStageInput {
+			input: "input 0".to_string(),
+		})
+	);
+}
+
+// --- Descriptor bindings & buffers ---
+
+#[test]
+fn descriptor_slot_zero_does_not_alias_push_constant() {
+	let builtins = Builtins::new();
+	let mut program = Program::new(&builtins);
+	add_member_buffer(&mut program, "descriptor", "value", "f32", 0, true, false);
+	let f32_type = program.get_child(program.root(), "f32").expect("Expected f32 type");
+	let value_name = program.intern("value");
+	let push_constant_value = program.add(Node::member(value_name, f32_type));
+	program.add_to_root(Node::push_constant(vec![push_constant_value]));
+	add_member_buffer(&mut program, "result", "value", "f32", 1, false, true);
+
+	let executable = compile_program(
+		"main: fn () -> void { result.value = descriptor.value + push_constant.value; }",
 		program,
 	)
 	.expect("Expected descriptor and push constant layouts to coexist");
 
-	let descriptor_slot = ResourceSlot::new(0);
-	let result_slot = ResourceSlot::new(1);
+	let (descriptor_slot, result_slot) = (ResourceSlot::new(0), ResourceSlot::new(1));
 	let mut descriptor = executable.buffer(descriptor_slot);
 	let mut push_constant = executable.push_constant_buffer();
 	let mut result = executable.buffer(result_slot);
 	descriptor.write("value", Value::F32(2.0)).expect("Expected descriptor write");
-	push_constant
-		.write("value", Value::F32(3.0))
-		.expect("Expected push constant write");
+	push_constant.write("value", Value::F32(3.0)).expect("Expected push constant write");
 
 	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(descriptor_slot, &mut descriptor);
 	descriptors.bind_push_constant(&mut push_constant);
 	descriptors.bind_buffer(result_slot, &mut result);
-	executable
-		.run_main(&mut descriptors)
-		.expect("Expected isolated slot execution");
+	executable.run_main(&mut descriptors).expect("Expected isolated slot execution");
 
-	assert_eq!(result.read("value").expect("Expected result value"), Value::F32(5.0));
+	assert_eq!(result.read("value"), Ok(Value::F32(5.0)));
 }
 
 #[test]
-fn runtime_buffer_index_selects_an_array_texture_layer_with_the_bound_sampler() {
+fn resources_bind_by_declared_shader_names() {
 	let executable = compile(
 		r#"
-		Instance: struct { position: vec3f, sprite_id: u32 }
-		sprites: descriptor<{ type: Texture2DArray, binding: 0, access: read }>;
-		instances: descriptor<{ type: Instance[], binding: 1, access: read }>;
-		main: fn () -> output { color: vec4f } {
-			let color: vec4f = sample(sprites, vec2f(0.5, 0.5), instances[1].sprite_id);
-			return { color };
+		Result: struct { color: vec4f, }
+		textures: descriptor<{ type: Texture2D, binding: 0, access: read, count: 2 }>;
+		result: descriptor<{ type: Result, binding: 1, access: write }>;
+		main: fn () -> void {
+			let index: u32 = 1;
+			result.color = fetch(textures[index], vec2u(0, 0));
 		}
 		"#,
 	);
+	let mut texture = Texture::from_texels(1, 1, &[[0.25, 0.5, 0.75, 1.0]]);
+	let mut result = executable.buffer("result");
 
-	let instances_slot = ResourceSlot::new(1);
-	let mut instances = executable.array_buffer(instances_slot, 2);
-	instances
-		.write(Place::from(1).member("sprite_id"), Value::U32(1))
-		.expect("Expected layer selection write");
-
-	let mut sprites = Texture::new_3d(2, 2, 2).expect("Expected two texture-array layers");
-	for (coord, red) in [([0, 0, 1], 1.0), ([1, 0, 1], 3.0), ([0, 1, 1], 5.0), ([1, 1, 1], 7.0)] {
-		sprites
-			.write_3d(coord, [red, 0.0, 0.0, 1.0])
-			.expect("Expected layered texel write");
-	}
 	let mut descriptors = executable.bindings();
-	descriptors.bind_texture_with_sampler(ResourceSlot::new(0), &mut sprites, Sampler::new(Reduction::Max));
-	descriptors.bind_buffer(instances_slot, &mut instances);
-	executable
-		.run_main(&mut descriptors)
-		.expect("Expected runtime array layer sampling");
+	// Only element 1 is read, so only it needs a texture.
+	descriptors.bind_texture(("textures", 1), &mut texture);
+	descriptors.bind_buffer("result", &mut result);
+	executable.run_main(&mut descriptors).expect("Expected named descriptors to bind");
 
-	assert_eq!(
-		descriptors.output(0).expect("Expected sampled color"),
-		Value::Vec4F([7.0, 0.0, 0.0, 1.0])
-	);
+	assert_eq!(result.read_as("color"), Ok([0.25, 0.5, 0.75, 1.0]));
 }
 
 #[test]
-fn scalar_and_vector_runtime_buffers_read_and_write_whole_elements() {
+#[should_panic(expected = "declares no descriptor named `results`")]
+fn binding_unknown_descriptor_name_panics() {
+	let executable = compile(
+		r#"
+		Result: struct { value: f32, }
+		result: descriptor<{ type: Result, binding: 0, access: write }>;
+		main: fn () -> void { result.value = 1.0; }
+		"#,
+	);
+	let mut result = executable.buffer("result");
+	executable.bindings().bind_buffer("results", &mut result);
+}
+
+#[test]
+fn scalar_and_vector_runtime_buffers_read_write_and_bounds_check() {
 	let executable = compile(
 		r#"
 		indices: descriptor<{ type: u16[], binding: 0, access: read }>;
@@ -224,46 +293,39 @@ fn scalar_and_vector_runtime_buffers_read_and_write_whole_elements() {
 		}
 		"#,
 	);
-	let array = |slot: u32, count: usize| executable.array_buffer(ResourceSlot::new(slot), count);
-	let mut indices = array(0, 2);
-	let mut positions = array(1, 3);
-	let mut results = array(2, 2);
+	let mut indices = executable.array_buffer(ResourceSlot::new(0), 2);
+	let mut positions = executable.array_buffer(ResourceSlot::new(1), 3);
+	let mut results = executable.array_buffer(ResourceSlot::new(2), 2);
 	indices.write(1, Value::U16(2)).expect("Expected index write");
-	positions
-		.write(2, Value::Vec3F([1.0, 9.0, 3.0]))
-		.expect("Expected position write");
-	// Packed vector elements keep the 12-byte CPU stride instead of a 16-byte aligned one.
+	positions.write(2, Value::Vec3F([1.0, 9.0, 3.0])).expect("Expected position write");
+	// Packed vector elements keep the 12-byte CPU stride.
 	assert_eq!(positions.bytes().len(), 3 * 12);
 
-	let mut descriptors = executable.bindings();
-	descriptors.bind_buffer(ResourceSlot::new(0), &mut indices);
-	descriptors.bind_buffer(ResourceSlot::new(1), &mut positions);
-	descriptors.bind_buffer(ResourceSlot::new(2), &mut results);
-	executable
-		.run_main(&mut descriptors)
-		.expect("Expected scalar runtime buffer execution");
+	let run = |indices: &mut _, positions: &mut _, results: &mut _| {
+		let mut descriptors = executable.bindings();
+		descriptors.bind_buffer(ResourceSlot::new(0), indices);
+		descriptors.bind_buffer(ResourceSlot::new(1), positions);
+		descriptors.bind_buffer(ResourceSlot::new(2), results);
+		executable.run_main(&mut descriptors)
+	};
 
+	run(&mut indices, &mut positions, &mut results).expect("Expected runtime buffer execution");
 	assert_eq!(results.read(1), Ok(Value::U32(9)));
 	assert_eq!(
 		results.read(2),
 		Err(VmError::BufferArrayIndexOutOfBounds { index: 2, count: 2 })
 	);
 
-	// Shader reads past the bound byte length also fail with BufferArrayIndexOutOfBounds.
 	indices.write(1, Value::U16(3)).unwrap();
-	let mut descriptors = executable.bindings();
-	descriptors.bind_buffer(ResourceSlot::new(0), &mut indices);
-	descriptors.bind_buffer(ResourceSlot::new(1), &mut positions);
-	descriptors.bind_buffer(ResourceSlot::new(2), &mut results);
 	assert_eq!(
-		executable.run_main(&mut descriptors),
+		run(&mut indices, &mut positions, &mut results),
 		Err(VmError::BufferArrayIndexOutOfBounds { index: 3, count: 3 })
 	);
 }
 
 #[test]
 fn non_indexed_field_access_rejects_array_members() {
-	// A second member keeps this a struct buffer; a lone array member is lowered to an array buffer.
+	// A second member keeps this a struct buffer; a lone array member lowers to an array buffer.
 	let executable = compile(
 		r#"
 		Item: struct { value: u32 }
@@ -271,9 +333,7 @@ fn non_indexed_field_access_rejects_array_members() {
 		Result: struct { value: u32 }
 		items: descriptor<{ type: Items, binding: 0, access: read }>;
 		result: descriptor<{ type: Result, binding: 1, access: write }>;
-		main: fn () -> void {
-			result.value = items.items[1].value;
-		}
+		main: fn () -> void { result.value = items.items[1].value; }
 		"#,
 	);
 	let mut items = executable.buffer("items");
@@ -289,163 +349,12 @@ fn non_indexed_field_access_rejects_array_members() {
 
 	items
 		.write(Place::from("items").at(1).member("value"), Value::U32(7))
-		.expect("Expected explicit array element write");
+		.expect("Expected element write");
 	assert_eq!(items.read(Place::from("items").at(1).member("value")), Ok(Value::U32(7)));
 }
 
 #[test]
-fn texture_creation_rejects_overflowing_texel_counts() {
-	assert_eq!(
-		Texture::new_3d(u32::MAX, u32::MAX, u32::MAX).expect_err("Expected texel count overflow"),
-		VmError::TextureTexelCountOverflow {
-			width: u32::MAX,
-			height: u32::MAX,
-			depth: u32::MAX,
-		}
-	);
-	assert_eq!(
-		Texture::new_3d(u32::MAX, u32::MAX, 1).expect_err("Expected allocation capacity overflow"),
-		VmError::TextureTexelCountOverflow {
-			width: u32::MAX,
-			height: u32::MAX,
-			depth: 1,
-		}
-	);
-}
-
-/// Runs `source`, whose `main` returns `value`, with a 2x2 integer texture and its 1x1 mip bound as `packed` and a
-/// 2x2x2 integer texture bound as `masks`, the descriptors of [`INTEGER_TEXTURES`], and returns `value`.
-///
-/// The 2D texture holds 1 and 2 in its first row and 3 and 4 in its second, and 9 in its mip; a read off its edges
-/// returns zero. The 3D texture holds 77 at texel (1, 0, 1) and zero elsewhere.
-fn run_with_integer_textures(source: &str) -> Value {
-	let executable = compile(source);
-
-	let mut packed = Texture::new(2, 2).expect("Expected a 2x2 texture");
-	for (coord, value) in [([0, 0], 1), ([1, 0], 2), ([0, 1], 3), ([1, 1], 4)] {
-		packed.write_u32(coord, value).expect("Expected an integer texel write");
-	}
-	let mut mip = Texture::new(1, 1).expect("Expected a 1x1 mip");
-	mip.write_u32([0, 0], 9).expect("Expected an integer mip write");
-	packed.add_mip(mip);
-	let mut masks = Texture::new_3d(2, 2, 2).expect("Expected a 2x2x2 texture");
-	for z in 0..2 {
-		for y in 0..2 {
-			for x in 0..2 {
-				let value = if [x, y, z] == [1, 0, 1] { 77 } else { 0 };
-				masks.write_u32_3d([x, y, z], value).expect("Expected an integer texel write");
-			}
-		}
-	}
-
-	let mut descriptors = executable.bindings();
-	descriptors.bind_texture_with_sampler("packed", &mut packed, Sampler::nearest_border());
-	descriptors.bind_texture("masks", &mut masks);
-	executable
-		.run_main(&mut descriptors)
-		.expect("Expected integer texture source to execute");
-	descriptors.output(0).expect("Expected output value")
-}
-
-const INTEGER_TEXTURES: &str = r#"
-	masks_texels: sampler<{ filter: nearest, mip_filter: nearest }>;
-	packed: descriptor<{ type: Texture2D<r32ui>, binding: 0, access: read }>;
-	masks: descriptor<{ type: Texture3D<r16ui>, binding: 1, access: read, sampler: masks_texels }>;
-"#;
-
-#[test]
-fn integer_textures_return_the_texel_under_a_coordinate_in_the_nearest_level() {
-	let value = run_with_integer_textures(&format!(
-		r#"{INTEGER_TEXTURES}
-		main: fn () -> output {{ value: vec4f }} {{
-			let level_zero: u32 = texture_lod(packed, vec2f(0.75, 0.25), 0.0).x;
-			// Level 0.4 is nearer level 0, and level 0.6 nearer level 1.
-			let still_level_zero: u32 = texture_lod(packed, vec2f(0.25, 0.75), 0.4).x;
-			let level_one: u32 = texture_lod(packed, vec2f(0.75, 0.25), 0.6).x;
-			let mask: u32 = texture_lod(masks, vec3f(0.75, 0.25, 0.75)).x;
-			let value: vec4f = vec4f(f32(level_zero), f32(still_level_zero), f32(level_one), f32(mask));
-			return {{ value }};
-		}}"#
-	));
-
-	assert_eq!(value, Value::Vec4F([2.0, 3.0, 9.0, 77.0]));
-}
-
-#[test]
-fn integer_textures_fetch_gather_and_read_zero_past_a_border() {
-	let value = run_with_integer_textures(&format!(
-		r#"{INTEGER_TEXTURES}
-		main: fn () -> output {{ value: vec4f }} {{
-			let fetched: vec4u = fetch(packed, vec2u(0, 1));
-			let quad: vec4u = gather(packed, vec2f(0.5, 0.5));
-			let outside: u32 = texture_lod(packed, vec2f(1.5, 0.5), 0.0).x;
-			// A read holds its texel in x and zero in the other channels.
-			let value: vec4f = vec4f(
-				f32(fetched.x + fetched.y + fetched.z + fetched.w),
-				f32(quad.x * 1000 + quad.y * 100 + quad.z * 10 + quad.w),
-				f32(outside),
-				f32(texture_lod(masks, vec3f(0.25, 0.25, 0.25)).x)
-			);
-			return {{ value }};
-		}}"#
-	));
-
-	// Gather orders the quad second row first, left then right, then the first row, right then left.
-	assert_eq!(value, Value::Vec4F([3.0, 3421.0, 0.0, 0.0]));
-}
-
-#[test]
-fn bit_intrinsics_count_bits_and_keep_float_bits_unchanged() {
-	let value = run_value_output(
-		r#"
-		main: fn () -> output { value: vec4f } {
-			// 1.0 is 0x3F800000: seven set bits, and its low ten bits are free to hold other data.
-			let one: u32 = float_bits_to_uint(1.0);
-			let packed: u32 = (one & ~1023) | 5;
-			let value: vec4f = vec4f(
-				f32(bit_count(one)),
-				uint_bits_to_float(one),
-				f32(bit_count(255)),
-				f32(float_bits_to_uint(uint_bits_to_float(packed)) & 1023)
-			);
-			return { value };
-		}
-		"#,
-	);
-
-	assert_eq!(value, Value::Vec4F([7.0, 1.0, 8.0, 5.0]));
-}
-
-#[test]
-fn texture_access_rejects_stale_cross_format_views() {
-	let mut texture = Texture::new(1, 1).expect("Expected texture");
-	texture.write_u32([0, 0], 7).expect("Expected integer write");
-
-	assert_eq!(texture.fetch_u32([0, 0]), Ok(7));
-	assert!(matches!(
-		texture.fetch([0, 0]),
-		Err(VmError::TextureFormatMismatch {
-			expected: "float RGBA",
-			found: "u32",
-		})
-	));
-
-	texture
-		.write([0, 0], [0.25, 0.5, 0.75, 1.0])
-		.expect("Expected float write to replace the texel format");
-
-	assert_eq!(texture.fetch([0, 0]).expect("Expected float fetch"), [0.25, 0.5, 0.75, 1.0]);
-	assert!(matches!(
-		texture.fetch_u32([0, 0]),
-		Err(VmError::TextureFormatMismatch {
-			expected: "u32",
-			found: "float RGBA",
-		})
-	));
-}
-
-#[test]
-fn array_fields_of_nested_structs_read_in_place_and_through_copies() {
+fn nested_struct_array_fields_read_in_place_and_through_copies() {
 	let executable = compile(
 		r#"
 		Item: struct { scale: f32, values: u32[3], }
@@ -464,14 +373,14 @@ fn array_fields_of_nested_structs_read_in_place_and_through_copies() {
 	for (index, value) in [5u32, 7, 9].into_iter().enumerate() {
 		items
 			.write(Place::from("item").member("values").at(index), Value::U32(value))
-			.expect("Expected an array field element write");
+			.expect("Expected array field write");
 	}
 	let mut results = executable.array_buffer(ResourceSlot::new(1), 2);
 
 	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(ResourceSlot::new(0), &mut items);
 	descriptors.bind_buffer(ResourceSlot::new(1), &mut results);
-	executable.run_main(&mut descriptors).expect("Expected array field reads to execute");
+	executable.run_main(&mut descriptors).expect("Expected array field execution");
 
 	assert_eq!(results.read(0), Ok(Value::U32(9)));
 	assert_eq!(results.read(1), Ok(Value::U32(7)));
@@ -482,52 +391,7 @@ fn array_fields_of_nested_structs_read_in_place_and_through_copies() {
 }
 
 #[test]
-fn buffer_layout_rejects_unsupported_member_shapes() {
-	let builtins = Builtins::new();
-	let add_result = |program: &mut Program| {
-		let u32_type = program.get_child(program.root(), "u32").unwrap();
-		let value_name = program.intern("value");
-		let result_value = program.add(Node::member(value_name, u32_type));
-		let result_name = program.intern("result");
-		program.add_to_root(Node::binding(
-			result_name,
-			BindingTypes::Buffer {
-				members: vec![result_value],
-			},
-			1,
-			false,
-			true,
-		));
-	};
-
-	// Overflowing array element count.
-	let mut overflow = Program::new(&builtins);
-	let u32_type = overflow.get_child(overflow.root(), "u32").unwrap();
-	let values_name = overflow.intern("values");
-	let values = overflow.add(Node::array(values_name, u32_type, usize::MAX));
-	overflow.add_to_root(Node::binding(values_name, BindingTypes::Buffer { members: vec![values] }, 0, true, false));
-	add_result(&mut overflow);
-	assert!(matches!(
-		compile_program("main: fn () -> void { result.value = values.values[0]; }", overflow),
-		Err(VmError::UnsupportedBufferLayout { .. })
-	));
-
-	// Resource handle stored inside a buffer.
-	let mut handle = Program::new(&builtins);
-	let texture_type = handle.get_child(handle.root(), "Texture2D").unwrap();
-	let resource_name = handle.intern("resource");
-	let resource = handle.add(Node::member(resource_name, texture_type));
-	let invalid_name = handle.intern("invalid");
-	handle.add_to_root(Node::binding(invalid_name, BindingTypes::Buffer { members: vec![resource] }, 0, true, false));
-	add_result(&mut handle);
-	assert!(matches!(
-		compile_program("main: fn () -> void { result.value = invalid.resource; }", handle),
-		Err(VmError::UnsupportedBufferLayout { .. })
-	));
-}
-
-#[test]
-fn bindings_named_like_their_member_stay_rooted_after_a_store() {
+fn bindings_named_like_their_member_stay_rooted_after_store() {
 	let executable = compile(
 		r#"
 		View: struct { near: f32, far: f32, }
@@ -542,31 +406,16 @@ fn bindings_named_like_their_member_stay_rooted_after_a_store() {
 	);
 	let views_slot = ResourceSlot::new(0);
 	let mut views = executable.buffer(views_slot);
-	views
-		.write(Place::from(0).member("near"), Value::F32(0.5))
-		.expect("Expected near plane write");
-	views
-		.write(Place::from(0).member("far"), Value::F32(100.0))
-		.expect("Expected far plane write");
+	views.write(Place::from(0).member("near"), Value::F32(0.5)).expect("Expected write");
+	views.write(Place::from(0).member("far"), Value::F32(100.0)).expect("Expected write");
 
 	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer(views_slot, &mut views);
-	executable
-		.run_main(&mut descriptors)
-		.expect("Expected stores through a member-named binding to execute");
+	executable.run_main(&mut descriptors).expect("Expected store execution");
 
-	assert_eq!(
-		views.read(Place::from(1).member("near")).expect("Expected near plane"),
-		Value::F32(0.5)
-	);
-	assert_eq!(
-		views.read(Place::from(1).member("far")).expect("Expected far plane"),
-		Value::F32(100.0)
-	);
-	// A buffer whose only member is an array is an array buffer, and a place may still name that member, as the
-	// shader's `views.views[1].near` does.
+	assert_eq!(views.read(Place::from(1).member("near")), Ok(Value::F32(0.5)));
+	assert_eq!(views.read(Place::from(1).member("far")), Ok(Value::F32(100.0)));
 	assert_eq!(views.read_as(Place::from("views").at(1).member("near")), Ok(0.5f32));
-	// A member that isn't an array holds one value, so a later element is out of bounds.
 	assert_eq!(
 		views.read(Place::from("near").at(1)),
 		Err(VmError::BufferArrayIndexOutOfBounds { index: 1, count: 1 })
@@ -574,95 +423,153 @@ fn bindings_named_like_their_member_stay_rooted_after_a_store() {
 }
 
 #[test]
-fn stage_inputs_are_typed_and_optional() {
+fn buffer_layout_rejects_overflowing_array_count() {
+	let builtins = Builtins::new();
+	let mut program = Program::new(&builtins);
+	let u32_type = program.get_child(program.root(), "u32").unwrap();
+	let values_name = program.intern("values");
+	let values = program.add(Node::array(values_name, u32_type, usize::MAX));
+	program.add_to_root(Node::binding(
+		values_name,
+		BindingTypes::Buffer { members: vec![values] },
+		0,
+		true,
+		false,
+	));
+	add_member_buffer(&mut program, "result", "value", "u32", 1, false, true);
+
+	assert!(matches!(
+		compile_program("main: fn () -> void { result.value = values.values[0]; }", program),
+		Err(VmError::UnsupportedBufferLayout { .. })
+	));
+}
+
+#[test]
+fn buffer_layout_rejects_resource_handle_members() {
+	let builtins = Builtins::new();
+	let mut program = Program::new(&builtins);
+	add_member_buffer(&mut program, "invalid", "resource", "Texture2D", 0, true, false);
+	add_member_buffer(&mut program, "result", "value", "u32", 1, false, true);
+
+	assert!(matches!(
+		compile_program("main: fn () -> void { result.value = invalid.resource; }", program),
+		Err(VmError::UnsupportedBufferLayout { .. })
+	));
+}
+
+// --- Textures, samplers & images ---
+
+#[test]
+fn runtime_buffer_index_selects_texture_array_layer_with_sampler() {
 	let executable = compile(
 		r#"
-		main: fn (pipeline_input: interface { weight: f32 }) -> output { value: f32 } {
-			return { value: pipeline_input.weight * 2.0 };
+		Instance: struct { position: vec3f, sprite_id: u32 }
+		sprites: descriptor<{ type: Texture2DArray, binding: 0, access: read }>;
+		instances: descriptor<{ type: Instance[], binding: 1, access: read }>;
+		main: fn () -> output { color: vec4f } {
+			let color: vec4f = sample(sprites, vec2f(0.5, 0.5), instances[1].sprite_id);
+			return { color };
 		}
 		"#,
 	);
+	let instances_slot = ResourceSlot::new(1);
+	let mut instances = executable.array_buffer(instances_slot, 2);
+	instances
+		.write(Place::from(1).member("sprite_id"), Value::U32(1))
+		.expect("Expected layer write");
+
+	let mut sprites = Texture::new_3d(2, 2, 2).expect("Expected 2-layer texture array");
+	for (coord, red) in [([0, 0, 1], 1.0), ([1, 0, 1], 3.0), ([0, 1, 1], 5.0), ([1, 1, 1], 7.0)] {
+		sprites.write_3d(coord, [red, 0.0, 0.0, 1.0]).expect("Expected texel write");
+	}
 
 	let mut descriptors = executable.bindings();
-	descriptors.set_input(0, Value::F32(1.5));
-	// The shader reads no input at location 7, so the run ignores it.
-	descriptors.set_input(7, Value::U32(9));
-	executable.run_main(&mut descriptors).expect("Expected stage input execution");
-	assert_eq!(descriptors.output(0), Some(Value::F32(3.0)));
-	assert_eq!(descriptors.output(1), None);
+	descriptors.bind_texture_with_sampler(ResourceSlot::new(0), &mut sprites, Sampler::new(Reduction::Max));
+	descriptors.bind_buffer(instances_slot, &mut instances);
+	executable.run_main(&mut descriptors).expect("Expected array layer sampling");
 
-	descriptors.set_input(0, Value::U32(1));
-	assert_eq!(
-		executable.run_main(&mut descriptors),
-		Err(VmError::TypeMismatch {
-			expected: "f32".to_string(),
-			found: "u32".to_string(),
-		})
-	);
-
-	// An input the shader reads has to be set.
-	assert_eq!(
-		executable.run_main(&mut executable.bindings()),
-		Err(VmError::MissingStageInput {
-			input: "input 0".to_string()
-		})
-	);
+	assert_eq!(descriptors.output(0), Some(Value::Vec4F([7.0, 0.0, 0.0, 1.0])));
 }
 
 #[test]
-fn resources_bind_by_the_names_the_shader_gives_them() {
-	let executable = compile(
+fn texture_creation_rejects_overflowing_texel_counts() {
+	for (width, height, depth) in [(u32::MAX, u32::MAX, u32::MAX), (u32::MAX, u32::MAX, 1)] {
+		assert_eq!(
+			Texture::new_3d(width, height, depth).expect_err("Expected texel count overflow"),
+			VmError::TextureTexelCountOverflow { width, height, depth }
+		);
+	}
+}
+
+#[test]
+fn integer_textures_sample_nearest_level() {
+	let value = run_with_integer_textures(
 		r#"
-		Result: struct { color: vec4f, }
-		textures: descriptor<{ type: Texture2D, binding: 0, access: read, count: 2 }>;
-		result: descriptor<{ type: Result, binding: 1, access: write }>;
-		main: fn () -> void {
-			let index: u32 = 1;
-			result.color = fetch(textures[index], vec2u(0, 0));
+		main: fn () -> output { value: vec4f } {
+			let level_zero: u32 = texture_lod(packed, vec2f(0.75, 0.25), 0.0).x;
+			let still_level_zero: u32 = texture_lod(packed, vec2f(0.25, 0.75), 0.4).x;
+			let level_one: u32 = texture_lod(packed, vec2f(0.75, 0.25), 0.6).x;
+			let mask: u32 = texture_lod(masks, vec3f(0.75, 0.25, 0.75)).x;
+			let value: vec4f = vec4f(f32(level_zero), f32(still_level_zero), f32(level_one), f32(mask));
+			return { value };
 		}
 		"#,
 	);
-	let mut texture = Texture::from_texels(1, 1, &[[0.25, 0.5, 0.75, 1.0]]);
-	let mut result = executable.buffer("result");
-
-	let mut descriptors = executable.bindings();
-	// Only element 1 of the array is read, so only it needs a texture.
-	descriptors.bind_texture(("textures", 1), &mut texture);
-	descriptors.bind_buffer("result", &mut result);
-	executable
-		.run_main(&mut descriptors)
-		.expect("Expected named descriptors to bind");
-	assert_eq!(result.read_as("color"), Ok([0.25, 0.5, 0.75, 1.0]));
+	assert_eq!(value, Value::Vec4F([2.0, 3.0, 9.0, 77.0]));
 }
 
 #[test]
-#[should_panic(expected = "declares no descriptor named `results`")]
-fn binding_at_a_name_the_shader_does_not_declare_panics() {
-	let executable = compile(
+fn integer_textures_fetch_gather_and_border_zero() {
+	let value = run_with_integer_textures(
 		r#"
-		Result: struct { value: f32, }
-		result: descriptor<{ type: Result, binding: 0, access: write }>;
-		main: fn () -> void {
-			result.value = 1.0;
+		main: fn () -> output { value: vec4f } {
+			let fetched: vec4u = fetch(packed, vec2u(0, 1));
+			let quad: vec4u = gather(packed, vec2f(0.5, 0.5));
+			let outside: u32 = texture_lod(packed, vec2f(1.5, 0.5), 0.0).x;
+			let value: vec4f = vec4f(
+				f32(fetched.x + fetched.y + fetched.z + fetched.w),
+				f32(quad.x * 1000 + quad.y * 100 + quad.z * 10 + quad.w),
+				f32(outside),
+				f32(texture_lod(masks, vec3f(0.25, 0.25, 0.25)).x)
+			);
+			return { value };
 		}
 		"#,
 	);
-	let mut result = executable.buffer("result");
-
-	executable.bindings().bind_buffer("results", &mut result);
+	assert_eq!(value, Value::Vec4F([3.0, 3421.0, 0.0, 0.0]));
 }
 
-/// Verifies `load` reads each input attachment at the fragment's own pixel, through a helper function too, with an
-/// `r32ui` attachment's texel in `x`.
 #[test]
-fn input_attachments_load_the_texel_under_the_fragment() {
+fn texture_access_rejects_cross_format_views() {
+	let mut texture = Texture::new(1, 1).expect("Expected texture");
+	texture.write_u32([0, 0], 7).expect("Expected integer write");
+	assert_eq!(texture.fetch_u32([0, 0]), Ok(7));
+	assert!(matches!(
+		texture.fetch([0, 0]),
+		Err(VmError::TextureFormatMismatch {
+			expected: "float RGBA",
+			found: "u32",
+		})
+	));
+
+	texture.write([0, 0], [0.25, 0.5, 0.75, 1.0]).expect("Expected float write");
+	assert_eq!(texture.fetch([0, 0]), Ok([0.25, 0.5, 0.75, 1.0]));
+	assert!(matches!(
+		texture.fetch_u32([0, 0]),
+		Err(VmError::TextureFormatMismatch {
+			expected: "u32",
+			found: "float RGBA",
+		})
+	));
+}
+
+#[test]
+fn input_attachments_load_texel_at_fragment_pixel() {
 	let executable = compile(
 		r#"
 		albedo: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>;
 		packed: descriptor<{ type: InputAttachment<r32ui>, binding: 1, access: read, attachment: 1 }>;
-		shade: fn () -> vec4f {
-			return load(albedo) * 2.0;
-		}
+		shade: fn () -> vec4f { return load(albedo) * 2.0; }
 		main: fn () -> output { color: vec4f, id: u32 } {
 			let color: vec4f = shade();
 			let id: u32 = load(packed).x;
@@ -671,216 +578,27 @@ fn input_attachments_load_the_texel_under_the_fragment() {
 		"#,
 	);
 
-	let mut albedo = Texture::new(2, 2).expect("Expected a 2x2 texture");
-	let mut packed = Texture::new(2, 2).expect("Expected a 2x2 texture");
+	let mut albedo = Texture::new(2, 2).expect("Expected 2x2 texture");
+	let mut packed = Texture::new(2, 2).expect("Expected 2x2 texture");
 	for (index, coord) in [[0, 0], [1, 0], [0, 1], [1, 1]].into_iter().enumerate() {
 		let value = index as f32 * 0.125;
-		albedo
-			.write(coord, [value, value + 0.5, 0.25, 1.0])
-			.expect("Expected a texel write");
-		packed
-			.write_u32(coord, 100 + index as u32)
-			.expect("Expected an integer texel write");
+		albedo.write(coord, [value, value + 0.5, 0.25, 1.0]).expect("Expected write");
+		packed.write_u32(coord, 100 + index as u32).expect("Expected integer write");
 	}
 
 	let mut descriptors = executable.bindings();
 	descriptors.bind_texture("albedo", &mut albedo);
 	descriptors.bind_texture("packed", &mut packed);
-	let lane = Lane {
-		thread_id: [0, 1],
-		..Lane::default()
-	};
 	executable
-		.run_lane(&mut descriptors, &ExecutionConfig::default(), lane)
+		.run_lane(&mut descriptors, &ExecutionConfig::default(), pixel_lane([0, 1]))
 		.expect("Expected input attachment execution");
 
 	assert_eq!(descriptors.output(0), Some(Value::Vec4F([0.5, 1.5, 0.5, 2.0])));
 	assert_eq!(descriptors.output(1), Some(Value::U32(102)));
 }
 
-/// Runs a program whose `main` returns one `value` output and returns that value.
-fn run_value_output(source: &str) -> Value {
-	let executable = compile(source);
-
-	let mut descriptors = executable.bindings();
-	executable
-		.run_main(&mut descriptors)
-		.expect("Expected value-output source to execute");
-
-	descriptors.output(0).expect("Expected output value")
-}
-
 #[test]
-fn locals_named_like_vector_components_keep_their_own_values() {
-	let value = run_value_output(
-		r#"
-		main: fn () -> output { value: f32 } {
-			let x: f32 = 10.0;
-			let y: f32 = 20.0;
-			let point: vec2f = vec2f(1.0, 2.0);
-			let value: f32 = point.x + point.y + x + y;
-			return { value };
-		}
-		"#,
-	);
-
-	assert_eq!(value, Value::F32(33.0));
-}
-
-#[test]
-fn stores_to_local_members_change_only_that_member() {
-	let vector = run_value_output(
-		r#"
-		main: fn () -> output { value: vec2f } {
-			let value: vec2f = vec2f(1.0, 2.0);
-			value.x = 5.0;
-			return { value };
-		}
-		"#,
-	);
-	let nested = run_value_output(
-		r#"
-		Probe: struct { weight: f32, position: vec3f, }
-		main: fn () -> output { value: vec3f } {
-			let probe: Probe = Probe(1.0, vec3f(2.0, 3.0, 4.0));
-			probe.position.z = probe.weight + 8.0;
-			probe.weight = 0.0;
-			let value: vec3f = probe.position;
-			return { value };
-		}
-		"#,
-	);
-	let parameter = run_value_output(
-		r#"
-		raise: fn (point: vec2f) -> vec2f {
-			point.y = point.y + 1.0;
-			return point;
-		}
-		main: fn () -> output { value: vec2f } {
-			let value: vec2f = raise(vec2f(1.0, 2.0));
-			return { value };
-		}
-		"#,
-	);
-
-	let matrix = run_value_output(
-		r#"
-		main: fn () -> output { value: vec4f } {
-			let basis: mat4f = mat4f(
-				vec4f(1.0, 0.0, 0.0, 0.0),
-				vec4f(0.0, 1.0, 0.0, 0.0),
-				vec4f(0.0, 0.0, 1.0, 0.0),
-				vec4f(0.0, 0.0, 0.0, 1.0)
-			);
-			basis.y.x = 6.0;
-			let value: vec4f = basis.y;
-			return { value };
-		}
-		"#,
-	);
-
-	assert_eq!(vector, Value::Vec2F([5.0, 2.0]));
-	assert_eq!(matrix, Value::Vec4F([6.0, 1.0, 0.0, 0.0]));
-	assert_eq!(nested, Value::Vec3F([2.0, 3.0, 9.0]));
-	assert_eq!(parameter, Value::Vec2F([1.0, 3.0]));
-}
-
-#[test]
-fn stores_to_indexed_local_elements_change_only_that_element() {
-	let array = run_value_output(
-		r#"
-		main: fn () -> output { value: u32 } {
-			let values: u32[3] = u32[3](1, 2, 3);
-			let i: u32 = 1;
-			values[i] = 20;
-			values[i + 1] = values[0] + values[i];
-			let value: u32 = values[0] + values[1] * 10 + values[2] * 1000;
-			return { value };
-		}
-		"#,
-	);
-	let nested = run_value_output(
-		r#"
-		main: fn () -> output { value: vec2f } {
-			let points: vec2f[2] = vec2f[2](vec2f(1.0, 2.0), vec2f(3.0, 4.0));
-			let i: u32 = 1;
-			points[i].y = 9.0;
-			let value: vec2f = points[i];
-			return { value };
-		}
-		"#,
-	);
-	let matrix = run_value_output(
-		r#"
-		main: fn () -> output { value: vec4f } {
-			let basis: mat4f = mat4f(
-				vec4f(1.0, 0.0, 0.0, 0.0),
-				vec4f(0.0, 1.0, 0.0, 0.0),
-				vec4f(0.0, 0.0, 1.0, 0.0),
-				vec4f(0.0, 0.0, 0.0, 1.0)
-			);
-			let column: u32 = 2;
-			basis[column] = vec4f(5.0, 6.0, 7.0, 8.0);
-			let value: vec4f = basis[column];
-			return { value };
-		}
-		"#,
-	);
-
-	assert_eq!(array, Value::U32(1 + 20 * 10 + 21 * 1000));
-	assert_eq!(nested, Value::Vec2F([3.0, 9.0]));
-	assert_eq!(matrix, Value::Vec4F([5.0, 6.0, 7.0, 8.0]));
-}
-
-#[test]
-fn indexed_local_stores_reject_out_of_bounds_indices() {
-	let executable = compile(
-		r#"
-		main: fn () -> output { value: u32 } {
-			let values: u32[2] = u32[2](1, 2);
-			let i: u32 = 2;
-			values[i] = 5;
-			let value: u32 = values[0];
-			return { value };
-		}
-		"#,
-	);
-	let mut descriptors = executable.bindings();
-
-	assert_eq!(
-		executable.run_main(&mut descriptors),
-		Err(VmError::BufferArrayIndexOutOfBounds { index: 2, count: 2 })
-	);
-}
-
-#[test]
-fn call_results_expose_their_members() {
-	let intrinsic = run_value_output(
-		r#"
-		main: fn () -> output { value: f32 } {
-			let value: f32 = normalize(vec2f(3.0, 4.0)).x;
-			return { value };
-		}
-		"#,
-	);
-	let function = run_value_output(
-		r#"
-		Probe: struct { weight: f32, position: vec2f, }
-		make: fn () -> Probe { return Probe(1.0, vec2f(2.0, 3.0)); }
-		main: fn () -> output { value: f32 } {
-			let value: f32 = make().position.y;
-			return { value };
-		}
-		"#,
-	);
-
-	assert_eq!(intrinsic, Value::F32(0.6));
-	assert_eq!(function, Value::F32(3.0));
-}
-
-/// Verifies a `StorageImage3D` reports three sizes and loads and writes the texel a `vec3u` names.
-#[test]
-fn storage_image_3d_reads_and_writes_the_texel_a_vec3u_names() {
+fn storage_image_3d_reports_size_loads_and_writes() {
 	let executable = compile(
 		r#"
 		cells: descriptor<{ type: StorageImage3D<rgba16f>, binding: 0, access: read_write }>;
@@ -893,11 +611,208 @@ fn storage_image_3d_reads_and_writes_the_texel_a_vec3u_names() {
 		"#,
 	);
 
-	let mut cells = Texture::new_3d(2, 3, 4).expect("Expected a volume");
-	cells.write_3d([0, 1, 2], [5.0, 0.0, 0.0, 0.0]).expect("Expected a texel write");
+	let mut cells = Texture::new_3d(2, 3, 4).expect("Expected 3D volume");
+	cells.write_3d([0, 1, 2], [5.0, 0.0, 0.0, 0.0]).expect("Expected texel write");
 	let mut descriptors = executable.bindings();
 	descriptors.bind_image("cells", &mut cells);
 	executable.run_main(&mut descriptors).expect("Expected volume execution");
 
-	assert_eq!(cells.fetch_3d([1, 2, 3]).expect("Expected the written texel"), [6.0, 2.0, 3.0, 4.0]);
+	assert_eq!(cells.fetch_3d([1, 2, 3]), Ok([6.0, 2.0, 3.0, 4.0]));
+}
+
+// --- Locals, member/index stores & intrinsics ---
+
+#[test]
+fn locals_named_like_vector_components_keep_own_values() {
+	let value = run_value_output(
+		r#"
+		main: fn () -> output { value: f32 } {
+			let x: f32 = 10.0;
+			let y: f32 = 20.0;
+			let point: vec2f = vec2f(1.0, 2.0);
+			let value: f32 = point.x + point.y + x + y;
+			return { value };
+		}
+		"#,
+	);
+	assert_eq!(value, Value::F32(33.0));
+}
+
+#[test]
+fn stores_to_local_members_change_only_target_member() {
+	assert_eq!(
+		run_value_output(
+			r#"
+			main: fn () -> output { value: vec2f } {
+				let value: vec2f = vec2f(1.0, 2.0);
+				value.x = 5.0;
+				return { value };
+			}
+			"#,
+		),
+		Value::Vec2F([5.0, 2.0])
+	);
+	assert_eq!(
+		run_value_output(
+			r#"
+			Probe: struct { weight: f32, position: vec3f, }
+			main: fn () -> output { value: vec3f } {
+				let probe: Probe = Probe(1.0, vec3f(2.0, 3.0, 4.0));
+				probe.position.z = probe.weight + 8.0;
+				probe.weight = 0.0;
+				let value: vec3f = probe.position;
+				return { value };
+			}
+			"#,
+		),
+		Value::Vec3F([2.0, 3.0, 9.0])
+	);
+	assert_eq!(
+		run_value_output(
+			r#"
+			raise: fn (point: vec2f) -> vec2f {
+				point.y = point.y + 1.0;
+				return point;
+			}
+			main: fn () -> output { value: vec2f } {
+				let value: vec2f = raise(vec2f(1.0, 2.0));
+				return { value };
+			}
+			"#,
+		),
+		Value::Vec2F([1.0, 3.0])
+	);
+	assert_eq!(
+		run_value_output(
+			r#"
+			main: fn () -> output { value: vec4f } {
+				let basis: mat4f = mat4f(
+					vec4f(1.0, 0.0, 0.0, 0.0), vec4f(0.0, 1.0, 0.0, 0.0),
+					vec4f(0.0, 0.0, 1.0, 0.0), vec4f(0.0, 0.0, 0.0, 1.0)
+				);
+				basis.y.x = 6.0;
+				let value: vec4f = basis.y;
+				return { value };
+			}
+			"#,
+		),
+		Value::Vec4F([6.0, 1.0, 0.0, 0.0])
+	);
+}
+
+#[test]
+fn stores_to_indexed_local_elements_change_only_target_element() {
+	assert_eq!(
+		run_value_output(
+			r#"
+			main: fn () -> output { value: u32 } {
+				let values: u32[3] = u32[3](1, 2, 3);
+				let i: u32 = 1;
+				values[i] = 20;
+				values[i + 1] = values[0] + values[i];
+				let value: u32 = values[0] + values[1] * 10 + values[2] * 1000;
+				return { value };
+			}
+			"#,
+		),
+		Value::U32(1 + 20 * 10 + 21 * 1000)
+	);
+	assert_eq!(
+		run_value_output(
+			r#"
+			main: fn () -> output { value: vec2f } {
+				let points: vec2f[2] = vec2f[2](vec2f(1.0, 2.0), vec2f(3.0, 4.0));
+				let i: u32 = 1;
+				points[i].y = 9.0;
+				let value: vec2f = points[i];
+				return { value };
+			}
+			"#,
+		),
+		Value::Vec2F([3.0, 9.0])
+	);
+	assert_eq!(
+		run_value_output(
+			r#"
+			main: fn () -> output { value: vec4f } {
+				let basis: mat4f = mat4f(
+					vec4f(1.0, 0.0, 0.0, 0.0), vec4f(0.0, 1.0, 0.0, 0.0),
+					vec4f(0.0, 0.0, 1.0, 0.0), vec4f(0.0, 0.0, 0.0, 1.0)
+				);
+				let column: u32 = 2;
+				basis[column] = vec4f(5.0, 6.0, 7.0, 8.0);
+				let value: vec4f = basis[column];
+				return { value };
+			}
+			"#,
+		),
+		Value::Vec4F([5.0, 6.0, 7.0, 8.0])
+	);
+}
+
+#[test]
+fn indexed_local_stores_reject_out_of_bounds() {
+	let executable = compile(
+		r#"
+		main: fn () -> output { value: u32 } {
+			let values: u32[2] = u32[2](1, 2);
+			let i: u32 = 2;
+			values[i] = 5;
+			let value: u32 = values[0];
+			return { value };
+		}
+		"#,
+	);
+	assert_eq!(
+		executable.run_main(&mut executable.bindings()),
+		Err(VmError::BufferArrayIndexOutOfBounds { index: 2, count: 2 })
+	);
+}
+
+#[test]
+fn call_results_expose_their_members() {
+	assert_eq!(
+		run_value_output(
+			r#"
+			main: fn () -> output { value: f32 } {
+				let value: f32 = normalize(vec2f(3.0, 4.0)).x;
+				return { value };
+			}
+			"#,
+		),
+		Value::F32(0.6)
+	);
+	assert_eq!(
+		run_value_output(
+			r#"
+			Probe: struct { weight: f32, position: vec2f, }
+			make: fn () -> Probe { return Probe(1.0, vec2f(2.0, 3.0)); }
+			main: fn () -> output { value: f32 } {
+				let value: f32 = make().position.y;
+				return { value };
+			}
+			"#,
+		),
+		Value::F32(3.0)
+	);
+}
+
+#[test]
+fn bit_intrinsics_count_and_reinterpret_float_bits() {
+	let value = run_value_output(
+		r#"
+		main: fn () -> output { value: vec4f } {
+			let one: u32 = float_bits_to_uint(1.0);
+			let packed: u32 = (one & ~1023) | 5;
+			let value: vec4f = vec4f(
+				f32(bit_count(one)),
+				uint_bits_to_float(one),
+				f32(bit_count(255)),
+				f32(float_bits_to_uint(uint_bits_to_float(packed)) & 1023)
+			);
+			return { value };
+		}
+		"#,
+	);
+	assert_eq!(value, Value::Vec4F([7.0, 1.0, 8.0, 5.0]));
 }

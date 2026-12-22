@@ -8,7 +8,7 @@
 
 use std::{borrow::Cow, fmt};
 
-use smallbox::{SmallBox, smallbox, space::S4};
+use smallbox::{SmallBox, space::S4};
 use smallvec::SmallVec;
 
 use crate::core::{
@@ -34,7 +34,7 @@ const INLINE_SELECTOR_INPUT_CAPACITY: usize = 4;
 pub(crate) const MAX_AUDIO_GRAPH_NODES: usize = resource_management::resources::audio::audio_graph::MAX_NODES;
 const RANDOM_STATE_INCREMENT: u64 = 0x9E37_79B9_7F4A_7C15;
 pub(crate) type AudioProcessors = SmallVec<[AudioProcessor; INLINE_AUDIO_NODE_CAPACITY]>;
-pub(crate) type RuntimeAudioProcessors = SmallVec<[SmallBox<dyn RuntimeAudioProcessor + Send, S4>; INLINE_AUDIO_NODE_CAPACITY]>;
+pub(crate) type RuntimeAudioProcessors = SmallVec<[RuntimeAudioProcessor; INLINE_AUDIO_NODE_CAPACITY]>;
 pub(super) type SelectorInputs = SmallVec<[AudioNodeId; INLINE_SELECTOR_INPUT_CAPACITY]>;
 pub(super) type SelectorCommits = SmallVec<[SelectorCommit; MAX_AUDIO_GRAPH_NODES]>;
 pub(super) type RuntimeCustomFunction = Box<dyn FnMut(AudioGraphTime, &mut [f32], usize) + Send>;
@@ -44,11 +44,9 @@ pub use authoring::AudioGraph;
 pub(crate) use nodes::{
 	AudioNode, AudioNodeId, CustomAudioFunction, NodeProperties, RandomNode, RoundRobinNode, SelectorCommit,
 };
-#[cfg(test)]
-pub(crate) use plan::AudioGraphRenderPlan;
 pub(crate) use plan::{
-	AudioProcessContext, AudioProcessor, CompiledAudioGraph, PlaybackRate, PreparedAudioGraphRenderPlan,
-	RuntimeAudioProcessor, SamplePlaybackMode,
+	AudioGraphRenderPlan, AudioProcessContext, AudioProcessor, CompiledAudioGraph, PlaybackRate,
+	PreparedAudioGraphRenderPlan, RuntimeAudioProcessor, SamplePlaybackMode,
 };
 pub use publish::AudioGraphFactory;
 pub use time::AudioGraphTime;
@@ -158,18 +156,18 @@ mod tests {
 		let replacement = listener.read().expect("derived selection");
 
 		assert_eq!(first.data().resource_id, "audio/a.wav");
-		assert_eq!(first.data().playback_mode, SamplePlaybackMode::Loop);
+		assert_eq!(first.data().plan.playback_mode, SamplePlaybackMode::Loop);
 		assert_eq!(
-			&first.data().processors[..],
+			&first.data().plan.processors[..],
 			&[AudioProcessor::PitchShift(0.5), AudioProcessor::Gain(0.125)]
 		);
 		assert_eq!(second.data().resource_id, "audio/b.wav");
-		assert_eq!(second.data().playback_rate.numerator, 3);
-		assert_eq!(second.data().playback_rate.denominator, 2);
-		assert_eq!(&second.data().processors[..], &[AudioProcessor::Gain(0.25)]);
+		assert_eq!(second.data().plan.playback_rate.numerator, 3);
+		assert_eq!(second.data().plan.playback_rate.denominator, 2);
+		assert_eq!(&second.data().plan.processors[..], &[AudioProcessor::Gain(0.25)]);
 		assert_eq!(third.data().resource_id, "audio/c.wav");
 		assert_eq!(
-			&third.data().processors[..],
+			&third.data().plan.processors[..],
 			&[AudioProcessor::PitchShift(2.0), AudioProcessor::Gain(0.25)]
 		);
 		assert_eq!(fourth.data().resource_id, "audio/a.wav");
@@ -360,14 +358,14 @@ mod tests {
 			.compile()
 			.expect("valid graph");
 
-		assert_eq!(&compiled.processors[..], &[AudioProcessor::Gain(0.125)]);
+		assert_eq!(&compiled.plan.processors[..], &[AudioProcessor::Gain(0.125)]);
 
 		let separated = gain(pitch_shift(gain(sample("audio/music.ogg"), 0.5), 2.0), 0.25)
 			.compile()
 			.expect("valid graph");
 
 		assert_eq!(
-			&separated.processors[..],
+			&separated.plan.processors[..],
 			&[
 				AudioProcessor::Gain(0.5),
 				AudioProcessor::PitchShift(2.0),
@@ -427,17 +425,17 @@ mod tests {
 			.compile()
 			.expect("valid graph");
 
-		assert!(compiled.muted);
-		assert!(compiled.processors.is_empty());
-		assert_eq!(compiled.playback_rate, PlaybackRate::from_rate(1.5));
-		assert_eq!(compiled.muted_drain_latency, PITCH_SHIFT_LATENCY);
+		assert!(compiled.plan.muted);
+		assert!(compiled.plan.processors.is_empty());
+		assert_eq!(compiled.plan.playback_rate, PlaybackRate::from_rate(1.5));
+		assert_eq!(compiled.plan.muted_drain_latency, PITCH_SHIFT_LATENCY);
 
 		let compiled = gain(pitch_shift(sample("audio/music.ogg"), 2.0), 0.0)
 			.compile()
 			.expect("valid graph");
 
-		assert!(compiled.muted);
-		assert!(compiled.processors.is_empty());
-		assert_eq!(compiled.muted_drain_latency, PITCH_SHIFT_LATENCY);
+		assert!(compiled.plan.muted);
+		assert!(compiled.plan.processors.is_empty());
+		assert_eq!(compiled.plan.muted_drain_latency, PITCH_SHIFT_LATENCY);
 	}
 }

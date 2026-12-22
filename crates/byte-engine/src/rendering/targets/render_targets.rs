@@ -10,11 +10,7 @@ use utils::RGBA;
 /// The most render targets one sink may hold, which sizes [`TargetSet`].
 pub(crate) const MAX_TARGETS_PER_SINK: usize = 256;
 
-/// The `TargetId` struct names one render target among its sink's, so a scene pipeline can ask its sink whether an
-/// enabled pass reads what it writes.
-///
-/// Get one from `crate::rendering::RenderPassBuilder::target_id` when the pipeline creates the target, and test it
-/// with `crate::rendering::Sink::reads` each frame.
+/// Per-sink render target identifier for querying whether enabled passes read a target via `Sink::reads`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetId(u8);
 
@@ -25,9 +21,7 @@ impl TargetId {
 	}
 }
 
-/// The `TargetSet` struct holds a set of one sink's render targets, such as the ones its enabled passes read this frame.
-///
-/// The renderer builds one per sink and frame and hands it to `crate::rendering::Sink::with_read_targets`.
+/// Bitset of one sink's render targets (e.g. targets read by enabled passes this frame).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TargetSet([u64; MAX_TARGETS_PER_SINK / 64]);
 
@@ -50,11 +44,7 @@ impl TargetSet {
 	}
 }
 
-/// The `RenderNode` enum identifies one step of a sink's frame, so render targets can tell when each image is used.
-///
-/// The derived order is the order the renderer records a sink's steps in: every scene pipeline manager, then every
-/// post-scene pass in registration order, then the presentation copy, then the overlays that draw over the final
-/// target.
+/// Step in a sink's frame; variant order matches recording order (scenes, passes, presentation, overlays, debug views).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RenderNode {
 	/// A scene pipeline manager, by registration index.
@@ -63,8 +53,7 @@ pub(crate) enum RenderNode {
 	Pass(usize),
 	/// The copy that presents scene color when no post-scene pass writes the swapchain.
 	Presentation,
-	/// A post-scene overlay that draws over the sink's final target, by registration index; see
-	/// `crate::rendering::RenderFeature::draws_over`.
+	/// Post-scene overlay drawing over the sink's final target, by registration index.
 	Over(usize),
 	/// The pass that tiles the shown debug views over the presented image; see `crate::rendering::debug::debug_views`.
 	DebugView,
@@ -77,11 +66,7 @@ impl RenderNode {
 	}
 }
 
-/// The `FirstUse` struct names a render target that a node is the first to use in a frame.
-///
-/// The renderer gives the target new contents before that node records: a discard when the node records commands,
-/// or `clear` when it records nothing, so later nodes never read memory another target used. A shared-memory target
-/// no later node uses has no `clear`, since nothing reads what an idle node left in it.
+/// Target first used by `node`; discarded if `node` records, or cleared with `clear` if idle and later nodes read it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FirstUse {
 	pub(crate) node: RenderNode,
@@ -89,37 +74,25 @@ pub(crate) struct FirstUse {
 	pub(crate) clear: Option<ghi::ClearValue>,
 }
 
-/// The `SinkTargetPlan` struct is one frame's plan for a sink's shared-memory render targets.
-///
-/// Pass `members` to [`ghi::submission::frame::Frame::place_image_group`], then initialize each [`FirstUse`] before its node.
+/// Frame plan for a sink's shared-memory targets: pass `members` to `place_image_group`, then initialize `first_uses`.
 pub(crate) struct SinkTargetPlan {
 	pub(crate) group: ghi::ImageGroupHandle,
 	pub(crate) members: SmallVec<[ghi::ImageGroupMember; 32]>,
 	pub(crate) first_uses: SmallVec<[FirstUse; 32]>,
 }
 
-/// The `Placement` enum is how a render target gets its memory and its first contents each frame.
-///
-/// Pass it to [`RenderTargets::insert`] for the image a render pass builds.
+/// Memory placement and per-frame initialization policy for a render target passed to [`RenderTargets::insert`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
-	/// The image belongs to its sink's image group and shares memory with targets whose uses do not overlap. Its first
-	/// node each frame writes it, or the renderer clears it when that node records nothing.
+	/// Aliased inside the sink's image group; cleared if its first node is idle and later nodes read it.
 	Member,
 	/// The image keeps its contents across frames, which its passes update themselves.
 	Persistent,
-	/// The image keeps one copy per frame in flight, so the next frame can read this frame's copy as history. Its first
-	/// node writes this frame's copy, or the renderer clears it when that node records nothing. It holds the image's
-	/// per-frame handle, which [`RenderTargets::history`] returns.
+	/// One copy per frame in flight so the next frame can read history via [`RenderTargets::history`]; cleared if first node is idle.
 	PerFrame(ghi::ImageHandle),
 }
 
-/// The `TargetScale` struct says how a render target's size follows its sink's extent, so the image keeps its
-/// relation to the sink through every resize.
-///
-/// Pass it to [`RenderTargets::insert`]; render passes pick one through
-/// [`crate::rendering::render_pass::RenderPassBuilder::create_scaled_render_target`] or
-/// [`crate::rendering::render_pass::RenderPassBuilder::create_tiled_render_target`].
+/// Sizing rule relative to a sink's extent so targets track resizes consistently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetScale {
 	divisor: u32,
@@ -166,17 +139,14 @@ struct Target {
 	format: ghi::Formats,
 	/// Every use the image was built for.
 	uses: ghi::Uses,
-	/// The `main` this target replaces and the node that writes the replacement, when the target can be that `main`'s
-	/// image in a frame the node records nothing; see [`RenderTargets::forward_main`].
+	/// Previous `main` and writing node when this target can alias it on idle frames; see [`RenderTargets::forward_main`].
 	forwards: Option<(usize, RenderNode)>,
-	/// The target built for more uses that this one is the image of in a frame the node says it writes through it;
-	/// see [`RenderTargets::stand_in`].
+	/// Wider-use image this target can alias when `node` writes through it; see [`RenderTargets::stand_in`].
 	stand_in: Option<(usize, RenderNode)>,
 	sink: usize,
 	/// How the image's size follows the sink's extent.
 	scale: TargetScale,
-	/// Whether the image follows the sink's output extent instead of its render extent: it was created by the
-	/// upscaling pass or a pass after it; see [`RenderTargets::begin_output`].
+	/// True from the upscaling pass onward so the image tracks output extent instead of render extent.
 	at_output: bool,
 	/// How the image gets its memory and its first contents each frame.
 	placement: Placement,
@@ -184,10 +154,7 @@ struct Target {
 	debug_slot: Option<u32>,
 }
 
-/// The `RenderTargets` struct tracks sink-scoped render images, their names, and the graph nodes that use them.
-///
-/// Render passes reach it through `crate::rendering::RenderPassBuilder`, which registers every target a pass
-/// creates or uses, and the renderer asks it each frame how to size and place those targets.
+/// Tracks sink-scoped render images, names, and node accesses so the renderer can size and alias them each frame.
 pub struct RenderTargets {
 	/// Every render-target image, indexed by the image index the other lists refer to.
 	targets: Vec<Target>,
@@ -224,10 +191,7 @@ impl RenderTargets {
 		}
 	}
 
-	/// Returns the image group of a sink, creating it on first use.
-	///
-	/// Build shared-memory targets into it with [`ghi::resources::image::Builder::group`], then register them with
-	/// [`Self::insert`] as members.
+	/// Returns or lazily creates `sink_id`'s shared-memory image group for [`Placement::Member`] targets.
 	pub(crate) fn group(&mut self, sink_id: usize, context: &mut ghi::implementation::Context) -> ghi::ImageGroupHandle {
 		if let Some((_, group)) = self.groups.iter().find(|(sink, _)| *sink == sink_id) {
 			return *group;
@@ -237,13 +201,7 @@ impl RenderTargets {
 		group
 	}
 
-	/// Makes every target `sink_id` creates from now on follow its output extent instead of its render extent. The
-	/// upscaling pass calls it, through `crate::rendering::RenderPassBuilder::create_output_main_render_target`,
-	/// before it creates `main`; see the [render scale](/docs/reference/rendering#render-scale) specification.
-	///
-	/// # Panics
-	///
-	/// Panics when the sink already has an upscaling pass.
+	/// Switches subsequent targets for `sink_id` from render extent to output extent (called by the upscaling pass; panics if called twice).
 	pub(crate) fn begin_output(&mut self, sink_id: usize) {
 		assert!(
 			!self.is_output(sink_id),
@@ -257,11 +215,7 @@ impl RenderTargets {
 		self.output_sinks.contains(&sink_id)
 	}
 
-	/// Inserts a render-target image for a sink and returns its storage index.
-	///
-	/// The renderer sizes the image to the sink extent by `scale`.
-	/// A [`Placement::Member`] image was built into the sink's image group, so the renderer places it with the group
-	/// instead of resizing it alone.
+	/// Registers a sink target sized by `scale` ([`Placement::Member`] targets are placed with the sink's image group) and returns its index.
 	pub fn insert(
 		&mut self,
 		name: String,
@@ -307,13 +261,7 @@ impl RenderTargets {
 		index
 	}
 
-	/// Lets the replacement for `main` at `replacement`, which `node` writes, be the image of the `main` it replaces,
-	/// at `source`, in every frame `node` records nothing, and returns whether it can.
-	///
-	/// It can when both share memory with their sink's other targets and `source` has the replacement's format, extent,
-	/// and uses, so every reader and writer of the replacement can use `source`'s image instead. [`Self::plan`] then
-	/// places the replacement as that image in the frames it is told the node is idle. When this returns `false`, the
-	/// caller copies `main` into the replacement on those frames.
+	/// Allows `replacement` to alias `source` when `node` is idle (avoiding a copy) if both are compatible group members.
 	pub(crate) fn forward_main(&mut self, replacement: usize, source: usize, node: RenderNode) -> bool {
 		let forwards = self.can_be_image_of(replacement, source);
 		if forwards {
@@ -322,12 +270,7 @@ impl RenderTargets {
 		forwards
 	}
 
-	/// Lets the target at `target`, which `node` writes, be the image of the target at `stand_in`, built for more
-	/// uses, in every frame [`Self::plan`] is told the node writes through it, and returns whether it can.
-	///
-	/// Use it for a use that costs every reader of the target, such as storage, which stops an Apple GPU from keeping
-	/// an image compressed, and that the node needs only in some frames. It can under the conditions of
-	/// [`Self::forward_main`].
+	/// Allows `target` to alias wider-use `stand_in` when `node` needs extra uses (e.g. storage that disables compression) only on some frames.
 	pub(crate) fn stand_in(&mut self, target: usize, stand_in: usize, node: RenderNode) -> bool {
 		let stands_in = self.can_be_image_of(target, stand_in);
 		if stands_in {
@@ -341,9 +284,7 @@ impl RenderTargets {
 		self.targets[index].uses
 	}
 
-	/// Reports whether every reader and writer of the target at `target` can use the image of the target at `source`
-	/// instead: both share memory with their sink's other targets, and `source` has the target's format, extent, and
-	/// uses.
+	/// True if `source` can back `target` (both group members with matching sink, format, extent, and superset uses).
 	fn can_be_image_of(&self, target: usize, source: usize) -> bool {
 		let (from, to) = (&self.targets[source], &self.targets[target]);
 		from.sink == to.sink
@@ -355,9 +296,7 @@ impl RenderTargets {
 			&& to.placement == Placement::Member
 	}
 
-	/// Returns the target whose image the target at `index` is while the nodes in `idle` record nothing and the nodes
-	/// in `standing_in` write through their stand-ins: the nearest `main` before it whose node records, that `main`'s
-	/// stand-in when its node writes through it, or itself.
+	/// Resolves `index` through idle-node forwards and active stand-ins to its backing image index.
 	fn forwarded(&self, index: usize, idle: &[RenderNode], standing_in: &[RenderNode]) -> usize {
 		let mut image = index;
 		loop {
@@ -370,12 +309,7 @@ impl RenderTargets {
 		}
 	}
 
-	/// Returns a sink's debug target pool in slot order, creating its `pool_size` images on the first call.
-	///
-	/// The pool images are output-sized, sink-color-format storage images named `Debug View <slot>`, so screenshots
-	/// capture them by name; `build_image` builds each from its builder. A slot stays `1×1` until
-	/// a view takes it, which [`Self::get_images_for_sink`] reads, so an idle pool costs almost nothing. Returns the image
-	/// indices too, for the caller to record as accesses.
+	/// Returns or creates `sink_id`'s output-sized debug target pool (`Debug View <slot>`); unused slots stay `1×1`.
 	pub(crate) fn debug_pool(
 		&mut self,
 		sink_id: usize,
@@ -407,8 +341,7 @@ impl RenderTargets {
 					TargetScale::FULL,
 					Placement::Persistent,
 				);
-				// The tiling pass presents the slots over the sink's final output, so they follow the output extent even
-				// when a pass before the upscaler creates the pool.
+				// Debug slots tile over final output, so they follow output extent even if created before upscaling.
 				self.targets[index].debug_slot = Some(slot);
 				self.targets[index].at_output = true;
 				(index, image)
@@ -470,9 +403,7 @@ impl RenderTargets {
 			.any(|(later_sink, later_name, _)| later_sink == sink && later_name == name)
 	}
 
-	/// Records the images one node of a sink uses, by image index.
-	///
-	/// The renderer calls this once per node after building it, so [`Self::plan`] can tell when each target is used.
+	/// Records image indices accessed by `node` so [`Self::plan`] can compute target lifetimes.
 	pub(crate) fn record_node(&mut self, sink_id: usize, node: RenderNode, accesses: impl IntoIterator<Item = usize>) {
 		let mut accesses = accesses.into_iter().collect::<SmallVec<[usize; 8]>>();
 		accesses.sort_unstable();
@@ -480,15 +411,7 @@ impl RenderTargets {
 		self.node_accesses.push((sink_id, node, accesses));
 	}
 
-	/// Plans one frame of a sink's shared-memory targets: each member's extent and lifetime, and the node that uses each
-	/// member or per-frame target first. Returns `None` when the sink has no image group.
-	///
-	/// `idle` are the sink's nodes that record nothing this frame. A replacement for `main` whose node is idle, and that
-	/// [`Self::forward_main`] accepted, is placed as the image of the `main` before it, which lives until the
-	/// replacement's last use, so the nodes after it read and draw that `main` with no copy.
-	///
-	/// `standing_in` are the sink's nodes that write through a stand-in this frame; see [`Self::stand_in`]. Their
-	/// targets are placed as their stand-ins' images.
+	/// Plans shared-memory lifetimes and first-use initializations for `sink_id`, aliasing `idle` forwards and `standing_in` targets.
 	pub(crate) fn plan(
 		&self,
 		sink_id: usize,
@@ -539,8 +462,7 @@ impl RenderTargets {
 				plan.first_uses.push(FirstUse {
 					node: *node,
 					image: target.image,
-					// Nothing reads a shared-memory target after its only node, so an idle node needs no clear for it. A
-					// per-frame target is read again by the next frame, so it always gets one.
+					// Single-node members need no clear when idle (no later reader); per-frame history always does.
 					clear: (target.placement != Placement::Member || first != last).then(|| clear_value(target.format)),
 				});
 			}
@@ -548,10 +470,7 @@ impl RenderTargets {
 		Some(plan)
 	}
 
-	/// Reports whether a target still holds what the scene wrote once every scene pipeline manager has recorded.
-	///
-	/// Shared-memory targets that no scene manager uses get their contents later in the frame, so a capture after the
-	/// scene would read memory another target owns.
+	/// True if `name` holds valid data after scene passes (shared targets unused by scene nodes may be aliased to other data).
 	pub(crate) fn holds_scene_output(&self, name: &str, sink_id: usize) -> bool {
 		let Some(index) = self.get_image_index(name, sink_id) else {
 			return false;
@@ -562,11 +481,7 @@ impl RenderTargets {
 			})
 	}
 
-	/// Returns every image that follows the sink's extent on its own, with the extent it needs.
-	///
-	/// These are the targets outside the sink's image group; [`Self::plan`] sizes group members.
-	/// `debug_slots_taken` has one bit per debug pool slot, set while a view holds it: those slots follow the sink
-	/// extent, and the others stay `1×1`.
+	/// Yields non-group targets and their extents; untaken debug slots (`debug_slots_taken` bit 0) stay `1×1`.
 	pub(in super::super) fn get_images_for_sink(
 		&self,
 		index: usize,
@@ -587,9 +502,7 @@ impl RenderTargets {
 	}
 }
 
-/// The `SinkExtents` struct holds the two extents a sink's targets follow this frame, so the renderer sizes each
-/// target from the one its node renders at; see the [render scale](/docs/reference/rendering#render-scale)
-/// specification.
+/// Render and output extents for a sink this frame, used to size pre- and post-upscale targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SinkExtents {
 	/// The extent scene pipelines and the passes before the upscaling pass render at.
@@ -617,9 +530,7 @@ impl Target {
 	}
 }
 
-/// Returns the positions, in recording order, of the first and last of `nodes` that use the image at `index`.
-///
-/// An image no node uses gets the first position, so it still has memory.
+/// First and last recording-order node indices using `index` (defaults to `0..=0` so unused targets still get memory).
 fn lifetime(nodes: &[(RenderNode, &[usize])], index: usize) -> RangeInclusive<u32> {
 	let uses =
 		|(position, (_, accesses)): (usize, &(RenderNode, &[usize]))| accesses.contains(&index).then_some(position as u32);
@@ -663,8 +574,7 @@ mod tests {
 		(ghi::Formats::RGBA16F, uses)
 	}
 
-	/// Registers three shared-memory targets for sink 0: the scene writes `a`, the first pass reads `a` and writes `b`,
-	/// and the second pass reads `b` and writes `c`. Nodes are recorded out of order, as later managers can be.
+	/// Three chained shared targets (`a` -> `b` -> `c`) with out-of-order node registration.
 	fn chained_targets() -> (RenderTargets, [ghi::BaseImageHandle; 3]) {
 		let mut targets = RenderTargets::new();
 		targets.groups.push((0, ghi::debug::Device::new().create_image_group(None)));
@@ -685,8 +595,7 @@ mod tests {
 		(targets, images)
 	}
 
-	/// Shared targets live from their first to their last node in recording order, and each gets new contents at its
-	/// first node, unless only that node uses it, since nothing reads it then.
+	/// Verifies recording-order lifetimes and that single-node shared targets omit idle clears.
 	#[test]
 	fn shared_targets_live_from_their_first_to_their_last_node_in_recording_order() {
 		let (targets, [a, b, c]) = chained_targets();
@@ -720,9 +629,7 @@ mod tests {
 		);
 	}
 
-	/// A target is its stand-in's image in the frames its node writes through the stand-in, and its own image in every
-	/// other frame, as the [stand-in](/docs/reference/rendering#pipelines-and-passes) rule gives it. A stand-in built
-	/// for fewer uses than the target is refused.
+	/// Verifies stand-in aliasing on active frames and rejection of stand-ins with fewer uses.
 	#[test]
 	fn a_target_is_its_stand_ins_image_while_its_node_writes_through_it() {
 		// The scene writes `a`; the first pass reads it and writes `b`, or `b`'s stand-in; the second pass reads `b`.
@@ -762,9 +669,7 @@ mod tests {
 		);
 	}
 
-	/// An idle pass's replacement for `main` is placed as the `main` before it, which then lives until the replacement's
-	/// last reader, as the [idle pass](/docs/reference/rendering#pipelines-and-passes) rule gives it. A replacement built
-	/// unlike the `main` it replaces can't be that `main`'s image, so the caller copies instead.
+	/// Verifies idle-node `main` forwarding extends source lifetime and rejects incompatible replacements.
 	#[test]
 	fn an_idle_nodes_replacement_is_placed_as_the_main_it_replaces() {
 		let (mut targets, [a, b, c]) = chained_targets();
@@ -831,8 +736,7 @@ mod tests {
 		assert!(!targets.forward_main(storage, scene, RenderNode::Pass(0)));
 	}
 
-	/// Persistent targets resize alone, at their divisor, while shared targets are placed with their group, and they
-	/// hold scene output like the targets the scene uses.
+	/// Verifies persistent targets resize independently while group members are planned together.
 	#[test]
 	fn persistent_targets_resize_alone_while_shared_targets_are_placed_with_their_group() {
 		let (mut targets, _) = chained_targets();

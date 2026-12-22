@@ -56,8 +56,9 @@ fn camera_primitives_match_fresh_preparation() {
 		update_from_render(engine.render(), &mut data);
 		let extent = Extent::rectangle(width, 1080);
 		let (mut masks, mut fresh_masks) = (UiMaskTable::default(), UiMaskTable::default());
-		let actual = build_ui_primitives(&data, extent, &arena, Vec::new(), Some(&mut caches), &mut masks, &mut UiPaintTable::default(), None, None, None);
-		let expected = build_ui_primitives_uncached(&data, extent, &arena, Vec::new(), &mut fresh_masks, &mut UiPaintTable::default());
+		let mut actual = UiBuilt::default();
+		build_ui_primitives(&data, extent, &arena, &mut actual, Some(&mut caches), &mut masks, &mut UiPaintTable::default(), None, None, None);
+		let expected = build_ui_primitives_uncached(&data, extent, &arena, &mut fresh_masks, &mut UiPaintTable::default());
 		assert_eq!((actual.primitives, actual.steps, actual.images, actual.truncated), (expected.primitives, expected.steps, expected.images, expected.truncated));
 		assert_eq!(masks.entries(), fresh_masks.entries());
 	}
@@ -89,13 +90,13 @@ fn graph_camera_prepare(bencher: divan::Bencher, zoom: bool) {
 		engine.render().clone()
 	});
 	let (mut data, mut caches, mut masks, mut text) = (UiDrawList::default(), UiGeometryCaches::default(), UiMaskTable::default(), TextSystem::new());
-	let (mut glyphs, mut primitives, mut frame) = (UiGlyphCurves::new(UI_SLUG_CURVE_CAPACITY, UI_SLUG_BAND_CAPACITY), Vec::new(), 0);
+	let (mut glyphs, mut output, mut frame) = (UiGlyphCurves::new(UI_SLUG_CURVE_CAPACITY, UI_SLUG_BAND_CAPACITY), UiBuilt::default(), 0);
 	let extent = Extent::rectangle(1920, 1080);
 	for _ in 0..4 {
 		update_from_render(&frames[frame % 2], &mut data);
 		masks.clear();
 		let text_geom = build_ui_slug_geometry(&data, extent, &mut text, &mut glyphs, &mut masks, &arena, None);
-		primitives = build_ui_primitives(&data, extent, &arena, std::mem::take(&mut primitives), Some(&mut caches), &mut masks, &mut UiPaintTable::default(), Some(&text_geom), None, None).primitives;
+		build_ui_primitives(&data, extent, &arena, &mut output, Some(&mut caches), &mut masks, &mut UiPaintTable::default(), Some(&text_geom), None, None);
 		frame += 1;
 	}
 	bencher.bench_local(|| {
@@ -103,8 +104,8 @@ fn graph_camera_prepare(bencher: divan::Bencher, zoom: bool) {
 		update_from_render(&frames[frame % 2], &mut data);
 		masks.clear();
 		let text_geom = build_ui_slug_geometry(&data, extent, &mut text, &mut glyphs, &mut masks, &arena, None);
-		let output = divan::black_box(build_ui_primitives(&data, extent, &arena, std::mem::take(&mut primitives), Some(&mut caches), &mut masks, &mut UiPaintTable::default(), Some(&text_geom), None, None));
-		primitives = output.primitives;
+		build_ui_primitives(&data, extent, &arena, &mut output, Some(&mut caches), &mut masks, &mut UiPaintTable::default(), Some(&text_geom), None, None);
+		divan::black_box(&output);
 		frame += 1;
 	});
 }

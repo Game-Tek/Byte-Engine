@@ -1,11 +1,4 @@
-//! The GPU half of the lightmap bake: it loads a level's meshes, materials, and environment as the renderer loads them,
-//! traces paths from every lightmap texel, and reads the light back.
-//!
-//! Everything the renderer would do is done with the renderer's own code. The engine's loading timeline uploads the
-//! meshes, textures, and environment through [`prepare_mesh_source`], [`load_texture`], and [`load_environment_maps`].
-//! The meshes land in [`GeometryHandles`], the scene set holds them as it does in an application, and
-//! [`SceneAccelerationStructures`] and [`HitShading`] build the structures and the pipeline that runs each material's
-//! closest-hit shader. Only the texels, the trace, and the dilation are the bake's own.
+//! GPU lightmap baker: reuses the renderer's loader, [`GeometryHandles`], [`SceneAccelerationStructures`], and [`HitShading`] to trace paths per texel and dilate pages.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -73,8 +66,7 @@ const DILATE_WORKGROUP: u32 = 8;
 const LEARNING_SHARE: u32 = 8;
 /// The width of the cubes of world space whose texels share a guide, in texels.
 const GROUP_TEXELS: f32 = 4.0;
-/// The cells of a guide, and the values a guide holds. Match `LIGHTMAP_GUIDE_CELLS` and `LIGHTMAP_GUIDE_STRIDE` in
-/// `lightmaps/layouts/lightmap_bake.besl`.
+/// Guide cells and stride; match `LIGHTMAP_GUIDE_CELLS` and `LIGHTMAP_GUIDE_STRIDE` in `lightmaps/layouts/lightmap_bake.besl`.
 const GUIDE_CELLS: usize = 64;
 const GUIDE_STRIDE: usize = 72;
 /// The most ray segments one trace dispatch casts, so a dispatch ends well within the GPU's watchdog.
@@ -107,8 +99,7 @@ pub(crate) struct TracedLightmap {
 	pub(crate) shrunk: Option<f32>,
 	/// How many rectangles were larger than a page and took the largest side a page holds.
 	pub(crate) clamped: usize,
-	/// Each mesh with opaque primitives left unlit because they have no lightmap UVs, and how many such primitives
-	/// the level places.
+	/// Meshes with opaque primitives skipped due to missing lightmap UVs and their placed primitive counts.
 	pub(crate) unlit: Vec<UnlitMesh>,
 }
 
@@ -116,13 +107,11 @@ pub(crate) struct TracedLightmap {
 pub(crate) struct TracedPage {
 	/// The page's side, in texels.
 	pub(crate) extent: u32,
-	/// Irradiance over π in RGB, and in alpha the share of paths whose first ray reached the environment, or zero where
-	/// the texel holds no light, row after row, as little-endian half floats.
+	/// Little-endian RGBA16F texels: irradiance/pi in RGB, first-ray environment hit share in A (0 if empty).
 	pub(crate) light: Vec<u8>,
 }
 
-/// The `UnlitMesh` struct names a mesh whose opaque primitives the lightmap leaves to the environment's light, so the
-/// bake can warn about each mesh once rather than about every instance of it.
+/// Mesh skipped by lightmap baking (falls back to environment light) so warnings emit once per mesh.
 pub(crate) struct UnlitMesh {
 	/// The mesh's resource ID, or a description of a generated mesh.
 	pub(crate) mesh: String,
@@ -170,7 +159,8 @@ pub(crate) fn trace(
 			settings.environment.as_deref(),
 		)
 		.await?;
-		let layout = lay_out(&scene, &loaded, &settings)?;
+		let alpha_modes = alpha_modes(&loaded);
+		let layout = lay_out(&scene, &loaded, &alpha_modes, &settings)?;
 		let layouts = SetLayouts::read(
 			&resources,
 			[SCENE_LAYER, RAY_TRACED_SCENE_LAYER, LIGHTS_LAYER, BAKE_LAYER],
@@ -217,12 +207,7 @@ pub(crate) fn trace(
 
 /* Loading */
 
-/// Returns the geometry capacity that holds the full detail of every distinct mesh of `sources`, measured from the
-/// meshes' metadata before any of them loads. Bakes keep no meshlet vertices: the mesh stage and material evaluation
-/// read vertices through their indices instead.
-///
-/// The lightmap and impostor bakes both size their [`GeometryHandles`] with it. Next, load the meshes with
-/// [`BakeLoad`] and [`load_scene`].
+/// Measures full-detail [`GeometryCapacity`] for all distinct `sources` from metadata (no meshlet vertices) to pre-size [`GeometryHandles`].
 pub(crate) async fn mesh_capacity<'a>(
 	resources: &ResourceManager,
 	sources: impl IntoIterator<Item = &'a MeshSource>,
@@ -242,8 +227,7 @@ pub(crate) async fn mesh_capacity<'a>(
 				PreparedMesh::resource_counts(reference.resource(), PreparedLevels::Finest, true, false)
 					.ok_or_else(|| format!("that mesh '{id}' has malformed geometry streams"))?
 			}
-			// A generated mesh is one level of one primitive; its meshlets index at most every corner of every
-			// triangle, and hold at least one triangle each.
+			// Generated mesh: 1 level/primitive, at most 3 vertex indices and 1 meshlet per triangle.
 			MeshSource::Generated(generator) => {
 				let triangles = (generator.indices().len() / 3) as u32;
 				GeometryCounts {
@@ -287,10 +271,7 @@ pub(crate) async fn mesh_capacity<'a>(
 	Ok(capacity)
 }
 
-/// The `BakeLoad` struct loads what a bake draws or traces on the engine's loading timeline, as the visibility loader
-/// loads it for an application: meshes at full detail, their materials, and the materials' textures.
-///
-/// The lightmap and impostor bakes spawn it on a [`Loader`]. Next, call [`load_scene`] with the loader's client.
+/// Loader pipeline uploading full-detail meshes, materials, textures, and environments for lightmap/impostor bakes.
 pub(crate) struct BakeLoad {
 	resources: EntityHandle<ResourceManager>,
 	geometry: Mutex<GeometryBuffers>,
@@ -495,8 +476,7 @@ pub(crate) struct LoadedScene {
 	environment: Option<EnvironmentMaps>,
 }
 
-/// Requests every mesh of `meshes` and the `environment`, if any, and waits until they, their materials, and the
-/// materials' textures are uploaded.
+/// Requests all distinct `meshes` and optional `environment`, waiting until their materials and textures finish uploading.
 pub(crate) async fn load_scene<'a>(
 	client: &mut crate::rendering::resources::loading::LoaderClient<BakeLoad>,
 	meshes: impl IntoIterator<Item = &'a MeshSource>,
@@ -519,8 +499,6 @@ pub(crate) async fn load_scene<'a>(
 	};
 	let mut materials_wanted = HashSet::<String>::default();
 	let mut textures_wanted = HashSet::<String>::default();
-	let mut materials_loaded = HashSet::<String>::default();
-	let mut textures_loaded = 0;
 	loop {
 		while let Some(event) = client.poll() {
 			match event {
@@ -541,11 +519,9 @@ pub(crate) async fn load_scene<'a>(
 						description,
 					} => {
 						textures_wanted.extend(description.texture_ids.iter().flatten().cloned());
-						materials_loaded.insert(id.clone());
 						loaded.materials.push((id, slot, record, description));
 					}
 					BakeResident::Texture { slot, image } => {
-						textures_loaded += 1;
 						loaded.textures.push((slot, image));
 					}
 					BakeResident::Environment(environment) => loaded.environment = Some(environment),
@@ -553,9 +529,10 @@ pub(crate) async fn load_scene<'a>(
 				Event::Failed { key, error } => return Err(format!("that {key:?} couldn't load, likely {error}")),
 			}
 		}
+		// `Loader` coalesces requests by `BakeKey`, so each distinct material and texture arrives at most once.
 		let done = loaded.meshes.len() == meshes_wanted.len()
-			&& materials_wanted.iter().all(|id| materials_loaded.contains(id))
-			&& textures_loaded == textures_wanted.len()
+			&& loaded.materials.len() == materials_wanted.len()
+			&& loaded.textures.len() == textures_wanted.len()
 			&& (environment.is_none() || loaded.environment.is_some());
 		if done {
 			return Ok(loaded);
@@ -737,8 +714,7 @@ impl TracedScene {
 
 /* Texels */
 
-/// The `BakeLayout` struct is the lightmap's layout and the lit primitives placed in it, which each page's texels are
-/// drawn from.
+/// Atlas layout and world-space lit primitives used to rasterize each page's texels.
 struct BakeLayout {
 	atlas: Atlas,
 	/// Each lit primitive, in the order of the atlas's rectangles.
@@ -771,13 +747,13 @@ struct BakeTexels {
 	groups: GuideGroups,
 }
 
-/// Lays out a rectangle for every opaque primitive of `scene` that has lightmap UVs, across as many pages as they need.
-///
-/// Masked and blended primitives take no rectangle. The bake's rays pass through them, so their texels would gather
-/// light from both sides, and they are usually small, many, and thin, like grass, so the renderer lights them with the
-/// environment instead.
-fn lay_out(scene: &LevelScene, loaded: &LoadedScene, settings: &TraceSettings) -> Result<BakeLayout, String> {
-	let alpha_modes = alpha_modes(loaded);
+/// Packs atlas rectangles for opaque primitives with lightmap UVs (masked/blended are skipped and use environment light).
+fn lay_out(
+	scene: &LevelScene,
+	loaded: &LoadedScene,
+	alpha_modes: &[AlphaMode],
+	settings: &TraceSettings,
+) -> Result<BakeLayout, String> {
 	let mut lit = Vec::new();
 	let mut unlit = HashMap::<MeshKey, UnlitMesh>::default();
 	let mut sides = Vec::new();
@@ -862,8 +838,7 @@ fn lay_out(scene: &LevelScene, loaded: &LoadedScene, settings: &TraceSettings) -
 	})
 }
 
-/// Returns the alpha mode of each material slot, opaque for a slot no loaded material takes, so the layout and the
-/// traced scene agree on which primitives are opaque.
+/// Per-material-slot alpha modes (defaulting to opaque) so layout and ray tracing agree on opaque primitives.
 fn alpha_modes(loaded: &LoadedScene) -> Vec<AlphaMode> {
 	let mut modes = vec![AlphaMode::Opaque; MAX_MATERIALS];
 	for (_, slot, _, description) in &loaded.materials {
@@ -872,8 +847,7 @@ fn alpha_modes(loaded: &LoadedScene) -> Vec<AlphaMode> {
 	modes
 }
 
-/// Draws the triangles of every primitive whose rectangle lies on `page` into it, and groups the texels that share a
-/// guide.
+/// Rasterizes all primitives assigned to `page` into texels and clusters them into guide groups.
 fn rasterize_page(layout: &BakeLayout, loaded: &LoadedScene, page: u32, settings: &TraceSettings) -> BakeTexels {
 	let extent = layout.atlas.pages[page as usize];
 	let mut texels = Vec::new();
@@ -935,9 +909,7 @@ fn transform_direction(rows: &[[f32; 4]; 3], [x, y, z]: [f32; 3]) -> [f32; 3] {
 
 /* GPU */
 
-/// The `LightmapBakeParameters` struct is one trace batch's or dilation pass's settings, as the kernels read them.
-///
-/// Its layout matches `LightmapBakeParameters` in `lightmaps/layouts/lightmap_bake.besl`.
+/// Per-dispatch bake parameters matching `LightmapBakeParameters` in `lightmaps/layouts/lightmap_bake.besl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct LightmapBakeParameters {
@@ -954,8 +926,20 @@ pub(super) struct LightmapBakeParameters {
 	pub(super) launch_offset: u32,
 }
 
-/// The `Bake` struct holds the GPU state of one lightmap bake: the scene's sets, its acceleration structures, and the
-/// pipelines that trace and dilate.
+/// Descriptor sets and layouts owned by [`Bake`].
+struct BakeDescriptors {
+	lights_set: ghi::DescriptorSetHandle,
+	bake_layout: SetLayout,
+	bake_set: ghi::DescriptorSetHandle,
+}
+
+/// One-shot environment uploaded by the loader, bound on the first settle frame.
+struct PendingResources {
+	environment: Option<EnvironmentMaps>,
+	environment_sampler: ghi::SamplerHandle,
+}
+
+/// GPU state for one lightmap bake: descriptor sets, acceleration structures, and trace/dilate pipelines.
 struct Bake {
 	queue: ghi::QueueHandle,
 	command_buffer: ghi::CommandBufferHandle,
@@ -966,18 +950,15 @@ struct Bake {
 	scene: TracedScene,
 	shading: HitShading,
 	dilate: crate::rendering::PipelineRef,
-	environment: Option<EnvironmentMaps>,
-	environment_sampler: ghi::SamplerHandle,
-	lights_set: ghi::DescriptorSetHandle,
-	bake_set: ghi::DescriptorSetHandle,
-	bake_layout: SetLayout,
+	/// Environment uploaded by the loader, flushed once during [`Self::prepare`].
+	pending: Option<PendingResources>,
+	descriptors: BakeDescriptors,
 	parameters: ghi::BufferHandle<LightmapBakeParameters>,
 	environment_intensity: f32,
 	page: PageBuffers,
 }
 
-/// The `PageBuffers` struct holds the buffers one page of texels traces through. Pages reuse them, growing them for a
-/// page larger than any before, so the bake's memory follows its largest page rather than the whole level.
+/// Reusable per-page GPU buffers grown on demand so memory tracks the largest page rather than the whole level.
 struct PageBuffers {
 	texels: ghi::BufferHandle<[LightmapTexel]>,
 	accumulation: ghi::BufferHandle<[[f32; 4]]>,
@@ -1047,8 +1028,7 @@ fn grow(
 
 /// Writes `values` to the front of a host-written buffer that holds at least as many.
 fn write<T: bytemuck::Pod>(render: &mut ghi::implementation::Context, buffer: ghi::BufferHandle<[T]>, values: &[T]) {
-	// SAFETY: the bake waits for the GPU after every frame, so no submitted command uses the buffer while it's mapped,
-	// and the mapping ends with this call.
+	// SAFETY: the bake waits for the GPU after every frame, so no command reads or writes the buffer while mapped.
 	#[allow(unsafe_code)]
 	let bytes = unsafe { render.map_unsynchronized(buffer) }.into_bytes();
 	let bytes = &mut bytes[..std::mem::size_of_val(values)];
@@ -1152,7 +1132,9 @@ impl Bake {
 		let environment_sampler = render.build_sampler(material_sampler().max_lod((IBL_SPECULAR_LEVEL_COUNT - 1) as f32));
 		if loaded.environment.is_none() {
 			// Paths that leave a scene without an environment bring back no light.
-			let fallback = create_fallback_environment(render, queue, environment_sampler);
+			let mut pending = crate::rendering::render_pass::PendingCommands::default();
+			let fallback = create_fallback_environment(render, &mut pending, environment_sampler);
+			pending.flush(render, queue);
 			render.write(&[bake_binder.sampled("lightmap_environment_specular", fallback.specular_image, environment_sampler)]);
 		}
 
@@ -1168,21 +1150,22 @@ impl Bake {
 			scene: traced_scene,
 			shading,
 			dilate,
-			environment: loaded.environment.take(),
-			environment_sampler,
-			lights_set,
-			bake_set,
-			bake_layout,
+			pending: Some(PendingResources {
+				environment: loaded.environment.take(),
+				environment_sampler,
+			}),
+			descriptors: BakeDescriptors {
+				lights_set,
+				bake_layout,
+				bake_set,
+			},
 			parameters,
 			environment_intensity,
 			page,
 		}
 	}
 
-	/// Fills the page buffers with the texels of one page, growing any that is too small, and clears the sums of the
-	/// page before.
-	///
-	/// Every frame waits for the GPU, so no submitted command reads the buffers while this writes them.
+	/// Uploads a page's texels and guide groups (growing buffers as needed) and zeroes accumulation/escapes.
 	fn load_page(&mut self, render: &mut ghi::implementation::Context, texels: &BakeTexels) {
 		let page = &mut self.page;
 		let texel_count = texels.texels.len().max(1);
@@ -1215,11 +1198,15 @@ impl Bake {
 		zero(render, page.escapes, texel_count);
 	}
 
-	/// Runs frames until every bottom level is built and both pipelines compiled, which the pipeline servers do while
-	/// this yields to them.
+	/// Pumps frames until acceleration structures finish building and both pipelines compile.
 	async fn prepare(&mut self, render: &mut ghi::implementation::Context) -> Result<(), String> {
+		let mut pending = self.pending.take();
 		loop {
-			self.run_frame(render, LightmapBakeParameters::default(), FrameWork::Settle);
+			self.run_frame(
+				render,
+				LightmapBakeParameters::default(),
+				FrameWork::Settle(pending.take()),
+			);
 			match self.pipelines.get(self.dilate) {
 				PipelineState::Failed => return Err("that the dilation pipeline failed to compile".to_string()),
 				_ if self.scene.structures.built() && self.shading.settled() && self.pipelines.pipeline(self.dilate).is_some() => {
@@ -1230,8 +1217,7 @@ impl Bake {
 		}
 	}
 
-	/// Traces every texel's paths, in batches that each end well within the GPU's watchdog: first the learning paths,
-	/// one invocation per guide group, then the guided ones, one invocation per texel.
+	/// Traces learning paths (per guide group) then guided paths (per texel) in watchdog-safe batches.
 	fn trace(&mut self, render: &mut ghi::implementation::Context, texels: &BakeTexels, settings: &TraceSettings) {
 		let texel_count = texels.texels.len() as u32;
 		if texel_count == 0 {
@@ -1277,8 +1263,7 @@ impl Bake {
 		}
 	}
 
-	/// Resolves the paths' light into the image, dividing each texel's sum by its `samples` paths, dilates it, and
-	/// reads it back.
+	/// Resolves accumulated light by `samples`, runs dilation passes, and reads back RGBA16F bytes.
 	fn dilate(&mut self, render: &mut ghi::implementation::Context, extent: u32, samples: u32) -> Vec<u8> {
 		let pipeline = self
 			.pipelines
@@ -1307,9 +1292,8 @@ impl Bake {
 		encoded
 	}
 
-	/// Records one frame: it binds the images that arrived, publishes compiled pipelines, places the instances and
-	/// builds what the frame's budget allows, writes `parameters`, then records `work`. Waits for the GPU to finish.
-	fn run_frame(&mut self, render: &mut ghi::implementation::Context, parameters: LightmapBakeParameters, work: FrameWork) {
+	/// Executes one synchronous bake frame: publishes pipelines, builds AS, uploads parameters, records `work`, and waits.
+	fn run_frame(&mut self, render: &mut ghi::implementation::Context, parameters: LightmapBakeParameters, mut work: FrameWork) {
 		let bump = bumpalo::Bump::new();
 		let frame_index = self.frame;
 		self.frame += 1;
@@ -1321,11 +1305,7 @@ impl Bake {
 			pipeline_manager,
 			scene,
 			shading,
-			environment,
-			environment_sampler,
-			lights_set,
-			bake_set,
-			bake_layout,
+			descriptors,
 			parameters: parameters_buffer,
 			..
 		} = self;
@@ -1335,12 +1315,15 @@ impl Bake {
 			*synchronizer,
 			|execution| {
 				let frame = execution.frame().expect("the bake requests a frame");
-				if let Some(environment) = environment.take() {
+				if let FrameWork::Settle(pending) = &mut work
+					&& let Some(pending) = pending.take()
+					&& let Some(environment) = pending.environment
+				{
 					let specular = frame.intern_image(environment.specular_image);
-					frame.write(&[bake_layout.binder(*bake_set).sampled(
+					frame.write(&[descriptors.bake_layout.binder(descriptors.bake_set).sampled(
 						"lightmap_environment_specular",
 						specular,
-						*environment_sampler,
+						pending.environment_sampler,
 					)]);
 				}
 				pipeline_manager.publish(frame);
@@ -1356,19 +1339,24 @@ impl Bake {
 					}
 					recording.build_top_level_acceleration_structure(structure_work.top_level, structure_work.instances);
 					match work {
-						FrameWork::Settle => {}
+						FrameWork::Settle(_) => {}
 						FrameWork::Trace { launches } => {
 							if let Some((pipeline, table)) = hit {
 								recording
 									.bind_ray_tracing_pipeline(pipeline)
-									.bind_descriptor_sets(&[scene_set, ray_traced_scene, *lights_set, *bake_set])
+									.bind_descriptor_sets(&[
+										scene_set,
+										ray_traced_scene,
+										descriptors.lights_set,
+										descriptors.bake_set,
+									])
 									.trace_rays(table, Extent::line(launches));
 							}
 						}
 						FrameWork::Dilate { pipeline, extent } => {
 							recording
 								.bind_compute_pipeline(pipeline)
-								.bind_descriptor_sets(&[*bake_set])
+								.bind_descriptor_sets(&[descriptors.bake_set])
 								.dispatch(ghi::DispatchExtent::new(
 									Extent::rectangle(extent, extent),
 									Extent::square(DILATE_WORKGROUP),
@@ -1386,17 +1374,15 @@ impl Bake {
 
 /// The `FrameWork` enum is what one bake frame records after the acceleration structures.
 enum FrameWork {
-	/// Nothing: the frame only builds and compiles.
-	Settle,
+	/// Nothing: the frame only builds, compiles, and (once) binds pending loader images.
+	Settle(Option<PendingResources>),
 	/// One batch of paths, from `launches` guide groups while learning and from as many texels after.
 	Trace { launches: u32 },
 	/// One dilation pass over the `extent` × `extent` image.
 	Dilate { pipeline: ghi::PipelineHandle, extent: u32 },
 }
 
-/// The `BatchSplit` struct is how one phase of the trace divides its paths so that no launch casts more than
-/// [`SEGMENTS_PER_BATCH`] ray segments: how many paths each texel traces per batch, and how many of the phase's
-/// launches run at once.
+/// Per-batch `(samples, launches)` split keeping each launch within [`SEGMENTS_PER_BATCH`] ray segments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BatchSplit {
 	samples: u32,
@@ -1404,11 +1390,7 @@ struct BatchSplit {
 }
 
 impl BatchSplit {
-	/// Splits a phase that launches `launches` invocations over `texel_count` texels, with paths of at most `bounces`
-	/// hits, and traces `phase_samples` paths per texel.
-	///
-	/// A launch traces its share of the texels: one texel while guided, a whole guide group while learning. When one
-	/// path from every texel already overruns the budget, each batch traces one path and runs over ranges of launches.
+	/// Computes watchdog-safe `(samples, launches)` for `texel_count` texels across `launches` invocations and `bounces`.
 	fn new(texel_count: u32, launches: u32, bounces: u32, phase_samples: u32) -> Self {
 		let launches = launches.max(1);
 		let texels_per_launch = u64::from(texel_count.div_ceil(launches).max(1));

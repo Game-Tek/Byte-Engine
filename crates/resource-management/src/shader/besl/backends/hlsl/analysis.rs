@@ -356,35 +356,6 @@ impl<'p> Generator<'p> {
 		string.push(')');
 		self.helpers.push_str(&helper);
 	}
-
-	pub(crate) fn emit_array_initializer(&mut self, string: &mut String, value: &besl::NodeId) -> bool {
-		let program = self.program;
-		let value = &program[value];
-		let besl::Nodes::Expression(besl::Expressions::FunctionCall { parameters, .. }) = value.node() else {
-			return false;
-		};
-
-		// HLSL array constants use brace initializers rather than constructor syntax like float[3](...).
-		string.push('{');
-		self.emit_call_arguments(string, parameters);
-		string.push('}');
-		true
-	}
-
-	pub(crate) fn emit_const_node(&mut self, string: &mut String, name: &str, r#type: &besl::NodeId, value: &besl::NodeId) {
-		let program = self.program;
-		let type_node = &program[r#type];
-		let type_name = program.text(type_node.get_name().unwrap());
-		string.push_str("static const ");
-		Self::emit_c_declaration(string, name, type_name);
-		string.push_str(" = ");
-		// Short scalar arrays are vectors, so only real arrays take a brace initializer.
-		if crate::shader::generator::value_array_parts(type_name).is_none() || !self.emit_array_initializer(string, value) {
-			self.emit_node_string(string, value);
-		}
-		string.push(';');
-		string.push_str(ShaderFormatting::new(self.minified).break_str());
-	}
 }
 
 /// Adds each index of the atomic destination `node` to `parameters`, as a `u32`. Constant indices stay in the

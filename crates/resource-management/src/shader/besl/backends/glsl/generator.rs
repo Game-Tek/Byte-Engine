@@ -1,21 +1,16 @@
 use std::fmt::Write as _;
 
-use super::super::{intrinsic_requirements, is_two};
+use super::super::{is_two, prepare_shader_requirements, ray_tracing_payload_name, uses_ray_tracing};
 use crate::shader::generator::{
-	NodeEmitter, ShaderFormatting, ShaderGenerationSettings, Stages, emit_statement_block, is_integer_besl_type,
-	is_texture_besl_type, ordered_shader_nodes,
+	IntrinsicPreBody, NodeEmitter, ShaderFormatting, ShaderGenerationSettings, Stages, emit_statement_block, is_f16_besl_type,
+	is_integer_besl_type, is_texture_besl_type, ordered_shader_nodes,
 };
 
 pub(super) mod mesh_shading;
 pub(super) mod ray_tracing;
 mod reserved;
 
-/// The specialization constant id that holds where the pipeline binds a shader's set 0. Set position `s` reads its
-/// pipeline set index from id `SET_SPECIALIZATION_BASE + s`, and defaults to `s`.
-///
-/// The Vulkan GHI backend fills these constants with the same base, `SET_SPECIALIZATION_BASE` in
-/// `ghi/src/vulkan/descriptor_heap.rs`. It sits well above the ids BESL programs give their specializations, and
-/// below glslang's limit of 2047.
+/// Base spec-constant ID for pipeline set indices (`SET_SPECIALIZATION_BASE + s`, matching `ghi/src/vulkan/descriptor_heap.rs`, below glslang's 2047 limit).
 pub(crate) const SET_SPECIALIZATION_BASE: u32 = 1984;
 
 /// The byte of the push data where a shader's own push constants start, after the sets' base indices.
@@ -24,19 +19,13 @@ pub(crate) const PUSH_CONSTANT_OFFSET: u32 = 128;
 /// The stride, in bytes, of every resource heap alias. Each descriptor takes one 64-byte slot of the resource heap.
 const RESOURCE_DESCRIPTOR_STRIDE: u32 = 64;
 
-/// Names the push data member that holds, for each pipeline set, its resource base index in `.x` and its sampler base
-/// index in `.y`.
+/// Push-data member holding per-set resource (`.x`) and sampler (`.y`) heap base indices.
 const SET_BASES: &str = "_besl_sets";
 
 /// Names the sampler heap alias that both application-bound and fixed samplers are read from.
 const SAMPLER_HEAP: &str = "_besl_samplers";
 
-/// Narrows 32-bit float vectors to f16 vectors through function calls, which GLSL never folds into constants.
-///
-/// glslang turns a narrowing of specialization constants, such as a material's static color into an `f16vec4`, into
-/// `OpSpecConstantOp FConvert` on a vector, which crashes NVIDIA's Vulkan shader compiler (595.44.16 and 615.71.09)
-/// during pipeline creation. A call keeps the narrowing a runtime conversion, which the compiler inlines.
-/// The f16 overloads keep a conversion from an f16 vector, which BESL also allows, an identity.
+/// Runtime f32->f16 vector conversion helpers (plus f16 identities) to prevent glslang emitting `OpSpecConstantOp FConvert` vectors that crash NVIDIA Vulkan drivers.
 const F16_VECTOR_CONVERSIONS: &str = "f16vec2 _besl_f16vec2(vec2 value){return f16vec2(value);}\n\
 	f16vec3 _besl_f16vec3(vec3 value){return f16vec3(value);}\n\
 	f16vec4 _besl_f16vec4(vec4 value){return f16vec4(value);}\n\
@@ -44,8 +33,7 @@ const F16_VECTOR_CONVERSIONS: &str = "f16vec2 _besl_f16vec2(vec2 value){return f
 	f16vec3 _besl_f16vec3(f16vec3 value){return value;}\n\
 	f16vec4 _besl_f16vec4(f16vec4 value){return value;}\n";
 
-/// The `Features` struct holds what a shader's reachable code needs of GLSL beyond the core language, which picks its
-/// version, extensions, and prelude.
+/// GLSL features required by reachable code, selecting version, extensions, and prelude.
 struct Features {
 	f16: bool,
 	subgroups: bool,
@@ -63,11 +51,7 @@ struct Features {
 	push_constants: bool,
 }
 
-/// The `Generator` struct exists to produce GLSL source for Vulkan-backed shader pipelines.
-///
-/// # Parameters
-///
-/// - `minified`: Controls compact shader output. The default is `true` in release builds.
+/// Generates GLSL source for Vulkan pipelines (`minified` defaults to `true` in release builds).
 pub struct Generator<'p> {
 	/// The linked program whose nodes the generator reads.
 	pub(crate) program: &'p besl::Program<'p>,
@@ -84,8 +68,7 @@ pub struct Generator<'p> {
 }
 
 impl<'p> Generator<'p> {
-	/// Creates a GLSL transpiler for `program` with the default formatting mode, after optimizing the program for
-	/// emission. The transpiler reads the program until it is dropped.
+	/// Creates a GLSL transpiler after optimizing `program` for emission.
 	pub fn new(program: &'p mut besl::Program) -> Self {
 		let program = crate::shader::generator::optimized_for_emission(program);
 		Generator {
@@ -104,20 +87,7 @@ impl<'p> Generator<'p> {
 		self
 	}
 
-	/// Generates a GLSL shader from a BESL AST.
-	///
-	/// # Arguments
-	///
-	/// * `shader_compilation_settings` - The shader compilation settings.
-	/// * `main_function_node` - The shader's main function node.
-	///
-	/// # Returns
-	///
-	/// The GLSL shader as a string.
-	///
-	/// # Panics
-	///
-	/// Panics if the main function node is not a function node.
+	/// Generates GLSL source for `main_function_node` (panics if not a function node).
 	pub fn generate(
 		&mut self,
 		shader_compilation_settings: &ShaderGenerationSettings,
@@ -129,8 +99,7 @@ impl<'p> Generator<'p> {
 		self.declared_parameter_textures = 0;
 		let mut string = String::with_capacity(2048);
 		let mut order = ordered_shader_nodes(program, main_function_node, "GLSL");
-		// Every reachable descriptor is addressed through its set's base indices, so it needs a placement in a set the
-		// push data holds bases for.
+		// Every reachable descriptor needs a set placement within push-data bounds.
 		let mut descriptors = false;
 		let mut samplers = false;
 		for node in &order {
@@ -143,24 +112,22 @@ impl<'p> Generator<'p> {
 			}
 		}
 		let push_constants = hoist_push_constant(program, &mut order);
-		crate::shader::generator::validate_workgroup_storage_stage(program, &shader_compilation_settings.stage, &order)?;
+		let requirements = prepare_shader_requirements(program, self.stage, &order, false)?;
 		self.task_payloads = order
 			.iter()
 			.filter(|node| matches!(program[*node].node(), besl::Nodes::TaskPayload { .. }))
 			.cloned()
 			.collect();
-		crate::shader::generator::validate_raster_builtins(program, &shader_compilation_settings.stage, &order)?;
-		let requirements = intrinsic_requirements(program, &order);
 		let ray_queries = self.uses_ray_queries(&order, &requirements);
 		let features = Features {
 			// Reachable code needs native 16-bit floating-point arithmetic when it declares or converts to an f16 type.
 			f16: requirements.uses_f16
 				|| order.iter().any(|node| {
-					matches!(program[node].node(), besl::Nodes::Struct { name, .. } if matches!(program.text(*name), "f16" | "vec2f16" | "vec3f16" | "vec4f16"))
+					matches!(program[node].node(), besl::Nodes::Struct { name, .. } if is_f16_besl_type(program.text(*name)))
 				}),
 			subgroups: requirements.uses_subgroup_intrinsics,
 			ray_queries,
-			ray_tracing: self.uses_ray_tracing(self.stage, &order, ray_queries),
+			ray_tracing: uses_ray_tracing(program, self.stage, &order, &requirements),
 			primitive_inputs: order
 				.iter()
 				.any(|node| matches!(program[node].node(), besl::Nodes::Input { per_primitive: true, .. })),
@@ -171,13 +138,6 @@ impl<'p> Generator<'p> {
 			samplers,
 			push_constants,
 		};
-		if features.subgroups
-			&& !matches!(
-				shader_compilation_settings.stage,
-				Stages::Compute { .. } | Stages::Task { .. } | Stages::Mesh { .. }
-			) {
-			return Err(());
-		}
 
 		self.generate_glsl_header_block(&mut string, shader_compilation_settings, &features);
 		if features.ray_tracing {
@@ -185,15 +145,7 @@ impl<'p> Generator<'p> {
 		}
 
 		// Ray tracing stages exchange the payload as callable data, which is declared right after the payload's struct.
-		let payload = match self.stage {
-			Stages::RayGeneration => super::super::invoke_payload(program, &order),
-			Stages::ClosestHit => match program[main_function_node].node() {
-				besl::Nodes::Function { return_type, .. } => Some(*return_type),
-				_ => None,
-			},
-			_ => None,
-		};
-		let payload = payload.and_then(|payload| program[payload].get_name());
+		let payload = ray_tracing_payload_name(program, self.stage, main_function_node, &order);
 		for node in order {
 			if node == *main_function_node {
 				self.emit_entry_point(&mut string, &node)?;
@@ -210,8 +162,7 @@ impl<'p> Generator<'p> {
 		Ok(string)
 	}
 
-	/// Emits `main`, as GLSL's `main` for most stages. A closest hit and a task stage run it as a function of their
-	/// own, which their entry point calls.
+	/// Emits `main` (wrapped in a stage-owned entry point for closest-hit and task stages).
 	fn emit_entry_point(&mut self, string: &mut String, main: &besl::NodeId) -> Result<(), ()> {
 		match self.stage {
 			Stages::ClosestHit => self.emit_closest_hit_entry_point(string, main),
@@ -221,32 +172,6 @@ impl<'p> Generator<'p> {
 				Ok(())
 			}
 		}
-	}
-
-	/// Emits the function `main` under `name`, after checking it takes `parameters` parameters. The backend owns the
-	/// name, so it is written as it is rather than escaped like a user name.
-	fn emit_main_as(&mut self, string: &mut String, main: &besl::NodeId, name: &str, parameters: usize) -> Result<(), ()> {
-		let program = self.program;
-		let node = &program[main];
-		let besl::Nodes::Function {
-			params,
-			return_type,
-			statements,
-			..
-		} = node.node()
-		else {
-			return Err(());
-		};
-		if params.len() != parameters {
-			return Err(());
-		}
-		Self::emit_type_name(string, program.name(*return_type).ok_or(())?);
-		let _ = write!(string, " {name}(");
-		self.emit_function_parameters(string, params);
-		ShaderFormatting::new(self.minified).push_block_start(string);
-		self.emit_function_statement_block(string, statements, 1);
-		self.emit_block_end(string);
-		Ok(())
 	}
 
 	/// Emits the GLSL version, stage, extension, and layout declarations.
@@ -350,8 +275,7 @@ impl<'p> Generator<'p> {
 			let _ = writeln!(glsl_block, "shared uint {};", mesh_shading::TASK_MESH_COUNT);
 		}
 
-		// Buffers hold matrices as their column vectors back to back, as `ghi::pod` lays them out, which is GLSL's
-		// default column-major layout.
+		// Buffers store column vectors contiguously (`ghi::pod`), matching GLSL's default column-major layout.
 
 		glsl_block.push_str("const float PI = 3.14159265359;");
 		glsl_block.push_str(
@@ -398,10 +322,7 @@ impl<'p> Generator<'p> {
 		);
 	}
 
-	/// Writes the heap index of descriptor `offset` of the shader's set `set`, plus `index` when one element of an array
-	/// is picked. `component` is `x` for the resource heap and `y` for the sampler heap.
-	///
-	/// An index any expression picks may differ across a draw, so it is marked non-uniform.
+	/// Emits a descriptor heap index (`x`=resource, `y`=sampler), wrapping dynamic `index` in `nonuniformEXT`.
 	fn emit_heap_index(&mut self, string: &mut String, set: u32, component: char, offset: u32, index: Option<&besl::NodeId>) {
 		if index.is_some() {
 			string.push_str("nonuniformEXT(");
@@ -414,9 +335,7 @@ impl<'p> Generator<'p> {
 		}
 	}
 
-	/// Writes the descriptor `binding` names, or element `index` of it when it is an array, through the variable or heap
-	/// alias its declaration made. A texture the shader samples is combined with its sampler, as GLSL's texture
-	/// functions take it.
+	/// Emits access to `binding` (or array `index`), combining sampled textures with their sampler.
 	fn emit_binding_access(&mut self, string: &mut String, binding: &besl::NodeId, index: Option<&besl::NodeId>) {
 		let program = self.program;
 		let node = &program[binding];
@@ -425,13 +344,18 @@ impl<'p> Generator<'p> {
 		};
 		match r#type {
 			besl::BindingTypes::CombinedImageSampler { format, texels, .. } => {
-				string.push_str(combined_sampler_type(format, texels.is_some()));
-				string.push('(');
+				let unsigned = texels.is_some();
+				let prefix = if unsigned { "u" } else { "" };
+				let suffix = if unsigned && format != "Texture3D" {
+					"2D"
+				} else {
+					texture_shape_suffix(format)
+				};
+				let _ = write!(string, "{prefix}sampler{suffix}(");
 				self.emit_texture_and_sampler(string, binding, index);
 				string.push(')');
 			}
-			// Structures, buffers, and input attachments are variables of their own, which the pipeline maps to their heap
-			// slots.
+			// Structures, buffers, and input attachments use pipeline-mapped variables rather than heap aliases.
 			besl::BindingTypes::AccelerationStructure
 			| besl::BindingTypes::Buffer { .. }
 			| besl::BindingTypes::BufferArray { .. }
@@ -452,8 +376,7 @@ impl<'p> Generator<'p> {
 		}
 	}
 
-	/// Writes the acceleration structure binding `argument` names, or the element of it that `argument` picks, which
-	/// the ray query helpers trace.
+	/// Emits the acceleration structure binding (or array element) passed to ray query helpers.
 	fn emit_acceleration_structure(&mut self, string: &mut String, argument: &besl::NodeId) {
 		let program = self.program;
 		// A descriptor array element names its binding through an accessor.
@@ -489,8 +412,7 @@ impl<'p> Generator<'p> {
 		string.push(']');
 	}
 
-	/// Writes the texture of the texture binding `binding`, or of its element `index`, then a comma and its sampler:
-	/// the one the application binds in the set, or the fixed one at the sampler heap index its state decides.
+	/// Emits `binding`'s texture element followed by a comma and its bound or fixed sampler heap element.
 	fn emit_texture_and_sampler(&mut self, string: &mut String, binding: &besl::NodeId, index: Option<&besl::NodeId>) {
 		self.emit_resource_element(string, binding, index);
 		string.push(',');
@@ -500,8 +422,7 @@ impl<'p> Generator<'p> {
 		string.push(']');
 	}
 
-	/// Writes the heap indices of the texture binding `binding`, or of its element `index`: its texture's resource heap
-	/// index, a comma, and its sampler's sampler heap index.
+	/// Emits `binding`'s resource heap index, a comma, and its sampler heap index.
 	fn emit_texture_and_sampler_indices(&mut self, string: &mut String, binding: &besl::NodeId, index: Option<&besl::NodeId>) {
 		let program = self.program;
 		let placement = match program[binding].node() {
@@ -538,12 +459,12 @@ impl<'p> Generator<'p> {
 
 	/// Declares, once per shader, the resource heap alias that a texture parameter of BESL type `type_name` reads.
 	fn declare_parameter_texture(&mut self, string: &mut String, type_name: &str) {
-		let texture_type = parameter_texture_type(type_name);
-		let bit = match texture_type {
-			"texture3D" => 1,
-			"textureCube" => 2,
-			"textureCubeArray" => 4,
-			"texture2DArray" => 8,
+		let suffix = texture_shape_suffix(type_name);
+		let bit = match suffix {
+			"3D" => 1,
+			"Cube" => 2,
+			"CubeArray" => 4,
+			"2DArray" => 8,
 			_ => 16,
 		};
 		if self.declared_parameter_textures & bit != 0 {
@@ -552,13 +473,12 @@ impl<'p> Generator<'p> {
 		self.declared_parameter_textures |= bit;
 		let _ = write!(
 			string,
-			"layout(descriptor_heap,descriptor_stride={RESOURCE_DESCRIPTOR_STRIDE}) uniform {texture_type} _besl_{texture_type}[];{}",
+			"layout(descriptor_heap,descriptor_stride={RESOURCE_DESCRIPTOR_STRIDE}) uniform texture{suffix} _besl_texture{suffix}[];{}",
 			ShaderFormatting::new(self.minified).break_str()
 		);
 	}
 
-	/// Writes a texture argument of a user function as the resource heap index of the texture, a comma, and the
-	/// sampler heap index of its sampler, which the parameter pair takes.
+	/// Emits a texture call argument as `(resource_index, sampler_index)` for a user function's texture parameter pair.
 	fn emit_texture_argument(&mut self, string: &mut String, argument: &besl::NodeId) {
 		let program = self.program;
 		// A descriptor array element names its binding through an accessor.
@@ -588,8 +508,7 @@ impl<'p> Generator<'p> {
 		self.emit_node(string, argument);
 	}
 
-	/// Writes the extent of `image` as an `ivec2`: `textureSize` for a `sampled` texture and `imageSize` for a storage
-	/// image.
+	/// Emits `image` extent as `ivec2` via `textureSize` (`sampled`) or `imageSize`.
 	fn emit_image_size(&mut self, string: &mut String, image: &besl::NodeId, sampled: bool) {
 		string.push_str(if sampled { "textureSize(" } else { "imageSize(" });
 		// A layer of a `StorageImageArray` has its array's size, without the layer count GLSL adds as `z`.
@@ -601,9 +520,7 @@ impl<'p> Generator<'p> {
 		}
 	}
 
-	/// Emits `image`, an image intrinsic's resource argument, followed by its texel coordinate `coord`: `image,
-	/// ivec2(coord)`, or `image, ivec3(ivec2(coord), int(layer))` for a layer of a `StorageImageArray`, whose array
-	/// GLSL declares as one `image2DArray`, or `image, ivec3(coord)` for a `StorageImage3D`.
+	/// Emits `image` and its `ivec2`/`ivec3` texel coordinate (handling `StorageImageArray` layer and `StorageImage3D`).
 	fn emit_image_and_coord(&mut self, string: &mut String, image: &besl::NodeId, coord: &besl::NodeId) {
 		match besl::layered_image_access(self.program, image) {
 			Some((image, layer)) => self.emit_template(string, "$0$,ivec3(ivec2($1),int($2))", &[image, *coord, layer]),
@@ -615,8 +532,7 @@ impl<'p> Generator<'p> {
 	}
 }
 
-/// Reports whether `image`, an image intrinsic's argument, names a sampled image or one element of an array of them.
-/// GLSL declares those as textures without a sampler, which `texelFetch` and `textureSize` read.
+/// Reports whether `image` is a sampled image (declared samplerless and read via `texelFetch`/`textureSize`).
 fn reads_sampled_image(program: &besl::Program, image: &besl::NodeId) -> bool {
 	besl::referenced_binding(program, image).is_some_and(|binding| {
 		matches!(program[binding].node(), besl::Nodes::Binding { r#type, read, write, .. } if r#type.is_sampled_image(*read, *write))
@@ -636,8 +552,7 @@ fn direct_binding(program: &besl::Program, node: &besl::NodeId) -> Option<besl::
 	}
 }
 
-/// Reports whether the assignment target `target` names the vertex layer output, which GLSL writes through
-/// `gl_Layer`.
+/// Reports whether `target` writes the vertex layer output (`gl_Layer`).
 fn writes_render_target_array_index(program: &besl::Program, target: &besl::NodeId) -> bool {
 	match program[target].node() {
 		besl::Nodes::Expression(besl::Expressions::Expression { elements }) if elements.len() == 1 => {
@@ -667,12 +582,7 @@ fn texture_parameter(program: &besl::Program, node: &besl::NodeId) -> Option<Str
 		.then(|| program.text(*name).to_owned())
 }
 
-/// Moves the push constant block, and the structs its members name, to the front of `order`, and returns whether the
-/// program has one.
-///
-/// The block holds the sets' base indices that every descriptor access reads, so it has to be declared before any
-/// function that reads a descriptor. `order` lists dependencies first, so moving a dependency-closed group to the front
-/// keeps every node after what it names.
+/// Hoists the push-constant block (and its struct deps) to the front of `order` so descriptor accesses see set bases.
 fn hoist_push_constant(program: &besl::Program, order: &mut Vec<besl::NodeId>) -> bool {
 	/// Appends `node`'s struct dependencies, then `node`, to `group`, once each.
 	fn collect(program: &besl::Program, node: &besl::NodeId, group: &mut Vec<besl::NodeId>) {
@@ -706,11 +616,7 @@ fn hoist_push_constant(program: &besl::Program, order: &mut Vec<besl::NodeId>) -
 	true
 }
 
-/// Returns the BESL type a stage input or output of type `besl_type` is declared as between stages.
-///
-/// Vulkan passes 16-bit values between stages only on devices with `storageInputOutput16`, which NVIDIA GPUs lack,
-/// and 8-bit values on none, so narrow inputs and outputs travel as their 32-bit types. Writes widen implicitly, and
-/// reads narrow back; see `emit_expression_member`.
+/// Widens 8/16-bit stage interfaces to 32-bit because NVIDIA lacks `storageInputOutput16` (reads narrow back).
 fn interface_type(besl_type: &str) -> &str {
 	match besl_type {
 		"f16" => "f32",
@@ -725,42 +631,14 @@ fn interface_type(besl_type: &str) -> &str {
 	}
 }
 
-/// Returns how a texture of BESL shape `format` is declared in the resource heap: as a texture without its sampler,
-/// with unsigned texels when `unsigned` says it is an integer texture.
-fn texture_declaration(format: &str, unsigned: bool) -> &'static str {
-	match (format, unsigned) {
-		("Texture3D", true) => "uniform utexture3D",
-		(_, true) => "uniform utexture2D",
-		("Texture3D", false) => "uniform texture3D",
-		("TextureCube", false) => "uniform textureCube",
-		("TextureCubeArray", false) => "uniform textureCubeArray",
-		("ArrayTexture2D", false) => "uniform texture2DArray",
-		(_, false) => "uniform texture2D",
-	}
-}
-
-/// Returns the GLSL texture type that a texture parameter of BESL type `type_name` reads its texture as.
-fn parameter_texture_type(type_name: &str) -> &'static str {
-	match type_name {
-		"Texture3D" => "texture3D",
-		"TextureCube" => "textureCube",
-		"TextureCubeArray" => "textureCubeArray",
-		"ArrayTexture2D" => "texture2DArray",
-		_ => "texture2D",
-	}
-}
-
-/// Returns the GLSL sampler type that combines a texture of BESL shape `format` with a sampler. An integer texture,
-/// which `unsigned` marks, takes the type whose reads return unsigned vectors.
-fn combined_sampler_type(format: &str, unsigned: bool) -> &'static str {
-	match (format, unsigned) {
-		("Texture3D", true) => "usampler3D",
-		(_, true) => "usampler2D",
-		("Texture3D", false) => "sampler3D",
-		("TextureCube", false) => "samplerCube",
-		("TextureCubeArray", false) => "samplerCubeArray",
-		("ArrayTexture2D", false) => "sampler2DArray",
-		(_, false) => "sampler2D",
+/// Returns the GLSL dimensionality suffix (`2D`, `3D`, `Cube`, `CubeArray`, `2DArray`) for a BESL texture shape.
+fn texture_shape_suffix(format: &str) -> &'static str {
+	match format {
+		"Texture3D" => "3D",
+		"TextureCube" => "Cube",
+		"TextureCubeArray" => "CubeArray",
+		"ArrayTexture2D" => "2DArray",
+		_ => "2D",
 	}
 }
 
@@ -798,8 +676,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			"u16" => "uint16_t",
 			"u32" => "uint32_t",
 			"i32" => "int32_t",
-			// A texture parameter takes the texture's resource heap index, followed by its sampler's sampler heap index;
-			// see `emit_texture_parameter_sampler`. glslang can't pass a heap alias's element to a function.
+			// Texture params pass `(resource_index, sampler_index)` since glslang can't pass heap elements to functions.
 			"Texture2D" | "Texture3D" | "TextureCube" | "TextureCubeArray" | "ArrayTexture2D" => "uint",
 			_ => source,
 		}
@@ -818,8 +695,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 	fn minified(&self) -> bool {
 		self.minified
 	}
-	/// GLSL has no zero initializer for structs, so a struct the shader declares is built from its members' zero
-	/// values. Scalars, vectors, and matrices convert `0`.
+	/// Zero-initializes a type recursively because GLSL has no struct zero-initializer.
 	fn emit_zero_value(&mut self, string: &mut String, r#type: &besl::NodeId) {
 		let program = self.program;
 		let name = program.name(*r#type).unwrap_or("void");
@@ -867,38 +743,19 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 	fn is_reserved_identifier(name: &str) -> bool {
 		reserved::is_reserved(name)
 	}
-	// Keep the intrinsic table contiguous so unsupported names cannot silently drift between GLSL call forms.
-	#[allow(clippy::too_many_lines)]
-	fn emit_intrinsic_call(
+	fn emit_hit_value(&self, string: &mut String, name: &str) {
+		super::super::emit_call_data_hit_value::<Self>(string, name);
+	}
+	fn emit_backend_intrinsic_pre_body(
 		&mut self,
 		string: &mut String,
-		intrinsic: &besl::NodeId,
+		name: &str,
 		arguments: &[besl::NodeId],
-		elements: &[besl::NodeId],
-	) {
-		let program = self.program;
-		let besl::Nodes::Intrinsic {
-			name,
-			elements: definition,
-			r#return,
-		} = program[intrinsic].node()
-		else {
-			unreachable!("An intrinsic call always calls an intrinsic.");
-		};
-		let name = program.text(*name);
-
+	) -> IntrinsicPreBody {
 		let template = match name {
-			// Ray tracing stage values are built-in variables, or members of the hit a closest hit shades. See
-			// `ray_tracing.rs`.
+			// Ray tracing built-ins (see `ray_tracing.rs`).
 			"launch_index" => "gl_LaunchIDEXT",
 			"launch_size" => "gl_LaunchSizeEXT",
-			"hit_distance"
-			| "hit_custom_index"
-			| "hit_geometry_index"
-			| "hit_primitive_index"
-			| "hit_barycentrics"
-			| "ray_origin"
-			| "ray_direction" => return Self::emit_hit_value(string, name),
 			// These call the helpers the ray tracing prelude and the callable data declare.
 			"intersect" => "_besl_intersect($a0$,$1$,$2$,$3$,$4$,$5)",
 			"trace_occlusion" => "_besl_trace_occlusion($a0$,$1$,$2$,$3$,$4$,$5)",
@@ -922,26 +779,33 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				if name != "texture_lod" {
 					string.push_str(".x");
 				}
-				return;
+				return IntrinsicPreBody::Done;
 			}
 			"texture_cube_array_lod" => "textureLod($0$,vec4($1$,float($2))$,$3)",
-			// Every other intrinsic with a body emits its expansion.
-			_ if definition
-				.iter()
-				.any(|element| !matches!(program[element].node(), besl::Nodes::Parameter { .. })) =>
-			{
-				for element in elements {
-					self.emit_node(string, element);
-				}
-				return;
-			}
+			_ => return IntrinsicPreBody::NotHandled,
+		};
+		IntrinsicPreBody::Template(template)
+	}
+	// Keep the intrinsic table contiguous so unsupported names cannot silently drift between GLSL call forms.
+	#[allow(clippy::too_many_lines)]
+	fn emit_backend_intrinsic(
+		&mut self,
+		string: &mut String,
+		name: &str,
+		_definition: &[besl::NodeId],
+		return_type: &besl::NodeId,
+		arguments: &[besl::NodeId],
+		_elements: &[besl::NodeId],
+	) -> Option<&'static str> {
+		let program = self.program;
+		let template = match name {
 			// A sampled image is a texture without a sampler, which `texelFetch` reads like a fetch.
 			"image_load_u32" if reads_sampled_image(program, &arguments[0]) => "texelFetch($c0,0).x",
 			"image_load" if reads_sampled_image(program, &arguments[0]) => "texelFetch($c0,0)",
 			"fetch" if arguments.len() == 3 => "texelFetch($0$,ivec3(ivec2($1),int($2)),0)",
 			"fetch" => "texelFetch($0$,ivec2($1),0)",
 			// A subpass input reads the fragment's own pixel. An `r32ui` attachment's texel is the `x` of a `uvec4`.
-			"load" if program.name(*r#return) == Some("vec4u") => "uvec4(subpassLoad($0).x,0u,0u,0u)",
+			"load" if program.name(*return_type) == Some("vec4u") => "uvec4(subpassLoad($0).x,0u,0u,0u)",
 			"load" => "subpassLoad($0)",
 			"texture_size" => "uvec2($t0)",
 			"image_size" if besl::is_volume_image(program, &arguments[0]) => "uvec3($z0)",
@@ -963,7 +827,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			"sincos" => "vec2(sin($0), cos($0))",
 			"round_to_i32" => "ivec2(round($0))",
 			"atomic_sub" => "atomicAdd($0$,-($1))",
-			"atomic_load" if program.name(*r#return) == Some("i32") => "atomicAdd($0$,0)",
+			"atomic_load" if program.name(*return_type) == Some("i32") => "atomicAdd($0$,0)",
 			"atomic_load" => "atomicAdd($0$,0u)",
 			// A fragment's invocation coordinate is the pixel it covers.
 			"thread_id" if matches!(self.stage, Stages::Fragment { .. }) => "uvec2(gl_FragCoord.xy)",
@@ -980,7 +844,8 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			// The task entry point emits the mesh grid from this count once `main` returns. See `mesh_shading.rs`.
 			"set_task_mesh_output_count" => {
 				let _ = write!(string, "{}=", mesh_shading::TASK_MESH_COUNT);
-				return self.emit_node(string, &arguments[0]);
+				self.emit_node(string, &arguments[0]);
+				return None;
 			}
 			"set_mesh_vertex_position" => "gl_MeshVerticesEXT[$0].gl_Position = $1",
 			"set_mesh_triangle" => "gl_PrimitiveTriangleIndicesEXT[$0] = $1",
@@ -1021,11 +886,9 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				"($*)"
 			}
 		};
-		self.emit_template(string, template, arguments);
+		Some(template)
 	}
-	/// Writes the GLSL forms of an image or texture argument: `$a` an acceleration structure, `$g` the texture of a
-	/// texture array at the index the next argument holds, `$c` an image followed by the coordinate the next argument
-	/// holds, and `$t` and `$z` the extent of a texture and of an image.
+	/// Emits custom placeholders: `$a` accel struct, `$g` texture array element, `$c` image+coord, `$t`/`$z` extents.
 	fn emit_template_argument(&mut self, string: &mut String, kind: u8, arguments: &[besl::NodeId], index: usize) {
 		let argument = &arguments[index];
 		match kind {
@@ -1105,19 +968,17 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			self.emit_binding_access(string, source, None);
 			return true;
 		}
-		// A texture parameter holds heap indices, which a texture function reads through the heap aliases of its type.
-		// A caller may pass an element any expression picks, so the indices may differ across a draw.
+		// Reconstruct combined sampler from texture parameter's non-uniform resource/sampler heap indices.
 		if let besl::Nodes::Parameter { r#type, .. } = program[source].node()
 			&& let Some(type_name) = program.name(*r#type)
 			&& is_texture_besl_type(type_name)
 		{
 			let parameter = Self::identifier(program.text(name));
+			let suffix = texture_shape_suffix(type_name);
 			let _ = write!(
 				string,
-				"{}(_besl_{}[nonuniformEXT({parameter})],{SAMPLER_HEAP}[nonuniformEXT({parameter}_sampler)])",
 				// A function's texture parameter never holds an integer texture; the lexer rejects the call.
-				combined_sampler_type(type_name, false),
-				parameter_texture_type(type_name),
+				"sampler{suffix}(_besl_texture{suffix}[nonuniformEXT({parameter})],{SAMPLER_HEAP}[nonuniformEXT({parameter}_sampler)])",
 			);
 			return true;
 		}
@@ -1177,23 +1038,10 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			self.emit_binding_access(string, &binding, Some(right));
 			return;
 		}
-		self.emit_wrapped_expression(string, left);
-		if !matches!(
-			program[right].node(),
-			besl::Nodes::Expression(besl::Expressions::Member { .. })
-		) && program[left].node().is_indexable(program)
-		{
-			string.push('[');
-			self.emit_node(string, right);
-			string.push(']');
-		} else {
-			string.push('.');
-			self.emit_node(string, right);
-		}
+		self.emit_default_accessor_expression(string, left, right);
 	}
 
-	// Lowers the nodes whose GLSL form is this backend's own, such as bindings and stage interfaces, and passes
-	// every other node to `NodeEmitter::emit_common_node`.
+	// Lowers GLSL-specific nodes (bindings, stage interfaces) and delegates the rest to `NodeEmitter::emit_common_node`.
 	#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 	fn emit_node(&mut self, string: &mut String, this_node: &besl::NodeId) {
 		let program = self.program;
@@ -1272,8 +1120,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				count,
 				per_vertex,
 			} => {
-				// The position, the layer, and the fragment depth are written to `gl_Position`, `gl_Layer`, and
-				// `gl_FragDepth`, which need no declaration.
+				// Position, layer, and fragment depth map to GLSL built-ins and need no declaration.
 				if count.is_none()
 					&& self.stage.interpolates_outputs()
 					&& (besl::is_position_output(program.text(*name))
@@ -1309,16 +1156,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			besl::Nodes::Workgroup { name, format, count }
 				if matches!(self.stage, Stages::Compute { .. } | Stages::Task { .. } | Stages::Mesh { .. }) =>
 			{
-				let _ = write!(
-					string,
-					"shared {} {}",
-					Self::type_identifier(program.name(*format).unwrap()),
-					Self::identifier(program.text(*name))
-				);
-				if let Some(count) = count {
-					let _ = write!(string, "[{count}]");
-				}
-				let _ = write!(string, ";{break_char}");
+				self.emit_workgroup_declaration(string, "shared", 0, program.text(*name), format, *count);
 			}
 			// The first payload array declares the payload struct, which holds all of them.
 			besl::Nodes::TaskPayload { .. } => {
@@ -1328,9 +1166,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 			}
 			// Stage validation admits workgroup storage only in compute and task stages.
 			besl::Nodes::Workgroup { .. } => unreachable!("Expected workgroup storage only in compute and task stages"),
-			// Acceleration structures and buffers are declared at their set and first descriptor, which the pipeline maps
-			// to the set's heap range. Read through the heap alias instead, NVIDIA drivers lose the device when a ray query
-			// traverses a structure, and read a buffer's struct members from the buffer's start instead of their offset.
+			// Accel structures and buffers use set/binding (mapped to heap by pipeline) to avoid NVIDIA heap-alias device-loss/offset bugs.
 			besl::Nodes::Binding {
 				name,
 				read,
@@ -1388,10 +1224,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				}
 				self.emit_statement_end(string);
 			}
-			// An input attachment is a subpass input at its set and first descriptor, like a buffer, which the pipeline
-			// maps to the set's heap range. Declared through the heap, it would index the sampler heap and lose its
-			// `InputAttachmentIndex` decoration. With `dynamic_rendering_local_read`'s identity mapping,
-			// `input_attachment_index` names the color attachment at the same location: the descriptor's `attachment`.
+			// Input attachments use set/binding + `input_attachment_index` (identity-mapped via `dynamic_rendering_local_read`); heap aliases lose the decoration.
 			besl::Nodes::Binding {
 				name,
 				r#type: besl::BindingTypes::InputAttachment { texels, attachment },
@@ -1411,8 +1244,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				);
 				self.emit_statement_end(string);
 			}
-			// Each image descriptor declares an unsized array that aliases the resource heap at 64-byte slots, which code
-			// indexes from its set's base index. See `Generator::emit_binding_access`.
+			// Image descriptors alias the 64-byte-strided resource heap, indexed from their set's base (see `emit_binding_access`).
 			besl::Nodes::Binding {
 				name,
 				read,
@@ -1427,28 +1259,29 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 				self.declare_set(string, placement.set);
 				// A sampled image is a texture without a sampler, which takes no format or access qualifier.
 				let sampled_image = r#type.is_sampled_image(*read, *write);
-				let binding_type = match r#type {
+				let (prefix, kind, suffix) = match r#type {
 					besl::BindingTypes::Image { format, shape } => {
-						use besl::ImageShape::{Flat, Layered, Volume};
 						let unsigned = format.as_deref().and_then(besl::UnsignedTexels::from_token).is_some();
-						match (sampled_image, unsigned, shape) {
-							(true, true, Flat) => "uniform utexture2D",
-							(true, false, Flat) => "uniform texture2D",
-							(false, true, Flat) => "uniform uimage2D",
-							(false, false, Flat) => "uniform image2D",
-							(true, true, Layered) => "uniform utexture2DArray",
-							(true, false, Layered) => "uniform texture2DArray",
-							(false, true, Layered) => "uniform uimage2DArray",
-							(false, false, Layered) => "uniform image2DArray",
-							(true, true, Volume) => "uniform utexture3D",
-							(true, false, Volume) => "uniform texture3D",
-							(false, true, Volume) => "uniform uimage3D",
-							(false, false, Volume) => "uniform image3D",
-						}
+						let suffix = match shape {
+							besl::ImageShape::Flat => "2D",
+							besl::ImageShape::Layered => "2DArray",
+							besl::ImageShape::Volume => "3D",
+						};
+						(
+							if unsigned { "u" } else { "" },
+							if sampled_image { "texture" } else { "image" },
+							suffix,
+						)
 					}
 					// The texture alone lives in the resource heap; its sampler is combined with it where it is read.
 					besl::BindingTypes::CombinedImageSampler { format, texels, .. } => {
-						texture_declaration(format, texels.is_some())
+						let unsigned = texels.is_some();
+						let suffix = if unsigned && format != "Texture3D" {
+							"2D"
+						} else {
+							texture_shape_suffix(format)
+						};
+						(if unsigned { "u" } else { "" }, "texture", suffix)
 					}
 					besl::BindingTypes::AccelerationStructure
 					| besl::BindingTypes::Buffer { .. }
@@ -1477,7 +1310,7 @@ impl<'p> NodeEmitter<'p> for Generator<'p> {
 					_ if *write && !*read => "writeonly ",
 					_ => "",
 				};
-				let _ = write!(string, ") {access}{binding_type} ");
+				let _ = write!(string, ") {access}uniform {prefix}{kind}{suffix} ");
 				let _ = write!(string, "{}", crate::shader::generator::binding_global(program.text(*name)));
 				string.push_str("[]");
 

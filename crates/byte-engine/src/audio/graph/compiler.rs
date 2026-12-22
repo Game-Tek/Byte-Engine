@@ -144,11 +144,13 @@ impl AudioGraph {
 			AudioNode::Sample { resource_id } => CompiledAudioGraph {
 				resource_id: resource_id.clone(),
 				channel: None,
-				playback_mode: SamplePlaybackMode::Once,
-				playback_rate: PlaybackRate::UNITY,
-				processors: SmallVec::new(),
-				muted: false,
-				muted_drain_latency: 0,
+				plan: AudioGraphRenderPlan {
+					playback_mode: SamplePlaybackMode::Once,
+					playback_rate: PlaybackRate::UNITY,
+					processors: SmallVec::new(),
+					muted: false,
+					muted_drain_latency: 0,
+				},
 			},
 			AudioNode::RoundRobin(node) => {
 				let selected = node.inputs[node.next_index % node.inputs.len()];
@@ -162,7 +164,7 @@ impl AudioGraph {
 			}
 			AudioNode::Loop { input } => {
 				let mut compiled = self.compile_selected(*input, selector_commits);
-				compiled.playback_mode = SamplePlaybackMode::Loop;
+				compiled.plan.playback_mode = SamplePlaybackMode::Loop;
 				compiled
 			}
 			AudioNode::Gain { input, gain } => {
@@ -170,14 +172,14 @@ impl AudioGraph {
 				if *gain == 0.0 {
 					// A mute still needs its source timeline and selector state,
 					// but no processor below or above it can affect the output.
-					compiled.muted = true;
-					compiled.muted_drain_latency +=
-						compiled.processors.iter().map(|processor| processor.latency()).sum::<usize>();
-					compiled.processors.clear();
-				} else if !compiled.muted {
+					compiled.plan.muted = true;
+					compiled.plan.muted_drain_latency +=
+						compiled.plan.processors.iter().map(|processor| processor.latency()).sum::<usize>();
+					compiled.plan.processors.clear();
+				} else if !compiled.plan.muted {
 					// Adjacent gains are one linear operation. Keep separate
 					// processors if their product cannot remain a finite gain.
-					let fused = if let Some(AudioProcessor::Gain(input_gain)) = compiled.processors.last_mut() {
+					let fused = if let Some(AudioProcessor::Gain(input_gain)) = compiled.plan.processors.last_mut() {
 						let combined_gain = *input_gain * *gain;
 						if combined_gain.is_finite() {
 							*input_gain = combined_gain;
@@ -189,32 +191,32 @@ impl AudioGraph {
 						false
 					};
 					if !fused {
-						compiled.processors.push(AudioProcessor::Gain(*gain));
+						compiled.plan.processors.push(AudioProcessor::Gain(*gain));
 					}
 				}
 				compiled
 			}
 			AudioNode::Varispeed { input, rate } => {
 				let mut compiled = self.compile_selected(*input, selector_commits);
-				compiled.playback_rate = PlaybackRate::from_rate(*rate);
+				compiled.plan.playback_rate = PlaybackRate::from_rate(*rate);
 				compiled
 			}
 			AudioNode::PitchShift { input, ratio } => {
 				let mut compiled = self.compile_selected(*input, selector_commits);
 				if *ratio != 1.0 {
 					let processor = AudioProcessor::PitchShift(*ratio);
-					if compiled.muted {
-						compiled.muted_drain_latency += processor.latency();
+					if compiled.plan.muted {
+						compiled.plan.muted_drain_latency += processor.latency();
 					} else {
-						compiled.processors.push(processor);
+						compiled.plan.processors.push(processor);
 					}
 				}
 				compiled
 			}
 			AudioNode::Custom(input, function) => {
 				let mut compiled = self.compile_selected(*input, selector_commits);
-				if !compiled.muted {
-					compiled.processors.push(AudioProcessor::Custom(function.clone()));
+				if !compiled.plan.muted {
+					compiled.plan.processors.push(AudioProcessor::Custom(function.clone()));
 				}
 				compiled
 			}

@@ -4,7 +4,7 @@
 use super::*;
 
 impl PipelineManager for VisibilityPipelineManager {
-	fn try_build(&mut self, context: &mut ghi::implementation::Context) -> bool {
+	fn try_build(&mut self, context: &mut ghi::implementation::Context, pending: &mut PendingCommands) -> bool {
 		if self.world.is_some() {
 			return true;
 		}
@@ -24,7 +24,7 @@ impl PipelineManager for VisibilityPipelineManager {
 			layouts.insert(layer, layout);
 		}
 		if let Some(build) = self.build.take() {
-			let mut world = build(context, layouts);
+			let mut world = build(context, pending, layouts);
 			for pending in self.pending_sinks.drain(..) {
 				world.finish_sink(context, pending);
 			}
@@ -250,9 +250,10 @@ impl VisibilityWorld {
 			time: time.as_seconds_f32(),
 			texture_footprint,
 			noise_slice,
-			counts_meshlets: u32::from(self.lod.settings().count_meshlets),
+			counts_meshlets: u32::from(self.runtime_settings.lod.settings().count_meshlets),
 			// Detail levels follow the first sink's camera, as the instances' levels do below.
 			shadow_level_error: self
+				.runtime_settings
 				.lod
 				.settings()
 				.shadow_level_error(sinks.first().and_then(Sink::detail_level)),
@@ -268,7 +269,9 @@ impl VisibilityWorld {
 		}
 		self.adopt_screen_queries(frame, sequence, sinks);
 		// Detail levels follow the first sink's camera, like the views and exposure below.
-		let lod_view = sinks.first().map(|sink| LodView::new(sink, self.lod.settings()));
+		let lod_view = sinks
+			.first()
+			.map(|sink| LodView::new(sink, self.runtime_settings.lod.settings()));
 		// Terrains place this frame's node instances before the frame lists its instances.
 		self.stream_terrains(frame.key().frame_index(), lod_view, transforms);
 		self.release_unused_meshes(frame.key().frame_index());
@@ -305,7 +308,7 @@ impl VisibilityWorld {
 		// Decals blend into the surfaces the opaque evaluation shaders shade, so every sink reads one table.
 		let decal_count = debug_span!("Visibility::write_decals").in_scope(|| self.write_decals(frame));
 		self.scene.render_info.decal_count = decal_count;
-		crate::rendering::warn_once(&mut self.reported_limits[0], self.scene.lights.len() > MAX_LIGHTS, || {
+		crate::rendering::warn_once(&mut self.warnings.light_limit, self.scene.lights.len() > MAX_LIGHTS, || {
 			format!(
 				"Too many lights for the visibility pipeline. The most likely cause is that the scene contains more than {MAX_LIGHTS} lights."
 			)
@@ -330,7 +333,7 @@ impl VisibilityWorld {
 			&self.shadow_slots,
 		);
 		drop(select_span);
-		crate::rendering::warn_once(&mut self.reported_limits[1], shadows.unshadowed_count > 0, || {
+		crate::rendering::warn_once(&mut self.warnings.shadow_budget, shadows.unshadowed_count > 0, || {
 			format!(
 				"{} lights remain lit without shadows. The most likely cause is that more visible lights need shadows than the {} set by the `{SHADOW_MAP_BUDGET_PARAMETER}` render parameter holds, that the directional cascades' resolution leaves too little of it, or that more directional lights shine than the {} the `{DIRECTIONAL_LIGHTS_MAX_PARAMETER}` render parameter lets cast shadows. Raise the parameter that fits, and bake the resources again after changing `{DIRECTIONAL_LIGHTS_MAX_PARAMETER}`.",
 				shadows.unshadowed_count,
@@ -464,7 +467,11 @@ impl VisibilityWorld {
 			(levels, data)
 		});
 
-		let indirect_diffuse = indirect_diffuse_source(self.gi.settings(), self.settings.features(), self.ray_tracing);
+		let indirect_diffuse = indirect_diffuse_source(
+			self.runtime_settings.gi.settings(),
+			self.settings.features(),
+			self.ray_tracing,
+		);
 		let loaded_materials = &self.loaded_materials;
 		let alpha_mode = |material: u32| {
 			loaded_materials
@@ -589,19 +596,24 @@ impl VisibilityWorld {
 		}
 		let render_info = &self.scene.render_info;
 		// The technique that evaluates every sink's ambient occlusion this frame, with its own tuning.
-		let ambient_occlusion = self.ambient_occlusion.settings().active().map(|technique| match technique {
-			AmbientOcclusionTechnique::Gtao => AmbientOcclusion::Gtao(self.gtao.settings()),
-			AmbientOcclusionTechnique::Cortao => AmbientOcclusion::Cortao(self.cortao.settings()),
-		});
+		let ambient_occlusion =
+			self.runtime_settings
+				.ambient_occlusion
+				.settings()
+				.active()
+				.map(|technique| match technique {
+					AmbientOcclusionTechnique::Gtao => AmbientOcclusion::Gtao(self.runtime_settings.gtao.settings()),
+					AmbientOcclusionTechnique::Cortao => AmbientOcclusion::Cortao(self.runtime_settings.cortao.settings()),
+				});
 		let previously_recorded_sinks = &self.recorded_sinks;
 		let recorded_exposure = self.recorded_exposure;
 		let recorded_indirect_diffuse = self.recorded_indirect_diffuse;
 		let mut recorded_sinks = SmallVec::<[Sink; 4]>::new();
 		let mut frame_work_recorded = false;
 		let screen_queries = &mut self.screen_queries;
-		let count_meshlets = self.lod.settings().count_meshlets;
+		let count_meshlets = self.runtime_settings.lod.settings().count_meshlets;
 		// Each sink reads its camera from its position among the scene's sinks, as `write_views` placed it.
-		if sinks.len() > MAX_SINK_CAMERAS && !std::mem::replace(&mut self.warned_sink_cameras, true) {
+		if sinks.len() > MAX_SINK_CAMERAS && !std::mem::replace(&mut self.warnings.sink_cameras, true) {
 			warn!(
 				"Drew only the first {MAX_SINK_CAMERAS} of a scene's {} sinks. The most likely cause is more windows, render images, and XR views showing one scene than the visibility pipeline has camera views for. Show the scene in fewer sinks, or raise `MAX_SINK_CAMERAS` and the view counts the shaders declare.",
 				sinks.len()
@@ -669,9 +681,9 @@ impl VisibilityWorld {
 					surfels,
 					probes,
 					ambient_occlusion,
-					self.contact_shadow.settings(),
-					self.reflections.settings(),
-					self.shading_rate.settings(),
+					self.runtime_settings.contact_shadow.settings(),
+					self.runtime_settings.reflections.settings(),
+					self.runtime_settings.shading_rate.settings(),
 					self.fog.as_ref(),
 					&mut *background,
 					query_stages,

@@ -1,51 +1,36 @@
-//! Fixed limits and record layouts shared by every visibility shader and the CPU code that feeds them.
-//!
-//! The descriptor sets the shaders read these records through are declared by the layers in the modules under
-//! `assets/rendering/visibility/layouts`; see [`set_layouts`]. The layers spell out the array sizes, so the
-//! guards here and in [`super::materials::shader_generator`] fail the build when a limit changes without them.
+//! Fixed limits and GPU record layouts shared by visibility shaders and CPU uploaders.
+//! Must stay in sync with `assets/rendering/visibility/layouts` (see [`set_layouts`]); compile-time asserts guard drift.
 
 pub(super) mod builders;
 pub(crate) mod set_layouts;
 pub(crate) mod shader_data;
 /* Limits */
 
-/// Meshlets one primitive instance can hold. Task shaders address an instance's meshlets with 12 bits, relative to its
-/// first meshlet, so this bounds each primitive rather than the scene. See [`super::geometry::GeometryCapacity`] for the
-/// scene-wide geometry limits.
+/// Max meshlets per primitive instance (12-bit relative task-shader index); see [`super::geometry::GeometryCapacity`].
 pub(crate) const MAX_INSTANCE_MESHLETS: usize = resource_management::resources::geometry::mesh::MAX_LEVEL_MESHLETS;
-/// Resident detail levels an instance record can name: it stores the level below its 9 flag and lightmap bits. See
-/// [`super::geometry::GeometryCapacity::levels`].
+/// Max resident LOD records addressable by an instance's 23-bit level field; see [`super::geometry::GeometryCapacity::levels`].
 pub(crate) const MAX_ADDRESSABLE_LEVELS: usize = 1 << 23;
-/// Instances a mesh dispatch work item can address: it stores the instance above a 7-bit meshlet chunk. See
-/// [`super::scene::InstanceCapacity`] for how many the pipeline holds.
+/// Max instances addressable above a 7-bit meshlet chunk in dispatch work items; see [`super::scene::InstanceCapacity`].
 pub(crate) const MAX_ADDRESSABLE_INSTANCES: usize = 1 << 25;
-/// Mesh dispatch work items the camera's visibility IDs can address: an ID stores its workgroup's first item, counted
-/// from the first after the work header, above a shared-workgroup bit, a 5-bit lane, and a 7-bit triangle index. See
-/// `VISIBILITY_KEY_SHIFT` in `visibility/layouts/scene_records.besl`.
+/// Max visibility-ID work items (above shared bit, 5-bit lane, 7-bit triangle); matches `VISIBILITY_KEY_SHIFT` in `scene_records.besl`.
 pub(crate) const MAX_MESHLET_GROUPS: u32 = 1 << (u32::BITS - VISIBILITY_KEY_SHIFT);
 /// The bit an ID's work item key starts at. Match `VISIBILITY_KEY_SHIFT` in `visibility/layouts/scene_records.besl`.
 pub(crate) const VISIBILITY_KEY_SHIFT: u32 = 13;
 pub(crate) const MAX_MATERIALS: usize = 1024;
-/// One bit per material evaluation slot; a set bit means a material of that slot has at least one active instance in
-/// the mask's phase this frame. There are never more slots than materials. See [`super::scene::MaterialEvaluation`].
+/// Per-slot active-material bitmask for a frame phase; see [`super::scene::MaterialEvaluation`].
 pub(crate) type ActiveEvaluationMask = [u64; MAX_MATERIALS / u64::BITS as usize];
-/// Materials use a small indirection table so generated shaders can use stable per-material slots into the
-/// larger scene-wide bindless texture pool.
+/// Per-material texture indirection slots mapping into the scene-wide bindless texture pool.
 pub(crate) const MAX_MATERIAL_TEXTURES: usize = 16;
-/// How many distinct vector fields one material's graph can read, which is how many slots `Material::fields` has in
-/// `layouts/scene.besl`.
+/// Max distinct vector fields per material graph; matches `Material::fields` in `layouts/scene.besl`.
 pub(crate) const MAX_MATERIAL_FIELDS: usize = 2;
 pub(crate) const MAX_BINDLESS_TEXTURES: usize = 1024;
 /// The distinct IES profiles the scene's lights can have resident at once. Lights that share a profile share its slot.
 pub(crate) const MAX_IES_PROFILES: usize = 64;
-/// The lightmap pages that can be resident at once, which is as many as an instance record's 5-bit lightmap field
-/// addresses. Match the `count` of `lightmaps` in `visibility/layouts/scene.besl`.
+/// Max resident lightmap pages (5-bit instance lightmap field); matches `lightmaps` count in `layouts/scene.besl`.
 pub(crate) const MAX_LIGHTMAPS: usize = 31;
-/// The most pages one lightmap may have: half the resident pages, so a lightmap that replaces another loads while the
-/// one it replaces still lights the scene.
+/// Max pages per lightmap (half of resident pages so a replacement loads while the old one still renders).
 pub(crate) const MAX_LIGHTMAP_PAGES: usize = MAX_LIGHTMAPS / 2;
-/// Entries of the material parameter buffer, one per dynamic parameter of a loaded material or of an instance the
-/// application set parameters on. See [`super::materials::material_parameters`].
+/// Material parameter buffer capacity for dynamic material/instance parameters; see [`super::materials::material_parameters`].
 pub(crate) const MAX_MATERIAL_PARAMETERS: usize = 16384;
 /// The size of the scene light table. Light bucketing keeps per-pixel cost proportional to the lights near each pixel.
 pub(crate) const MAX_LIGHTS: usize = 1024;
@@ -53,16 +38,9 @@ pub(crate) const MAX_LIGHTS: usize = 1024;
 pub(crate) const MAX_DECALS: usize = 256;
 pub(crate) const MAX_PIXEL_MAPPING_ENTRIES: usize = 3840 * 2160;
 
-/// The specialization constant that compiles a material evaluation pipeline for the project's kind of material list,
-/// `tile_threshold`: pixel lists, lists of whole tiles, or lists of tiles that leave threads to other pixels.
-///
-/// Each kind picks its pixels differently, and a runtime flag would compile every kind's prologue into every material
-/// pipeline. The loader sets it from [`VisibilityFeatures::tile_threshold`](super::VisibilityFeatures::tile_threshold).
+/// Specialization constant ID selecting material list kind (`tile_threshold`) at compile time; see [`VisibilityFeatures::tile_threshold`](super::VisibilityFeatures::tile_threshold).
 pub(crate) const TILE_THRESHOLD_SPECIALIZATION_ID: u32 = 1;
-/// Returns the first specialization constant of the material variable at `variable_index`.
-///
-/// Variables follow [`TILE_THRESHOLD_SPECIALIZATION_ID`], four constants each: one per component of the widest
-/// variable type, `vec4f`.
+/// First specialization constant ID for `variable_index` (4 IDs per variable after [`TILE_THRESHOLD_SPECIALIZATION_ID`] for `vec4f`).
 pub(crate) const fn material_variable_specialization_id(variable_index: u32) -> u32 {
 	TILE_THRESHOLD_SPECIALIZATION_ID + 1 + variable_index * 4
 }
@@ -72,9 +50,7 @@ pub(crate) const VERTEX_COUNT: u32 = 64;
 pub(crate) const TRIANGLE_COUNT: u32 = 126;
 /// Meshlets culled by one task workgroup.
 pub(crate) const MESHLET_CULLING_TASK_GROUP_SIZE: u32 = 32;
-/// Views one task workgroup culls its meshlets against, such as one point light's cube faces or all the cascades.
-/// `meshlet-task.besl` and the mesh shaders size their payload for this many views of every meshlet and spell the limit
-/// as a literal.
+/// Max views culled per task workgroup (e.g. 6 point cube faces); hardcoded in `meshlet-task.besl` payloads.
 pub(crate) const MAX_TASK_VIEWS: usize = 6;
 
 /* Shadow views */
@@ -82,20 +58,13 @@ pub(crate) const MAX_TASK_VIEWS: usize = 6;
 pub(crate) const SHADOW_CASCADE_COUNT: usize = 4;
 /// Texels per side of each directional cascade unless the application sets `render.directional-shadows.resolution`.
 pub(crate) const DEFAULT_SHADOW_MAP_RESOLUTION: u32 = 2048;
-/// The most lights of each kind that can hold shadow maps at once. Every one has reserved slots in the `views` buffer;
-/// within these limits, the shadow-map budget decides how many lights get maps. See
-/// [`super::shadows::shadow_selection::ShadowBudget`].
+/// Hard view-slot caps per shadow kind; [`super::shadows::shadow_selection::ShadowBudget`] allocates within them.
 pub(crate) const MAX_DIRECTIONAL_SHADOW_COUNT: usize = 4;
 pub(crate) const MAX_CONE_SHADOW_COUNT: usize = 16;
 pub(crate) const MAX_POINT_SHADOW_COUNT: usize = 16;
-/// The shadow-map memory, in mebibytes, that lights share unless the application sets `render.shadow-maps.budget-mb`.
-/// One sun's cascades take 32 MiB of it at the default resolution, which leaves 96 MiB for local lights and other
-/// suns.
+/// Default shared shadow-map budget in MiB (`render.shadow-maps.budget-mb`); one sun's cascades take 32 MiB.
 pub(crate) const DEFAULT_SHADOW_MAP_BUDGET_MIB: u32 = 128;
-/// Cone and point shadow maps come in power-of-two size classes, so a light's map changes size only when its projected
-/// size crosses a power of two. Class `c` holds maps of `MIN_LOCAL_SHADOW_MAP_RESOLUTION << c` texels per side, from
-/// 128 to 2048. Each kind keeps one image per class, which material evaluation binds as a descriptor array and indexes
-/// by the light's class. See [`super::shadows::shadow_selection::size_class_for_span`].
+/// Power-of-two local shadow size classes (128..=2048 px), one image per class; see [`super::shadows::shadow_selection::size_class_for_span`].
 pub(crate) const LOCAL_SHADOW_SIZE_CLASS_COUNT: usize = 5;
 pub(crate) const MIN_LOCAL_SHADOW_MAP_RESOLUTION: u32 = 128;
 
@@ -103,20 +72,12 @@ pub(crate) const MIN_LOCAL_SHADOW_MAP_RESOLUTION: u32 = 128;
 pub(crate) const fn local_shadow_map_resolution(size_class: usize) -> u32 {
 	MIN_LOCAL_SHADOW_MAP_RESOLUTION << size_class
 }
-/// Shadow maps use 16-bit depth to halve their memory. Directional cascades project orthographically, so their depth
-/// steps are even: each cascade's depth range over 65,535, a few millimeters at most, and finer than its texels.
+/// 16-bit depth halves shadow memory while staying sub-texel precise on orthographic cascades.
 pub(crate) const CONE_SHADOW_MAP_FORMAT: ghi::Formats = ghi::Formats::Depth16;
 pub(crate) const POINT_SHADOW_MAP_FORMAT: ghi::Formats = ghi::Formats::Depth16;
 pub(crate) const DIRECTIONAL_SHADOW_MAP_FORMAT: ghi::Formats = ghi::Formats::Depth16;
-/// Layout of the `views` buffer: the first sink's camera, then each sun's cascades, then cone layers, then point cube
-/// faces, then one camera for each sink.
-///
-/// View 0 is the camera that work done once per frame follows, such as fitting cascades and marking virtual shadow
-/// pages. A sink's own passes, its raster, culling, and shading, read its camera at [`CAMERA_VIEW_OFFSET`] plus the
-/// sink's position among its scene's sinks, so each sink, such as each eye of an XR display, draws its own view.
-///
-/// Sun slot `s` owns views `1 + 4s` through `4 + 4s`, and directional view `v` draws into layer `v - 1` of the
-/// directional shadow map. The shadow shaders find a cascade's layer from its view this way.
+/// `views` buffer layout: view 0 (frame-wide primary camera), directional cascades (`1 + 4s..`), cone layers, point faces, then per-sink cameras at [`CAMERA_VIEW_OFFSET`].
+/// Directional view `v` renders into cascade layer `v - 1`.
 pub(crate) const DIRECTIONAL_SHADOW_VIEW_OFFSET: usize = 1;
 pub(crate) const CONE_SHADOW_VIEW_OFFSET: usize =
 	DIRECTIONAL_SHADOW_VIEW_OFFSET + MAX_DIRECTIONAL_SHADOW_COUNT * SHADOW_CASCADE_COUNT;
@@ -160,50 +121,32 @@ pub(crate) const VERTEX_NORMAL_BUFFER_STRIDE: u32 = std::mem::size_of::<RuntimeV
 /// Half-float UVs preserve sampler wrapping coordinates outside `[0, 1]`.
 pub(crate) type RuntimeVertexUv = [u16; 2];
 pub(crate) const VERTEX_UV_BUFFER_STRIDE: u32 = std::mem::size_of::<RuntimeVertexUv>() as u32;
-/// UNORM16 lightmap UVs: lightmap UVs never leave `[0, 1]`, and 16-bit fractions keep a texel's position within a
-/// 4,096-texel lightmap where half floats would drift by half a texel.
+/// UNORM16 lightmap UVs stay in `[0, 1]` with sub-texel precision on 4,096px atlases where `f16` drifts.
 pub(crate) type RuntimeVertexLightmapUv = [u16; 2];
 pub(crate) const VERTEX_LIGHTMAP_UV_BUFFER_STRIDE: u32 = std::mem::size_of::<RuntimeVertexLightmapUv>() as u32;
 
-/// The `ShaderMeshletData` struct is one meshlet as the visibility shaders read it: where its indices lie relative to
-/// its [`ShaderPrimitiveLod`], and the bounds task shaders cull it with.
-///
-/// Packed into 16 bytes (one 128-bit load). Build one with [`Self::new`]. Its offsets are relative to its level's
-/// `first_vertex_index` and `first_triangle`, and its bounding sphere is stored relative to its level's AABB and
-/// sphere radius, so the level's [`ShaderPrimitiveLod`] record must be at hand to decode it, as [`Self::sphere`] does.
+/// 16-byte GPU meshlet record (single 128-bit load) with offsets and quantized bounds relative to its [`ShaderPrimitiveLod`].
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub(crate) struct ShaderMeshletData {
-	/// Relative vertex-index offset (bits 0-17), vertex count (bits 18-24), [`MESHLET_LOCAL_VERTICES`] (bit 25),
-	/// and low 6 bits of the 12-bit quantized bounding-sphere radius (bits 26-31).
+	/// Bits 0..18: relative vertex offset, 18..25: vertex count, 25: [`MESHLET_LOCAL_VERTICES`], 26..32: radius low 6 bits.
 	pub(crate) vertex_info: u32,
-	/// Relative triangle offset (bits 0-18), triangle count (bits 19-25), and high 6 bits of the 12-bit quantized
-	/// bounding-sphere radius (bits 26-31).
+	/// Bits 0..19: relative triangle offset, 19..26: triangle count, 26..32: radius high 6 bits.
 	pub(crate) triangle_info: u32,
-	/// The object-space normal cone: the axis as three SNORM8 components in bits 0-23 and the cutoff as SNORM8 in bits
-	/// 24-31. A cutoff of 127 never culls.
+	/// Object-space normal cone: SNORM8 axis (bits 0..24) and cutoff (bits 24..32; 127 never culls).
 	pub(crate) cone: u32,
 	/// The bounding sphere center within the level's AABB: x (11 bits, 0-10), y (11 bits, 11-21), z (10 bits, 22-31).
 	pub(crate) bounds: u32,
 }
 
-/// The flag of [`ShaderMeshletData::vertex_info`] of a meshlet whose vertices are also stored in the meshlet vertex
-/// stream, which the mesh stages then read in place of the indexed vertices. `scene_records.besl` spells it too.
+/// Flag in [`ShaderMeshletData::vertex_info`] enabling contiguous `meshlet_vertices` reads (matches `scene_records.besl`).
 pub(crate) const MESHLET_LOCAL_VERTICES: u32 = 1 << 25;
 
-/// The `ShaderMeshletVertex` struct is one vertex of a meshlet stored in the meshlet's own order: its 14-bit AABB
-/// quantized position, 11-bit octahedral normal, and half-float UV packed into 12 bytes (zero wasted bits) so both
-/// mesh stages and material evaluation read a meshlet's vertices contiguously without chasing `vertex_indices` or
-/// separate attribute streams.
-///
-/// It lies at the same element of its stream as the vertex's index does in the vertex-index stream. Deformed
-/// instances, rays, and skinning keep reading the indexed vertices.
+/// 12-byte meshlet-local vertex (14-bit AABB pos, 11-bit oct normal, f16 UV) for contiguous reads without index indirection; deformed/ray paths still use indexed streams.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct ShaderMeshletVertex {
-	/// Packed 14/14/14-bit position within the level's AABB and 11/11-bit octahedral normal:
-	/// - `packed[0]`: `pos_x` (bits 0-13), `pos_y` (bits 14-27), `pos_z` low 4 bits (bits 28-31)
-	/// - `packed[1]`: `pos_z` high 10 bits (bits 0-9), `oct_nx` (bits 10-20), `oct_ny` (bits 21-31)
+	/// Packs 14/14/14-bit AABB position and 11/11-bit oct normal (`[0]`: x0..14|y14..28|z_lo28..32; `[1]`: z_hi0..10|nx10..21|ny21..32).
 	pub(crate) packed: [u32; 2],
 	/// The UV as the half-float pair the vertex UV stream stores.
 	pub(crate) uv: [u8; 4],
@@ -235,12 +178,7 @@ impl ShaderMeshletData {
 		self
 	}
 
-	/// Packs a meshlet whose indices start at `vertex_index_offset` and `triangle_offset` relative to its level.
-	///
-	/// `sphere` is the meshlet's object-space bounding sphere, and `aabb_min`, `aabb_extent`, `level_radius` are its
-	/// level's AABB and enclosing sphere radius (grown with [`level_sphere_radius`]). The stored sphere contains
-	/// `sphere` after rounding. A normal cone with a `cone_cutoff` of one or more never culls; the stored cutoff widens
-	/// the cone by the axis's rounding, so culling stays conservative.
+	/// Packs a meshlet relative to its level's AABB/radius (`level_sphere_radius`), inflating radius and cone cutoff conservatively for quantization error.
 	pub(crate) fn new(
 		vertex_index_offset: u32,
 		triangle_offset: u32,
@@ -305,8 +243,7 @@ impl ShaderMeshletData {
 		(self.triangle_info >> 19) & 0x7F
 	}
 
-	/// Returns the object-space bounding sphere the record stores within the level's AABB and `level_radius`, decoded
-	/// as task shaders decode it.
+	/// Decodes the stored object-space bounding sphere exactly as task shaders do.
 	#[cfg(test)]
 	pub(crate) fn sphere(&self, aabb_min: [f32; 3], aabb_extent: [f32; 3], level_radius: f32) -> [f32; 4] {
 		let [x, y, z] = Self::decode_center(
@@ -327,8 +264,7 @@ impl ShaderMeshletData {
 	}
 }
 
-/// Packs a normal cone as SNORM8 axis components and cutoff, widening the cutoff by the rounding of each axis component
-/// so a cone test never culls a meshlet the exact cone keeps. A cutoff of one or more never culls.
+/// Packs SNORM8 normal cone, widening cutoff by axis quantization error so culling stays conservative (`>= 1` never culls).
 fn encode_cone(axis: [f32; 3], cutoff: f32) -> u32 {
 	let snorm8 = |value: f32| (value.clamp(-1.0, 1.0) * 127.0).round() as i8;
 	let quantized_axis = axis.map(snorm8);
@@ -348,26 +284,18 @@ fn encode_cone(axis: [f32; 3], cutoff: f32) -> u32 {
 	])
 }
 
-/// Grows an enclosing sphere radius by the margin [`ShaderMeshletData::new`] needs to round 11/11/10-bit centers
-/// conservatively within it.
+/// Inflates level sphere radius to cover 11/11/10-bit center quantization margin in [`ShaderMeshletData::new`].
 pub(crate) fn level_sphere_radius(radius: f32) -> f32 {
 	radius * (1.0 + 4.0 / 1023.0)
 }
 
-/// The `ShaderPrimitiveLod` struct is one resident detail level of a primitive, which every instance that draws it names.
-///
-/// [`super::geometry::GeometryBuffers`] writes one for each level it places, and [`super::geometry::lod::ResidentLod::level`] names
-/// it, so switching an instance's level rewrites one index of its [`shader_data::ShaderMeshInstance`]. The records of
-/// one primitive's resident levels form a chain from fine to coarse through [`Self::coarser`], which the task shader
-/// follows to draw a shadow view at a coarser level than the camera's.
+/// Resident primitive LOD record referenced by [`shader_data::ShaderMeshInstance`]; chains fine-to-coarse via [`Self::coarser`] for shadow-view LOD selection.
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub(crate) struct ShaderPrimitiveLod {
-	/// Object-space AABB minimum (xyz) and enclosing sphere radius (w), grown with [`level_sphere_radius`].
-	/// The bounding sphere center is `aabb_min + aabb_extent * 0.5`.
+	/// Object-space AABB min (xyz) and grown enclosing sphere radius (w); center is `min + extent * 0.5`.
 	pub(crate) bounds_min_radius: [f32; 4],
-	/// Object-space AABB extent (xyz) and caster radius (w). For a level cluster mesh whose sphere spans many copies,
-	/// `w` is the largest copy's radius; otherwise it equals `bounds_min_radius[3]`.
+	/// Object-space AABB extent (xyz) and caster radius (w: largest copy radius for clusters, else sphere radius).
 	pub(crate) bounds_extent_caster: [f32; 4],
 	pub(crate) first_meshlet: u32,
 	pub(crate) meshlet_count: u32,
@@ -377,15 +305,11 @@ pub(crate) struct ShaderPrimitiveLod {
 	pub(crate) first_triangle: u32,
 	/// The level's first vertex in the vertex attribute buffers.
 	pub(crate) vertex_base: u32,
-	/// Estimated largest distance, in model-space units, between this level's surface and full detail, as
-	/// [`super::geometry::lod::ResidentLod::error`] holds it.
+	/// Max model-space surface error relative to full detail (matches [`super::geometry::lod::ResidentLod::error`]).
 	pub(crate) error: f32,
-	/// The record of the primitive's next coarser level, or [`NO_COARSER_LEVEL`] for its coarsest level, a cluster
-	/// mesh, and geometry with one level. Every level coarser than a resident one is resident, so the record it names
-	/// always names resident geometry.
+	/// Next coarser resident level record, or [`NO_COARSER_LEVEL`] at the coarsest/single level.
 	pub(crate) coarser: u32,
-	/// One when the mesh has no normals for the primitive, zero otherwise. The shaders then shade each triangle with its
-	/// own plane's normal. The vertices still hold normals, smoothed over the triangles, for displacement to move along.
+	/// `1` when the mesh lacks vertex normals (shades by triangle plane while keeping smoothed normals for displacement).
 	pub(crate) face_normals: u32,
 }
 
@@ -436,16 +360,10 @@ impl Default for ShaderPrimitiveLod {
 	}
 }
 
-/// The [`set_layouts::SCENE`] `material_evaluations` entry of a material that no evaluation dispatch shades. The
-/// material prepasses skip its pixels; the shaders spell it as `4294967295`, which fails their `< 1024` slot tests.
+/// Sentinel `material_evaluations` entry (`u32::MAX`) skipped by material prepasses (`< 1024` check).
 pub(crate) const NO_EVALUATION: u32 = u32::MAX;
 
-/// `ShaderMeshletData` and `ShaderPrimitiveLod` must keep the packed layouts their buffers are read with.
-///
-/// The culling shaders index these buffers by stride and read each field at a fixed offset.
-///
-/// These are compile-time checks so a layout change fails the build at the definition rather than
-/// later in a shader that silently reads the wrong bytes.
+/// Compile-time layout guards pinning GPU strides and field offsets for culling shaders.
 const _: () = assert!(std::mem::align_of::<ShaderMeshletData>() == 4);
 const _: () = assert!(std::mem::size_of::<ShaderMeshletData>() == 16);
 const _: () = assert!(std::mem::offset_of!(ShaderMeshletData, triangle_info) == 4);
@@ -511,8 +429,7 @@ mod tests {
 		);
 	}
 
-	/// Verifies the stored cone culls no more than the exact cone: its cutoff, read back, is at least the exact cutoff
-	/// plus the axis's rounding.
+	/// Verifies stored cone cutoff is never narrower than exact cutoff plus axis quantization error.
 	#[test]
 	fn stored_cones_are_never_narrower_than_their_meshlets_cones() {
 		let decode = |cone: u32| cone.to_le_bytes().map(|byte| byte as i8 as f32 / 127.0);

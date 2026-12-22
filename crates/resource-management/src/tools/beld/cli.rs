@@ -125,8 +125,8 @@ async fn dispatch(
 				sources,
 				destination,
 				ids,
-				cli.storage_mode.map(Into::into),
-				texture_compression.map(Into::into),
+				cli.storage_mode,
+				texture_compression,
 				bake_memory_budget(memory_budget),
 				force,
 				&parameters,
@@ -226,7 +226,7 @@ fn parse_color_choice(args: impl IntoIterator<Item = String>) -> clap::ColorChoi
 			arg.strip_prefix("--color=").map(str::to_string)
 		};
 
-		if let Some(choice) = value.and_then(|value| clap::ColorChoice::from_str(&value, false).ok()) {
+		if let Some(choice) = value.and_then(|value| <clap::ColorChoice as clap::ValueEnum>::from_str(&value, false).ok()) {
 			return choice;
 		}
 	}
@@ -263,7 +263,7 @@ struct Cli {
 	/// How a new resource store persists binary payloads.
 	/// Existing stores keep their persisted mode.
 	#[arg(long, global = true, value_enum)]
-	storage_mode: Option<StorageMode>,
+	storage_mode: Option<ResourceStorageMode>,
 
 	/// The project's configuration file, which the application also reads at startup. Defaults to `config.json` in the
 	/// package directory: the application's package when Cargo runs BELD, otherwise the working directory.
@@ -335,7 +335,7 @@ enum Commands {
 		memory_budget: Option<NonZeroUsize>,
 		/// Native transport compression for baked texture files.
 		#[arg(long, value_enum)]
-		texture_compression: Option<TextureCompression>,
+		texture_compression: Option<ResourceGpuCompressionPolicy>,
 		/// Bake into memory and print every resource the bake produces, without reading or writing the destination.
 		/// Requires asset IDs.
 		/// Example: `beld bake --dry-run --format json --payload typed mesh.gltf`
@@ -385,41 +385,6 @@ enum Commands {
 	},
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum StorageMode {
-	Files,
-	Packed,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum TextureCompression {
-	None,
-	/// Metal I/O LZ4, which macOS decodes while streaming textures to the GPU.
-	MetalIoLz4,
-	/// DirectStorage GDeflate, which Windows decompresses on the GPU while streaming textures.
-	#[value(name = "dstorage-gdeflate")]
-	DirectStorageGDeflate,
-}
-
-impl From<TextureCompression> for crate::resource::ResourceGpuCompressionPolicy {
-	fn from(value: TextureCompression) -> Self {
-		match value {
-			TextureCompression::None => Self::Disabled,
-			TextureCompression::MetalIoLz4 => Self::MetalIoLz4,
-			TextureCompression::DirectStorageGDeflate => Self::DirectStorageGDeflate,
-		}
-	}
-}
-
-impl From<StorageMode> for crate::resource::ResourceStorageMode {
-	fn from(value: StorageMode) -> Self {
-		match value {
-			StorageMode::Files => Self::Files,
-			StorageMode::Packed => Self::Packed,
-		}
-	}
-}
-
 use std::{
 	num::NonZeroUsize,
 	path::{Path, PathBuf},
@@ -427,13 +392,14 @@ use std::{
 };
 
 use clap::{
-	CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
+	CommandFactory, FromArgMatches, Parser, Subcommand,
 	builder::styling::{AnsiColor, Effects, Styles},
 };
 
 use crate::asset::manager::AssetManager;
-use crate::tools::beld::{OutputFormat, Payload, SourceDirectories, utils::globs};
 use crate::parameters::{CONFIGURATION_FILE_NAME, Parameter, Parameters as _, layer_parameters, read_configuration_file};
+use crate::resource::{ResourceGpuCompressionPolicy, ResourceStorageMode};
+use crate::tools::beld::{OutputFormat, Payload, SourceDirectories, utils::globs};
 
 #[cfg(test)]
 mod tests {

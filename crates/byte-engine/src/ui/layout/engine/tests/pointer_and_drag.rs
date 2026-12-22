@@ -86,7 +86,8 @@ struct Listing<T> {
 
 fn row_widths<C>(engine: &Engine<C>) -> Vec<f32> {
 	let mut rows: Vec<_> = engine
-		.retained_layout
+		.layout
+		.retained
 		.as_ref()
 		.unwrap()
 		.elements

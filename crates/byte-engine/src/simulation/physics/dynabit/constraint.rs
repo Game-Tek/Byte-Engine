@@ -1,12 +1,4 @@
-//! Constraints for Dynabit: which pairs of bodies a world holds to a limit, and the velocity changes that hold them.
-//!
-//! [`Constraints`] keeps a world's constraints by handle and takes them through a step in three parts: it gets them
-//! ready, solves them one after the other on one lane, [`SOLVES`] times before each pass over the step's contacts,
-//! and keeps what the next step starts from.
-//!
-//! Getting a constraint ready turns it into [`Row`]s, one for each direction it limits its bodies along or about: one
-//! for a rod, and up to [`ROWS`] for a joint. [`Joined`] works them out, and [`Row::solve`] changes the motion of the
-//! two bodies so that they keep to one.
+//! Dynabit joint and distance constraints: [`Constraints`] builds Jacobian [`Row`]s via [`Joined`], warm-starts, and solves [`SOLVES`] times before each contact pass.
 
 use std::collections::hash_map::Entry;
 
@@ -25,58 +17,32 @@ use crate::{
 	},
 };
 
-/// The most rows one constraint has, which a hinge with a limit and resistance does: three that pin its anchors
-/// together, two that keep its bodies turned about its pin only, one that stops them at the limit, and one that
-/// holds them back. Other joints have other rows after the three that pin them.
+/// Max rows per constraint (hinge with limit + resistance: 3 pin, 2 align, 1 limit, 1 resistance).
 const ROWS: usize = 7;
 
 /// The range of impulses of a row that both pulls and pushes, as far as it takes.
 const BOTH_WAYS: [f32; 2] = [f32::NEG_INFINITY, f32::INFINITY];
 
-/// The number of times the constraints are solved before each pass over a step's contacts.
-///
-/// One solve lets each constraint react to its own two bodies. Constraints that share a body, as the links of a
-/// chain do, only carry each other's load once they have reacted to each other, which takes more solves the longer
-/// the chain and the heavier what hangs from it. Twelve links that hold a body of ten times their mass came to be
-/// 42 cm off their lengths together with one solve, 7 cm with this many, and 2 cm with twelve.
-///
-/// These few are enough because every step starts from the impulses of the one before, which the links of a chain
-/// that hangs or swings need about the same of again. Starting from nothing, the same chain was 96 cm off with this
-/// many solves, and 32 cm off with twelve.
+/// Constraint Gauss-Seidel passes before each contact pass; warm-starting lets 4 passes hold heavy chains tight.
 const SOLVES: usize = 4;
 
-/// The largest impulse, in newton seconds, that a constraint keeps for the next step to start from.
-///
-/// An impulse beyond it is left over from something that has gone wrong, and starting from it would throw the
-/// bodies.
+/// Clamps warm-start impulses (N·s) so runaway impulses don't explode bodies on the next step.
 const MAX_KEPT_IMPULSE: f32 = 1e5;
 
-/// The share of what its bodies are off where a constraint holds them that the constraint takes up in one step.
-///
-/// The step before leaves them a little off, because bodies move straight on for a step where a rod would swing
-/// them. Taking up more of it at once holds a single rod closer to its length, but makes the links of a
-/// chain that carries a heavy body throw each other about: with a share of 0.2, twelve links that hold a body of a
-/// hundred times their mass came apart by meters.
+/// Baumgarte position-error bias per step; kept low (0.05) so high-mass-ratio chains don't blow up.
 const ERROR_SHARE: f32 = 0.05;
 
-/// How far off each of its rows a constraint leaves its bodies, so that it does not keep nudging bodies that are as
-/// good as where they should be. In meters for anchors, and in radians for how bodies are turned.
+/// Deadband (meters / radians) below which position/angle error isn't corrected, avoiding jitter.
 const ERROR_SLACK: f32 = 0.005;
 
-/// The `Constraints` struct keeps the constraints of a physics world, and holds its bodies to them during a step.
-///
-/// [`Self::insert`] a constraint when it is created, and [`Self::remove`] it when its handle is deleted. In every
-/// step that has any, tell [`ContactSolver::begin`] so and call [`Self::pre_solve`] once it has begun. Call
-/// [`Self::solve`] before each pass over the step's contacts, so that the contacts have the last word on where
-/// bodies may be, and [`Self::post_solve`] after the last pass.
+/// World constraint store and solver; call [`Self::pre_solve`], [`Self::solve`] before each contact pass, and [`Self::post_solve`] after.
 #[derive(Default)]
 pub(crate) struct Constraints {
 	/// The constraints, in the order they are solved in.
 	held: Vec<Held>,
 	/// Where each constraint is in `held`, by the handle it was created with.
 	places: HashMap<Handle, usize>,
-	/// The rows of the constraints that act in the current step, from [`Self::pre_solve`] to [`Self::post_solve`],
-	/// constraint after constraint. Empty between steps, and kept so that getting ready does not allocate.
+	/// Active step rows reused across steps to avoid allocation.
 	rows: Vec<Row>,
 }
 
@@ -84,8 +50,7 @@ pub(crate) struct Constraints {
 struct Held {
 	handle: Handle,
 	constraint: Constraint,
-	/// How the second body was turned as the first one saw it, in the first step that had both. A joint keeps them
-	/// turned so, apart from the turns it allows. None until that step, and for a rod.
+	/// Initial relative orientation of body 2 in body 1's frame (latched on first active step; `None` for rods).
 	rest: Option<Orientation>,
 	/// The impulse the last step left each of the constraint's rows at, which the next one starts from.
 	kept: [f32; ROWS],
@@ -97,8 +62,7 @@ impl Constraints {
 		self.held.is_empty()
 	}
 
-	/// Keeps `constraint` under `handle`, in place of the constraint that handle had before, if any, which it
-	/// returns.
+	/// Inserts or replaces `constraint` under `handle`, returning any prior constraint.
 	pub(crate) fn insert(&mut self, handle: Handle, constraint: Constraint) -> Option<Constraint> {
 		let held = Held {
 			handle,
@@ -132,13 +96,7 @@ impl Constraints {
 		self.held.iter().map(|held| held.constraint.bodies())
 	}
 
-	/// Gets every constraint ready for the step: works out the rows that solving it needs, and starts its two bodies
-	/// off with the impulses that held them in the last step. They need about the same again, so that
-	/// [`Self::solve`] only has to adjust them.
-	///
-	/// `body` returns the slot of the body that was created with a handle, and that body as it is before the step
-	/// moves it. A constraint without both of its bodies does not act in this step. `solver` has begun the step,
-	/// which is `dt` seconds long.
+	/// Builds active constraint rows for step `dt` and applies warm-start impulses to `solver`.
 	pub(crate) fn pre_solve<'a>(
 		&mut self,
 		body: impl Fn(Handle) -> Option<(usize, &'a PhysicsBody)>,
@@ -156,8 +114,7 @@ impl Constraints {
 			if first_slot == second_slot {
 				continue;
 			}
-			// Bodies that a constraint holds sleep together, and it holds them as it did when they fell asleep. It
-			// starts from that again once they wake.
+			// Preserve warm-start impulses while sleeping so waking resumes cleanly.
 			if first.is_asleep() || second.is_asleep() {
 				held.kept = kept;
 				continue;
@@ -176,8 +133,7 @@ impl Constraints {
 			let turned = [first.orientation, second.orientation];
 			let mut rest = || *held.rest.get_or_insert_with(|| turned[0].inverse().compose(turned[1]));
 			let mut pins = |axis| Pins::new(turned, rest(), axis);
-			// Every joint pins its anchors together with rows 0 to 2. What it allows of how its bodies turn is told
-			// by its other rows.
+			// Rows 0..3 pin anchors; remaining rows constrain relative rotation.
 			match held.constraint.kind() {
 				Kind::Distance { length } => self.rows.extend(joined.rod(length)),
 				Kind::Hinge { axis, limit } => {
@@ -208,11 +164,7 @@ impl Constraints {
 		}
 	}
 
-	/// Solves the rows that [`Self::pre_solve`] found to act in this step, [`SOLVES`] times over, changing the
-	/// motion that `solver` keeps of their bodies. Only a stage that one lane runs can call it.
-	///
-	/// Rows that share a body depend on each other, as those of one hinge and of the links of a chain do, so they
-	/// are taken in turn.
+	/// Runs [`SOLVES`] sequential Gauss-Seidel passes over active rows on a single lane (coupled rows depend on order).
 	pub(crate) fn solve(&mut self, solver: &mut ContactSolver) {
 		for _ in 0..SOLVES {
 			for row in &mut self.rows {
@@ -221,12 +173,10 @@ impl Constraints {
 		}
 	}
 
-	/// Ends the step for every constraint: keeps the impulse each of its rows was left at, within
-	/// [`MAX_KEPT_IMPULSE`], for the next step to start from. Call it once the step's last pass is done.
+	/// Saves clamped finite impulses (within [`MAX_KEPT_IMPULSE`]) for next-step warm-starting.
 	pub(crate) fn post_solve(&mut self) {
 		for row in self.rows.drain(..) {
-			// An impulse that is not a number would start the bodies of every later step off with one, long after
-			// whatever caused it is gone.
+			// Discard NaN/inf so a bad step never poisons subsequent warm-starts.
 			self.held[row.place].kept[row.number] = if row.applied.is_finite() {
 				row.applied.clamp(-MAX_KEPT_IMPULSE, MAX_KEPT_IMPULSE)
 			} else {
@@ -236,8 +186,7 @@ impl Constraints {
 	}
 }
 
-/// The `Joined` struct holds the two bodies of one constraint as a step finds them, which the constraint's rows are
-/// worked out from.
+/// Per-step snapshot of a constraint's two bodies used to build its [`Row`]s.
 struct Joined {
 	/// Where the constraint is among the world's.
 	place: usize,
@@ -252,11 +201,7 @@ struct Joined {
 }
 
 impl Joined {
-	/// Returns the row of a rod that keeps the anchors `length` meters apart, which limits them along the line
-	/// between them: they may neither close nor part along it.
-	///
-	/// Returns None for a rod that pins two anchors that are already at the same place, which have no line to hold
-	/// them along.
+	/// Builds a distance row along the anchor-to-anchor axis (`None` if zero-length and already coincident).
 	fn rod(&self, length: f32) -> Option<Row> {
 		let apart = self.anchors[1] - self.anchors[0];
 		let distance = apart.length();
@@ -271,22 +216,16 @@ impl Joined {
 		self.along(0, direction, distance - length)
 	}
 
-	/// Returns the rows that keep the anchors at the same place: one along each axis of the world.
-	///
-	/// The axes stay as they are from step to step, where the line between two anchors that are as good as together
-	/// points anywhere. So the impulses that a step leaves these rows at mean the same to the next step.
+	/// Builds 3 world-axis anchor pin rows (fixed axes keep warm-start impulses consistent across steps).
 	fn pin(&self) -> impl Iterator<Item = Row> {
 		let off = (self.anchors[1] - self.anchors[0]).to_array();
 		let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 		(0..3).filter_map(move |axis| self.along(axis, Vector::from_array(axes[axis]), off[axis]))
 	}
 
-	/// Returns the two rows that keep the second body's pin along the first one's, as the pin of a hinge is, so that
-	/// the bodies only turn relative to each other about it.
+	/// Builds 2 rows keeping the second body's pin aligned with the first (hinge).
 	fn aligned(&self, pins: &Pins) -> impl Iterator<Item = Row> {
-		// The second body's pin lies along the first one's when it has nothing along two directions across that
-		// one. What it has along one of them changes with how fast the bodies turn relative to each other about the
-		// direction that is across both it and the second pin.
+		// Zero out second pin's components along two axes orthogonal to first pin.
 		let second_pin = pins.world[1];
 		let across = across(pins.axis).map(|across| to_world(pins.first, across));
 		(3..).zip(across).filter_map(move |(number, across)| {
@@ -299,18 +238,15 @@ impl Joined {
 		})
 	}
 
-	/// Returns the row that keeps the second body from turning about its pin, as the two halves of a drive shaft
-	/// are kept at a constant velocity joint. None for a joint that is folded back on itself.
+	/// Builds a row blocking twist about the pin (CV joint); `None` if folded 180°.
 	fn untwisted(&self, number: usize, pins: &Pins) -> Option<Row> {
 		self.about(number, pins.twists_about?, self.take_up(pins.twist), BOTH_WAYS)
 	}
 
-	/// Returns the row that stops the second body's turn about its pin at the end of `limit` that it is nearer to.
-	/// None for a joint that is folded back on itself.
+	/// Builds a one-sided row clamping twist to the nearer bound of `limit`; `None` if folded 180°.
 	fn twist_stop(&self, number: usize, pins: &Pins, limit: [Radians; 2]) -> Option<Row> {
 		let [back, on] = limit.map(Radians::value);
-		// A step only brings the turn to the end of the limit that it is nearer to. A row stops it there by turning
-		// the bodies one way only: back from the end.
+		// Clamp only against the nearer limit bound with a one-sided impulse range.
 		let (end, range) = if pins.twist - back < on - pins.twist {
 			(back, [f32::NEG_INFINITY, 0.0])
 		} else {
@@ -320,8 +256,7 @@ impl Joined {
 		self.about(number, pins.twists_about?, closing, range)
 	}
 
-	/// Returns the row that stops the second body's pin from leaning further than `limit` away from the first
-	/// one's. None for pins that point the same way, which are a step away from any limit worth setting.
+	/// Builds a one-sided row limiting pin lean to `limit`; `None` when pins are aligned.
 	fn lean_stop(&self, number: usize, pins: &Pins, limit: Radians) -> Option<Row> {
 		// The second pin leans away from the first by turning about the direction across both.
 		let [first_pin, second_pin] = pins.world;
@@ -334,22 +269,16 @@ impl Joined {
 		self.about(number, leans_about / sine, self.stop(past, past <= 0.0), [0.0, f32::INFINITY])
 	}
 
-	/// Returns the row that holds the second body back from turning further away from how it was turned to the
-	/// first when the constraint first held them. `resistance` tells the torque that does, in newton meters, at
-	/// the angle the body is turned by. None for bodies that are turned as they were then.
-	///
-	/// `turned` is how the two bodies are turned, and `rest` how the second was as the first saw it then.
+	/// Builds a torque-capped resistive row opposing further rotation away from `rest` (`None` at rest).
 	fn resisted(&self, number: usize, turned: [Orientation; 2], rest: Orientation, resistance: Resistance) -> Option<Row> {
-		// However the second body has turned since, one turn about one line takes it there. The angle of that turn
-		// grows as fast as the bodies turn relative to each other about that line.
+		// Axis-angle deviation from rest; angular velocity along this axis changes the deviation angle.
 		let turn = turned[0].inverse().compose(turned[1]).compose(rest.inverse());
 		let turn = turn.to_rotation_vector::<LocalSpace>();
 		let angle = turn.length();
 		if angle <= f32::EPSILON {
 			return None;
 		}
-		// The most impulse the torque gives in this step. A row that may pull no harder slows the turn by what
-		// that does, and stops a turn that takes less. It never turns the bodies back, as it pulls one way only.
+		// Cap one-sided impulse to torque * dt so resistance slows/stops without reversing motion.
 		let most = resistance.torque(Radians::new(angle)) * self.dt;
 		// A torque that is not a number, or that would push the body on, holds nothing back.
 		if most.is_nan() || most <= 0.0 {
@@ -358,27 +287,21 @@ impl Joined {
 		self.about(number, to_world(turned[0], turn / angle), 0.0, [0.0, most])
 	}
 
-	/// Returns the row that limits how the anchors move relative to each other along `direction`, a unit vector.
-	/// `off` is how far along it the second anchor is from where the constraint holds it.
+	/// Builds a linear row along unit `direction` correcting anchor offset `off`.
 	fn along(&self, number: usize, direction: Vector, off: f32) -> Option<Row> {
-		// A body's spin moves its anchor along the direction by how the anchor's place from the center of mass and
-		// the direction cross.
+		// Lever arms mapping each body's angular velocity to anchor linear velocity along `direction`.
 		let arms = [0, 1].map(|side| (self.anchors[side] - self.bodies[side].center()).cross(direction));
 		self.row(number, direction, arms, self.take_up(off), BOTH_WAYS)
 	}
 
-	/// Returns the row that limits how the bodies turn relative to each other about `arm`, to impulses within `range`.
-	/// `closing` is the speed, in radians per second, that the row leaves the first body turning ahead of the second
-	/// about it.
+	/// Builds an angular row about `arm` targeting relative speed `closing` within impulse `range`.
 	fn about(&self, number: usize, arm: Vector, closing: f32, range: [f32; 2]) -> Option<Row> {
 		self.row(number, Vector::zero(), [arm; 2], closing, range)
 	}
 
-	/// Returns the row with these parts, or None for one that cannot act in this step: one whose bodies no impulse
-	/// moves the way it limits.
+	/// Assembles a [`Row`], or `None` if neither body has nonzero effective mobility along it.
 	fn row(&self, number: usize, direction: Vector, arms: [Vector; 2], closing: f32, range: [f32; 2]) -> Option<Row> {
-		// An impulse changes the speed the row limits by the bodies' inverse masses, where the row limits how they
-		// move, and by how easily each turns about its center of mass.
+		// Effective inverse mass = linear inverse masses + rotational inverse inertia projections.
 		let turns = [0, 1].map(|side| self.bodies[side].turn(arms[side]));
 		let inverse_mass = [0, 1].map(|side| self.bodies[side].inverse_mass());
 		let resistance =
@@ -402,36 +325,29 @@ impl Joined {
 		})
 	}
 
-	/// Returns the speed that a row which stops a turn at an end of a limit leaves its bodies turning at. `past` is
-	/// how far past that end the turn is, in radians, and `within` whether it is still within the limit.
+	/// Target closing speed for a one-sided angular limit (`past` radians beyond bound).
 	fn stop(&self, past: f32, within: bool) -> f32 {
 		if within {
-			// The bodies may turn as far as the end in this step, and no further. That stops them at the end instead
-			// of a step's turn beyond it.
+			// Allow motion up to the limit boundary within this step, but not past it.
 			self.speed_over(past)
 		} else {
 			self.take_up(past)
 		}
 	}
 
-	/// Returns the speed that takes up a share of `off`, how far the bodies are from where a row holds them, in this
-	/// step. It leaves alone what is within [`ERROR_SLACK`].
+	/// Baumgarte bias velocity for error `off` outside [`ERROR_SLACK`].
 	fn take_up(&self, off: f32) -> f32 {
 		let beyond_slack = off.signum() * (off.abs() - ERROR_SLACK).max(0.0);
 		self.speed_over(beyond_slack * ERROR_SHARE)
 	}
 
-	/// Returns the speed that covers `distance` in this step. A step without length, as a paused world's is, has
-	/// none.
+	/// Velocity covering `distance` in `dt` (0 when paused).
 	fn speed_over(&self, distance: f32) -> f32 {
 		if self.dt > 0.0 { distance / self.dt } else { 0.0 }
 	}
 }
 
-/// The `Pins` struct holds how a joint finds its two bodies turned to each other.
-///
-/// Each body has the joint's axis as a direction of its own, its pin. The two pins pointed the same way when the
-/// joint first held the bodies, and what a joint allows is told by how they have come to differ since.
+/// Joint pin orientations and twist decomposition relative to the initial rest pose.
 struct Pins {
 	/// How the first body is turned.
 	first: Orientation,
@@ -439,28 +355,20 @@ struct Pins {
 	axis: Vector<LocalSpace>,
 	/// Where each body's pin points in the world.
 	world: [Vector; 2],
-	/// How far, in radians, the second body has turned about its pin since the joint first held the bodies,
-	/// counterclockwise for someone the pin points at.
+	/// Twist angle (radians, CCW around pin) from rest.
 	twist: f32,
-	/// What the bodies turn relative to each other about, and how fast for a radian a second of twist, when only
-	/// the twist changes: the line halfway between the two pins. Limiting the twist about it is what makes one body
-	/// of a constant velocity joint turn as fast about its pin as the other does about its own. None for pins that
-	/// point opposite ways, whose halfway line is every line across them.
+	/// Halfway-bisector twist Jacobian axis (keeps CV joint speeds equal); `None` when pins are antiparallel.
 	twists_about: Option<Vector>,
 }
 
 impl Pins {
-	/// Works out the pins of a joint about `axis`, a direction of the first body. `turned` is how the two bodies
-	/// are turned, and `rest` how the second was as the first saw it when the joint first held them.
+	/// Computes world pins and swing-twist decomposition about `axis` relative to `rest`.
 	fn new(turned: [Orientation; 2], rest: Orientation, axis: UnitVector<LocalSpace>) -> Self {
-		// How the first body would be turned had it turned with the second one since the joint first held them.
-		// Where that differs from how it is turned is what the joint has to allow, or to take up.
+		// Expected first-body orientation if it had rotated rigidly with body 2 since rest.
 		let followed = turned[1].compose(rest.inverse());
 		let axis = axis.into_vector();
 
-		// The turn that takes the first body to there is a turn about the pin, followed by one that leans the pin
-		// over. A unit quaternion holds the first of them as its part along the pin and its scalar part. Either
-		// sign of a quaternion is the same turn, and the one with a positive scalar part is the short way around.
+		// Swing-twist decomposition: extract shortest-arc twist about `axis` from quaternion projection.
 		let [x, y, z, w] = turned[0].inverse().compose(followed).to_array();
 		let along = Vector::<LocalSpace>::new(x, y, z).dot(axis);
 		let twist = 2.0 * (along * w.signum()).atan2(w.abs());
@@ -485,8 +393,7 @@ fn to_world(orientation: Orientation, local: Vector<LocalSpace>) -> Vector {
 
 /// Returns two unit vectors that are square to `axis`, a unit vector, and to each other.
 fn across(axis: Vector<LocalSpace>) -> [Vector<LocalSpace>; 2] {
-	// Crossing the axis with the axis of the frame that it leans on least gives a vector that is never close to
-	// zero length.
+	// Cross with the least-aligned cardinal axis to avoid near-zero length.
 	let [x, y, z] = axis.to_array().map(f32::abs);
 	let least = if x <= y && x <= z {
 		[1.0, 0.0, 0.0]
@@ -500,20 +407,14 @@ fn across(axis: Vector<LocalSpace>) -> [Vector<LocalSpace>; 2] {
 	[first, axis.cross(first)]
 }
 
-/// The `Row` struct holds what solving one row of a constraint needs, worked out once a step so that solving it
-/// only reads and writes the motion of its two bodies.
-///
-/// A row limits one speed of its bodies relative to each other: how fast two anchors part along a direction, or how
-/// fast the bodies turn relative to each other about one. A constraint is as many rows as it limits such speeds. All
-/// of a step's rows make equations together, which are solved one row at a time, several times over.
+/// Precomputed 1-DOF constraint Jacobian row solved sequentially against two body motions.
 struct Row {
 	/// Where the row's constraint is among the world's, and which of that constraint's rows this is.
 	place: usize,
 	number: usize,
 	/// The slots of the two bodies.
 	slots: [usize; 2],
-	/// The direction from the first body's anchor toward the second's that the row limits them along. Zero for a
-	/// row that only limits how the bodies turn.
+	/// Linear constraint axis from body 1 to body 2 (zero for purely angular rows).
 	direction: Vector,
 	/// For each body, how its spin adds to the speed the row limits.
 	arms: [Vector; 2],
@@ -522,23 +423,16 @@ struct Row {
 	inverse_mass: [f32; 2],
 	/// The impulse that changes the speed the row limits by one.
 	mass: f32,
-	/// The speed the row should leave: the one the anchors close at, or the first body turns ahead of the second
-	/// at. It takes up a share of what the bodies are off where the row holds them, so it is negative for anchors
-	/// that are too close.
+	/// Target closing/bias speed (negative when anchors are already too close).
 	closing: f32,
-	/// The least and the most impulse the row may have applied. A row that stops its bodies one way only has zero
-	/// for one of them.
+	/// Clamped impulse bounds (one bound is 0 for one-sided limits/resistance).
 	range: [f32; 2],
-	/// The impulse applied so far that pulls the anchors together, or turns the first body on and the second back.
-	/// Negative the other way.
+	/// Accumulated impulse applied so far (positive pulls anchors together).
 	applied: f32,
 }
 
 impl Row {
-	/// Solves the row once, changing the `motions` of its two bodies.
-	///
-	/// The bodies get the impulse that leaves the speed the row limits at the one it should leave, as far as the
-	/// row's range of impulses allows. For a row whose bodies are where it holds them, that speed is none.
+	/// Applies one clamped Gauss-Seidel impulse delta to `motions` toward `closing`.
 	fn solve(&mut self, motions: [&mut BodyMotion; 2]) {
 		let ([first_linear, first_angular, _], [second_linear, second_angular, _]) = (motions[0].parts(), motions[1].parts());
 		let parting_speed = self.direction.dot(second_linear - first_linear) + second_angular.dot(self.arms[1])
@@ -547,8 +441,7 @@ impl Row {
 		self.pull(motions, wanted.clamp(self.range[0], self.range[1]) - self.applied);
 	}
 
-	/// Applies `impulse`, which pulls the anchors together and turns the first body on and the second back about
-	/// the row's arms, or does the reverse when it is negative.
+	/// Applies `impulse` symmetrically to both bodies and updates `applied`.
 	fn pull(&mut self, motions: [&mut BodyMotion; 2], impulse: f32) {
 		// The first body goes along the direction, toward the second one, and the second body against it.
 		for (side, (motion, toward)) in motions.into_iter().zip([1.0, -1.0]).enumerate() {

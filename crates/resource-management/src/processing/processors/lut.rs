@@ -1,11 +1,5 @@
-/// The `LutDescription` struct captures the metadata needed to bake a parsed LUT into a resource.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LutDescription {
-	pub kind: LutKind,
-	pub size: u32,
-	pub domain_min: [f32; 3],
-	pub domain_max: [f32; 3],
-}
+/// The metadata needed to bake a parsed LUT into a resource.
+pub type LutDescription = Lut;
 
 pub fn process_lut<'a>(
 	id: ResourceId<'a>,
@@ -14,14 +8,7 @@ pub fn process_lut<'a>(
 ) -> Result<(ProcessedAsset, Box<[u8]>), LoadErrors> {
 	validate_lut(&description, &entries)?;
 
-	let resource = Lut {
-		kind: description.kind,
-		size: description.size,
-		domain_min: description.domain_min,
-		domain_max: description.domain_max,
-	};
-
-	Ok((ProcessedAsset::new(id, resource), encode_entries(entries)))
+	Ok((ProcessedAsset::new(id, description), encode_entries(entries)))
 }
 
 /// Validates that the parsed LUT metadata and sample count are internally consistent.
@@ -99,8 +86,4 @@ mod tests {
 	}
 }
 
-use crate::{
-	ProcessedAsset, ResourceId,
-	asset::handler::LoadErrors,
-	resources::image::lut::{Lut, LutKind},
-};
+use crate::{ProcessedAsset, ResourceId, asset::handler::LoadErrors, resources::image::lut::Lut};

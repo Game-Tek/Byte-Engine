@@ -34,7 +34,7 @@ pub struct Device {
 	deferred_tasks: [Vec<DeferredTask>; crate::MAX_FRAMES_IN_FLIGHT],
 	buffers: Vec<Buffer>,
 	images: Vec<Image>,
-	samplers: Vec<Sampler>,
+	samplers: Vec<sampler::Builder>,
 	descriptor_sets: Vec<DescriptorSet>,
 	/// The resource and sampler heaps shaders index directly. Every command list binds them once, when it opens.
 	shader_visible_heaps: ShaderVisibleHeaps,
@@ -108,39 +108,23 @@ impl Drop for Device {
 }
 
 impl Device {
-	/// Retains every object that queued GPU work may still reference when shutdown cannot prove completion.
+	/// Leaks device and live GPU allocations on failed idle-wait to avoid GPU use-after-free before process exit.
 	fn retain_gpu_state_after_failed_shutdown(&mut self) {
-		// Leak device and live allocations on failed idle-wait to avoid GPU use-after-free before process exit.
 		std::mem::forget(self.device.clone());
 
-		macro_rules! retain_field {
-			($field:ident) => {
-				std::mem::forget(std::mem::take(&mut self.$field));
+		macro_rules! retain_fields {
+			($($field:ident),+ $(,)?) => {
+				$(std::mem::forget(std::mem::take(&mut self.$field));)+
 			};
 		}
 
-		retain_field!(queues);
-		retain_field!(command_buffers);
-		retain_field!(deferred_tasks);
-		retain_field!(buffers);
-		retain_field!(images);
-		retain_field!(samplers);
-		retain_field!(descriptor_sets);
-		retain_field!(pipeline_layouts);
-		retain_field!(root_signatures);
-		retain_field!(pipelines);
-		retain_field!(indirect_dispatch_signature);
-		retain_field!(indirect_draw_signature);
-		retain_field!(indirect_mesh_dispatch_signature);
-		retain_field!(shaders);
-		retain_field!(swapchains);
-		retain_field!(synchronizers);
-		retain_field!(attachment_views);
-		retain_field!(null_render_target_views);
-		retain_field!(retained_clear_uav_descriptors);
-		retain_field!(clear_uav_descriptor_pages);
-		retain_field!(counter_storage);
-		retain_field!(statistics_storage);
+		retain_fields!(
+			queues, command_buffers, deferred_tasks, buffers, images, samplers,
+			descriptor_sets, pipeline_layouts, root_signatures, pipelines,
+			indirect_dispatch_signature, indirect_draw_signature, indirect_mesh_dispatch_signature,
+			shaders, swapchains, synchronizers, attachment_views, null_render_target_views,
+			retained_clear_uav_descriptors, clear_uav_descriptor_pages, counter_storage, statistics_storage,
+		);
 		// The heaps have no default, and dropping them would free descriptors queued work still reads.
 		std::mem::forget(self.shader_visible_heaps.resources.native.clone());
 		std::mem::forget(self.shader_visible_heaps.samplers.native.clone());
@@ -381,42 +365,13 @@ pub(crate) struct TextureBarrierState {
 }
 
 impl TextureBarrierState {
-	pub(crate) const COMMON: Self = Self::new(
-		D3D12_BARRIER_SYNC_ALL,
-		D3D12_BARRIER_ACCESS_COMMON,
-		D3D12_BARRIER_LAYOUT_COMMON,
-	);
-	pub(crate) const PRESENT: Self = Self::new(
-		D3D12_BARRIER_SYNC_NONE,
-		D3D12_BARRIER_ACCESS_NO_ACCESS,
-		D3D12_BARRIER_LAYOUT_PRESENT,
-	);
-	pub(crate) const COPY_SOURCE: Self = Self::new(
-		D3D12_BARRIER_SYNC_COPY,
-		D3D12_BARRIER_ACCESS_COPY_SOURCE,
-		D3D12_BARRIER_LAYOUT_COMMON,
-	);
-	pub(crate) const COPY_DESTINATION: Self = Self::new(
-		D3D12_BARRIER_SYNC_COPY,
-		D3D12_BARRIER_ACCESS_COPY_DEST,
-		D3D12_BARRIER_LAYOUT_COMMON,
-	);
-	pub(crate) const RENDER_TARGET: Self = Self::new(
-		D3D12_BARRIER_SYNC_RENDER_TARGET,
-		D3D12_BARRIER_ACCESS_RENDER_TARGET,
-		D3D12_BARRIER_LAYOUT_RENDER_TARGET,
-	);
-	pub(crate) const DEPTH_WRITE: Self = Self::new(
-		D3D12_BARRIER_SYNC_DEPTH_STENCIL,
-		D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
-		D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
-	);
-	/// A render pass's screen-space shading-rate image, which the rasterizer reads before pixel shading.
-	pub(crate) const SHADING_RATE_SOURCE: Self = Self::new(
-		d3d12::D3D12_BARRIER_SYNC_PIXEL_SHADING,
-		d3d12::D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE,
-		d3d12::D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE,
-	);
+	pub(crate) const COMMON: Self = Self::new(D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
+	pub(crate) const PRESENT: Self = Self::new(D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_LAYOUT_PRESENT);
+	pub(crate) const COPY_SOURCE: Self = Self::new(D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COMMON);
+	pub(crate) const COPY_DESTINATION: Self = Self::new(D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_LAYOUT_COMMON);
+	pub(crate) const RENDER_TARGET: Self = Self::new(D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
+	pub(crate) const DEPTH_WRITE: Self = Self::new(D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE);
+	pub(crate) const SHADING_RATE_SOURCE: Self = Self::new(d3d12::D3D12_BARRIER_SYNC_PIXEL_SHADING, d3d12::D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE, d3d12::D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE);
 	/// Simultaneous read-only depth testing and shader sampling during a render pass.
 	pub(crate) const DEPTH_READ: Self = Self::new(
 		D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0),
@@ -429,19 +384,11 @@ impl TextureBarrierState {
 	}
 
 	pub(crate) const fn shader_resource(sync: D3D12_BARRIER_SYNC) -> Self {
-		Self::new(
-			sync,
-			D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-			D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
-		)
+		Self::new(sync, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE)
 	}
 
 	pub(crate) const fn unordered_access(sync: D3D12_BARRIER_SYNC) -> Self {
-		Self::new(
-			sync,
-			D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-			D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-		)
+		Self::new(sync, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS)
 	}
 }
 
@@ -459,43 +406,30 @@ impl EnhancedBarrierBatch {
 	/// Submits at most one native group for each enhanced barrier type.
 	fn submit(&self, command_list: &ID3D12GraphicsCommandList7) {
 		let mut groups = SmallVec::<[D3D12_BARRIER_GROUP; 3]>::new();
-		if !self.global.is_empty() {
-			groups.push(D3D12_BARRIER_GROUP {
-				Type: D3D12_BARRIER_TYPE_GLOBAL,
-				NumBarriers: self.global.len() as u32,
-				Anonymous: D3D12_BARRIER_GROUP_0 {
-					pGlobalBarriers: self.global.as_ptr(),
-				},
-			});
+		macro_rules! push_group {
+			($barriers:expr, $ty:expr, $field:ident) => {
+				if !$barriers.is_empty() {
+					groups.push(D3D12_BARRIER_GROUP {
+						Type: $ty,
+						NumBarriers: $barriers.len() as u32,
+						Anonymous: D3D12_BARRIER_GROUP_0 {
+							$field: $barriers.as_ptr(),
+						},
+					});
+				}
+			};
 		}
-		if !self.buffer.is_empty() {
-			groups.push(D3D12_BARRIER_GROUP {
-				Type: D3D12_BARRIER_TYPE_BUFFER,
-				NumBarriers: self.buffer.len() as u32,
-				Anonymous: D3D12_BARRIER_GROUP_0 {
-					pBufferBarriers: self.buffer.as_ptr(),
-				},
-			});
-		}
-		if !self.texture.is_empty() {
-			groups.push(D3D12_BARRIER_GROUP {
-				Type: D3D12_BARRIER_TYPE_TEXTURE,
-				NumBarriers: self.texture.len() as u32,
-				Anonymous: D3D12_BARRIER_GROUP_0 {
-					pTextureBarriers: self.texture.as_ptr(),
-				},
-			});
-		}
+		push_group!(self.global, D3D12_BARRIER_TYPE_GLOBAL, pGlobalBarriers);
+		push_group!(self.buffer, D3D12_BARRIER_TYPE_BUFFER, pBufferBarriers);
+		push_group!(self.texture, D3D12_BARRIER_TYPE_TEXTURE, pTextureBarriers);
 		if !self.legacy.is_empty() {
 			// SAFETY: The barriers live in this batch, and the synchronous call only borrows them.
 			unsafe { command_list.ResourceBarrier(&self.legacy) };
 		}
-		if groups.is_empty() {
-			return;
+		if !groups.is_empty() {
+			// SAFETY: Each group points into this live batch, and the synchronous call only borrows the arrays.
+			unsafe { command_list.Barrier(&groups) };
 		}
-
-		// SAFETY: Each group points into this live batch, and the synchronous call only borrows the arrays.
-		unsafe { command_list.Barrier(&groups) };
 	}
 }
 
@@ -726,16 +660,6 @@ impl Image {
 	fn mip_levels(&self) -> u32 {
 		crate::resources::image::mip_count(self.extent, self.requested_mip_levels)
 	}
-}
-
-struct Sampler {
-	filtering_mode: FilteringModes,
-	reduction_mode: SamplingReductionModes,
-	mip_map_mode: FilteringModes,
-	addressing_mode: SamplerAddressingModes,
-	anisotropy: Option<f32>,
-	min_lod: f32,
-	max_lod: f32,
 }
 
 /// One frame's copy of a descriptor set: retained writes plus shader-visible heap ranges addressed via two root constants.
@@ -1029,6 +953,13 @@ fn wide_null(value: &str) -> Vec<u16> {
 	value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn map_upload_write_only(resource: &ID3D12Resource, expect_msg: &str) -> *mut std::ffi::c_void {
+	let mut mapped = std::ptr::null_mut();
+	// SAFETY: Upload buffers map for writing, and the empty read range says the CPU reads nothing.
+	unsafe { resource.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut mapped)) }.expect(expect_msg);
+	mapped
+}
+
 /// The `Execution` struct exists to collect frame-scoped DX12 command recordings for a queue submission.
 pub struct Execution<'a> {
 	pub(crate) frame: Option<super::Frame<'a>>,
@@ -1182,11 +1113,9 @@ impl crate::context::ContextCreate for Device {
 		);
 		let size = table_size(hit_groups.len());
 		let name = self.shader_binding_tables[table.index() as usize].name.clone();
-		// The GPU reads a record each time a closest hit runs, from upload memory, which the CPU writes once.
 		let resource = self.create_ray_tracing_buffer(name.as_deref(), size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE);
-		let mut mapped = std::ptr::null_mut();
-		// SAFETY: Upload buffers map for writing, and the empty read range says the CPU reads nothing.
-		unsafe { resource.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut mapped)) }.expect(
+		let mapped = map_upload_write_only(
+			&resource,
 			"DX12 shader binding table mapping failed. The most likely cause is that the device was removed. Check the device removed reason.",
 		);
 		// SAFETY: The mapping covers the buffer's `size` bytes, and only this write uses it.
@@ -1306,15 +1235,7 @@ impl crate::context::ContextCreate for Device {
 	}
 	fn build_sampler(&mut self, builder: sampler::Builder) -> SamplerHandle {
 		// Stores sampler parameters without creating a DX12 descriptor.
-		self.samplers.push(Sampler {
-			filtering_mode: builder.filtering_mode,
-			reduction_mode: builder.reduction_mode,
-			mip_map_mode: builder.mip_map_mode,
-			addressing_mode: builder.addressing_mode,
-			anisotropy: builder.anisotropy,
-			min_lod: builder.min_lod,
-			max_lod: builder.max_lod,
-		});
+		self.samplers.push(builder);
 		SamplerHandle::from_index((self.samplers.len() - 1) as u64)
 	}
 	/// Creates a bottom-level structure over `geometries`, sized for their build, after validating each geometry.
@@ -1370,9 +1291,8 @@ impl crate::context::ContextCreate for Device {
 				D3D12_HEAP_TYPE_UPLOAD,
 				D3D12_RESOURCE_FLAG_NONE,
 			);
-			let mut mapped = std::ptr::null_mut();
-			// SAFETY: Upload buffers map for writing, and the empty read range says the CPU reads nothing.
-			unsafe { instances.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut mapped)) }.expect(
+			let mapped = map_upload_write_only(
+				&instances,
 				"DX12 instance buffer mapping failed. The most likely cause is that the device was removed. Check the device removed reason.",
 			);
 			copies.push(TopLevelCopy {
@@ -1391,22 +1311,18 @@ impl crate::context::ContextCreate for Device {
 		});
 		TopLevelAccelerationStructureHandle::from_bits(handle)
 	}
-	/// Destroys the bottom-level structure `handle` names once the frames recorded before this call complete.
+	/// Destroys the bottom-level structure `handle` names once previously recorded frames complete.
 	fn destroy_bottom_level_acceleration_structure(&mut self, handle: BottomLevelAccelerationStructureHandle) {
-		let bottom_level = self.acceleration_structures.bottom_levels.remove(handle.bits()).unwrap_or_else(|| {
-			panic!(
-				"The bottom-level acceleration structure handle is stale. The most likely cause is that the structure was destroyed twice. Destroy each structure once."
-			)
-		});
+		let bottom_level = self.acceleration_structures.bottom_levels.remove(handle.bits()).expect(
+			"The bottom-level acceleration structure handle is stale. The most likely cause is that the structure was destroyed twice. Destroy each structure once.",
+		);
 		self.retire_after_recorded_frames(bottom_level.resource);
 	}
 	/// Retires the top-level structure and its copies after previously recorded frames complete.
 	fn destroy_top_level_acceleration_structure(&mut self, handle: TopLevelAccelerationStructureHandle) {
-		let top_level = self.acceleration_structures.top_levels.remove(handle.bits()).unwrap_or_else(|| {
-			panic!(
-				"The top-level acceleration structure handle is stale. The most likely cause is that the structure was destroyed twice. Destroy each structure once."
-			)
-		});
+		let top_level = self.acceleration_structures.top_levels.remove(handle.bits()).expect(
+			"The top-level acceleration structure handle is stale. The most likely cause is that the structure was destroyed twice. Destroy each structure once.",
+		);
 		for copy in top_level.copies {
 			self.retire_after_recorded_frames(copy.resource);
 			self.retire_after_recorded_frames(copy.instances);
@@ -1656,9 +1572,8 @@ impl crate::context::Context for Device {
 			.expect("Failed to create a DXGI swapchain. The most likely cause is that no graphics queue was created.");
 		let queue_handle = QueueHandle::from_index(queue_index as u64);
 
-		let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap_or_else(|_| {
-			panic!("Failed to create a DXGI factory. The most likely cause is that the DXGI runtime is unavailable.");
-		});
+		let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
+			.expect("Failed to create a DXGI factory. The most likely cause is that the DXGI runtime is unavailable.");
 
 		// Request tearing only for immediate presentation when supported (enables VRR).
 		let allows_tearing = matches!(presentation_mode, PresentationModes::Inmediate) && supports_tearing(&factory);
@@ -1688,11 +1603,9 @@ impl crate::context::Context for Device {
 			panic!("Failed to create a DXGI swapchain ({error}). The most likely cause is that the window handle is invalid, the device does not support the swapchain format, or the process runs without an interactive desktop, as a service or SSH session does. Create the window from a process in an interactive session.");
 		});
 
-		let swapchain: IDXGISwapChain3 = swapchain.cast().unwrap_or_else(|_| {
-			panic!(
-				"Failed to upgrade the DXGI swapchain. The most likely cause is that the DXGI runtime does not support IDXGISwapChain3."
-			);
-		});
+		let swapchain: IDXGISwapChain3 = swapchain.cast().expect(
+			"Failed to upgrade the DXGI swapchain. The most likely cause is that the DXGI runtime does not support IDXGISwapChain3.",
+		);
 
 		let _ = unsafe { factory.MakeWindowAssociation(window_os_handles.hwnd, DXGI_MWA_NO_ALT_ENTER) };
 

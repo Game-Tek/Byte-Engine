@@ -4,7 +4,7 @@ use crate::{
 	rendering::{
 		ShownTransforms, Sink,
 		fields::Fields,
-		render_pass::{RenderPassBuilder, RenderPassReturn, SceneBackgroundFrame},
+		render_pass::{PendingCommands, RenderPassBuilder, RenderPassReturn, SceneBackgroundFrame},
 	},
 	simulation::time::MediaTime,
 };
@@ -26,9 +26,10 @@ pub trait PipelineManager {
 
 	/// Attempts to finish building GPU state that depends on compiled pipeline layouts.
 	///
+	/// Any one-shot GPU setup work queued onto `pending` is guaranteed to record before the next frame's passes run.
 	/// Returns `true` once the manager is ready to update and prepare frames. A manager whose state needs no
 	/// deferred layout setup is ready immediately.
-	fn try_build(&mut self, _context: &mut ghi::implementation::Context) -> bool {
+	fn try_build(&mut self, _context: &mut ghi::implementation::Context, _pending: &mut PendingCommands) -> bool {
 		true
 	}
 

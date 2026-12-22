@@ -146,6 +146,58 @@ pub(super) struct UiBlurDrawElement {
 	pub(super) shadow: Option<UiShapeShadow>,
 }
 
+impl UiBlurDrawElement {
+	/// Offscreen-blurred outer shadow for a sector, trapezoid, or path.
+	pub(super) fn shadow(
+		place: UiDrawPlace,
+		color: [f32; 4],
+		shape: Option<ContainerShape>,
+		path: Option<UiPathShape>,
+		shadow: UiShapeShadow,
+	) -> Self {
+		Self {
+			place,
+			color,
+			corner_radii: [0.0; 4],
+			corner_exponent: 2.0,
+			shape,
+			fade: EdgeFeather::none(),
+			radius: 0.0,
+			path,
+			shadow: Some(shadow),
+		}
+	}
+
+	/// Backdrop blur behind a container shape or path outline.
+	pub(super) fn backdrop(
+		place: UiDrawPlace,
+		color: [f32; 4],
+		radius: f32,
+		fade: EdgeFeather,
+		shape: Option<ContainerShape>,
+		path: Option<UiPathShape>,
+	) -> Self {
+		Self {
+			place,
+			color,
+			corner_radii: [0.0; 4],
+			corner_exponent: 2.0,
+			shape,
+			fade,
+			radius,
+			path,
+			shadow: None,
+		}
+	}
+
+	/// Sets rounded-rectangle corner parameters for container backdrop blurs.
+	pub(super) fn with_corners(mut self, corner_radii: [f32; 4], corner_exponent: f32) -> Self {
+		self.corner_radii = corner_radii;
+		self.corner_exponent = corner_exponent;
+		self
+	}
+}
+
 /// Offscreen-blurred outer shadow for sectors/paths (no closed-form blur; `sigma` capped by blur filter, no `spread`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct UiShapeShadow {
@@ -1237,34 +1289,19 @@ pub(super) enum UiStep {
 	Blur(UiBlurDispatch),
 }
 
-/// Frame primitives (caller-owned `Vec` reused across frames) and arena-allocated steps/images/materials.
-#[derive(Debug)]
-pub(super) struct UiPrimitives<'a> {
+/// Frame primitives, draw/blur steps, and side-table references retained across builds so staging can run off-thread.
+#[derive(Debug, Default)]
+pub(super) struct UiBuilt {
 	/// The first record is the quad that clears damaged regions; the steps start after it.
 	pub(super) primitives: Vec<UiPrimitive>,
-	pub(super) steps: Vec<UiStep, &'a bumpalo::Bump>,
-	/// Each image primitive and the draw-list image it shows. The pass writes the texture slot into it.
-	pub(super) images: Vec<(u32, u32), &'a bumpalo::Bump>,
-	/// `(primitive, material_fill)` pairs in record order for parameter/pipeline placement.
-	pub(super) materials: Vec<(u32, u32), &'a bumpalo::Bump>,
-	pub(super) truncated: bool,
-	pub(super) dropped_glyphs: usize,
-	/// Paths that did not fit the path curve buffers even after a reset; they are not drawn.
-	pub(super) dropped_paths: usize,
-}
-
-/// The `UiBuilt` struct holds what a frame needs of a [`UiPrimitives`] build, in storage the pass keeps across builds,
-/// so the build can be made on one thread and applied to the frame on another.
-#[derive(Default)]
-pub(super) struct UiBuilt {
-	pub(super) primitives: Vec<UiPrimitive>,
 	pub(super) steps: Vec<UiStep>,
-	/// Each image primitive and the draw-list image it shows.
+	/// Each image primitive and the draw-list image it shows. The pass writes the texture slot into it.
 	pub(super) images: Vec<(u32, u32)>,
-	/// `(primitive, material_fill)` pairs in record order.
+	/// `(primitive, material_fill)` pairs in record order for parameter/pipeline placement.
 	pub(super) materials: Vec<(u32, u32)>,
 	pub(super) truncated: bool,
 	pub(super) dropped_glyphs: usize,
+	/// Paths that did not fit the path curve buffers even after a reset; they are not drawn.
 	pub(super) dropped_paths: usize,
 }
 

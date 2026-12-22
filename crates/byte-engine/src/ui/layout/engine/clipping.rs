@@ -216,9 +216,9 @@ fn inset(geometry: Geometry, widths: [f32; 4]) -> Geometry {
 
 /// Hit geometry for one frame: clipped bounds, plus the polylines curves are hit along.
 pub(super) struct HitGeometry<'a> {
-	pub(super) elements: Vec<LayoutElement, &'a bumpalo::Bump>,
-	/// The non-rectangular shape each entry of `elements` takes, if any.
-	pub(super) shapes: Vec<Option<ContainerShape>, &'a bumpalo::Bump>,
+	pub(super) elements: Vec<QueryElement, &'a bumpalo::Bump>,
+	/// Tree index corresponding to each entry of `elements`, or `usize::MAX` when absent.
+	pub(super) tree_indices: Vec<usize, &'a bumpalo::Bump>,
 	pub(super) curves: Vec<HitCurve, &'a bumpalo::Bump>,
 	pub(super) points: Vec<Location, &'a bumpalo::Bump>,
 }
@@ -237,7 +237,7 @@ pub(super) fn clipped_hit_elements<'a>(
 ) -> HitGeometry<'a> {
 	let mut hit = HitGeometry {
 		elements: Vec::new_in(frame_allocator),
-		shapes: Vec::new_in(frame_allocator),
+		tree_indices: Vec::new_in(frame_allocator),
 		curves: Vec::new_in(frame_allocator),
 		points: Vec::new_in(frame_allocator),
 	};
@@ -249,7 +249,8 @@ pub(super) fn clipped_hit_elements<'a>(
 	for element in elements.iter().filter(|element| element.hit_testable) {
 		let index = tree.index_of(element);
 		let entry = hit_entry(element, index, tree, states, curves, &mut flattened);
-		if let Some(half_width) = entry.half_width {
+		let curve = entry.half_width.map(|half_width| {
+			let curve_index = hit.curves.len() as u32;
 			hit.curves.push(HitCurve {
 				id: element.id.get(),
 				half_width,
@@ -257,26 +258,23 @@ pub(super) fn clipped_hit_elements<'a>(
 				count: flattened.len() as u32,
 			});
 			hit.points.extend_from_slice(&flattened);
-		}
+			curve_index
+		});
 		// Placement is reused across shape edits, so the shape is read from the tree as it is now.
-		hit.shapes.push(index.and_then(|index| match &tree.elements[index].primitive {
+		let shape = index.and_then(|index| match &tree.elements[index].primitive {
 			Primitives::Container(container) => container.shape.map(|shape| match shape {
 				ContainerShape::Sector(sector) => ContainerShape::Sector(sector),
 				ContainerShape::Trapezoid(trapezoid) => ContainerShape::Trapezoid(trapezoid.scaled(states[index].scale)),
 			}),
 			_ => None,
-		}));
-		hit.elements.push(LayoutElement {
-			id: element.id,
-			index: element.index,
+		});
+		hit.tree_indices.push(index.unwrap_or(usize::MAX));
+		hit.elements.push(QueryElement {
+			id: element.id.get(),
 			position: entry.position,
 			size: entry.size,
-			// The hit index reads only the logical box.
-			display_size: entry.size,
-			content: entry.size,
-			display_offset: crate::ui::flow::Offset::new(0, 0),
-			hit_testable: element.hit_testable,
-			position_choice: element.position_choice,
+			curve,
+			shape,
 		});
 	}
 
@@ -345,25 +343,30 @@ fn hit_entry(
 ///
 /// Returns `false` when the index must be rebuilt: a curve's polyline changed length,
 /// an entry moved past the grid, or the index was not retained for this topology.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn refresh_hit_entries(
-	dirty: &[usize],
+	layout: &mut LayoutCache,
 	elements: &[LayoutElement],
 	tree: &RetainedTree,
-	states: &[VisualState],
-	indices: &[usize],
-	hit_offsets: &[u32],
-	curves: &mut HashMap<Id, crate::ui::components::curve::FlattenedCurve>,
-	acceleration: &mut MouseClickAcceleration,
 	frame_allocator: &bumpalo::Bump,
 ) -> bool {
+	let Some(retained) = layout.retained.as_mut() else {
+		return false;
+	};
+	let acceleration = &mut retained.acceleration;
 	let mut flattened = Vec::new_in(frame_allocator);
-	for &index in dirty {
-		let hit_offset = hit_offsets[index];
+	for &index in &layout.dirty {
+		let hit_offset = layout.hit_offsets[index];
 		if hit_offset == u32::MAX {
 			continue;
 		}
-		let entry = hit_entry(&elements[indices[index]], Some(index), tree, states, curves, &mut flattened);
+		let entry = hit_entry(
+			&elements[layout.placement_indices[index]],
+			Some(index),
+			tree,
+			&layout.visual_state,
+			&mut layout.hit_curves,
+			&mut flattened,
+		);
 		let curve = entry.half_width.map(|half_width| (half_width, flattened.as_slice()));
 		if !acceleration.patch(hit_offset as usize, entry.position, entry.size, curve) {
 			return false;
@@ -416,49 +419,37 @@ impl MovedBox {
 	}
 }
 
-/// The `MovedBoxes` struct gives [`update_visual_subtree`] the per-element records to fill, and the generation that
-/// marks a record as current.
-pub(super) struct MovedBoxes<'a> {
-	pub(super) boxes: &'a mut [MovedBox],
-	pub(super) generation: u64,
-}
-
 /// Updates one visual subtree from its retained, untransformed placement.
 /// Parent transforms outside this boundary remain valid after a local edit.
 ///
-/// Every placed element it visits is appended to `dirty`, parents before children,
+/// Every placed element it visits is appended to `layout.dirty`, parents before children,
 /// for the stages that refresh appearance, hit geometry, and render entries in place.
-/// When `moved` is given, each visited element's box and turn from before the update are kept in its slot, unless an
+/// When `record_moved` is true, each visited element's box and turn from before the update are kept in its slot, unless an
 /// earlier edit of the same generation already kept them.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn update_visual_subtree(
 	index: usize,
 	tree: &RetainedTree,
-	placement: &[LayoutElement],
-	indices: &[usize],
-	resolved: &mut [Affine2],
+	layout: &mut LayoutCache,
 	elements: &mut [LayoutElement],
-	work: &mut Vec<usize>,
-	dirty: &mut Vec<usize>,
-	mut moved: Option<MovedBoxes<'_>>,
+	record_moved: bool,
 ) {
-	work.clear();
-	work.push(index);
-	while let Some(index) = work.pop() {
-		let offset = indices[index];
+	layout.transform_work.clear();
+	layout.transform_work.push(index);
+	while let Some(index) = layout.transform_work.pop() {
+		let offset = layout.placement_indices[index];
 		if offset == usize::MAX {
 			continue;
 		}
-		dirty.push(index);
-		let local = placement[offset];
+		layout.dirty.push(index);
+		let local = layout.placement[offset];
 		let node = &tree.elements[index];
 		let parent = tree.parent(index).map_or_else(Affine2::identity, |parent| {
 			let owner = &tree.elements[parent];
 			// A scrolling parent moves its flow children, never the ones it places absolutely.
 			if owner.motion.scroll != crate::ui::Values::default() && crate::ui::layout::in_flow(node) {
-				resolved[parent].compose(Affine2::scroll(owner.motion.scroll))
+				layout.transforms[parent].compose(Affine2::scroll(owner.motion.scroll))
 			} else {
-				resolved[parent]
+				layout.transforms[parent]
 			}
 		});
 		// The transform origin follows the logical size, so animating the display size never moves the pivot.
@@ -472,13 +463,13 @@ pub(super) fn update_visual_subtree(
 		// Both boxes share the logical top-left corner, so the display box grows from where the logical one starts.
 		let (position, size) = transform.transform_rect(local.position, local.size);
 		let (_, display_size) = transform.transform_rect(local.position, display);
-		if let Some(moved) = moved.as_mut() {
-			let slot = &mut moved.boxes[index];
-			if slot.generation != moved.generation {
+		if record_moved {
+			let slot = &mut layout.moved_boxes[index];
+			if slot.generation != layout.moved_generation {
 				*slot = MovedBox {
-					generation: moved.generation,
+					generation: layout.moved_generation,
 					geometry: elements[offset].display_geometry(),
-					rotation: resolved[index].rotation,
+					rotation: layout.transforms[index].rotation,
 				};
 			}
 		}
@@ -486,7 +477,7 @@ pub(super) fn update_visual_subtree(
 		elements[offset].size = size;
 		elements[offset].display_size = display_size;
 		elements[offset].display_offset = Offset::new(transform.shift.0, transform.shift.1);
-		resolved[index] = transform;
-		work.extend(tree.children[index].iter().rev().copied());
+		layout.transforms[index] = transform;
+		layout.transform_work.extend(tree.children[index].iter().rev().copied());
 	}
 }

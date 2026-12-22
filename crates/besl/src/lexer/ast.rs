@@ -7,28 +7,53 @@ use super::resolution::{DescendantSearch, find_descendant};
 use crate::parser::{BufferMemoryClass, Operators, UnaryOperators};
 
 /// Dense arena index of a node in its owning [`Program`] (index via `program[id]`, compare by identity).
+///
+/// Stored as `index + 1` so [`Option<NodeId>`] uses the zero niche and stays 4 bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub struct NodeId(u32);
+pub struct NodeId(NonZeroU32);
 
 impl NodeId {
 	/// Returns the node's position in its program, a stable key for tables that index nodes densely.
 	pub(crate) fn index(self) -> usize {
-		self.0 as usize
+		(self.0.get() - 1) as usize
 	}
 
 	/// Reconstructs a node id from its dense position in its program.
 	pub(crate) fn from_index(index: usize) -> Self {
-		Self(index as u32)
+		let raw = u32::try_from(index)
+			.ok()
+			.and_then(|value| value.checked_add(1))
+			.and_then(NonZeroU32::new)
+			.expect(
+				"A BESL program exceeded u32::MAX - 1 nodes. The most likely cause is runaway code generation. Split the program.",
+			);
+		Self(raw)
 	}
 }
 
 /// Interned identifier in a [`Program`] for O(1) equality without string compares; read via [`Program::text`], create via [`Program::intern`].
+///
+/// Stored as `index + 1` so [`Option<Name>`] uses the zero niche and stays 4 bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub struct Name(u32);
+pub struct Name(NonZeroU32);
 
 impl Name {
 	/// The name [`Node::get_name`] gives a push constant block, interned first in every program.
-	pub(crate) const PUSH_CONSTANT: Name = Name(0);
+	pub(crate) const PUSH_CONSTANT: Name = Name(NonZeroU32::MIN);
+
+	/// Returns the name's dense 0-based index in its [`Names`] table hierarchy.
+	fn index(self) -> u32 {
+		self.0.get() - 1
+	}
+
+	/// Constructs a name from its dense 0-based index in its [`Names`] table hierarchy.
+	fn from_index(index: u32) -> Self {
+		let raw = index
+			.checked_add(1)
+			.and_then(NonZeroU32::new)
+			.expect("A program holds fewer than 2^32 - 1 distinct names.");
+		Self(raw)
+	}
 }
 
 /// String-arena identifier interner layered over the shared built-ins table so programs don't duplicate built-in names.
@@ -79,7 +104,7 @@ impl<'b> Names<'b> {
 
 	/// Returns the text of `name`, which this table or one below it issued.
 	fn text(&self, name: Name) -> &str {
-		match name.0.checked_sub(self.first) {
+		match name.index().checked_sub(self.first) {
 			Some(own) => {
 				let (start, end) = self.spans[own as usize];
 				&self.arena[start as usize..end as usize]
@@ -110,7 +135,7 @@ impl<'b> Names<'b> {
 		if let Some(name) = self.find_hashed(text, hash) {
 			return name;
 		}
-		let name = Name(self.len());
+		let name = Name::from_index(self.len());
 		let start = u32::try_from(self.arena.len()).expect("A program's names hold fewer than 2^32 bytes of text.");
 		self.arena.push_str(text);
 		let end = u32::try_from(self.arena.len()).expect("A program's names hold fewer than 2^32 bytes of text.");
@@ -118,7 +143,7 @@ impl<'b> Names<'b> {
 		// The table rehashes stored names when it grows, reading their text from the arena.
 		let (arena, spans, first) = (&self.arena, &self.spans, self.first);
 		self.ids.insert_unique(hash, name, |stored| {
-			let (start, end) = spans[(stored.0 - first) as usize];
+			let (start, end) = spans[(stored.index() - first) as usize];
 			hash_text(&arena[start as usize..end as usize])
 		});
 		name
@@ -139,7 +164,7 @@ impl Builtins {
 		let mut by_name = vec![Vec::new(); program.names.len() as usize];
 		for id in program.builtins() {
 			if let Some(name) = program[id].get_name() {
-				by_name[name.0 as usize].push(*id);
+				by_name[name.index() as usize].push(*id);
 			}
 		}
 		#[cfg(debug_assertions)]
@@ -160,10 +185,11 @@ fn assert_builtins_hide_no_declarations(program: &Program, builtins_by_name: &[V
 	use super::resolution::{DescendantSearch, find_descendant};
 
 	let hidden: std::collections::BTreeSet<Name> = program
-		.nodes
+		.base_nodes
 		.iter()
+		.chain(&program.nodes)
 		.filter_map(Node::get_name)
-		.filter(|name| builtins_by_name[name.0 as usize].is_empty())
+		.filter(|name| builtins_by_name[name.index() as usize].is_empty())
 		.collect();
 	for id in program.builtins() {
 		let node = program[id].node();
@@ -203,7 +229,7 @@ impl NodeSet {
 	/// Creates an empty set with room for every node `program` holds now.
 	pub fn for_program(program: &Program) -> Self {
 		Self {
-			words: vec![0; program.nodes.len().div_ceil(64)],
+			words: vec![0; program.node_count().div_ceil(64)],
 		}
 	}
 
@@ -245,6 +271,9 @@ impl NodeSet {
 /// Arena-owned linked BESL program borrowing shared [`Builtins`]; create via [`Program::new`] and pass to [`crate::compile_to_besl`].
 #[derive(Clone)]
 pub struct Program<'b> {
+	/// Read-only built-in nodes borrowed from [`Builtins`], occupying indices `0..base_nodes.len()`.
+	base_nodes: &'b [Node],
+	/// Program-owned nodes starting at `base_nodes.len()`: `root` first, then declarations and expressions added to this program.
 	nodes: Vec<Node>,
 	root: NodeId,
 	/// The identifiers the program's nodes name, each stored once.
@@ -282,7 +311,7 @@ impl<'b> Program<'b> {
 		let Some(shared) = self.shared else {
 			return &[];
 		};
-		let named = shared.by_name.get(name.0 as usize).map_or(&[][..], Vec::as_slice);
+		let named = shared.by_name.get(name.index() as usize).map_or(&[][..], Vec::as_slice);
 		debug_assert!(
 			named
 				.iter()
@@ -309,7 +338,7 @@ impl<'b> Program<'b> {
 
 	/// Returns total node count, matching dense [`NodeId`] indices.
 	pub(crate) fn node_count(&self) -> usize {
-		self.nodes.len()
+		self.base_nodes.len() + self.nodes.len()
 	}
 
 	/// Moves `node` into the arena and returns its id (attach via [`Node::add_child`] to make reachable).
@@ -319,9 +348,7 @@ impl<'b> Program<'b> {
 			let lowered = self.lowered_single_array(std::mem::replace(r#type, BindingTypes::AccelerationStructure));
 			*r#type = lowered;
 		}
-		let id = NodeId(u32::try_from(self.nodes.len()).expect(
-			"A BESL program exceeded u32::MAX nodes. The most likely cause is runaway code generation. Split the program.",
-		));
+		let id = NodeId::from_index(self.node_count());
 		self.nodes.push(node);
 		id
 	}
@@ -441,13 +468,20 @@ impl Index<NodeId> for Program<'_> {
 	type Output = Node;
 
 	fn index(&self, id: NodeId) -> &Node {
-		&self.nodes[id.index()]
+		let index = id.index();
+		match index.checked_sub(self.base_nodes.len()) {
+			Some(own) => &self.nodes[own],
+			None => &self.base_nodes[index],
+		}
 	}
 }
 
 impl IndexMut<NodeId> for Program<'_> {
 	fn index_mut(&mut self, id: NodeId) -> &mut Node {
-		&mut self.nodes[id.index()]
+		let own = id.index().checked_sub(self.base_nodes.len()).expect(
+			"Built-in nodes are shared and immutable. The most likely cause is mutating a built-in type or intrinsic instead of a program declaration.",
+		);
+		&mut self.nodes[own]
 	}
 }
 
@@ -455,13 +489,13 @@ impl Index<&NodeId> for Program<'_> {
 	type Output = Node;
 
 	fn index(&self, id: &NodeId) -> &Node {
-		&self.nodes[id.index()]
+		&self[*id]
 	}
 }
 
 impl IndexMut<&NodeId> for Program<'_> {
 	fn index_mut(&mut self, id: &NodeId) -> &mut Node {
-		&mut self.nodes[id.index()]
+		&mut self[*id]
 	}
 }
 
@@ -483,10 +517,13 @@ impl<'b> Program<'b> {
 	/// Creates a program seeded with `builtins`, ready for host declarations and [`crate::compile_to_besl`].
 	pub fn new(builtins: &'b Builtins) -> Program<'b> {
 		let prototype = &builtins.program;
-		// Pre-size for a typical shader's nodes to avoid repeated arena reallocations during linking.
-		let mut nodes = Vec::with_capacity(prototype.nodes.len() * 3);
-		nodes.extend_from_slice(&prototype.nodes);
+		// Built-in nodes occupy `0..base_len` and are never mutated, so the program borrows them directly and clones only `root`.
+		let base_len = prototype.root.index();
+		debug_assert_eq!(base_len + 1, prototype.nodes.len());
+		let mut nodes = Vec::with_capacity(256);
+		nodes.push(prototype.nodes[base_len].clone());
 		Program {
+			base_nodes: &prototype.nodes[..base_len],
 			nodes,
 			root: prototype.root,
 			// The program's own names go in a table over the built-ins' one, so the built-ins' names cost nothing here.
@@ -503,8 +540,9 @@ impl Program<'static> {
 	#[allow(clippy::too_many_lines)]
 	fn build_builtins() -> Self {
 		let mut owned = Program {
+			base_nodes: &[],
 			nodes: Vec::with_capacity(2048),
-			root: NodeId(0),
+			root: NodeId::from_index(0),
 			names: Names::new(),
 			builtins: 0,
 			shared: None,

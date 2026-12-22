@@ -291,11 +291,12 @@ impl Buffer {
 				match value_type {
 					$(ValueType::$s => Value::$s(<$st>::from_ne(bytes)),)+
 					$(ValueType::$v => Value::$v(read_lanes(bytes)),)+
-					ValueType::Struct { fields, .. } => {
+					ValueType::Struct(layout) => {
 						// Mapping the field slice keeps the iterator's exact length, so the fields read straight into one
 						// allocation. Reads have no side effects, so the first failure is returned after the remaining fields.
 						let mut error = None;
-						let values = fields
+						let values = layout
+							.fields
 							.iter()
 							.map(|field| {
 								self.read_value(offset + field.offset(), field.value_type())
@@ -341,13 +342,10 @@ impl Buffer {
 						message: format!("A `{}` can't be written into CPU buffer memory", value_type.name()),
 					}),
 					Value::Struct { fields, .. } => {
-						let ValueType::Struct {
-							fields: field_layouts, ..
-						} = value_type
-						else {
+						let ValueType::Struct(layout) = value_type else {
 							unreachable!("Struct values are validated before writing")
 						};
-						for (field, field_layout) in fields.iter().zip(field_layouts) {
+						for (field, field_layout) in fields.iter().zip(&layout.fields) {
 							self.write_value(offset + field_layout.offset(), field_layout.value_type(), field)?;
 						}
 						Ok(())

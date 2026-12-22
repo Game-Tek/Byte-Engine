@@ -248,7 +248,8 @@ pub(crate) fn order_root_modules(program: &mut Node<'_>) -> Result<(), LexError>
 		.iter()
 		.map(|module| module.name().unwrap_or_default())
 		.collect::<Vec<_>>();
-	let mut modules_by_name = std::collections::HashMap::<&str, Vec<usize>>::with_capacity(names.len());
+	let mut modules_by_name =
+		rustc_hash::FxHashMap::<&str, Vec<usize>>::with_capacity_and_hasher(names.len(), Default::default());
 	for (index, name) in names.iter().enumerate() {
 		modules_by_name.entry(*name).or_default().push(index);
 	}
@@ -547,7 +548,7 @@ pub(crate) fn check_unique_names(program: &Node<'_>) -> Result<(), LexError> {
 	/// name refers to.
 	struct Modules<'p, 'a> {
 		paths: Vec<Vec<&'a str>>,
-		declarations: std::collections::HashMap<&'a str, Vec<(usize, &'p Node<'a>)>>,
+		declarations: rustc_hash::FxHashMap<&'a str, Vec<(usize, &'p Node<'a>)>>,
 	}
 
 	/// Returns the type of a function parameter.
@@ -622,7 +623,7 @@ pub(crate) fn check_unique_names(program: &Node<'_>) -> Result<(), LexError> {
 
 	let mut modules = Modules {
 		paths: Vec::new(),
-		declarations: std::collections::HashMap::new(),
+		declarations: rustc_hash::FxHashMap::default(),
 	};
 	visit(program, &mut Vec::new(), &mut modules)
 }

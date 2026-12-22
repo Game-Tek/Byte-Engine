@@ -868,11 +868,23 @@ impl<'p, 'b> Lexer<'p, 'b> {
 									super::samplers::validate_integer_read(self.program, name, elements, texture)?;
 									super::attachments::validate_load(self.program, name, texture)?;
 								}
-								// Copy the declaration's elements, so the expansion can add nodes to the program while it
-								// reads them.
-								let elements = elements.clone();
-								let expansion_id = self.generated_id();
-								let elements = build_intrinsic(self.program, &elements, &parameters, expansion_id)?;
+								// Bodiless intrinsics (all built-ins) carry only parameter declarations, so validate arity
+								// directly without cloning `elements` or partitioning them into temporary vectors.
+								let has_body = elements
+									.iter()
+									.any(|element| !matches!(self.program[*element].node(), Nodes::Parameter { .. }));
+								let elements = if !has_body {
+									if elements.len() != parameters.len() {
+										return Err(LexError::FunctionCallParametersDoNotMatchFunctionParameters);
+									}
+									parameters.clone()
+								} else {
+									// Copy the declaration's elements, so the expansion can add nodes to the program while it
+									// reads them.
+									let elements = elements.clone();
+									let expansion_id = self.generated_id();
+									build_intrinsic(self.program, &elements, &parameters, expansion_id)?
+								};
 								Node::expression(Expressions::IntrinsicCall {
 									intrinsic: function,
 									arguments: parameters,

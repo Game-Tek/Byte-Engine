@@ -1093,7 +1093,7 @@ impl ExecutableProgram {
 						.constructor_values
 						.push(read_value(registers, large_values, component)?);
 				}
-				if let (ValueType::Struct { .. }, SlotValue::Large(dst_idx)) = (value_type, registers[*register]) {
+				if let (ValueType::Struct(_), SlotValue::Large(dst_idx)) = (value_type, registers[*register]) {
 					let mut held = Some(std::mem::replace(&mut large_values[dst_idx as usize], Value::Bool(false)));
 					let result = construct_into(&mut held, value_type, &mut frame.constructor_values);
 					if let Some(v) = held {

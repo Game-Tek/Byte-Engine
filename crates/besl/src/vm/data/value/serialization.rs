@@ -29,7 +29,7 @@ pub(crate) fn construct_into(
 	components: &mut Vec<Value>,
 ) -> Result<(), VmError> {
 	if let (
-		ValueType::Struct { .. },
+		ValueType::Struct(_),
 		Some(Value::Struct {
 			value_type: held,
 			fields,
@@ -63,7 +63,7 @@ pub(crate) fn construct_value(value_type: &ValueType, components: &[Value]) -> R
 		ValueType::Vec4F => Ok(Value::Vec4F(extract_f32_components::<4>(components)?)),
 		ValueType::Mat4F => Ok(Value::Mat4F(extract_f32_components::<16>(components)?)),
 		ValueType::Mat4x3F => Ok(Value::Mat4x3F(extract_f32_components::<12>(components)?)),
-		ValueType::Struct { .. } => {
+		ValueType::Struct(_) => {
 			check_struct_components(value_type, components)?;
 			Ok(Value::Struct {
 				value_type: value_type.clone(),
@@ -245,13 +245,13 @@ pub(in super::super) fn extract_i32_components<const N: usize>(components: &[Val
 
 /// Checks that `components` are the fields of the struct `value_type`, in order.
 fn check_struct_components(value_type: &ValueType, components: &[Value]) -> Result<(), VmError> {
-	let ValueType::Struct { fields, .. } = value_type else {
+	let ValueType::Struct(layout) = value_type else {
 		return Err(type_mismatch(value_type, &ValueType::Bool));
 	};
-	if fields.len() != components.len()
+	if layout.fields.len() != components.len()
 		|| !components
 			.iter()
-			.zip(fields)
+			.zip(&layout.fields)
 			.all(|(component, field)| component.matches_type(field.value_type()))
 	{
 		return Err(VmError::mismatch(value_type.name(), "constructor fields"));

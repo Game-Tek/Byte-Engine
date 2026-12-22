@@ -2,56 +2,33 @@ use super::*;
 
 impl<'a> Compiler<'a> {
 	pub(super) fn compile_statement(&mut self, statement: &NodeId) -> Result<(), VmError> {
-		let borrowed = &self.program[statement];
+		// Copy the shared program reference so AST slices remain borrowed without cloning while `&mut self` lowers them.
+		let program = self.program;
 
-		match borrowed.node() {
+		match program[statement].node() {
 			Nodes::Conditional {
 				condition,
 				statements,
 				else_branch,
-			} => {
-				let condition = *condition;
-				let statements = statements.clone();
-				let else_branch = else_branch.clone();
-				self.compile_conditional(&condition, &statements, else_branch.as_ref())
-			}
+			} => self.compile_conditional(condition, statements, else_branch.as_ref()),
 			Nodes::When {
 				scrutinee,
 				r#type,
 				arms,
 				default,
-			} => {
-				let scrutinee = *scrutinee;
-				let r#type = *r#type;
-				let arms = arms.clone();
-				let default = default.clone();
-				self.compile_when(&scrutinee, &r#type, &arms, &default)
-			}
+			} => self.compile_when(scrutinee, r#type, arms, default),
 			Nodes::ForLoop {
 				initializer,
 				condition,
 				update,
 				statements,
-			} => {
-				let initializer = *initializer;
-				let condition = *condition;
-				let update = *update;
-				let statements = statements.clone();
-				self.compile_for_loop(&initializer, &condition, &update, &statements)
-			}
+			} => self.compile_for_loop(initializer, condition, update, statements),
 			Nodes::Expression(Expressions::Operator {
 				operator: Operators::Assignment,
 				left,
 				right,
-			}) => {
-				let left = *left;
-				let right = *right;
-				self.compile_assignment(statement, left, right)
-			}
-			Nodes::Expression(Expressions::Return { value }) => {
-				let value = *value;
-				self.compile_return_statement(value.as_ref())
-			}
+			}) => self.compile_assignment(statement, *left, *right),
+			Nodes::Expression(Expressions::Return { value }) => self.compile_return_statement(value.as_ref()),
 			Nodes::Expression(Expressions::Continue) => {
 				let Some(patches) = self.loops.last_mut() else {
 					return Err(VmError::UnsupportedStatement {
@@ -79,22 +56,16 @@ impl<'a> Compiler<'a> {
 				Ok(())
 			}
 			Nodes::Expression(Expressions::FunctionCall { function, parameters }) => {
-				let function = *function;
-				let parameters = parameters.clone();
-				self.compile_call_statement(&function, &parameters)
+				self.compile_call_statement(function, parameters)
 			}
 			Nodes::Expression(Expressions::IntrinsicCall {
 				intrinsic, arguments, ..
-			}) => {
-				let intrinsic = *intrinsic;
-				let arguments = arguments.clone();
-				self.compile_intrinsic_call_statement(&intrinsic, &arguments)
-			}
+			}) => self.compile_intrinsic_call_statement(intrinsic, arguments),
 			// A declaration without a value is a temporary the lexer hoisted for a `when` value; every branch that
 			// reaches its read stores to it first.
 			Nodes::Expression(Expressions::VariableDeclaration { name, r#type }) => {
-				let name = self.program.text(*name);
-				let value_type = resolve_value_type(self.program, r#type)?;
+				let name = program.text(*name);
+				let value_type = resolve_value_type(program, r#type)?;
 				self.define_local(*statement, *statement, name, value_type);
 				Ok(())
 			}
@@ -433,13 +404,14 @@ impl<'a> Compiler<'a> {
 	}
 
 	pub(super) fn compile_call_statement(&mut self, function: &NodeId, parameters: &[NodeId]) -> Result<(), VmError> {
-		let node = self.program[function].node();
+		let program = self.program;
+		let node = program[function].node();
 		if !matches!(node, Nodes::Function { .. }) {
 			return Err(VmError::UnsupportedStatement {
 				message: format!("Expected a function call statement, but found {}", describe_node(node)),
 			});
 		}
-		let signature = extract_function_signature(self.program, function)?;
+		let signature = extract_function_signature(program, function)?;
 		let (function, arguments) = self.compile_call_arguments(function, &signature, parameters)?;
 		self.emit_call(None, function, &arguments);
 		Ok(())

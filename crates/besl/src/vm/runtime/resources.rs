@@ -1,6 +1,6 @@
 //! Invocation-scoped descriptor bindings and shared shader-stage capture state.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use super::super::*;
 
@@ -49,7 +49,7 @@ pub enum Descriptor<'a> {
 impl<'a> Descriptor<'a> {
 	/// Returns the descriptor's slot among `slots`, the slots of the descriptors a program declares by name, or the
 	/// name `slots` doesn't hold.
-	pub(in super::super) fn slot(self, slots: &HashMap<String, ResourceSlot>) -> Result<ResourceSlot, &'a str> {
+	pub(in super::super) fn slot(self, slots: &FxHashMap<String, ResourceSlot>) -> Result<ResourceSlot, &'a str> {
 		let named = |name| slots.get(name).copied().ok_or(name);
 		match self {
 			Descriptor::Slot(slot) => Ok(slot),
@@ -187,7 +187,7 @@ impl MeshOutputs {
 
 /// Returns element `index` of a named `count`-element array in `storage`, allocating or resizing when needed.
 fn named_element<'a>(
-	storage: &'a mut HashMap<String, Vec<Option<Value>>>,
+	storage: &'a mut FxHashMap<String, Vec<Option<Value>>>,
 	name: &str,
 	index: usize,
 	count: usize,
@@ -208,7 +208,7 @@ fn named_element<'a>(
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TaskOutputs {
 	mesh_output_count: Option<u32>,
-	payloads: HashMap<String, Vec<Option<Value>>>,
+	payloads: FxHashMap<String, Vec<Option<Value>>>,
 }
 
 impl TaskOutputs {
@@ -261,7 +261,7 @@ impl TaskOutputs {
 /// stored.
 #[derive(Default)]
 pub(in super::super) struct WorkgroupState {
-	values: HashMap<String, Vec<Option<Value>>>,
+	values: FxHashMap<String, Vec<Option<Value>>>,
 }
 
 impl WorkgroupState {
@@ -349,7 +349,7 @@ impl WorkgroupState {
 /// after the run; there's no need to drop the bindings or scope them first.
 pub struct DescriptorBindings<'a> {
 	/// The slot of every descriptor the bindings' program, or pipeline, declares by name.
-	slots: &'a HashMap<String, ResourceSlot>,
+	slots: &'a FxHashMap<String, ResourceSlot>,
 	// VM fixtures bind only a few resources, then query them for every instruction. Sorted dense storage avoids hashes and bounds lookups for larger binding sets.
 	bindings: Vec<(ResourceSlot, DescriptorBinding<'a>)>,
 	push_constant: Option<&'a mut Buffer>,
@@ -357,7 +357,7 @@ pub struct DescriptorBindings<'a> {
 	task_outputs: Option<&'a mut TaskOutputs>,
 	/// The `workgroup` variables the lanes of the running workgroup share, emptied when a run starts.
 	pub(in super::super) workgroup_state: WorkgroupState,
-	task_payloads: HashMap<String, Vec<Value>>,
+	task_payloads: FxHashMap<String, Vec<Value>>,
 	/// The elements of each stage input the host set and each stage output a run wrote. A stage has a handful, so a
 	/// scan finds one. Outputs keep what earlier runs wrote, so the lanes of a mesh stage fill one set between them.
 	stage_values: Vec<(StageValue, Vec<Option<Value>>)>,
@@ -367,7 +367,7 @@ pub struct DescriptorBindings<'a> {
 
 impl<'a> DescriptorBindings<'a> {
 	/// Creates empty bindings that resolve descriptor names with `slots`.
-	pub(in super::super) fn new(slots: &'a HashMap<String, ResourceSlot>) -> Self {
+	pub(in super::super) fn new(slots: &'a FxHashMap<String, ResourceSlot>) -> Self {
 		Self {
 			slots,
 			bindings: Vec::new(),
@@ -375,7 +375,7 @@ impl<'a> DescriptorBindings<'a> {
 			mesh_outputs: None,
 			task_outputs: None,
 			workgroup_state: WorkgroupState::default(),
-			task_payloads: HashMap::new(),
+			task_payloads: FxHashMap::default(),
 			stage_values: Vec::new(),
 			execution_frames: Vec::new(),
 		}

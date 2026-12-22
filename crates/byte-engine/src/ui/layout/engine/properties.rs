@@ -19,66 +19,106 @@ use crate::ui::{
 /// Built-in UI element kind (e.g. [`Container`], [`Text`]) addressable by [`Properties`].
 pub trait ElementKind: Sized {
 	fn from_primitive(primitive: &mut Primitives) -> Option<&mut Self>;
-}
 
-/// Implements [`ElementKind`] and common setters (`style`, `layer`, `transform`, `opacity`), warning on undrawn materials.
-macro_rules! element_kinds {
-	($($kind:ident: $undrawn_material:expr),*) => {$(
-		impl ElementKind for $kind {
-			fn from_primitive(primitive: &mut Primitives) -> Option<&mut Self> {
-				match primitive {
-					Primitives::$kind(element) => Some(element),
-					_ => None,
-				}
-			}
-		}
-
-		impl Properties<'_, $kind> {
-			/// Replaces style layers in order (accepts a [`ConcreteLayer`], array, or [`crate::ui::ConcreteStyle`]), reusing storage.
-			pub fn style(self, layers: impl IntoIterator<Item = ConcreteLayer>) -> Self {
-				let layers = layers.into_iter();
-				let style = &mut self.style.layers;
-				style.clear();
-				self.spares.fit_layers(style, layers.size_hint().0);
-				style.extend(layers);
-				style.iter().for_each(|layer| warn_undrawn_material(layer, $undrawn_material));
-				self
-			}
-
-			/// Appends a layer on top of the current style (call [`Self::style`] first to clear the default white fill).
-			pub fn layer(self, layer: ConcreteLayer) -> Self {
-				let style = &mut self.style.layers;
-				self.spares.fit_layers(style, style.len() + 1);
-				warn_undrawn_material(&layer, $undrawn_material);
-				style.push(layer);
-				self
-			}
-
-			pub fn transform(self, transform: impl Into<Transform>) -> Self {
-				*self.transform = transform.into();
-				self
-			}
-
-			pub fn opacity(self, opacity: f32) -> Self {
-				*self.opacity = opacity;
-				self
-			}
-		}
-	)*};
+	#[doc(hidden)]
+	fn warns_on_material(_kind: &LayerKind) -> bool {
+		false
+	}
 }
 
 // Materials only render on container fills; strokes, shadows, curves, and paths warn when given one.
-element_kinds!(
-	Container: |kind: &LayerKind| !matches!(kind, LayerKind::Fill),
-	Curve: |_: &LayerKind| true,
-	Path: |_: &LayerKind| true,
-	Image: |_: &LayerKind| false,
-	Text: |_: &LayerKind| false
-);
+impl ElementKind for Container {
+	fn from_primitive(primitive: &mut Primitives) -> Option<&mut Self> {
+		match primitive {
+			Primitives::Container(element) => Some(element),
+			_ => None,
+		}
+	}
+
+	fn warns_on_material(kind: &LayerKind) -> bool {
+		!matches!(kind, LayerKind::Fill)
+	}
+}
+
+impl ElementKind for Curve {
+	fn from_primitive(primitive: &mut Primitives) -> Option<&mut Self> {
+		match primitive {
+			Primitives::Curve(element) => Some(element),
+			_ => None,
+		}
+	}
+
+	fn warns_on_material(_kind: &LayerKind) -> bool {
+		true
+	}
+}
+
+impl ElementKind for Path {
+	fn from_primitive(primitive: &mut Primitives) -> Option<&mut Self> {
+		match primitive {
+			Primitives::Path(element) => Some(element),
+			_ => None,
+		}
+	}
+
+	fn warns_on_material(_kind: &LayerKind) -> bool {
+		true
+	}
+}
+
+impl ElementKind for Image {
+	fn from_primitive(primitive: &mut Primitives) -> Option<&mut Self> {
+		match primitive {
+			Primitives::Image(element) => Some(element),
+			_ => None,
+		}
+	}
+}
+
+impl ElementKind for Text {
+	fn from_primitive(primitive: &mut Primitives) -> Option<&mut Self> {
+		match primitive {
+			Primitives::Text(element) => Some(element),
+			_ => None,
+		}
+	}
+}
+
+impl<K: ElementKind> Properties<'_, K> {
+	/// Replaces style layers in order (accepts a [`ConcreteLayer`], array, or [`crate::ui::ConcreteStyle`]), reusing storage.
+	pub fn style(self, layers: impl IntoIterator<Item = ConcreteLayer>) -> Self {
+		let layers = layers.into_iter();
+		let style = &mut self.style.layers;
+		style.clear();
+		self.spares.fit_layers(style, layers.size_hint().0);
+		style.extend(layers);
+		style.iter().for_each(warn_undrawn_material::<K>);
+		self
+	}
+
+	/// Appends a layer on top of the current style (call [`Self::style`] first to clear the default white fill).
+	pub fn layer(self, layer: ConcreteLayer) -> Self {
+		let style = &mut self.style.layers;
+		self.spares.fit_layers(style, style.len() + 1);
+		warn_undrawn_material::<K>(&layer);
+		style.push(layer);
+		self
+	}
+
+	pub fn transform(self, transform: impl Into<Transform>) -> Self {
+		*self.transform = transform.into();
+		self
+	}
+
+	pub fn opacity(self, opacity: f32) -> Self {
+		*self.opacity = opacity;
+		self
+	}
+}
 
 /// Logs once at set-time when a material is assigned to a layer kind the UI pass does not draw.
-fn warn_undrawn_material(layer: &ConcreteLayer, undrawn: impl Fn(&LayerKind) -> bool) {
-	if matches!(layer.color, Color::Material(_)) && undrawn(&layer.kind) {
+fn warn_undrawn_material<K: ElementKind>(layer: &ConcreteLayer) {
+	if matches!(layer.color, Color::Material(_)) && K::warns_on_material(&layer.kind) {
 		log::warn!(
 			"A UI layer paints with a material, but it isn't a container's fill, so it isn't drawn. The most likely cause is a material given to a stroke, a shadow, a curve, or a path. Paint those with a color or a gradient, and give the material to a container's fill layer. See {}.",
 			crate::online_docs_url("reference/assets/bemx#ui-domain")

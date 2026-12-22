@@ -103,6 +103,13 @@ struct RetainedLayout {
 	acceleration: MouseClickAcceleration,
 }
 
+/// Borrows the placement slices for [`scroll_motion::ScrollLayout`] without borrowing `self.core`.
+macro_rules! scroll_layout {
+	($engine:expr) => {
+		scroll_motion::ScrollLayout::new(&$engine.placement, &$engine.placement_indices, &$engine.transforms)
+	};
+}
+
 /// Borrows the retained layout separately from `Engine` so input routing can hit-test while mutating other fields.
 fn snapshot_of(retained: &RetainedLayout) -> Snapshot<'_> {
 	Snapshot {
@@ -406,7 +413,7 @@ impl<C: 'static> Engine<C> {
 		let runtime = &mut self.core.runtime;
 		let (elapsed, motion) = (runtime.frame_time, runtime.motion);
 		let pointer = runtime.drag.capture().map(|capture| capture.position);
-		let layout = scroll_motion::ScrollLayout::new(&self.placement, &self.placement_indices, &self.transforms);
+		let layout = scroll_layout!(self);
 		let input = scroll_motion::ScrollInput {
 			pointer,
 			deltas: &self.scrolls,
@@ -492,8 +499,7 @@ impl<C: 'static> Engine<C> {
 				self.placement_motion
 					.retarget(tree, &self.placement, &self.placement_indices);
 				// A new layout can shrink a scroll's range, so each position is kept within it before the pass below.
-				let layout =
-					scroll_motion::ScrollLayout::new(&self.placement, &self.placement_indices, &self.transforms);
+				let layout = scroll_layout!(self);
 				if self.core.runtime.scroll.fit(tree, &layout) {
 					self.core.runtime.wake_state_waits();
 				}
@@ -869,7 +875,7 @@ impl<C: 'static> Engine<C> {
 		if runtime.focus == self.revealed {
 			return;
 		}
-		let layout = scroll_motion::ScrollLayout::new(&self.placement, &self.placement_indices, &self.transforms);
+		let layout = scroll_layout!(self);
 		for focus in &runtime.focus {
 			if !self.revealed.contains(focus) {
 				runtime.scroll.reveal(&self.core.tree, &layout, focus.element);
@@ -1500,7 +1506,7 @@ impl<C: 'static> Engine<C> {
 
 	/// Turns the held gesture into one that scrolls `owner` from the pointer at `point`.
 	fn start_scroll(&mut self, owner: Id, point: UiPoint) {
-		let layout = scroll_motion::ScrollLayout::new(&self.placement, &self.placement_indices, &self.transforms);
+		let layout = scroll_layout!(self);
 		let runtime = &mut self.core.runtime;
 		runtime.scroll.begin(owner, point, &self.core.tree, &layout);
 		runtime.drag.start_scrolling();
@@ -1613,7 +1619,7 @@ impl<C: 'static> Engine<C> {
 			}
 			Action::Focus if tree.is_focusable(id) => runtime.request_focus(id, tree.layer_of(id)),
 			Action::ScrollIntoView => {
-				let layout = scroll_motion::ScrollLayout::new(&self.placement, &self.placement_indices, &self.transforms);
+				let layout = scroll_layout!(self);
 				runtime.scroll.reveal(tree, &layout, id);
 			}
 			Action::ScrollUp | Action::ScrollDown | Action::ScrollLeft | Action::ScrollRight => {
@@ -1627,10 +1633,8 @@ impl<C: 'static> Engine<C> {
 				let distance = if matches!(request.data, Some(ActionData::ScrollUnit(ScrollUnit::Item))) {
 					ITEM
 				} else {
-					let size = runtime.geometry[&id].extent.size;
-					let size = if axis == 0 { size.x() } else { size.y() };
-					let padding = if axis == 0 { container.padding.x() } else { container.padding.y() };
-					(size - padding * 2.0).max(0.0)
+					let inner = container.inner_size(runtime.geometry[&id].extent.size);
+					if axis == 0 { inner.x() } else { inner.y() }
 				};
 				let distance = if matches!(request.action, Action::ScrollUp | Action::ScrollLeft) {
 					-distance
@@ -1868,10 +1872,7 @@ fn sequence_axis(
 		return None;
 	};
 	let size = placed.get(&tree.elements[index].id)?.extent.size;
-	let inner = Size::new(
-		(size.x() - container.padding.x() * 2.0).max(0.0),
-		(size.y() - container.padding.y() * 2.0).max(0.0),
-	);
+	let inner = container.inner_size(size);
 	let cursor = crate::ui::flow::probe(&container.flow, inner);
 	match (cursor.x() != 0.0, cursor.y() != 0.0) {
 		(true, false) => Some((0, cursor.x() > 0.0)),

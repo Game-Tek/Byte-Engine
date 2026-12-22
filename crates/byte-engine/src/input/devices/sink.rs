@@ -413,7 +413,7 @@ impl<A: Allocator + Clone> InputSink<A> {
 					resolution.class,
 					now,
 				);
-				action.publish(&self.channel, record.seat, resolution.value, resolution.phase);
+				publish(&self.channel, action.handle, record.seat, resolution.value, resolution.phase);
 				let taken = decide(&ResolvedAction {
 					action: ActionHandle(super::super::HANDLE_TAG | id),
 					handle: action.handle,
@@ -482,11 +482,14 @@ impl<A: Allocator + Clone> InputSink<A> {
 			let Mode::Direct(policy) = action.mode else {
 				continue;
 			};
+			if policy == TickPolicy::OnChange {
+				continue;
+			}
 			let action_handle = ActionHandle(super::super::HANDLE_TAG | id as u32);
-			match policy {
-				TickPolicy::OnChange => {}
-				TickPolicy::OnChangeAndRepeat(repeat) => {
-					for held in &mut action.values {
+			for held in &mut action.values {
+				let phase = match policy {
+					TickPolicy::OnChange => unreachable!(),
+					TickPolicy::OnChangeAndRepeat(repeat) => {
 						if !held.holding || held.tick == self.tick || held.value.is_default() {
 							continue;
 						}
@@ -505,35 +508,24 @@ impl<A: Allocator + Clone> InputSink<A> {
 						// Time between ticks doesn't add repeats up: the next interval counts from this tick.
 						held.repeats = held.repeats.saturating_add(1);
 						held.repeated_at = now;
-						publish(&self.channel, action.handle, held.seat, held.value, ActionPhase::Repeated);
-						decide(&ResolvedAction {
-							action: action_handle,
-							handle: action.handle,
-							value: held.value,
-							phase: ActionPhase::Repeated,
-							window: None,
-						});
+						ActionPhase::Repeated
 					}
-				}
-				TickPolicy::WhileActive | TickPolicy::Always => {
-					for held in action.values.iter().filter(|held| held.repeats(policy, self.tick)) {
-						// Repetition has no new record to capture.
-						decide(&ResolvedAction {
-							action: action_handle,
-							handle: action.handle,
-							value: held.value,
-							phase: ActionPhase::Updated,
-							window: None,
-						});
-						if let Some(handle) = action.handle {
-							self.channel.send(ActionEvent::new(
-								SeatHandle(super::super::HANDLE_TAG | held.seat),
-								handle,
-								held.value,
-							));
+					TickPolicy::WhileActive | TickPolicy::Always => {
+						if !held.repeats(policy, self.tick) {
+							continue;
 						}
+						ActionPhase::Updated
 					}
-				}
+				};
+				publish(&self.channel, action.handle, held.seat, held.value, phase);
+				// Repetition has no new record to capture.
+				decide(&ResolvedAction {
+					action: action_handle,
+					handle: action.handle,
+					value: held.value,
+					phase,
+					window: None,
+				});
 			}
 		}
 	}
@@ -652,11 +644,6 @@ impl<A: Allocator> SinkAction<A> {
 				repeats: 0,
 			});
 		}
-	}
-
-	/// Publishes a declared action's value through the sink's channel.
-	fn publish(&self, channel: &DefaultChannel<ActionEvent>, seat: u32, value: Value, phase: ActionPhase) {
-		publish(channel, self.handle, seat, value, phase);
 	}
 
 	/// Neutralizes matching values and reports interrupted holds once.

@@ -207,18 +207,6 @@ impl<A: Allocator + Clone> InputCollector<A> {
 		value: Value,
 		window: Option<crate::core::handle::Handle>,
 	) {
-		self.push(seat, device, reference, value, window);
-	}
-
-	/// Validates one control value and queues it.
-	fn push(
-		&mut self,
-		seat: SeatHandle,
-		device: DeviceHandle,
-		reference: TriggerReference,
-		value: Value,
-		window: Option<crate::core::handle::Handle>,
-	) {
 		let Some((trigger_index, trigger)) = self.registry.resolve(&reference) else {
 			warn!("Input trigger is unknown. The most likely cause is an unregistered trigger name or handle.");
 			return;

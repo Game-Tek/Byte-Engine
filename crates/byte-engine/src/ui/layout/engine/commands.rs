@@ -8,25 +8,19 @@
 
 use super::*;
 
-/// The `UiCommand` enum is one structural change to the retained tree or runtime, such as a removal.
+/// The `UiCommand` enum is a removal command sent through the engine's channel from destructors or awaited directly.
 ///
-/// Components make these through futures such as [`EvaluationContext::remove`], and dropped mounts send them; see
-/// the module documentation. Next, see [`apply`], which applies one.
+/// Dropped mounts and animation handles cannot reach the engine directly from `Drop`, so they send one of these;
+/// [`EvaluationContext::remove`] reuses [`Self::Remove`] so scope cleanup shares one path. Next, see [`apply`].
 pub(super) enum UiCommand {
 	/// Removes everything declared under `path` with the tasks declared there, or, with `owner`, the tasks that
 	/// mounted scope owns instead. Two live mounts can share a path, so a mounted scope ends by its owner.
 	Remove { path: u64, owner: Option<ScopeId> },
-	/// Moves `child` under `parent` as its last child.
-	Reparent { child: Id, parent: Id },
-	/// Makes `target` its layer's focused element, or leaves the layer without one if `target` was it.
-	Focus { target: Id, focused: bool },
-	/// Heads the scroll of the container `target` to `offset`; see [Scrolling](/docs/reference/gui/layout#scrolling).
-	ScrollTo { target: Id, offset: crate::ui::Offset },
 	/// Stops and forgets an animation whose [`super::AnimationHandle`] dropped.
 	RemoveAnimation(AnimationId),
 }
 
-/// Applies one command. Invalid requests, such as moving a removed element, are logged and skipped.
+/// Applies one command.
 ///
 /// Removing a scope drops the futures of the tasks declared in it. A dropped mounted component sends the command that
 /// ends its own scope, so the caller drains the channel afterwards.
@@ -42,10 +36,6 @@ pub(super) fn apply(command: UiCommand, runtime: &mut Runtime, tree: &mut Retain
 				None => tree.path_is_under(task.path, path),
 			});
 		}
-		UiCommand::Reparent { child, parent } => tree.reparent(child, parent),
-		UiCommand::Focus { target, focused: true } => runtime.request_focus(target, tree.layer_of(target)),
-		UiCommand::Focus { target, focused: false } => runtime.release_focus(target),
-		UiCommand::ScrollTo { target, offset } => runtime.scroll.scroll_to(target, offset),
 		UiCommand::RemoveAnimation(id) => runtime.remove_animation(id),
 	}
 }

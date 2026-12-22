@@ -332,15 +332,6 @@ fn offer_share(child: &IdedElement, offered: Size, shares: [Option<f32>; 2]) -> 
 	Size::new(pick(width, shares[0], offered.x()), pick(height, shares[1], offered.y()))
 }
 
-/// Subtracts container padding on both sides of each axis for inner flow space.
-fn inside_padding(container: &Container, size: Size) -> Size {
-	let padding = container.padding;
-	Size::new(
-		(size.x() - padding.x() * 2.0).max(0.0),
-		(size.y() - padding.y() * 2.0).max(0.0),
-	)
-}
-
 /// Single-pass sizer: uses persistent cache for fixed/leaf nodes and per-pass [`Self::fits`] for fit containers.
 struct Measure<'t, 'a> {
 	tree: &'t retained_tree::RetainedTree,
@@ -384,8 +375,8 @@ impl Measure<'_, '_> {
 			resolve(container.width, available.x()),
 			resolve(container.height, available.y()),
 		);
-		let offered = inside_padding(container, on_fit_axes(container, resolved, available));
-		let inner = inside_padding(container, resolved);
+		let offered = container.inner_size(on_fit_axes(container, resolved, available));
+		let inner = container.inner_size(resolved);
 		// The flow starts inside the padding, and an empty container is as large as its padding on both sides.
 		let padding = container.padding;
 		let shares = self.fill_shares(index, container, inner, offered);
@@ -463,7 +454,7 @@ impl Measure<'_, '_> {
 	/// Returns the space the container at `index`, laid out at `size`, offers its flow children, inside its padding.
 	fn offered_to_children(&self, index: usize, container: &Container, size: Size) -> Size {
 		let space = self.fits[index].map_or(size, |(offered, _)| on_fit_axes(container, size, offered));
-		inside_padding(container, space)
+		container.inner_size(space)
 	}
 
 	/// Returns the container's visual center point (defaulting to box midpoint) for centering flows.
@@ -535,7 +526,7 @@ fn layout_elements<'a>(
 		let origin: Offset = Into::<Location>::into(position).into();
 		// Flow children start inside the padding and see the box within it; absolute positions use the whole box.
 		let mut cursor = Offset::new(origin.x() + container.padding.x(), origin.y() + container.padding.y());
-		let inner = inside_padding(container, size);
+		let inner = container.inner_size(size);
 		let offered = measure.offered_to_children(index, container, size);
 		let shares = measure.fill_shares(index, container, inner, offered);
 		// Track flow children's far reach (matching fit extent) so components can detect overflow.

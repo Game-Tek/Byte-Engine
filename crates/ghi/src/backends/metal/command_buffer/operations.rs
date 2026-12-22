@@ -57,14 +57,15 @@ fn validate_in_pass_tile_pipeline(
 }
 
 impl CommandBufferRecording<'_> {
-	/// Opens a raster render pass, optionally locking tile dimensions and reserving threadgroup memory for in-pass
-	/// tile dispatches.
+	/// Opens a render pass, optionally locking tile dimensions and reserving threadgroup memory for tile dispatches.
 	fn open_render_pass(
 		&mut self,
 		operation: &str,
+		label: &str,
 		extent: Extent,
 		attachments: &[graphics_hardware_interface::AttachmentInformation],
 		tile_config: Option<TilePassConfig>,
+		set_viewport: bool,
 	) -> &mut Self {
 		self.end_encoder_outside_render_pass(operation);
 
@@ -164,7 +165,7 @@ impl CommandBufferRecording<'_> {
 		render_pass.tile_config = tile_config;
 		self.begin_encoder(
 			ActiveEncoder::Render(render_pass),
-			"Render",
+			label,
 			attachments.iter().map(|(_, surface, _)| surface.resource),
 		);
 
@@ -180,21 +181,23 @@ impl CommandBufferRecording<'_> {
 			stages,
 		);
 
-		let rce = self.render_encoder(operation);
-		rce.setViewport(mtl::MTLViewport {
-			originX: 0.0,
-			originY: 0.0,
-			width: extent.width() as f64,
-			height: extent.height() as f64,
-			znear: 0.0,
-			zfar: 1.0,
-		});
-		rce.setScissorRect(mtl::MTLScissorRect {
-			x: 0,
-			y: 0,
-			width: extent.width() as _,
-			height: extent.height() as _,
-		});
+		if set_viewport {
+			let rce = self.render_encoder(operation);
+			rce.setViewport(mtl::MTLViewport {
+				originX: 0.0,
+				originY: 0.0,
+				width: extent.width() as f64,
+				height: extent.height() as f64,
+				znear: 0.0,
+				zfar: 1.0,
+			});
+			rce.setScissorRect(mtl::MTLScissorRect {
+				x: 0,
+				y: 0,
+				width: extent.width() as _,
+				height: extent.height() as _,
+			});
+		}
 
 		self
 	}
@@ -686,7 +689,7 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 		extent: Extent,
 		attachments: &[graphics_hardware_interface::AttachmentInformation],
 	) -> &mut impl RasterizationRenderPassMode {
-		self.open_render_pass("start_render_pass", extent, attachments, None)
+		self.open_render_pass("start_render_pass", "Render", extent, attachments, None, true)
 	}
 
 	fn start_tiled_render_pass(
@@ -698,7 +701,7 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 	) -> &mut impl RasterizationRenderPassMode {
 		let config = validate_tiled_render_pass_config(tile, threadgroup_memory)
 			.unwrap_or_else(|message| panic!("{message}"));
-		self.open_render_pass("start_tiled_render_pass", extent, attachments, Some(config))
+		self.open_render_pass("start_tiled_render_pass", "Render", extent, attachments, Some(config), true)
 	}
 
 	/// Starts a render pass whose tile size is the pipeline's tile, with the pipeline's threadgroup memory reserved,
@@ -714,7 +717,6 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 	where
 		Self: BoundTilePipelineMode,
 	{
-		self.end_encoder_outside_render_pass("start_tile_pass");
 		// The pipelines outlive the recording, so the tile state does not borrow it.
 		let pipelines = self.device.pipelines;
 		let tile = pipelines[pipeline_handle.index() as usize].tile().unwrap_or_else(|| {
@@ -728,14 +730,8 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 			outputs.len(),
 			tile.outputs.len(),
 		);
-
-		let surfaces = outputs
-			.iter()
-			.map(|output| self.surface(output.target, 0).expect(MISSING_SURFACE))
-			.collect::<SmallVec<[_; 8]>>();
-		let rpd = mtl::MTL4RenderPassDescriptor::new();
-		let mut color_index = 0;
-		for (index, (output, surface)) in outputs.iter().zip(&surfaces).enumerate() {
+		for (index, output) in outputs.iter().enumerate() {
+			let surface = self.surface(output.target, 0).expect(MISSING_SURFACE);
 			assert!(
 				surface.format == tile.outputs[index],
 				"Metal start_tile_pass output {index} is {:?}, and the tile pipeline writes {:?} there. The most likely cause is an image of another format than the pipeline was created for. Create the pipeline for the outputs' formats.",
@@ -746,38 +742,12 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 				output.role() == graphics_hardware_interface::AttachmentRole::Color,
 				"Metal start_tile_pass output {index} isn't a color attachment. The most likely cause is a depth or shading-rate attachment passed as a tile output. Attach every output with AttachmentInformation::color."
 			);
-			self.retain_surface_drawable(surface.resource);
-			// Tile pipelines have at most eight outputs, all of them color.
-			attach(
-				&rpd,
-				&mut color_index,
-				&surface.texture,
-				false,
-				output.clear_value(),
-				utils::load_action(output.load),
-				utils::store_action(output.store),
-			);
 		}
-		rpd.setTileWidth(tile.tile as _);
-		rpd.setTileHeight(tile.tile as _);
-		let threadgroup_memory = tile.threadgroup_memory.iter().sum::<u32>();
-		rpd.setThreadgroupMemoryLength(threadgroup_memory as _);
-
-		let encoder = self.command_buffer.renderCommandEncoderWithDescriptor(&rpd).expect(
-			"Metal 4 render command encoder creation failed. The most likely cause is that the command buffer could not start the tile pass.",
-		);
-		self.begin_encoder(
-			ActiveEncoder::Render(RenderPass::new(encoder, extent)),
-			"Tile",
-			surfaces.iter().map(|surface| surface.resource),
-		);
-
-		// Tile functions reach the attachments at the tile stage, and the load and store actions at the fragment stage.
-		self.track_render_attachments(
-			outputs.iter().zip(&surfaces),
-			mtl::MTLStages::Fragment | mtl::MTLStages::Tile,
-		);
-
+		let config = TilePassConfig {
+			tile: tile.tile,
+			threadgroup_memory_bytes: tile.threadgroup_memory.iter().sum(),
+		};
+		self.open_render_pass("start_tile_pass", "Tile", extent, outputs, Some(config), false);
 		self.bind_pipeline(pipeline_handle)
 	}
 

@@ -425,6 +425,14 @@ impl Container {
 	pub(crate) fn flow_identity(&self) -> flow::FlowIdentity {
 		flow::identity(&self.flow, self.flow_writes)
 	}
+
+	/// Subtracts padding on both sides of each axis for inner flow space.
+	pub(crate) fn inner_size(&self, size: Size) -> Size {
+		Size::new(
+			(size.x() - self.padding.x() * 2.0).max(0.0),
+			(size.y() - self.padding.y() * 2.0).max(0.0),
+		)
+	}
 }
 
 impl Default for Container {

@@ -53,12 +53,14 @@ impl<C: 'static> EvaluationContext<C> {
 
 	/// Moves this element to the end of `parent`'s children (no-op with log if invalid or cyclic).
 	pub fn reparent(&mut self, parent: Id) -> impl Future<Output = ()> {
-		Self::change(UiCommand::Reparent { child: self.id, parent })
+		let child = self.id;
+		direct(move |poll: &mut UiPoll<C>| poll.tree.reparent(child, parent))
 	}
 
 	/// Moves `child` to the end of this element's children (no-op with log if invalid or cyclic).
 	pub fn adopt(&mut self, child: Id) -> impl Future<Output = ()> {
-		Self::change(UiCommand::Reparent { child, parent: self.id })
+		let parent = self.id;
+		direct(move |poll: &mut UiPoll<C>| poll.tree.reparent(child, parent))
 	}
 
 	/// Removes this element, its descendants, and child components; re-declaring the same key later reuses its id.
@@ -234,18 +236,14 @@ impl<C: 'static> EvaluationContext<C> {
 
 	/// Focuses this element within its depth layer so key/text input reaches it while no higher layer is focused.
 	pub fn request_focus(&mut self) -> impl Future<Output = ()> {
-		Self::change(UiCommand::Focus {
-			target: self.id,
-			focused: true,
-		})
+		let target = self.id;
+		direct(move |poll: &mut UiPoll<C>| poll.runtime.request_focus(target, poll.tree.layer_of(target)))
 	}
 
 	/// Leaves this element's layer without a focused element, if this element was it. Await it.
 	pub fn release_focus(&mut self) -> impl Future<Output = ()> {
-		Self::change(UiCommand::Focus {
-			target: self.id,
-			focused: false,
-		})
+		let target = self.id;
+		direct(move |poll: &mut UiPoll<C>| poll.runtime.release_focus(target))
 	}
 
 	/// Resolves when this element's layer focus state differs from `known`.
@@ -270,7 +268,8 @@ impl<C: 'static> EvaluationContext<C> {
 
 	/// Springs this container's scroll to `offset` (clamped to its scrollable range).
 	pub fn scroll_to(&mut self, offset: Offset) -> impl Future<Output = ()> {
-		Self::change(UiCommand::ScrollTo { target: self.id, offset })
+		let target = self.id;
+		direct(move |poll: &mut UiPoll<C>| poll.runtime.scroll.scroll_to(target, offset))
 	}
 
 	/// Follows a push-notified source (e.g. [`Watch`](crate::ui::Watch)) via [`Reactive::next`]; use [`Self::proactive`] for context reads.

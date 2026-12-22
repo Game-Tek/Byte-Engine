@@ -1,18 +1,17 @@
-use super::LayoutElement;
 use crate::ui::{
 	components::container::ContainerShape,
 	flow::{Location, Location3, Size},
 };
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct QueryElement {
-	id: u64,
-	position: Location3,
-	size: Size,
+pub(crate) struct QueryElement {
+	pub(crate) id: u64,
+	pub(crate) position: Location3,
+	pub(crate) size: Size,
 	/// Index of the polyline a curve is hit along, within its bounds.
-	curve: Option<u32>,
+	pub(crate) curve: Option<u32>,
 	/// The non-rectangular shape a container takes, hit within its bounds.
-	shape: Option<ContainerShape>,
+	pub(crate) shape: Option<ContainerShape>,
 }
 
 /// The `HitCurve` struct describes a hit-testable curve as a polyline in layout units.
@@ -37,8 +36,6 @@ pub(crate) struct MouseClickAcceleration {
 	curves: Vec<HitCurve>,
 	points: Vec<Location>,
 	buckets: Vec<Vec<usize>>,
-	/// Capacity kept for the next update's comparison so unchanged frames allocate nothing.
-	scratch: Vec<QueryElement>,
 	/// Entries moved by [`Self::patch`] with their previous bounds, until [`Self::commit`] re-indexes them.
 	moved: Vec<(usize, Location3, Size)>,
 }
@@ -46,49 +43,14 @@ pub(crate) struct MouseClickAcceleration {
 impl MouseClickAcceleration {
 	/// Reuses the pointer index while clipped hit geometry stays unchanged.
 	///
-	/// `shapes` holds the non-rectangular shape each element of `layout` takes, by position, one entry per element.
-	/// `curves` follow the order of the curve entries in `layout`; each names the
-	/// polyline, in `points`, that its element is hit along within its bounds.
-	pub(crate) fn update(
-		&mut self,
-		layout: &[LayoutElement],
-		shapes: &[Option<ContainerShape>],
-		curves: &[HitCurve],
-		points: &[Location],
-	) {
-		let mut next_curve = 0u32;
-		let mut elements = std::mem::take(&mut self.scratch);
-		elements.clear();
-		debug_assert_eq!(shapes.len(), layout.len(), "Every layout element needs a shape entry.");
-		elements.extend(
-			layout
-				.iter()
-				.enumerate()
-				.filter(|(_, element)| element.hit_testable)
-				.map(|(index, element)| {
-					let curve = curves
-						.get(next_curve as usize)
-						.filter(|curve| curve.id == element.id.get())
-						.map(|_| {
-							next_curve += 1;
-							next_curve - 1
-						});
-					QueryElement {
-						id: element.id.get(),
-						position: element.position,
-						size: element.size,
-						curve,
-						shape: shapes[index],
-					}
-				}),
-		);
+	/// Each [`QueryElement`] already carries its optional curve index into `curves` and non-rectangular shape.
+	pub(crate) fn update(&mut self, elements: &[QueryElement], curves: &[HitCurve], points: &[Location]) {
 		// Patches left uncommitted by an abandoned refresh still need their cells rebuilt.
-		if self.moved.is_empty() && self.elements == elements && self.curves == curves && self.points == points {
-			self.scratch = elements;
+		if self.moved.is_empty() && self.elements.as_slice() == elements && self.curves == curves && self.points == points {
 			return;
 		}
-		// Swap so the previous entries become the next comparison's scratch.
-		self.scratch = std::mem::replace(&mut self.elements, elements);
+		self.elements.clear();
+		self.elements.extend_from_slice(elements);
 		self.curves.clear();
 		self.curves.extend_from_slice(curves);
 		self.points.clear();
@@ -339,8 +301,6 @@ mod tests {
 
 	use super::super::flow::{Location, Location3, Size};
 	use super::{MouseClickAcceleration, QueryElement};
-	use crate::ui::element::Id;
-	use crate::ui::layout::LayoutElement;
 	use crate::ui::{Engine, Sector, UiPoint};
 
 	/// Six petals stacked in one absolute-depth dial, probed at the middle of each petal's ring, while
@@ -562,24 +522,20 @@ mod tests {
 	/// so the next update sees the stale entry and rebuilds the grid around the new bounds.
 	#[test]
 	fn a_patch_past_the_grid_leaves_the_entry_for_the_rebuild() {
-		let element = |x: f32, y: f32| LayoutElement {
-			id: Id::new(1).unwrap(),
-			index: 0,
+		let element = |x: f32, y: f32| QueryElement {
+			id: 1,
 			position: Location3::new(x, y, 0),
 			size: Size::new(10.0, 10.0),
-			display_size: Size::new(10.0, 10.0),
-			content: Size::new(10.0, 10.0),
-			display_offset: crate::ui::flow::Offset::new(0, 0),
-			hit_testable: true,
-			position_choice: 0,
+			curve: None,
+			shape: None,
 		};
 		for (x, y) in [(95.0, 0.0), (0.0, 95.0)] {
 			let mut acceleration = MouseClickAcceleration::default();
-			acceleration.update(&[element(0.0, 0.0)], &[None], &[], &[]);
+			acceleration.update(&[element(0.0, 0.0)], &[], &[]);
 			assert_eq!(acceleration.query_excluding(Location::new(5.0, 5.0), None), Some(1));
 
 			assert!(!acceleration.patch(0, Location3::new(x, y, 0), Size::new(10.0, 10.0), None));
-			acceleration.update(&[element(x, y)], &[None], &[], &[]);
+			acceleration.update(&[element(x, y)], &[], &[]);
 
 			assert_eq!(acceleration.query_excluding(Location::new(x + 5.0, y + 5.0), None), Some(1));
 			assert_eq!(acceleration.query_excluding(Location::new(5.0, 5.0), None), None);

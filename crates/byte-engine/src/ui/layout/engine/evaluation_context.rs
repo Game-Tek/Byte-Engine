@@ -221,7 +221,12 @@ impl<C: 'static> EvaluationContext<C> {
 
 	/// Waits until resolved pre-transform [`LayoutExtent`] (size and overflow, e.g. for [`Sizing::Fit`](crate::ui::Sizing::Fit) or scrollbars) differs from `known`.
 	pub fn extent_change(&self, known: LayoutExtent) -> ExtentChangeFuture<C> {
-		ChangeFuture::new(self.id, known)
+		ChangeFuture::new(
+			self.id,
+			known,
+			|runtime, target| runtime.geometry.get(&target).map(|published| published.extent),
+			Runtime::wait_for_extent,
+		)
 	}
 
 	/// Reads the pointer state the engine last synchronized.
@@ -248,22 +253,24 @@ impl<C: 'static> EvaluationContext<C> {
 
 	/// Resolves when this element's layer focus state differs from `known`.
 	pub fn focus_change(&self, known: bool) -> FocusChangeFuture<C> {
-		ChangeFuture::new(self.id, known)
+		ChangeFuture::state(self.id, known, |runtime, target| Some(runtime.holds_focus(target)))
 	}
 
 	/// Resolves when this element's pressed state differs from `known` (distinct from [`Events::Actuated`](crate::ui::Events::Actuated) on release).
 	pub fn press_change(&self, known: bool) -> PressChangeFuture<C> {
-		ChangeFuture::new(self.id, known)
+		ChangeFuture::state(self.id, known, |runtime, target| {
+			Some(runtime.pressed.contains(&Some(target)))
+		})
 	}
 
 	/// Resolves when this container's scroll target or drawn offset differs from `known`.
 	pub fn scroll_change(&self, known: Values<Offset>) -> ScrollChangeFuture<C> {
-		ChangeFuture::new(self.id, known)
+		ChangeFuture::state(self.id, known, |runtime, target| Some(runtime.scroll.values(target)))
 	}
 
 	/// Resolves when the focused element's [`Self::geometry`] (or `None`) differs from `known`.
 	pub fn focus_box_change(&self, known: Option<ElementGeometry>) -> FocusBoxChangeFuture<C> {
-		ChangeFuture::new(self.id, known)
+		ChangeFuture::state(self.id, known, |runtime, _| Some(runtime.focus_box()))
 	}
 
 	/// Springs this container's scroll to `offset` (clamped to its scrollable range).

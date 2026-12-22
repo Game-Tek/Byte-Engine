@@ -378,20 +378,20 @@ pub struct Container {
 /// Every fixed-size container property, compared to prove an edit changed nothing.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct ContainerProperties {
-	width: Sizing,
-	height: Sizing,
-	display_width: Sizing,
-	display_height: Sizing,
-	corner_radii: [f32; 4],
-	corner_exponent: f32,
-	shape: Option<ContainerShape>,
-	depth: Depth,
-	position: Position,
-	clip: bool,
-	hit_testable: bool,
-	padding: Size,
-	flow: flow::FlowIdentity,
-	visual_center: Option<[f32; 2]>,
+	pub(crate) width: Sizing,
+	pub(crate) height: Sizing,
+	pub(crate) display_width: Sizing,
+	pub(crate) display_height: Sizing,
+	pub(crate) corner_radii: [f32; 4],
+	pub(crate) corner_exponent: f32,
+	pub(crate) shape: Option<ContainerShape>,
+	pub(crate) depth: Depth,
+	pub(crate) position: Position,
+	pub(crate) clip: bool,
+	pub(crate) hit_testable: bool,
+	pub(crate) padding: Size,
+	pub(crate) flow: flow::FlowIdentity,
+	pub(crate) visual_center: Option<[f32; 2]>,
 }
 
 impl Container {

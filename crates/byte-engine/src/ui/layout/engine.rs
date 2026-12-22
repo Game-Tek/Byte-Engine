@@ -611,13 +611,11 @@ impl<C: 'static> Engine<C> {
 					retained.elements.extend_from_slice(elements);
 				}
 				if let Some(hit) = hit {
-					retained
-						.acceleration
-						.update(&hit.elements, &hit.shapes, &hit.curves, &hit.points);
+					retained.acceleration.update(&hit.elements, &hit.curves, &hit.points);
 					self.hit_offsets.clear();
 					self.hit_offsets.resize(tree.elements.len(), u32::MAX);
-					for (offset, element) in hit.elements.iter().enumerate() {
-						if let Some(index) = tree.index_of(element) {
+					for (offset, &index) in hit.tree_indices.iter().enumerate() {
+						if index != usize::MAX {
 							self.hit_offsets[index] = offset as u32;
 						}
 					}
@@ -1114,6 +1112,13 @@ impl<C: 'static> Engine<C> {
 			blurred,
 			..
 		} = contents;
+		let mut lists = RenderLists {
+			elements,
+			curves: curve_elements,
+			paths: path_elements,
+			images: image_elements,
+			texts: text_elements,
+		};
 		damage.clear();
 		motions.clear();
 		*painted = None;
@@ -1127,7 +1132,7 @@ impl<C: 'static> Engine<C> {
 		// Entries can only be kept where they are when the previous lists were reclaimed.
 		let incremental = incremental && reclaimed;
 		// Overwrite live prefix in place (recycling entry buffers) and drain tails after the walk.
-		let mut counts = [0usize; 5];
+		let mut counts = RenderCounts::default();
 		let previous_footprints = std::mem::take(&mut self.rendered_footprints);
 		let mut next_footprints = std::mem::take(&mut self.footprint_scratch);
 		next_footprints.clear();
@@ -1201,7 +1206,7 @@ impl<C: 'static> Engine<C> {
 				if paints {
 					join(painted, previous_footprint.and_then(|footprint| footprint.rect));
 				}
-				counts[render_list(&retained_element.primitive)] += 1;
+				counts.advance(&retained_element.primitive);
 				continue;
 			}
 			let state = self.visual_state[index];
@@ -1296,108 +1301,21 @@ impl<C: 'static> Engine<C> {
 				scale: state.scale,
 				motion,
 			};
-			// Write next slot for this primitive kind; only layered geometry clones style.
-			let count = &mut counts[render_list(&retained_element.primitive)];
-			match &retained_element.primitive {
-				Primitives::Container(container) => write_entry(elements, count, local_unchanged, placement, |previous| {
-					let mut layers = previous
-						.map(|entry| std::mem::take(&mut entry.style.layers))
-						.unwrap_or_default();
-					spares.fit_layers(&mut layers, style.layers.len());
-					layers.clone_from(&style.layers);
-					RenderElement {
-						placement,
-						style: ConcreteStyle { layers },
-						corner_radii: container.corner_radii,
-						corner_exponent: container.corner_exponent,
-						shape: container.shape,
-					}
-				}),
-				Primitives::Curve(curve) => write_entry(curve_elements, count, local_unchanged, placement, |previous| {
-					let (mut layers, mut segments) = previous
-						.map(|entry| (std::mem::take(&mut entry.style.layers), std::mem::take(&mut entry.segments)))
-						.unwrap_or_else(|| (SmallVec::new(), spares.segments()));
-					spares.fit_layers(&mut layers, style.layers.len());
-					layers.clone_from(&style.layers);
-					segments.clear();
-					segments.extend_from_slice(curve.path().segments());
-					RenderCurveElement {
-						placement,
-						style: ConcreteStyle { layers },
-						segments,
-					}
-				}),
-				Primitives::Path(path) => write_entry(path_elements, count, local_unchanged, placement, |previous| {
-					// Share path outline across draws; only copy when id/version changed.
-					let segments = previous
-						.as_ref()
-						.filter(|entry| entry.path_id == path.id() && entry.version == path.version())
-						.map(|entry| std::sync::Arc::clone(&entry.segments))
-						.unwrap_or_else(|| std::sync::Arc::from(path.path().segments()));
-					let mut layers = previous
-						.map(|entry| std::mem::take(&mut entry.style.layers))
-						.unwrap_or_default();
-					spares.fit_layers(&mut layers, style.layers.len());
-					layers.clone_from(&style.layers);
-					RenderPathElement {
-						placement,
-						path_id: path.id(),
-						version: path.version(),
-						fill_rule: path.fill_rule,
-						view_box: path.view_box,
-						style: ConcreteStyle { layers },
-						segments,
-					}
-				}),
-				Primitives::Image(image) => {
-					write_entry(image_elements, count, local_unchanged, placement, |_| RenderImageElement {
-						placement,
-						image_id: image.id(),
-						version: image.version(),
-						source_width: image.width_pixels(),
-						source_height: image.height_pixels(),
-						source: image.source().clone(),
-					})
-				}
-				Primitives::Text(text) => write_entry(text_elements, count, local_unchanged, placement, |previous| {
-					let mut content = previous
-						.map(|entry| std::mem::take(&mut entry.content))
-						.unwrap_or_else(|| spares.string());
-					content.clear();
-					content.push_str(text.content());
-					RenderTextElement {
-						placement,
-						color: match style.layers().first().map(|layer| &layer.color) {
-							Some(Color::Value(rgba)) => *rgba,
-							_ => RGBA::white(),
-						},
-						font_size: text.settings().font_size * text_scale,
-						font: text.settings().font,
-						wrap: super::text_wrap(text, placement.size.x(), text_scale),
-						content,
-					}
-				}),
-			}
+			lists.emit(
+				&retained_element.primitive,
+				style,
+				placement,
+				local_unchanged,
+				text_scale,
+				&mut counts,
+				spares,
+			);
 		}
 
 		// Entries past the live prefix leave their buffers to the entries of later renders.
-		let [element_count, curve_count, path_count, image_count, text_count] = counts;
-		for entry in elements.drain(element_count..) {
-			spares.keep_layers(entry.style.layers);
-		}
-		for entry in curve_elements.drain(curve_count..) {
-			spares.keep_layers(entry.style.layers);
-			spares.keep_segments(entry.segments);
-		}
-		for entry in path_elements.drain(path_count..) {
-			spares.keep_layers(entry.style.layers);
-		}
-		for entry in text_elements.drain(text_count..) {
-			spares.keep_string(entry.content);
-		}
-		image_elements.truncate(image_count);
+		lists.truncate_and_recycle(&counts, spares);
 		// Coverage is read from the finished container list, so entries the walk kept in place count as well.
-		coverage::cover(elements, size, opaque, blurred);
+		coverage::cover(lists.elements, size, opaque, blurred);
 
 		// Elements that were drawn last time and are now culled, removed, or truncated leave a hole.
 		for (index, previous) in previous_footprints.iter().enumerate() {
@@ -1707,15 +1625,163 @@ impl<C: 'static> Engine<C> {
 	}
 }
 
-/// Returns which render list draws `primitive`: rectangles, curves, paths, images, or text, in that order.
-fn render_list(primitive: &Primitives) -> usize {
-	match primitive {
-		Primitives::Container(_) => 0,
-		Primitives::Curve(_) => 1,
-		Primitives::Path(_) => 2,
-		Primitives::Image(_) => 3,
-		Primitives::Text(_) => 4,
+/// Live entry counts written into each [`RenderContents`] primitive list during one render build.
+#[derive(Default)]
+struct RenderCounts {
+	elements: usize,
+	curves: usize,
+	paths: usize,
+	images: usize,
+	texts: usize,
+}
+
+impl RenderCounts {
+	#[inline]
+	fn advance(&mut self, primitive: &Primitives) {
+		match primitive {
+			Primitives::Container(_) => self.elements += 1,
+			Primitives::Curve(_) => self.curves += 1,
+			Primitives::Path(_) => self.paths += 1,
+			Primitives::Image(_) => self.images += 1,
+			Primitives::Text(_) => self.texts += 1,
+		}
 	}
+}
+
+/// Mutable borrows of the five primitive lists in [`RenderContents`], kept apart from `damage` and `motions`.
+struct RenderLists<'a> {
+	elements: &'a mut Vec<RenderElement>,
+	curves: &'a mut Vec<RenderCurveElement>,
+	paths: &'a mut Vec<RenderPathElement>,
+	images: &'a mut Vec<RenderImageElement>,
+	texts: &'a mut Vec<RenderTextElement>,
+}
+
+impl RenderLists<'_> {
+	/// Writes the next slot for `primitive`, patching only placement when `local_unchanged` holds.
+	#[inline]
+	#[allow(clippy::too_many_arguments)]
+	fn emit(
+		&mut self,
+		primitive: &Primitives,
+		style: &ConcreteStyle,
+		placement: RenderPlacement,
+		local_unchanged: bool,
+		text_scale: f32,
+		counts: &mut RenderCounts,
+		spares: &mut Spares,
+	) {
+		match primitive {
+			Primitives::Container(container) => {
+				write_entry(self.elements, &mut counts.elements, local_unchanged, placement, |previous| {
+					RenderElement {
+						placement,
+						style: recycle_layers(previous.map(|entry| &mut entry.style.layers), style, spares),
+						corner_radii: container.corner_radii,
+						corner_exponent: container.corner_exponent,
+						shape: container.shape,
+					}
+				})
+			}
+			Primitives::Curve(curve) => {
+				write_entry(self.curves, &mut counts.curves, local_unchanged, placement, |previous| {
+					let (previous_layers, mut segments) = match previous {
+						Some(entry) => (Some(&mut entry.style.layers), std::mem::take(&mut entry.segments)),
+						None => (None, spares.segments()),
+					};
+					segments.clear();
+					segments.extend_from_slice(curve.path().segments());
+					RenderCurveElement {
+						placement,
+						style: recycle_layers(previous_layers, style, spares),
+						segments,
+					}
+				})
+			}
+			Primitives::Path(path) => {
+				write_entry(self.paths, &mut counts.paths, local_unchanged, placement, |previous| {
+					// Share path outline across draws; only copy when id/version changed.
+					let segments = previous
+						.as_deref()
+						.filter(|entry| entry.path_id == path.id() && entry.version == path.version())
+						.map(|entry| std::sync::Arc::clone(&entry.segments))
+						.unwrap_or_else(|| std::sync::Arc::from(path.path().segments()));
+					RenderPathElement {
+						placement,
+						path_id: path.id(),
+						version: path.version(),
+						fill_rule: path.fill_rule,
+						view_box: path.view_box,
+						style: recycle_layers(previous.map(|entry| &mut entry.style.layers), style, spares),
+						segments,
+					}
+				})
+			}
+			Primitives::Image(image) => {
+				write_entry(self.images, &mut counts.images, local_unchanged, placement, |_| {
+					RenderImageElement {
+						placement,
+						image_id: image.id(),
+						version: image.version(),
+						source_width: image.width_pixels(),
+						source_height: image.height_pixels(),
+						source: image.source().clone(),
+					}
+				})
+			}
+			Primitives::Text(text) => {
+				write_entry(self.texts, &mut counts.texts, local_unchanged, placement, |previous| {
+					let mut content = previous
+						.map(|entry| std::mem::take(&mut entry.content))
+						.unwrap_or_else(|| spares.string());
+					content.clear();
+					content.push_str(text.content());
+					RenderTextElement {
+						placement,
+						color: match style.layers().first().map(|layer| &layer.color) {
+							Some(Color::Value(rgba)) => *rgba,
+							_ => RGBA::white(),
+						},
+						font_size: text.settings().font_size * text_scale,
+						font: text.settings().font,
+						wrap: super::text_wrap(text, placement.size.x(), text_scale),
+						content,
+					}
+				})
+			}
+		}
+	}
+
+	/// Recycles heap buffers from entries past `counts` and truncates all five lists.
+	fn truncate_and_recycle(&mut self, counts: &RenderCounts, spares: &mut Spares) {
+		for entry in self.elements.drain(counts.elements..) {
+			spares.keep_layers(entry.style.layers);
+		}
+		for entry in self.curves.drain(counts.curves..) {
+			spares.keep_layers(entry.style.layers);
+			spares.keep_segments(entry.segments);
+		}
+		for entry in self.paths.drain(counts.paths..) {
+			spares.keep_layers(entry.style.layers);
+		}
+		for entry in self.texts.drain(counts.texts..) {
+			spares.keep_string(entry.content);
+		}
+		self.images.truncate(counts.images);
+	}
+}
+
+/// Clones `style`'s layers into `previous`'s buffer (or a spare heap buffer) so steady-state renders allocate nothing.
+#[inline]
+fn recycle_layers(
+	previous: Option<&mut SmallVec<[crate::ui::style::ConcreteLayer; 1]>>,
+	style: &ConcreteStyle,
+	spares: &mut Spares,
+) -> ConcreteStyle {
+	let mut layers = previous.map(std::mem::take).unwrap_or_default();
+	spares.fit_layers(&mut layers, style.layers.len());
+	layers.clone_from(&style.layers);
+	ConcreteStyle { layers }
 }
 
 /// The `Placed` trait reaches the [`RenderPlacement`] every render list entry carries, so one writer serves all lists.
@@ -2204,7 +2270,7 @@ use crate::ui::{
 	font::TextSystem,
 	geometry::point::normalized_to_layout,
 	geometry::transform::Rotation,
-	layout::intersection::{HitCurve, MouseClickAcceleration},
+	layout::intersection::{HitCurve, MouseClickAcceleration, QueryElement},
 	primitive::{Events, Key, Primitives, TextEdit},
 	style::{Color, ConcreteStyle, EdgeFeather, LayerKind},
 };

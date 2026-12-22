@@ -12,9 +12,8 @@ use crate::ui::{
 		path::FillRule,
 		text::TextSettings,
 	},
-	flow,
 	primitive::Primitives,
-	style::{ConcreteLayer, EdgeFeather},
+	style::ConcreteLayer,
 };
 
 /// The path of the root context. Nothing is declared above it, so it can never be removed.
@@ -33,77 +32,6 @@ fn is_declared_under(declarations: &HashMap<u64, u64>, mut path: u64, ancestor: 
 	}
 }
 
-/// Properties that can change placement independently of text measurements.
-#[derive(PartialEq)]
-enum PlacementInputs {
-	Image {
-		width: super::Sizing,
-		height: super::Sizing,
-	},
-	Container {
-		width: super::Sizing,
-		height: super::Sizing,
-		depth: super::Depth,
-		position: super::Position,
-		hit_testable: bool,
-		flow: flow::FlowIdentity,
-		visual_center: Option<[f32; 2]>,
-	},
-	Text {
-		hit_testable: bool,
-	},
-	/// Segment edits are paint-only; only the path's size places a curve.
-	Curve {
-		width: super::Sizing,
-		height: super::Sizing,
-		hit_testable: bool,
-	},
-	/// Outline and style edits are paint-only; only the path's size places it.
-	Path {
-		width: super::Sizing,
-		height: super::Sizing,
-	},
-}
-
-/// Captures paint- and transform-independent layout inputs without copying styles or text.
-fn placement_inputs(primitive: &Primitives) -> PlacementInputs {
-	match primitive {
-		Primitives::Container(container) => PlacementInputs::Container {
-			width: container.width,
-			height: container.height,
-			depth: container.depth,
-			position: container.position,
-			hit_testable: container.takes_hits(),
-			flow: container.flow_identity(),
-			visual_center: container.visual_center,
-		},
-		Primitives::Text(text) => PlacementInputs::Text {
-			hit_testable: text.editable,
-		},
-		Primitives::Curve(curve) => PlacementInputs::Curve {
-			width: curve.path.width,
-			height: curve.path.height,
-			hit_testable: curve.hit_width.is_some(),
-		},
-		Primitives::Image(image) => PlacementInputs::Image {
-			width: image.width,
-			height: image.height,
-		},
-		Primitives::Path(path) => PlacementInputs::Path {
-			width: path.path.width,
-			height: path.path.height,
-		},
-	}
-}
-
-/// Captures a container's display size, which resizes its visual box without moving placement.
-fn display_inputs(primitive: &Primitives) -> Option<(super::Sizing, super::Sizing)> {
-	match primitive {
-		Primitives::Container(container) => Some((container.display_width, container.display_height)),
-		_ => None,
-	}
-}
-
 /// The fixed-size properties that, with style, content, transform, and opacity, fully describe a primitive.
 #[derive(PartialEq)]
 enum PropertyInputs {
@@ -113,7 +41,10 @@ enum PropertyInputs {
 		width: super::Sizing,
 		height: super::Sizing,
 	},
-	Text(TextSettings),
+	Text {
+		settings: TextSettings,
+		editable: bool,
+	},
 	Curve {
 		width: super::Sizing,
 		height: super::Sizing,
@@ -127,6 +58,67 @@ enum PropertyInputs {
 	},
 }
 
+impl PropertyInputs {
+	/// True when placement inputs (sizes, depth, position, flow, hit participation) match.
+	fn same_placement(&self, other: &Self) -> bool {
+		match (self, other) {
+			(Self::Container(a), Self::Container(b)) => {
+				a.width == b.width
+					&& a.height == b.height
+					&& a.depth == b.depth
+					&& a.position == b.position
+					&& a.hit_testable == b.hit_testable
+					&& a.flow == b.flow
+					&& a.visual_center == b.visual_center
+			}
+			(Self::Text { editable: a, .. }, Self::Text { editable: b, .. }) => a == b,
+			(
+				Self::Curve {
+					width: aw,
+					height: ah,
+					hit_width: a_hit,
+				},
+				Self::Curve {
+					width: bw,
+					height: bh,
+					hit_width: b_hit,
+				},
+			) => aw == bw && ah == bh && a_hit.is_some() == b_hit.is_some(),
+			(Self::Image { width: aw, height: ah, .. }, Self::Image { width: bw, height: bh, .. })
+			| (Self::Path { width: aw, height: ah, .. }, Self::Path { width: bw, height: bh, .. }) => {
+				aw == bw && ah == bh
+			}
+			_ => false,
+		}
+	}
+
+	/// True when container display size (which resizes the visual box without moving placement) matches.
+	fn same_display(&self, other: &Self) -> bool {
+		match (self, other) {
+			(Self::Container(a), Self::Container(b)) => {
+				a.display_width == b.display_width && a.display_height == b.display_height
+			}
+			(Self::Container(_), _) | (_, Self::Container(_)) => false,
+			_ => true,
+		}
+	}
+
+	/// True when container clip/mask geometry fields match (style feather is checked separately).
+	fn same_clip(&self, other: &Self) -> bool {
+		match (self, other) {
+			(Self::Container(a), Self::Container(b)) => {
+				a.clip == b.clip
+					&& matches!(a.depth, super::Depth::Absolute(_)) == matches!(b.depth, super::Depth::Absolute(_))
+					&& a.corner_radii == b.corner_radii
+					&& a.corner_exponent == b.corner_exponent
+					&& a.shape == b.shape
+			}
+			(Self::Container(_), _) | (_, Self::Container(_)) => false,
+			_ => true,
+		}
+	}
+}
+
 /// Captures the properties an edit is compared on.
 fn property_inputs(primitive: &Primitives) -> PropertyInputs {
 	match primitive {
@@ -136,7 +128,10 @@ fn property_inputs(primitive: &Primitives) -> PropertyInputs {
 			width: image.width,
 			height: image.height,
 		},
-		Primitives::Text(text) => PropertyInputs::Text(*text.settings()),
+		Primitives::Text(text) => PropertyInputs::Text {
+			settings: *text.settings(),
+			editable: text.editable,
+		},
 		Primitives::Curve(curve) => PropertyInputs::Curve {
 			width: curve.path.width,
 			height: curve.path.height,
@@ -188,29 +183,6 @@ fn mark_visual(changed: &mut Vec<bool>, changes: &mut Vec<usize>, index: usize) 
 	if !std::mem::replace(&mut changed[index], true) {
 		changes.push(index);
 	}
-}
-
-fn clip_inputs(
-	element: &IdedElement,
-) -> Option<(
-	bool,
-	bool,
-	[f32; 4],
-	f32,
-	Option<crate::ui::components::container::ContainerShape>,
-	Option<EdgeFeather>,
-)> {
-	let Primitives::Container(container) = &element.primitive else {
-		return None;
-	};
-	Some((
-		container.clip,
-		matches!(container.depth, super::Depth::Absolute(_)),
-		container.corner_radii,
-		container.corner_exponent,
-		container.shape,
-		crate::ui::style::first_layer_feather(element.style.layers()),
-	))
 }
 
 /// Per-invalidation-class mutation counters so layout/render caches skip work when their inputs didn't change (structural edits bump all via [`Self::advance`]).
@@ -528,17 +500,16 @@ impl RetainedTree {
 		let index = *self.element_indices.get(&id)?;
 		let element = &mut self.elements[index];
 		// Snapshot every input a revision class depends on, so the classes the edit left alone keep their numbers.
-		let placement = placement_inputs(&element.primitive);
+		let properties = property_inputs(&element.primitive);
 		let text_before = text_measurement_inputs(&element.primitive).map(|(content, size, font)| {
 			self.text_before.clear();
 			self.text_before.push_str(content);
 			(size, font)
 		});
 		let transform = element.transform;
-		let display = display_inputs(&element.primitive);
-		let clip = clip_inputs(element);
+		let feather = matches!(element.primitive, Primitives::Container(_))
+			.then(|| crate::ui::style::first_layer_feather(element.style.layers()));
 		let opacity = element.opacity;
-		let properties = property_inputs(&element.primitive);
 		let semantics = semantic_inputs(&element.primitive);
 		self.style_before.clear();
 		self.style_before.extend_from_slice(element.style.layers());
@@ -553,8 +524,9 @@ impl RetainedTree {
 		if semantics != semantic_inputs(&element.primitive) {
 			self.semantics += 1;
 		}
+		let properties_after = property_inputs(&element.primitive);
 		// No-op edits restore prior revisions so retained renders stay valid.
-		if properties == property_inputs(&element.primitive)
+		if properties == properties_after
 			&& transform == element.transform
 			&& opacity == element.opacity
 			&& text_measurement_inputs(&element.primitive)
@@ -567,10 +539,10 @@ impl RetainedTree {
 			return Some(updated);
 		}
 		// A transform and a display size only change the visual box, so each replays the visual pass alone.
-		if transform != element.transform || display != display_inputs(&element.primitive) {
+		if transform != element.transform || !properties.same_display(&properties_after) {
 			mark_visual(&mut self.visual_changed, &mut self.visual_changes, index);
 		}
-		if placement == placement_inputs(&element.primitive) {
+		if properties.same_placement(&properties_after) {
 			self.revisions.placement = before.placement;
 			if text_measurement_inputs(&element.primitive)
 				.is_some_and(|(content, size, font)| text_before != Some((size, font)) || content != self.text_before)
@@ -578,7 +550,10 @@ impl RetainedTree {
 				self.text_changes.push(index);
 			}
 		}
-		if clip == clip_inputs(element)
+		let feather_after = matches!(element.primitive, Primitives::Container(_))
+			.then(|| crate::ui::style::first_layer_feather(element.style.layers()));
+		if properties.same_clip(&properties_after)
+			&& feather == feather_after
 			&& !matches!(&element.primitive, Primitives::Curve(curve) if curve.hit_width().is_some())
 		{
 			self.revisions.clip = before.clip;

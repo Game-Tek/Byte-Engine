@@ -403,6 +403,8 @@ struct GraphState {
 	scene_counters: SmallVec<[(PipelineManagerId, SinkId, GpuCounter); 16]>,
 	/// The counters scene pipelines and render passes created around their own stages, reported as `stage.<name>`.
 	stage_counters: SmallVec<[GpuCounter; 32]>,
+	/// One-shot GPU commands queued during pass or pipeline setup, recorded at the start of the next frame.
+	pending_commands: crate::rendering::render_pass::PendingCommands,
 
 	/// Render-thread GHI context; declared after graph subsystems so pending GPU work drains before destruction.
 	context: ghi::implementation::Context,
@@ -435,7 +437,7 @@ impl GraphState {
 		let final_target = self.final_target(sink_id);
 		RenderPassBuilder::new(
 			&mut self.context,
-			self.graphics_queue_handle,
+			&mut self.pending_commands,
 			&mut self.render_targets,
 			sink_id,
 			final_target,
@@ -727,6 +729,7 @@ impl Renderer {
 				metrics,
 				scene_counters: SmallVec::new(),
 				stage_counters: SmallVec::new(),
+				pending_commands: crate::rendering::render_pass::PendingCommands::default(),
 				context,
 				sinks: SmallVec::with_capacity(16),
 			},
@@ -866,7 +869,7 @@ impl Renderer {
 	pub(crate) fn update(&mut self) {
 		self.shown_transforms.adopt();
 		for (_, pipeline_manager) in &mut self.pipeline_managers {
-			if pipeline_manager.try_build(&mut self.graph.context) {
+			if pipeline_manager.try_build(&mut self.graph.context, &mut self.graph.pending_commands) {
 				pipeline_manager.update(&self.shown_transforms);
 			}
 		}
@@ -922,7 +925,9 @@ impl Renderer {
 
 		// Build any pipeline manager whose layout-provider shaders published since `update`.
 		for (_, pipeline_manager) in &mut self.pipeline_managers {
-			if !pipeline_manager.is_ready() && pipeline_manager.try_build(&mut self.graph.context) {
+			if !pipeline_manager.is_ready()
+				&& pipeline_manager.try_build(&mut self.graph.context, &mut self.graph.pending_commands)
+			{
 				pipeline_manager.update(&self.shown_transforms);
 			}
 		}
@@ -1299,6 +1304,7 @@ impl Renderer {
 					if let Some((counter, _)) = frame_counter {
 						command_buffer_recording.start_counter(counter);
 					}
+					self.graph.pending_commands.drain_into(command_buffer_recording);
 					if let Some(fields_command) = fields_command {
 						fields_command(command_buffer_recording);
 					}

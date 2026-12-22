@@ -136,15 +136,14 @@ impl LutPass {
 			settings.strength
 		);
 
-		let queue = render_pass_builder.queue();
-		let context = render_pass_builder.context();
+		let (context, pending) = render_pass_builder.context_and_pending();
 
 		// A linear, clamped sampler reads the LUT.
 		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
 		let pixels = lut_rgba16f_texels(&lut_metadata, &bytes);
 		let lut_image = create_lookup_texture(
 			context,
-			queue,
+			pending,
 			ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Image)
 				.name("LUT Texture")
 				.extent(Extent::cube(lut_metadata.size, lut_metadata.size, lut_metadata.size)),

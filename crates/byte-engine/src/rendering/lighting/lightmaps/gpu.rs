@@ -1132,7 +1132,9 @@ impl Bake {
 		let environment_sampler = render.build_sampler(material_sampler().max_lod((IBL_SPECULAR_LEVEL_COUNT - 1) as f32));
 		if loaded.environment.is_none() {
 			// Paths that leave a scene without an environment bring back no light.
-			let fallback = create_fallback_environment(render, queue, environment_sampler);
+			let mut pending = crate::rendering::render_pass::PendingCommands::default();
+			let fallback = create_fallback_environment(render, &mut pending, environment_sampler);
+			pending.flush(render, queue);
 			render.write(&[bake_binder.sampled("lightmap_environment_specular", fallback.specular_image, environment_sampler)]);
 		}
 

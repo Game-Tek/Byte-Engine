@@ -7,6 +7,8 @@
 use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::command_buffer::CommandBufferRecording as _;
 
+use crate::rendering::render_pass::PendingCommands;
+
 /// The side of each square, tiling slice of [`BLUE_NOISE`], in texels.
 pub(crate) const BLUE_NOISE_SIDE: u32 = 64;
 /// The slices of [`BLUE_NOISE`], one per frame of its cycle.
@@ -38,14 +40,14 @@ pub(crate) fn blue_noise_slice(sink: &crate::rendering::Sink, frame_index: u64) 
 	}
 }
 
-/// Creates an immutable image from `builder` and fills its base level with `pixels`.
+/// Creates an immutable image from `builder`, stages `pixels`, and queues its copy onto `pending` so it executes
+/// before the next frame's passes read the image.
 ///
 /// `pixels` holds every depth slice of every array layer, one after another, each in rows of the image's width without
-/// padding. They reach the image through a staging buffer and a copy recorded on `queue`, and the call returns once the
-/// GPU wrote them.
+/// padding.
 pub(crate) fn create_lookup_texture(
 	context: &mut ghi::implementation::Context,
-	queue: ghi::QueueHandle,
+	pending: &mut PendingCommands,
 	builder: ghi::resources::image::Builder,
 	pixels: &[u8],
 ) -> ghi::ImageHandle {
@@ -73,8 +75,9 @@ pub(crate) fn create_lookup_texture(
 	#[allow(unsafe_code)]
 	let staging_bytes = unsafe { context.map_unsynchronized(staging) }.into_bytes();
 	layout.write_rows(staging_bytes, pixels, layout.compact_bytes_per_row);
-	context.record(queue, Some("Upload Lookup Texture"), |recording| {
-		recording.copy_buffer_to_images(&[layout.copy(staging.into(), 0, image.into(), 0)]);
+	let copy = layout.copy(staging.into(), 0, image.into(), 0);
+	pending.record(move |recording| {
+		recording.copy_buffer_to_images(&[copy]);
 	});
 	image
 }
@@ -83,11 +86,11 @@ pub(crate) fn create_lookup_texture(
 /// through `64 s + 63`.
 pub(crate) fn create_blue_noise_texture(
 	context: &mut ghi::implementation::Context,
-	queue: ghi::QueueHandle,
+	pending: &mut PendingCommands,
 ) -> ghi::ImageHandle {
 	create_lookup_texture(
 		context,
-		queue,
+		pending,
 		ghi::resources::image::Builder::new(ghi::Formats::RG8UNORM, ghi::Uses::Image)
 			.name("Blue Noise")
 			.extent(utils::Extent::rectangle(BLUE_NOISE_SIDE, BLUE_NOISE_SIDE * BLUE_NOISE_SLICES)),

@@ -96,10 +96,8 @@ impl GraphicsApplication {
 
 		self.run_on_loading_thread(visibility_loader_lanes.into_iter().map(|lane| lane.run()));
 
-		let graphics_queue = self.renderer.graphics_queue();
 		let visibility_pipeline_manager = VisibilityPipelineManager::new(
 			self.renderer.context_mut(),
-			graphics_queue,
 			&scope,
 			geometry,
 			visibility_loader,

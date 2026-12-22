@@ -4,7 +4,7 @@
 use super::*;
 
 impl PipelineManager for VisibilityPipelineManager {
-	fn try_build(&mut self, context: &mut ghi::implementation::Context) -> bool {
+	fn try_build(&mut self, context: &mut ghi::implementation::Context, pending: &mut PendingCommands) -> bool {
 		if self.world.is_some() {
 			return true;
 		}
@@ -24,7 +24,7 @@ impl PipelineManager for VisibilityPipelineManager {
 			layouts.insert(layer, layout);
 		}
 		if let Some(build) = self.build.take() {
-			let mut world = build(context, layouts);
+			let mut world = build(context, pending, layouts);
 			for pending in self.pending_sinks.drain(..) {
 				world.finish_sink(context, pending);
 			}

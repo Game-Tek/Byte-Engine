@@ -753,13 +753,12 @@ impl PipelineManager for ParticleManager {
 			)
 		});
 		if self.shared.is_none() {
-			let queue = render_pass_builder.queue();
-			let context = render_pass_builder.context();
+			let (context, pending) = render_pass_builder.context_and_pending();
 			// Opaque black faces stand in for the environment until the scene background generates one.
 			const FACE: [u8; 4] = [0, 0, 0, u8::MAX];
 			let no_environment = crate::rendering::shaders::lookup_textures::create_lookup_texture(
 				context,
-				queue,
+				pending,
 				ghi::resources::image::Builder::new(ghi::Formats::RGBA8UNORM, ghi::Uses::Image)
 					.name("Particle Environment Fallback")
 					.extent(Extent::square(1))

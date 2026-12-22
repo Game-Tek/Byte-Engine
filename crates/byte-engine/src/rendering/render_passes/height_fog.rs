@@ -76,15 +76,14 @@ impl ExponentialHeightFogRenderPass {
 			.try_read_from(FOG_LIGHT_TARGET)
 			.map(ghi::BaseImageHandle::from);
 
-		let queue = render_pass_builder.queue();
 		let parameters = render_pass_builder.create_parameters("Exponential Height Fog Parameters");
-		let context = render_pass_builder.context();
+		let (context, pending) = render_pass_builder.context_and_pending();
 		// The shader fetches texels by coordinate, so the sampler only completes the texture bindings.
 		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
 		let fog_light = fog_light.unwrap_or_else(|| {
 			crate::rendering::shaders::lookup_textures::create_lookup_texture(
 				context,
-				queue,
+				pending,
 				ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Image)
 					.name("No Fog Light")
 					.extent(Extent::square(1)),

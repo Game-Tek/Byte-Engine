@@ -19,6 +19,34 @@ use crate::rendering::{
 
 pub trait RenderPassFunction = Fn(&mut ghi::implementation::CommandBufferRecording);
 
+/// One-shot GPU commands queued during pass or scene-pipeline setup and guaranteed to record at the start of the
+/// next frame's command buffer before any scene pipeline or render pass runs.
+#[derive(Default)]
+pub struct PendingCommands {
+	commands: Vec<Box<dyn FnOnce(&mut ghi::implementation::CommandBufferRecording)>>,
+}
+
+impl PendingCommands {
+	/// Queues `command` to record on the next frame's command buffer before any scene or render pass.
+	pub fn record(&mut self, command: impl FnOnce(&mut ghi::implementation::CommandBufferRecording) + 'static) {
+		self.commands.push(Box::new(command));
+	}
+
+	/// Drains and records all queued commands onto `recording` in submission order.
+	pub(crate) fn drain_into(&mut self, recording: &mut ghi::implementation::CommandBufferRecording) {
+		for command in self.commands.drain(..) {
+			command(recording);
+		}
+	}
+
+	/// Submits and waits on all queued commands immediately; for offline tools without a frame loop.
+	pub(crate) fn flush(&mut self, context: &mut ghi::implementation::Context, queue: ghi::QueueHandle) {
+		if !self.commands.is_empty() {
+			context.record(queue, Some("Pending Commands"), |recording| self.drain_into(recording));
+		}
+	}
+}
+
 /// Returns the name and format a render target registers under, which its image builder carries.
 fn target_identity<'a>(builder: &ghi::resources::image::Builder<'a>) -> (&'a str, ghi::Formats, ghi::Uses) {
 	let name = builder.get_name().expect(
@@ -650,8 +678,8 @@ pub(crate) enum MainPlace {
 /// Declares a [`RenderPass`]'s targets and dependencies via [`Self::create_render_target`], [`Self::render_to`], [`Self::read_from`], and [`Self::create_main_render_target`].
 pub struct RenderPassBuilder<'a> {
 	context: &'a mut ghi::implementation::Context,
-	/// The queue the renderer records frames on, where a pass uploads its lookup textures.
-	queue: ghi::QueueHandle,
+	/// One-shot setup commands guaranteed to record before the next frame's passes run.
+	pending_commands: &'a mut PendingCommands,
 	sink_id: usize,
 	/// Where the sink's graph ends: the window's swapchain or the render image, which the terminal pass writes.
 	final_target: MainRenderTarget,
@@ -681,7 +709,7 @@ impl<'a> RenderPassBuilder<'a> {
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn new(
 		context: &'a mut ghi::implementation::Context,
-		queue: ghi::QueueHandle,
+		pending_commands: &'a mut PendingCommands,
 		images: &'a mut RenderTargets,
 		sink_id: usize,
 		final_target: MainRenderTarget,
@@ -692,7 +720,7 @@ impl<'a> RenderPassBuilder<'a> {
 	) -> Self {
 		RenderPassBuilder {
 			context,
-			queue,
+			pending_commands,
 			sink_id,
 			final_target,
 			node,
@@ -1041,9 +1069,14 @@ impl<'a> RenderPassBuilder<'a> {
 		}
 	}
 
-	/// Graphics queue for recording one-time setup uploads (e.g. lookup textures).
-	pub fn queue(&self) -> ghi::QueueHandle {
-		self.queue
+	/// Queues a one-shot GPU command guaranteed to record before the next frame's passes run.
+	pub fn record_once(&mut self, command: impl FnOnce(&mut ghi::implementation::CommandBufferRecording) + 'static) {
+		self.pending_commands.record(command);
+	}
+
+	/// Borrows the graphics context and the pending one-shot command queue together.
+	pub fn context_and_pending(&mut self) -> (&mut ghi::implementation::Context, &mut PendingCommands) {
+		(self.context, self.pending_commands)
 	}
 
 	pub fn context(&mut self) -> &'_ mut ghi::implementation::Context {

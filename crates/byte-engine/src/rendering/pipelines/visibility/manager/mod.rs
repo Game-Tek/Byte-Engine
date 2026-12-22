@@ -96,7 +96,7 @@ use crate::rendering::fields::{FieldKind, Fields};
 use crate::rendering::lighting::csm::{self, CascadeFitting, CascadeSplits};
 use crate::rendering::lighting::lights::{ConeLight, DirectionalLight, Lights, LocalEmission, PointLight};
 use crate::rendering::pipelines::pipeline_manager::PipelineManager;
-use crate::rendering::render_pass::{RenderPassBuilder, RenderPassReturn, allocate_render_command};
+use crate::rendering::render_pass::{PendingCommands, RenderPassBuilder, RenderPassReturn, allocate_render_command};
 use crate::rendering::scene::renderable::mesh::MeshKey;
 use crate::rendering::shaders::lookup_textures::{blue_noise_slice, create_blue_noise_texture, create_lookup_texture};
 use crate::rendering::shaders::set_layout::SetLayouts;
@@ -607,14 +607,14 @@ impl ResidentEnvironment {
 /// Creates the opaque black environment sampled while no HDR environment is configured or its upload is pending.
 pub(crate) fn create_fallback_environment(
 	context: &mut ghi::implementation::Context,
-	queue: ghi::QueueHandle,
+	pending: &mut PendingCommands,
 	sampler: ghi::SamplerHandle,
 ) -> ResidentEnvironment {
 	// Opaque alpha keeps evaluation on this black map instead of the transparent-texel analytical fallback.
 	const FACE: [u8; 4] = [0, 0, 0, u8::MAX];
 	let image = create_lookup_texture(
 		context,
-		queue,
+		pending,
 		ghi::resources::image::Builder::new(ghi::Formats::RGBA8UNORM, ghi::Uses::Image)
 			.name("Visibility Environment Fallback")
 			.extent(Extent::square(1))
@@ -919,7 +919,7 @@ pub struct VisibilityPipelineManager {
 	/// `(layer_path, pipeline_ref)` pairs whose published layouts build [`Self::world`].
 	layout_pipelines: Vec<(&'static str, crate::rendering::PipelineRef)>,
 	/// Builds [`Self::world`] from what [`Self::new`] started. Taken by [`PipelineManager::try_build`].
-	build: Option<Box<dyn FnOnce(&mut ghi::implementation::Context, SetLayouts) -> VisibilityWorld>>,
+	build: Option<Box<dyn FnOnce(&mut ghi::implementation::Context, &mut PendingCommands, SetLayouts) -> VisibilityWorld>>,
 	/// Sinks created before [`Self::world`] was built; promoted in [`PipelineManager::try_build`].
 	pending_sinks: Vec<PendingSink>,
 	world: Option<VisibilityWorld>,
@@ -1093,7 +1093,6 @@ impl VisibilityPipelineManager {
 	/// scene needs. The scene's buffers and sets follow in [`PipelineManager::try_build`].
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
-		queue: ghi::QueueHandle,
 		world: &MessageScope,
 		geometry: GeometryHandles,
 		mut loader: VisibilityLoaderClient,
@@ -1139,10 +1138,10 @@ impl VisibilityPipelineManager {
 				.map(|(layer, pipeline)| (layer, pipeline_manager.request_pipeline(pipeline)))
 				.collect();
 		let manager_pipeline_client = pipeline_manager.clone();
-		let build = move |context: &mut ghi::implementation::Context, layouts: SetLayouts| {
-			let environment = create_fallback_environment(context, queue, loader.environment_sampler);
-			let blue_noise = create_blue_noise_texture(context, queue);
-			let cortao_tables = settings.features().cortao.then(|| CortaoTables::new(context, queue));
+		let build = move |context: &mut ghi::implementation::Context, pending: &mut PendingCommands, layouts: SetLayouts| {
+			let environment = create_fallback_environment(context, pending, loader.environment_sampler);
+			let blue_noise = create_blue_noise_texture(context, pending);
+			let cortao_tables = settings.features().cortao.then(|| CortaoTables::new(context, pending));
 			let skinning_pass = SkinningPass::new(context, &layouts, &pipeline_manager, &geometry);
 			let displacement_pass = DisplacementPass::new(context);
 			// The CPU writes each table into each frame's copy; the ones it copies whole are transfer destinations too.

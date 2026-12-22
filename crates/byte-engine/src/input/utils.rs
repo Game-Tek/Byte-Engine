@@ -50,9 +50,9 @@ fn register_mouse_triggers<A: Allocator + Clone>(registry: &mut InputCollector<A
 /// # Triggers
 ///
 /// The class exposes a Boolean trigger for every key in [`KEYBOARD_KEYS`]: letters (`A`), digits (`Num0`), numpad
-/// keys (`NumPad0`, `NumPadAdd`), modifiers (`LeftShift`, `RightControl`, `LeftAlt`, and `LeftShortcut`, the key the
-/// platform's shortcuts start with: Command on macOS, Control elsewhere), modifiers without a side
-/// (`Shift`, `Shortcut`), which are down while either key is, arrows (`Up`), function keys
+/// keys (`NumPad0`, `NumPadAdd`), modifiers (`LeftShift`, `RightControl`), modifiers without a side, which are down while
+/// either key is (`Shift`, and `Shortcut`, the key the platform's shortcuts start with: Command on macOS, Control
+/// elsewhere), arrows (`Up`), function keys
 /// (`F1`), and named keys such as `Space`, `Escape`, and `Backspace`. Bind them as `Keyboard.<name>`. The
 /// `Character` trigger emits typed text as a `char`, one impulse per character.
 pub fn register_keyboard_device_class<A: Allocator + Clone>(registry: &mut InputCollector<A>) -> DeviceClassHandle {
@@ -168,8 +168,6 @@ define_keyboard_keys! {
 	AltRight => "RightAlt",
 	MetaLeft => "LeftMeta",
 	MetaRight => "RightMeta",
-	ShortcutLeft => "LeftShortcut",
-	ShortcutRight => "RightShortcut",
 	Menu => "Menu",
 	Space => "Space",
 	Period => "Period",
@@ -202,20 +200,27 @@ define_keyboard_keys! {
 	PrintScreen => "PrintScreen",
 }
 
+/// The keys that start the platform's shortcuts. Linux and Windows leave Super and the Windows key to the desktop.
+const SHORTCUT_KEYS: [&str; 2] = if cfg!(target_os = "macos") {
+	["Keyboard.LeftMeta", "Keyboard.RightMeta"]
+} else {
+	["Keyboard.LeftControl", "Keyboard.RightControl"]
+};
+
 /// Every modifier the keyboard device class also exposes without its side, and the triggers of the two keys that hold it.
 const EITHER_SIDE: [(&str, [&str; 2]); 5] = [
 	("Keyboard.Shift", ["Keyboard.LeftShift", "Keyboard.RightShift"]),
 	("Keyboard.Control", ["Keyboard.LeftControl", "Keyboard.RightControl"]),
 	("Keyboard.Alt", ["Keyboard.LeftAlt", "Keyboard.RightAlt"]),
 	("Keyboard.Meta", ["Keyboard.LeftMeta", "Keyboard.RightMeta"]),
-	("Keyboard.Shortcut", ["Keyboard.LeftShortcut", "Keyboard.RightShortcut"]),
+	("Keyboard.Shortcut", SHORTCUT_KEYS),
 ];
 
-/// Returns the sideless trigger that `trigger` also drives, and the trigger of the key on the other side, which keeps
-/// it down, or `None` when `trigger` isn't a modifier with two sides.
+/// Returns every sideless trigger that `trigger` also drives, each with the trigger of the key on the other side, which
+/// keeps it down. Keys that aren't modifiers with two sides drive none.
 #[cfg(feature = "headed")]
-pub(crate) fn either_side(trigger: &str) -> Option<(&'static str, &'static str)> {
-	EITHER_SIDE.iter().find_map(|&(name, [left, right])| match trigger {
+pub(crate) fn either_side(trigger: &str) -> impl Iterator<Item = (&'static str, &'static str)> {
+	EITHER_SIDE.iter().filter_map(move |&(name, [left, right])| match trigger {
 		side if side == left => Some((name, right)),
 		side if side == right => Some((name, left)),
 		_ => None,

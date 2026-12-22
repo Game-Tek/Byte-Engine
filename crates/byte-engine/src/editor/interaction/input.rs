@@ -16,7 +16,8 @@ use crate::application::graphics::GraphicsApplication;
 use crate::configuration::constants::{forward, right, up};
 use crate::editor::interaction::bindings::Key;
 use crate::input::{
-	ActionBindingDescription, ActionHandle, Axis3, Capture, InputSink, Repeat, ResolvedAction, TickPolicy, Types,
+	ActionBindingDescription, ActionHandle, Axis3, Capture, InputCollector, InputSink, Repeat, ResolvedAction, TickPolicy,
+	Types,
 };
 
 /// The `Actions` struct names the editor's actions, so [`crate::editor::Editor::frame`] can tell the resolved ones apart.
@@ -63,32 +64,57 @@ pub(crate) fn install(app: &mut GraphicsApplication) -> (Actions, Rc<RefCell<Lay
 	let channel = app.messages().channel();
 	let (collector, _) = app.actions_mut();
 	let mut sink = InputSink::new(collector.add_sink(), channel);
-	let push = |key: &'static str, direction: crate::math::UnitVector| {
-		ActionBindingDescription::new(key).mapped(Axis3::from(direction).into())
-	};
+	let actions = declare(&mut sink, collector);
+
+	let layer = Rc::new(RefCell::new(Layer::default()));
+	let shared = Rc::clone(&layer);
+	app.add_input_layer(move |collector| {
+		let mut layer = shared.borrow_mut();
+		let Layer { open, resolved } = &mut *layer;
+		sink.pull(collector, |action| {
+			resolved.push(*action);
+			Capture::when(*open)
+		});
+		// While open, the game sees nothing, not even keys the editor has no action for.
+		if *open {
+			sink.capture_pending(collector);
+		}
+	});
+	(actions, layer)
+}
+
+/// The keys that fly the editor's camera, and the way each pushes it.
+const FLY_KEYS: [(&str, fn() -> Axis3); 6] = [
+	("Keyboard.W", || forward().into()),
+	("Keyboard.S", || (-forward()).into()),
+	("Keyboard.A", || (-right()).into()),
+	("Keyboard.D", || right().into()),
+	("Keyboard.Space", || up().into()),
+	("Keyboard.LeftShift", || (-up()).into()),
+];
+
+/// Creates the editor's actions on `sink`.
+fn declare(sink: &mut InputSink, collector: &InputCollector) -> Actions {
 	let fly = sink.create_action(
 		collector,
 		"EditorFly",
 		Types::Vector3,
-		&[
-			push("Keyboard.W", forward()),
-			push("Keyboard.S", -forward()),
-			push("Keyboard.A", -right()),
-			push("Keyboard.D", right()),
-			push("Keyboard.Space", up()),
-			push("Keyboard.LeftShift", -up()),
-		],
+		&FLY_KEYS.map(|(key, push)| ActionBindingDescription::new(key).mapped(push().into())),
 		TickPolicy::WhileActive,
+	);
+	// A fly key pressed during a shortcut goes to this action instead, which nothing reads, so it doesn't fly the camera
+	// when the shortcut key is let go first.
+	sink.create_action(
+		collector,
+		"EditorShortcutKeys",
+		Types::Boolean,
+		&FLY_KEYS.map(|(key, _)| ActionBindingDescription::new(key).with("Keyboard.Shortcut")),
+		TickPolicy::OnChange,
 	);
 	// One action for each key the bindings listen for, named after the key.
 	let keys = Key::LISTENED
 		.iter()
 		.map(|&key| {
-			let inputs: Vec<_> = key
-				.inputs()
-				.iter()
-				.map(|&input| ActionBindingDescription::new(input))
-				.collect();
 			let name = format!("Editor{key:?}");
 			// Up and Down step through lists, so they repeat while held; a repeat runs only the bindings that repeat.
 			let policy = if matches!(key, Key::Up | Key::Down) {
@@ -96,7 +122,10 @@ pub(crate) fn install(app: &mut GraphicsApplication) -> (Actions, Rc<RefCell<Lay
 			} else {
 				TickPolicy::OnChange
 			};
-			(sink.create_action(collector, name, Types::Boolean, &inputs, policy), key)
+			(
+				sink.create_action(collector, name, Types::Boolean, key.binding().as_slice(), policy),
+				key,
+			)
 		})
 		.collect();
 	// Backspace deletes again on each key repeat while held.
@@ -110,7 +139,7 @@ pub(crate) fn install(app: &mut GraphicsApplication) -> (Actions, Rc<RefCell<Lay
 	let mut action = |name: &'static str, bindings: &[ActionBindingDescription], kind: Types| {
 		sink.create_action(collector, name, kind, bindings, TickPolicy::OnChange)
 	};
-	let actions = Actions {
+	Actions {
 		pointer: action(
 			"EditorPointer",
 			&[ActionBindingDescription::new("Pointer.Position")],
@@ -144,21 +173,67 @@ pub(crate) fn install(app: &mut GraphicsApplication) -> (Actions, Rc<RefCell<Lay
 			&[ActionBindingDescription::new("Pointer.Position").dragged_by("Pointer.RightButton")],
 			Types::Vector2,
 		),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::core::standalone;
+	use crate::input::{
+		SeatHandle, TriggerReference, Value, utils::register_keyboard_device_class, utils::register_pointer_device_class,
 	};
 
-	let layer = Rc::new(RefCell::new(Layer::default()));
-	let shared = Rc::clone(&layer);
-	app.add_input_layer(move |collector| {
-		let mut layer = shared.borrow_mut();
-		let Layer { open, resolved } = &mut *layer;
-		sink.pull(collector, |action| {
-			resolved.push(*action);
-			Capture::when(*open)
-		});
-		// While open, the game sees nothing, not even keys the editor has no action for.
-		if *open {
-			sink.capture_pending(collector);
+	/// Plays keys through the editor's actions, one per tick, and returns the shortcut keys pressed, and whether the camera
+	/// was ever pushed.
+	fn play(keys: &[(&'static str, bool)]) -> (Vec<Key>, bool) {
+		let mut collector = InputCollector::new();
+		register_pointer_device_class(&mut collector);
+		let class = register_keyboard_device_class(&mut collector);
+		let keyboard = collector.create_device(&class);
+		let mut sink = InputSink::new(collector.add_sink(), standalone::channel());
+		let actions = declare(&mut sink, &collector);
+		let (mut pressed, mut flew) = (Vec::new(), false);
+		for &(key, down) in keys {
+			collector.record(
+				SeatHandle::stub(),
+				keyboard,
+				TriggerReference::Name(key),
+				Value::Bool(down),
+				None,
+			);
+			sink.pull(&mut collector, |action| {
+				if action.value == Value::Bool(true) {
+					pressed.extend(actions.key(action.action).filter(|key| !key.modifier()));
+				}
+				flew |= action.action == actions.fly && !action.value.is_default();
+				Capture::Captured
+			});
 		}
-	});
-	(actions, layer)
+		(pressed, flew)
+	}
+
+	#[test]
+	fn a_key_pressed_with_the_shortcut_key_never_flies_the_camera() {
+		for (key, _) in FLY_KEYS {
+			let (_, flew) = play(&[
+				("Keyboard.Shortcut", true),
+				(key, true),
+				("Keyboard.Shortcut", false),
+				(key, false),
+			]);
+			assert!(!flew, "{key}");
+		}
+	}
+
+	#[test]
+	fn a_shortcuts_letter_presses_its_key_with_the_shortcut_key_and_flies_without_it() {
+		let shortcut = play(&[
+			("Keyboard.Shortcut", true),
+			("Keyboard.S", true),
+			("Keyboard.Shortcut", false),
+		]);
+		assert_eq!(shortcut, (vec![Key::S], false));
+		assert_eq!(play(&[("Keyboard.S", true)]), (vec![], true));
+	}
 }

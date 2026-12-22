@@ -41,15 +41,6 @@ on Windows, and Super on Linux. The system may take some combinations with
 them, such as Command and the space bar on macOS, before the application sees
 them.
 
-`Keyboard.LeftShortcut` and `Keyboard.RightShortcut` are the keys that start
-the platform's shortcuts: Command on macOS, and Control on Linux and Windows.
-They aren't keys of their own. Each press, repeat, and release of that physical
-key also reports as the matching shortcut input, right after it, so the press
-reaches both `Keyboard.LeftControl` and `Keyboard.LeftShortcut` on Linux. Bind
-shortcuts to them, so users on each platform press the key they use in other
-applications. Show them by the platform's name, Cmd on macOS and Ctrl
-elsewhere.
-
 Some modifiers also report without their side, so a binding doesn't need one
 for each. Each of these inputs is `true` while either of its keys is down, and
 reports right after the key that changes it.
@@ -60,7 +51,11 @@ reports right after the key that changes it.
 | `Keyboard.Control` | `Keyboard.LeftControl`, `Keyboard.RightControl` |
 | `Keyboard.Alt` | `Keyboard.LeftAlt`, `Keyboard.RightAlt` |
 | `Keyboard.Meta` | `Keyboard.LeftMeta`, `Keyboard.RightMeta` |
-| `Keyboard.Shortcut` | `Keyboard.LeftShortcut`, `Keyboard.RightShortcut` |
+| `Keyboard.Shortcut` | The keys that start the platform's shortcuts: those of `Keyboard.Meta` on macOS, and those of `Keyboard.Control` on Linux and Windows |
+
+Bind shortcuts to `Keyboard.Shortcut`, so users on each platform press the key
+they use in other applications. Show it by the platform's name, Cmd on macOS and
+Ctrl elsewhere.
 
 A keyboard key names a physical position, not the character printed on it: the
 key right of Caps Lock is `Keyboard.A` on every layout, including those whose

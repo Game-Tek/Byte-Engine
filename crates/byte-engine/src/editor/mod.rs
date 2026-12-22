@@ -264,9 +264,6 @@ pub(crate) struct EditorState {
 	fov: Option<math::Degrees>,
 	/// The push the fly keys held this frame: right, up, and forward.
 	thrust: [f32; 3],
-	/// Whether a fly key held now was part of a shortcut, such as the S of Cmd+S, so it doesn't fly the camera when Cmd is
-	/// let go first. It lasts until the fly keys are let go.
-	thrust_spent: bool,
 	/// How far the right-button drag moved this frame, in normalized window coordinates, which turns the camera.
 	turned: [f32; 2],
 	/// Where the right-button drag last was, while it turns the camera.
@@ -392,7 +389,6 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static 
 			speed: 1.0,
 			fov: None,
 			thrust: [0.0; 3],
-			thrust_spent: false,
 			turned: [0.0; 2],
 			look: None,
 			flown: None,
@@ -774,11 +770,8 @@ impl EditorState {
 		match action.value {
 			// The keys and the right-button drag fly the editor's camera while nothing over the scene takes them.
 			Value::Vector3(push) if handle == self.actions.fly => {
-				let thrust = [push.x, push.y, push.z];
-				let shortcut = self.held.contains(interaction::bindings::Key::Cmd);
-				self.thrust_spent = thrust != [0.0; 3] && (self.thrust_spent || shortcut);
-				if scene && !self.thrust_spent && self.flies(engine) {
-					self.thrust = thrust;
+				if scene && self.flies(engine) {
+					self.thrust = [push.x, push.y, push.z];
 				}
 			}
 			Value::Vector2(v) if handle == self.actions.look => {

@@ -121,8 +121,8 @@ correction_tone: fn(lightness: f32, contrast: f32, shadows: f32, highlights: f32
 	return CORRECTION_BLACK + range * curved;
 }
 
-// Corrects one pixel's scene-linear color and keeps its alpha.
-pixel: fn(color: vec4f, coordinate: vec2u, extent: vec2u, correction: ColorCorrection) -> vec4f {
+// Corrects one pixel's scene-linear color and leaves RGB encoded in ACEScct.
+correct_to_acescct: fn(color: vec4f, correction: ColorCorrection) -> vec4f {
 	let source_rgb: vec3f = vec3f(color.x, color.y, color.z);
 
 	let working: vec3f = correction_transform(correction.correction_parameters.to_working_x, correction.correction_parameters.to_working_y, correction.correction_parameters.to_working_z, source_rgb);
@@ -190,7 +190,24 @@ pixel: fn(color: vec4f, coordinate: vec2u, extent: vec2u, correction: ColorCorre
 		false => {}
 	}
 
-	let linear: vec3f = correction_transform(correction.correction_parameters.from_working_x, correction.correction_parameters.from_working_y, correction.correction_parameters.from_working_z, acescct_to_acescg(saturated));
+	return vec4f(saturated.x, saturated.y, saturated.z, color.w);
+}
+
+// Corrects one pixel's scene-linear color and leaves RGB encoded in ACEScct so a following ACEScct grading step can
+// consume it directly without converting back through ACEScg and linear sRGB.
+pixel_to_acescct: fn(color: vec4f, coordinate: vec2u, extent: vec2u, correction: ColorCorrection) -> vec4f {
+	return correct_to_acescct(color, correction);
+}
+
+// Corrects one pixel's scene-linear color and keeps its alpha.
+pixel: fn(color: vec4f, coordinate: vec2u, extent: vec2u, correction: ColorCorrection) -> vec4f {
+	let encoded: vec4f = correct_to_acescct(color, correction);
+	let linear: vec3f = correction_transform(
+		correction.correction_parameters.from_working_x,
+		correction.correction_parameters.from_working_y,
+		correction.correction_parameters.from_working_z,
+		acescct_to_acescg(vec3f(encoded.x, encoded.y, encoded.z))
+	);
 	let result_rgb: vec3f = max(linear, vec3f(0.0, 0.0, 0.0));
-	return vec4f(result_rgb.x, result_rgb.y, result_rgb.z, color.w);
+	return vec4f(result_rgb.x, result_rgb.y, result_rgb.z, encoded.w);
 }

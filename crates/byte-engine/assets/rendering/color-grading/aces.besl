@@ -17,12 +17,22 @@ aces_fitted_sdr: fn(color: vec3f) -> vec3f {
 	return clamp(color, vec3f(0.0, 0.0, 0.0), vec3f(1.0, 1.0, 1.0));
 }
 
+// Apply the creative look directly to an ACEScct input, then render to the SDR sRGB display.
+aces_from_acescct: fn(grading_color: vec3f, alpha: f32, lut: Lut) -> vec4f {
+	// The LUT operates entirely in ACEScct.
+	let looked_acescg: vec3f = acescct_to_acescg(apply_lut(lut, grading_color));
+	let result_color: vec3f = linear_srgb_to_srgb(aces_fitted_sdr(looked_acescg));
+	return vec4f(result_color.x, result_color.y, result_color.z, alpha);
+}
+
+// Entry point for a fused chain whose preceding step already encoded RGB in ACEScct.
+pixel_from_acescct: fn(color: vec4f, coordinate: vec2u, extent: vec2u, lut: Lut) -> vec4f {
+	return aces_from_acescct(vec3f(color.x, color.y, color.z), color.w, lut);
+}
+
 // Convert to ACEScct, apply the creative look, then render the result to the SDR sRGB display.
 pixel: fn(color: vec4f, coordinate: vec2u, extent: vec2u, lut: Lut) -> vec4f {
 	let source_rgb: vec3f = vec3f(color.x, color.y, color.z);
 	let grading_color: vec3f = acescct(linear_srgb_to_acescg(source_rgb));
-	// The LUT operates entirely in ACEScct.
-	let looked_acescg: vec3f = acescct_to_acescg(apply_lut(lut, grading_color));
-	let result_color: vec3f = linear_srgb_to_srgb(aces_fitted_sdr(looked_acescg));
-	return vec4f(result_color.x, result_color.y, result_color.z, color.w);
+	return aces_from_acescct(grading_color, color.w, lut);
 }

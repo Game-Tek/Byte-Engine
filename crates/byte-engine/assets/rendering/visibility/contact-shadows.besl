@@ -331,6 +331,10 @@ halo_tile_index: fn (halo: u32) -> u32 {
 	return (2 + right / 2) * CONTACT_SHADOW_TILE_WIDTH + 10 + (right & 1);
 }
 
+// Beyond 20 m, a 0.1 m contact-shadow ray spans less than ~2 pixels at 4K, so skipping the march avoids halo loads
+// and ray steps on distant surfaces while preserving their shadow-map visibility.
+CONTACT_SHADOW_MIN_INVERSE_DEPTH: const f32 = 0.05;
+
 main: fn (input: StageInput, contact_shadows: ContactShadows) -> void {
 	let pixel: vec2u = input.thread_id;
 	let extent: vec2u = image_size(contact_shadows.contact_shadow_output);
@@ -358,7 +362,8 @@ main: fn (input: StageInput, contact_shadows: ContactShadows) -> void {
 			when center_inverse_z != 0.0 {
 				true => {
 					suns = fetch(contact_shadows.sun_visibility_input, pixel);
-					needs_trace = max(max(suns.x, suns.y), max(suns.z, suns.w)) > 0.0;
+					needs_trace = center_inverse_z > CONTACT_SHADOW_MIN_INVERSE_DEPTH
+						&& max(max(suns.x, suns.y), max(suns.z, suns.w)) > 0.0;
 				}
 				false => {}
 			}
@@ -375,7 +380,8 @@ main: fn (input: StageInput, contact_shadows: ContactShadows) -> void {
 	}
 	workgroup_barrier();
 
-	// Tiles that are 100% sky or 100% shadow-map umbra skip all 80 halo depth fetches and the ray march.
+	// Tiles that are 100% sky, shadow-map umbra, or beyond the contact-shadow range skip all 80 halo depth fetches and
+	// the ray march, preserving the incoming shadow-map visibility for distant lit pixels.
 	when atomic_load(tile_has_lit) == 0 {
 		true => {
 			when !in_bounds {
@@ -389,7 +395,7 @@ main: fn (input: StageInput, contact_shadows: ContactShadows) -> void {
 					write(contact_shadows.contact_shadow_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
 				}
 				false => {
-					write(contact_shadows.contact_shadow_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+					write(contact_shadows.contact_shadow_output, pixel, suns);
 				}
 			}
 			return;
@@ -422,7 +428,7 @@ main: fn (input: StageInput, contact_shadows: ContactShadows) -> void {
 	}
 	when !needs_trace {
 		true => {
-			write(contact_shadows.contact_shadow_output, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+			write(contact_shadows.contact_shadow_output, pixel, suns);
 			return;
 		}
 		false => {}

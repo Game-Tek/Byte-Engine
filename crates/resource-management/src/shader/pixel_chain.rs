@@ -32,6 +32,30 @@ const ENTRY_NAMES: [&str; MAX_STEPS] = [
 	"step_7_pixel",
 ];
 
+/// Renamed `pixel_to_acescct` entry points for adjacent steps that hand off directly in ACEScct.
+const TO_ACESCCT_NAMES: [&str; MAX_STEPS] = [
+	"step_0_pixel_to_acescct",
+	"step_1_pixel_to_acescct",
+	"step_2_pixel_to_acescct",
+	"step_3_pixel_to_acescct",
+	"step_4_pixel_to_acescct",
+	"step_5_pixel_to_acescct",
+	"step_6_pixel_to_acescct",
+	"step_7_pixel_to_acescct",
+];
+
+/// Renamed `pixel_from_acescct` entry points for adjacent steps that accept ACEScct directly.
+const FROM_ACESCCT_NAMES: [&str; MAX_STEPS] = [
+	"step_0_pixel_from_acescct",
+	"step_1_pixel_from_acescct",
+	"step_2_pixel_from_acescct",
+	"step_3_pixel_from_acescct",
+	"step_4_pixel_from_acescct",
+	"step_5_pixel_from_acescct",
+	"step_6_pixel_from_acescct",
+	"step_7_pixel_from_acescct",
+];
+
 /// The `ChainFile` enum names where a file a chain's module loader asks for lives.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ChainFile<'q> {
@@ -121,6 +145,22 @@ struct StepInfo {
 	/// Whether the step declares `workgroup` storage and therefore requires every lane of a partial edge tile to enter
 	/// it uniformly for workgroup barriers.
 	uses_workgroup: bool,
+	/// Whether the step declares `pixel_to_acescct` so the next step can consume ACEScct directly without a round-trip.
+	has_to_acescct: bool,
+	/// Whether the step declares `pixel_from_acescct` so it can consume ACEScct directly from the previous step.
+	has_from_acescct: bool,
+}
+
+/// Formats one step call expression, guarding it with `in_bounds` when another step in the chain uses workgroup
+/// storage and this step does not.
+fn step_call(index: usize, step: &StepInfo, entry: &str, has_workgroup: bool) -> String {
+	let layer = step.layer.as_ref().map_or(String::new(), |_| format!(", layer_{index}"));
+	let call = format!("color = step_{index}::{entry}(color, coordinate, extent{layer});");
+	if has_workgroup && !step.uses_workgroup {
+		format!("when in_bounds {{ true => {{ {call} }} false => {{}} }}")
+	} else {
+		call
+	}
 }
 
 /// Writes the wrapper's source for `steps`, in order.
@@ -151,17 +191,32 @@ fn wrapper_source(steps: &[StepInfo]) -> String {
 			"\twhen coordinate.x >= extent.x || coordinate.y >= extent.y {\n\t\ttrue => {\n\t\t\treturn;\n\t\t}\n\t\tfalse => {}\n\t}\n\tlet color: vec4f = fetch(source, coordinate);\n",
 		);
 	}
-	for (index, step) in steps.iter().enumerate() {
-		let layer = step.layer.as_ref().map_or(String::new(), |_| format!(", layer_{index}"));
-		let call = format!(
-			"color = step_{index}::{}(color, coordinate, extent{layer});",
-			ENTRY_NAMES[index]
-		);
-		let guarded_call = if has_workgroup && !step.uses_workgroup {
-			format!("when in_bounds {{ true => {{ {call} }} false => {{}} }}")
-		} else {
-			call
-		};
+	let mut index = 0;
+	while index < steps.len() {
+		let step = &steps[index];
+		// When adjacent steps both speak ACEScct, hand off directly in ACEScct when both are active to avoid a
+		// redundant ACEScct -> ACEScg -> linear sRGB -> ACEScg -> ACEScct round-trip.
+		if index + 1 < steps.len() && step.has_to_acescct && steps[index + 1].has_from_acescct {
+			let next = &steps[index + 1];
+			let to_call = step_call(index, step, TO_ACESCCT_NAMES[index], has_workgroup);
+			let from_call = step_call(index + 1, next, FROM_ACESCCT_NAMES[index + 1], has_workgroup);
+			if masked {
+				let first_bit = 1u32 << index;
+				let second_bit = 1u32 << (index + 1);
+				let pair_bits = first_bit | second_bit;
+				let first_call = step_call(index, step, ENTRY_NAMES[index], has_workgroup);
+				let second_call = step_call(index + 1, next, ENTRY_NAMES[index + 1], has_workgroup);
+				let _ = writeln!(
+					source,
+					"\twhen (push_constant.steps & {pair_bits}) == {pair_bits} {{\n\t\ttrue => {{\n\t\t\t{to_call}\n\t\t\t{from_call}\n\t\t}}\n\t\tfalse => {{\n\t\t\twhen (push_constant.steps & {first_bit}) != 0 {{\n\t\t\t\ttrue => {{\n\t\t\t\t\t{first_call}\n\t\t\t\t}}\n\t\t\t\tfalse => {{}}\n\t\t\t}}\n\t\t\twhen (push_constant.steps & {second_bit}) != 0 {{\n\t\t\t\ttrue => {{\n\t\t\t\t\t{second_call}\n\t\t\t\t}}\n\t\t\t\tfalse => {{}}\n\t\t\t}}\n\t\t}}\n\t}}"
+				);
+			} else {
+				let _ = writeln!(source, "\t{to_call}\n\t{from_call}");
+			}
+			index += 2;
+			continue;
+		}
+		let guarded_call = step_call(index, step, ENTRY_NAMES[index], has_workgroup);
 		if masked {
 			let _ = writeln!(
 				source,
@@ -171,6 +226,7 @@ fn wrapper_source(steps: &[StepInfo]) -> String {
 		} else {
 			let _ = writeln!(source, "\t{guarded_call}");
 		}
+		index += 1;
 	}
 	if has_workgroup {
 		source.push_str("\twhen in_bounds {\n\t\ttrue => {\n\t\t\twrite(result, coordinate, color);\n\t\t}\n\t\tfalse => {}\n\t}\n}\n");
@@ -198,6 +254,16 @@ pub fn program<'a>(wrapper: &'a str, modules: &'a [LoadedModule]) -> Result<Node
 			.expect("A step's `pixel` was checked when its wrapper was generated");
 		if let Nodes::Function { name: entry, .. } = entry.node_mut() {
 			*entry = name;
+		}
+		if let Some(entry) = step.get_mut("pixel_to_acescct")
+			&& let Nodes::Function { name: entry, .. } = entry.node_mut()
+		{
+			*entry = TO_ACESCCT_NAMES[index];
+		}
+		if let Some(entry) = step.get_mut("pixel_from_acescct")
+			&& let Nodes::Function { name: entry, .. } = entry.node_mut()
+		{
+			*entry = FROM_ACESCCT_NAMES[index];
 		}
 	}
 	Ok(program)
@@ -294,10 +360,19 @@ fn inspect_step(index: usize, source: &str, modules: &[LoadedModule]) -> Result<
 			signature,
 		));
 	}
+	let has_to_acescct = declarations
+		.iter()
+		.any(|node| node.name() == Some("pixel_to_acescct") && matches!(node.node(), Nodes::Function { .. }));
+	let has_from_acescct = declarations
+		.iter()
+		.any(|node| node.name() == Some("pixel_from_acescct") && matches!(node.node(), Nodes::Function { .. }));
+
 	let Some(Some(layer)) = types.get(3) else {
 		return Ok(StepInfo {
 			layer: None,
 			uses_workgroup,
+			has_to_acescct,
+			has_from_acescct,
 		});
 	};
 
@@ -311,6 +386,8 @@ fn inspect_step(index: usize, source: &str, modules: &[LoadedModule]) -> Result<
 		LayerMembers::Descriptors(names) => Ok(StepInfo {
 			layer: Some((path, names)),
 			uses_workgroup,
+			has_to_acescct,
+			has_from_acescct,
 		}),
 		LayerMembers::Empty => Err(invalid(
 			&format!("takes `{layer}`, which has no descriptors."),
@@ -481,6 +558,23 @@ pixel: fn (color: vec4f, coordinate: vec2u, extent: vec2u) -> vec4f {
 			.expect("flattened bindings should reflect");
 		assert_eq!(sets.len(), 1, "flattened fusion should occupy one descriptor set");
 		assert_eq!(sets[0].nodes.len(), 4, "source + lut_texture + parameters + grain");
+	}
+
+	#[test]
+	fn adjacent_acescct_steps_fuse_when_both_bits_are_set() {
+		const TO_STEP: &str = r#"
+pixel_to_acescct: fn (color: vec4f, coordinate: vec2u, extent: vec2u) -> vec4f { return color * 2.0; }
+pixel: fn (color: vec4f, coordinate: vec2u, extent: vec2u) -> vec4f { return color; }
+"#;
+		const FROM_STEP: &str = r#"
+pixel_from_acescct: fn (color: vec4f, coordinate: vec2u, extent: vec2u) -> vec4f { return color * 0.5; }
+pixel: fn (color: vec4f, coordinate: vec2u, extent: vec2u) -> vec4f { return color; }
+"#;
+		let builtins = besl::Builtins::new();
+		let (wrapper, _) = assemble(&[TO_STEP, FROM_STEP], read).expect("ACEScct pair should assemble");
+		assert!(wrapper.contains("step_0_pixel_to_acescct"), "expected fused to_acescct:\n{wrapper}");
+		assert!(wrapper.contains("step_1_pixel_from_acescct"), "expected fused from_acescct:\n{wrapper}");
+		link(&builtins, &[TO_STEP, FROM_STEP]).expect("ACEScct pair should link");
 	}
 
 	/// Verifies each chain the backends can't fuse into one shader is rejected with the error that names its fault.

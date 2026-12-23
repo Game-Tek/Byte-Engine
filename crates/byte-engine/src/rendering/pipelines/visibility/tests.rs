@@ -12,8 +12,7 @@ use super::render_pass::{
 	MAX_DEPTH_PYRAMID_MIP_COUNT, MAX_DEPTH_PYRAMID_WIDTH, OcclusionPhase,
 };
 use crate::rendering::shaders::shader_vm_test::{
-	IDENTITY_MATRIX, assert_rgba_close, column_major, compile, config, empty_image, rgba, run_at, write_pod,
-	write_pod_slice,
+	IDENTITY_MATRIX, assert_rgba_close, column_major, compile, config, empty_image, rgba, run_at, write_pod, write_pod_slice,
 };
 
 const VIEWS: &str = "views";
@@ -39,6 +38,7 @@ const MESH_DISPATCH_WORK: &str = "mesh_dispatch_work";
 const WORK_HEADER: usize = 24;
 const OCCLUSION_PYRAMID: &str = "occlusion_pyramid";
 const OCCLUSION_VISIBILITY: &str = "occlusion_visibility";
+const OCCLUSION_VISIBILITY_NEXT: &str = "occlusion_visibility_next";
 const VERTEX_POSITIONS: &str = "vertex_positions";
 const VERTEX_UVS: &str = "vertex_uvs";
 const VERTEX_NORMALS: &str = "vertex_normals";
@@ -66,8 +66,15 @@ const PAYLOAD_INSTANCES: usize = 97;
 const PAYLOAD_MESHLETS: usize = 129;
 /// The first task payload word of each entry's level record, by entry.
 const PAYLOAD_LEVELS: usize = 321;
-/// The words of a task payload.
+/// The words of a multiview task payload.
 const PAYLOAD_WORDS: usize = 513;
+/// Compact 1-view camera task payload offsets and size (81 words = 324 bytes).
+const CAMERA_PAYLOAD_GROUPS: usize = 8;
+const CAMERA_PAYLOAD_WORK: usize = 16;
+const CAMERA_PAYLOAD_INSTANCES: usize = 17;
+const CAMERA_PAYLOAD_MESHLETS: usize = 49;
+const CAMERA_PAYLOAD_WORDS: usize = 81;
+const CAMERA_ENTRY_ENDS_GROUP: u32 = 128;
 /// The flag of a payload's work word whose lanes each have a work item of their own.
 const PAYLOAD_WORK_SHARED: u32 = 1 << 31;
 /// The flag of the last 12-bit payload entry of a group.

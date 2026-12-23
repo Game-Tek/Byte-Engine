@@ -1,1 +1,1 @@
-{"name":"Backdrop","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/backdrop.besl"}}
+{"name":"Backdrop","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/backdrop.besl","push_constants":[{"offset":0,"size":16}]}}

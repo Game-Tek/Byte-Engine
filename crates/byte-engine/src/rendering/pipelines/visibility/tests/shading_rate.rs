@@ -65,7 +65,9 @@ fn rate_of(case: RateCase) -> u32 {
 		parameters.write(member, value).expect(member);
 	}
 	for (member, rect) in [("opaque_tiles", case.opaque), ("blurred_tiles", case.blurred)] {
-		parameters.write(Place::from(member).at(0), Value::Vec4U(rect.unwrap_or_default())).expect(member);
+		parameters
+			.write(Place::from(member).at(0), Value::Vec4U(rect.unwrap_or_default()))
+			.expect(member);
 	}
 	let mut mesh_instances = program.array_buffer(MESH_INSTANCES, 1);
 	mesh_instances
@@ -107,8 +109,20 @@ fn rate_of(case: RateCase) -> u32 {
 fn shading_rate_scales_per_axis_with_content_contrast() {
 	for (case, expected) in [
 		(RateCase::default(), QUARTER_BY_HALF),
-		(RateCase { light: checkerboard, ..Default::default() }, 0),
-		(RateCase { light: |x, _| (x % 2) as f32, ..Default::default() }, 2 << 2),
+		(
+			RateCase {
+				light: checkerboard,
+				..Default::default()
+			},
+			0,
+		),
+		(
+			RateCase {
+				light: |x, _| (x % 2) as f32,
+				..Default::default()
+			},
+			2 << 2,
+		),
 	] {
 		assert_eq!(rate_of(case), expected);
 	}
@@ -117,7 +131,11 @@ fn shading_rate_scales_per_axis_with_content_contrast() {
 #[test]
 fn a_tile_the_lens_blurs_shades_coarser() {
 	assert_eq!(
-		rate_of(RateCase { light: checkerboard, lens_blur: Some(20.0), ..Default::default() }),
+		rate_of(RateCase {
+			light: checkerboard,
+			lens_blur: Some(20.0),
+			..Default::default()
+		}),
 		QUARTER_BY_HALF
 	);
 }
@@ -126,7 +144,12 @@ fn a_tile_the_lens_blurs_shades_coarser() {
 fn shading_rate_coarsens_along_motion_blur_within_max_length() {
 	for (motion_blur, expected) in [([0.0, 0.0], 0), ([1.0, 64.0], 2), ([1.0, 0.5], 0)] {
 		assert_eq!(
-			rate_of(RateCase { light: checkerboard, motion: 20.0, motion_blur, ..Default::default() }),
+			rate_of(RateCase {
+				light: checkerboard,
+				motion: 20.0,
+				motion_blur,
+				..Default::default()
+			}),
 			expected,
 			"motion_blur={motion_blur:?}"
 		);
@@ -137,15 +160,30 @@ fn shading_rate_coarsens_along_motion_blur_within_max_length() {
 fn shading_rate_respects_overlay_coverage() {
 	for (case, expected) in [
 		(
-			RateCase { light: checkerboard, opaque: Some([0, 0, 1, 1]), blurred: Some([0, 0, 1, 1]), ..Default::default() },
+			RateCase {
+				light: checkerboard,
+				opaque: Some([0, 0, 1, 1]),
+				blurred: Some([0, 0, 1, 1]),
+				..Default::default()
+			},
 			255,
 		),
 		(
-			RateCase { light: checkerboard, history: false, blurred: Some([0, 0, 1, 1]), ..Default::default() },
+			RateCase {
+				light: checkerboard,
+				history: false,
+				blurred: Some([0, 0, 1, 1]),
+				..Default::default()
+			},
 			QUARTER_BY_HALF,
 		),
 		(
-			RateCase { light: checkerboard, opaque: Some([1, 0, 2, 1]), blurred: Some([0, 1, 1, 2]), ..Default::default() },
+			RateCase {
+				light: checkerboard,
+				opaque: Some([1, 0, 2, 1]),
+				blurred: Some([0, 1, 1, 2]),
+				..Default::default()
+			},
 			0,
 		),
 	] {
@@ -156,9 +194,18 @@ fn shading_rate_respects_overlay_coverage() {
 #[test]
 fn a_tile_shades_at_full_rate_without_history_surfaces_or_sensitivity() {
 	for case in [
-		RateCase { history: false, ..Default::default() },
-		RateCase { surface: false, ..Default::default() },
-		RateCase { sensitivity: 0.0, ..Default::default() },
+		RateCase {
+			history: false,
+			..Default::default()
+		},
+		RateCase {
+			surface: false,
+			..Default::default()
+		},
+		RateCase {
+			sensitivity: 0.0,
+			..Default::default()
+		},
 	] {
 		assert_eq!(rate_of(case), 0);
 	}

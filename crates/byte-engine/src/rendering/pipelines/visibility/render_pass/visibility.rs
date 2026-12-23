@@ -52,6 +52,7 @@ impl VisibilityPass {
 	pub(super) fn record(
 		&self,
 		c: &mut ghi::implementation::CommandBufferRecording,
+		occlusion_descriptor_set: ghi::DescriptorSetHandle,
 		camera_view: usize,
 		extent: Extent,
 		occlusion: OcclusionPhase,
@@ -97,18 +98,8 @@ impl VisibilityPass {
 			(dispatches.impostor, pipelines[4]),
 		];
 		// The sink's camera is the one view this pass culls against and draws.
-		record_meshlet_dispatches(
-			c,
-			&self.descriptor_sets,
-			occlusion,
-			ranges,
-			camera_view,
-			1,
-			0.0,
-			0.0,
-			extent,
-			None,
-		);
+		let sets = [self.descriptor_sets[0], occlusion_descriptor_set];
+		record_meshlet_dispatches(c, &sets, occlusion, ranges, camera_view, 1, 0.0, 0.0, extent, None);
 		c.end_render_pass();
 		c.end_region();
 	}

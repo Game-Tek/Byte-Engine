@@ -128,6 +128,39 @@ pub(super) fn record_meshlet_dispatches(
 	viewport: Extent,
 	evaluation: Option<MaterialEvaluationPushConstant>,
 ) {
+	record_meshlet_dispatches_masked(
+		c,
+		descriptor_sets,
+		occlusion,
+		ranges,
+		view_base,
+		view_count,
+		0,
+		minimum_caster_extent,
+		view_texels,
+		viewport,
+		evaluation,
+	);
+}
+
+/// Like [`record_meshlet_dispatches`], packing optional `active_view_mask` (0 = all views active) into `view_count`'s upper bits.
+#[expect(
+	clippy::too_many_arguments,
+	reason = "Matches record_meshlet_dispatches with optional cascade mask."
+)]
+pub(super) fn record_meshlet_dispatches_masked(
+	c: &mut impl ghi::submission::command_buffer::RasterizationRenderPassMode,
+	descriptor_sets: &[ghi::DescriptorSetHandle],
+	occlusion: OcclusionPhase,
+	ranges: impl IntoIterator<Item = (MeshDispatch, Option<ghi::PipelineHandle>)>,
+	view_base: usize,
+	view_count: usize,
+	active_view_mask: u32,
+	minimum_caster_extent: f32,
+	view_texels: f32,
+	viewport: Extent,
+	evaluation: Option<MaterialEvaluationPushConstant>,
+) {
 	use ghi::submission::command_buffer::{BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _};
 
 	for (dispatch, pipeline) in ranges {
@@ -148,13 +181,18 @@ pub(super) fn record_meshlet_dispatches(
 			let range = dispatch.phase * 2 + shared_lanes;
 			for first_layer in (0..view_count).step_by(MAX_TASK_VIEWS) {
 				let batch_views = (view_count - first_layer).min(MAX_TASK_VIEWS);
+				let batch_mask = if active_view_mask == 0 {
+					0
+				} else {
+					(active_view_mask >> first_layer) & ((1u32 << batch_views) - 1)
+				};
 				c.write_push_constant(
 					0,
 					[
 						range,
 						(view_base + first_layer) as u32,
 						first_layer as u32,
-						batch_views as u32,
+						batch_views as u32 | (batch_mask << 8),
 						occlusion as u32,
 						minimum_caster_extent.to_bits(),
 						shared_lanes,
@@ -185,11 +223,15 @@ use lighting::shadows::CascadeFitPass;
 use lighting::sun_visibility::SunVisibilityPass;
 
 use self::backdrop::BackdropPass;
-pub(crate) use self::backdrop::create_backdrop_target;
+pub(crate) use self::backdrop::{BackdropInstance, backdrop_rect, create_backdrop_target};
 pub(crate) use self::deferred::{
-	DeferredTargets, GBUFFER_ATTACHMENTS, LIGHTING_LOCAL_PIPELINE as DEFERRED_LIGHTING_LOCAL_PIPELINE,
-	LIGHTING_PIPELINE as DEFERRED_LIGHTING_PIPELINE, SURFACE_PIPELINE as DEFERRED_SURFACE_PIPELINE, create_gbuffer_targets,
-	local_lights_scissor,
+	DeferredTargets, INDIRECT_ATTACHMENT as DEFERRED_INDIRECT_ATTACHMENT,
+	LIGHTING_COMPACT_PIPELINE as DEFERRED_LIGHTING_COMPACT_PIPELINE,
+	LIGHTING_LOCAL_COMPACT_PIPELINE as DEFERRED_LIGHTING_LOCAL_COMPACT_PIPELINE,
+	LIGHTING_LOCAL_PIPELINE as DEFERRED_LIGHTING_LOCAL_PIPELINE, LIGHTING_PIPELINE as DEFERRED_LIGHTING_PIPELINE,
+	LIT_ATTACHMENT as DEFERRED_LIT_ATTACHMENT, LOCAL_DIFFUSE_ATTACHMENT as DEFERRED_LOCAL_DIFFUSE_ATTACHMENT,
+	SURFACE_COMPACT_PIPELINE as DEFERRED_SURFACE_COMPACT_PIPELINE, SURFACE_PIPELINE as DEFERRED_SURFACE_PIPELINE,
+	create_gbuffer_targets, local_lights_scissor,
 };
 pub(crate) use self::indirect::ambient_occlusion::cortao::{CortaoSettings, CortaoTables};
 // Only the shader fixtures and the layout tests build the stages' constants and tables outside the pass.
@@ -227,7 +269,7 @@ use self::min_depth_pyramid::MinDepthPyramidPass;
 #[cfg(test)]
 pub(crate) use self::min_depth_pyramid::ScreenViewData;
 use self::occlusion::OcclusionCulling;
-pub(crate) use self::occlusion::OcclusionPhase;
+pub(crate) use self::occlusion::{OcclusionPhase, occlusion_table_len};
 use self::screen_query::ScreenQueryPass;
 pub(crate) use self::screen_query::{NO_INSTANCE, SCREEN_QUERY_CAPACITY, ScreenQueryStages};
 use self::shading_rate::{FilledImages, ShadingRatePass};
@@ -355,7 +397,6 @@ stage_counters! {
 	ssgi_temporal: "ssgi-temporal",
 	surfel_allocate: "surfel-allocate",
 	surfel_spatial: "surfel-spatial",
-	ambient_occlusion_upscale: "ambient-occlusion-upscale",
 	/// The fog light tile pass and march.
 	fog_light: "fog-light",
 	/// Opaque material evaluation.
@@ -779,11 +820,6 @@ impl VisibilityRenderPass {
 		writes.extend([
 			evaluation.buffer("lighting_data", lighting_data),
 			evaluation.sampled("ao", targets.ambient_occlusion.ambient_occlusion, linear_sampler),
-			evaluation.sampled(
-				"ambient_occlusion_bent_normal",
-				targets.ambient_occlusion.bent_normal,
-				linear_sampler,
-			),
 			// Material evaluation upsamples half-res SSGI inline (bilinear on coplanar quads, point fetch at edges).
 			evaluation.sampled("indirect_diffuse_history", targets.indirect_diffuse.history, linear_sampler),
 			evaluation.sampled("indirect_diffuse_normals", targets.indirect_diffuse.normals, depth_sampler),
@@ -842,7 +878,7 @@ impl VisibilityRenderPass {
 			decal_clusters,
 			visibility: VisibilityPass::new(
 				&pipeline_manager,
-				[base_descriptor_set, occlusion.descriptor_set],
+				[base_descriptor_set, occlusion.static_descriptor_set()],
 				targets.visibility,
 				depth,
 			),
@@ -860,7 +896,7 @@ impl VisibilityRenderPass {
 				},
 				[
 					base_descriptor_set,
-					occlusion.descriptor_set,
+					occlusion.static_descriptor_set(),
 					material_evaluation_descriptor_set,
 					sun_visibility.directional_shadows_descriptor_set,
 				],
@@ -988,6 +1024,7 @@ impl VisibilityRenderPass {
 		history: Option<SinkHistory>,
 		exposure: f32,
 		local_lights_scissor: Option<([u32; 2], Extent)>,
+		backdrop_rect: Option<([u32; 2], Extent)>,
 		indirect_diffuse: Option<IndirectDiffuseSource>,
 		surfels: Option<SurfelFrame>,
 		probes: Option<ProbeFrame>,
@@ -1064,19 +1101,35 @@ impl VisibilityRenderPass {
 			render_info.coverage_pipelines.map(|coverage| coverage.impostor[0]),
 		];
 		// Deferred mode requires lighting pipelines (and background motion pipeline when velocity is read).
+		// Surfel GI, Probe GI, and GI-off frames omit `surface_indirect` (attachment 7) via the compact 7-color pipelines.
+		let use_gbuffer_indirect = matches!(
+			indirect_diffuse,
+			Some(IndirectDiffuseSource::ScreenSpace | IndirectDiffuseSource::Baked)
+		);
 		let lighting_pipeline = match &self.material_evaluation.deferred {
 			Some(deferred) => {
-				let primary = render_info.lighting_pipeline?;
+				let primary = if use_gbuffer_indirect {
+					render_info.lighting_pipeline?
+				} else {
+					render_info.lighting_compact_pipeline?
+				};
 				let local = match local_lights_scissor {
-					Some(scissor) => Some((render_info.local_lighting_pipeline?, scissor)),
+					Some(scissor) => Some((
+						if use_gbuffer_indirect {
+							render_info.local_lighting_pipeline?
+						} else {
+							render_info.local_lighting_compact_pipeline?
+						},
+						scissor,
+					)),
 					None => None,
 				};
 				let background = if self.velocity.is_read(sink) {
-					Some(deferred.background_pipeline(&pipelines)?)
+					Some(deferred.background_pipeline(&pipelines, use_gbuffer_indirect)?)
 				} else {
 					None
 				};
-				Some((primary, local, background))
+				Some((use_gbuffer_indirect, primary, local, background))
 			}
 			None => None,
 		};
@@ -1111,8 +1164,7 @@ impl VisibilityRenderPass {
 			.contact_shadow_pipeline(&pipelines, contact_shadow_settings.enabled)?;
 		// Only the selected technique's passes run, and the denoise only with one of them.
 		let ambient_occlusion_pipelines = self.ambient_occlusion.pipelines(&pipelines, ambient_occlusion)?;
-		let subsurface_pipelines =
-			optional_pipelines(self.subsurface.as_ref(), |subsurface| subsurface.pipelines(&pipelines))?;
+		let subsurface_pipelines = optional_pipelines(self.subsurface.as_ref(), |subsurface| subsurface.pipelines(&pipelines))?;
 		// Store transforms (and block on its pipeline) only when velocity is read or VRS is active.
 		let velocity_pipelines =
 			optional_pipelines(Some(&self.velocity).filter(|velocity| velocity.stores(sink)), |velocity| {
@@ -1129,21 +1181,26 @@ impl VisibilityRenderPass {
 		let min_depth_pyramid = self
 			.min_depth_pyramid
 			.prepare(frame, sink, min_depth_pyramid_pipelines, fitted_suns);
+		let subsurface_active = self.subsurface.is_some()
+			&& render_info.opaque_evaluations.iter().any(|evaluation| {
+				evaluation.scatters && evaluation_is_active(&render_info.opaque_evaluation_mask, evaluation.index)
+			});
+		let sun_backface_early_out = !subsurface_active
+			&& !render_info.opaque_evaluations.iter().any(|evaluation| {
+				evaluation.translucent && evaluation_is_active(&render_info.opaque_evaluation_mask, evaluation.index)
+			});
 		let sun_visibility = self.sun_visibility.prepare(
 			frame,
 			sink,
 			camera_view,
 			&shadow_work.suns,
 			contact_shadow_settings,
+			sun_backface_early_out,
 			contact_shadow_pipeline,
 			sun_visibility_pipeline,
 		);
 		let ambient_occlusion =
 			ambient_occlusion_pipelines.map(|pipelines| self.ambient_occlusion.prepare(frame, sink, pipelines));
-		let subsurface_active = self.subsurface.is_some()
-			&& render_info.opaque_evaluations.iter().any(|evaluation| {
-				evaluation.scatters && evaluation_is_active(&render_info.opaque_evaluation_mask, evaluation.index)
-			});
 		let subsurface = self
 			.subsurface
 			.as_ref()
@@ -1246,8 +1303,11 @@ impl VisibilityRenderPass {
 				}
 			}
 		}
-		let backdrop = reads_backdrop.then(|| self.backdrop.prepare(&pipelines, extent)).flatten();
-		let transparent = if !transparent_shaders.is_empty() && (backdrop.is_some() || !reads_backdrop) {
+		let backdrop_pipeline = reads_backdrop.then(|| self.backdrop.pipeline(&pipelines)).flatten();
+		let backdrop = backdrop_pipeline
+			.zip(backdrop_rect)
+			.map(|(pipeline, rect)| self.backdrop.prepare(pipeline, rect));
+		let transparent = if !transparent_shaders.is_empty() && (backdrop_pipeline.is_some() || !reads_backdrop) {
 			self.transparent.prepare(
 				&pipelines,
 				transparent_shaders,
@@ -1271,6 +1331,9 @@ impl VisibilityRenderPass {
 		let skinning = skinning.filter(|_| !render_info.skinning_dispatches.is_empty());
 		let displacement = displacement.filter(|_| render_info.displacement_chunks != 0);
 		let scene_set = self.visibility.descriptor_sets[0];
+		let occlusion_set = self
+			.occlusion
+			.descriptor_set(ghi::submission::frame::Frame::key(frame).frame_index());
 
 		Some(move |c: &mut ghi::implementation::CommandBufferRecording| {
 			use ghi::submission::command_buffer::CommonCommandBufferMode as _;
@@ -1352,8 +1415,15 @@ impl VisibilityRenderPass {
 
 			// Early pass draws last frame's unoccluded meshlets; late pass draws newly visible ones after max-depth pyramid.
 			let draw = |c: &mut ghi::implementation::CommandBufferRecording, occlusion| {
-				self.visibility
-					.record(c, camera_view, extent, occlusion, dispatches, visibility_pipelines);
+				self.visibility.record(
+					c,
+					occlusion_set,
+					camera_view,
+					extent,
+					occlusion,
+					dispatches,
+					visibility_pipelines,
+				);
 			};
 			c.counter(counters.visibility_early, |c| draw(c, OcclusionPhase::Early));
 			c.counter(counters.max_depth_pyramid, &max_depth_pyramid);
@@ -1435,11 +1505,6 @@ impl VisibilityRenderPass {
 						record_compute_stages(c, None, &[surfels.spatial])
 					});
 				}
-				if let Some(denoise) = ambient_occlusion.map(|stages| stages.denoise) {
-					c.counter(counters.ambient_occlusion_upscale, |c| {
-						record_compute_stages(c, None, &[denoise.upscale])
-					});
-				}
 			});
 			// Material evaluation's reflections read the previous frame's light blurred into the pyramid.
 			if let Some(record) = &reflection_light_pyramid {
@@ -1473,9 +1538,7 @@ impl VisibilityRenderPass {
 
 			// The copy reads the opaque light and the background, before the transparent phase composites over them.
 			if let Some(stage) = &backdrop {
-				c.counter(counters.backdrop, |c| {
-					record_compute_stages(c, None, std::slice::from_ref(stage))
-				});
+				c.counter(counters.backdrop, |c| stage.record(c));
 			}
 			// Forward-render nearest blended surface per pixel using transient depth copy (`render_pass/transparent.rs`).
 			if let Some(transparent) = &transparent {

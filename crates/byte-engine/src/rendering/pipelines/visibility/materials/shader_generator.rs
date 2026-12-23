@@ -20,14 +20,13 @@ use resource_management::shader::program::{
 use resource_management::types::{AlphaMode, ShaderTypes};
 #[cfg(test)]
 pub(in super::super) use sources::{
-	INDIRECT_DIFFUSE_SOURCE_POSITION_SOURCE, SAMPLE_SCREEN_SPACE_INDIRECT_DIFFUSE_SOURCE, SSGI_STORED_NORMAL_SOURCE,
-	SSGI_SURFACE_WEIGHT_SOURCE, WEIGH_SCREEN_SPACE_INDIRECT_DIFFUSE_SOURCE,
+	INDIRECT_DIFFUSE_SOURCE_POSITION_SOURCE, SAMPLE_HALF_RES_AO_SOURCE, SAMPLE_SCREEN_SPACE_INDIRECT_DIFFUSE_SOURCE,
+	SSGI_STORED_NORMAL_SOURCE, SSGI_SURFACE_WEIGHT_SOURCE, WEIGH_SCREEN_SPACE_INDIRECT_DIFFUSE_SOURCE,
 };
 
 pub(crate) use self::ast::MATERIAL_DEBUG_VIEW_NAMES;
 use self::ast::*;
 use self::sources::*;
-use crate::rendering::decal::DECAL_DOMAIN;
 use super::super::VisibilityFeatures;
 use super::super::layout::{
 	LIGHT_CLUSTER_COLUMNS, LIGHT_CLUSTER_MASK_WORD_COUNT, LIGHT_CLUSTER_ROWS, LIGHT_CLUSTER_SLICES,
@@ -37,9 +36,10 @@ use super::super::layout::{
 };
 use super::features::{
 	COVERAGE_SHADERS, DECALS_ENABLED_PARAMETER, DISPLACEMENT_SHADER, HIT_SHADER_PARAMETERS, IMPOSTOR_BAKE_SHADER,
-	IMPOSTOR_SHADERS, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER, MATERIAL_EVALUATION_PARAMETER, MaterialEvaluationMode,
-	PROXY_TRANSFER_HIT_SHADER, UBER_MATERIAL_SHADERS, UberVariant, generator_identity, report,
+	IMPOSTOR_SHADERS, LIGHTING_COMPACT_SHADER, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER, MATERIAL_EVALUATION_PARAMETER,
+	MaterialEvaluationMode, PROXY_TRANSFER_HIT_SHADER, UBER_MATERIAL_SHADERS, UberVariant, generator_identity, report,
 };
+use crate::rendering::decal::DECAL_DOMAIN;
 use crate::rendering::shaders::common_shader_generator::common_shader_module;
 
 // The layer modules spell out their array sizes; these guards catch limit changes.
@@ -320,16 +320,27 @@ impl VisibilityShaderGenerator {
 		// A deferred bake's opaque shaders are fragment surface shaders that write the G-buffer.
 		let surface_shader = !transparent && deferred;
 		// A decal material's arm goes in the decal loop, not in the dispatch over the pixel's own material.
-		let (decal_arms, arms): (Vec<_>, Vec<_>) = arms.iter().partition(|arm| arm.material.domain == DECAL_DOMAIN);
-		let bodies = arms
+		// Track each arm's dense index in the sorted `arms` slice so deferred surface shaders dispatch on `0..N-1`
+		// (matching `PublishedArms::index_of`) and lower to a jump table instead of a sparse hash tree.
+		let mut decal_arms = Vec::new();
+		let mut material_arms = Vec::new();
+		for (dense_index, arm) in arms.iter().enumerate() {
+			if arm.material.domain == DECAL_DOMAIN {
+				decal_arms.push(arm);
+			} else {
+				material_arms.push((dense_index, arm));
+			}
+		}
+		let bodies = material_arms
 			.iter()
 			.copied()
-			.map(|arm| Ok((arm, evaluation_arm_body(arm.material)?)))
+			.map(|(dense_index, arm)| Ok((arm, (dense_index, evaluation_arm_body(arm.material)?))))
 			.collect::<Result<Vec<_>, String>>()?;
-		let features = MaterialReconstructionFeatures::union(bodies.iter().map(|(_, (_, features))| *features));
+		let features = MaterialReconstructionFeatures::union(bodies.iter().map(|(_, (_, (_, features)))| *features));
 		let arm_patterns = || {
-			arms.iter()
-				.map(|arm| WhenPattern::Literal {
+			material_arms
+				.iter()
+				.map(|(_, arm)| WhenPattern::Literal {
 					value: arm.key,
 					negative: false,
 				})
@@ -372,7 +383,7 @@ impl VisibilityShaderGenerator {
 		if transparent {
 			// Bail early if this fragment's arm belongs to the other transparent shader.
 			let mut membership = Vec::new();
-			if !arms.is_empty() {
+			if !material_arms.is_empty() {
 				membership.push(WhenArm {
 					patterns: arm_patterns(),
 					statements: Vec::new(),
@@ -384,10 +395,19 @@ impl VisibilityShaderGenerator {
 			});
 			statements.push(Node::when(Node::member_expression("material_arm"), membership));
 		}
-		// Texture coordinates and the tangent frame are reconstructed once, before the arms, for every arm that reads them.
-		statements.extend(material_surface_statements(features, transparent));
-		// Resolve blended sun shadow before arms to minimize live registers; folded out for opaque shaders.
-		statements.extend(material_blended_sun_statements());
+		let prefix_has_position_derivative = !surface_shader || self.features.decals;
+		if surface_shader {
+			// Deferred surface shaders sink UV/derivative/TBN into only the arms that use them and omit
+			// `position_derivative_x/y` from the shared prefix unless decals are enabled.
+			statements.extend(deferred_surface_prefix_statements(prefix_has_position_derivative));
+		} else {
+			// Texture coordinates and the tangent frame are reconstructed once, before the arms, for every arm that reads them.
+			statements.extend(material_surface_statements(features, transparent));
+		}
+		// Resolve blended sun shadow before arms to minimize live registers; omitted in deferred surface shaders.
+		if !surface_shader {
+			statements.extend(material_blended_sun_statements());
+		}
 
 		// Deferred surface shaders avoid bailing to preserve hardware Early-Z without helper-lane kills.
 		let fallback = if transparent {
@@ -397,23 +417,45 @@ impl VisibilityShaderGenerator {
 		} else {
 			vec![Node::return_void()]
 		};
-		statements.push(arm_dispatch(
-			Node::member_expression("material_arm"),
-			bodies,
-			|_, (mut body, features)| {
-				body.extend(material_normal_statements(features));
-				Ok(body)
-			},
-			fallback,
-		)?);
+		let dispatch = if surface_shader {
+			dense_arm_dispatch(
+				Node::member_expression("material_arm"),
+				bodies,
+				|arm, (dense_index, (body, mut arm_features))| {
+					if arm.material.domain == IMPOSTOR_DOMAIN {
+						arm_features.reads_position_difference = true;
+					}
+					let mut arm_statements = deferred_arm_surface_statements(arm_features, prefix_has_position_derivative);
+					arm_statements.extend(body);
+					arm_statements.extend(material_normal_statements(arm_features));
+					Ok((dense_index, arm_statements))
+				},
+				fallback,
+			)?
+		} else {
+			arm_dispatch(
+				Node::member_expression("material_arm"),
+				bodies,
+				|_, (_, (mut body, arm_features))| {
+					body.extend(material_normal_statements(arm_features));
+					Ok(body)
+				},
+				fallback,
+			)?
+		};
+		statements.push(dispatch);
 		// Decals change the material's outputs before the surface resolve reads the albedo, in every opaque shader: the
-		// compute ones light the result, and the surface ones pack it into the G-buffer. A bake without decals strips it.
-		if !transparent {
+		// compute ones light the result, and the surface ones pack it into the G-buffer. A deferred surface shader with
+		// decals disabled omits the loop altogether so `position_derivative_x/y` stays out of its shared prefix.
+		if !transparent && (!surface_shader || self.features.decals) {
 			statements.extend(Self::decal_statements(decal_arms)?);
 		}
 		statements.extend(material_surface_resolve_statements());
 		if surface_shader {
 			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_GBUFFER_SOURCE));
+			if self.features.uses_gbuffer_indirect() {
+				statements.extend(parse_besl_statements(MATERIAL_EVALUATION_GBUFFER_INDIRECT_SOURCE));
+			}
 		} else {
 			statements.extend(material_lighting_statements(transparent, transparent, true));
 		}
@@ -443,7 +485,7 @@ impl VisibilityShaderGenerator {
 		let mut root = layered_program(main, layers, module_paths, modules.get(module_paths))?;
 		root.add(self.common.iter().chain(scope).cloned().collect());
 		if surface_shader {
-			root.add(deferred_gbuffer_outputs());
+			root.add(deferred_gbuffer_outputs(self.features.uses_gbuffer_indirect()));
 		} else if transparent {
 			root.add(vec![lit_fragment_output(
 				super::super::render_pass::TRANSPARENT_LIT_ATTACHMENT,
@@ -555,7 +597,10 @@ impl VisibilityShaderGenerator {
 			},
 			vec![Node::member_assignment(
 				"albedo",
-				Node::call("vec4f16", ["0.0", "0.0", "0.0", "-1.0"].map(Node::literal_expression).to_vec()),
+				Node::call(
+					"vec4f16",
+					["0.0", "0.0", "0.0", "-1.0"].map(Node::literal_expression).to_vec(),
+				),
 			)],
 		)?);
 		statements.extend(proxy_transfer_suffix_statements());
@@ -585,16 +630,48 @@ impl VisibilityShaderGenerator {
 		modules: &'a ProgramModules,
 		read: &mut dyn FnMut(&str),
 	) -> Result<Node<'a>, String> {
+		self.lighting_program_with_features(self.features, self.features.uses_gbuffer_indirect(), modules, read)
+	}
+
+	/// Builds the compact deferred lighting fragment shader with SSGI and lightmaps stripped so `surface_indirect`
+	/// (attachment 7) is never read, allowing Surfel GI, Probe GI, and GI-off frames to drop attachment 7.
+	pub(crate) fn lighting_compact_program<'a>(
+		&self,
+		modules: &'a ProgramModules,
+		read: &mut dyn FnMut(&str),
+	) -> Result<Node<'a>, String> {
+		self.lighting_program_with_features(
+			VisibilityFeatures {
+				ssgi: false,
+				baked_gi: false,
+				..self.features
+			},
+			false,
+			modules,
+			read,
+		)
+	}
+
+	fn lighting_program_with_features<'a>(
+		&self,
+		features: VisibilityFeatures,
+		include_indirect: bool,
+		modules: &'a ProgramModules,
+		read: &mut dyn FnMut(&str),
+	) -> Result<Node<'a>, String> {
 		let mut statements = vec![Node::let_assignment("transparent", "bool", Node::literal_expression("false"))];
 		statements.extend(parse_besl_statements(MATERIAL_LIGHTING_PREFIX_SOURCE));
 		statements.extend(material_lighting_statements(true, false, false));
-		self.features.remove_left_out_code(&mut statements, read);
+		features.remove_left_out_code(&mut statements, read);
+		if !include_indirect {
+			super::features::remove_statements_reading(&mut statements, "surface_indirect");
+		}
 
 		let main = Node::function("main", vec![Node::parameter("input", "StageInput")], "void", statements);
 		let mut root = layered_program(main, &LIGHTING_LAYERS, &LIGHTING_MODULES, modules.get(&LIGHTING_MODULES))?;
 		root.add(self.common.iter().chain(&self.scope).cloned().collect());
 		root.add(vec![lit_fragment_output(
-			super::super::render_pass::GBUFFER_ATTACHMENTS as u8,
+			super::super::render_pass::DEFERRED_LIT_ATTACHMENT as u8,
 		)]);
 		Ok(root)
 	}
@@ -620,11 +697,11 @@ impl VisibilityShaderGenerator {
 		let mut root = layered_program(main, &LIGHTING_LAYERS, &LIGHTING_MODULES, modules.get(&LIGHTING_MODULES))?;
 		root.add(self.common.iter().chain(&self.scope).cloned().collect());
 		root.add(vec![
-			lit_fragment_output(super::super::render_pass::GBUFFER_ATTACHMENTS as u8),
+			lit_fragment_output(super::super::render_pass::DEFERRED_LIT_ATTACHMENT as u8),
 			Node::output(
 				"local_diffuse_output",
 				"vec4f",
-				(super::super::render_pass::GBUFFER_ATTACHMENTS + 1) as u8,
+				super::super::render_pass::DEFERRED_LOCAL_DIFFUSE_ATTACHMENT as u8,
 			),
 		]);
 		Ok(root)
@@ -750,6 +827,8 @@ enum AssembledShader {
 	Evaluation(UberVariant),
 	/// The deferred lighting shader; see [`LIGHTING_SHADER`].
 	Lighting,
+	/// The compact deferred lighting shader (without `surface_indirect`); see [`LIGHTING_COMPACT_SHADER`].
+	LightingCompact,
 	/// The additive deferred local-lights shader; see [`LIGHTING_LOCAL_SHADER`].
 	LightingLocal,
 	/// The coverage shader of a masked raster pass; see [`COVERAGE_SHADERS`].
@@ -781,6 +860,9 @@ impl AssembledShader {
 		}
 		if id == LIGHTING_SHADER {
 			return Ok(Self::Lighting);
+		}
+		if id == LIGHTING_COMPACT_SHADER {
+			return Ok(Self::LightingCompact);
 		}
 		if id == LIGHTING_LOCAL_SHADER {
 			return Ok(Self::LightingLocal);
@@ -869,6 +951,173 @@ salted_arm_key! {
 /// translucent one: the assembled modes look a decal's arm up in that shader's keys.
 pub fn decal_arm_key(identity: u64, static_values: impl IntoIterator<Item = f32>) -> u32 {
 	arm_key(identity, static_values, 6) & !1
+}
+
+/// Decimal string literals `"0"`..`"1023"` for dense `material_arm` dispatch patterns without allocating or using `static`.
+const DENSE_ARM_LITERALS: [&str; 1024] = {
+	macro_rules! ten {
+		($p:literal) => {
+			[
+				concat!($p, "0"),
+				concat!($p, "1"),
+				concat!($p, "2"),
+				concat!($p, "3"),
+				concat!($p, "4"),
+				concat!($p, "5"),
+				concat!($p, "6"),
+				concat!($p, "7"),
+				concat!($p, "8"),
+				concat!($p, "9"),
+			]
+		};
+	}
+	const HUNDREDS: [[&str; 10]; 100] = [
+		["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"],
+		ten!("1"),
+		ten!("2"),
+		ten!("3"),
+		ten!("4"),
+		ten!("5"),
+		ten!("6"),
+		ten!("7"),
+		ten!("8"),
+		ten!("9"),
+		ten!("10"),
+		ten!("11"),
+		ten!("12"),
+		ten!("13"),
+		ten!("14"),
+		ten!("15"),
+		ten!("16"),
+		ten!("17"),
+		ten!("18"),
+		ten!("19"),
+		ten!("20"),
+		ten!("21"),
+		ten!("22"),
+		ten!("23"),
+		ten!("24"),
+		ten!("25"),
+		ten!("26"),
+		ten!("27"),
+		ten!("28"),
+		ten!("29"),
+		ten!("30"),
+		ten!("31"),
+		ten!("32"),
+		ten!("33"),
+		ten!("34"),
+		ten!("35"),
+		ten!("36"),
+		ten!("37"),
+		ten!("38"),
+		ten!("39"),
+		ten!("40"),
+		ten!("41"),
+		ten!("42"),
+		ten!("43"),
+		ten!("44"),
+		ten!("45"),
+		ten!("46"),
+		ten!("47"),
+		ten!("48"),
+		ten!("49"),
+		ten!("50"),
+		ten!("51"),
+		ten!("52"),
+		ten!("53"),
+		ten!("54"),
+		ten!("55"),
+		ten!("56"),
+		ten!("57"),
+		ten!("58"),
+		ten!("59"),
+		ten!("60"),
+		ten!("61"),
+		ten!("62"),
+		ten!("63"),
+		ten!("64"),
+		ten!("65"),
+		ten!("66"),
+		ten!("67"),
+		ten!("68"),
+		ten!("69"),
+		ten!("70"),
+		ten!("71"),
+		ten!("72"),
+		ten!("73"),
+		ten!("74"),
+		ten!("75"),
+		ten!("76"),
+		ten!("77"),
+		ten!("78"),
+		ten!("79"),
+		ten!("80"),
+		ten!("81"),
+		ten!("82"),
+		ten!("83"),
+		ten!("84"),
+		ten!("85"),
+		ten!("86"),
+		ten!("87"),
+		ten!("88"),
+		ten!("89"),
+		ten!("90"),
+		ten!("91"),
+		ten!("92"),
+		ten!("93"),
+		ten!("94"),
+		ten!("95"),
+		ten!("96"),
+		ten!("97"),
+		ten!("98"),
+		ten!("99"),
+	];
+	let mut table = [""; 1024];
+	let mut i = 0;
+	while i < 1000 {
+		table[i] = HUNDREDS[i / 10][i % 10];
+		i += 1;
+	}
+	const TAIL: [&str; 24] = [
+		"1000", "1001", "1002", "1003", "1004", "1005", "1006", "1007", "1008", "1009", "1010", "1011", "1012", "1013", "1014",
+		"1015", "1016", "1017", "1018", "1019", "1020", "1021", "1022", "1023",
+	];
+	let mut j = 0;
+	while j < 24 {
+		table[1000 + j] = TAIL[j];
+		j += 1;
+	}
+	table
+};
+
+/// Builds a `when` dispatch over `items` keyed by dense `0..N-1` indices so the backend lowers it to a jump table.
+fn dense_arm_dispatch<'a, T>(
+	subject: Node<'a>,
+	items: impl IntoIterator<Item = (&'a AssembledArm<'a>, T)>,
+	mut body: impl FnMut(&'a AssembledArm<'a>, T) -> Result<(usize, Vec<Node<'a>>), String>,
+	fallback: Vec<Node<'a>>,
+) -> Result<Node<'a>, String> {
+	let iter = items.into_iter();
+	let mut material_arms = Vec::with_capacity(iter.size_hint().0 + 1);
+	for (arm, item) in iter {
+		let (dense_index, arm_body) = body(arm, item)?;
+		let value = DENSE_ARM_LITERALS
+			.get(dense_index)
+			.copied()
+			.ok_or_else(|| format!("Dense material arm index {dense_index} exceeds {}.", DENSE_ARM_LITERALS.len()))?;
+		let mut statements = static_value_declarations(arm)?;
+		statements.extend(arm_body);
+		material_arms.push(WhenArm {
+			patterns: vec![WhenPattern::Literal { value, negative: false }],
+			statements,
+		});
+	}
+	material_arms.push(WhenArm {
+		patterns: vec![WhenPattern::Wildcard],
+		statements: fallback,
+	});
+	Ok(Node::when(subject, material_arms))
 }
 
 /// Builds a `when` dispatch over `items` with static value declarations per arm and a trailing wildcard `fallback`.
@@ -1113,7 +1362,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			AssembledShader::Evaluation(variant) if variant.transparent => AlphaMode::Blend,
 			AssembledShader::Evaluation(_) => return Ok(query),
 			// The lighting shader holds no arm, so any query serves; it keys no material.
-			AssembledShader::Lighting | AssembledShader::LightingLocal => return Ok(query),
+			AssembledShader::Lighting | AssembledShader::LightingCompact | AssembledShader::LightingLocal => return Ok(query),
 			// The query value leaves out the cutoff, so any cutoff names every masked variant. Every impostor is masked.
 			AssembledShader::Coverage(_) | AssembledShader::Impostor(_) => AlphaMode::Mask(0.0),
 			// A material of any alpha mode can displace; the key leaves out the ones that don't.
@@ -1162,7 +1411,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			AssembledShader::ProxyTransfer => {
 				(material.domain != IMPOSTOR_DOMAIN).then(|| proxy_transfer_arm_key(material.identity, static_values))
 			}
-			AssembledShader::Lighting | AssembledShader::LightingLocal => None,
+			AssembledShader::Lighting | AssembledShader::LightingCompact | AssembledShader::LightingLocal => None,
 		})
 	}
 
@@ -1178,7 +1427,10 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		// The mode picks the stage and the scope of these shaders, and the materials [`Self::assembled_key`] gives them.
 		if matches!(
 			shader,
-			AssembledShader::Evaluation(_) | AssembledShader::Lighting | AssembledShader::LightingLocal
+			AssembledShader::Evaluation(_)
+				| AssembledShader::Lighting
+				| AssembledShader::LightingCompact
+				| AssembledShader::LightingLocal
 		) {
 			report(&[MATERIAL_EVALUATION_PARAMETER], read);
 		}
@@ -1206,6 +1458,10 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			AssembledShader::Lighting => (
 				self.lighting_program(modules, read)?,
 				ShaderGenerationSettings::fragment().name("deferred_material_lighting".to_string()),
+			),
+			AssembledShader::LightingCompact => (
+				self.lighting_compact_program(modules, read)?,
+				ShaderGenerationSettings::fragment().name("deferred_material_lighting_compact".to_string()),
 			),
 			AssembledShader::LightingLocal => (
 				self.lighting_local_program(modules, read)?,
@@ -1474,6 +1730,7 @@ fn screen_space_indirect_diffuse_scope(tile: bool) -> Vec<Node<'static>> {
 	} else {
 		helpers.push(SAMPLE_SCREEN_SPACE_INDIRECT_DIFFUSE_SOURCE);
 	}
+	helpers.push(SAMPLE_HALF_RES_AO_SOURCE);
 	window
 		.into_iter()
 		.flatten()

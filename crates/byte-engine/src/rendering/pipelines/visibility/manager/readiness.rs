@@ -265,10 +265,7 @@ impl ResourceReadiness {
 		};
 		match materials.as_multi() {
 			None => material_failed(materials.0),
-			Some(slot) => self.multi_materials[slot as usize]
-				.iter()
-				.copied()
-				.any(material_failed),
+			Some(slot) => self.multi_materials[slot as usize].iter().copied().any(material_failed),
 		}
 	}
 }

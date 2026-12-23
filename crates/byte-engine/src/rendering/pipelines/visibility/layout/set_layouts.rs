@@ -20,7 +20,7 @@ pub(crate) fn layout_pipelines(features: VisibilityFeatures, ray_tracing: bool) 
 /// Returns the `.pipeline` resource ID that compiles `layer`'s shader under `features`.
 fn pipeline_for(layer: Layer, features: VisibilityFeatures) -> &'static str {
 	match layer.shader() {
-		"byte_engine/rendering/visibility/meshlet-task.besl" => "byte_engine/rendering/visibility/visibility.pipeline",
+		"byte_engine/rendering/visibility/meshlet-task.besl" => "byte_engine/rendering/visibility/directional-shadow.pipeline",
 		"byte_engine/rendering/visibility/default-hit.besl" => {
 			if features.surfel_gi {
 				"byte_engine/rendering/visibility/surfel-trace.pipeline"
@@ -108,10 +108,7 @@ pub(crate) fn layers(features: VisibilityFeatures, ray_tracing: bool) -> Vec<Lay
 		(!features.material_evaluation.assembles_materials(), &[MATERIAL_DISPATCH]),
 		(features.gtao, &[GTAO]),
 		(features.cortao, &[CORTAO_PREPASS, CORTAO]),
-		(
-			features.gtao || features.cortao,
-			&[AMBIENT_OCCLUSION_BLUR, AMBIENT_OCCLUSION_UPSCALE],
-		),
+		(features.gtao || features.cortao, &[AMBIENT_OCCLUSION_BLUR]),
 		(features.ssgi, &[SSGI, SSGI_TRACE, SSGI_TEMPORAL]),
 		(features.contact_shadows, &[CONTACT_SHADOWS]),
 		(features.virtual_shadows, &[VIRTUAL_SHADOW_PAGES, VIRTUAL_SHADOW_MARK]),
@@ -205,7 +202,6 @@ layouts! {
 	CORTAO, "layouts::cortao::Cortao", "cortao";
 	/// The per-sink sets of the denoise every ambient occlusion technique shares.
 	AMBIENT_OCCLUSION_BLUR, "layouts::ambient_occlusion_blur::AmbientOcclusionBlur", "ambient-occlusion-blur-x";
-	AMBIENT_OCCLUSION_UPSCALE, "layouts::ambient_occlusion_upscale::AmbientOcclusionUpscale", "ambient-occlusion-upscale";
 	/// The per-sink set of the subsurface pass, which spreads subsurface pixels' diffuse light.
 	SUBSURFACE, "layouts::subsurface::Subsurface", "subsurface";
 	DEPTH_PYRAMID, "layouts::depth_pyramid::DepthPyramid", "depth-pyramid";

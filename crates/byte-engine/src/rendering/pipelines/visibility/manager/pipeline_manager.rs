@@ -257,6 +257,8 @@ impl VisibilityWorld {
 				.lod
 				.settings()
 				.shadow_level_error(sinks.first().and_then(Sink::detail_level)),
+			occlusion_mask: (super::super::render_pass::occlusion_table_len(self.settings.instance_capacity.meshlet_groups) - 1)
+				as u32,
 		};
 		// Each frame sequence has its own buffers, so changed tables are copied into each one on its own frame.
 		let sequence = frame.key().sequence_index() as usize;
@@ -606,15 +608,15 @@ impl VisibilityWorld {
 		}
 		let render_info = &self.scene.render_info;
 		// The technique that evaluates every sink's ambient occlusion this frame, with its own tuning.
-		let ambient_occlusion =
-			self.runtime_settings
-				.ambient_occlusion
-				.settings()
-				.active()
-				.map(|technique| match technique {
-					AmbientOcclusionTechnique::Gtao => AmbientOcclusion::Gtao(self.runtime_settings.gtao.settings()),
-					AmbientOcclusionTechnique::Cortao => AmbientOcclusion::Cortao(self.runtime_settings.cortao.settings()),
-				});
+		let ambient_occlusion = self
+			.runtime_settings
+			.ambient_occlusion
+			.settings()
+			.active()
+			.map(|technique| match technique {
+				AmbientOcclusionTechnique::Gtao => AmbientOcclusion::Gtao(self.runtime_settings.gtao.settings()),
+				AmbientOcclusionTechnique::Cortao => AmbientOcclusion::Cortao(self.runtime_settings.cortao.settings()),
+			});
 		let previously_recorded_sinks = &self.recorded_sinks;
 		let recorded_exposure = self.recorded_exposure;
 		let recorded_indirect_diffuse = self.recorded_indirect_diffuse;
@@ -676,6 +678,23 @@ impl VisibilityWorld {
 				} else {
 					None
 				};
+				let backdrop_rect = super::super::render_pass::backdrop_rect(
+					render_info.transparent_instances.iter().filter_map(|drawn| {
+						let entity = self.scene.scene_mesh_instances.get_slot(drawn.mesh_instance_index as usize)?;
+						let material = self
+							.loaded_materials
+							.get(entity.shader_mesh_instance.material_index() as usize)
+							.and_then(Option::as_ref)?;
+						material.reads_backdrop.then(|| super::super::render_pass::BackdropInstance {
+							model: entity.shader_mesh_instance.model(),
+							bounds_min: entity.bounds_min,
+							bounds_max: entity.bounds_max,
+							unbounded: entity.deform.is_some(),
+						})
+					}),
+					&sink.view(),
+					sink.extent(),
+				);
 				let command = render_pass.prepare(
 					frame,
 					sink,
@@ -687,6 +706,7 @@ impl VisibilityWorld {
 					history,
 					exposure,
 					local_lights_scissor,
+					backdrop_rect,
 					indirect_diffuse,
 					surfels,
 					probes,

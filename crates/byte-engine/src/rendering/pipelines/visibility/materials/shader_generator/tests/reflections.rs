@@ -10,14 +10,27 @@ pub(super) struct ReflectionScene {
 
 impl ReflectionScene {
 	pub(super) fn surface(self, ray: [f32; 2]) -> (f32, [f32; 3]) {
-		let mut nearest = if ray[1] < 0.0 { (-1.0 / ray[1], FLOOR_COLOR) } else { (f32::INFINITY, [0.0; 3]) };
-		if let Some(wall_z) = self.wall_z && wall_z < nearest.0 {
+		let mut nearest = if ray[1] < 0.0 {
+			(-1.0 / ray[1], FLOOR_COLOR)
+		} else {
+			(f32::INFINITY, [0.0; 3])
+		};
+		if let Some(wall_z) = self.wall_z
+			&& wall_z < nearest.0
+		{
 			nearest = (wall_z, WALL_COLOR);
 		}
-		if let Some(bar_z) = self.bar_z && (-0.3..=-0.2).contains(&ray[1]) && bar_z < nearest.0 {
+		if let Some(bar_z) = self.bar_z
+			&& (-0.3..=-0.2).contains(&ray[1])
+			&& bar_z < nearest.0
+		{
 			nearest = (bar_z, BAR_COLOR);
 		}
-		if nearest.0 <= REFLECTION_FAR { nearest } else { (0.0, [0.0; 3]) }
+		if nearest.0 <= REFLECTION_FAR {
+			nearest
+		} else {
+			(0.0, [0.0; 3])
+		}
 	}
 }
 
@@ -37,9 +50,18 @@ pub(super) fn reflection_previous_frame(scene: ReflectionScene, exposure: f32) -
 	let surfaces: Vec<_> = (0..extent * extent)
 		.map(|i| scene.surface(ssgi_ray_at(i % extent, i / extent, extent)))
 		.collect();
-	let lit: Vec<_> = surfaces.iter().map(|&(_, [r, g, b])| [r * exposure, g * exposure, b * exposure, 1.0]).collect();
-	let depth: Vec<_> = surfaces.iter().map(|&(z, _)| [gtao_fixture_device_depth(z), 0.0, 0.0, 1.0]).collect();
-	(Texture::from_texels(extent, extent, &lit), Texture::from_texels(extent, extent, &depth))
+	let lit: Vec<_> = surfaces
+		.iter()
+		.map(|&(_, [r, g, b])| [r * exposure, g * exposure, b * exposure, 1.0])
+		.collect();
+	let depth: Vec<_> = surfaces
+		.iter()
+		.map(|&(z, _)| [gtao_fixture_device_depth(z), 0.0, 0.0, 1.0])
+		.collect();
+	(
+		Texture::from_texels(extent, extent, &lit),
+		Texture::from_texels(extent, extent, &depth),
+	)
 }
 
 pub(super) fn floor_row_at(z: f32) -> u32 {
@@ -52,7 +74,12 @@ pub(super) fn floor_row_at(z: f32) -> u32 {
 }
 
 fn uniform_light_pyramid(exposure: f32) -> Texture {
-	let texel = [BLURRED_COLOR[0] * exposure, BLURRED_COLOR[1] * exposure, BLURRED_COLOR[2] * exposure, 1.0];
+	let texel = [
+		BLURRED_COLOR[0] * exposure,
+		BLURRED_COLOR[1] * exposure,
+		BLURRED_COLOR[2] * exposure,
+		1.0,
+	];
 	let mip = |level: u32| {
 		let side = ((REFLECTION_EXTENT / 2) >> level).max(1);
 		Texture::from_texels(side, side, &vec![texel; (side * side) as usize])
@@ -81,7 +108,9 @@ pub(super) fn trace_floor_reflection(
 			Node::member("direction", "vec4f"),
 			Node::member("roughness", "f32"),
 		]),
-		0, true, false,
+		0,
+		true,
+		false,
 	));
 	bindings.push(results_binding(vec![Node::member("reflection", "vec4f")], 1));
 	let executable = compile_with(
@@ -152,26 +181,45 @@ pub(super) fn trace_floor_reflection(
 
 pub(super) fn assert_reflects(reflection: [f32; 4], color: [f32; 3]) {
 	for ch in 0..3 {
-		assert!((reflection[ch] - color[ch]).abs() < 0.0001, "expected {color:?}, got {reflection:?}");
+		assert!(
+			(reflection[ch] - color[ch]).abs() < 0.0001,
+			"expected {color:?}, got {reflection:?}"
+		);
 	}
 	assert!(reflection[3] > 0.99, "expected confident reflection, got {reflection:?}");
 }
 
 #[test]
 pub(super) fn reflection_rays_return_the_light_of_the_surface_they_hit() {
-	let wall = ReflectionScene { wall_z: Some(4.0), bar_z: None };
+	let wall = ReflectionScene {
+		wall_z: Some(4.0),
+		bar_z: None,
+	};
 	let column = REFLECTION_EXTENT / 2;
 	for z in [1.5, 2.0, 3.0] {
-		assert_reflects(trace_floor_reflection(wall, Some(wall), column, floor_row_at(z), 0.0), WALL_COLOR);
+		assert_reflects(
+			trace_floor_reflection(wall, Some(wall), column, floor_row_at(z), 0.0),
+			WALL_COLOR,
+		);
 	}
 
-	let barred = ReflectionScene { bar_z: Some(1.5), ..wall };
+	let barred = ReflectionScene {
+		bar_z: Some(1.5),
+		..wall
+	};
 	let row = floor_row_at(2.0);
 	assert_eq!(barred.surface(ssgi_ray_at(column, row, REFLECTION_EXTENT)).1, FLOOR_COLOR);
 	assert_reflects(trace_floor_reflection(barred, Some(barred), column, row, 0.0), WALL_COLOR);
 
-	let open = ReflectionScene { wall_z: None, bar_z: None };
-	for (name, scene, prev) in [("open floor", open, Some(open)), ("no history", wall, None), ("disoccluded", wall, Some(open))] {
+	let open = ReflectionScene {
+		wall_z: None,
+		bar_z: None,
+	};
+	for (name, scene, prev) in [
+		("open floor", open, Some(open)),
+		("no history", wall, None),
+		("disoccluded", wall, Some(open)),
+	] {
 		let r = trace_floor_reflection(scene, prev, column, row, 0.0);
 		assert_eq!(r[3], 0.0, "{name} should miss: {r:?}");
 	}
@@ -179,7 +227,10 @@ pub(super) fn reflection_rays_return_the_light_of_the_surface_they_hit() {
 
 #[test]
 pub(super) fn rough_reflections_read_the_blurred_light_and_mirrors_read_their_pixel() {
-	let wall = ReflectionScene { wall_z: Some(4.0), bar_z: None };
+	let wall = ReflectionScene {
+		wall_z: Some(4.0),
+		bar_z: None,
+	};
 	let (column, row) = (REFLECTION_EXTENT / 2, floor_row_at(2.0));
 	assert_reflects(trace_floor_reflection(wall, Some(wall), column, row, 0.0), WALL_COLOR);
 	assert_reflects(trace_floor_reflection(wall, Some(wall), column, row, 0.65), BLURRED_COLOR);
@@ -205,7 +256,9 @@ pub(super) fn sample_indirect_diffuse(
 			Node::member("position", "vec4f"),
 			Node::member("normal", "vec4f"),
 		]),
-		0, true, false,
+		0,
+		true,
+		false,
 	));
 	bindings.push(results_binding(vec![Node::member("indirect_diffuse", "vec4f")], 1));
 	let executable = compile_with(
@@ -246,7 +299,9 @@ pub(super) fn sample_indirect_diffuse(
 	descriptors.bind_texture("indirect_diffuse_history", &mut history);
 	descriptors.bind_buffer("results", &mut results);
 	run_at(&executable, &mut descriptors, [0, 0]);
-	results.read_as::<[f32; 4]>("indirect_diffuse").expect("indirect diffuse result")
+	results
+		.read_as::<[f32; 4]>("indirect_diffuse")
+		.expect("indirect diffuse result")
 }
 
 #[test]
@@ -256,7 +311,18 @@ pub(super) fn tile_indirect_diffuse_reads_what_the_images_hold() {
 		let low = full.div_ceil(2);
 		let texels = (low * low) as usize;
 		let depth: Vec<_> = (0..texels)
-			.map(|i| [if i as u32 % low < low / 2 { 2.0 } else { 6.0 + i as f32 * 0.01 }, 0.0, 0.0, 1.0])
+			.map(|i| {
+				[
+					if i as u32 % low < low / 2 {
+						2.0
+					} else {
+						6.0 + i as f32 * 0.01
+					},
+					0.0,
+					0.0,
+					1.0,
+				]
+			})
 			.collect();
 		let normals: Vec<_> = (0..texels)
 			.map(|i| if i % 3 == 0 { [0.0; 4] } else { [0.1, -0.2, 0.0, 0.0] })
@@ -268,9 +334,16 @@ pub(super) fn tile_indirect_diffuse_reads_what_the_images_hold() {
 		let light = |uber: bool| {
 			let mut nodes = vec![Node::push_constant(vec![Node::member("indirect_diffuse", "u32")])];
 			nodes.extend(screen_space_indirect_diffuse_scope(uber));
-			nodes.push(results_binding(vec![Node::member_array("indirect", "vec4f", (full * full) as u32)], 0));
+			nodes.push(results_binding(
+				vec![Node::member_array("indirect", "vec4f", (full * full) as u32)],
+				0,
+			));
 			let executable = compile_with_prologue(
-				if uber { material_evaluation_tile_window_statements() } else { Vec::new() },
+				if uber {
+					material_evaluation_tile_window_statements()
+				} else {
+					Vec::new()
+				},
 				&format!(
 					r#"
 					main: fn (input: StageInput, material_evaluation: MaterialEvaluation) -> void {{
@@ -317,7 +390,9 @@ pub(super) fn tile_indirect_diffuse_reads_what_the_images_hold() {
 				descriptors.bind_texture("indirect_diffuse_normals", &mut n);
 				descriptors.bind_texture("indirect_diffuse_history", &mut h);
 				descriptors.bind_buffer("results", &mut results);
-				executable.run_workgroup(&mut descriptors, &config, &lanes).expect("indirect diffuse VM");
+				executable
+					.run_workgroup(&mut descriptors, &config, &lanes)
+					.expect("indirect diffuse VM");
 			}
 			(0..(full * full) as usize)
 				.map(|i| match results.read(i) {
@@ -338,7 +413,10 @@ pub(super) fn pixel_position(pixel: [u32; 2], extent: u32, z: f32) -> [f32; 3] {
 }
 
 pub(super) fn assert_indirect_diffuse(actual: [f32; 4], expected: [f32; 4], tolerance: f32) {
-	assert!(actual.iter().zip(expected).all(|(a, e)| (a - e).abs() <= tolerance), "expected {expected:?}, got {actual:?}");
+	assert!(
+		actual.iter().zip(expected).all(|(a, e)| (a - e).abs() <= tolerance),
+		"expected {expected:?}, got {actual:?}"
+	);
 }
 
 #[test]
@@ -346,16 +424,32 @@ pub(super) fn indirect_diffuse_keeps_light_on_its_own_side_of_a_depth_edge() {
 	const FULL: u32 = 16;
 	const LOW: u32 = FULL / 2;
 	let (near_z, far_z) = (2.0, 10.0);
-	let depth: Vec<_> = (0..LOW * LOW).map(|i| [if i % LOW < LOW / 2 { near_z } else { far_z }, 0.0, 0.0, 1.0]).collect();
+	let depth: Vec<_> = (0..LOW * LOW)
+		.map(|i| [if i % LOW < LOW / 2 { near_z } else { far_z }, 0.0, 0.0, 1.0])
+		.collect();
 	let history: Vec<_> = (0..LOW * LOW)
-		.map(|i| if i % LOW < LOW / 2 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0, 1.0] })
+		.map(|i| {
+			if i % LOW < LOW / 2 {
+				[1.0, 0.0, 0.0, 1.0]
+			} else {
+				[0.0, 1.0, 0.0, 1.0]
+			}
+		})
 		.collect();
 	let normals = vec![SSGI_WALL_NORMAL; (LOW * LOW) as usize];
 	let images = [depth.as_slice(), normals.as_slice(), history.as_slice()];
 
 	let (near_px, far_px) = ([FULL / 2 - 1, 4], [FULL / 2, 4]);
-	assert_indirect_diffuse(sample_indirect_diffuse(FULL, images, near_px, pixel_position(near_px, FULL, near_z), WALL_NORMAL), [1.0, 0.0, 0.0, 1.0], 0.0001);
-	assert_indirect_diffuse(sample_indirect_diffuse(FULL, images, far_px, pixel_position(far_px, FULL, far_z), WALL_NORMAL), [0.0, 1.0, 0.0, 1.0], 0.0001);
+	assert_indirect_diffuse(
+		sample_indirect_diffuse(FULL, images, near_px, pixel_position(near_px, FULL, near_z), WALL_NORMAL),
+		[1.0, 0.0, 0.0, 1.0],
+		0.0001,
+	);
+	assert_indirect_diffuse(
+		sample_indirect_diffuse(FULL, images, far_px, pixel_position(far_px, FULL, far_z), WALL_NORMAL),
+		[0.0, 1.0, 0.0, 1.0],
+		0.0001,
+	);
 }
 
 #[test]
@@ -368,8 +462,20 @@ pub(super) fn indirect_diffuse_keeps_light_off_a_touching_surface() {
 	let floor_row = (0..FULL).find(|&r| full_depth(r) != SSGI_CONTACT_WALL_Z).expect("floor row");
 
 	let (wall_px, floor_px) = ([col, floor_row - 1], [col, floor_row]);
-	let wall = sample_indirect_diffuse(FULL, images, wall_px, pixel_position(wall_px, FULL, SSGI_CONTACT_WALL_Z), WALL_NORMAL);
-	let floor = sample_indirect_diffuse(FULL, images, floor_px, pixel_position(floor_px, FULL, full_depth(floor_row)), [0.0, 1.0, 0.0]);
+	let wall = sample_indirect_diffuse(
+		FULL,
+		images,
+		wall_px,
+		pixel_position(wall_px, FULL, SSGI_CONTACT_WALL_Z),
+		WALL_NORMAL,
+	);
+	let floor = sample_indirect_diffuse(
+		FULL,
+		images,
+		floor_px,
+		pixel_position(floor_px, FULL, full_depth(floor_row)),
+		[0.0, 1.0, 0.0],
+	);
 	assert!(wall[0] > 0.99, "wall lost light: {wall:?}");
 	assert!(floor[0] < 0.01, "wall leaked onto floor: {floor:?}");
 }
@@ -380,10 +486,18 @@ pub(super) fn indirect_diffuse_centers_radiance_at_odd_extents() {
 		let (low, z) = (full / 2, 5.0);
 		let depth = vec![[z, 0.0, 0.0, 1.0]; (low * low) as usize];
 		let normals = vec![SSGI_WALL_NORMAL; (low * low) as usize];
-		let history: Vec<_> = (0..low * low).map(|i| [((i % low) as f32 + 0.5) / low as f32, 0.0, 0.0, 0.5]).collect();
+		let history: Vec<_> = (0..low * low)
+			.map(|i| [((i % low) as f32 + 0.5) / low as f32, 0.0, 0.0, 0.5])
+			.collect();
 		let pixel = [full / 2, full / 2];
 		assert_indirect_diffuse(
-			sample_indirect_diffuse(full, [&depth, &normals, &history], pixel, pixel_position(pixel, full, z), WALL_NORMAL),
+			sample_indirect_diffuse(
+				full,
+				[&depth, &normals, &history],
+				pixel,
+				pixel_position(pixel, full, z),
+				WALL_NORMAL,
+			),
 			[0.5, 0.0, 0.0, 0.5],
 			0.00001,
 		);
@@ -435,7 +549,10 @@ fn with_displacement_program<R>(source: &str, key: &str, amplitude: f32, check: 
 		alpha_mode: resource_management::types::AlphaMode::Opaque,
 		domain: "World",
 	};
-	let arms = [AssembledArm { key, material: &material }];
+	let arms = [AssembledArm {
+		key,
+		material: &material,
+	}];
 	let program = material_generator()
 		.displacement_program(&arms, &modules)
 		.expect("displacement program");
@@ -449,7 +566,9 @@ fn displacement_shader_produces_valid_besl() {
 		besl::lex(&builtins, p).expect("displacement link");
 	});
 	let modules = embedded_modules();
-	let program = material_generator().displacement_program(&[], &modules).expect("empty displacement");
+	let program = material_generator()
+		.displacement_program(&[], &modules)
+		.expect("empty displacement");
 	besl::lex(&builtins, program).expect("empty displacement link");
 }
 
@@ -502,7 +621,8 @@ async fn displacement_shader_lowers_to_the_platform_shader_language() {
 
 	let builtins = besl::Builtins::new();
 	let mut root = with_displacement_program(SWAY_GRAPH, "7", 0.5, |p| besl::lex(&builtins, p).expect("link"));
-	let settings = ShaderGenerationSettings::compute(utils::Extent::line(DISPLACEMENT_WORKGROUP)).name("displacement".to_string());
+	let settings =
+		ShaderGenerationSettings::compute(utils::Extent::line(DISPLACEMENT_WORKGROUP)).name("displacement".to_string());
 	PlatformShaderCompiler::new()
 		.generate(&PlatformToolchain::new(), &settings, &mut root)
 		.await
@@ -515,9 +635,14 @@ fn displacement_shader_rejects_inputs_a_vertex_lacks() {
 	for (reads, expected) in [
 		(r#"{ name: "read", node: "tangent" }"#, "Tangent"),
 		(r#"{ name: "read", node: "viewdirection" }"#, "View"),
-		(r#"{ name: "read", node: "geompropvalue", geomprop: "Pnone", type: "vector3" }"#, "Pnone"),
+		(
+			r#"{ name: "read", node: "geompropvalue", geomprop: "Pnone", type: "vector3" }"#,
+			"Pnone",
+		),
 	] {
-		let g = graph(&format!(r#"{{ nodes: [{reads}, {{ name: "surface", node: "surface", displacement: "read" }}] }}"#));
+		let g = graph(&format!(
+			r#"{{ nodes: [{reads}, {{ name: "surface", node: "surface", displacement: "read" }}] }}"#
+		));
 		let material = AssembledMaterial {
 			graph: &g,
 			parameters: &[],
@@ -526,7 +651,13 @@ fn displacement_shader_rejects_inputs_a_vertex_lacks() {
 			alpha_mode: resource_management::types::AlphaMode::Opaque,
 			domain: "World",
 		};
-		let Err(error) = material_generator().displacement_program(&[AssembledArm { key: "1", material: &material }], &modules) else {
+		let Err(error) = material_generator().displacement_program(
+			&[AssembledArm {
+				key: "1",
+				material: &material,
+			}],
+			&modules,
+		) else {
 			panic!("expected error for {reads}");
 		};
 		assert!(error.contains(expected), "{error}");
@@ -535,7 +666,9 @@ fn displacement_shader_rejects_inputs_a_vertex_lacks() {
 
 #[test]
 fn object_positions_are_read_only_by_displacement() {
-	let g = graph(r#"{ nodes: [{ name: "object", node: "geompropvalue", geomprop: "Pobject", type: "vector3" }, { name: "surface", node: "surface", base_color: "object" }] }"#);
+	let g = graph(
+		r#"{ nodes: [{ name: "object", node: "geompropvalue", geomprop: "Pobject", type: "vector3" }, { name: "surface", node: "surface", base_color: "object" }] }"#,
+	);
 	let Err(error) = material_generator().generate(&g, &[], &[], &embedded_modules(), &mut |_| {}) else {
 		panic!("Pobject outside displacement should fail");
 	};
@@ -554,14 +687,23 @@ fn displacement_shader_keeps_only_displacing_materials() {
 			generator
 				.assembled_key(
 					DISPLACEMENT_SHADER,
-					&AssembledMaterial { graph: g, parameters: p, identity: 4, static_values: &sv, alpha_mode, domain: "World" },
+					&AssembledMaterial {
+						graph: g,
+						parameters: p,
+						identity: 4,
+						static_values: &sv,
+						alpha_mode,
+						domain: "World",
+					},
 				)
 				.expect("displacement shader ID")
 		};
 		assert_eq!(key(&sway, &sp), Some(displacement_arm_key(4, [0.5])));
 		assert_eq!(key(&plain, &pp), None);
 	}
-	let query = generator.assembled_query(DISPLACEMENT_SHADER, Query::new("Variant")).expect("displacement ID");
+	let query = generator
+		.assembled_query(DISPLACEMENT_SHADER, Query::new("Variant"))
+		.expect("displacement ID");
 	assert!(query.predicates.is_empty());
 }
 
@@ -571,7 +713,10 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 
 	let builtins = besl::Builtins::new();
 	let untextured = SWAY_GRAPH
-		.replace(r#"{ name: "gust_texel", node: "image", texture: "gust_map", type: "float", texcoord: "uv" },"#, "")
+		.replace(
+			r#"{ name: "gust_texel", node: "image", texture: "gust_map", type: "float", texcoord: "uv" },"#,
+			"",
+		)
 		.replace(r#"in2: "gust_texel""#, "in2: 1.0");
 	let executable = with_displacement_program(&untextured, "7", 0.5, |p| compile(&besl::lex(&builtins, p).expect("link")));
 
@@ -589,26 +734,42 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 	positions.write(source as usize, Value::Vec3F(rest)).unwrap();
 	positions.write(destination as usize, Value::Vec3F([7.0, 8.0, 9.0])).unwrap();
 	normals.write(source as usize, Value::Vec2U16(normal)).unwrap();
-	uvs.write(source as usize, Value::Vec2F16([half::f16::from_f32(0.5); 2])).unwrap();
+	uvs.write(source as usize, Value::Vec2F16([half::f16::from_f32(0.5); 2]))
+		.unwrap();
 
 	let (block, gust, lift, time) = (3u32, 2.0f32, 0.25f32, 0.5f32);
 	let mut mesh_instances = executable.array_buffer("mesh_instances", 1);
-	mesh_instances.write(Place::from(0).member("model"), Value::Mat4x3F([2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 10.0, 0.0, 0.0])).unwrap();
-	mesh_instances.write(Place::from(0).member("material"), Value::U32(block << 16)).unwrap();
+	mesh_instances
+		.write(
+			Place::from(0).member("model"),
+			Value::Mat4x3F([2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 10.0, 0.0, 0.0]),
+		)
+		.unwrap();
+	mesh_instances
+		.write(Place::from(0).member("material"), Value::U32(block << 16))
+		.unwrap();
 	let mut parameters = executable.array_buffer("material_parameters", 8);
 	parameters.write(block as usize, Value::Vec4F([gust, 0.0, 0.0, 0.0])).unwrap();
-	parameters.write(block as usize + 1, Value::Vec4F([lift, 0.0, 0.0, 0.0])).unwrap();
+	parameters
+		.write(block as usize + 1, Value::Vec4F([lift, 0.0, 0.0, 0.0]))
+		.unwrap();
 	let mut frame = executable.buffer("frame");
 	frame.write("time", Value::F32(time)).unwrap();
 
 	let (record, first_chunk) = (1u32, DISPLACEMENT_CHUNKS_PER_ROW);
 	let mut dispatches = executable.array_buffer("displacement_dispatches", 2);
 	for (field, value) in [
-		("source_vertex_base", source_base), ("destination_vertex_base", destination_base),
-		("vertex_count", local + 1), ("instance_index", 0), ("displacement_arm", 7),
-		("previous", DisplacementPrevious::FromRange as u32), ("first_chunk", first_chunk),
+		("source_vertex_base", source_base),
+		("destination_vertex_base", destination_base),
+		("vertex_count", local + 1),
+		("instance_index", 0),
+		("displacement_arm", 7),
+		("previous", DisplacementPrevious::FromRange as u32),
+		("first_chunk", first_chunk),
 	] {
-		dispatches.write(Place::from(record as usize).member(field), Value::U32(value)).unwrap();
+		dispatches
+			.write(Place::from(record as usize).member(field), Value::U32(value))
+			.unwrap();
 	}
 	let chunk_count = first_chunk + 2;
 	let mut chunks = executable.array_buffer("displacement_chunks", chunk_count as usize);
@@ -616,8 +777,15 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 	let mut push_constant = executable.push_constant_buffer();
 	push_constant.write("chunk_count", Value::U32(chunk_count)).unwrap();
 
-	let lane = besl::vm::Lane { thread_id: [67, 1], thread_idx: 3, ..besl::vm::Lane::default() };
-	let mut run = |positions: &mut besl::vm::Buffer, normals: &mut besl::vm::Buffer, previous: &mut besl::vm::Buffer, dispatches: &mut besl::vm::Buffer| {
+	let lane = besl::vm::Lane {
+		thread_id: [67, 1],
+		thread_idx: 3,
+		..besl::vm::Lane::default()
+	};
+	let mut run = |positions: &mut besl::vm::Buffer,
+	               normals: &mut besl::vm::Buffer,
+	               previous: &mut besl::vm::Buffer,
+	               dispatches: &mut besl::vm::Buffer| {
 		let mut descriptors = executable.bindings();
 		descriptors.bind_buffer("vertex_positions", positions);
 		descriptors.bind_buffer("vertex_normals", normals);
@@ -629,7 +797,9 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 		descriptors.bind_buffer("displacement_dispatches", dispatches);
 		descriptors.bind_buffer("displacement_chunks", &mut chunks);
 		descriptors.bind_push_constant(&mut push_constant);
-		executable.run_lane(&mut descriptors, &crate::rendering::shaders::shader_vm_test::config(), lane).expect("displacement VM");
+		executable
+			.run_lane(&mut descriptors, &crate::rendering::shaders::shader_vm_test::config(), lane)
+			.expect("displacement VM");
 	};
 	let assert_close3 = |actual: [f32; 3], expected: [f32; 3], tol: f32| {
 		for (i, (a, e)) in actual.into_iter().zip(expected).enumerate() {
@@ -649,17 +819,33 @@ fn displacement_moves_a_vertex_by_its_material_in_the_besl_vm() {
 	let sway = 0.5 * gust * (time + 12.0f32).sin() * rest[1];
 	let moved = read_pos(&positions, destination);
 	assert_close3(moved, [rest[0] + sway / 2.0, rest[1], rest[2] + lift / 2.0], 0.001);
-	assert_close3(read_delta(&previous, destination), [7.0 - moved[0], 8.0 - moved[1], 9.0 - moved[2]], 0.01);
+	assert_close3(
+		read_delta(&previous, destination),
+		[7.0 - moved[0], 8.0 - moved[1], 9.0 - moved[2]],
+		0.01,
+	);
 	assert_eq!(normals.read(destination as usize).unwrap(), Value::Vec2U16(normal));
 	assert_eq!(read_pos(&positions, source), rest);
 
-	dispatches.write(Place::from(record as usize).member("previous"), Value::U32(DisplacementPrevious::IsCurrent as u32)).unwrap();
+	dispatches
+		.write(
+			Place::from(record as usize).member("previous"),
+			Value::U32(DisplacementPrevious::IsCurrent as u32),
+		)
+		.unwrap();
 	run(&mut positions, &mut normals, &mut previous, &mut dispatches);
 	assert_eq!(read_delta(&previous, destination), [0.0; 3]);
 
 	let skinned_delta = [0.5_f32, -0.25, 1.0];
-	previous.write(destination as usize, Value::Vec3F16(skinned_delta.map(half::f16::from_f32))).unwrap();
-	dispatches.write(Place::from(record as usize).member("previous"), Value::U32(DisplacementPrevious::FromSkinning as u32)).unwrap();
+	previous
+		.write(destination as usize, Value::Vec3F16(skinned_delta.map(half::f16::from_f32)))
+		.unwrap();
+	dispatches
+		.write(
+			Place::from(record as usize).member("previous"),
+			Value::U32(DisplacementPrevious::FromSkinning as u32),
+		)
+		.unwrap();
 	run(&mut positions, &mut normals, &mut previous, &mut dispatches);
 	assert_close3(
 		read_delta(&previous, destination),

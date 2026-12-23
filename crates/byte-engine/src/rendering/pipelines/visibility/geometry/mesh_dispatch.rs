@@ -37,7 +37,7 @@ const _: () = assert!(
 ///
 /// Such an instance takes one work item for each meshlet where a larger one takes one for every 32, so the limit
 /// trades work items for fuller workgroups.
-pub(crate) const SHARED_INSTANCE_MESHLETS: u32 = 8;
+pub(crate) const SHARED_INSTANCE_MESHLETS: u32 = 16;
 const _: () = assert!(
 	SHARED_INSTANCE_MESHLETS <= CHUNK_MASK,
 	"A shared work item names its meshlet in the bits a chunk index takes."

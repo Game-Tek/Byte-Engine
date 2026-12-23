@@ -163,12 +163,21 @@ pub(super) fn surfel_scan_grants_young_and_changing_surfels_first_and_keeps_sett
 	);
 	assert_eq!(
 		set.granted_rays(),
-		rays(0, 0..30).chain(rays(3, 0..4)).chain(rays(4, 0..4)).chain(rays(5, 0..2)).collect::<Vec<_>>()
+		rays(0, 0..30)
+			.chain(rays(3, 0..4))
+			.chain(rays(4, 0..4))
+			.chain(rays(5, 0..2))
+			.collect::<Vec<_>>()
 	);
 	passes.run_grid(&mut set);
 	assert_eq!(
 		set.granted_rays(),
-		rays(0, 30..32).chain(rays(1, 0..28)).chain(rays(5, 2..4)).chain(rays(6, 0..4)).chain(rays(3, 0..4)).collect::<Vec<_>>()
+		rays(0, 30..32)
+			.chain(rays(1, 0..28))
+			.chain(rays(5, 2..4))
+			.chain(rays(6, 0..4))
+			.chain(rays(3, 0..4))
+			.collect::<Vec<_>>()
 	);
 }
 
@@ -179,7 +188,10 @@ pub(super) fn surfel_scan_grants_hit_spawned_surfels_regular_rays() {
 	set.place(0, [0.5, 0.05, 0.5], UP);
 	set.set_state(0, "bounce", 1);
 	passes.run_grid(&mut set);
-	assert_eq!((set.pool_count("priority_wanted"), set.pool_count("regular_wanted")), (0, SETTLED_RAYS));
+	assert_eq!(
+		(set.pool_count("priority_wanted"), set.pool_count("regular_wanted")),
+		(0, SETTLED_RAYS)
+	);
 }
 
 #[test]
@@ -197,7 +209,9 @@ pub(super) fn ray_hit_sort_orders_hits_by_material() {
 		set.hit_keys.write(ray, Value::U32(key)).expect("hit key");
 	}
 	for (mat, count) in counts.iter().enumerate() {
-		set.hit_sort.write(Place::from("counts").at(mat), Value::U32(*count)).expect("count");
+		set.hit_sort
+			.write(Place::from("counts").at(mat), Value::U32(*count))
+			.expect("count");
 	}
 	set.hit_sort.write("rays", Value::U32(hits.len() as u32)).expect("rays");
 

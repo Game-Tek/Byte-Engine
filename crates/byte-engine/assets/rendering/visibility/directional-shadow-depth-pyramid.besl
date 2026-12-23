@@ -14,6 +14,11 @@ DIRECTIONAL_SHADOW_PYRAMID_WORKGROUP_SIDE: const u32 = 8;
 shared_max: workgroup<f32, 2>;
 shared_min: workgroup<f32, 2>;
 
+push_constant: push_constant {
+	// Bit `layer` is set for each directional cascade redrawn this frame; clean layers exit immediately.
+	updated_cascades: u32,
+}
+
 largest: fn (quad: vec4f) -> f32 {
 	return max(max(quad.x, quad.y), max(quad.z, quad.w));
 }
@@ -27,6 +32,12 @@ main: fn (input: StageInput, shadow_depth_pyramid: ShadowDepthPyramid) -> void {
 	let tile: vec2u = input.thread_id / vec2u(DIRECTIONAL_SHADOW_PYRAMID_WORKGROUP_SIDE, DIRECTIONAL_SHADOW_PYRAMID_WORKGROUP_SIDE);
 	let coarse_height: u32 = source_extent.y / 32;
 	let shadow_layer: u32 = tile.y / coarse_height;
+	when (push_constant.updated_cascades & (1 << shadow_layer)) == 0 {
+		true => {
+			return;
+		}
+		false => {}
+	}
 	let layer_tile_y: u32 = tile.y % coarse_height;
 
 	// 6-bit Morton decode within the 32x32 tile (8x8 grid of 4x4-texel blocks).

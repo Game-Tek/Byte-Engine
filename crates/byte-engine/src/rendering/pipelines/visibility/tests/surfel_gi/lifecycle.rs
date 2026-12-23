@@ -57,7 +57,13 @@ pub(super) fn surfel_integrate_votes_out_a_surfel_buried_in_geometry() {
 	let mut grazing = SurfelSet::new(&passes);
 	let rays = settle_surfel(&passes, &mut grazing, 400.0, SETTLED_RECEIVED, 1.0);
 	for _ in 0..20 {
-		integrate_drawn_rays(&passes, &mut grazing, &rays, [ray(true), ray(false), ray(false), ray(false)], SETTLED_POINTS);
+		integrate_drawn_rays(
+			&passes,
+			&mut grazing,
+			&rays,
+			[ray(true), ray(false), ray(false), ray(false)],
+			SETTLED_POINTS,
+		);
 	}
 	assert_eq!(grazing.state(0, "touched"), 0);
 }
@@ -81,7 +87,10 @@ pub(super) fn surfel_integrate_forgets_old_rays_with_elapsed_frames() {
 		})
 		.collect();
 	assert!((moved[0] - 0.2 * 4.0 / 404.0).abs() < 0.0005, "{moved:?}");
-	assert!((moved[1] - 0.2 * 4.0 / (400.0 * (-2.0f32).exp() + 4.0)).abs() < 0.001, "{moved:?}");
+	assert!(
+		(moved[1] - 0.2 * 4.0 / (400.0 * (-2.0f32).exp() + 4.0)).abs() < 0.001,
+		"{moved:?}"
+	);
 }
 
 #[test]
@@ -95,7 +104,9 @@ pub(super) fn surfel_resolve_elects_the_least_covered_pixel_of_an_uncovered_tile
 	sink.resolve(&mut set);
 
 	assert_eq!(sink.spawn("requested"), Value::U32(1));
-	let Value::Vec3F(pos) = sink.spawn("position") else { panic!("spawn position") };
+	let Value::Vec3F(pos) = sink.spawn("position") else {
+		panic!("spawn position")
+	};
 	assert!(distance(pos, surfel) > NEAR_RADIUS * LOOKUP_SCALE, "{pos:?}");
 	assert!((pos[2] - WALL_DEPTH).abs() < 0.0001, "{pos:?}");
 	assert_eq!(sink.spawn("normal"), Value::U32(encode_normal(WALL_NORMAL)));
@@ -162,7 +173,9 @@ pub(super) fn surfel_allocate_spawns_from_the_free_stack_until_it_is_empty() {
 		set.set_pool_count("high_water", high_water);
 
 		let mut parameters = program.buffer("surfel_resolve_parameters");
-		parameters.write("spawn_tile_count", Value::U32(requests.len() as u32 + 1)).expect("tiles");
+		parameters
+			.write("spawn_tile_count", Value::U32(requests.len() as u32 + 1))
+			.expect("tiles");
 		let mut spawns = program.array_buffer("surfel_spawns", requests.len() + 1);
 		for (tile, pos) in requests.iter().enumerate() {
 			for (m, v) in [
@@ -175,7 +188,13 @@ pub(super) fn surfel_allocate_spawns_from_the_free_stack_until_it_is_empty() {
 			}
 		}
 
-		let lanes: Vec<_> = (0..64).map(|lane| Lane { thread_idx: lane, thread_id: [lane, 0], ..Lane::default() }).collect();
+		let lanes: Vec<_> = (0..64)
+			.map(|lane| Lane {
+				thread_idx: lane,
+				thread_id: [lane, 0],
+				..Lane::default()
+			})
+			.collect();
 		let mut descriptors = program.bindings();
 		set.bind(&program, &mut descriptors);
 		descriptors.bind_buffer("surfel_resolve_parameters", &mut parameters);
@@ -184,12 +203,25 @@ pub(super) fn surfel_allocate_spawns_from_the_free_stack_until_it_is_empty() {
 
 		let spawned: Vec<u32> = (0..4).filter(|&s| set.state(s, "life") == 1).collect();
 		assert_eq!(spawned, expected, "high_water={high_water}");
-		assert_eq!((set.pool_count("free_count"), set.pool_count("high_water"), set.pool_count("spawned")), (0, 4, 2));
+		assert_eq!(
+			(
+				set.pool_count("free_count"),
+				set.pool_count("high_water"),
+				set.pool_count("spawned")
+			),
+			(0, 4, 2)
+		);
 		let mut positions = Vec::new();
 		for slot in spawned {
 			assert_eq!(set.state(slot, "cell"), NO_SURFEL);
-			let Value::Vec3F(pos) = set.record(slot, "position") else { panic!("pos") };
-			let (light, prior) = if pos == requests[0] { (parent_light, 32.0) } else { ([f16::ZERO; 4], 0.0) };
+			let Value::Vec3F(pos) = set.record(slot, "position") else {
+				panic!("pos")
+			};
+			let (light, prior) = if pos == requests[0] {
+				(parent_light, 32.0)
+			} else {
+				([f16::ZERO; 4], 0.0)
+			};
 			assert_eq!(set.record(slot, "irradiance"), Value::Vec4F16(light));
 			assert_eq!(set.record(slot, "weight"), Value::F32(prior / MATURE_RAYS));
 			assert_eq!(set.estimate(slot, "mean"), Value::Vec4F(light.map(f16::to_f32)));

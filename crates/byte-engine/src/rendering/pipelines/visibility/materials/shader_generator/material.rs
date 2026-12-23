@@ -785,7 +785,11 @@ pub(super) fn decal_body<'a>(graph: &'a bemx::Graph, parameters: &'a [MaterialPa
 	lowering.drain_statements_into(&mut statements);
 	let clamped = Node::call(
 		"clamp",
-		vec![opacity.syntax, Node::literal_expression("0.0"), Node::literal_expression("1.0")],
+		vec![
+			opacity.syntax,
+			Node::literal_expression("0.0"),
+			Node::literal_expression("1.0"),
+		],
 	);
 	statements.push(Node::let_assignment(
 		"decal_coverage",

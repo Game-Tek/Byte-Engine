@@ -206,7 +206,11 @@ impl VisibilityPipelineSettings {
 		}
 		let mut settings = Self::default();
 		set(&parameters, SHADOW_MAP_BUDGET_PARAMETER, &mut settings.shadow_map_budget_mib);
-		set(&parameters, SHADOW_UPDATE_TEXELS_PARAMETER, &mut settings.shadow_update_texels);
+		set(
+			&parameters,
+			SHADOW_UPDATE_TEXELS_PARAMETER,
+			&mut settings.shadow_update_texels,
+		);
 		// Geometry capacity: each parameter overrides one scene-wide geometry buffer's element count.
 		let geometry_capacity = &mut settings.geometry_capacity;
 		for (stream, capacity) in [
@@ -232,7 +236,11 @@ impl VisibilityPipelineSettings {
 			// Scale default deformed prefix to 1/4 of raised `vertex-capacity` so skinned/displaced scenes still fit.
 			geometry_capacity.deformed_vertices = geometry_capacity.deformed_vertices.max(geometry_capacity.vertices / 4);
 		}
-		set(&parameters, MESHLET_VERTICES_PARAMETER, &mut geometry_capacity.meshlet_vertices);
+		set(
+			&parameters,
+			MESHLET_VERTICES_PARAMETER,
+			&mut geometry_capacity.meshlet_vertices,
+		);
 		let instance_capacity = &mut settings.instance_capacity;
 		for (table, capacity) in [
 			("capacity", &mut instance_capacity.instances),
@@ -248,7 +256,11 @@ impl VisibilityPipelineSettings {
 			parse(&parameters, DIRECTIONAL_SHADOW_SPLIT_BLEND_PARAMETER).unwrap_or(default_splits.logarithmic_share()),
 		)
 		.unwrap_or_else(|reason| panic!("{reason}"));
-		set(&parameters, DIRECTIONAL_SHADOW_FITTING_PARAMETER, &mut settings.cascade_fitting);
+		set(
+			&parameters,
+			DIRECTIONAL_SHADOW_FITTING_PARAMETER,
+			&mut settings.cascade_fitting,
+		);
 		set(
 			&parameters,
 			DIRECTIONAL_SHADOW_RESOLUTION_PARAMETER,
@@ -405,10 +417,7 @@ pub(crate) struct VisibilityRuntimeSettings {
 
 impl VisibilityRuntimeSettings {
 	/// Registers all visibility runtime configuration ports through `configure` with defaults matching `settings`.
-	pub(crate) fn new(
-		mut configure: impl FnMut(&str) -> ConfigurationPort,
-		settings: &VisibilityPipelineSettings,
-	) -> Self {
+	pub(crate) fn new(mut configure: impl FnMut(&str) -> ConfigurationPort, settings: &VisibilityPipelineSettings) -> Self {
 		Self {
 			ambient_occlusion: Configured::new(
 				configure("render.ambient-occlusion."),
@@ -535,6 +544,14 @@ impl<T> PublishedArms<T> {
 		self.published.as_ref().map(|(_, payload)| payload)
 	}
 
+	/// Returns the dense `0..N-1` position of `key` in the shader's sorted arm table, if published and present.
+	fn index_of(&self, key: u32) -> Option<u32> {
+		self.published
+			.as_ref()
+			.and_then(|(keys, _)| keys.binary_search(&key).ok())
+			.map(|index| index as u32)
+	}
+
 	/// Returns whether the shader is loading, or baking again, so a material it lacks waits for it.
 	fn is_loading(&self) -> bool {
 		self.loading
@@ -591,6 +608,7 @@ struct LoadedMaterial {
 /// Compiled uber material-evaluation shader pipeline and dispatch name for one phase.
 struct UberShaderPayload {
 	pipeline: ghi::PipelineHandle,
+	compact_pipeline: Option<ghi::PipelineHandle>,
 	/// The name of its dispatch in the material lists, made once so rebuilding the lists does not allocate it.
 	name: Arc<str>,
 }
@@ -1637,6 +1655,8 @@ impl VisibilityWorld {
 				// Each frame names the level and the parameter block the instance reads.
 				shader_mesh_instance: ShaderMeshInstance::new(model, primitive.material_index),
 				bounding_sphere: primitive.bounding_sphere,
+				bounds_min: primitive.bounds_min,
+				bounds_max: primitive.bounds_max,
 				lods,
 				residency: self.mesh_residencies.slot(key, index as u32),
 				lightmap: self.lightmaps.instance(handle, index as u32),
@@ -2221,12 +2241,7 @@ impl VisibilityWorld {
 	}
 
 	/// Uploads camera views (view 0 = first sink) and shadow views (drawn view for cached maps, or CPU fit for [`super::render_pass::CascadeFitPass`]).
-	fn write_views(
-		&self,
-		frame: &mut ghi::implementation::Frame,
-		sinks: &[Sink],
-		plan: &ShadowUpdatePlan,
-	) {
+	fn write_views(&self, frame: &mut ghi::implementation::Frame, sinks: &[Sink], plan: &ShadowUpdatePlan) {
 		if sinks.is_empty() {
 			return;
 		}
@@ -2256,9 +2271,8 @@ impl VisibilityWorld {
 		}
 		for (position, faces) in current.points.iter().enumerate() {
 			for (face, current_view) in faces.iter().enumerate() {
-				views[POINT_SHADOW_VIEW_OFFSET + position * POINT_SHADOW_FACE_COUNT + face] = plan
-					.point_face_view(states, current, position, face)
-					.unwrap_or(*current_view);
+				views[POINT_SHADOW_VIEW_OFFSET + position * POINT_SHADOW_FACE_COUNT + face] =
+					plan.point_face_view(states, current, position, face).unwrap_or(*current_view);
 			}
 		}
 	}
@@ -2296,7 +2310,12 @@ fn fill_shadow_views(
 	}));
 	out.cones.extend(shadows.cones.iter().map(|cone| {
 		let scale = ies_scales[cone.index].0;
-		ShaderViewData::from(make_cone_shadow_view(cone.light, cone.transform, SHADOW_DEFAULT_EXPOSURE_SCALE, scale))
+		ShaderViewData::from(make_cone_shadow_view(
+			cone.light,
+			cone.transform,
+			SHADOW_DEFAULT_EXPOSURE_SCALE,
+			scale,
+		))
 	}));
 	out.points.extend(shadows.points.iter().map(|point| {
 		let scale = ies_scales[point.index].0;

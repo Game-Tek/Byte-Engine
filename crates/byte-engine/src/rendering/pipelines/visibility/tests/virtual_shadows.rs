@@ -90,7 +90,9 @@ impl Pages {
 	}
 
 	fn set_entry(&mut self, slot: u32, value: u32) {
-		self.get_mut("page_table").write(slot as usize, Value::U32(value)).expect("entry");
+		self.get_mut("page_table")
+			.write(slot as usize, Value::U32(value))
+			.expect("entry");
 	}
 
 	fn owner(&self, physical: u32) -> u32 {
@@ -98,7 +100,9 @@ impl Pages {
 	}
 
 	fn set_owner(&mut self, physical: u32, value: u32) {
-		self.get_mut("page_owners").write(physical as usize, Value::U32(value)).expect("owner");
+		self.get_mut("page_owners")
+			.write(physical as usize, Value::U32(value))
+			.expect("owner");
 	}
 
 	fn run_lines(&mut self, program: &ExecutableProgram, threads: u32, width: u32) {
@@ -130,7 +134,10 @@ impl Pages {
 }
 
 fn program(name: &str) -> ExecutableProgram {
-	compile(&asset_program(&besl::Builtins::new(), &asset_source(&format!("visibility/{name}"))))
+	compile(&asset_program(
+		&besl::Builtins::new(),
+		&asset_source(&format!("visibility/{name}")),
+	))
 }
 
 #[test]
@@ -162,7 +169,10 @@ main: fn (input: StageInput) -> void {
 	descriptors.bind_buffer("cases", &mut cases);
 	descriptors.bind_buffer("levels", &mut levels);
 	let lanes: Vec<_> = (0..expected.len() as u32)
-		.map(|thread_idx| Lane { thread_idx, ..Lane::default() })
+		.map(|thread_idx| Lane {
+			thread_idx,
+			..Lane::default()
+		})
 		.collect();
 	run_workgroup(&program, descriptors, &lanes);
 	for (i, (case, level)) in expected.iter().enumerate() {
@@ -204,9 +214,15 @@ fn allocation_takes_free_pages_then_unneeded_ones_then_fails() {
 	let requested = [10, 11, 12, 13];
 	for (i, slot) in requested.into_iter().enumerate() {
 		pages.set_entry(slot, PAGE_REQUESTED | PAGE_VISITED);
-		pages.get_mut("requests").write(Place::from("slots").at(i), Value::U32(slot)).expect("slot");
+		pages
+			.get_mut("requests")
+			.write(Place::from("slots").at(i), Value::U32(slot))
+			.expect("slot");
 	}
-	pages.get_mut("requests").write("count", Value::U32(requested.len() as u32)).expect("count");
+	pages
+		.get_mut("requests")
+		.write("count", Value::U32(requested.len() as u32))
+		.expect("count");
 
 	pages.run_lines(&find_free, 4, LINE_WORKGROUP);
 	pages.run_lines(&allocate, 4, LINE_WORKGROUP);
@@ -223,7 +239,10 @@ fn allocation_takes_free_pages_then_unneeded_ones_then_fails() {
 	assert_eq!(pages.entry(200), 0);
 	assert_eq!(pages.entry(100), PAGE_ALLOCATED | PAGE_VISITED | 1);
 	assert_eq!(pages.entry(13) & PAGE_ALLOCATED, 0);
-	assert_eq!((read_u32(pages.get("dispatches"), 0), read_u32(pages.get("dispatches"), 3)), (1, 4));
+	assert_eq!(
+		(read_u32(pages.get("dispatches"), 0), read_u32(pages.get("dispatches"), 3)),
+		(1, 4)
+	);
 }
 
 #[test]
@@ -237,7 +256,11 @@ fn the_page_hierarchy_ors_dirty_pages_up_to_its_root() {
 
 	for level in 0..16 {
 		let lanes: Vec<_> = (0..256)
-			.map(|lane| Lane { thread_idx: lane, threadgroup_position: level, ..Lane::default() })
+			.map(|lane| Lane {
+				thread_idx: lane,
+				threadgroup_position: level,
+				..Lane::default()
+			})
 			.collect();
 		run_workgroup(&hierarchy, pages.bind(&hierarchy), &lanes);
 	}
@@ -248,7 +271,11 @@ fn the_page_hierarchy_ors_dirty_pages_up_to_its_root() {
 		let (x, y) = (5 >> mip, 7 >> mip);
 		for entry in 0..side * side {
 			let expected = u32::from(entry == y * side + x);
-			assert_eq!(read_u32(pages.get("page_hierarchy"), HIERARCHY_ENTRIES + offset + entry), expected, "mip {mip} entry {entry}");
+			assert_eq!(
+				read_u32(pages.get("page_hierarchy"), HIERARCHY_ENTRIES + offset + entry),
+				expected,
+				"mip {mip} entry {entry}"
+			);
 		}
 	}
 	assert!((0..HIERARCHY_ENTRIES).all(|e| read_u32(pages.get("page_hierarchy"), e) == 0));

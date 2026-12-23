@@ -3,8 +3,26 @@
 
 use ::byte_engine::rendering::visibility::layouts::backdrop::*;
 
+push_constant: push_constant {
+	// Half-resolution destination origin and extent of the clipped backdrop rectangle.
+	origin_x: u32,
+	origin_y: u32,
+	extent_x: u32,
+	extent_y: u32,
+}
+
 main: fn (input: StageInput, backdrop: Backdrop) -> void {
-	let pixel: vec2u = input.thread_id;
+	when input.thread_id.x >= push_constant.extent_x || input.thread_id.y >= push_constant.extent_y {
+		true => {
+			return;
+		}
+		false => {}
+	}
+
+	let pixel: vec2u = vec2u(
+		push_constant.origin_x + input.thread_id.x,
+		push_constant.origin_y + input.thread_id.y
+	);
 	let extent: vec2u = image_size(backdrop.color);
 	when pixel.x >= extent.x || pixel.y >= extent.y {
 		true => {

@@ -9,52 +9,66 @@ use super::super::layout::set_layouts;
 use crate::rendering::SetLayout;
 use crate::rendering::render_pass::RenderPassBuilder;
 
-/// The G-buffer attachments, in the order the surface shaders' outputs and the `GBuffer` layer's attachment indices
-/// take them, as the rendering reference's deferred G-buffer lists them, with their names in the layer.
-const GBUFFER: [(&str, &str, ghi::Formats); GBUFFER_ATTACHMENTS] = [
+/// The core G-buffer attachments present in every deferred frame (locations 0..5).
+const GBUFFER_CORE: [(&str, &str, ghi::Formats); GBUFFER_CORE_ATTACHMENTS] = [
 	("G-Buffer Albedo", "surface_albedo", ghi::Formats::RGBA8sRGB),
 	("G-Buffer Normal", "surface_normal", ghi::Formats::U32),
 	("G-Buffer Emission", "surface_emission", ghi::Formats::RGBu11u11u10),
 	("G-Buffer Geometry", "surface_geometry", ghi::Formats::U32),
-	("G-Buffer Indirect", "surface_indirect", ghi::Formats::U32),
 	("G-Buffer Scattering", "surface_scattering", ghi::Formats::RGBA8UNORM),
 ];
 
-/// The number of G-buffer attachments.
-pub(crate) const GBUFFER_ATTACHMENTS: usize = 6;
+/// Optional G-buffer attachment (location 7) holding SSGI base normals or lightmap irradiance; omitted under Surfel/Probe GI.
+const GBUFFER_INDIRECT: (&str, &str, ghi::Formats) = ("G-Buffer Indirect", "surface_indirect", ghi::Formats::U32);
+
+/// Core G-buffer attachment count (always attached).
+pub(crate) const GBUFFER_CORE_ATTACHMENTS: usize = 5;
 
 /// The raster pipeline the lighting shader draws with, as the bake names it; the loader gives it the lighting shader as
 /// the fragment.
 pub(crate) const LIGHTING_PIPELINE: &str = "byte_engine/rendering/visibility/deferred-lighting.pipeline";
 
+/// The 7-color-attachment compact lighting pipeline (omitting `surface_indirect`) for Surfel/Probe GI frames.
+pub(crate) const LIGHTING_COMPACT_PIPELINE: &str = "byte_engine/rendering/visibility/deferred-lighting-compact.pipeline";
+
 /// The additive raster pipeline the local-lights shader draws with, after [`LIGHTING_PIPELINE`] when local lights exist.
 pub(crate) const LIGHTING_LOCAL_PIPELINE: &str = "byte_engine/rendering/visibility/deferred-lighting-local.pipeline";
+
+/// The 7-color-attachment compact local-lights pipeline (omitting `surface_indirect`).
+pub(crate) const LIGHTING_LOCAL_COMPACT_PIPELINE: &str =
+	"byte_engine/rendering/visibility/deferred-lighting-local-compact.pipeline";
 
 /// The raster pipeline the surface shaders draw with; the loader gives each one its surface shader as the fragment.
 pub(crate) const SURFACE_PIPELINE: &str = "byte_engine/rendering/visibility/deferred-surface.pipeline";
 
-/// The raster pipeline that writes the background's motion, named as [`super::Pipelines::request`] takes it. Its
-/// depth test passes only where no surface was drawn, the pixels every other draw of the pass skips.
-const BACKGROUND_PIPELINES: [&str; 1] = ["deferred-background"];
+/// The 7-color-attachment compact surface pipeline (omitting `surface_indirect`).
+pub(crate) const SURFACE_COMPACT_PIPELINE: &str = "byte_engine/rendering/visibility/deferred-surface-compact.pipeline";
 
-/// The attachment index of `Lit` in the deferred render pass, right after the G-buffer attachments.
-const LIT_ATTACHMENT: usize = GBUFFER_ATTACHMENTS;
+/// The raster pipelines that write the background's motion (full 8-color, then compact 7-color).
+const BACKGROUND_PIPELINES: [&str; 2] = ["deferred-background", "deferred-background-compact"];
+
+/// The attachment index of `Lit` in the deferred render pass, right after the 5 core G-buffer attachments.
+pub(crate) const LIT_ATTACHMENT: usize = GBUFFER_CORE_ATTACHMENTS;
 
 /// The attachment index of the transient local-lights diffuse target in the deferred render pass.
-const LOCAL_DIFFUSE_ATTACHMENT: usize = GBUFFER_ATTACHMENTS + 1;
+pub(crate) const LOCAL_DIFFUSE_ATTACHMENT: usize = GBUFFER_CORE_ATTACHMENTS + 1;
 
-/// The `DeferredTargets` struct holds the transient images created for one sink's deferred render pass: the G-buffer
-/// attachments written by surface shaders and the local-diffuse attachment written by the local-lights pass.
+/// The optional attachment index of `surface_indirect` (attached only when SSGI or Baked GI is active).
+pub(crate) const INDIRECT_ATTACHMENT: usize = GBUFFER_CORE_ATTACHMENTS + 2;
+
+/// The `DeferredTargets` struct holds the transient images created for one sink's deferred render pass: the core
+/// G-buffer attachments, the local-diffuse attachment, and the optional `surface_indirect` attachment.
 #[derive(Clone, Copy)]
 pub(crate) struct DeferredTargets {
-	pub(crate) gbuffer: [ghi::BaseImageHandle; GBUFFER_ATTACHMENTS],
+	pub(crate) gbuffer: [ghi::BaseImageHandle; GBUFFER_CORE_ATTACHMENTS],
 	pub(crate) local_diffuse: ghi::BaseImageHandle,
+	pub(crate) indirect: ghi::BaseImageHandle,
 }
 
 /// Creates a sink's deferred transient attachments: the G-buffer and the local-lights diffuse target, which the
 /// deferred render pass alone uses.
 pub(crate) fn create_gbuffer_targets(render_pass_builder: &mut RenderPassBuilder<'_>) -> DeferredTargets {
-	let gbuffer = GBUFFER.map(|(name, _, format)| {
+	let gbuffer = GBUFFER_CORE.map(|(name, _, format)| {
 		render_pass_builder
 			.create_transient_render_target(ghi::resources::image::Builder::new(format, ghi::Uses::empty()).name(name))
 			.into()
@@ -65,7 +79,16 @@ pub(crate) fn create_gbuffer_targets(render_pass_builder: &mut RenderPassBuilder
 				.name("Deferred Local Diffuse"),
 		)
 		.into();
-	DeferredTargets { gbuffer, local_diffuse }
+	let indirect = render_pass_builder
+		.create_transient_render_target(
+			ghi::resources::image::Builder::new(GBUFFER_INDIRECT.2, ghi::Uses::empty()).name(GBUFFER_INDIRECT.0),
+		)
+		.into();
+	DeferredTargets {
+		gbuffer,
+		local_diffuse,
+		indirect,
+	}
 }
 
 /// The `DeferredEvaluation` struct holds what a sink's deferred render pass draws with besides material evaluation's
@@ -80,8 +103,8 @@ pub(super) struct DeferredEvaluation {
 	point_sampler: ghi::SamplerHandle,
 	/// Absent until the lighting shaders, which alone take the set's layer, compiled.
 	gbuffer_descriptor_set: Option<ghi::DescriptorSetHandle>,
-	/// The pipeline that writes the background's motion; see [`BACKGROUND_PIPELINES`].
-	background: super::Pipelines<1>,
+	/// The pipelines that write the background's motion (full, compact); see [`BACKGROUND_PIPELINES`].
+	background: super::Pipelines<2>,
 }
 
 /// The `DeferredHandles` struct copies the GPU handles [`DeferredEvaluation`] needs during command recording.
@@ -122,8 +145,11 @@ impl DeferredEvaluation {
 		}
 		let descriptor_set = layout.create_set(frame, "G-Buffer Descriptor Set");
 		let set = layout.binder(descriptor_set);
-		for (attachment, (_, name, _)) in self.targets.gbuffer.into_iter().zip(GBUFFER) {
+		for (attachment, (_, name, _)) in self.targets.gbuffer.into_iter().zip(GBUFFER_CORE) {
 			frame.write(&[set.image(name, attachment)]);
+		}
+		if layout.interface().binding(GBUFFER_INDIRECT.1).is_some() {
+			frame.write(&[set.image(GBUFFER_INDIRECT.1, self.targets.indirect)]);
 		}
 		frame.write(&[
 			set.image("local_diffuse", self.targets.local_diffuse),
@@ -132,12 +158,16 @@ impl DeferredEvaluation {
 		self.gbuffer_descriptor_set = Some(descriptor_set);
 	}
 
-	/// Returns the compiled pipeline that writes the background's motion, or `None` while it is still compiling.
+	/// Returns the compiled pipeline that writes the background's motion (`use_indirect` selects 8-color vs 7-color),
+	/// or `None` while it is still compiling.
 	pub(super) fn background_pipeline(
 		&self,
 		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
+		use_indirect: bool,
 	) -> Option<ghi::PipelineHandle> {
-		self.background.resolve(pipelines).map(|[pipeline]| pipeline)
+		self.background
+			.resolve(pipelines)
+			.map(|[full, compact]| if use_indirect { full } else { compact })
 	}
 
 	/// Returns a `Copy` snapshot of the handles needed while recording commands, or `None` before [`Self::create_set`].
@@ -165,6 +195,7 @@ impl DeferredHandles {
 		&self,
 		c: &mut ghi::implementation::CommandBufferRecording,
 		extent: utils::Extent,
+		use_indirect: bool,
 		surfaces: impl IntoIterator<Item = ghi::PipelineHandle>,
 		lighting_pipeline: ghi::PipelineHandle,
 		local_lighting: Option<(ghi::PipelineHandle, ([u32; 2], utils::Extent))>,
@@ -177,22 +208,23 @@ impl DeferredHandles {
 			RasterizationRenderPassMode as _,
 		};
 
-		let mut attachments = [ghi::AttachmentInformation::depth(
+		let depth = ghi::AttachmentInformation::depth(
 			self.depth,
 			ghi::Layouts::RenderTarget,
 			ghi::LoadOp::Load,
 			ghi::StoreOp::Discard,
 		)
 		.format(ghi::Formats::Depth32)
-		.read_only(); GBUFFER_ATTACHMENTS + 3];
-		for index in 0..GBUFFER_ATTACHMENTS {
+		.read_only();
+		let mut attachments = [depth; GBUFFER_CORE_ATTACHMENTS + 4];
+		for index in 0..GBUFFER_CORE_ATTACHMENTS {
 			attachments[index] = ghi::AttachmentInformation::color(
 				self.targets.gbuffer[index],
 				ghi::Layouts::RenderTarget,
 				ghi::LoadOp::Discard,
 				ghi::StoreOp::Discard,
 			)
-			.format(GBUFFER[index].2);
+			.format(GBUFFER_CORE[index].2);
 		}
 		attachments[LIT_ATTACHMENT] = ghi::AttachmentInformation::color(
 			self.lit,
@@ -208,14 +240,33 @@ impl DeferredHandles {
 			ghi::StoreOp::Discard,
 		)
 		.format(crate::rendering::SCENE_COLOR_FORMAT);
-		let render_pass = c.start_render_pass(extent, &attachments);
+		// Omit `surface_indirect` (attachment 7) under Surfel GI / Probe GI / GI off to trim tile imageblock memory.
+		let attachment_slice = if use_indirect {
+			attachments[INDIRECT_ATTACHMENT] = ghi::AttachmentInformation::color(
+				self.targets.indirect,
+				ghi::Layouts::RenderTarget,
+				ghi::LoadOp::Discard,
+				ghi::StoreOp::Discard,
+			)
+			.format(GBUFFER_INDIRECT.2);
+			attachments[INDIRECT_ATTACHMENT + 1] = depth;
+			&attachments[..INDIRECT_ATTACHMENT + 2]
+		} else {
+			attachments[LOCAL_DIFFUSE_ATTACHMENT + 1] = depth;
+			&attachments[..LOCAL_DIFFUSE_ATTACHMENT + 2]
+		};
+		let render_pass = c.start_render_pass(extent, attachment_slice);
 		for pipeline in surfaces {
 			let bound = render_pass.bind_raster_pipeline(pipeline);
 			bound.bind_descriptor_sets(&descriptor_sets);
 			bound.write_push_constant(0, push_constant);
 			bound.draw(3, 1, 0, 0);
 		}
-		render_pass.read_attachments(&[0, 1, 2, 3, 4, 5]);
+		if use_indirect {
+			render_pass.read_attachments(&[0, 1, 2, 3, 4, INDIRECT_ATTACHMENT as u8]);
+		} else {
+			render_pass.read_attachments(&[0, 1, 2, 3, 4]);
+		}
 		let [scene, visibility, evaluation, shadows] = descriptor_sets;
 		let lighting_sets = [scene, visibility, evaluation, shadows, self.gbuffer_descriptor_set];
 		if let Some((local_pipeline, (origin, scissor_extent))) = local_lighting {
@@ -389,7 +440,11 @@ mod tests {
 		assert!(origin[0] > 350 && origin[0] < 410, "origin x = {}", origin[0]);
 		assert!(origin[1] > 350 && origin[1] < 410, "origin y = {}", origin[1]);
 		assert!(scissor.width() > 190 && scissor.width() < 230, "width = {}", scissor.width());
-		assert!(scissor.height() > 190 && scissor.height() < 230, "height = {}", scissor.height());
+		assert!(
+			scissor.height() > 190 && scissor.height() < 230,
+			"height = {}",
+			scissor.height()
+		);
 		// Camera inside the light's sphere covers the full extent.
 		assert_eq!(
 			local_lights_scissor(&[point_light([0.0, 0.0, 0.5], 5.0)], &view, extent, 1.0),

@@ -943,5 +943,5 @@ use maths_rs::{Vec3f, cross, dist, dot};
 use resource_management::resources::geometry::mesh::MAX_PRIMITIVE_LODS;
 
 use crate::configuration::{Accepts, Read, Setting};
-use crate::rendering::field_setting;
 use crate::rendering::Sink;
+use crate::rendering::field_setting;

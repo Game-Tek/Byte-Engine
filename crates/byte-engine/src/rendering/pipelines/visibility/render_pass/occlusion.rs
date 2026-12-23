@@ -61,14 +61,22 @@ pub(crate) enum OcclusionPhase {
 	Pages = 4,
 }
 
-/// The `OcclusionCulling` struct owns one sink's max depth pyramid, its record of unoccluded meshlets, and the
-/// descriptor set the camera's visibility passes bind to cull against them.
+/// Returns the power-of-two entry count of the stable occlusion visibility table for `meshlet_groups`.
+pub(crate) const fn occlusion_table_len(meshlet_groups: u32) -> usize {
+	let len = meshlet_groups as usize;
+	if len < 64 { 64 } else { len.next_power_of_two() }
+}
+
+/// The `OcclusionCulling` struct owns one sink's max depth pyramid, its double-buffered record of unoccluded meshlets,
+/// and the descriptor sets the camera's visibility passes bind to cull against them.
 ///
 /// Call [`Self::prepare`] each frame, and record the build between the early and the late opaque pass. Every meshlet
-/// pass binds [`Self::descriptor_set`] next to the base set, because the shared task shader declares its resources.
+/// pass binds [`Self::static_descriptor_set`] (or [`Self::descriptor_set`] for the camera's early/late passes) next to
+/// the base set, because the task shaders declare its resources.
 pub(super) struct OcclusionCulling {
-	/// Gives the camera's task shader the pyramid and the record of unoccluded meshlets.
-	pub(super) descriptor_set: ghi::DescriptorSetHandle,
+	/// Double-buffered descriptor sets swapping `occlusion_visibility` (immutable previous frame) and
+	/// `occlusion_visibility_next` (current frame) each frame so hash collisions never race between early and late.
+	descriptor_sets: [ghi::DescriptorSetHandle; 2],
 	/// The base stage's set, with the sink's depth and mips zero through four, and the tail stage's, with mip four
 	/// and the levels above it.
 	build_descriptor_sets: [ghi::DescriptorSetHandle; 2],
@@ -106,23 +114,36 @@ impl OcclusionCulling {
 		);
 		// The seed fetches exact texels, so the sampler only completes the descriptor.
 		let point_sampler = context.build_sampler(super::point_sampler());
-		let visibility = context.build_buffer::<[u32]>(
+		let table_len = occlusion_table_len(meshlet_groups);
+		let visibility_a = context.build_buffer::<[u32]>(
 			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
-				.name("Occlusion Visibility")
-				.length(meshlet_groups as usize),
+				.name("Occlusion Visibility A")
+				.length(table_len),
+		);
+		let visibility_b = context.build_buffer::<[u32]>(
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
+				.name("Occlusion Visibility B")
+				.length(table_len),
 		);
 		let kept_meshlets = context.build_buffer(
 			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferSource).name("Kept Meshlets"),
 		);
 		let kept_meshlets_readback = context.build_buffer(super::readback_buffer("Kept Meshlets Readback"));
-		let descriptor_set = layouts.create_set(context, set_layouts::OCCLUSION, "Occlusion Culling Descriptor Set", |set| {
-			[
-				// The layer fixes the max_depth_pyramid's minimum sampler.
-				set.texture("occlusion_pyramid", max_depth_pyramid),
-				set.buffer("occlusion_visibility", visibility),
-				set.buffer("page_hierarchy", page_hierarchy),
-				set.buffer("kept_meshlets", kept_meshlets),
-			]
+		let descriptor_sets = [
+			(visibility_a, visibility_b, "Occlusion Culling Descriptor Set A"),
+			(visibility_b, visibility_a, "Occlusion Culling Descriptor Set B"),
+		]
+		.map(|(read_buf, write_buf, name)| {
+			layouts.create_set(context, set_layouts::OCCLUSION, name, |set| {
+				[
+					// The layer fixes the max_depth_pyramid's minimum sampler.
+					set.texture("occlusion_pyramid", max_depth_pyramid),
+					set.buffer("occlusion_visibility", read_buf),
+					set.buffer("page_hierarchy", page_hierarchy),
+					set.buffer("kept_meshlets", kept_meshlets),
+					set.buffer("occlusion_visibility_next", write_buf),
+				]
+			})
 		});
 		// The base stage writes the first levels from the depth, and the tail stage reduces the last of them into the rest.
 		let build_descriptor_sets = [
@@ -151,12 +172,22 @@ impl OcclusionCulling {
 		];
 
 		Self {
-			descriptor_set,
+			descriptor_sets,
 			build_descriptor_sets,
 			pipelines: Pipelines::request(pipeline_manager, ["hiz-base", "hiz-tail"]),
 			kept_meshlets,
 			kept_meshlets_readback,
 		}
+	}
+
+	/// Returns the ping-ponged occlusion descriptor set for `frame_index`, used by the camera's early and late passes.
+	pub(super) fn descriptor_set(&self, frame_index: u64) -> ghi::DescriptorSetHandle {
+		self.descriptor_sets[(frame_index & 1) as usize]
+	}
+
+	/// Returns a stable occlusion descriptor set for passes that only read the pyramid or page hierarchy.
+	pub(super) fn static_descriptor_set(&self) -> ghi::DescriptorSetHandle {
+		self.descriptor_sets[0]
 	}
 
 	/// Returns the buffer of kept-meshlet counts, to clear before a frame's first meshlet pass, and the copy that

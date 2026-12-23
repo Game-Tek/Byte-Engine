@@ -26,7 +26,9 @@ pub(super) fn read_slot(buffer: &besl::vm::Buffer, member: &str, slot: usize) ->
 }
 
 pub(super) fn write_slot(buffer: &mut besl::vm::Buffer, member: &str, slot: usize, value: u32) {
-	buffer.write(Place::from(member).at(slot), Value::U32(value)).expect("slot element");
+	buffer
+		.write(Place::from(member).at(slot), Value::U32(value))
+		.expect("slot element");
 }
 
 fn slot_counts(counts: &besl::vm::Buffer, slot: usize) -> [u32; 3] {
@@ -54,7 +56,11 @@ pub(super) fn prepass_for(name: &str, kind: ListKind) -> ExecutableProgram {
 	};
 	baked_asset(
 		&crate::rendering::shaders::shader_vm_test::asset_source(&format!("visibility/{name}")),
-		super::super::VisibilityFeatures { material_evaluation, subsurface: true, ..Default::default() },
+		super::super::VisibilityFeatures {
+			material_evaluation,
+			subsurface: true,
+			..Default::default()
+		},
 	)
 }
 
@@ -135,9 +141,13 @@ impl MappingRun {
 fn still_motion_parameters(program: &ExecutableProgram, width: u32) -> besl::vm::Buffer {
 	use math::{Degrees, Point, UnitVector};
 
-	let camera = crate::rendering::View::new_perspective(Degrees::new(60.0), 1.0, 0.1, 100.0, Point::origin(), UnitVector::z_axis());
+	let camera =
+		crate::rendering::View::new_perspective(Degrees::new(60.0), 1.0, 0.1, 100.0, Point::origin(), UnitVector::z_axis());
 	let sink = crate::rendering::Sink::new(camera, utils::Extent::rectangle(width, width), 0);
-	super::velocity::motion_parameter_buffer(program, super::super::render_pass::motion_parameters(&sink, camera, 1, true, true))
+	super::velocity::motion_parameter_buffer(
+		program,
+		super::super::render_pass::motion_parameters(&sink, camera, 1, true, true),
+	)
 }
 
 pub(super) fn run_pixel_mapping(
@@ -172,16 +182,29 @@ pub(super) fn mesh_materials_in_evaluations(
 	let mut mesh_instances = program.array_buffer(MESH_INSTANCES, mesh_count);
 	let mut evaluations = program.buffer(MATERIAL_EVALUATIONS);
 	for (mesh_index, material_index) in materials.into_iter().enumerate() {
-		mesh_instances.write(Place::from(mesh_index).member("material"), Value::U32(material_index)).expect("mesh");
-		evaluations.write(material_index as usize, Value::U32(evaluation(material_index))).expect("evaluation");
+		mesh_instances
+			.write(Place::from(mesh_index).member("material"), Value::U32(material_index))
+			.expect("mesh");
+		evaluations
+			.write(material_index as usize, Value::U32(evaluation(material_index)))
+			.expect("evaluation");
 	}
-	PrepassTables { mesh_instances, evaluations, work: identity_work(program, mesh_count) }
+	PrepassTables {
+		mesh_instances,
+		evaluations,
+		work: identity_work(program, mesh_count),
+	}
 }
 
 pub(super) fn visibility_texture(width: u32, instance: impl Fn(usize) -> u32) -> Texture {
 	let mut texture = Texture::new(width, width).expect("visibility fixture");
 	for lane in 0..(width * width) as usize {
-		texture.write_u32([lane as u32 % width, lane as u32 / width], instance_visibility(instance(lane))).expect("visibility texel");
+		texture
+			.write_u32(
+				[lane as u32 % width, lane as u32 / width],
+				instance_visibility(instance(lane)),
+			)
+			.expect("visibility texel");
 	}
 	texture
 }
@@ -220,18 +243,30 @@ pub(super) fn material_offset_scans_every_material_count() {
 	let mut expected_offset = 0;
 	for m in 0..super::super::layout::MAX_MATERIALS {
 		assert_eq!(read_u32(&offsets, m), expected_offset, "material {m} offset");
-		assert_eq!(slot_cursors(&scratch, m), [expected_offset, expected_offset + tiles(m)], "material {m} cursors");
+		assert_eq!(
+			slot_cursors(&scratch, m),
+			[expected_offset, expected_offset + tiles(m)],
+			"material {m} cursors"
+		);
 		let tile_groups = tiles(m).div_ceil(2);
 		let spare = idle(m) + tile_groups * 128 - tiles(m) * 64;
 		let groups = tile_groups + (count(m) - tiles(m)).saturating_sub(spare).div_ceil(128);
-		assert_eq!(read_vec3u(&dispatches, m), [groups.min(1024), groups.div_ceil(1024), 1], "material {m}");
+		assert_eq!(
+			read_vec3u(&dispatches, m),
+			[groups.min(1024), groups.div_ceil(1024), 1],
+			"material {m}"
+		);
 		expected_offset += count(m);
 	}
 }
 
 #[test]
 pub(super) fn visibility_material_compute_pipeline_counts_offsets_and_maps_valid_pixels() {
-	let (count_prog, offset_prog, map_prog) = (prepass("material-count.besl"), prepass("material-offset.besl"), prepass("pixel-mapping.besl"));
+	let (count_prog, offset_prog, map_prog) = (
+		prepass("material-count.besl"),
+		prepass("material-offset.besl"),
+		prepass("pixel-mapping.besl"),
+	);
 	let mut tables = mesh_materials(&count_prog, [2, 5, 2]);
 	let mut vis = visibility_texture(2, |t| [0, 1, u32::MAX, 2][t]);
 
@@ -241,7 +276,10 @@ pub(super) fn visibility_material_compute_pipeline_counts_offsets_and_maps_valid
 	let (offsets, mut scratch, dispatches) = run_material_offset(&offset_prog, &mut counts);
 	assert_eq!([2, 5, 6].map(|s| read_u32(&offsets, s)), [0, 2, 3]);
 	assert_eq!([2, 5].map(|s| read_slot(&counts, PIXELS, s)), [2, 1]);
-	assert_eq!([0, 2, 5].map(|s| read_vec3u(&dispatches, s)), [[0, 0, 1], [1, 1, 1], [1, 1, 1]]);
+	assert_eq!(
+		[0, 2, 5].map(|s| read_vec3u(&dispatches, s)),
+		[[0, 0, 1], [1, 1, 1], [1, 1, 1]]
+	);
 
 	let (mapping, _) = run_pixel_mapping(&map_prog, &mut tables, &mut scratch, &mut vis, 2);
 	assert_eq!([0, 1, 2].map(|i| read_vec2u16(&mapping, i)), [[1, 1], [2, 2], [2, 1]]);
@@ -250,7 +288,11 @@ pub(super) fn visibility_material_compute_pipeline_counts_offsets_and_maps_valid
 
 #[test]
 pub(super) fn materials_sharing_an_evaluation_slot_share_one_pixel_list() {
-	let (count_prog, offset_prog, map_prog) = (prepass("material-count.besl"), prepass("material-offset.besl"), prepass("pixel-mapping.besl"));
+	let (count_prog, offset_prog, map_prog) = (
+		prepass("material-count.besl"),
+		prepass("material-offset.besl"),
+		prepass("pixel-mapping.besl"),
+	);
 	let mut tables = mesh_materials_in_evaluations(&count_prog, [4, 6, 9], |m| u32::from(!matches!(m, 4 | 9)));
 	let mut vis = visibility_texture(2, |t| [0, 1, 2, 2][t]);
 
@@ -320,7 +362,11 @@ pub(super) fn prepasses_keep_every_slot_of_a_quad_of_256_slots() {
 	}
 	let (mapping, _) = run_pixel_mapping(&map_prog, &mut tables, &mut scratch, &mut vis, QUAD_WIDTH);
 	for m in 0..QUAD_SIZE {
-		assert_eq!(read_vec2u16(&mapping, m), [(m % QUAD_WIDTH as usize) as u16 + 1, (m / QUAD_WIDTH as usize) as u16 + 1], "material {m}");
+		assert_eq!(
+			read_vec2u16(&mapping, m),
+			[(m % QUAD_WIDTH as usize) as u16 + 1, (m / QUAD_WIDTH as usize) as u16 + 1],
+			"material {m}"
+		);
 		assert_eq!(read_slot(&scratch, PIXEL_CURSOR, m), m as u32 + 1, "material {m} cursor");
 	}
 }
@@ -347,8 +393,16 @@ pub(super) fn pixel_mapping_maps_shared_materials_exactly_once() {
 			.collect();
 		expected.sort_unstable();
 		let base = m * RANGE;
-		assert_eq!(read_slot(&scratch, PIXEL_CURSOR, m) as usize, base + expected.len(), "material {m} cursor");
-		assert_eq!(sorted_entries(&mapping, base..base + expected.len()), expected, "material {m}");
+		assert_eq!(
+			read_slot(&scratch, PIXEL_CURSOR, m) as usize,
+			base + expected.len(),
+			"material {m} cursor"
+		);
+		assert_eq!(
+			sorted_entries(&mapping, base..base + expected.len()),
+			expected,
+			"material {m}"
+		);
 	}
 }
 
@@ -357,12 +411,18 @@ pub(super) fn material_count_subgroup_aggregation_counts_a_coherent_tile_once_pe
 	let program = prepass("material-count.besl");
 	let mut tables = mesh_materials(&program, [7]);
 	let mut vis = visibility_texture(QUAD_WIDTH, |_| 0);
-	assert_eq!(read_slot(&count_pixels(&program, &mut tables, &mut vis), PIXELS, 7), QUAD_SIZE as u32);
+	assert_eq!(
+		read_slot(&count_pixels(&program, &mut tables, &mut vis), PIXELS, 7),
+		QUAD_SIZE as u32
+	);
 }
 
 #[test]
 pub(super) fn tile_lists_list_each_tile_once_for_each_of_its_slots() {
-	let (count_prog, map_prog) = (prepass_for("material-count.besl", ListKind::Tiles(1)), prepass_for("pixel-mapping.besl", ListKind::Tiles(1)));
+	let (count_prog, map_prog) = (
+		prepass_for("material-count.besl", ListKind::Tiles(1)),
+		prepass_for("pixel-mapping.besl", ListKind::Tiles(1)),
+	);
 	let mut tables = mesh_materials(&count_prog, [0, 1]);
 	let width = 2 * QUAD_WIDTH;
 	let mut vis = visibility_texture(width, |t| match (t as u32 % width, t as u32 / width) {
@@ -383,7 +443,10 @@ pub(super) fn tile_lists_list_each_tile_once_for_each_of_its_slots() {
 
 #[test]
 pub(super) fn tile_lists_list_pixels_of_tiles_below_the_threshold() {
-	let (count_prog, map_prog) = (prepass_for("material-count.besl", ListKind::Tiles(32)), prepass_for("pixel-mapping.besl", ListKind::Tiles(32)));
+	let (count_prog, map_prog) = (
+		prepass_for("material-count.besl", ListKind::Tiles(32)),
+		prepass_for("pixel-mapping.besl", ListKind::Tiles(32)),
+	);
 	let mut tables = mesh_materials(&count_prog, [0, 1]);
 	let mut vis = visibility_texture(QUAD_WIDTH, |t| match (t as u32 % QUAD_WIDTH, t as u32 / QUAD_WIDTH) {
 		(8.., _) | (_, 8..) => u32::MAX,
@@ -407,9 +470,16 @@ pub(super) fn tile_lists_list_pixels_of_tiles_below_the_threshold() {
 
 #[test]
 pub(super) fn quads_of_one_slot_two_slots_and_none_count_and_reserve_their_entries() {
-	let quads: [(&str, fn(u32) -> u32); 3] = [("one slot", |_| 0), ("two slots", |x| u32::from(x >= 8)), ("no surface", |_| u32::MAX)];
+	let quads: [(&str, fn(u32) -> u32); 3] = [
+		("one slot", |_| 0),
+		("two slots", |x| u32::from(x >= 8)),
+		("no surface", |_| u32::MAX),
+	];
 	for kind in [ListKind::Pixels, ListKind::Tiles(32), ListKind::Tiles(64)] {
-		let (count_prog, map_prog) = (prepass_for("material-count.besl", kind), prepass_for("pixel-mapping.besl", kind));
+		let (count_prog, map_prog) = (
+			prepass_for("material-count.besl", kind),
+			prepass_for("pixel-mapping.besl", kind),
+		);
 		for (name, instance_of) in quads {
 			let mut tables = mesh_materials(&count_prog, [0, 1]);
 			let mut vis = visibility_texture(QUAD_WIDTH, |t| instance_of(t as u32 % QUAD_WIDTH));
@@ -423,7 +493,11 @@ pub(super) fn quads_of_one_slot_two_slots_and_none_count_and_reserve_their_entri
 					ListKind::Tiles(_) => [pixels / 64, 0, 0],
 				};
 				assert_eq!(slot_counts(&counts, slot as usize), expected, "{name} slot {slot} ({kind:?})");
-				assert_eq!(slot_cursors(&scratch, slot as usize), [expected[0], expected[1]], "{name} slot {slot} ({kind:?})");
+				assert_eq!(
+					slot_cursors(&scratch, slot as usize),
+					[expected[0], expected[1]],
+					"{name} slot {slot} ({kind:?})"
+				);
 			}
 		}
 	}
@@ -431,7 +505,10 @@ pub(super) fn quads_of_one_slot_two_slots_and_none_count_and_reserve_their_entri
 
 #[test]
 pub(super) fn tile_lists_take_one_run_of_tiles_and_one_of_pixels_per_slot_of_a_quad() {
-	let (count_prog, map_prog) = (prepass_for("material-count.besl", ListKind::Tiles(64)), prepass_for("pixel-mapping.besl", ListKind::Tiles(64)));
+	let (count_prog, map_prog) = (
+		prepass_for("material-count.besl", ListKind::Tiles(64)),
+		prepass_for("pixel-mapping.besl", ListKind::Tiles(64)),
+	);
 	let mut tables = mesh_materials(&count_prog, [0, 1]);
 	let mut vis = visibility_texture(QUAD_WIDTH, |t| {
 		let (x, y) = (t as u32 % QUAD_WIDTH, t as u32 / QUAD_WIDTH);
@@ -472,7 +549,11 @@ pub(super) fn prepasses_walk_each_block_in_morton_order() {
 	}
 	for tile in 0..groups * 4 {
 		let [x, y] = morton_tile(tile);
-		assert_eq!(read_vec2u16(&run.pixel_mapping, tile as usize), [x as u16 + 1, y as u16 + 1], "tile {tile}");
+		assert_eq!(
+			read_vec2u16(&run.pixel_mapping, tile as usize),
+			[x as u16 + 1, y as u16 + 1],
+			"tile {tile}"
+		);
 	}
 	assert_eq!(morton_tile(64), [8, 0]);
 	assert_eq!((morton_tile(2), morton_tile(4)), ([0, 1], [2, 0]));

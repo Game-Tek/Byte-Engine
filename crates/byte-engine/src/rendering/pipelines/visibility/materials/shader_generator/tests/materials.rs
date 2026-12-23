@@ -15,7 +15,14 @@ fn world_material<'a>(
 	static_values: &'a [Vec<f32>],
 	alpha_mode: resource_management::types::AlphaMode,
 ) -> AssembledMaterial<'a> {
-	AssembledMaterial { graph, parameters, identity: 0, static_values, alpha_mode, domain: "World" }
+	AssembledMaterial {
+		graph,
+		parameters,
+		identity: 0,
+		static_values,
+		alpha_mode,
+		domain: "World",
+	}
 }
 
 /// Runs `check` with the arms of two decal materials: [`TEXTURED_GRAPH`], which samples images, reads a static
@@ -25,7 +32,10 @@ pub(super) fn with_decal_arms<R>(check: impl FnOnce(&[AssembledArm<'_>]) -> R) -
 	let (textured, dynamic) = (graph(TEXTURED_GRAPH), graph(DYNAMIC_GRAPH));
 	let (tp, dp) = (textured_parameters(), dynamic_parameters());
 	let (tint, roughness) = ([vec![0.5, 0.5, 0.5, 1.0]], [vec![0.9]]);
-	let keys = [decal_arm_key(7, tint.concat()).to_string(), decal_arm_key(8, roughness.concat()).to_string()];
+	let keys = [
+		decal_arm_key(7, tint.concat()).to_string(),
+		decal_arm_key(8, roughness.concat()).to_string(),
+	];
 	let decal = |graph, parameters, static_values| AssembledMaterial {
 		graph,
 		parameters,
@@ -36,8 +46,14 @@ pub(super) fn with_decal_arms<R>(check: impl FnOnce(&[AssembledArm<'_>]) -> R) -
 	};
 	let materials = [decal(&textured, &tp, &tint), decal(&dynamic, &dp, &roughness)];
 	check(&[
-		AssembledArm { key: &keys[0], material: &materials[0] },
-		AssembledArm { key: &keys[1], material: &materials[1] },
+		AssembledArm {
+			key: &keys[0],
+			material: &materials[0],
+		},
+		AssembledArm {
+			key: &keys[1],
+			material: &materials[1],
+		},
 	])
 }
 
@@ -61,7 +77,9 @@ pub(super) fn ies_profile_uv_uses_the_uploaded_orientation_frame_in_the_besl_vm(
 					Node::member_array("axes", "vec3f", 5),
 					Node::member_array("c0_tangents", "vec2u16", 5),
 				]),
-				0, true, false,
+				0,
+				true,
+				false,
 			),
 			results_binding(vec![Node::member_array("values", "vec2f", 5)], 1),
 		],
@@ -75,9 +93,13 @@ pub(super) fn ies_profile_uv_uses_the_uploaded_orientation_frame_in_the_besl_vm(
 	];
 	let (mut inputs, mut results) = (executable.buffer("inputs"), executable.buffer("results"));
 	for (i, (dir, axis, c0, _)) in cases.iter().enumerate() {
-		inputs.write(Place::from("emission_directions").at(i), Value::Vec3F(*dir)).expect("dir");
+		inputs
+			.write(Place::from("emission_directions").at(i), Value::Vec3F(*dir))
+			.expect("dir");
 		inputs.write(Place::from("axes").at(i), Value::Vec3F(*axis)).expect("axis");
-		inputs.write(Place::from("c0_tangents").at(i), Value::Vec2U16(*c0)).expect("c0");
+		inputs
+			.write(Place::from("c0_tangents").at(i), Value::Vec2U16(*c0))
+			.expect("c0");
 	}
 	let mut descriptors = executable.bindings();
 	descriptors.bind_buffer("inputs", &mut inputs);
@@ -85,23 +107,38 @@ pub(super) fn ies_profile_uv_uses_the_uploaded_orientation_frame_in_the_besl_vm(
 	run_at(&executable, &mut descriptors, [0, 0]);
 
 	for (i, (_, _, _, expected)) in cases.iter().enumerate() {
-		let Value::Vec2F(actual) = results.read(i).expect("IES UV") else { panic!("expected vec2f") };
+		let Value::Vec2F(actual) = results.read(i).expect("IES UV") else {
+			panic!("expected vec2f")
+		};
 		let dx = (actual[0] - expected[0]).abs();
-		assert!(dx.min(1.0 - dx) <= 0.0001 && (actual[1] - expected[1]).abs() <= 0.0001, "IES UV {actual:?} != {expected:?}");
+		assert!(
+			dx.min(1.0 - dx) <= 0.0001 && (actual[1] - expected[1]).abs() <= 0.0001,
+			"IES UV {actual:?} != {expected:?}"
+		);
 	}
 }
 
 #[test]
 pub(super) fn dynamic_parameters_read_the_instance_parameter_block() {
-	let (builtins, modules, g, p) = (besl::Builtins::new(), embedded_modules(), graph(DYNAMIC_GRAPH), dynamic_parameters());
+	let (builtins, modules, g, p) = (
+		besl::Builtins::new(),
+		embedded_modules(),
+		graph(DYNAMIC_GRAPH),
+		dynamic_parameters(),
+	);
 	let shader = material_generator()
 		.generate(&g, &p, &[], &modules, &mut |_| {})
 		.expect("generate")
 		.expect("shader")
 		.0;
-	let besl::parser::Nodes::Scope { children, .. } = shader.node() else { panic!("expected scope") };
+	let besl::parser::Nodes::Scope { children, .. } = shader.node() else {
+		panic!("expected scope")
+	};
 	for name in ["tint", "glow", "glow_color"] {
-		assert!(children.iter().all(|c| c.name() != Some(name)), "dynamic `{name}` should not specialize");
+		assert!(
+			children.iter().all(|c| c.name() != Some(name)),
+			"dynamic `{name}` should not specialize"
+		);
 	}
 	assert!(children.iter().any(|c| matches!(
 		c.node(),
@@ -118,7 +155,11 @@ pub(super) fn a_graph_reading_an_undeclared_or_mistyped_parameter_is_reported() 
 	let mut mistyped = dynamic_parameters();
 	mistyped[2] = parameter("glow", ParameterKind::Dynamic(bemx::Type::Vector3));
 	for (source, parameters, name) in [
-		(TEXTURED_GRAPH, vec![parameter("base_color", ParameterKind::Texture)], "'tint'"),
+		(
+			TEXTURED_GRAPH,
+			vec![parameter("base_color", ParameterKind::Texture)],
+			"'tint'",
+		),
 		(DYNAMIC_GRAPH, mistyped, "'glow'"),
 	] {
 		let error = material_generator()
@@ -141,18 +182,71 @@ pub(super) fn material_evaluation_without_a_feature_reaches_none_of_its_images()
 		program_reaches(&besl::lex(&builtins, shader).expect("link"), binding)
 	};
 	let every = VisibilityFeatures {
-		gtao: true, cortao: true, ssgi: true, surfel_gi: true, probe_gi: true, baked_gi: true,
-		contact_shadows: true, virtual_shadows: true, subsurface: true, decals: true, shading_rate: true,
-		shadowed_suns: 4, debug_views: true, material_evaluation: Default::default(),
+		gtao: true,
+		cortao: true,
+		ssgi: true,
+		surfel_gi: true,
+		probe_gi: true,
+		baked_gi: true,
+		contact_shadows: true,
+		virtual_shadows: true,
+		subsurface: true,
+		decals: true,
+		shading_rate: true,
+		shadowed_suns: 4,
+		debug_views: true,
+		material_evaluation: Default::default(),
 	};
 	for (features, binding) in [
-		(VisibilityFeatures { gtao: false, ..Default::default() }, "ao"),
-		(VisibilityFeatures { ssgi: false, ..Default::default() }, "indirect_diffuse_history"),
-		(VisibilityFeatures { ssgi: false, ..Default::default() }, "diffuse_radiance_map"),
-		(VisibilityFeatures { debug_views: false, ..Default::default() }, "debug_view_targets"),
-		(VisibilityFeatures { subsurface: false, ..Default::default() }, "subsurface_diffuse"),
-		(VisibilityFeatures { decals: false, ..Default::default() }, "decal_table"),
-		(VisibilityFeatures { decals: false, ..Default::default() }, "decal_cluster_masks"),
+		(
+			VisibilityFeatures {
+				gtao: false,
+				..Default::default()
+			},
+			"ao",
+		),
+		(
+			VisibilityFeatures {
+				ssgi: false,
+				..Default::default()
+			},
+			"indirect_diffuse_history",
+		),
+		(
+			VisibilityFeatures {
+				ssgi: false,
+				..Default::default()
+			},
+			"diffuse_radiance_map",
+		),
+		(
+			VisibilityFeatures {
+				debug_views: false,
+				..Default::default()
+			},
+			"debug_view_targets",
+		),
+		(
+			VisibilityFeatures {
+				subsurface: false,
+				..Default::default()
+			},
+			"subsurface_diffuse",
+		),
+		(
+			VisibilityFeatures {
+				decals: false,
+				..Default::default()
+			},
+			"decal_table",
+		),
+		(
+			VisibilityFeatures {
+				decals: false,
+				..Default::default()
+			},
+			"decal_cluster_masks",
+		),
 	] {
 		assert!(reaches(every, binding), "should reach `{binding}`");
 		assert!(!reaches(features, binding), "reached `{binding}` without its feature");
@@ -164,7 +258,12 @@ pub(super) fn material_evaluation_without_a_feature_reaches_none_of_its_images()
 
 #[test]
 pub(super) fn skin_material_writes_subsurface_images_only_when_built_in() {
-	let (builtins, modules, skin, params) = (besl::Builtins::new(), embedded_modules(), graph(SKIN_GRAPH), textured_parameters());
+	let (builtins, modules, skin, params) = (
+		besl::Builtins::new(),
+		embedded_modules(),
+		graph(SKIN_GRAPH),
+		textured_parameters(),
+	);
 	let reaches = |subsurface, binding: &str| {
 		let shader = material_generator_with(VisibilityFeatures {
 			subsurface,
@@ -190,7 +289,10 @@ pub(super) async fn material_evaluation_lowers_to_the_platform_shader_language()
 	use resource_management::shader::besl::backends::platform::{PlatformShaderCompiler, PlatformToolchain};
 
 	let (builtins, modules) = (besl::Builtins::new(), embedded_modules());
-	let generator = material_generator_with(VisibilityFeatures { subsurface: true, ..Default::default() });
+	let generator = material_generator_with(VisibilityFeatures {
+		subsurface: true,
+		..Default::default()
+	});
 	let settings = ShaderGenerationSettings::compute(utils::Extent::line(128)).name("material_evaluation".to_string());
 	for (source, parameters) in [
 		(TEXTURED_GRAPH, textured_parameters()),
@@ -223,7 +325,11 @@ pub(super) async fn material_evaluation_lowers_to_the_platform_shader_language()
 
 pub(super) fn with_uber_programs(check: impl Fn(UberVariant, Node<'_>)) {
 	with_assembled_programs(
-		VisibilityFeatures { material_evaluation: MaterialEvaluationMode::Uber, subsurface: true, ..Default::default() },
+		VisibilityFeatures {
+			material_evaluation: MaterialEvaluationMode::Uber,
+			subsurface: true,
+			..Default::default()
+		},
 		check,
 	);
 }
@@ -249,7 +355,10 @@ pub(super) fn with_assembled_programs(features: VisibilityFeatures, check: impl 
 		world_material(&dynamic, &dp, &roughness, Opaque),
 		world_material(&translucent, &tp, &tints[0], Opaque),
 	];
-	let arms: [AssembledArm; 4] = std::array::from_fn(|i| AssembledArm { key: &keys[i], material: &materials[i] });
+	let arms: [AssembledArm; 4] = std::array::from_fn(|i| AssembledArm {
+		key: &keys[i],
+		material: &materials[i],
+	});
 	with_decal_arms(|decals| {
 		for variant in UberVariant::ALL {
 			let variant_arms = if variant.translucent { &arms[3..] } else { &arms[..3] };
@@ -257,7 +366,10 @@ pub(super) fn with_assembled_programs(features: VisibilityFeatures, check: impl 
 			let with_decals = variant_arms
 				.iter()
 				.chain(decals.iter().filter(|_| !variant.transparent && features.decals))
-				.map(|arm| AssembledArm { key: arm.key, material: arm.material })
+				.map(|arm| AssembledArm {
+					key: arm.key,
+					material: arm.material,
+				})
 				.collect::<Vec<_>>();
 			for arms in [variant_arms, &with_decals, &[]] {
 				check(
@@ -288,7 +400,9 @@ pub(super) async fn uber_material_evaluation_lowers_to_the_platform_shader_langu
 	let builtins = besl::Builtins::new();
 	let programs = std::cell::RefCell::new(Vec::new());
 	with_uber_programs(|variant, program| {
-		programs.borrow_mut().push((variant, besl::lex(&builtins, program).expect("uber link")));
+		programs
+			.borrow_mut()
+			.push((variant, besl::lex(&builtins, program).expect("uber link")));
 	});
 	for (variant, mut root) in programs.into_inner() {
 		let settings = if variant.transparent {
@@ -337,9 +451,18 @@ pub(super) fn coverage_shaders_produce_valid_besl() {
 	let (masked, plain) = (graph(MASKED_GRAPH), graph(DYNAMIC_GRAPH));
 	let (mp, pp) = (masked_parameters(), dynamic_parameters());
 	let sv = [vec![vec![0.5]], vec![vec![0.75]]];
-	let keys = [coverage_arm_key(1, sv[0].concat()).to_string(), coverage_arm_key(2, sv[1].concat()).to_string()];
-	let mats = [world_material(&masked, &mp, &sv[0], Mask(0.5)), world_material(&plain, &pp, &sv[1], Mask(0.5))];
-	let arms: [AssembledArm; 2] = std::array::from_fn(|i| AssembledArm { key: &keys[i], material: &mats[i] });
+	let keys = [
+		coverage_arm_key(1, sv[0].concat()).to_string(),
+		coverage_arm_key(2, sv[1].concat()).to_string(),
+	];
+	let mats = [
+		world_material(&masked, &mp, &sv[0], Mask(0.5)),
+		world_material(&plain, &pp, &sv[1], Mask(0.5)),
+	];
+	let arms: [AssembledArm; 2] = std::array::from_fn(|i| AssembledArm {
+		key: &keys[i],
+		material: &mats[i],
+	});
 	for arms in [&arms[..], &[]] {
 		for pass in [CoveragePass::Visibility, CoveragePass::Depth] {
 			let program = generator.coverage_program(pass, arms, &modules).expect("coverage program");
@@ -350,7 +473,16 @@ pub(super) fn coverage_shaders_produce_valid_besl() {
 
 #[test]
 pub(super) fn masked_coverage_ramps_over_one_pixel_around_the_cutoff_in_the_besl_vm() {
-	let names = ["below", "at", "flat_below", "flat_at", "ramp_low_noise", "ramp_high_noise", "above_ramp", "below_ramp"];
+	let names = [
+		"below",
+		"at",
+		"flat_below",
+		"flat_at",
+		"ramp_low_noise",
+		"ramp_high_noise",
+		"above_ramp",
+		"below_ramp",
+	];
 	let results = run_helper_test(
 		r#"
 		covered: fn (opacity: f32, cutoff: f32, opacity_width: f32, threshold: f32) -> f32 {
@@ -382,11 +514,23 @@ pub(super) fn coverage_shaders_reject_opacity_that_reads_unavailable_values() {
 	let modules = embedded_modules();
 	for (reads, expected) in [
 		(r#"{ name: "read", node: "normal" }"#, "Normal"),
-		(r#"{ name: "uv", node: "texcoord" }, { name: "read", node: "scenecolor", texcoord: "uv" }"#, "scene behind the surface"),
+		(
+			r#"{ name: "uv", node: "texcoord" }, { name: "read", node: "scenecolor", texcoord: "uv" }"#,
+			"scene behind the surface",
+		),
 	] {
-		let g = graph(&format!(r#"{{ nodes: [{reads}, {{ name: "first", node: "extract", in: "read", index: 0 }}, {{ name: "surface", node: "surface", opacity: "first" }}] }}"#));
+		let g = graph(&format!(
+			r#"{{ nodes: [{reads}, {{ name: "first", node: "extract", in: "read", index: 0 }}, {{ name: "surface", node: "surface", opacity: "first" }}] }}"#
+		));
 		let material = world_material(&g, &[], &[], resource_management::types::AlphaMode::Mask(0.5));
-		let Err(error) = material_generator().coverage_program(CoveragePass::Depth, &[AssembledArm { key: "1", material: &material }], &modules) else {
+		let Err(error) = material_generator().coverage_program(
+			CoveragePass::Depth,
+			&[AssembledArm {
+				key: "1",
+				material: &material,
+			}],
+			&modules,
+		) else {
 			panic!("expected error for {reads}");
 		};
 		assert!(error.contains(expected), "{error}");
@@ -420,7 +564,10 @@ pub(super) fn backdrop_position_rebuilds_world_positions_in_the_besl_vm() {
 	}
 	let mut views = executable.buffer("views");
 	views
-		.write(Place::from(0).member("inverse_view"), Value::Mat4x3F([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 10.0, 0.0, 0.0]))
+		.write(
+			Place::from(0).member("inverse_view"),
+			Value::Mat4x3F([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 10.0, 0.0, 0.0]),
+		)
 		.unwrap();
 	let surface = [0.25 - 1.0 / 128.0, 0.0, 0.0, 1.0];
 	let mut depth = Texture::from_texels(2, 2, &[surface, surface, [0.0; 4], surface]);
@@ -432,9 +579,18 @@ pub(super) fn backdrop_position_rebuilds_world_positions_in_the_besl_vm() {
 	descriptors.bind_buffer("results", &mut results);
 	run_at(&executable, &mut descriptors, [0, 0]);
 
-	for (name, expected) in [("centre", [10.0, 0.0, 4.0]), ("corner", [14.0, 2.0, 4.0]), ("sky", [-118.0, -64.0, 128.0])] {
-		let Value::Vec3F(actual) = results.read(name).expect("backdrop position") else { panic!("expected vec3f") };
-		assert!(actual.iter().zip(expected).all(|(a, e)| (a - e).abs() < 0.001), "{name}: {actual:?} != {expected:?}");
+	for (name, expected) in [
+		("centre", [10.0, 0.0, 4.0]),
+		("corner", [14.0, 2.0, 4.0]),
+		("sky", [-118.0, -64.0, 128.0]),
+	] {
+		let Value::Vec3F(actual) = results.read(name).expect("backdrop position") else {
+			panic!("expected vec3f")
+		};
+		assert!(
+			actual.iter().zip(expected).all(|(a, e)| (a - e).abs() < 0.001),
+			"{name}: {actual:?} != {expected:?}"
+		);
 	}
 }
 
@@ -454,7 +610,9 @@ pub(super) fn coverage_shaders_keep_only_masked_materials() {
 		assert_eq!(key(id, AlphaMode::Blend), None);
 	}
 	let queried = |id: &str, alpha_mode: AlphaMode| {
-		let query = generator.assembled_query(id, Query::new("Variant")).expect("assembled shader ID");
+		let query = generator
+			.assembled_query(id, Query::new("Variant"))
+			.expect("assembled shader ID");
 		let mode = Query::new("Variant").eq("alpha_mode", alpha_mode.query_value());
 		query.predicates.iter().all(|p| match p {
 			QueryPredicate::Eq { property, .. } => property != "alpha_mode" || mode.predicates.contains(p),
@@ -473,7 +631,10 @@ pub(super) fn coverage_shaders_keep_only_masked_materials() {
 }
 
 pub(super) fn hit_generator() -> VisibilityShaderGenerator {
-	material_generator_with(VisibilityFeatures { surfel_gi: true, ..Default::default() })
+	material_generator_with(VisibilityFeatures {
+		surfel_gi: true,
+		..Default::default()
+	})
 }
 
 #[test]
@@ -616,10 +777,19 @@ pub(super) fn cone_shadow_receiver_plane_depth_gradient_executes_in_the_besl_vm(
 		"#,
 		&mut [],
 		&[SHADOW_RECEIVER_PLANE_SOURCE],
-		vec![Node::member("gradient", "vec2f"), Node::member("corrected_depth", "f32"), Node::member("degenerate", "vec2f")],
+		vec![
+			Node::member("gradient", "vec2f"),
+			Node::member("corrected_depth", "f32"),
+			Node::member("degenerate", "vec2f"),
+		],
 	);
-	let Value::Vec2F(gradient) = results.read("gradient").expect("gradient") else { panic!("expected vec2f") };
-	assert!((gradient[0] - 3.0).abs() <= 0.00001 && (gradient[1] + 1.0).abs() <= 0.00001, "gradient: {gradient:?}");
+	let Value::Vec2F(gradient) = results.read("gradient").expect("gradient") else {
+		panic!("expected vec2f")
+	};
+	assert!(
+		(gradient[0] - 3.0).abs() <= 0.00001 && (gradient[1] + 1.0).abs() <= 0.00001,
+		"gradient: {gradient:?}"
+	);
 	assert!((read_f32(&results, "corrected_depth") - 0.45).abs() <= 0.00001);
 	assert_eq!(results.read("degenerate").expect("degenerate"), Value::Vec2F([0.0, 0.0]));
 }
@@ -628,16 +798,25 @@ pub(super) fn cone_shadow_receiver_plane_depth_gradient_executes_in_the_besl_vm(
 pub(super) fn evaluation_specializations_hold_the_tile_threshold_and_the_static_values() {
 	let values: [Option<&[f32]>; 3] = [Some(&[0.5]), None, Some(&[1.0, 2.0, 3.0])];
 	let variables = [
-		SpecializationConstant { id: material_variable_specialization_id(0), value: SpecializationValue::F32(0.5f32.to_bits()) },
-		SpecializationConstant { id: material_variable_specialization_id(2), value: SpecializationValue::Vec3f([1.0f32, 2.0, 3.0].map(f32::to_bits)) },
+		SpecializationConstant {
+			id: material_variable_specialization_id(0),
+			value: SpecializationValue::F32(0.5f32.to_bits()),
+		},
+		SpecializationConstant {
+			id: material_variable_specialization_id(2),
+			value: SpecializationValue::Vec3f([1.0f32, 2.0, 3.0].map(f32::to_bits)),
+		},
 	];
 	assert_eq!(hit_specializations(&values), variables);
 	assert_eq!(
 		evaluation_specializations(64, &values),
-		[SpecializationConstant { id: TILE_THRESHOLD_SPECIALIZATION_ID, value: SpecializationValue::U32(64) }]
-			.into_iter()
-			.chain(variables)
-			.collect::<Vec<_>>()
+		[SpecializationConstant {
+			id: TILE_THRESHOLD_SPECIALIZATION_ID,
+			value: SpecializationValue::U32(64)
+		}]
+		.into_iter()
+		.chain(variables)
+		.collect::<Vec<_>>()
 	);
 }
 
@@ -662,14 +841,33 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 		"result: fn () -> void { atomic_add(results.shaded[pixel_coordinates.y * 24 + pixel_coordinates.x], 1); }",
 	] {
 		let mut func = parse_besl_function(src);
-		let besl::parser::Nodes::Function { statements: body, .. } = func.node_mut() else { unreachable!() };
+		let besl::parser::Nodes::Function { statements: body, .. } = func.node_mut() else {
+			unreachable!()
+		};
 		statements.append(body);
 	}
 	let main = Node::function("main", vec![Node::parameter("input", "StageInput")], "void", statements);
-	let mut root = layered_program(main, &MATERIAL_EVALUATION_LAYERS, &MATERIAL_EVALUATION_MODULES, modules.get(&MATERIAL_EVALUATION_MODULES)).unwrap();
-	root.add(common_shader_module().into_iter().chain(visibility_shader_module(false, false)).collect());
+	let mut root = layered_program(
+		main,
+		&MATERIAL_EVALUATION_LAYERS,
+		&MATERIAL_EVALUATION_MODULES,
+		modules.get(&MATERIAL_EVALUATION_MODULES),
+	)
+	.unwrap();
+	root.add(
+		common_shader_module()
+			.into_iter()
+			.chain(visibility_shader_module(false, false))
+			.collect(),
+	);
 	root.add(vec![
-		Node::binding("results", Node::buffer(vec![Node::member_array("shaded", "atomicu32", 384)]), 0, true, true),
+		Node::binding(
+			"results",
+			Node::buffer(vec![Node::member_array("shaded", "atomicu32", 384)]),
+			0,
+			true,
+			true,
+		),
 		tile_threshold_specialization(),
 	]);
 	let mut program = besl::lex(&builtins, root).expect("tile list link");
@@ -679,17 +877,21 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 	let executables = [default_threshold, 64].map(|t| compile_at_tile_threshold(&program, t));
 
 	let first = |x: u32, y: u32, count: u32| x % 8 + y % 8 * 8 < count;
-	let partial = |n: u32| move |x: u32, y: u32| match (x / 8, y / 8) {
-		(0, 0) => Some(u32::from(y >= 5)),
-		_ if first(x, y, n) => Some(0),
-		(1, 0) => Some(1),
-		_ => None,
+	let partial = |n: u32| {
+		move |x: u32, y: u32| match (x / 8, y / 8) {
+			(0, 0) => Some(u32::from(y >= 5)),
+			_ if first(x, y, n) => Some(0),
+			(1, 0) => Some(1),
+			_ => None,
+		}
 	};
-	let whole = |n: u32| move |x: u32, y: u32| match (x / 8, y / 8) {
-		(0, 0) | (1, 0) | (0, 1) => Some(0),
-		_ if first(x, y, n) => Some(0),
-		(2, 0) => Some(1),
-		_ => None,
+	let whole = |n: u32| {
+		move |x: u32, y: u32| match (x / 8, y / 8) {
+			(0, 0) | (1, 0) | (0, 1) => Some(0),
+			_ if first(x, y, n) => Some(0),
+			(2, 0) => Some(1),
+			_ => None,
+		}
 	};
 	let coarse = move |x: u32, y: u32| match (x / 8, y / 8) {
 		(0, 0) => Some(0),
@@ -697,7 +899,11 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 		(1, 0) => Some(1),
 		_ => None,
 	};
-	let coarse_rates = |tx: u32, ty: u32| match (tx, ty) { (0, 0) => 1, (1, 0) => 5, _ => 0 };
+	let coarse_rates = |tx: u32, ty: u32| match (tx, ty) {
+		(0, 0) => 1,
+		(1, 0) => 5,
+		_ => 0,
+	};
 	let full_rate = |_: u32, _: u32| 0;
 	type SlotOf = Box<dyn Fn(u32, u32) -> Option<u32>>;
 	type RateOf = Box<dyn Fn(u32, u32) -> u32>;
@@ -705,9 +911,30 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 		(0, vec![[0, 0]], Box::new(partial(31)), Box::new(full_rate), 2, false),
 		(0, vec![[0, 0]], Box::new(partial(31)), Box::new(full_rate), 2, true),
 		(0, vec![[0, 0]], Box::new(partial(3)), Box::new(full_rate), 1, false),
-		(1, vec![[0, 0], [1, 0], [0, 1]], Box::new(whole(30)), Box::new(full_rate), 3, false),
-		(1, vec![[0, 0], [1, 0], [0, 1]], Box::new(whole(30)), Box::new(full_rate), 3, true),
-		(1, vec![[0, 0], [1, 0], [0, 1]], Box::new(whole(10)), Box::new(full_rate), 2, false),
+		(
+			1,
+			vec![[0, 0], [1, 0], [0, 1]],
+			Box::new(whole(30)),
+			Box::new(full_rate),
+			3,
+			false,
+		),
+		(
+			1,
+			vec![[0, 0], [1, 0], [0, 1]],
+			Box::new(whole(30)),
+			Box::new(full_rate),
+			3,
+			true,
+		),
+		(
+			1,
+			vec![[0, 0], [1, 0], [0, 1]],
+			Box::new(whole(10)),
+			Box::new(full_rate),
+			2,
+			false,
+		),
 		(0, vec![[0, 0]], Box::new(coarse), Box::new(coarse_rates), 1, false),
 		(0, vec![[0, 0]], Box::new(coarse), Box::new(coarse_rates), 1, true),
 	];
@@ -730,7 +957,9 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 		for y in 0..HEIGHT {
 			for x in 0..WIDTH {
 				let slot = slot_of(x, y);
-				visibility.write_u32([x, y], instance_visibility(slot.unwrap_or(u32::MAX))).unwrap();
+				visibility
+					.write_u32([x, y], instance_visibility(slot.unwrap_or(u32::MAX)))
+					.unwrap();
 				if listed_tiles.contains(&[x / 8, y / 8]) {
 					idle_threads += u32::from(slot != Some(0) || filled(x, y));
 				} else if slot == Some(0) && !filled(x, y) {
@@ -754,7 +983,11 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 			identity_work(executable, 2),
 			executable.buffer("material_evaluations"),
 		);
-		for (m, v) in [("material_tiles", tiles), ("material_pixels", pixels), ("material_idle_threads", idle_threads)] {
+		for (m, v) in [
+			("material_tiles", tiles),
+			("material_pixels", pixels),
+			("material_idle_threads", idle_threads),
+		] {
 			counts.write(Place::from(m).at(0), Value::U32(v)).unwrap();
 		}
 		offsets.write(0, Value::U32(3)).unwrap();
@@ -765,11 +998,17 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 			mapping.write(3 + tiles as usize + i, Value::Vec2U16(pixel)).unwrap();
 		}
 		for mesh in [0, 1] {
-			mesh_instances.write(Place::from(mesh).member("material"), Value::U32(mesh as u32)).unwrap();
+			mesh_instances
+				.write(Place::from(mesh).member("material"), Value::U32(mesh as u32))
+				.unwrap();
 			evaluations.write(mesh, Value::U32(mesh as u32)).unwrap();
 		}
 		let (mut push_constant, mut results) = (executable.push_constant_buffer(), executable.buffer("results"));
-		let order: Vec<u32> = if reversed { (0..groups).rev().collect() } else { (0..groups).collect() };
+		let order: Vec<u32> = if reversed {
+			(0..groups).rev().collect()
+		} else {
+			(0..groups).collect()
+		};
 		for group in order {
 			let mut descriptors = executable.bindings();
 			descriptors.bind_buffer("material_count", &mut counts);
@@ -788,11 +1027,15 @@ pub(super) fn tile_list_threads_shade_each_pixel_of_their_slot_once_in_the_besl_
 				thread_id: [group * 128 + l as u32, 0],
 				..besl::vm::Lane::default()
 			});
-			executable.run_workgroup(&mut descriptors, &crate::rendering::shaders::shader_vm_test::config(), &lanes).expect("tile list VM");
+			executable
+				.run_workgroup(&mut descriptors, &crate::rendering::shaders::shader_vm_test::config(), &lanes)
+				.expect("tile list VM");
 		}
 		for y in 0..HEIGHT {
 			for x in 0..WIDTH {
-				let shaded = results.read_as::<u32>(Place::from("shaded").at((y * WIDTH + x) as usize)).unwrap();
+				let shaded = results
+					.read_as::<u32>(Place::from("shaded").at((y * WIDTH + x) as usize))
+					.unwrap();
 				let expected = u32::from(slot_of(x, y) == Some(0) && !filled(x, y));
 				assert_eq!(shaded, expected, "({x}, {y}) tiles={tiles} pixels={pixels} rev={reversed}");
 			}
@@ -812,10 +1055,18 @@ pub(super) fn the_proxy_transfer_program_links() {
 		super::super::proxy_transfer_arm_key(1, sv[0].concat()).to_string(),
 		super::super::proxy_transfer_arm_key(2, sv[1].concat()).to_string(),
 	];
-	let mats = [world_material(&masked, &mp, &sv[0], Mask(0.5)), world_material(&plain, &pp, &sv[1], Opaque)];
-	let arms: [AssembledArm; 2] = std::array::from_fn(|i| AssembledArm { key: &keys[i], material: &mats[i] });
+	let mats = [
+		world_material(&masked, &mp, &sv[0], Mask(0.5)),
+		world_material(&plain, &pp, &sv[1], Opaque),
+	];
+	let arms: [AssembledArm; 2] = std::array::from_fn(|i| AssembledArm {
+		key: &keys[i],
+		material: &mats[i],
+	});
 	for arms in [&arms[..], &[]] {
-		let program = generator.proxy_transfer_program(arms, &modules).expect("proxy transfer program");
+		let program = generator
+			.proxy_transfer_program(arms, &modules)
+			.expect("proxy transfer program");
 		besl::lex(&builtins, program).unwrap_or_else(|e| panic!("proxy transfer link: {e:?}"));
 	}
 }
@@ -832,8 +1083,14 @@ pub(super) fn the_impostor_bake_program_links() {
 		super::super::impostor_bake_arm_key(1, sv[0].concat()).to_string(),
 		super::super::impostor_bake_arm_key(2, sv[1].concat()).to_string(),
 	];
-	let mats = [world_material(&masked, &mp, &sv[0], Mask(0.5)), world_material(&plain, &pp, &sv[1], Opaque)];
-	let arms: [AssembledArm; 2] = std::array::from_fn(|i| AssembledArm { key: &keys[i], material: &mats[i] });
+	let mats = [
+		world_material(&masked, &mp, &sv[0], Mask(0.5)),
+		world_material(&plain, &pp, &sv[1], Opaque),
+	];
+	let arms: [AssembledArm; 2] = std::array::from_fn(|i| AssembledArm {
+		key: &keys[i],
+		material: &mats[i],
+	});
 	for arms in [&arms[..], &[]] {
 		let program = generator
 			.impostor_bake_program(arms, &modules, &mut |_| {})
@@ -892,7 +1149,7 @@ fn every_generated_program_reports_each_parameter_that_changes_it() {
 		let mut names = vec!["material", "hit"];
 		names.extend(UBER_MATERIAL_SHADERS);
 		if mode == "deferred" {
-			names.extend([LIGHTING_SHADER, LIGHTING_LOCAL_SHADER]);
+			names.extend([LIGHTING_SHADER, LIGHTING_COMPACT_SHADER, LIGHTING_LOCAL_SHADER]);
 		}
 		for name in names {
 			for (parameter, [before, after]) in PARAMETER_VALUES {

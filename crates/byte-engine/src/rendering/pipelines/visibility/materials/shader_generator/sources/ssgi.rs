@@ -302,3 +302,16 @@ pub(crate) const SAMPLE_TILE_INDIRECT_DIFFUSE_SOURCE: &str = ssgi_sample_fn!(
 	}
 "#
 );
+
+// Inline hardware-bilinear read of the packed half-resolution AO (R) and bent normal (GB) image.
+pub(crate) const SAMPLE_HALF_RES_AO_SOURCE: &str = r#"
+sample_half_res_ao: fn (
+	material_evaluation: MaterialEvaluation,
+	pixel: vec2u,
+	extent: vec2u
+) -> vec3f {
+	let uv: vec2f = (vec2f(f32(pixel.x), f32(pixel.y)) + vec2f(0.5, 0.5)) / vec2f(f32(extent.x), f32(extent.y));
+	let filtered: vec4f = sample(material_evaluation.ao, uv);
+	return vec3f(filtered.x, filtered.y, filtered.z);
+}
+"#;

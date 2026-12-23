@@ -15,12 +15,14 @@ KeptMeshlets: struct {
 Occlusion: layer {
 	// Every meshlet pass binds these, but only the camera's passes set `push_constant.occlusion_phase`, which uses them.
 	occlusion_pyramid: descriptor<{ type: Texture2D, binding: 0, access: read, sampler: farthest_depth }>;
-	// One word per work item, by its position in `mesh_dispatch_work`: bit `m` marks meshlet `m` of the item's chunk as
-	// unoccluded when the camera's late pass last culled it.
+	// Previous frame's unoccluded-meshlet table, keyed by stable `occlusion_slot(first_item, shared, frame.occlusion_mask)`.
+	// Read-only during both the early and late passes so colliding slots never race.
 	occlusion_visibility: descriptor<{ type: u32[], binding: 1, access: read_write, memory: device }>;
 	// The virtual shadow map's hierarchy of dirty pages, which the page draw culls against. Each level holds 1,365
 	// entries: 32x32, 16x16, 8x8, 4x4, 2x2, and 1x1, finest first. Only `OCCLUSION_PAGES` reads it.
 	page_hierarchy: descriptor<{ type: u32[], binding: 2, access: read }>;
 	// Written only in a frame whose `Frame::counts_meshlets` is set, and read back by the host.
 	kept_meshlets: descriptor<{ type: KeptMeshlets, binding: 3, access: read_write, memory: device }>;
+	// Current frame's unoccluded-meshlet table, written by the late pass and swapped with `occlusion_visibility` next frame.
+	occlusion_visibility_next: descriptor<{ type: u32[], binding: 4, access: read_write, memory: device }>;
 }

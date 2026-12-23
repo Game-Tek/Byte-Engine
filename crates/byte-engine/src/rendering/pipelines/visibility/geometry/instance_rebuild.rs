@@ -556,6 +556,8 @@ mod tests {
 				materials: RenderableMaterials::single(index % MATERIALS),
 				shader_mesh_instance: ShaderMeshInstance::new(bytemuck::Zeroable::zeroed(), index % MATERIALS),
 				bounding_sphere: [0.0; 4],
+				bounds_min: [0.0; 3],
+				bounds_max: [0.0; 3],
 				lods: ResidentLods::new(&[ResidentLod {
 					level: index,
 					meshlet_count: 1 + index % 40,
@@ -786,6 +788,8 @@ mod tests {
 					// Material one is masked, as plants are.
 					shader_mesh_instance: ShaderMeshInstance::new(model.into(), 1),
 					bounding_sphere: [0.0, 0.0, 0.0, 0.5],
+					bounds_min: [-0.5; 3],
+					bounds_max: [0.5; 3],
 					lods,
 					residency: residencies.slot(MeshKey::Generated(1), primitive as u32),
 					lightmap: InstanceLightmap::NONE,

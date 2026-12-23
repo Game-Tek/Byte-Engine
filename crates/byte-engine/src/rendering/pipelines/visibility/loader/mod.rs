@@ -28,24 +28,24 @@ use smallvec::SmallVec;
 use utils::Extent;
 use utils::hash::{HashMap, HashSet};
 
-use super::layout::set_layouts;
-use crate::rendering::SetLayout;
 use super::geometry::lod::ResidentLods;
 use super::geometry::{
 	GENERATED_MESH_MATERIAL, GeometryBuffers, GeometryHandles, GeometryRanges, LodLoad, MeshData, PreparedLevels, PreparedMesh,
 	PrimitiveBlock, RetiredRanges,
 };
+use super::layout::set_layouts;
 use super::layout::shader_data::MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE;
 use super::layout::{MAX_BINDLESS_TEXTURES, MAX_IES_PROFILES, MAX_INSTANCE_MESHLETS, MAX_MATERIALS};
 use super::materials::features::{
-	COVERAGE_SHADERS, DISPLACEMENT_SHADER, IMPOSTOR_SHADERS, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER, MaterialEvaluationMode,
-	UberVariant,
+	COVERAGE_SHADERS, DISPLACEMENT_SHADER, IMPOSTOR_SHADERS, LIGHTING_COMPACT_SHADER, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER,
+	MaterialEvaluationMode, UberVariant,
 };
 use super::materials::shader_generator::{
 	coverage_arm_key, decal_arm_key, displacement_arm_key, evaluation_specializations, hit_specializations, impostor_arm_key,
 	uber_arm_key,
 };
 use crate::core::EntityHandle;
+use crate::rendering::SetLayout;
 use crate::rendering::pipelines::pipeline_compilation::{
 	HitGroupShader, SpecializedComputePipelineRequest, specialization_entry,
 };
@@ -365,11 +365,12 @@ pub(crate) enum VisibilityResident {
 		specular_image: ghi::implementation::DetachedImage,
 		upward_illuminance: f32,
 	},
-	/// An uber shader, whose pipeline may still be compiling, and the arm keys it holds.
+	/// An uber shader, whose pipeline (and optional compact deferred variant) may still be compiling, and the arm keys it holds.
 	UberShader {
 		variant: UberVariant,
 		keys: Box<[u32]>,
 		pipeline: PipelineRef,
+		compact_pipeline: Option<PipelineRef>,
 	},
 	/// The coverage shaders' arm keys and the masked raster pipelines, which may still be compiling.
 	CoverageShaders {
@@ -381,10 +382,12 @@ pub(crate) enum VisibilityResident {
 		keys: Box<[u32]>,
 		pipeline: PipelineRef,
 	},
-	/// The deferred lighting pipelines (primary and additive local lights), which may still be compiling.
+	/// The deferred lighting pipelines (primary, compact primary, local, compact local), which may still be compiling.
 	LightingShader {
 		pipeline: PipelineRef,
+		compact_pipeline: PipelineRef,
 		local_pipeline: PipelineRef,
+		local_compact_pipeline: PipelineRef,
 	},
 }
 
@@ -404,6 +407,7 @@ pub(crate) enum CompiledAssembledShader {
 		variant: UberVariant,
 		keys: Box<[u32]>,
 		pipeline: ghi::PipelineHandle,
+		compact_pipeline: Option<ghi::PipelineHandle>,
 	},
 	/// Masked/impostor raster pipelines compiled with sorted arm `keys`.
 	Coverage {
@@ -420,7 +424,9 @@ pub(crate) enum CompiledAssembledShader {
 	/// The deferred lighting shaders compiled.
 	Lighting {
 		pipeline: ghi::PipelineHandle,
+		compact_pipeline: ghi::PipelineHandle,
 		local_pipeline: ghi::PipelineHandle,
+		local_compact_pipeline: ghi::PipelineHandle,
 		/// The layout of the G-buffer's set, which both pipelines take; see [`set_layouts::GBUFFER`].
 		gbuffer_layout: SetLayout,
 	},
@@ -521,14 +527,14 @@ pub(crate) struct VisibilityLoaderClient {
 	replaced_images: Vec<ghi::ImageHandle>,
 	environments: HashMap<String, ResidentEnvironment>,
 	materials: HashMap<u32, MaterialPublication>,
-	/// Each variant's latest uber shader, in the order of [`UberVariant::ALL`], until its pipeline compiles.
-	uber_shaders: [Option<(Box<[u32]>, PipelineRef)>; 4],
+	/// Each variant's latest uber shader, in the order of [`UberVariant::ALL`], until its pipeline(s) compile.
+	uber_shaders: [Option<(Box<[u32]>, (PipelineRef, Option<PipelineRef>))>; 4],
 	/// The latest coverage shaders' keys and masked pipelines, until every pipeline compiles.
 	coverage_shaders: Option<(Box<[u32]>, CoveragePipelines<PipelineRef>)>,
 	/// The latest displacement shader, until its pipeline compiles.
 	displacement_shader: Option<(Box<[u32]>, PipelineRef)>,
-	/// The deferred lighting pipelines, until both compile.
-	lighting_shader: Option<((), [PipelineRef; 2])>,
+	/// The deferred lighting pipelines (full, compact, local full, local compact), until all compile.
+	lighting_shader: Option<((), [PipelineRef; 4])>,
 	/// Reports rebaked material variants, so their materials load again.
 	resource_updates: resource_management::resource::ResourceUpdateListener,
 	/// Variants rebaked mid-load so they reload once resident (avoiding stale stored data).
@@ -820,8 +826,13 @@ impl VisibilityLoaderClient {
 						};
 						ready
 					}
-					VisibilityResident::UberShader { variant, keys, pipeline } => {
-						self.uber_shaders[variant.index()] = Some((keys, pipeline));
+					VisibilityResident::UberShader {
+						variant,
+						keys,
+						pipeline,
+						compact_pipeline,
+					} => {
+						self.uber_shaders[variant.index()] = Some((keys, (pipeline, compact_pipeline)));
 						continue;
 					}
 					VisibilityResident::CoverageShaders { keys, pipelines } => {
@@ -834,9 +845,11 @@ impl VisibilityLoaderClient {
 					}
 					VisibilityResident::LightingShader {
 						pipeline,
+						compact_pipeline,
 						local_pipeline,
+						local_compact_pipeline,
 					} => {
-						self.lighting_shader = Some(((), [pipeline, local_pipeline]));
+						self.lighting_shader = Some(((), [pipeline, compact_pipeline, local_pipeline, local_compact_pipeline]));
 						continue;
 					}
 					VisibilityResident::Texture {
@@ -924,7 +937,12 @@ impl VisibilityLoaderClient {
 				slot,
 				AssembledShaderKind::Uber(variant),
 				|pipeline| pipelines.state(pipeline),
-				|keys, _, pipeline| CompiledAssembledShader::Uber { variant, keys, pipeline },
+				|keys, _, (pipeline, compact_pipeline)| CompiledAssembledShader::Uber {
+					variant,
+					keys,
+					pipeline,
+					compact_pipeline,
+				},
 				"Its pipeline failed to compile. The most likely cause is a material whose surface code the platform compiler rejects. Check the shader compilation errors logged above, fix that material, and bake again.",
 			) {
 				events.push(event);
@@ -934,12 +952,14 @@ impl VisibilityLoaderClient {
 			&mut self.displacement_shader,
 			AssembledShaderKind::Displacement,
 			|pipeline| pipelines.state(pipeline),
-			|keys, pipeline_ref, pipeline| CompiledAssembledShader::Displacement {
+			|keys, pipeline_ref, pipeline| {
+				CompiledAssembledShader::Displacement {
 				keys,
 				pipeline,
 				layout: pipelines
 					.layout(pipeline_ref, set_layouts::DISPLACEMENT)
 					.expect("Expected the displacement pipeline to take the `DisplacementVertices` layer. The most likely cause is that the shader the bake assembles no longer lists it in `main`."),
+			}
 			},
 			"Its pipeline failed to compile. The most likely cause is a material whose displacement code the platform compiler rejects. Check the shader compilation errors logged above, fix that material, and bake again.",
 		) {
@@ -949,12 +969,16 @@ impl VisibilityLoaderClient {
 			&mut self.lighting_shader,
 			AssembledShaderKind::Lighting,
 			|pipeline| pipelines.state(pipeline),
-			|(), [primary, _], [pipeline, local_pipeline]| CompiledAssembledShader::Lighting {
-				pipeline,
-				local_pipeline,
-				gbuffer_layout: pipelines
-					.layout(primary, set_layouts::GBUFFER)
-					.expect("Expected the deferred lighting pipeline to take the `GBuffer` layer. The most likely cause is that the shader the bake assembles no longer lists it in `main`."),
+			|(), [primary, _, _, _], [pipeline, compact_pipeline, local_pipeline, local_compact_pipeline]| {
+				CompiledAssembledShader::Lighting {
+					pipeline,
+					compact_pipeline,
+					local_pipeline,
+					local_compact_pipeline,
+					gbuffer_layout: pipelines
+						.layout(primary, set_layouts::GBUFFER)
+						.expect("Expected the deferred lighting pipeline to take the `GBuffer` layer. The most likely cause is that the shader the bake assembles no longer lists it in `main`."),
+				}
 			},
 			"Its pipeline failed to compile. The most likely cause is a lighting feature whose code the platform compiler rejects. Check the shader compilation errors logged above, fix that feature's lighting code, and bake again.",
 		) {
@@ -1034,15 +1058,40 @@ impl PipelineGroup for PipelineRef {
 	}
 }
 
-impl PipelineGroup for [PipelineRef; 2] {
-	type Ready = [ghi::PipelineHandle; 2];
+impl<const N: usize> PipelineGroup for [PipelineRef; N] {
+	type Ready = [ghi::PipelineHandle; N];
 
 	fn try_resolve(self, state: &mut impl FnMut(PipelineRef) -> PipelineState) -> Result<Option<Self::Ready>, ()> {
-		match (state(self[0]), state(self[1])) {
-			(PipelineState::Ready(a), PipelineState::Ready(b)) => Ok(Some([a, b])),
-			(PipelineState::Failed, _) | (_, PipelineState::Failed) => Err(()),
-			_ => Ok(None),
+		let mut handles = [None; N];
+		for (slot, pipeline) in handles.iter_mut().zip(self) {
+			match state(pipeline) {
+				PipelineState::Ready(handle) => *slot = Some(handle),
+				PipelineState::Pending => return Ok(None),
+				PipelineState::Failed => return Err(()),
+			}
 		}
+		Ok(Some(handles.map(Option::unwrap)))
+	}
+}
+
+impl PipelineGroup for (PipelineRef, Option<PipelineRef>) {
+	type Ready = (ghi::PipelineHandle, Option<ghi::PipelineHandle>);
+
+	fn try_resolve(self, state: &mut impl FnMut(PipelineRef) -> PipelineState) -> Result<Option<Self::Ready>, ()> {
+		let primary = match state(self.0) {
+			PipelineState::Ready(handle) => handle,
+			PipelineState::Pending => return Ok(None),
+			PipelineState::Failed => return Err(()),
+		};
+		let secondary = match self.1 {
+			Some(pipeline) => match state(pipeline) {
+				PipelineState::Ready(handle) => Some(handle),
+				PipelineState::Pending => return Ok(None),
+				PipelineState::Failed => return Err(()),
+			},
+			None => None,
+		};
+		Ok(Some((primary, secondary)))
 	}
 }
 
@@ -1486,20 +1535,34 @@ impl VisibilityLoader {
 			.await?;
 		let assembled = reference.resource();
 		// Transparent and deferred opaque uber shaders run as raster fragments; compute uber shaders run as compute.
-		let pipeline = if variant.transparent {
-			self.pipeline_manager
-				.request_pipeline_with_fragment(super::render_pass::TRANSPARENT_FORWARD_PIPELINE, &assembled.shader)
-		} else if self.material_evaluation == MaterialEvaluationMode::Deferred {
-			self.pipeline_manager
-				.request_pipeline_with_fragment(super::render_pass::DEFERRED_SURFACE_PIPELINE, &assembled.shader)
-		} else {
-			// The uber shaders push the same five u32s as a material's own pipeline; the evaluation index goes unread.
-			self.request_compute_shader(&assembled.shader, MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE)
-		};
+		let (pipeline, compact_pipeline) =
+			if variant.transparent {
+				(
+					self.pipeline_manager
+						.request_pipeline_with_fragment(super::render_pass::TRANSPARENT_FORWARD_PIPELINE, &assembled.shader),
+					None,
+				)
+			} else if self.material_evaluation == MaterialEvaluationMode::Deferred {
+				(
+					self.pipeline_manager
+						.request_pipeline_with_fragment(super::render_pass::DEFERRED_SURFACE_PIPELINE, &assembled.shader),
+					Some(self.pipeline_manager.request_pipeline_with_fragment(
+						super::render_pass::DEFERRED_SURFACE_COMPACT_PIPELINE,
+						&assembled.shader,
+					)),
+				)
+			} else {
+				// The uber shaders push the same five u32s as a material's own pipeline; the evaluation index goes unread.
+				(
+					self.request_compute_shader(&assembled.shader, MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE),
+					None,
+				)
+			};
 		Ok(VisibilityResident::UberShader {
 			variant,
 			keys: assembled.keys.as_slice().into(),
 			pipeline,
+			compact_pipeline,
 		})
 	}
 
@@ -1528,6 +1591,12 @@ impl VisibilityLoader {
 				"resources baked with `render.material-evaluation` set to another mode. Bake them again with `render.material-evaluation` set to `deferred`.",
 			)
 			.await?;
+		let compact_reference = self
+			.load_assembled_shader(
+				LIGHTING_COMPACT_SHADER,
+				"resources baked before compact deferred lighting was added. Bake them again with `render.material-evaluation` set to `deferred`.",
+			)
+			.await?;
 		let local_reference = self
 			.load_assembled_shader(
 				LIGHTING_LOCAL_SHADER,
@@ -1537,13 +1606,23 @@ impl VisibilityLoader {
 		let pipeline = self
 			.pipeline_manager
 			.request_pipeline_with_fragment(super::render_pass::DEFERRED_LIGHTING_PIPELINE, &reference.resource().shader);
+		let compact_pipeline = self.pipeline_manager.request_pipeline_with_fragment(
+			super::render_pass::DEFERRED_LIGHTING_COMPACT_PIPELINE,
+			&compact_reference.resource().shader,
+		);
 		let local_pipeline = self.pipeline_manager.request_pipeline_with_fragment(
 			super::render_pass::DEFERRED_LIGHTING_LOCAL_PIPELINE,
 			&local_reference.resource().shader,
 		);
+		let local_compact_pipeline = self.pipeline_manager.request_pipeline_with_fragment(
+			super::render_pass::DEFERRED_LIGHTING_LOCAL_COMPACT_PIPELINE,
+			&local_reference.resource().shader,
+		);
 		Ok(VisibilityResident::LightingShader {
 			pipeline,
+			compact_pipeline,
 			local_pipeline,
+			local_compact_pipeline,
 		})
 	}
 

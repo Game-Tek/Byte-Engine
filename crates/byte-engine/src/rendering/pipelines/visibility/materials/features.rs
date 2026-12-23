@@ -13,7 +13,7 @@ use crate::rendering::shaders::common_shader_generator::common_shader_module;
 /// The subtree of the parameters the features, and the rest of rendering, are read from.
 pub const RENDER_PARAMETERS: &str = "render";
 /// The blur and upscale pipelines every technique shares, named as `Pipelines::request` takes them.
-pub(crate) const AMBIENT_OCCLUSION_PIPELINES: [&str; 2] = ["ambient-occlusion-blur-x", "ambient-occlusion-upscale"];
+pub(crate) const AMBIENT_OCCLUSION_PIPELINES: [&str; 1] = ["ambient-occlusion-blur-x"];
 
 /// The trace pipeline, named as `Pipelines::request` takes it. Only contact shadows use it.
 pub(crate) const CONTACT_SHADOW_PIPELINES: [&str; 1] = ["contact-shadows"];
@@ -271,14 +271,17 @@ pub(crate) const LIGHTING_SHADER: &str = ASSEMBLED_SHADERS[9];
 /// Additive deferred local-lights shader (kept separate from [`LIGHTING_SHADER`] to reduce register pressure).
 pub(crate) const LIGHTING_LOCAL_SHADER: &str = ASSEMBLED_SHADERS[10];
 
+/// Compact deferred lighting shader omitting `surface_indirect` for frames lit by Surfel GI, Probe GI, or GI off.
+pub(crate) const LIGHTING_COMPACT_SHADER: &str = ASSEMBLED_SHADERS[11];
+
 /// Count of assembled shaders baked in every mode ([`COVERAGE_SHADERS`], [`IMPOSTOR_SHADERS`], [`DISPLACEMENT_SHADER`], transparent [`UBER_MATERIAL_SHADERS`]).
 const EVERY_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + IMPOSTOR_SHADERS.len() + 3;
 
 /// Count of assembled shaders for [`MaterialEvaluationMode::Uber`] (adds opaque [`UBER_MATERIAL_SHADERS`]).
 const UBER_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + IMPOSTOR_SHADERS.len() + 1 + UBER_MATERIAL_SHADERS.len();
 
-/// All assembled shaders ordered so prefixes match [`EVERY_MODE_SHADERS`], [`UBER_MODE_SHADERS`], and deferred ([`LIGHTING_SHADER`], [`LIGHTING_LOCAL_SHADER`]).
-const ASSEMBLED_SHADERS: [&str; 11] = [
+/// All assembled shaders ordered so prefixes match [`EVERY_MODE_SHADERS`], [`UBER_MODE_SHADERS`], and deferred ([`LIGHTING_SHADER`], [`LIGHTING_LOCAL_SHADER`], [`LIGHTING_COMPACT_SHADER`]).
+const ASSEMBLED_SHADERS: [&str; 12] = [
 	"byte_engine/rendering/visibility/masked-visibility-coverage.uber",
 	"byte_engine/rendering/visibility/masked-depth-coverage.uber",
 	"byte_engine/rendering/visibility/impostor-visibility.uber",
@@ -290,6 +293,7 @@ const ASSEMBLED_SHADERS: [&str; 11] = [
 	"byte_engine/rendering/visibility/material-evaluation-opaque-translucent.uber",
 	"byte_engine/rendering/visibility/material-lighting.uber",
 	"byte_engine/rendering/visibility/material-lighting-local.uber",
+	"byte_engine/rendering/visibility/material-lighting-compact.uber",
 ];
 
 /// Optional visibility features baked into shaders so bake and runtime agree; stripped features drop AST statements reading their member/prefix (e.g. `ssgi`, `debug_view_`, `indirect_diffuse`).
@@ -367,6 +371,12 @@ impl Default for VisibilityFeatures {
 
 impl VisibilityFeatures {
 	/// Parses `render` startup parameters, panicking on invalid booleans, sun counts (1..=4), or evaluation modes.
+	/// Whether any built-in indirect diffuse source writes `surface_indirect` in the deferred G-buffer.
+	#[must_use]
+	pub const fn uses_gbuffer_indirect(&self) -> bool {
+		self.ssgi || self.baked_gi
+	}
+
 	pub fn from_parameters(parameters: impl Parameters) -> Self {
 		let defaults = Self::default();
 		let built_in = |name: &str, default: bool| {
@@ -671,7 +681,9 @@ fn feature_parameters(member: &str) -> &'static [&'static str] {
 		],
 		"lightmaps" | "lightmap_" => &[BAKED_GI_ENABLED_PARAMETER],
 		"contact_shadows" => &[CONTACT_SHADOWS_ENABLED_PARAMETER],
-		"virtual_shadows" | "LIGHT_FLAG_VIRTUAL_SHADOW" | "OCCLUSION_PAGES" => &[super::super::DIRECTIONAL_SHADOW_TECHNIQUE_PARAMETER],
+		"virtual_shadows" | "LIGHT_FLAG_VIRTUAL_SHADOW" | "OCCLUSION_PAGES" => {
+			&[super::super::DIRECTIONAL_SHADOW_TECHNIQUE_PARAMETER]
+		}
 		"subsurface_" => &[SUBSURFACE_ENABLED_PARAMETER],
 		"decal_" => &[DECALS_ENABLED_PARAMETER],
 		"shading_rate" => &[SHADING_RATE_ENABLED_PARAMETER],
@@ -887,20 +899,14 @@ mod tests {
 
 		let defaults = VisibilityFeatures::default();
 		assert!(defaults.excludes(&asset("cortao")) && defaults.excludes(&asset("cortao-prepass")));
-		assert!(!defaults.excludes(&asset("gtao")) && !defaults.excludes(&asset("ambient-occlusion-upscale")));
+		assert!(!defaults.excludes(&asset("gtao")) && !defaults.excludes(&asset("ambient-occlusion-blur-x")));
 
 		let only_cortao = features("false", "true");
 		assert!(only_cortao.excludes(&asset("gtao")));
 		assert!(!only_cortao.excludes(&asset("cortao")) && !only_cortao.excludes(&asset("ambient-occlusion-blur-x")));
 
 		let neither = features("false", "false");
-		for stem in [
-			"gtao",
-			"cortao",
-			"cortao-prepass",
-			"ambient-occlusion-blur-x",
-			"ambient-occlusion-upscale",
-		] {
+		for stem in ["gtao", "cortao", "cortao-prepass", "ambient-occlusion-blur-x"] {
 			assert!(neither.excludes(&asset(stem)), "{stem}");
 		}
 	}
@@ -1070,7 +1076,13 @@ mod tests {
 			let id = format!("byte_engine/rendering/visibility/decal-clusters.{extension}");
 			for features in [pipelines, pipeline_tiles, uber, deferred] {
 				assert!(!features.excludes(&id));
-				assert!(VisibilityFeatures { decals: false, ..features }.excludes(&id));
+				assert!(
+					VisibilityFeatures {
+						decals: false,
+						..features
+					}
+					.excludes(&id)
+				);
 			}
 		}
 		// Every mode draws the transparent phase forward with the transparent uber shaders.
@@ -1094,7 +1106,12 @@ mod tests {
 		assert_eq!(uber.assembled_resources(), [&every_mode[..], &opaque[..]].concat());
 		assert_eq!(
 			deferred.assembled_resources(),
-			[&every_mode[..], &opaque[..], &[LIGHTING_SHADER, LIGHTING_LOCAL_SHADER]].concat()
+			[
+				&every_mode[..],
+				&opaque[..],
+				&[LIGHTING_SHADER, LIGHTING_LOCAL_SHADER, LIGHTING_COMPACT_SHADER]
+			]
+			.concat()
 		);
 	}
 

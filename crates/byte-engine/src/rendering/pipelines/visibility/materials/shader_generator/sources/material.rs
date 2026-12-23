@@ -429,8 +429,6 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	let world_edge2: vec3f = world_vertex_position2 - world_vertex_position0;
 	let world_space_vertex_position: vec3f = world_vertex_position0 + barycentric.x * world_edge1
 		+ barycentric.y * world_edge2;
-	let position_derivative_x: vec3f = barycentric_dx.x * world_edge1 + barycentric_dx.y * world_edge2;
-	let position_derivative_y: vec3f = barycentric_dy.x * world_edge1 + barycentric_dy.y * world_edge2;
 	// The normal is interpolated in model space and turned into world space once, instead of turning all three. The
 	// turn is linear, so the direction is the same as turning each vertex normal first.
 	let model_space_normal: vec3f = model_space_vertex_normals[0]
@@ -694,6 +692,13 @@ material_evaluation_blended_sun: fn () -> void {
 }
 "#;
 
+pub(crate) const MATERIAL_EVALUATION_POSITION_DERIVATIVE_SOURCE: &str = r#"
+material_evaluation_position_derivative: fn () -> void {
+	let position_derivative_x: vec3f = barycentric_dx.x * world_edge1 + barycentric_dx.y * world_edge2;
+	let position_derivative_y: vec3f = barycentric_dy.x * world_edge1 + barycentric_dy.y * world_edge2;
+}
+"#;
+
 pub(crate) const MATERIAL_EVALUATION_UV_SOURCE: &str = r#"
 material_evaluation_uv: fn () -> void {
 	// Runtime UVs use half-float storage and are expanded only for materials that sample them. Non-deformed meshlets
@@ -936,6 +941,8 @@ material_evaluation_suffix_direct: fn () -> void {
 	let screen_space_irradiance: vec3f = vec3f(0.0, 0.0, 0.0);
 	// Whether the pixel adds the environment's diffuse light itself, which surfel GI's light already holds.
 	let adds_environment_diffuse: bool = true;
+	// Packed half-resolution AO bent normal (encoded in GB), populated when ambient occlusion ran.
+	let ao_bent_normal: vec2f = vec2f(0.5, 0.5);
 	when !transparent {
 		true => {
 			when lightmap_enabled {
@@ -1004,7 +1011,13 @@ material_evaluation_suffix_direct: fn () -> void {
 			}
 			when push_constant.ambient_occlusion != 0 {
 				true => {
-					let ambient_visibility: f32 = fetch(material_evaluation.ao, pixel_coordinates).x;
+					let ao_sample: vec3f = sample_half_res_ao(
+						material_evaluation,
+						pixel_coordinates,
+						image_extent
+					);
+					let ambient_visibility: f32 = ao_sample.x;
+					ao_bent_normal = vec2f(ao_sample.y, ao_sample.z);
 					// Surfel, probe, and lightmap light already holds the occlusion their rays found, and `environment_visibility`
 					// is still the share of them that reached the environment, so ambient occlusion adds only what it finds beyond that.
 					when push_constant.indirect_diffuse == 2 || !adds_environment_diffuse {
@@ -1475,20 +1488,10 @@ material_evaluation_suffix_final: fn () -> void {
 			let bent_normal: vec3f = vec3f(normal);
 			when !transparent && push_constant.ambient_occlusion != 0 {
 				true => {
-					// The half-resolution bent normal blends between texels. Its technique stores its two components across
-					// the view vector in the frame t = normalize(up × V), b = V × t; the view's rotation carries that frame to
-					// world space, where the view's up axis and V rebuild it. The bent normal lies in the hemisphere around V,
-					// which gives its third component.
-					let encoded_bent_normal: vec4f = texture_lod(
-						material_evaluation.ambient_occlusion_bent_normal,
-						vec2f(
-							(f32(pixel_coordinates.x) + 0.5) / f32(image_extent.x),
-							(f32(pixel_coordinates.y) + 0.5) / f32(image_extent.y)
-						),
-						0.0
-					);
-					let bent_x: f32 = encoded_bent_normal.x * 2.0 - 1.0;
-					let bent_y: f32 = encoded_bent_normal.y * 2.0 - 1.0;
+					// The half-resolution bent normal was already upsampled alongside AO in `ao_bent_normal`.
+					// Its two components lie across the view vector in the frame t = normalize(up × V), b = V × t.
+					let bent_x: f32 = ao_bent_normal.x * 2.0 - 1.0;
+					let bent_y: f32 = ao_bent_normal.y * 2.0 - 1.0;
 					let bent_inverse_view: mat4x3f = scene.views.views[push_constant.camera_view].inverse_view;
 					let view_up: vec3f = bent_inverse_view[1];
 					let frame_t: vec3f = normalize(cross(view_up, V));

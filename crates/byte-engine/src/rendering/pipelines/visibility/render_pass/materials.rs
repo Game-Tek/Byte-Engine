@@ -274,6 +274,7 @@ impl MaterialEvaluationPass {
 		screen_space_lighting: ScreenSpaceLighting,
 		shown: crate::rendering::ShownDebugViews,
 		lighting_pipeline: Option<(
+			bool,
 			ghi::PipelineHandle,
 			Option<(ghi::PipelineHandle, ([u32; 2], Extent))>,
 			Option<ghi::PipelineHandle>,
@@ -306,11 +307,18 @@ impl MaterialEvaluationPass {
 						|| evaluation_is_active(active_evaluations, evaluation.index)
 				});
 			c.start_region(|label| label.write_str("Opaque Material Evaluation"));
-			if let Some((deferred, (lighting_pipeline, local_lighting, background))) = deferred {
+			if let Some((deferred, (use_indirect, lighting_pipeline, local_lighting, background))) = deferred {
 				deferred.record(
 					c,
 					extent,
-					active.map(|evaluation| evaluation.pipeline),
+					use_indirect,
+					active.map(|evaluation| {
+						if use_indirect {
+							evaluation.pipeline
+						} else {
+							evaluation.compact_pipeline.unwrap_or(evaluation.pipeline)
+						}
+					}),
 					lighting_pipeline,
 					local_lighting,
 					background,

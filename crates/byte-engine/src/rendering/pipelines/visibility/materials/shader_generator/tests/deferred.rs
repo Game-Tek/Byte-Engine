@@ -30,6 +30,16 @@ pub(super) fn deferred_material_evaluation_produces_valid_besl() {
 		.lighting_program(&modules, &mut |_| {})
 		.expect("the lighting program should generate");
 	besl::lex(&builtins, lighting).unwrap_or_else(|error| panic!("the lighting program should link: {error:?}"));
+	let lighting_compact = material_generator_with(deferred_features())
+		.lighting_compact_program(&modules, &mut |_| {})
+		.expect("the compact lighting program should generate");
+	let compact_source = besl::write(&lighting_compact);
+	assert!(
+		!compact_source.contains("gbuffer.surface_indirect"),
+		"compact lighting shader should never read surface_indirect"
+	);
+	besl::lex(&builtins, lighting_compact)
+		.unwrap_or_else(|error| panic!("the compact lighting program should link: {error:?}"));
 	let lighting_local = material_generator_with(deferred_features())
 		.lighting_local_program(&modules, &mut |_| {})
 		.expect("the local lighting program should generate");

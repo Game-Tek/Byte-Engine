@@ -71,12 +71,18 @@ impl VisibilityWorld {
 					materials_changed = true;
 				}
 				VisibilityLoaderEvent::AssembledShaderReady(shader) => match shader {
-					CompiledAssembledShader::Uber { variant, keys, pipeline } => {
+					CompiledAssembledShader::Uber {
+						variant,
+						keys,
+						pipeline,
+						compact_pipeline,
+					} => {
 						self.adopt_uber_shader(
 							variant,
 							keys,
 							UberShaderPayload {
 								pipeline,
+								compact_pipeline,
 								name: if variant.translucent {
 									"Translucent Uber Shader".into()
 								} else {
@@ -101,12 +107,16 @@ impl VisibilityWorld {
 					}
 					CompiledAssembledShader::Lighting {
 						pipeline,
+						compact_pipeline,
 						local_pipeline,
+						local_compact_pipeline,
 						gbuffer_layout,
 					} => {
 						self.scene.render_info.gbuffer_layout = Some(gbuffer_layout);
 						self.scene.render_info.lighting_pipeline = Some(pipeline);
+						self.scene.render_info.lighting_compact_pipeline = Some(compact_pipeline);
 						self.scene.render_info.local_lighting_pipeline = Some(local_pipeline);
+						self.scene.render_info.local_lighting_compact_pipeline = Some(local_compact_pipeline);
 					}
 				},
 				VisibilityLoaderEvent::AssembledShaderUnavailable { kind, error } => match kind {
@@ -580,16 +590,26 @@ impl VisibilityWorld {
 		// does. Every mode keys blended materials into the transparent phase's uber shaders.
 		let mut reads_backdrop = false;
 		let mut scatters = false;
+		let mut translucent = false;
+		let deferred = self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred;
 		for material in self.loaded_materials.iter().flatten() {
 			if let MaterialEvaluator::Arm(key) = material.evaluation
 				&& self.readiness.is_material_ready(material.index)
 			{
-				self.material_evaluations[material.index as usize] = key;
+				// Deferred opaque surface shaders dispatch on dense `0..N-1` indices into `BACKGROUND`'s sorted arm table.
+				let evaluation = if deferred && !matches!(material.alpha_mode, AlphaMode::Blend) {
+					self.uber_shaders[UberVariant::BACKGROUND.index()]
+						.index_of(key)
+						.unwrap_or(key)
+				} else {
+					key
+				};
+				self.material_evaluations[material.index as usize] = evaluation;
 				reads_backdrop |= material.reads_backdrop;
 				scatters |= material.scatters;
+				translucent |= (key & 1) != 0;
 			}
 		}
-		let deferred = self.settings.features().material_evaluation == MaterialEvaluationMode::Deferred;
 		// `UberVariant::ALL` lists each phase's translucent shader after its other one. A shader the mode doesn't
 		// load stays `None`.
 		for variant in UberVariant::ALL {
@@ -616,8 +636,10 @@ impl VisibilityWorld {
 				name: shader.name.clone(),
 				index: variant.evaluation_index(),
 				pipeline: shader.pipeline,
+				compact_pipeline: shader.compact_pipeline,
 				reads_backdrop,
 				scatters,
+				translucent: variant.translucent || (deferred && !variant.transparent && translucent),
 			});
 		}
 		if self.settings.features().material_evaluation.assembles_materials() {
@@ -649,9 +671,11 @@ impl VisibilityWorld {
 				},
 				index: evaluation_index,
 				pipeline,
+				compact_pipeline: None,
 				// Materials that share a pipeline share their program, so the first one speaks for the slot.
 				reads_backdrop: first.reads_backdrop,
 				scatters: first.scatters,
+				translucent: false,
 			});
 		}
 	}

@@ -9,8 +9,8 @@
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::scene::*;
 
-// The task stage's kept meshlets, in groups that each fill one mesh grid. `scene_records` gives the format.
-meshlet_instances: task_payload<u32, 513>;
+// The camera task stage's compact 81-word (324-byte) payload; see `CAMERA_PAYLOAD_*` in `scene_records.besl`.
+meshlet_instances: task_payload<u32, 81>;
 // Fragment interface locations follow the field names in order: instance, normal, uv, world_position.
 out_instance: output<u32, 0, 252>;
 out_normal: vertex_output<vec3f, 1, 128>;
@@ -69,16 +69,16 @@ decode_octahedral_normal: fn (encoded: vec2u16) -> vec3f {
 
 main: fn(scene: Scene) -> void {
 	let group: u32 = threadgroup_position();
-	let work: u32 = meshlet_instances[MESHLET_PAYLOAD_WORK];
+	let work: u32 = meshlet_instances[CAMERA_PAYLOAD_WORK];
 	let thread: u32 = thread_idx();
-	let group_start: u32 = group_first_entry(meshlet_instances[group]);
+	let group_start: u32 = camera_group_first_entry(meshlet_instances[CAMERA_PAYLOAD_GROUPS + (group >> 2)], group);
 
 	let entry_count: u32 = 0;
 	for (let slot: u32 = 0; slot < MAX_GROUP_ENTRIES; slot = slot + 1) {
 		let index: u32 = group_start + slot;
-		let entry: u32 = unpack_meshlet_entry(meshlet_instances[index >> 1], index);
+		let entry: u32 = unpack_camera_entry(meshlet_instances[index >> 2], index);
 		entry_count = slot + 1;
-		when (entry & MESHLET_ENTRY_ENDS_GROUP) != 0 {
+		when (entry & CAMERA_ENTRY_ENDS_GROUP) != 0 {
 			true => {
 				break;
 			}
@@ -96,15 +96,13 @@ main: fn(scene: Scene) -> void {
 	when thread < entry_count {
 		true => {
 			let index: u32 = group_start + thread;
-			let entry: u32 = unpack_meshlet_entry(meshlet_instances[index >> 1], index);
+			let entry: u32 = unpack_camera_entry(meshlet_instances[index >> 2], index);
 			let lane: u32 = entry_lane(entry);
-			// The task stage resolved the lane's instance, the level the entry's view draws, and the entry's meshlet, so the
-			// three records load at once.
-			let instance_index: u32 = meshlet_instances[MESHLET_PAYLOAD_INSTANCES + lane];
+			let instance_index: u32 = meshlet_instances[CAMERA_PAYLOAD_INSTANCES + lane];
 			let mesh_instance: MeshInstance = scene.mesh_instances[instance_index];
-			let level: PrimitiveLod = scene.primitive_lods[meshlet_instances[MESHLET_PAYLOAD_LEVELS + index]];
-			let meshlet: Meshlet = scene.meshlets[meshlet_instances[MESHLET_PAYLOAD_MESHLETS + index]];
-			let view_projection: mat4f = scene.views.views[push_constant.view_base + entry_view_offset(entry)].view_projection;
+			let level: PrimitiveLod = scene.primitive_lods[mesh_instance.level & MESH_INSTANCE_LEVEL_MASK];
+			let meshlet: Meshlet = scene.meshlets[meshlet_instances[CAMERA_PAYLOAD_MESHLETS + index]];
+			let view_projection: mat4f = scene.views.views[push_constant.view_base].view_projection;
 			let is_local: bool = draws_local_vertices(mesh_instance.level, meshlet.vertex_info);
 			cached_mesh_level[thread] = mesh_instance.level;
 			cached_vertex_base[thread] = instance_vertex_base(mesh_instance.level, mesh_instance.surface.x, level.vertex_base);

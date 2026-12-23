@@ -32,7 +32,10 @@ pub(super) fn column_shadow_map(size: u32, depth: impl Fn(u32) -> f32) -> Textur
 pub(super) fn assert_f32_results(results: &besl::vm::Buffer, expected: &[(&str, f32)], likely_cause: &str) {
 	for &(name, expected) in expected {
 		let actual = read_f32(results, name);
-		assert!((actual - expected).abs() <= 0.00001, "{name}: got {actual}, expected {expected}. {likely_cause}");
+		assert!(
+			(actual - expected).abs() <= 0.00001,
+			"{name}: got {actual}, expected {expected}. {likely_cause}"
+		);
 	}
 }
 
@@ -67,8 +70,13 @@ pub(super) fn directional_shadow_receiver_gradient_preserves_orthographic_slopes
 		("thin", [0.1, 0.0]),
 		("edge_on", [0.0, -10.0]),
 	] {
-		let Value::Vec2F(actual) = results.read(name).expect(name) else { panic!("expected vec2f") };
-		assert!(actual.into_iter().zip(expected).all(|(a, e)| (a - e).abs() < 1e-5), "{name}: {actual:?} != {expected:?}");
+		let Value::Vec2F(actual) = results.read(name).expect(name) else {
+			panic!("expected vec2f")
+		};
+		assert!(
+			actual.into_iter().zip(expected).all(|(a, e)| (a - e).abs() < 1e-5),
+			"{name}: {actual:?} != {expected:?}"
+		);
 	}
 }
 
@@ -94,7 +102,17 @@ pub(super) fn directional_shadow_penumbra_ramps_across_an_edge_in_the_besl_vm() 
 			("sloped_map", Node::combined_array_image_sampler(), &mut sloped_map),
 		],
 		&penumbra_sources(),
-		members("f32", &["clear", "quarter_covered", "on_edge", "covered", "wide_on_edge", "sloped_receiver"]),
+		members(
+			"f32",
+			&[
+				"clear",
+				"quarter_covered",
+				"on_edge",
+				"covered",
+				"wide_on_edge",
+				"sloped_receiver",
+			],
+		),
 	);
 	assert_f32_results(
 		&results,
@@ -135,7 +153,18 @@ pub(super) fn cone_shadow_tent_ramps_across_an_edge_in_the_besl_vm() {
 			("blocked_map", Node::combined_array_image_sampler(), &mut blocked_map),
 		],
 		&[CONE_SHADOW_TENT_TEXEL_SOURCE, CONE_SHADOW_TENT_SOURCE],
-		members("f32", &["clear", "quarter_covered", "on_edge", "covered", "sloped_receiver", "past_border", "past_far_plane"]),
+		members(
+			"f32",
+			&[
+				"clear",
+				"quarter_covered",
+				"on_edge",
+				"covered",
+				"sloped_receiver",
+				"past_border",
+				"past_far_plane",
+			],
+		),
 	);
 	assert_f32_results(
 		&results,
@@ -187,7 +216,11 @@ pub(super) fn directional_shadow_penumbra_follows_a_shallow_edge_in_the_besl_vm(
 	let mut shadow_map = Texture::new_3d(SIZE, SIZE, 1).expect("shadow map");
 	for y in 0..SIZE {
 		for x in 0..SIZE {
-			let depth = if (y as f32 + 0.5) < 12.0 + (x as f32 + 0.5) / 8.0 { 0.9 } else { 0.2 };
+			let depth = if (y as f32 + 0.5) < 12.0 + (x as f32 + 0.5) / 8.0 {
+				0.9
+			} else {
+				0.2
+			};
 			shadow_map.write_3d([x, y, 0], [depth, 0.0, 0.0, 1.0]).expect("texel");
 		}
 	}
@@ -220,8 +253,15 @@ pub(super) fn directional_shadow_cascades_scale_fit_and_hold_receivers_in_the_be
 		return 0;
 	}";
 	let u32_names = [
-		"fits_own", "moves_coarser", "stops_at_last", "keeps_receiver_cascade",
-		"inside", "past_x", "past_y", "past_far_side", "past_near_side",
+		"fits_own",
+		"moves_coarser",
+		"stops_at_last",
+		"keeps_receiver_cascade",
+		"inside",
+		"past_x",
+		"past_y",
+		"past_far_side",
+		"past_near_side",
 	];
 	let results = run_helper_test(
 		r#"
@@ -282,14 +322,34 @@ pub(super) fn material_reflection_surface_normal_follows_the_triangle_in_the_bes
 		}"#,
 	] {
 		let mut function = parse_besl_function(source);
-		let besl::parser::Nodes::Function { statements: body, .. } = function.node_mut() else { unreachable!() };
+		let besl::parser::Nodes::Function { statements: body, .. } = function.node_mut() else {
+			unreachable!()
+		};
 		statements.append(body);
 	}
 	let main = Node::function("main", vec![Node::parameter("input", "StageInput")], "void", statements);
-	let mut root = layered_program(main, &MATERIAL_EVALUATION_LAYERS, &MATERIAL_EVALUATION_MODULES, modules.get(&MATERIAL_EVALUATION_MODULES)).unwrap();
-	root.add(common_shader_module().into_iter().chain(visibility_shader_module(false, false)).collect());
+	let mut root = layered_program(
+		main,
+		&MATERIAL_EVALUATION_LAYERS,
+		&MATERIAL_EVALUATION_MODULES,
+		modules.get(&MATERIAL_EVALUATION_MODULES),
+	)
+	.unwrap();
+	root.add(
+		common_shader_module()
+			.into_iter()
+			.chain(visibility_shader_module(false, false))
+			.collect(),
+	);
 	root.add(vec![
-		results_binding(vec![Node::member("surface", "vec3f"), Node::member("shading", "vec3f"), Node::member("into_surface", "f32")], 0),
+		results_binding(
+			vec![
+				Node::member("surface", "vec3f"),
+				Node::member("shading", "vec3f"),
+				Node::member("into_surface", "f32"),
+			],
+			0,
+		),
 		super::materials::tile_threshold_specialization(),
 	]);
 	let mut program = besl::lex(&builtins, root).expect("link");
@@ -300,17 +360,37 @@ pub(super) fn material_reflection_surface_normal_follows_the_triangle_in_the_bes
 		crate::rendering::pipelines::visibility::materials::features::PIXEL_LISTS_THRESHOLD,
 	);
 	let names = [
-		"views", "mesh_instances", "vertex_positions", "vertex_normals", "vertex_indices", "meshlet_triangles",
-		"meshlets", "material_count", "material_offset", "pixel_mapping", "primitive_lods", "material_evaluations",
+		"views",
+		"mesh_instances",
+		"vertex_positions",
+		"vertex_normals",
+		"vertex_indices",
+		"meshlet_triangles",
+		"meshlets",
+		"material_count",
+		"material_offset",
+		"pixel_mapping",
+		"primitive_lods",
+		"material_evaluations",
 	];
 	let mut inputs: Vec<_> = names
 		.iter()
 		.enumerate()
-		.map(|(i, n)| if (2..=5).contains(&i) { executable.array_buffer(*n, 3) } else { executable.buffer(*n) })
+		.map(|(i, n)| {
+			if (2..=5).contains(&i) {
+				executable.array_buffer(*n, 3)
+			} else {
+				executable.buffer(*n)
+			}
+		})
 		.collect();
 	let affine_identity = Value::Mat4x3F([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
-	inputs[0].write(Place::from(0).member("view_projection"), Value::Mat4F(IDENTITY_MATRIX)).unwrap();
-	inputs[0].write(Place::from(0).member("inverse_view"), affine_identity.clone()).unwrap();
+	inputs[0]
+		.write(Place::from(0).member("view_projection"), Value::Mat4F(IDENTITY_MATRIX))
+		.unwrap();
+	inputs[0]
+		.write(Place::from(0).member("inverse_view"), affine_identity.clone())
+		.unwrap();
 	inputs[1].write(Place::from(0).member("model"), affine_identity).unwrap();
 	for (i, pos) in [[-1.0, -1.0, 2.0], [1.0, -1.0, 2.0], [0.0, 1.0, 2.0]].into_iter().enumerate() {
 		inputs[2].write(i, Value::Vec3F(pos)).unwrap();
@@ -328,7 +408,9 @@ pub(super) fn material_reflection_surface_normal_follows_the_triangle_in_the_bes
 	let double_sided = super::super::super::super::layout::shader_data::MESH_INSTANCE_FLAG_DOUBLE_SIDED;
 	let cases = [(0, [0, 1, 2]), (double_sided, [0, 1, 2]), (double_sided, [0, 2, 1])];
 	for ((flags, indices), face_normals) in cases.into_iter().flat_map(|c| [(c, 0), (c, 1)]) {
-		inputs[10].write(Place::from(0).member("face_normals"), Value::U32(face_normals)).unwrap();
+		inputs[10]
+			.write(Place::from(0).member("face_normals"), Value::U32(face_normals))
+			.unwrap();
 		inputs[1].write(Place::from(0).member("level"), Value::U32(flags)).unwrap();
 		for (i, v) in indices.into_iter().enumerate() {
 			inputs[5].write(i, Value::U8(v)).unwrap();
@@ -345,7 +427,9 @@ pub(super) fn material_reflection_surface_normal_follows_the_triangle_in_the_bes
 		run_at(&executable, &mut descriptors, [0, 0]);
 		assert_eq!(results.read("surface").unwrap(), Value::Vec3F([0.0, 0.0, -1.0]));
 		assert!(read_f32(&results, "into_surface") < 0.0);
-		let Value::Vec3F(shading) = results.read("shading").unwrap() else { panic!("shading normal") };
+		let Value::Vec3F(shading) = results.read("shading").unwrap() else {
+			panic!("shading normal")
+		};
 		if face_normals == 0 {
 			assert!(shading[0] > 0.99);
 		} else {
@@ -390,9 +474,21 @@ pub(super) fn point_shadow_helpers_follow_the_cube_face_and_receiver_plane_in_th
 		members(
 			"f32",
 			&[
-				"center", "off_axis", "adjacent_face", "receiver_x", "receiver_y", "large_plane", "small_plane",
-				"fine_y_over_x", "fine_z_over_x", "coarse_y_over_x", "coarse_z_over_x", "blocker_beyond_far",
-				"clear_beyond_far", "blocked_inside", "lit_inside",
+				"center",
+				"off_axis",
+				"adjacent_face",
+				"receiver_x",
+				"receiver_y",
+				"large_plane",
+				"small_plane",
+				"fine_y_over_x",
+				"fine_z_over_x",
+				"coarse_y_over_x",
+				"coarse_z_over_x",
+				"blocker_beyond_far",
+				"clear_beyond_far",
+				"blocked_inside",
+				"lit_inside",
 			],
 		),
 	);
@@ -425,7 +521,9 @@ pub(super) fn point_shadow_face_taps_decide_like_general_taps_in_the_besl_vm() {
 	let center_depth = (near * far / 2.0 - near) / (far - near);
 	let mut point_shadow_map = Texture::new_3d(2, 2, 2).expect("point shadow map");
 	for texel in (0..8).map(|i| [i & 1, (i >> 1) & 1, i >> 2]) {
-		point_shadow_map.write_3d(texel, [center_depth + 1.0 / 65535.0, 0.0, 0.0, 1.0]).expect("texel");
+		point_shadow_map
+			.write_3d(texel, [center_depth + 1.0 / 65535.0, 0.0, 0.0, 1.0])
+			.expect("texel");
 	}
 	let results = run_helper_test(
 		r#"
@@ -492,7 +590,11 @@ pub(super) fn point_shadow_face_taps_decide_like_general_taps_in_the_besl_vm() {
 			results.lit_fallbacks = lit_fallbacks;
 		}
 		"#,
-		&mut [("point_shadow_map", Node::combined_cube_array_image_sampler(), &mut point_shadow_map)],
+		&mut [(
+			"point_shadow_map",
+			Node::combined_cube_array_image_sampler(),
+			&mut point_shadow_map,
+		)],
 		&[
 			POINT_SHADOW_RECEIVER_DEPTH_SOURCE,
 			POINT_SHADOW_OCCLUSION_SOURCE,

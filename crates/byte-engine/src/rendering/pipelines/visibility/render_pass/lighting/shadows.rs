@@ -20,10 +20,7 @@ use super::super::super::loader::CoveragePipelines;
 use super::super::super::shadows::shadow_selection::{ShadowLayout, SunShadow};
 use super::super::super::shadows::shadow_updates::{ShadowDraw, ShadowDraws, ShadowImage};
 use super::super::min_depth_pyramid::{ScreenViewData, screen_view_data};
-use super::super::{
-	ComputeStage, OcclusionPhase, Pipelines, StageCounters, opaque_layer_pipelines, record_compute_stages,
-	record_meshlet_dispatches,
-};
+use super::super::{OcclusionPhase, Pipelines, StageCounters, opaque_layer_pipelines, record_meshlet_dispatches_masked};
 use crate::rendering::lighting::csm::{CASTER_REACH, CascadeFrame, EDGE_TEXELS, MIN_CASTER_TEXELS, SIZE_STEPS_PER_OCTAVE};
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::render_pass::RenderPassFunction;
@@ -97,16 +94,19 @@ impl ShadowWork {
 }
 
 /// The `ShadowRun` struct is a run of maps of one image that draw in one layered render pass: consecutive layers drawn
-/// from consecutive views.
+/// from consecutive views, with `layer_mask` marking which layers in `first_layer..first_layer + count` are dirty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ShadowRun {
 	image: ShadowImage,
 	first_layer: u32,
 	first_view: u32,
 	count: u32,
+	layer_mask: u32,
 }
 
-/// Groups `draws`, ordered by image and then layer, into runs of consecutive layers drawn from consecutive views.
+/// Groups `draws`, ordered by image and then layer, into runs drawn in one layered render pass.
+/// Non-consecutive directional cascades of the same sun (e.g. `{0, 1, 3}`) merge into a single run with `layer_mask`
+/// so the scene task shader dispatches once instead of twice.
 fn shadow_runs(draws: &[ShadowDraw]) -> SmallVec<[ShadowRun; 16]> {
 	let mut runs = SmallVec::<[ShadowRun; 16]>::new();
 	for draw in draws {
@@ -116,13 +116,26 @@ fn shadow_runs(draws: &[ShadowDraw]) -> SmallVec<[ShadowRun; 16]> {
 					&& run.first_layer + run.count == draw.layer
 					&& run.first_view + run.count == draw.view =>
 			{
+				run.layer_mask |= 1 << run.count;
 				run.count += 1;
+			}
+			Some(run)
+				if run.image == ShadowImage::Directional
+					&& draw.image == ShadowImage::Directional
+					&& draw.layer / SHADOW_CASCADE_COUNT as u32 == run.first_layer / SHADOW_CASCADE_COUNT as u32
+					&& draw.layer > run.first_layer
+					&& draw.view - run.first_view == draw.layer - run.first_layer =>
+			{
+				let offset = draw.layer - run.first_layer;
+				run.count = offset + 1;
+				run.layer_mask |= 1 << offset;
 			}
 			_ => runs.push(ShadowRun {
 				image: draw.image,
 				first_layer: draw.layer,
 				first_view: draw.view,
 				count: 1,
+				layer_mask: 1,
 			}),
 		}
 	}
@@ -384,18 +397,14 @@ impl ShadowMaps {
 		let [depth_pyramid_pipeline] = self.depth_pyramid_pipeline.resolve(pipelines)?;
 		// The layout counts only the suns that draw cascades, none under virtual shadow maps.
 		let cascade_count = SHADOW_CASCADE_COUNT * work.suns.len().min(work.layout.suns);
+		let updated_cascades = work.updated_cascades();
 		let runs = shadow_runs(&work.draws);
 		// One thread per 4x4 texel block: each 8x8 workgroup covers one 32x32 tile and writes mips 0, 1, and 2.
-		let depth_pyramid = ComputeStage {
-			label: "Directional Shadow Depth Pyramid",
-			pipeline: depth_pyramid_pipeline,
-			descriptor_sets: [self.depth_pyramid_descriptor_set],
-			extent: Extent::rectangle(
-				work.cascade_resolution / 4,
-				work.cascade_resolution / 4 * cascade_count as u32,
-			),
-			workgroup: Extent::square(8),
-		};
+		let pyramid_dispatch_extent = Extent::rectangle(
+			work.cascade_resolution / 4,
+			work.cascade_resolution / 4 * cascade_count as u32,
+		);
+		let depth_pyramid_descriptor_set = self.depth_pyramid_descriptor_set;
 		let (directional, cone, point) = (self.directional, self.cone, self.point);
 		let directional_extent = Extent::square(work.cascade_resolution);
 		// Normalized device x spans two units across a map.
@@ -475,13 +484,41 @@ impl ShadowMaps {
 					),
 				};
 				c.start_region(|label| label.write_str(name));
-				let attachments = [ghi::AttachmentInformation::depth(
-					target,
-					ghi::Layouts::RenderTarget,
-					ghi::LoadOp::Clear(ghi::ClearValue::Depth(0.0)),
-					ghi::StoreOp::Store,
-				)
-				.layers(run.first_layer, run.count)];
+				let full_mask = (1u32 << run.count) - 1;
+				let has_clean_gap = run.layer_mask != full_mask;
+				if has_clean_gap {
+					// Clear only the dirty contiguous sub-ranges so cached layers inside the span keep their depth.
+					let mut offset = 0u32;
+					while offset < run.count {
+						if (run.layer_mask & (1 << offset)) == 0 {
+							offset += 1;
+							continue;
+						}
+						let start = offset;
+						while offset < run.count && (run.layer_mask & (1 << offset)) != 0 {
+							offset += 1;
+						}
+						let clear_attachments = [ghi::AttachmentInformation::depth(
+							target,
+							ghi::Layouts::RenderTarget,
+							ghi::LoadOp::Clear(ghi::ClearValue::Depth(0.0)),
+							ghi::StoreOp::Store,
+						)
+						.layers(run.first_layer + start, offset - start)];
+						let clear_pass = c.start_render_pass(extent, &clear_attachments);
+						clear_pass.end_render_pass();
+					}
+				}
+				let load_op = if has_clean_gap {
+					ghi::LoadOp::Load
+				} else {
+					ghi::LoadOp::Clear(ghi::ClearValue::Depth(0.0))
+				};
+				let attachments =
+					[
+						ghi::AttachmentInformation::depth(target, ghi::Layouts::RenderTarget, load_op, ghi::StoreOp::Store)
+							.layers(run.first_layer, run.count),
+					];
 				let c = c.start_render_pass(extent, &attachments);
 				let ranges = dispatches
 					.opaque_layer
@@ -489,13 +526,15 @@ impl ShadowMaps {
 					.zip(pipelines)
 					.chain([(dispatches.impostor, impostor_pipeline)]);
 				let (first_view, count) = (run.first_view as usize, run.count as usize);
-				record_meshlet_dispatches(
+				let active_mask = if has_clean_gap { run.layer_mask } else { 0 };
+				record_meshlet_dispatches_masked(
 					c,
 					&descriptor_sets,
 					OcclusionPhase::Disabled,
 					ranges,
 					first_view,
 					count,
+					active_mask,
 					minimum_caster_extent,
 					extent.width() as f32,
 					extent,
@@ -513,9 +552,16 @@ impl ShadowMaps {
 					}
 				});
 			}
-			if cascade_count > 0 {
+			if cascade_count > 0 && updated_cascades != 0 {
 				c.counter(counters.shadow_depth_pyramid, |c| {
-					record_compute_stages(c, None, &[depth_pyramid]);
+					use ghi::submission::command_buffer::{BoundComputePipelineMode as _, BoundPipelineLayoutMode as _};
+
+					c.start_region(|label| label.write_str("Directional Shadow Depth Pyramid"));
+					let bound = c.bind_compute_pipeline(depth_pyramid_pipeline);
+					bound.bind_descriptor_sets(&[depth_pyramid_descriptor_set]);
+					bound.write_push_constant(0, [updated_cascades]);
+					bound.dispatch(ghi::DispatchExtent::new(pyramid_dispatch_extent, Extent::square(8)));
+					c.end_region();
 				});
 			}
 		})

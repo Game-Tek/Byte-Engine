@@ -10,12 +10,12 @@ use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::frame::Frame as _;
 use utils::Extent;
 
-use crate::rendering::shaders::set_layout::SetLayouts;
 use super::{ComputeStage, Pipelines, SinkHistory};
 use crate::configuration::Setting;
 use crate::rendering::field_setting;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::materials::features::SHADING_RATE_PIPELINES;
+use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{MAX_COVERAGE_REGIONS, PipelineManagerClient, Sink, TargetId};
 
 /// The name of the target the rate stage writes, one texel per tile.
@@ -53,20 +53,24 @@ pub(crate) fn create_shading_rate_targets(
 ) -> ShadingRateTargets {
 	let rates = render_pass_builder
 		.create_scaled_render_target(
-			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::Storage | ghi::Uses::Image).name(SHADING_RATE_TARGET),
+			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::Storage | ghi::Uses::Image)
+				.name(SHADING_RATE_TARGET),
 			TILE,
 		)
 		.into();
-	let hardware = render_pass_builder.context().shading_rate_support().map(|support| HardwareRates {
-		image: render_pass_builder
-			.create_tiled_render_target(
-				ghi::resources::image::Builder::new(ghi::Formats::U8, ghi::Uses::Storage | ghi::Uses::ShadingRate)
-					.name(HARDWARE_SHADING_RATE_TARGET),
-				support.tile_size,
-			)
-			.into(),
-		support,
-	});
+	let hardware = render_pass_builder
+		.context()
+		.shading_rate_support()
+		.map(|support| HardwareRates {
+			image: render_pass_builder
+				.create_tiled_render_target(
+					ghi::resources::image::Builder::new(ghi::Formats::U8, ghi::Uses::Storage | ghi::Uses::ShadingRate)
+						.name(HARDWARE_SHADING_RATE_TARGET),
+					support.tile_size,
+				)
+				.into(),
+			support,
+		});
 	ShadingRateTargets { rates, hardware }
 }
 
@@ -246,7 +250,7 @@ impl ShadingRatePass {
 			context.write(&[
 				fill.image("lit_map", filled.lit),
 				fill.image("velocity_map", filled.velocity),
-			fill.image("reactive_map", filled.reactive),
+				fill.image("reactive_map", filled.reactive),
 			]);
 			// A project without SSGI or subsurface scattering leaves their copies out of the fill shader, and their images.
 			if let Some(diffuse_radiance) = filled.diffuse_radiance {
@@ -368,7 +372,10 @@ fn shading_rate_parameters(
 	let (circle_of_confusion, lens_blur_bounds) = match lens_blur {
 		Some([low, high]) => {
 			let [bias, scale] = sink.circle_of_confusion();
-			([bias * render_scale, scale * render_scale], [low * render_scale, high * render_scale])
+			(
+				[bias * render_scale, scale * render_scale],
+				[low * render_scale, high * render_scale],
+			)
 		}
 		None => ([0.0; 2], [0.0; 2]),
 	};

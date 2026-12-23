@@ -123,7 +123,6 @@ impl GtaoPass {
 				set.buffer("gtao_parameters", parameters),
 				set.texture("depth_pyramid", min_depth_pyramid),
 				set.image("ao_output", targets.raw),
-				set.image("bent_normal_output", targets.raw_bent_normal),
 				set.sampled("blue_noise", blue_noise, noise_sampler),
 			]
 		});

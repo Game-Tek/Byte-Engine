@@ -12,12 +12,18 @@ pub(super) fn contact_shadow_scene_depth([x, y]: [u32; 2], wall: bool) -> f32 {
 	if wall && (0.0..=CONTACT_SHADOW_WALL_HEIGHT).contains(&wall_height) {
 		return CONTACT_SHADOW_WALL_Z;
 	}
-	if ray[1] < 0.0 { -CONTACT_SHADOW_CAMERA_HEIGHT / ray[1] } else { 0.0 }
+	if ray[1] < 0.0 {
+		-CONTACT_SHADOW_CAMERA_HEIGHT / ray[1]
+	} else {
+		0.0
+	}
 }
 
 pub(super) fn contact_shadow_linear_depth(wall: bool) -> Vec<[f32; 4]> {
 	let e = CONTACT_SHADOW_EXTENT;
-	(0..e * e).map(|i| [contact_shadow_scene_depth([i % e, i / e], wall), 0.0, 0.0, 1.0]).collect()
+	(0..e * e)
+		.map(|i| [contact_shadow_scene_depth([i % e, i / e], wall), 0.0, 0.0, 1.0])
+		.collect()
 }
 
 fn device_depth_texture(wall: bool) -> Texture {
@@ -38,6 +44,7 @@ pub(super) fn run_contact_shadows_toward(wall: bool, directions_to_light: &[[f32
 
 pub(super) fn baked_asset(source: &str, features: super::super::VisibilityFeatures) -> ExecutableProgram {
 	use resource_management::shader::program::ProgramTransform;
+
 	use crate::rendering::pipelines::visibility::CommonShaderGenerator;
 
 	let builtins = besl::Builtins::new();
@@ -50,11 +57,16 @@ pub(super) fn baked_asset(source: &str, features: super::super::VisibilityFeatur
 
 fn reaches_symbol(shader: &str, features: super::super::VisibilityFeatures, symbol: &str) -> bool {
 	use resource_management::shader::program::ProgramTransform;
+
 	use crate::rendering::pipelines::visibility::CommonShaderGenerator;
 
 	let builtins = besl::Builtins::new();
 	let source = crate::rendering::shaders::shader_vm_test::with_engine_modules(shader);
-	let root = besl::lex(&builtins, CommonShaderGenerator::with_features(features).transform(source, &mut |_| {})).expect("link");
+	let root = besl::lex(
+		&builtins,
+		CommonShaderGenerator::with_features(features).transform(source, &mut |_| {}),
+	)
+	.expect("link");
 	let main = root.get_main().expect("main");
 	resource_management::shader::graph::dependency_order(&root, &main)
 		.iter()
@@ -66,7 +78,9 @@ fn contact_shadow_parameters(program: &ExecutableProgram, directions_to_light: &
 	let mut params = program.buffer("contact_shadow_parameters");
 	for (slot, [x, y, z]) in directions_to_light.iter().copied().enumerate() {
 		let len = (x * x + y * y + z * z).sqrt();
-		params.write(Place::from("suns").at(slot), Value::Vec4F([x / len, y / len, z / len, 0.0])).expect("suns");
+		params
+			.write(Place::from("suns").at(slot), Value::Vec4F([x / len, y / len, z / len, 0.0]))
+			.expect("suns");
 	}
 	for (m, v) in [
 		("max_distance", Value::F32(CONTACT_SHADOW_TEST_DISTANCE)),
@@ -109,7 +123,10 @@ pub(super) fn run_contact_shadow_program(
 ) -> [f32; 4] {
 	let e = CONTACT_SHADOW_EXTENT;
 	let sun_input = Texture::from_texels(e, e, &vec![[1.0; 4]; (e * e) as usize]);
-	rgba(&run_contact_shadow_with_sun_input(program, wall, directions_to_light, sun_input, pixel), pixel)
+	rgba(
+		&run_contact_shadow_with_sun_input(program, wall, directions_to_light, sun_input, pixel),
+		pixel,
+	)
 }
 
 pub(super) fn sun_direction() -> math::UnitVector {
@@ -122,7 +139,12 @@ pub(super) fn sun_cascade_view() -> crate::rendering::View {
 }
 
 pub(super) fn shadow_depth_pyramid(width: u32, cells: &[[f32; 4]], reduce: fn(f32, f32) -> f32) -> Texture {
-	scalar_mip_pyramid(width, cells, DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL - DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL + 1, reduce)
+	scalar_mip_pyramid(
+		width,
+		cells,
+		DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL - DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL + 1,
+		reduce,
+	)
 }
 
 pub(super) fn sun_shadow_map(suns: u32) -> (Texture, Texture, Texture, Texture) {
@@ -133,13 +155,25 @@ pub(super) fn sun_shadow_map(suns: u32) -> (Texture, Texture, Texture, Texture) 
 	let inv_vp = math::inverse(vp);
 	let dir = sun_direction().into_maths();
 	let depth_at = |x: u32, y: u32| {
-		let near = inv_vp * maths_rs::Vec4f::new((x as f32 + 0.5) / extent as f32 * 2.0 - 1.0, 1.0 - (y as f32 + 0.5) / extent as f32 * 2.0, 1.0, 1.0);
+		let near = inv_vp
+			* maths_rs::Vec4f::new(
+				(x as f32 + 0.5) / extent as f32 * 2.0 - 1.0,
+				1.0 - (y as f32 + 0.5) / extent as f32 * 2.0,
+				1.0,
+				1.0,
+			);
 		let origin = maths_rs::Vec3f::new(near.x / near.w, near.y / near.w, near.z / near.w);
 		let floor_d = (-CONTACT_SHADOW_CAMERA_HEIGHT - origin.y) / dir.y;
 		let wall_d = (CONTACT_SHADOW_WALL_Z - origin.z) / dir.z;
 		let wall_h = origin.y + dir.y * wall_d + CONTACT_SHADOW_CAMERA_HEIGHT;
-		let dist = if wall_d > 0.0 && (0.0..=CONTACT_SHADOW_WALL_HEIGHT).contains(&wall_h) { wall_d.min(floor_d) } else { floor_d };
-		if dist <= 0.0 { return 0.0; }
+		let dist = if wall_d > 0.0 && (0.0..=CONTACT_SHADOW_WALL_HEIGHT).contains(&wall_h) {
+			wall_d.min(floor_d)
+		} else {
+			floor_d
+		};
+		if dist <= 0.0 {
+			return 0.0;
+		}
 		let pt = origin + dir * dist;
 		let clip = vp * maths_rs::Vec4f::new(pt.x, pt.y, pt.z, 1.0);
 		clip.z / clip.w
@@ -156,7 +190,11 @@ pub(super) fn sun_shadow_map(suns: u32) -> (Texture, Texture, Texture, Texture) 
 				shadow_map.write_3d([x, y, layer], [depth, 0.0, 0.0, 1.0]).expect("texel");
 				let cell = ((layer * cells + y / cell_size) * cells + x / cell_size) as usize;
 				max_pyr[cell][0] = max_pyr[cell][0].max(depth);
-				min_pyr[cell][0] = if x % cell_size == 0 && y % cell_size == 0 { depth } else { min_pyr[cell][0].min(depth) };
+				min_pyr[cell][0] = if x % cell_size == 0 && y % cell_size == 0 {
+					depth
+				} else {
+					min_pyr[cell][0].min(depth)
+				};
 			}
 		}
 	}
@@ -171,15 +209,34 @@ pub(super) fn sun_shadow_map(suns: u32) -> (Texture, Texture, Texture, Texture) 
 #[test]
 pub(super) fn a_project_that_shadows_one_sun_bakes_no_later_suns() {
 	let col = CONTACT_SHADOW_EXTENT / 2;
-	let features = |shadowed_suns| super::super::VisibilityFeatures { shadowed_suns, ..Default::default() };
+	let features = |shadowed_suns| super::super::VisibilityFeatures {
+		shadowed_suns,
+		..Default::default()
+	};
 
 	let wall_row = floor_row_at(CONTACT_SHADOW_WALL_Z - 0.05, CONTACT_SHADOW_WALL_Z);
-	let trace_of = |suns| run_contact_shadow_program(&baked_asset(&asset_source!("contact-shadows.besl"), features(suns)), true, &[[0.0, 1.0, 1.0]; 2], [col, wall_row]);
+	let trace_of = |suns| {
+		run_contact_shadow_program(
+			&baked_asset(&asset_source!("contact-shadows.besl"), features(suns)),
+			true,
+			&[[0.0, 1.0, 1.0]; 2],
+			[col, wall_row],
+		)
+	};
 	assert_eq!(trace_of(2)[..2], [0.0, 0.0]);
 	assert_eq!(trace_of(1)[..2], [0.0, 1.0]);
 
 	let lit_row = floor_row_at(CONTACT_SHADOW_WALL_Z - 0.65, CONTACT_SHADOW_WALL_Z - 0.35);
-	let resolve_of = |suns| run_sun_visibility_program(&baked_asset(&asset_source!("sun-visibility.besl"), features(suns)), |_, _, _| 1.0, true, [col, lit_row], 1, 0);
+	let resolve_of = |suns| {
+		run_sun_visibility_program(
+			&baked_asset(&asset_source!("sun-visibility.besl"), features(suns)),
+			|_, _, _| 1.0,
+			true,
+			[col, lit_row],
+			1,
+			0,
+		)
+	};
 	let [first, second, ..] = resolve_of(2);
 	assert_eq!(first, 1.0);
 	assert!((second - 1.0).abs() <= 1e-6);
@@ -188,20 +245,35 @@ pub(super) fn a_project_that_shadows_one_sun_bakes_no_later_suns() {
 
 #[test]
 pub(super) fn sun_visibility_without_contact_shadows_reaches_no_trace() {
-	assert!(!reaches_symbol(&asset_source!("sun-visibility.besl"), super::super::VisibilityFeatures::default(), "contact_shadow_trace"));
+	assert!(!reaches_symbol(
+		&asset_source!("sun-visibility.besl"),
+		super::super::VisibilityFeatures::default(),
+		"contact_shadow_trace"
+	));
 }
 
 #[test]
 pub(super) fn virtual_shadows_feature_strips_vsm_code_and_bindings_when_disabled() {
-
 	let cascades = super::super::VisibilityFeatures::default();
-	let vsm = super::super::VisibilityFeatures { virtual_shadows: true, ..Default::default() };
+	let vsm = super::super::VisibilityFeatures {
+		virtual_shadows: true,
+		..Default::default()
+	};
 	for (shader, symbols) in [
-		(asset_source!("sun-visibility.besl"), &["sample_virtual_shadow", "sampled_page_table", "sampled_pool", "sampled_frame"][..]),
-		(asset_source!("meshlet-task.besl"), &["sphere_covers_dirty_pages", "page_hierarchy"][..]),
+		(
+			asset_source!("sun-visibility.besl"),
+			&["sample_virtual_shadow", "sampled_page_table", "sampled_pool", "sampled_frame"][..],
+		),
+		(
+			asset_source!("meshlet-task.besl"),
+			&["sphere_covers_dirty_pages", "page_hierarchy"][..],
+		),
 	] {
 		for &sym in symbols {
-			assert!(!reaches_symbol(&shader, cascades, sym) && reaches_symbol(&shader, vsm, sym), "{sym}");
+			assert!(
+				!reaches_symbol(&shader, cascades, sym) && reaches_symbol(&shader, vsm, sym),
+				"{sym}"
+			);
 		}
 	}
 	for asset in [
@@ -216,7 +288,12 @@ pub(super) fn run_sun_visibility(trace: impl Fn(u32, u32, f32) -> f32, shadow_ma
 	run_sun_visibility_in_slot(trace, shadow_map, pixel, 0)[0]
 }
 
-pub(super) fn run_sun_visibility_in_slot(trace: impl Fn(u32, u32, f32) -> f32, shadow_map: bool, pixel: [u32; 2], sun_slot: usize) -> [f32; 4] {
+pub(super) fn run_sun_visibility_in_slot(
+	trace: impl Fn(u32, u32, f32) -> f32,
+	shadow_map: bool,
+	pixel: [u32; 2],
+	sun_slot: usize,
+) -> [f32; 4] {
 	run_sun_visibility_program(&asset!("sun-visibility.besl"), trace, shadow_map, pixel, sun_slot, 0)
 }
 
@@ -244,22 +321,30 @@ pub(super) fn run_sun_visibility_program(
 	};
 	let mut views = program.buffer(VIEWS);
 	for m in ["view", "inverse_view"] {
-		views.write(Place::from(camera_view).member(m), Value::Mat4x3F(IDENTITY_AFFINE_MATRIX)).expect(m);
+		views
+			.write(Place::from(camera_view).member(m), Value::Mat4x3F(IDENTITY_AFFINE_MATRIX))
+			.expect(m);
 	}
 	if camera_view != 0 {
 		let mut behind = IDENTITY_AFFINE_MATRIX;
 		behind[11] = 1.0;
-		views.write(Place::from(0).member("inverse_view"), Value::Mat4x3F(behind)).expect("camera 0");
+		views
+			.write(Place::from(0).member("inverse_view"), Value::Mat4x3F(behind))
+			.expect("camera 0");
 	}
 	let cascade = column_major(sun_cascade_view().view_projection());
 	for i in 1..=cascades {
-		views.write(Place::from(i).member("view_projection"), Value::Mat4F(cascade)).expect("vp");
+		views
+			.write(Place::from(i).member("view_projection"), Value::Mat4F(cascade))
+			.expect("vp");
 		views.write(Place::from(i).member("far"), Value::F32(GTAO_FAR)).expect("far");
 	}
 	let mut params = program.buffer("sun_visibility_parameters");
 	let [x, y, z] = [0.0, 1.0, 1.0f32].map(|c| c / 2.0f32.sqrt());
 	for sun in 0..suns {
-		params.write(Place::from("suns").at(sun), Value::Vec4F([x, y, z, 0.0])).expect("sun");
+		params
+			.write(Place::from("suns").at(sun), Value::Vec4F([x, y, z, 0.0]))
+			.expect("sun");
 	}
 	for (m, v) in [
 		("pixel_to_ray", Value::Vec4F(fixture_pixel_to_ray(e, e))),
@@ -294,16 +379,30 @@ pub(super) fn contact_shadow_floor_z(row: u32) -> f32 {
 }
 
 pub(super) fn floor_row_at(near: f32, far: f32) -> u32 {
-	(0..CONTACT_SHADOW_EXTENT).find(|&r| (near..far).contains(&contact_shadow_floor_z(r))).expect("floor row")
+	(0..CONTACT_SHADOW_EXTENT)
+		.find(|&r| (near..far).contains(&contact_shadow_floor_z(r)))
+		.expect("floor row")
 }
 
 #[test]
 pub(super) fn contact_shadows_darken_the_floor_just_in_front_of_a_low_wall() {
 	let col = CONTACT_SHADOW_EXTENT / 2;
-	let rows_at = |near, far| -> Vec<u32> { (0..CONTACT_SHADOW_EXTENT).filter(|&r| (near..far).contains(&contact_shadow_floor_z(r))).collect() };
+	let rows_at = |near, far| -> Vec<u32> {
+		(0..CONTACT_SHADOW_EXTENT)
+			.filter(|&r| (near..far).contains(&contact_shadow_floor_z(r)))
+			.collect()
+	};
 	let bands: [(_, fn(f32) -> bool, _); 3] = [
-		(rows_at(CONTACT_SHADOW_WALL_Z - 0.09, CONTACT_SHADOW_WALL_Z), |v| v == 0.0, "shadowed"),
-		(rows_at(CONTACT_SHADOW_WALL_Z - 0.18, CONTACT_SHADOW_WALL_Z - 0.12), |v| v > 0.0 && v < 1.0, "partly"),
+		(
+			rows_at(CONTACT_SHADOW_WALL_Z - 0.09, CONTACT_SHADOW_WALL_Z),
+			|v| v == 0.0,
+			"shadowed",
+		),
+		(
+			rows_at(CONTACT_SHADOW_WALL_Z - 0.18, CONTACT_SHADOW_WALL_Z - 0.12),
+			|v| v > 0.0 && v < 1.0,
+			"partly",
+		),
 		(rows_at(3.0, CONTACT_SHADOW_WALL_Z - 0.3), |v| v == 1.0, "lit"),
 	];
 	assert!(bands.iter().all(|(rows, ..)| !rows.is_empty()));
@@ -319,15 +418,32 @@ pub(super) fn contact_shadows_darken_the_floor_just_in_front_of_a_low_wall() {
 pub(super) fn sun_visibility_smooths_contact_dither_without_crossing_depth_edges() {
 	let e = CONTACT_SHADOW_EXTENT;
 	let col = e / 2;
-	let wall_top = (0..e).find(|&r| contact_shadow_scene_depth([col, r], true) == CONTACT_SHADOW_WALL_Z).expect("wall");
+	let wall_top = (0..e)
+		.find(|&r| contact_shadow_scene_depth([col, r], true) == CONTACT_SHADOW_WALL_Z)
+		.expect("wall");
 	assert_eq!(run_contact_shadows(true, [0.0, 1.0, 1.0], [col, wall_top]), 1.0);
 
 	let open_row = floor_row_at(3.0, CONTACT_SHADOW_WALL_Z - 0.3);
 	let sun_texels: Vec<_> = (0..e * e)
-		.map(|i| if [i % e, i / e] == [col, open_row] { [0.0, 0.0, 0.0, 1.0] } else { [1.0; 4] })
+		.map(|i| {
+			if [i % e, i / e] == [col, open_row] {
+				[0.0, 0.0, 0.0, 1.0]
+			} else {
+				[1.0; 4]
+			}
+		})
 		.collect();
-	let out = run_contact_shadow_with_sun_input(&asset!("contact-shadows.besl"), false, &[[0.0, 1.0, 1.0]], Texture::from_texels(e, e, &sun_texels), [col, open_row]);
-	assert_eq!((rgba(&out, [col, open_row])[0], rgba(&out, [col + 1, open_row])[0]), (0.0, 1.0));
+	let out = run_contact_shadow_with_sun_input(
+		&asset!("contact-shadows.besl"),
+		false,
+		&[[0.0, 1.0, 1.0]],
+		Texture::from_texels(e, e, &sun_texels),
+		[col, open_row],
+	);
+	assert_eq!(
+		(rgba(&out, [col, open_row])[0], rgba(&out, [col + 1, open_row])[0]),
+		(0.0, 1.0)
+	);
 }
 
 #[test]
@@ -350,7 +466,16 @@ pub(super) fn sun_visibility_places_pixels_with_its_sinks_camera() {
 	let shadowed_row = floor_row_at(CONTACT_SHADOW_WALL_Z - 0.2, CONTACT_SHADOW_WALL_Z - 0.05);
 	let lit_row = floor_row_at(CONTACT_SHADOW_WALL_Z - 0.65, CONTACT_SHADOW_WALL_Z - 0.35);
 	let second_sink = super::super::layout::CAMERA_VIEW_OFFSET + 1;
-	let resolve = |row| run_sun_visibility_program(&asset!("sun-visibility.besl"), |_, _, _| 1.0, true, [col, row], 0, second_sink)[0];
+	let resolve = |row| {
+		run_sun_visibility_program(
+			&asset!("sun-visibility.besl"),
+			|_, _, _| 1.0,
+			true,
+			[col, row],
+			0,
+			second_sink,
+		)[0]
+	};
 	assert_eq!(resolve(shadowed_row), 0.0);
 	assert!((resolve(lit_row) - 1.0).abs() <= 1e-6);
 }
@@ -390,6 +515,12 @@ pub(super) fn uploaded_light(
 	position: math::Point,
 	direction: math::UnitVector,
 ) -> super::super::layout::shader_data::LightData {
-	let transform = crate::simulation::space::Transform::from_position(position).rotation(math::orientation_from_direction(direction));
-	super::super::scene::light_data(&light, &transform, super::super::shadows::shadow_selection::LightShadow::None, None)
+	let transform =
+		crate::simulation::space::Transform::from_position(position).rotation(math::orientation_from_direction(direction));
+	super::super::scene::light_data(
+		&light,
+		&transform,
+		super::super::shadows::shadow_selection::LightShadow::None,
+		None,
+	)
 }

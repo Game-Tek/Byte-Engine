@@ -104,8 +104,7 @@ main: fn (input: StageInput, cortao_set: Cortao) -> void {
 	// The sky is fully open, and its bent normal is the view vector: zero across it.
 	when center_packed == 0 {
 		true => {
-			write(cortao_set.ao_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
-			write(cortao_set.bent_normal_output, pixel, vec4f(0.5, 0.5, 0.0, 0.0));
+			write(cortao_set.ao_output, pixel, vec4f(1.0, 0.5, 0.5, 1.0));
 			return;
 		}
 		false => {}
@@ -232,7 +231,6 @@ main: fn (input: StageInput, cortao_set: Cortao) -> void {
 	}
 
 	let visibility: f32 = 1.0 - f32(bit_count(blocked)) / CORTAO_RAY_COUNT;
-	write(cortao_set.ao_output, pixel, vec4f(visibility, visibility, visibility, 1.0));
 
 	// The table holds the mean open direction's two tangent components; the third is never negative.
 	let open: vec4f = fetch(cortao_set.bent_normals, vec2u(blocked & 255, blocked >> 8));
@@ -240,12 +238,9 @@ main: fn (input: StageInput, cortao_set: Cortao) -> void {
 		tangent * open.x + bitangent * open.y + normal * sqrt(max(1.0 - open.x * open.x - open.y * open.y, 0.0))
 	);
 	// The stored form is built in the engine's view space, so both vectors flip back first.
-	write(
-		cortao_set.bent_normal_output,
-		pixel,
-		encode_bent_normal(
-			vec3f(bent_normal.x, bent_normal.y, -bent_normal.z),
-			vec3f(view_direction.x, view_direction.y, -view_direction.z)
-		)
+	let encoded_bent: vec4f = encode_bent_normal(
+		vec3f(bent_normal.x, bent_normal.y, -bent_normal.z),
+		vec3f(view_direction.x, view_direction.y, -view_direction.z)
 	);
+	write(cortao_set.ao_output, pixel, vec4f(visibility, encoded_bent.x, encoded_bent.y, 1.0));
 }

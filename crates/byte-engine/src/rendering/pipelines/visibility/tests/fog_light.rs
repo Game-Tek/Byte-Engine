@@ -33,11 +33,18 @@ pub(super) fn run_fog_light_tiles(
 	[column, row]: [u32; 2],
 ) -> u32 {
 	let program = asset!("fog-light-tiles.besl");
-	let mut parameters = fog_light_parameters(&program, &super::super::render_pass::fog_light_shader_parameters(fog, sink, 0));
+	let mut parameters = fog_light_parameters(
+		&program,
+		&super::super::render_pass::fog_light_shader_parameters(fog, sink, 0),
+	);
 	let mut lighting = light_table(&program, lights, exposure);
 	let mut masks = program.buffer(FOG_LIGHT_TILE_MASKS);
 	let tile = row * FOG_LIGHT_TILE_COLUMNS + column;
-	let lanes: [Lane; 32] = std::array::from_fn(|l| Lane { thread_idx: l as u32, threadgroup_position: tile, ..Lane::default() });
+	let lanes: [Lane; 32] = std::array::from_fn(|l| Lane {
+		thread_idx: l as u32,
+		threadgroup_position: tile,
+		..Lane::default()
+	});
 	let mut d = program.bindings();
 	d.bind_buffer(FOG_LIGHT_LIGHTING, &mut lighting);
 	d.bind_buffer(FOG_LIGHT_PARAMETERS, &mut parameters);
@@ -48,7 +55,12 @@ pub(super) fn run_fog_light_tiles(
 
 pub(super) fn fog_light_sink() -> crate::rendering::Sink {
 	let view = crate::rendering::View::new_perspective(
-		math::Degrees::new(0.5), 1.0, 0.1, 100.0, math::Point::origin(), math::UnitVector::z_axis(),
+		math::Degrees::new(0.5),
+		1.0,
+		0.1,
+		100.0,
+		math::Point::origin(),
+		math::UnitVector::z_axis(),
 	);
 	crate::rendering::Sink::new(view, utils::Extent::square(2), 0)
 }
@@ -72,7 +84,10 @@ pub(super) fn run_fog_light_at_exposure(
 ) -> [f32; 4] {
 	let program = asset!("fog-light.besl");
 	let sink = fog_light_sink();
-	let mut parameters = fog_light_parameters(&program, &super::super::render_pass::fog_light_shader_parameters(fog, &sink, 0));
+	let mut parameters = fog_light_parameters(
+		&program,
+		&super::super::render_pass::fog_light_shader_parameters(fog, &sink, 0),
+	);
 	let mut lighting = light_table(&program, lights, exposure);
 	let mut masks = program.buffer(FOG_LIGHT_TILE_MASKS);
 	masks.write(0, Value::U32((1u32 << lights.len()) - 1)).expect("tile mask");
@@ -82,10 +97,16 @@ pub(super) fn run_fog_light_at_exposure(
 	let mut shadow_map = Texture::new_3d(4, 4, 4).expect("shadow map");
 	if let Some(s) = &shadows {
 		for c in 0..4 {
-			views.write(Place::from(1 + c).member("view_projection"), Value::Mat4F(s.view_projection)).expect("vp");
-			views.write(Place::from(1 + c).member("far"), Value::F32(1000.0)).expect("far");
+			views
+				.write(Place::from(1 + c).member("view_projection"), Value::Mat4F(s.view_projection))
+				.expect("vp");
+			views
+				.write(Place::from(1 + c).member("far"), Value::F32(1000.0))
+				.expect("far");
 			for t in 0..16 {
-				shadow_map.write_3d([t % 4, t / 4, c as u32], [s.stored_depth, 0.0, 0.0, 1.0]).expect("texel");
+				shadow_map
+					.write_3d([t % 4, t / 4, c as u32], [s.stored_depth, 0.0, 0.0, 1.0])
+					.expect("texel");
 			}
 		}
 	}
@@ -122,7 +143,10 @@ fn fog_light_sun_with_blinds(
 
 	let mut dir = DirectionalLight::new(
 		LightColor::LinearSrgb([1.0, 1.0, 1.0]),
-		PhotometricIntensity::Illuminance { lux, measurement_distance_m: 1.0 },
+		PhotometricIntensity::Illuminance {
+			lux,
+			measurement_distance_m: 1.0,
+		},
 	)
 	.expect("directional light");
 	if let Some(b) = blinds {
@@ -184,6 +208,7 @@ pub(super) fn reference_local_fog_light(
 #[test]
 pub(super) fn fog_light_tiles_hold_the_lights_that_reach_the_fog() {
 	use math::{Point, UnitVector};
+
 	use crate::rendering::{ExponentialHeightFog, FogLayer};
 
 	let sink = crate::rendering::Sink::new(fixture_camera(1.0), utils::Extent::square(64), 0);
@@ -199,7 +224,12 @@ pub(super) fn fog_light_tiles_hold_the_lights_that_reach_the_fog() {
 	let beside = ExponentialHeightFog::new(
 		FogLayer::new(0.1).with_bounds(math::AABB::new(Point::new(20.0, -1.0, 15.0), Point::new(30.0, 1.0, 25.0))),
 	);
-	for (fog, tile, expected) in [(&around, [16, 9], 0b101), (&below, [16, 9], 0b100), (&beside, [16, 9], 0b100), (&around, [0, 9], 0b100)] {
+	for (fog, tile, expected) in [
+		(&around, [16, 9], 0b101),
+		(&below, [16, 9], 0b100),
+		(&beside, [16, 9], 0b100),
+		(&around, [0, 9], 0b100),
+	] {
 		assert_eq!(run_fog_light_tiles(fog, &sink, &lights, 1.0 / 1024.0, tile), expected);
 	}
 }
@@ -227,10 +257,21 @@ pub(super) fn fog_light_of_a_sun_follows_its_blinds() {
 	let density = 0.1;
 	let fog = uniform_fog(density, 0.0, 1);
 	let unblinded = 10.0 * henyey_greenstein(0.0, 1.0) * (1.0 - (-density * 5.0f32).exp());
-	let oblique = math::Vector::new(-(3.0f32.sqrt()) / 2.0, 0.0, -0.5).normalized().expect("unit");
+	let oblique = math::Vector::new(-(3.0f32.sqrt()) / 2.0, 0.0, -0.5)
+		.normalized()
+		.expect("unit");
 
-	for (travel, weight) in [(-math::UnitVector::z_axis(), 1.0), (oblique, 0.5), (math::UnitVector::z_axis(), 0.0)] {
-		let light = run_fog_light(&fog, &[fog_light_sun_with_blinds(10.0, travel, false, Some(1.0))], fog_light_depth(5.0), None);
+	for (travel, weight) in [
+		(-math::UnitVector::z_axis(), 1.0),
+		(oblique, 0.5),
+		(math::UnitVector::z_axis(), 0.0),
+	] {
+		let light = run_fog_light(
+			&fog,
+			&[fog_light_sun_with_blinds(10.0, travel, false, Some(1.0))],
+			fog_light_depth(5.0),
+			None,
+		);
 		assert!((light[0] - unblinded * weight).abs() <= unblinded * 1e-2, "got {}", light[0]);
 	}
 }
@@ -239,10 +280,28 @@ pub(super) fn fog_light_of_a_sun_follows_its_blinds() {
 pub(super) fn fog_light_of_a_shadowed_sun_follows_its_shadow_map() {
 	let density = 0.1;
 	let sun = fog_light_sun(10.0, -math::UnitVector::z_axis(), true);
-	let vp = [0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, -0.5, 0.5, 1.0];
+	let vp = [
+		0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, -0.5, 0.5, 1.0,
+	];
 	let fog = uniform_fog(density, 0.0, 8);
-	let lit = run_fog_light(&fog, &[sun], fog_light_depth(5.0), Some(FogLightShadows { view_projection: vp, stored_depth: 0.0 }));
-	let shadowed = run_fog_light(&fog, &[sun], fog_light_depth(5.0), Some(FogLightShadows { view_projection: vp, stored_depth: 1.0 }));
+	let lit = run_fog_light(
+		&fog,
+		&[sun],
+		fog_light_depth(5.0),
+		Some(FogLightShadows {
+			view_projection: vp,
+			stored_depth: 0.0,
+		}),
+	);
+	let shadowed = run_fog_light(
+		&fog,
+		&[sun],
+		fog_light_depth(5.0),
+		Some(FogLightShadows {
+			view_projection: vp,
+			stored_depth: 1.0,
+		}),
+	);
 	let expected = 10.0 * henyey_greenstein(0.0, 1.0) * (1.0 - (-density * 5.0f32).exp());
 	assert_rgba_close(lit, [expected, expected, expected, lit[3]], expected * 1e-3);
 	assert_rgba_close(shadowed, [0.0, 0.0, 0.0, shadowed[3]], 1e-6);
@@ -251,10 +310,17 @@ pub(super) fn fog_light_of_a_shadowed_sun_follows_its_shadow_map() {
 #[test]
 pub(super) fn fog_light_of_a_point_light_matches_the_scattering_integral() {
 	let (density, anisotropy) = (0.05, 0.3);
-	let light = uploaded_light(light_cluster_fixture_light(false), math::Point::new(1.0, 0.0, 4.0), math::UnitVector::z_axis());
+	let light = uploaded_light(
+		light_cluster_fixture_light(false),
+		math::Point::new(1.0, 0.0, 4.0),
+		math::UnitVector::z_axis(),
+	);
 	let marched = run_fog_light(&uniform_fog(density, anisotropy, 64), &[light], fog_light_depth(8.0), None);
 	let expected = reference_local_fog_light([1.0, 0.0, 4.0], 100.0, density, anisotropy, 8.0, |_| 1.0);
-	assert!((marched[0] - expected).abs() <= expected * 0.02, "marched {marched:?}, expected {expected}");
+	assert!(
+		(marched[0] - expected).abs() <= expected * 0.02,
+		"marched {marched:?}, expected {expected}"
+	);
 }
 
 #[test]
@@ -268,8 +334,13 @@ pub(super) fn fog_light_of_a_cone_light_stays_inside_its_cone() {
 	let marched = run_fog_light(&fog, &[down], fog_light_depth(8.0), None);
 	let away = run_fog_light(&fog, &[up], fog_light_depth(8.0), None);
 	let (inner, outer) = (15f32.to_radians().cos(), 30f32.to_radians().cos());
-	let expected = reference_local_fog_light([0.0, 2.0, 4.0], 100.0, density, 0.0, 8.0, |dir| ((-dir[1] - outer) / (inner - outer)).clamp(0.0, 1.0));
-	assert!((marched[0] - expected).abs() <= expected * 0.03, "marched {marched:?}, expected {expected}");
+	let expected = reference_local_fog_light([0.0, 2.0, 4.0], 100.0, density, 0.0, 8.0, |dir| {
+		((-dir[1] - outer) / (inner - outer)).clamp(0.0, 1.0)
+	});
+	assert!(
+		(marched[0] - expected).abs() <= expected * 0.03,
+		"marched {marched:?}, expected {expected}"
+	);
 	assert_rgba_close(away, [0.0, 0.0, 0.0, away[3]], 1e-6);
 }
 
@@ -279,7 +350,11 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 6], capacity: u32) -> (Ve
 
 	const GROUP: usize = 32;
 	const DISPATCH_WORDS: usize = WORK_HEADER / 2 * 3;
-	let (count, ranges, scatter) = (asset!("work-count.besl"), asset!("work-ranges.besl"), asset!("work-scatter.besl"));
+	let (count, ranges, scatter) = (
+		asset!("work-count.besl"),
+		asset!("work-ranges.besl"),
+		asset!("work-scatter.besl"),
+	);
 	let instances = phases.iter().map(|p| p.len()).sum::<usize>();
 	let mut mesh_instances = count.array_buffer(MESH_INSTANCES, instances.max(1));
 	let mut primitive_lods = count.array_buffer(PRIMITIVE_LODS, instances.max(1));
@@ -289,8 +364,12 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 6], capacity: u32) -> (Ve
 		for &meshlets in listed {
 			let inst = list.iter().filter(|&&e| e != u32::MAX).count();
 			let flags = if meshlets.is_some() { 0 } else { MESH_INSTANCE_FLAG_HIDDEN };
-			mesh_instances.write(Place::from(inst).member("level"), Value::U32(inst as u32 | flags)).expect("level");
-			primitive_lods.write(Place::from(inst).member("meshlet_count"), Value::U32(meshlets.unwrap_or(77))).expect("meshlets");
+			mesh_instances
+				.write(Place::from(inst).member("level"), Value::U32(inst as u32 | flags))
+				.expect("level");
+			primitive_lods
+				.write(Place::from(inst).member("meshlet_count"), Value::U32(meshlets.unwrap_or(77)))
+				.expect("meshlets");
 			list.push(inst as u32);
 		}
 		list.resize(list.len().next_multiple_of(GROUP), u32::MAX);
@@ -305,7 +384,11 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 6], capacity: u32) -> (Ve
 	let mut work_items = ranges.array_buffer("work_items", capacity as usize);
 	let mut work_dispatches = ranges.array_buffer("work_dispatches", DISPATCH_WORDS);
 	let group_lanes = |g: usize| -> [Lane; GROUP] {
-		std::array::from_fn(|l| Lane { thread_idx: l as u32, threadgroup_position: g as u32, ..Lane::default() })
+		std::array::from_fn(|l| Lane {
+			thread_idx: l as u32,
+			threadgroup_position: g as u32,
+			..Lane::default()
+		})
 	};
 
 	let mut pc = count.push_constant_buffer();
@@ -313,8 +396,11 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 6], capacity: u32) -> (Ve
 	for g in 0..groups {
 		let mut d = count.bindings();
 		for (n, b) in [
-			(MESH_INSTANCES, &mut mesh_instances), (PRIMITIVE_LODS, &mut primitive_lods),
-			("instance_list", &mut instance_list), ("entry_items", &mut entry_items), ("group_items", &mut group_items),
+			(MESH_INSTANCES, &mut mesh_instances),
+			(PRIMITIVE_LODS, &mut primitive_lods),
+			("instance_list", &mut instance_list),
+			("entry_items", &mut entry_items),
+			("group_items", &mut group_items),
 		] {
 			d.bind_buffer(n, b);
 		}
@@ -323,18 +409,33 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 6], capacity: u32) -> (Ve
 	}
 
 	let mut pc = ranges.push_constant_buffer();
-	for (m, end) in ["opaque_end", "masked_end", "double_sided_end", "double_sided_masked_end", "transparent_end", "impostor_end"]
-		.into_iter().zip(phase_ends)
+	for (m, end) in [
+		"opaque_end",
+		"masked_end",
+		"double_sided_end",
+		"double_sided_masked_end",
+		"transparent_end",
+		"impostor_end",
+	]
+	.into_iter()
+	.zip(phase_ends)
 	{
 		pc.write(m, Value::U32(end)).expect(m);
 	}
 	pc.write("capacity", Value::U32(capacity)).expect("capacity");
 	let mut d = ranges.bindings();
-	for (n, b) in [("group_items", &mut group_items), ("work_items", &mut work_items), ("work_dispatches", &mut work_dispatches)] {
+	for (n, b) in [
+		("group_items", &mut group_items),
+		("work_items", &mut work_items),
+		("work_dispatches", &mut work_dispatches),
+	] {
 		d.bind_buffer(n, b);
 	}
 	d.bind_push_constant(&mut pc);
-	let range_lanes: [_; RANGE_LANES as usize] = std::array::from_fn(|l| Lane { thread_idx: l as u32, ..Lane::default() });
+	let range_lanes: [_; RANGE_LANES as usize] = std::array::from_fn(|l| Lane {
+		thread_idx: l as u32,
+		..Lane::default()
+	});
 	run_workgroup(&ranges, d, &range_lanes);
 
 	let mut pc = scatter.push_constant_buffer();
@@ -343,8 +444,10 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 6], capacity: u32) -> (Ve
 	for g in 0..groups {
 		let mut d = scatter.bindings();
 		for (n, b) in [
-			("instance_list", &mut instance_list), ("entry_items", &mut entry_items),
-			("group_items", &mut group_items), ("work_items", &mut work_items),
+			("instance_list", &mut instance_list),
+			("entry_items", &mut entry_items),
+			("group_items", &mut group_items),
+			("work_items", &mut work_items),
 		] {
 			d.bind_buffer(n, b);
 		}
@@ -354,16 +457,30 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 6], capacity: u32) -> (Ve
 
 	let read = |buf: &Buffer, len: usize| (0..len).map(|i| read_u32(buf, i)).collect::<Vec<_>>();
 	let work = read(&work_items, capacity as usize);
-	let ranges = work[..WORK_HEADER].chunks(2).flat_map(|r| [r[0] - WORK_HEADER as u32, r[1]]).collect();
+	let ranges = work[..WORK_HEADER]
+		.chunks(2)
+		.flat_map(|r| [r[0] - WORK_HEADER as u32, r[1]])
+		.collect();
 	(work[WORK_HEADER..].to_vec(), ranges, read(&work_dispatches, DISPATCH_WORDS))
 }
 
 pub(super) fn light_cluster_fixture_light(cone: bool) -> crate::rendering::lighting::lights::Lights {
 	use crate::rendering::lighting::lights::{ConeLight, LightColor, Lights, PhotometricIntensity, PointLight};
 	let color = LightColor::LinearSrgb([1.0, 1.0, 1.0]);
-	let intensity = PhotometricIntensity::LuminousIntensity { candela: 100.0, reference_distance_m: 1.0 };
+	let intensity = PhotometricIntensity::LuminousIntensity {
+		candela: 100.0,
+		reference_distance_m: 1.0,
+	};
 	if cone {
-		Lights::Cone(ConeLight::new(color, intensity, math::Degrees::new(15.0).to_radians(), math::Degrees::new(30.0).to_radians()).expect("cone"))
+		Lights::Cone(
+			ConeLight::new(
+				color,
+				intensity,
+				math::Degrees::new(15.0).to_radians(),
+				math::Degrees::new(30.0).to_radians(),
+			)
+			.expect("cone"),
+		)
 	} else {
 		Lights::Point(PointLight::new(color, intensity).expect("point"))
 	}
@@ -380,7 +497,11 @@ pub(super) fn run_light_clusters(
 	write_pod(&mut cluster_parameters, &parameters);
 	let mut lighting = light_table(&program, lights, exposure);
 	let mut masks = program.buffer("light_cluster_masks");
-	let lanes: [Lane; 32] = std::array::from_fn(|l| Lane { thread_idx: l as u32, threadgroup_position: cluster, ..Lane::default() });
+	let lanes: [Lane; 32] = std::array::from_fn(|l| Lane {
+		thread_idx: l as u32,
+		threadgroup_position: cluster,
+		..Lane::default()
+	});
 	let mut d = program.bindings();
 	d.bind_buffer("lighting_data", &mut lighting);
 	d.bind_buffer("light_cluster_parameters", &mut cluster_parameters);

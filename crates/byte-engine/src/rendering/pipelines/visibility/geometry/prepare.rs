@@ -183,6 +183,17 @@ impl PreparedMesh {
 		write_meshlet_vertices(backing, &streams);
 		let flat_triangle_count = streams.flat_triangles.as_ref().map_or(0, |_| (indices.len() / 3) as u32);
 
+		let bounds_min = [
+			level.bounds_min_radius[0],
+			level.bounds_min_radius[1],
+			level.bounds_min_radius[2],
+		];
+		let bounds_max = [
+			bounds_min[0] + level.bounds_extent_caster[0],
+			bounds_min[1] + level.bounds_extent_caster[1],
+			bounds_min[2] + level.bounds_extent_caster[2],
+		];
+
 		Some(Self {
 			staging,
 			streams,
@@ -190,6 +201,8 @@ impl PreparedMesh {
 				primitive: ResidentPrimitive {
 					lods: ResidentLods::single(meshlets.len() as u32, positions.len() as u32),
 					bounding_sphere: level.bounding_sphere(),
+					bounds_min,
+					bounds_max,
 					vertex_count: positions.len() as u32,
 					flat_triangle_count,
 					..ResidentPrimitive::default()
@@ -824,6 +837,9 @@ impl ResourcePlan {
 				);
 			}
 
+			// Union of every held level's object-space AABB, falling back to the bounding sphere's cube if empty.
+			let mut primitive_bounds_min = [f32::INFINITY; 3];
+			let mut primitive_bounds_max = [f32::NEG_INFINITY; 3];
 			// Meshlets of every held level.
 			for level in held.clone() {
 				let sources = &self.meshlet_sources[level];
@@ -843,6 +859,10 @@ impl ResourcePlan {
 					[vertex_base as usize..][..level_vertex_count];
 				// Records hold their spheres as shares of the box around the positions the level draws.
 				let (low, high) = corners_around(level_pos_chunks.iter().map(|bytes| bytemuck::pod_read_unaligned(bytes)));
+				for axis in 0..3 {
+					primitive_bounds_min[axis] = primitive_bounds_min[axis].min(low[axis]);
+					primitive_bounds_max[axis] = primitive_bounds_max[axis].max(high[axis]);
+				}
 				let (aabb_min, aabb_extent, radius) = level_bounds(
 					(low, high),
 					resource_records
@@ -1021,6 +1041,12 @@ impl ResourcePlan {
 				}
 				_ => None,
 			};
+			let (bounds_min, bounds_max) = if primitive_bounds_min[0] <= primitive_bounds_max[0] {
+				(primitive_bounds_min, primitive_bounds_max)
+			} else {
+				let [cx, cy, cz, r] = primitive.bounding_sphere;
+				([cx - r, cy - r, cz - r], [cx + r, cy + r, cz + r])
+			};
 			let skinned = skinning.is_some();
 			primitives.push(PreparedPrimitive {
 				primitive: ResidentPrimitive {
@@ -1028,6 +1054,8 @@ impl ResourcePlan {
 					lods: ResidentLods::with_resident(&lods[..primitive.lods.len()], resident_mask)
 						.replaced_at(primitive.replaced_at),
 					bounding_sphere: primitive.bounding_sphere,
+					bounds_min,
+					bounds_max,
 					vertex_offset: vertex_base,
 					vertex_count: vertex as u32 - vertex_base,
 					flat_triangle_offset: flat_start,

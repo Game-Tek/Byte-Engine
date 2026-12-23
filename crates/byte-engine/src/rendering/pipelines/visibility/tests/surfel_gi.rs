@@ -91,7 +91,11 @@ fn surfel_reconstruction_keeps_the_light_of_a_covered_surface() {
 		(UP, SSGI_WALL_NORMAL),
 		(WALL_NORMAL, [0.0, 1.0, 0.0, 0.0]),
 	] {
-		assert_rgba_close(reconstruct_covered_face(geometric, stored), [0.3125, 0.15625, 0.0625, 1.0], 0.001);
+		assert_rgba_close(
+			reconstruct_covered_face(geometric, stored),
+			[0.3125, 0.15625, 0.0625, 1.0],
+			0.001,
+		);
 	}
 }
 
@@ -134,9 +138,15 @@ impl SurfelPasses {
 	}
 
 	fn validate(&self, set: &mut SurfelSet, scene: &AccelerationStructure, frame_index: u32) {
-		set.parameters.write("frame_index", Value::U32(frame_index)).expect("frame_index");
+		set.parameters
+			.write("frame_index", Value::U32(frame_index))
+			.expect("frame_index");
 		let lanes: Vec<_> = (0..WORKGROUP_SIZE)
-			.map(|lane| Lane { thread_idx: lane, thread_id: [lane, 0], ..Lane::default() })
+			.map(|lane| Lane {
+				thread_idx: lane,
+				thread_id: [lane, 0],
+				..Lane::default()
+			})
 			.collect();
 		let mut descriptors = self.validate.bindings();
 		set.bind(&self.validate, &mut descriptors);
@@ -309,7 +319,9 @@ impl SurfelSet {
 	}
 
 	fn set_estimate(&mut self, slot: u32, member: &str, value: Value) {
-		self.irradiance.write(Place::from(slot as usize).member(member), value).expect(member);
+		self.irradiance
+			.write(Place::from(slot as usize).member(member), value)
+			.expect(member);
 	}
 
 	fn estimate(&self, slot: u32, member: &str) -> Value {
@@ -317,11 +329,15 @@ impl SurfelSet {
 	}
 
 	fn set_record(&mut self, slot: u32, member: &str, value: Value) {
-		self.records.write(Place::from(slot as usize).member(member), value).expect(member);
+		self.records
+			.write(Place::from(slot as usize).member(member), value)
+			.expect(member);
 	}
 
 	fn set_state(&mut self, slot: u32, member: &str, value: u32) {
-		self.states.write(Place::from(slot as usize).member(member), Value::U32(value)).expect(member);
+		self.states
+			.write(Place::from(slot as usize).member(member), Value::U32(value))
+			.expect(member);
 	}
 
 	fn state(&self, slot: u32, member: &str) -> u32 {
@@ -344,7 +360,9 @@ impl SurfelSet {
 	}
 
 	fn free_slots(&self) -> Vec<u32> {
-		(0..self.pool_count("free_count") as usize).map(|i| read_u32(&self.free, i)).collect()
+		(0..self.pool_count("free_count") as usize)
+			.map(|i| read_u32(&self.free, i))
+			.collect()
 	}
 
 	fn listed(&self, cell: u32) -> Vec<u32> {
@@ -352,7 +370,10 @@ impl SurfelSet {
 	}
 
 	fn listed_as_own(&self, cell: u32) -> Vec<u32> {
-		self.entries_of(cell).filter(|e| e & ENTRY_OWN_CELL != 0).map(|e| e & SLOT_MASK).collect()
+		self.entries_of(cell)
+			.filter(|e| e & ENTRY_OWN_CELL != 0)
+			.map(|e| e & SLOT_MASK)
+			.collect()
 	}
 
 	fn entries_of(&self, cell: u32) -> impl Iterator<Item = u32> + '_ {
@@ -410,16 +431,30 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-	[a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+	[
+		a[1] * b[2] - a[2] * b[1],
+		a[2] * b[0] - a[0] * b[2],
+		a[0] * b[1] - a[1] * b[0],
+	]
 }
 
 fn disc_points(center: [f32; 3], normal: [f32; 3], radius: f32) -> [[f32; 3]; 5] {
-	let axis = if normal[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+	let axis = if normal[0].abs() < 0.9 {
+		[1.0, 0.0, 0.0]
+	} else {
+		[0.0, 1.0, 0.0]
+	};
 	let first = cross(normal, axis);
 	let first = first.map(|c| c / length(first));
 	let second = cross(normal, first);
 	let along = |d: [f32; 3], s: f32| std::array::from_fn(|a| center[a] + d[a] * s);
-	[center, along(first, radius), along(first, -radius), along(second, radius), along(second, -radius)]
+	[
+		center,
+		along(first, radius),
+		along(first, -radius),
+		along(second, radius),
+		along(second, -radius),
+	]
 }
 
 #[test]
@@ -448,7 +483,10 @@ fn surfel_grid_lists_every_cell_a_lookup_weighs_a_surfel_in_and_leaves_counts_ze
 			}
 			for pt in points {
 				let listed = set.listed(cell_of(pt));
-				assert!(listed.contains(&slot), "frame {frame}: cell of {pt:?} missing {slot}: {listed:?}");
+				assert!(
+					listed.contains(&slot),
+					"frame {frame}: cell of {pt:?} missing {slot}: {listed:?}"
+				);
 			}
 		}
 		assert_eq!(set.pool_count("last_alive"), surfels.len() as u32, "frame {frame}");
@@ -464,7 +502,10 @@ fn surfel_grid_lists_every_cell_a_lookup_weighs_a_surfel_in_and_leaves_counts_ze
 		distinct.sort_unstable();
 		distinct.dedup();
 		assert_eq!(distinct.len(), listed.len(), "dup in cell {cell}: {listed:?}");
-		assert!(listed.iter().all(|s| surfels.iter().any(|(live, ..)| live == s)), "free in cell {cell}: {listed:?}");
+		assert!(
+			listed.iter().all(|s| surfels.iter().any(|(live, ..)| live == s)),
+			"free in cell {cell}: {listed:?}"
+		);
 	}
 }
 

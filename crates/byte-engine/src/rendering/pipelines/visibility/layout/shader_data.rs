@@ -206,6 +206,8 @@ pub(crate) struct ShaderFrame {
 	pub(crate) counts_meshlets: u32,
 	/// Shadow-view LOD texel error allowance (0 = camera LODs); see [`super::super::geometry::lod::LodSettings::shadow_level_error`].
 	pub(crate) shadow_level_error: f32,
+	/// Bitmask (`table_len - 1`) indexing the power-of-two occlusion visibility hash table.
+	pub(crate) occlusion_mask: u32,
 }
 
 impl From<View> for ShaderViewData {
@@ -619,13 +621,19 @@ mod tests {
 	fn light_flags_pack_fields_without_overlap() {
 		let flags = LightData::pack_flags(LightData::DIRECTIONAL, 4, true, 0xAB);
 		assert_eq!(flags & LightData::TYPE_MASK, LightData::DIRECTIONAL);
-		assert_eq!((flags >> LightData::SHADOW_SIZE_CLASS_SHIFT) & LightData::SHADOW_SIZE_CLASS_MASK, 4);
+		assert_eq!(
+			(flags >> LightData::SHADOW_SIZE_CLASS_SHIFT) & LightData::SHADOW_SIZE_CLASS_MASK,
+			4
+		);
 		assert_ne!(flags & LightData::VIRTUAL_SHADOW_FLAG, 0);
 		assert_eq!((flags >> LightData::BLINDS_SHIFT) & 0xFF, 0xAB);
 
 		let local = LightData::pack_flags(LightData::CONE, 3, false, 0);
 		assert_eq!(local & LightData::TYPE_MASK, LightData::CONE);
-		assert_eq!((local >> LightData::SHADOW_SIZE_CLASS_SHIFT) & LightData::SHADOW_SIZE_CLASS_MASK, 3);
+		assert_eq!(
+			(local >> LightData::SHADOW_SIZE_CLASS_SHIFT) & LightData::SHADOW_SIZE_CLASS_MASK,
+			3
+		);
 		assert_eq!(local & LightData::VIRTUAL_SHADOW_FLAG, 0);
 		assert_eq!((local >> LightData::BLINDS_SHIFT) & 0xFF, 0);
 	}

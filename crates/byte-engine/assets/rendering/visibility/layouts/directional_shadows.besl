@@ -43,6 +43,8 @@ SunVisibilityParameters: struct {
 	// The slot of the sink's camera in the scene's views, which turns the resolve's view-space positions into world
 	// space.
 	camera_view: u32,
+	// Nonzero when no active opaque material is translucent or subsurface, allowing N·L <= 0 back-face early-out.
+	backface_early_out: u32,
 }
 
 // Reduction sampling gives the fully-shadowed probe the farthest occluder of four pyramid cells in one read: the 2x2

@@ -112,6 +112,7 @@ pub(super) fn material_surface_statements(features: MaterialReconstructionFeatur
 	// Opaque evaluation writes the pixel's motion while the triangle it rebuilt is still live; the forward shaders draw
 	// the blended layer, which `Velocity` doesn't hold.
 	if !forward {
+		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_POSITION_DERIVATIVE_SOURCE));
 		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_MOTION_SOURCE));
 	}
 	if features.needs_uv() {
@@ -121,6 +122,36 @@ pub(super) fn material_surface_statements(features: MaterialReconstructionFeatur
 		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_TANGENT_SOURCE));
 	}
 	statements.extend(parse_besl_statements(MATERIAL_EVALUATION_DEFAULTS_SOURCE));
+	statements
+}
+
+/// Shared prefix statements for deferred surface shaders: omits `position_derivative_x/y` (unless `has_decals` needs
+/// them after the arm dispatch) and defers UV/derivative/TBN reconstruction into each arm that uses them.
+pub(super) fn deferred_surface_prefix_statements(has_decals: bool) -> Vec<Node<'static>> {
+	let mut statements = parse_besl_statements(MATERIAL_EVALUATION_PREFIX_SOURCE);
+	if has_decals {
+		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_POSITION_DERIVATIVE_SOURCE));
+	}
+	statements.extend(parse_besl_statements(MATERIAL_EVALUATION_MOTION_SOURCE));
+	statements.extend(parse_besl_statements(MATERIAL_EVALUATION_DEFAULTS_SOURCE));
+	statements
+}
+
+/// Per-arm UV, position-derivative, and TBN statements sunk into a deferred surface arm when `features` needs them.
+pub(super) fn deferred_arm_surface_statements(
+	features: MaterialReconstructionFeatures,
+	prefix_has_position_derivative: bool,
+) -> Vec<Node<'static>> {
+	let mut statements = Vec::new();
+	if features.needs_uv() {
+		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_UV_SOURCE));
+	}
+	if !prefix_has_position_derivative && (features.needs_tangent_frame() || features.reads_position_difference) {
+		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_POSITION_DERIVATIVE_SOURCE));
+	}
+	if features.needs_tangent_frame() {
+		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_TANGENT_SOURCE));
+	}
 	statements
 }
 
@@ -267,20 +298,27 @@ pub(super) fn material_surface_resolve_statements() -> Vec<Node<'static>> {
 
 /// Declares the deferred surface shaders' outputs, the G-buffer attachments, at their locations in the render pass.
 /// The rendering reference's deferred G-buffer specifies each one, and the deferred render pass attaches the images
-/// in the same order.
-pub(super) fn deferred_gbuffer_outputs() -> Vec<Node<'static>> {
-	[
-		("surface_albedo", "vec4f"),
-		("surface_normal", "u32"),
-		("surface_emission", "vec4f"),
-		("surface_geometry", "u32"),
-		("surface_indirect", "u32"),
-		("surface_scattering", "vec4f"),
+/// in the same order. `surface_indirect` sits at attachment 7 (after `Lit` at 5 and `local_diffuse` at 6) and is
+/// omitted when `include_indirect` is `false`.
+pub(super) fn deferred_gbuffer_outputs(include_indirect: bool) -> Vec<Node<'static>> {
+	let mut outputs: Vec<Node<'static>> = [
+		("surface_albedo", "vec4f", 0u8),
+		("surface_normal", "u32", 1u8),
+		("surface_emission", "vec4f", 2u8),
+		("surface_geometry", "u32", 3u8),
+		("surface_scattering", "vec4f", 4u8),
 	]
 	.into_iter()
-	.zip(0u8..)
-	.map(|((name, format), location)| Node::output(name, format, location))
-	.collect()
+	.map(|(name, format, location)| Node::output(name, format, location))
+	.collect();
+	if include_indirect {
+		outputs.push(Node::output(
+			"surface_indirect",
+			"u32",
+			super::super::super::render_pass::DEFERRED_INDIRECT_ATTACHMENT as u8,
+		));
+	}
+	outputs
 }
 
 /// Declares the `lit_output` fragment color attachment at `location`.

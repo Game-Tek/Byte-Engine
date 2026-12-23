@@ -96,6 +96,7 @@ MaterialEvaluation: layer {
 	// The camera constants at half the sink resolution, the min depth pyramid's and the indirect diffuse images'. SSGI
 	// reads their pixel rays, and `sceneposition` the rays at the screen's corners.
 	half_resolution_view: descriptor<{ type: ScreenView, binding: 3, access: read, memory: device }>;
+	// Half-resolution packed AO (R) and bent normal (GB), upsampled inline in material evaluation.
 	ao: descriptor<{ type: Texture2D, binding: 4, access: read }>;
 	environment_irradiance: descriptor<{ type: TextureCube, binding: 5, access: read }>;
 	environment_specular: descriptor<{ type: TextureCube, binding: 6, access: read }>;
@@ -123,35 +124,32 @@ MaterialEvaluation: layer {
 	subsurface_diffuse: descriptor<{ type: StorageImage<rgba16f>, binding: 18, access: write }>;
 	subsurface_shape: descriptor<{ type: StorageImage<rgba16f>, binding: 19, access: write }>;
 	subsurface_albedo: descriptor<{ type: StorageImage<rgba8>, binding: 20, access: write }>;
-	// The half-resolution bent normal of the ambient occlusion technique that ran, which specular occlusion centers the
-	// visibility cone on, stored as `bent_normal.besl` describes.
-	ambient_occlusion_bent_normal: descriptor<{ type: Texture2D, binding: 21, access: read }>;
 	// The reactive mask: how little temporal antialiasing trusts its history at each pixel. A blended surface raises it
 	// to its coverage, held to 0.9; the shader that writes a pixel's motion clears it.
-	reactive_map: descriptor<{ type: StorageImage<r8>, binding: 22, access: write }>;
+	reactive_map: descriptor<{ type: StorageImage<r8>, binding: 21, access: write }>;
 	// The previous frame's light blurred into the reflection light pyramid: mip 0 is half the lit image's size, and
 	// each mip after it half the one before. Reflections wider than a pixel read it. See `reflections.rs`.
-	previous_lit_pyramid: descriptor<{ type: Texture2D, binding: 23, access: read, sampler: reflection_light }>;
+	previous_lit_pyramid: descriptor<{ type: Texture2D, binding: 22, access: read, sampler: reflection_light }>;
 	// The frame's decals and the decal-cluster pass's masks, which the opaque evaluation shaders blend into the surface
 	// before they light it or write the G-buffer. See `decals.besl`.
-	decal_table: descriptor<{ type: DecalTable, binding: 24, access: read, memory: device }>;
-	decal_cluster_masks: descriptor<{ type: DecalClusterMasks, binding: 25, access: read, memory: device }>;
+	decal_table: descriptor<{ type: DecalTable, binding: 23, access: read, memory: device }>;
+	decal_cluster_masks: descriptor<{ type: DecalClusterMasks, binding: 24, access: read, memory: device }>;
 	// The camera constants every writer of `Velocity` reads; see `layouts/velocity.besl`.
-	motion_parameters: descriptor<{ type: MotionParameters, binding: 26, access: read, memory: constant }>;
+	motion_parameters: descriptor<{ type: MotionParameters, binding: 25, access: read, memory: constant }>;
 	// Each instance's model-to-clip transform as the previous frame drew it, which the transform store keeps.
-	previous_clip_transforms: descriptor<{ type: mat4f[], binding: 27, access: read, memory: device }>;
+	previous_clip_transforms: descriptor<{ type: mat4f[], binding: 26, access: read, memory: device }>;
 	// Each deformed vertex's object-space delta (`previous - current`) as `vec3f16`, written by skinning or displacement.
-	previous_vertex_deltas: descriptor<{ type: vec3f16[], binding: 28, access: read, memory: device }>;
+	previous_vertex_deltas: descriptor<{ type: vec3f16[], binding: 27, access: read, memory: device }>;
 	// Each pixel's position less the position its surface point had in the previous frame, in pixels, while an enabled
 	// pass reads it. Opaque evaluation writes surface pixels; each mode's background writer the rest.
-	velocity_map: descriptor<{ type: StorageImage<rg16f>, binding: 29, access: write }>;
+	velocity_map: descriptor<{ type: StorageImage<rg16f>, binding: 28, access: write }>;
 	// One image per power-of-two size class of cone maps and point cube faces, from 128 texels per side up to 2048. A
 	// light reads the image of its `shadow_size_class`. Arrayed bindings take `count` flat slots, so they sit past every
 	// other binding of the layers a shader takes with this one.
-	cone_shadow_maps: descriptor<{ type: Texture2DArray, binding: 30, access: read, count: 5 }>;
-	point_shadow_maps: descriptor<{ type: TextureCubeArray, binding: 31, access: read, count: 5 }>;
+	cone_shadow_maps: descriptor<{ type: Texture2DArray, binding: 29, access: read, count: 5 }>;
+	point_shadow_maps: descriptor<{ type: TextureCubeArray, binding: 30, access: read, count: 5 }>;
 	// The renderer's debug target pool, which the shown debug views of material evaluation write; see `debug_views.rs`.
 	// An arrayed binding takes `count` flat slots, so it sits past every other binding of the layers a
 	// shader takes with this one.
-	debug_view_targets: descriptor<{ type: StorageImage, binding: 32, access: write, count: 15 }>;
+	debug_view_targets: descriptor<{ type: StorageImage, binding: 31, access: write, count: 15 }>;
 }

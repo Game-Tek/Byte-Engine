@@ -177,7 +177,6 @@ material_evaluation_gbuffer: fn () -> void {
 		}
 		false => {}
 	}
-	surface_indirect = indirect;
 	when subsurface_scatters {
 		true => {
 			scattering_code = scattering_code + 128.0;
@@ -185,6 +184,13 @@ material_evaluation_gbuffer: fn () -> void {
 		false => {}
 	}
 	surface_scattering = vec4f(f32(translucency.x), f32(translucency.y), f32(translucency.z), scattering_code / 255.0);
+}
+"#;
+
+/// Writes the optional `surface_indirect` attachment (location 7) when SSGI or lightmaps are built in.
+pub(crate) const MATERIAL_EVALUATION_GBUFFER_INDIRECT_SOURCE: &str = r#"
+material_evaluation_gbuffer_indirect: fn () -> void {
+	surface_indirect = indirect;
 }
 "#;
 

@@ -133,7 +133,7 @@ UNBOUNDED_DEFORMATION: const u32 = 4294967295;
 MESH_INSTANCE_FLAG_HIDDEN: const u32 = 2147483648;
 // The most meshlets an instance draws for them to share task workgroups with other instances' meshlets, one work
 // item each. A larger instance takes an item for every 32 of its meshlets.
-SHARED_INSTANCE_MESHLETS: const u32 = 8;
+SHARED_INSTANCE_MESHLETS: const u32 = 16;
 // The work ranges a frame has: for each of the six raster phases, the items of its large instances, then the items
 // its small instances share. Each range is one record of three words in `work_dispatches`, and two of the first
 // words of the work buffer: its first item and its workgroup count.
@@ -322,6 +322,17 @@ MESHLET_PAYLOAD_WORK: const u32 = 96;
 MESHLET_PAYLOAD_INSTANCES: const u32 = 97;
 MESHLET_PAYLOAD_MESHLETS: const u32 = 129;
 MESHLET_PAYLOAD_LEVELS: const u32 = 321;
+// Compact 1-view camera task payload: 81 words (324 bytes, down from 513 words / 2,052 bytes).
+// - words 0 to 7: up to 32 kept entries, four 8-bit entries per word (bits 0-4: lane, bit 7: `CAMERA_ENTRY_ENDS_GROUP`)
+// - words 8 to 15: up to 32 group start indices, four 8-bit entry indices per word
+// - word 16: the workgroup's work word
+// - words 17 to 48: each lane's instance index, by lane
+// - words 49 to 80: each entry's meshlet index, by entry (the mesh stage reads the level from `MeshInstance::level`)
+CAMERA_PAYLOAD_GROUPS: const u32 = 8;
+CAMERA_PAYLOAD_WORK: const u32 = 16;
+CAMERA_PAYLOAD_INSTANCES: const u32 = 17;
+CAMERA_PAYLOAD_MESHLETS: const u32 = 49;
+CAMERA_ENTRY_ENDS_GROUP: const u32 = 128;
 // The most levels a view steps down: a primitive has at most eight.
 MAX_LEVEL_STEPS: const u32 = 7;
 MESHLET_WORK_SHARED: const u32 = 2147483648;
@@ -377,6 +388,33 @@ staged_triangle_count: fn (staged: u32) -> u32 {
 // Returns the index of the first entry of group `g`, from payload word `g`.
 group_first_entry: fn (word: u32) -> u32 {
 	return (word >> 24) & 255;
+}
+
+// Unpacks one 8-bit camera payload entry at `index` (0-31) from payload word `meshlet_instances[index >> 2]`.
+unpack_camera_entry: fn (word: u32, index: u32) -> u32 {
+	return (word >> ((index & 3) * 8)) & 255;
+}
+
+// Returns the index of the first entry of camera group `group` (0-31) from `meshlet_instances[CAMERA_PAYLOAD_GROUPS + (group >> 2)]`.
+camera_group_first_entry: fn (word: u32, group: u32) -> u32 {
+	return (word >> ((group & 3) * 8)) & 255;
+}
+
+// Hashes a workgroup's leading work item `(instance_index << 7) | chunk_or_meshlet` into a stable slot in the
+// occlusion visibility table (`mask = table_len - 1`), so LOD shifts or work-buffer compaction elsewhere in the phase
+// do not invalidate this workgroup's visibility history.
+occlusion_slot: fn (item: u32, shared: bool, mask: u32) -> u32 {
+	let key: u32 = item;
+	when shared {
+		true => {
+			key = key ^ 2654435769;
+		}
+		false => {}
+	}
+	let h: u32 = key ^ (key >> 16);
+	h = h * 73244475;
+	h = h ^ (h >> 16);
+	return h & mask;
 }
 
 // Returns the index of the work item that names `lane`'s meshlet, from the payload's work word.

@@ -67,7 +67,11 @@ impl WallSink {
 			self.parameters.write(m, v).expect(m);
 		}
 		let tex = |val: [f32; 4]| {
-			Texture::from_texels(RESOLVE_EXTENT, RESOLVE_EXTENT, &vec![val; (RESOLVE_EXTENT * RESOLVE_EXTENT) as usize])
+			Texture::from_texels(
+				RESOLVE_EXTENT,
+				RESOLVE_EXTENT,
+				&vec![val; (RESOLVE_EXTENT * RESOLVE_EXTENT) as usize],
+			)
 		};
 		let mut prev = [
 			tex(light),
@@ -175,14 +179,24 @@ impl WhiteShade {
 		let (pass, shade) = (shade(), shade());
 		let mut white_hit = besl::parse(WHITE_HIT).expect("parse white hit");
 		let main = white_hit.get_mut("main").expect("main").clone();
-		let white_hit = layered_program(main, &MATERIAL_HIT_LAYERS, &MATERIAL_HIT_MODULES, modules.get(&MATERIAL_HIT_MODULES))
-			.expect("layered white hit");
+		let white_hit = layered_program(
+			main,
+			&MATERIAL_HIT_LAYERS,
+			&MATERIAL_HIT_MODULES,
+			modules.get(&MATERIAL_HIT_MODULES),
+		)
+		.expect("layered white hit");
 		let white_hit = compile(&besl::lex(&builtins, white_hit).expect("link white hit"));
 		let hits = shade.array_buffer("ray_hits", RAY_BUDGET as usize);
 		let mut lights = shade.buffer("surfel_lighting_data");
 		lights.write("exposure", Value::F32(1.0)).expect("exposure");
 		let pipeline = RayTracingPipeline::new(pass, vec![white_hit]).expect("rt pipeline");
-		Self { pipeline, shade, hits, lights }
+		Self {
+			pipeline,
+			shade,
+			hits,
+			lights,
+		}
 	}
 
 	pub(super) fn shade(&mut self, set: &mut SurfelSet, rays: &[([f32; 3], [f32; 3], f32)]) {
@@ -201,14 +215,18 @@ impl WhiteShade {
 			}
 			set.sorted_hits.write(ray, Value::U32(ray as u32)).expect("sorted hit");
 		}
-		set.hit_sort.write("hit_count", Value::U32(rays.len() as u32)).expect("hit_count");
+		set.hit_sort
+			.write("hit_count", Value::U32(rays.len() as u32))
+			.expect("hit_count");
 		let shade = &self.shade;
 		let mut descriptors = shade.bindings();
 		set.bind(shade, &mut descriptors);
 		descriptors.bind_buffer("ray_hits", &mut self.hits);
 		descriptors.bind_buffer("surfel_lighting_data", &mut self.lights);
 		descriptors.bind_acceleration_structure("scene_structure", scene);
-		self.pipeline.trace_rays(&mut descriptors, &[0], [rays.len() as u32, 1, 1]).expect("trace");
+		self.pipeline
+			.trace_rays(&mut descriptors, &[0], [rays.len() as u32, 1, 1])
+			.expect("trace");
 	}
 }
 
@@ -324,11 +342,18 @@ pub(super) fn surfel_allocate_hits_spawns_bounced_surfels_while_the_pool_has_roo
 			set.place(slot, [-1.0 - slot as f32, 0.05, 0.0], UP);
 			set.set_state(slot, "life", 7);
 		}
-		for (m, v) in [("high_water", used), ("last_alive", used), ("last_bounced", bounced), ("hit_spawns", requests.len() as u32)] {
+		for (m, v) in [
+			("high_water", used),
+			("last_alive", used),
+			("last_bounced", bounced),
+			("hit_spawns", requests.len() as u32),
+		] {
 			set.set_pool_count(m, v);
 		}
 		for (req, pos) in requests.iter().enumerate() {
-			set.hit_spawns.write(Place::from(req).member("position"), Value::Vec3F(*pos)).expect("pos");
+			set.hit_spawns
+				.write(Place::from(req).member("position"), Value::Vec3F(*pos))
+				.expect("pos");
 			set.hit_spawns
 				.write(Place::from(req).member("normal"), Value::U32(encode_normal(WALL_NORMAL)))
 				.expect("norm");
@@ -341,7 +366,9 @@ pub(super) fn surfel_allocate_hits_spawns_bounced_surfels_while_the_pool_has_roo
 			assert_eq!(set.state(slot, "bounce"), 1);
 			assert_eq!(set.record(slot, "irradiance"), Value::Vec4F16([f16::ZERO; 4]));
 			assert_eq!(set.record(slot, "weight"), Value::F32(0.0));
-			let Value::Vec3F(pos) = set.record(slot, "position") else { panic!("pos") };
+			let Value::Vec3F(pos) = set.record(slot, "position") else {
+				panic!("pos")
+			};
 			assert!(requests.contains(&pos), "{pos:?}");
 		}
 	}

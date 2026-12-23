@@ -332,6 +332,9 @@ pub(crate) struct ResidentPrimitive {
 	pub(crate) lods: ResidentLods,
 	/// Object-space full-detail bounding sphere `[cx, cy, cz, r]` used for LOD distance selection.
 	pub(crate) bounding_sphere: [f32; 4],
+	/// Object-space AABB minimum and maximum enclosing the primitive's resident geometry.
+	pub(crate) bounds_min: [f32; 3],
+	pub(crate) bounds_max: [f32; 3],
 	/// The primitive's first vertex, relative to the owning mesh's.
 	pub(crate) vertex_offset: u32,
 	/// The primitive's vertices this mesh holds: a prefix of its baked vertices, enough for its resident levels.

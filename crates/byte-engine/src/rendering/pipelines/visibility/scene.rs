@@ -59,6 +59,9 @@ pub struct SceneMeshInstance {
 	/// Object-space sphere around the primitive at full detail, as xyz center and w radius, which detail level
 	/// selection measures the instance's distance with.
 	pub(crate) bounding_sphere: [f32; 4],
+	/// Object-space AABB minimum and maximum enclosing the primitive's geometry, used for screen-space projections.
+	pub(crate) bounds_min: [f32; 3],
+	pub(crate) bounds_max: [f32; 3],
 	/// The primitive's detail levels, with the ones it holds now marked resident.
 	pub(crate) lods: ResidentLods,
 	/// Where the primitive's wanted level is recorded each frame, when it has finer levels to load.
@@ -163,11 +166,15 @@ pub(crate) struct MaterialEvaluation {
 	/// The evaluation slot, which indexes the pixel counts, offsets, and indirect dispatches.
 	pub(crate) index: u32,
 	pub(crate) pipeline: ghi::PipelineHandle,
+	/// Optional 7-color-attachment compact deferred surface pipeline (omitting `surface_indirect`).
+	pub(crate) compact_pipeline: Option<ghi::PipelineHandle>,
 	/// Whether a material of the slot reads the opaque scene behind its surface, so a frame that draws it copies that
 	/// scene first.
 	pub(crate) reads_backdrop: bool,
 	/// Whether a material of the slot sets `subsurface_radius`, which gates the subsurface pass and storage writes.
 	pub(crate) scatters: bool,
+	/// Whether a material of the slot is translucent (passes light from its far side), disabling sun back-face early-out.
+	pub(crate) translucent: bool,
 }
 
 /// The `RenderInfo` struct groups frame-local visibility work by the phase that consumes it.
@@ -204,10 +211,14 @@ pub struct RenderInfo {
 	pub(crate) displacement_pipeline: Option<ghi::PipelineHandle>,
 	/// The deferred lighting pipeline, once the lighting shader compiled. A deferred bake draws no frame before.
 	pub(crate) lighting_pipeline: Option<ghi::PipelineHandle>,
+	/// The 7-color-attachment compact deferred lighting pipeline (omitting `surface_indirect`).
+	pub(crate) lighting_compact_pipeline: Option<ghi::PipelineHandle>,
 	/// The layout of the set the lighting pipelines read the G-buffer through, once they compiled.
 	pub(crate) gbuffer_layout: Option<crate::rendering::SetLayout>,
 	/// The deferred local-lights pipeline, drawn before [`Self::lighting_pipeline`] when visible local lights exist.
 	pub(crate) local_lighting_pipeline: Option<ghi::PipelineHandle>,
+	/// The 7-color-attachment compact deferred local-lights pipeline (omitting `surface_indirect`).
+	pub(crate) local_lighting_compact_pipeline: Option<ghi::PipelineHandle>,
 	/// How many decals this frame's decal table holds. The decal-cluster pass runs only when it isn't zero.
 	pub(crate) decal_count: u32,
 }
@@ -527,12 +538,7 @@ pub(crate) fn light_data(
 			return LightData {
 				position: shader_vec3(direction),
 				color: shader_vec3(light.illuminance),
-				flags: LightData::pack_flags(
-					LightData::DIRECTIONAL,
-					0,
-					shadow == LightShadow::Virtual,
-					light.blinds,
-				),
+				flags: LightData::pack_flags(LightData::DIRECTIONAL, 0, shadow == LightShadow::Virtual, light.blinds),
 				shadow_views,
 				shadow_layer,
 				..LightData::default()

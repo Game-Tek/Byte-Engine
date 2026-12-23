@@ -312,8 +312,7 @@ main: fn (input: StageInput, view: HalfResolutionView, gtao_set: Gtao) -> void {
 	let center_linear_depth: f32 = upper_left.y;
 	when center_linear_depth == 0.0 {
 		true => {
-			write(gtao_set.ao_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
-			write(gtao_set.bent_normal_output, pixel, vec4f(0.5, 0.5, 0.0, 0.0));
+			write(gtao_set.ao_output, pixel, vec4f(1.0, 0.5, 0.5, 1.0));
 			return;
 		}
 		false => {}
@@ -332,8 +331,7 @@ main: fn (input: StageInput, view: HalfResolutionView, gtao_set: Gtao) -> void {
 	// Without a normal, the bent normal is the view vector: zero across it.
 	when dot(normal, normal) == 0.0 {
 		true => {
-			write(gtao_set.ao_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
-			write(gtao_set.bent_normal_output, pixel, vec4f(0.5, 0.5, 0.0, 0.0));
+			write(gtao_set.ao_output, pixel, vec4f(1.0, 0.5, 0.5, 1.0));
 			return;
 		}
 		false => {}
@@ -343,8 +341,8 @@ main: fn (input: StageInput, view: HalfResolutionView, gtao_set: Gtao) -> void {
 	let radius: RadiusData = compute_radius_data(view, gtao_set, center_linear_depth);
 	when radius.fade <= 0.005 {
 		true => {
-			write(gtao_set.ao_output, pixel, vec4f(1.0, 1.0, 1.0, 1.0));
-			write(gtao_set.bent_normal_output, pixel, encode_bent_normal(normal, view_vector));
+			let encoded_normal: vec4f = encode_bent_normal(normal, view_vector);
+			write(gtao_set.ao_output, pixel, vec4f(1.0, encoded_normal.x, encoded_normal.y, 1.0));
 			return;
 		}
 		false => {}
@@ -501,11 +499,11 @@ main: fn (input: StageInput, view: HalfResolutionView, gtao_set: Gtao) -> void {
 
 	let average_occlusion: f32 = clamp((1.0 - total_visibility / f32(ray_pairs)) * GTAO_STRENGTH, 0.0, 1.0);
 	let ao: f32 = 1.0 - average_occlusion * radius.fade;
-	write(gtao_set.ao_output, pixel, vec4f(ao, ao, ao, 1.0));
 	// A radius too small to resolve fades the bent normal back to the normal along with the occlusion.
 	let unit_bent_normal: vec3f = bent_normal * inversesqrt(max(dot(bent_normal, bent_normal), 0.000000000001));
 	let faded_bent_normal: vec3f = normalize(mix(normal, unit_bent_normal, radius.fade));
 	// Every slice's visible arc holds the view vector, so the bent normal lies in the hemisphere around it, and the
-	// two components it is stored as hold all of it.
-	write(gtao_set.bent_normal_output, pixel, encode_bent_normal(faded_bent_normal, view_vector));
+	// two components it is stored as hold all of it. Pack AO (R) and bent normal (GB) into one RGBA8 texel.
+	let encoded_bent: vec4f = encode_bent_normal(faded_bent_normal, view_vector);
+	write(gtao_set.ao_output, pixel, vec4f(ao, encoded_bent.x, encoded_bent.y, 1.0));
 }

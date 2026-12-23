@@ -141,9 +141,11 @@ serve those reads: the forward draw blends into it. So `BackdropPass` in
 `render_pass/backdrop.rs` copies `Lit` into `Backdrop Color` first, after the
 opaque layer and the scene background.
 
-The copy is half the size of `Lit`. One bilinear read at the corner four `Lit`
-pixels share averages them, so each texel is their mean, and the stage reads
-it bilinearly, so a refracted read stays smooth. Depth needs no copy: the
+The copy is half the size of `Lit` and dispatches only over the screen-space
+rectangle enclosing active backdrop-reading transparent instances, padded for
+refraction offsets and bilinear filtering. One bilinear read at the corner four
+`Lit` pixels share averages them, so each texel is their mean, and the stage
+reads it bilinearly, so a refracted read stays smooth. Depth needs no copy: the
 transparent phase never writes `Depth`, so material evaluation binds it as
 `backdrop_depth` itself.
 

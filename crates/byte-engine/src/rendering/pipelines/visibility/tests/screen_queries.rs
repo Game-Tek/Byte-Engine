@@ -98,9 +98,15 @@ pub(super) fn backdrop_averages_each_block_of_light() {
 
 	let mut source_lit = Texture::from_texels(4, 2, &lit);
 	let mut color = empty_image(2, 1);
+	let mut push_constant = program.push_constant_buffer();
+	push_constant.write("origin_x", Value::U32(0)).expect("origin_x");
+	push_constant.write("origin_y", Value::U32(0)).expect("origin_y");
+	push_constant.write("extent_x", Value::U32(2)).expect("extent_x");
+	push_constant.write("extent_y", Value::U32(1)).expect("extent_y");
 	let mut descriptors = program.bindings();
 	descriptors.bind_texture("source_lit", &mut source_lit);
 	descriptors.bind_image("color", &mut color);
+	descriptors.bind_push_constant(&mut push_constant);
 	for pixel in [[0, 0], [1, 0]] {
 		run_at(&program, &mut descriptors, pixel);
 	}
@@ -110,4 +116,39 @@ pub(super) fn backdrop_averages_each_block_of_light() {
 		let mean = std::array::from_fn(|channel| block.iter().map(|texel| texel[channel]).sum::<f32>() / 4.0);
 		assert_rgba_close(rgba(&color, [x as u32, 0]), mean, 0.00001);
 	}
+}
+
+/// Verifies a clipped backdrop dispatch offsets into the destination image and writes only texels inside its rectangle.
+#[test]
+pub(super) fn backdrop_copies_only_clipped_rect() {
+	let program = asset!("backdrop.besl");
+	let lit = [
+		[1.0, 0.0, 0.0, 1.0],
+		[1.0, 0.0, 0.0, 1.0],
+		[0.0, 2.0, 0.0, 1.0],
+		[0.0, 2.0, 0.0, 1.0],
+		[1.0, 0.0, 0.0, 1.0],
+		[1.0, 0.0, 0.0, 1.0],
+		[0.0, 2.0, 0.0, 1.0],
+		[0.0, 2.0, 0.0, 1.0],
+	];
+
+	let mut source_lit = Texture::from_texels(4, 2, &lit);
+	let mut color = empty_image(2, 1);
+	let mut push_constant = program.push_constant_buffer();
+	push_constant.write("origin_x", Value::U32(1)).expect("origin_x");
+	push_constant.write("origin_y", Value::U32(0)).expect("origin_y");
+	push_constant.write("extent_x", Value::U32(1)).expect("extent_x");
+	push_constant.write("extent_y", Value::U32(1)).expect("extent_y");
+	let mut descriptors = program.bindings();
+	descriptors.bind_texture("source_lit", &mut source_lit);
+	descriptors.bind_image("color", &mut color);
+	descriptors.bind_push_constant(&mut push_constant);
+	for pixel in [[0, 0], [1, 0]] {
+		run_at(&program, &mut descriptors, pixel);
+	}
+
+	// Texel (0, 0) lies outside the clipped rect and stays untouched; texel (1, 0) receives the right 2x2 block.
+	assert_rgba_close(rgba(&color, [0, 0]), [0.0, 0.0, 0.0, 0.0], 0.00001);
+	assert_rgba_close(rgba(&color, [1, 0]), [0.0, 2.0, 0.0, 1.0], 0.00001);
 }

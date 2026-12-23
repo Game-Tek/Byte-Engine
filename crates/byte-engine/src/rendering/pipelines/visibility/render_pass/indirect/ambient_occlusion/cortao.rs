@@ -427,7 +427,6 @@ impl CortaoPass {
 				set.texture("occluders", tables.occluders),
 				set.sampled("bent_normals", tables.bent_normals, point_sampler),
 				set.image("ao_output", targets.raw),
-				set.image("bent_normal_output", targets.raw_bent_normal),
 			]
 		});
 

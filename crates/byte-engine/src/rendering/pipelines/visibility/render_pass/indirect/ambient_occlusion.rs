@@ -33,22 +33,16 @@ use crate::rendering::{PipelineManagerClient, Sink};
 /// Every technique evaluates, and the denoise filters, at half the sink resolution.
 pub(in super::super) const AMBIENT_OCCLUSION_RESOLUTION_DIVISOR: u32 = 2;
 
-/// The `AmbientOcclusionTargets` struct holds the images the ambient occlusion stages write, so the visibility pass
-/// can hand them to the technique passes and to [`AmbientOcclusionDenoisePass::new`], and bind the result in material
-/// evaluation.
+/// The `AmbientOcclusionTargets` struct holds the half-resolution packed AO (R) + bent normal (GB) images the ambient
+/// occlusion stages write, so the visibility pass can hand them to the technique passes and to
+/// [`AmbientOcclusionDenoisePass::new`], and bind the denoised result in material evaluation.
 #[derive(Clone, Copy)]
 pub(crate) struct AmbientOcclusionTargets {
-	/// The noisy half-resolution evaluation a technique writes, named `Ambient Occlusion Raw`.
+	/// The noisy half-resolution packed AO (R) + bent normal (GB) a technique writes, named `Ambient Occlusion Raw`.
 	pub(crate) raw: ghi::BaseImageHandle,
-	/// The horizontally denoised half-resolution occlusion, named `Ambient Occlusion Blur`.
-	pub(crate) blurred: ghi::BaseImageHandle,
-	/// The full-resolution result material evaluation reads, named `Ambient Occlusion`.
+	/// The horizontally denoised half-resolution packed AO (R) + bent normal (GB) material evaluation reads, named
+	/// `Ambient Occlusion`.
 	pub(crate) ambient_occlusion: ghi::BaseImageHandle,
-	/// The noisy half-resolution bent normal a technique writes, as its two components across the view vector, named
-	/// `Bent Normal Raw`.
-	pub(crate) raw_bent_normal: ghi::BaseImageHandle,
-	/// The horizontally denoised bent normal material evaluation reads, named `Bent Normal`.
-	pub(crate) bent_normal: ghi::BaseImageHandle,
 }
 
 /// Creates the ambient occlusion render targets for the sink that `render_pass_builder` sets up.
@@ -68,11 +62,8 @@ pub(crate) fn create_ambient_occlusion_targets(
 	};
 	let half = AMBIENT_OCCLUSION_RESOLUTION_DIVISOR;
 	AmbientOcclusionTargets {
-		raw: target("Ambient Occlusion Raw", ghi::Formats::R8UNORM, half),
-		blurred: target("Ambient Occlusion Blur", ghi::Formats::R8UNORM, half),
-		ambient_occlusion: target("Ambient Occlusion", ghi::Formats::R8UNORM, 1),
-		raw_bent_normal: target("Bent Normal Raw", ghi::Formats::RG8UNORM, half),
-		bent_normal: target("Bent Normal", ghi::Formats::RG8UNORM, half),
+		raw: target("Ambient Occlusion Raw", ghi::Formats::RGBA8UNORM, half),
+		ambient_occlusion: target("Ambient Occlusion", ghi::Formats::RGBA8UNORM, half),
 	}
 }
 
@@ -199,7 +190,7 @@ pub(in super::super) struct AmbientOcclusionPasses {
 /// as [`AmbientOcclusionPasses::pipelines`] resolves them.
 pub(in super::super) struct AmbientOcclusionPipelines {
 	technique: TechniquePipelines,
-	denoise: [ghi::PipelineHandle; 2],
+	denoise: [ghi::PipelineHandle; 1],
 }
 
 /// The technique a frame evaluates, with its tuning and compiled pipelines.
@@ -236,7 +227,7 @@ impl AmbientOcclusionPasses {
 		context: &mut ghi::implementation::Context,
 		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
-		depth: ghi::BaseImageHandle,
+		_depth: ghi::BaseImageHandle,
 		min_depth_pyramid: &super::super::min_depth_pyramid::MinDepthPyramidPass,
 		targets: AmbientOcclusionTargets,
 		blue_noise: ghi::ImageHandle,
@@ -263,9 +254,7 @@ impl AmbientOcclusionPasses {
 					context,
 					layouts,
 					pipeline_manager,
-					depth,
 					min_depth_pyramid.min_depth_pyramid,
-					min_depth_pyramid.view_descriptor_set,
 					targets,
 				)
 			}),
@@ -323,38 +312,32 @@ impl AmbientOcclusionPasses {
 	}
 }
 
-/// The `AmbientOcclusionDenoisePass` struct filters the occlusion and bent normal a technique evaluated and upscales
-/// the occlusion, so every technique shares one denoise and material evaluation reads one result.
+/// The `AmbientOcclusionDenoisePass` struct filters the packed half-resolution occlusion and bent normal a technique
+/// evaluated, so every technique shares one denoise and material evaluation upsamples the result inline.
 pub(in super::super) struct AmbientOcclusionDenoisePass {
-	/// The set that holds the screen view constants, which the upscale reads.
-	view_descriptor_set: ghi::DescriptorSetHandle,
 	blur_descriptor_set: ghi::DescriptorSetHandle,
-	upscale_descriptor_set: ghi::DescriptorSetHandle,
-	/// The blur and upscale pipelines.
-	pipelines: Pipelines<2>,
+	/// The horizontal denoise pipeline.
+	pipelines: Pipelines<1>,
 }
 
 impl AmbientOcclusionDenoisePass {
-	/// Returns this pass's compiled pipelines, or `None` while one is still compiling, which holds the frame back.
+	/// Returns this pass's compiled pipeline, or `None` while it is still compiling, which holds the frame back.
 	pub(in super::super) fn pipelines(
 		&self,
 		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
-	) -> Option<[ghi::PipelineHandle; 2]> {
+	) -> Option<[ghi::PipelineHandle; 1]> {
 		self.pipelines.resolve(pipelines)
 	}
 
-	/// Wires the two-stage descriptor graph through `targets`, which [`create_ambient_occlusion_targets`] creates.
+	/// Wires the denoise descriptor graph through `targets`, which [`create_ambient_occlusion_targets`] creates.
 	///
-	/// `min_depth_pyramid` and `view_descriptor_set`, the set that holds the screen view constants, come from
-	/// [`super::super::min_depth_pyramid::MinDepthPyramidPass`], which must run first. Next, call [`Self::stages`] each frame
-	/// a technique ran.
+	/// `min_depth_pyramid` comes from [`super::super::min_depth_pyramid::MinDepthPyramidPass`], which must run first.
+	/// Next, call [`Self::stages`] each frame a technique ran.
 	pub(in super::super) fn new(
 		context: &mut ghi::implementation::Context,
 		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
-		depth: ghi::BaseImageHandle,
 		min_depth_pyramid: ghi::ImageHandle,
-		view_descriptor_set: ghi::DescriptorSetHandle,
 		targets: AmbientOcclusionTargets,
 	) -> Self {
 		let depth_sampler =
@@ -368,40 +351,19 @@ impl AmbientOcclusionDenoisePass {
 				[
 					set.sampled("linear_depth", min_depth_pyramid, depth_sampler),
 					set.sampled("ao_source", targets.raw, ao_sampler),
-					set.image("ao_output", targets.blurred),
-					set.sampled("bent_normal_source", targets.raw_bent_normal, ao_sampler),
-					set.image("bent_normal_output", targets.bent_normal),
-				]
-			},
-		);
-		let upscale_descriptor_set = layouts.create_set(
-			context,
-			set_layouts::AMBIENT_OCCLUSION_UPSCALE,
-			"Ambient Occlusion Depth-Aware Upscale Descriptor Set",
-			|set| {
-				[
-					set.sampled("visibility_depth", depth, depth_sampler),
-					set.texture("ao_source", targets.blurred),
 					set.image("ao_output", targets.ambient_occlusion),
-					set.texture("low_resolution_depth", min_depth_pyramid),
 				]
 			},
 		);
 
 		Self {
-			view_descriptor_set,
 			blur_descriptor_set,
-			upscale_descriptor_set,
 			pipelines: Pipelines::request(pipeline_manager, AMBIENT_OCCLUSION_PIPELINES),
 		}
 	}
 
-	/// Returns this frame's two-stage recording for `sink`.
-	pub(in super::super) fn stages(
-		&self,
-		sink: &Sink,
-		[blur, upscale]: [ghi::PipelineHandle; 2],
-	) -> AmbientOcclusionDenoiseStages {
+	/// Returns this frame's denoise recording for `sink`.
+	pub(in super::super) fn stages(&self, sink: &Sink, [blur]: [ghi::PipelineHandle; 1]) -> AmbientOcclusionDenoiseStages {
 		let extent = sink.extent();
 		AmbientOcclusionDenoiseStages {
 			blur: ComputeStage {
@@ -411,26 +373,15 @@ impl AmbientOcclusionDenoisePass {
 				extent: extent.scaled_down(AMBIENT_OCCLUSION_RESOLUTION_DIVISOR),
 				workgroup: Extent::new(8, 8, 1),
 			},
-			// Each upscale thread writes a 2x2 quad of the full-resolution image.
-			upscale: ComputeStage {
-				label: "Ambient Occlusion Denoise and Depth-Aware Upscale",
-				pipeline: upscale,
-				descriptor_sets: [self.view_descriptor_set, self.upscale_descriptor_set],
-				extent: Extent::rectangle(extent.width().div_ceil(2), extent.height().div_ceil(2)),
-				workgroup: Extent::new(8, 8, 1),
-			},
 		}
 	}
 }
 
-/// The `AmbientOcclusionDenoiseStages` struct holds one frame's two denoise dispatches in order, so the visibility
-/// pass can record each alongside the other screen-space passes' stage of the same rank.
+/// The `AmbientOcclusionDenoiseStages` struct holds one frame's denoise dispatch.
 #[derive(Clone, Copy)]
 pub(in super::super) struct AmbientOcclusionDenoiseStages {
-	/// The horizontal denoise; it reads the technique's evaluation.
+	/// The horizontal denoise; it reads the technique's evaluation and writes packed half-res AO + bent normal.
 	pub(in super::super) blur: ComputeStage<1>,
-	/// The full-resolution denoise and upscale; it reads the blur.
-	pub(in super::super) upscale: ComputeStage<2>,
 }
 
 #[cfg(test)]

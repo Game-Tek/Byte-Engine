@@ -132,8 +132,10 @@ pub(crate) struct SunVisibilityShaderParameters {
 	/// The slot of the sink's camera in the scene's views, which turns the resolve's view-space positions into world
 	/// space.
 	pub(crate) camera_view: u32,
+	/// Nonzero when no active opaque material is translucent or subsurface, enabling `N·L <= 0` back-face early-out.
+	pub(crate) backface_early_out: u32,
 	/// Rounds the struct up to the 16-byte size the shader's layout gives it.
-	pub(crate) _padding: [u32; 3],
+	pub(crate) _padding: [u32; 2],
 }
 
 /// Returns the view-space unit direction, under the world-to-view matrix `view`, from a surface toward a directional
@@ -306,6 +308,7 @@ impl SunVisibilityPass {
 		camera_view: usize,
 		suns: &[SunShadow],
 		settings: ContactShadowSettings,
+		backface_early_out: bool,
 		trace: Option<ghi::PipelineHandle>,
 		resolve: ghi::PipelineHandle,
 	) -> Option<SunVisibilityStages> {
@@ -327,6 +330,7 @@ impl SunVisibilityPass {
 			noise_slice: blue_noise_slice(sink, frame.key().frame_index()),
 			later_suns: u32::from(suns.len() > 1),
 			camera_view: camera_view as u32,
+			backface_early_out: u32::from(backface_early_out),
 			..Default::default()
 		};
 		for (entry, sun) in parameters.suns.iter_mut().zip(suns) {

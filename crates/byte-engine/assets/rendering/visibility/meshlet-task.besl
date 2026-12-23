@@ -282,9 +282,18 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 		}
 		false => {}
 	}
-	// The workgroup's occlusion record is keyed by its first item, counted from the first item of the frame.
-	let occlusion_record: u32 = work_index - WORK_HEADER;
-	let view_count: u32 = min(push_constant.view_count, MAX_TASK_VIEWS);
+	// Stable occlusion table slot keyed by the workgroup's leading work item.
+	let first_item: u32 = scene.mesh_dispatch_work[work_index];
+	let occlusion_record: u32 = occlusion_slot(first_item, shared, scene.frame.occlusion_mask);
+	let raw_view_count: u32 = push_constant.view_count;
+	let view_count: u32 = min(raw_view_count & 255, MAX_TASK_VIEWS);
+	let active_view_mask: u32 = raw_view_count >> 8;
+	when active_view_mask == 0 {
+		true => {
+			active_view_mask = (1 << view_count) - 1;
+		}
+		false => {}
+	}
 	let phase: u32 = push_constant.occlusion_phase;
 
 	// Every view of a phase reads the same work range, so both camera passes read the same word and agree on what the
@@ -346,7 +355,7 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 
 	// Hoist frustum plane extraction/normalization (6 `inversesqrt`s per view) and world-space view eye to lanes
 	// `0..view_count` once per workgroup instead of repeating them for every instance and every meshlet.
-	when lane < view_count {
+	when lane < view_count && ((active_view_mask >> lane) & 1) != 0 {
 		true => {
 			let v: View = scene.views.views[push_constant.view_base + lane];
 			let m: mat4f = v.view_projection;
@@ -430,6 +439,12 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 
 			// Bit `v` marks view `view_base + v` as one the lane's instance may show in.
 			for (let view_offset: u32 = 0; view_offset < view_count; view_offset = view_offset + 1) {
+				when ((active_view_mask >> view_offset) & 1) == 0 {
+					true => {
+						continue;
+					}
+					false => {}
+				}
 				// A view draws the coarsest level whose error stays within its texels, and never one finer than `level`. Every
 				// level coarser than a resident one is resident, so the walk only follows links. Errors never fall as levels get
 				// coarser, so it stops at the first level past the allowance.
@@ -572,7 +587,7 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 						true => {
 							when phase == OCCLUSION_LATE {
 								true => {
-									occlusion.occlusion_visibility[occlusion_record] = 0;
+									occlusion.occlusion_visibility_next[occlusion_record] = 0;
 								}
 								false => {}
 							}
@@ -738,7 +753,7 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 	workgroup_barrier();
 	when lane == 0 && phase == OCCLUSION_LATE {
 		true => {
-			occlusion.occlusion_visibility[occlusion_record] = atomic_load(unoccluded_meshlets);
+			occlusion.occlusion_visibility_next[occlusion_record] = atomic_load(unoccluded_meshlets);
 		}
 		false => {}
 	}

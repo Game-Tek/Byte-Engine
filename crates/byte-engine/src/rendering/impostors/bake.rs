@@ -25,11 +25,9 @@ use resource_management::types::AlphaMode;
 use utils::Extent;
 
 use super::atlas::{AtlasBuilder, FrameSurfaces};
-use crate::rendering::baking::{BakeGpu, BakeJob, BakeSession, bake_on};
 use crate::core::handle::Handle;
-use crate::rendering::lighting::lightmaps::gpu::{
-	LoadedScene, POLL_INTERVAL, load_scene, upload,
-};
+use crate::rendering::baking::{BakeGpu, BakeJob, BakeSession, bake_on};
+use crate::rendering::lighting::lightmaps::gpu::{LoadedScene, POLL_INTERVAL, load_scene, upload};
 use crate::rendering::pipelines::pipeline_compilation::PipelineManager;
 use crate::rendering::pipelines::visibility::geometry::{
 	CHUNK_BITS, GeometryHandles, MAX_WORK_ITEMS_PER_INSTANCE, WORK_RANGES,
@@ -388,6 +386,7 @@ impl Bake {
 			noise_slice: FIXED_CUTOFF,
 			counts_meshlets: 0,
 			shadow_level_error: 0.0,
+			occlusion_mask: 0,
 		};
 
 		let views_buffer = upload(render, "Impostor Bake Views", &views);
@@ -434,6 +433,7 @@ impl Bake {
 				set.buffer("occlusion_visibility", occlusion_visibility),
 				set.buffer("page_hierarchy", unused),
 				set.buffer("kept_meshlets", unused),
+				set.buffer("occlusion_visibility_next", occlusion_visibility),
 			]
 		});
 

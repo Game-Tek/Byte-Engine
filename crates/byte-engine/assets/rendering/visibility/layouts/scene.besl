@@ -23,6 +23,7 @@ Frame: struct {
 	noise_slice: u32,
 	counts_meshlets: u32,
 	shadow_level_error: f32,
+	occlusion_mask: u32,
 }
 
 // A material's bindless texture slots, its arm in the coverage shaders, the opacity below which the masked passes

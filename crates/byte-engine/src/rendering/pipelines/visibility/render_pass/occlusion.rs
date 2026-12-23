@@ -88,30 +88,38 @@ pub(super) struct OcclusionCulling {
 	kept_meshlets_readback: ghi::BufferHandle<[u32; VIEW_COUNT]>,
 }
 
+/// Allocates the fixed-size `R16F` hierarchical-depth (HiZ) pyramid shared between occlusion culling and the sky pass.
+pub(crate) fn create_max_depth_pyramid(context: &mut ghi::implementation::Context) -> ghi::BaseImageHandle {
+	// Each frame builds and reads the pyramid within its own commands, and the queue orders frames, so one copy serves
+	// every frame in flight. The seed rounds each depth toward the far plane before storing it in 16 bits, so culling
+	// and coarse sky skipping stay conservative.
+	context
+		.build_image(
+			ghi::resources::image::Builder::new(ghi::Formats::R16F, ghi::Uses::Storage | ghi::Uses::Image)
+				.name("Max Depth Pyramid")
+				.extent(Extent::rectangle(MAX_DEPTH_PYRAMID_WIDTH, MAX_DEPTH_PYRAMID_HEIGHT))
+				.mip_levels(MAX_DEPTH_PYRAMID_MIP_COUNT),
+		)
+		.into()
+}
+
 impl OcclusionCulling {
-	/// Creates the pyramid and the unoccluded-meshlet record, and requests the build pipelines.
+	/// Creates the occlusion descriptor sets and unoccluded-meshlet records around `max_depth_pyramid`, and requests
+	/// the build pipelines.
 	///
-	/// `depth` is the sink's visibility depth, and `meshlet_groups` the mesh dispatch work items a frame can hold,
+	/// `depth` is the sink's visibility depth, `max_depth_pyramid` the pyramid from [`create_max_depth_pyramid`], and
+	/// `meshlet_groups` the mesh dispatch work items a frame can hold,
 	/// [`crate::rendering::pipelines::visibility::InstanceCapacity::meshlet_groups`]. `page_hierarchy` is the virtual
-	/// shadow map's, which [`OcclusionPhase::Pages`] culls against. Next, call [`Self::prepare`] each
-	/// frame.
+	/// shadow map's, which [`OcclusionPhase::Pages`] culls against. Next, call [`Self::prepare`] each frame.
 	pub(super) fn new(
 		context: &mut ghi::implementation::Context,
 		layouts: &SetLayouts,
 		pipeline_manager: &PipelineManagerClient,
 		depth: ghi::BaseImageHandle,
+		max_depth_pyramid: ghi::BaseImageHandle,
 		meshlet_groups: u32,
 		page_hierarchy: ghi::BaseBufferHandle,
 	) -> Self {
-		// Each frame builds and reads the pyramid within its own commands, and the queue orders frames, so one copy serves
-		// every frame in flight. The record of unoccluded meshlets carries over to the next frame the same way.
-		// The seed rounds each depth toward the far plane before storing it in 16 bits, so culling stays conservative.
-		let max_depth_pyramid = context.build_image(
-			ghi::resources::image::Builder::new(ghi::Formats::R16F, ghi::Uses::Storage | ghi::Uses::Image)
-				.name("Max Depth Pyramid")
-				.extent(Extent::rectangle(MAX_DEPTH_PYRAMID_WIDTH, MAX_DEPTH_PYRAMID_HEIGHT))
-				.mip_levels(MAX_DEPTH_PYRAMID_MIP_COUNT),
-		);
 		// The seed fetches exact texels, so the sampler only completes the descriptor.
 		let point_sampler = context.build_sampler(super::point_sampler());
 		let table_len = occlusion_table_len(meshlet_groups);

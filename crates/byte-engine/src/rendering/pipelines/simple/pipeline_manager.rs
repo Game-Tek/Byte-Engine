@@ -316,6 +316,7 @@ impl crate::rendering::pipelines::pipeline_manager::PipelineManager for Pipeline
 		render_pass_builder.create_scene_background(crate::rendering::render_pass::SceneBackgroundTargets {
 			color: main.into(),
 			depth: depth.into(),
+			coarse_depth: None,
 		});
 		self.sinks.push(RenderPass::new(sink_id, [main.into(), depth.into()]))
 	}

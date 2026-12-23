@@ -321,7 +321,11 @@ impl Entity for AtmosphereSkyRenderPass {}
 impl AtmosphereSkyRenderPass {
 	/// Creates a sink's sky pass driven by the sink's [`Sun`], writing `targets.color` where `targets.depth` is empty within `screen_height`.
 	pub fn new(render_pass_builder: &mut RenderPassBuilder, targets: SceneBackgroundTargets) -> Self {
-		let SceneBackgroundTargets { color, depth } = targets;
+		let SceneBackgroundTargets {
+			color,
+			depth,
+			coarse_depth,
+		} = targets;
 		let composite_pipeline = render_pass_builder.compute_pipeline("Sky Composite", "byte_engine/rendering/sky.pipeline");
 		let composite_counter = render_pass_builder.create_gpu_counter("sky-composite");
 		let tables = AtmosphereTables::new(render_pass_builder, "Sky Render Pass Parameters", "sky");
@@ -344,6 +348,12 @@ impl AtmosphereSkyRenderPass {
 					ghi::Layouts::Read,
 				),
 				simple_compute::Resource::buffer("parameters", parameters),
+				simple_compute::Resource::combined_image_sampler(
+					"coarse_depth_texture",
+					coarse_depth.unwrap_or(depth),
+					sampler,
+					ghi::Layouts::Read,
+				),
 			],
 		);
 
@@ -872,13 +882,27 @@ mod tests {
 		let program = compile_source(SKY_SHADER_BESL);
 		let sentinel = [0.2, 0.3, 0.4, 0.5];
 		let mut surface_depth = Texture::from_texels(1, 1, &[[0.5, 0.0, 0.0, 1.0]]);
+		let mut surface_coarse_depth = Texture::from_texels(1, 1, &[[0.5, 0.0, 0.0, 1.0]]);
 		let mut surface_color = Texture::from_texels(1, 1, &[sentinel]);
 		let mut surface_descriptors = program.bindings();
 		surface_descriptors.bind_texture("depth_texture", &mut surface_depth);
+		surface_descriptors.bind_texture("coarse_depth_texture", &mut surface_coarse_depth);
 		surface_descriptors.bind_image("result", &mut surface_color);
 		run_at(&program, &mut surface_descriptors, [0, 0]);
 		drop(surface_descriptors);
 		assert_rgba_close(rgba(&surface_color, [0, 0]), sentinel, 0.0);
+
+		// A coarser depth pyramid with a nonzero texel short-circuits before reading full-res depth.
+		let mut zero_full_depth = Texture::from_texels(4, 4, &[[0.0, 0.0, 0.0, 1.0]; 16]);
+		let mut covered_coarse = Texture::from_texels(1, 1, &[[0.25, 0.0, 0.0, 1.0]]);
+		let mut coarse_color = Texture::from_texels(4, 4, &[sentinel; 16]);
+		let mut coarse_descriptors = program.bindings();
+		coarse_descriptors.bind_texture("depth_texture", &mut zero_full_depth);
+		coarse_descriptors.bind_texture("coarse_depth_texture", &mut covered_coarse);
+		coarse_descriptors.bind_image("result", &mut coarse_color);
+		run_at(&program, &mut coarse_descriptors, [2, 2]);
+		drop(coarse_descriptors);
+		assert_rgba_close(rgba(&coarse_color, [2, 2]), sentinel, 0.0);
 
 		let sky_scattering = [0.02, 0.03, 0.04, 1.0];
 		assert_rgba_close(
@@ -949,9 +973,11 @@ mod tests {
 		let [r, g, b] = sun_transmittance;
 		let mut transmittance = Texture::from_texels(1, 1, &[[r, g, b, 1.0]]);
 		let mut depth = Texture::from_texels(1, 1, &[[0.0, 0.0, 0.0, 1.0]]);
+		let mut coarse_depth = Texture::from_texels(1, 1, &[[0.0, 0.0, 0.0, 1.0]]);
 		let mut result = empty_image(1, 1);
 		let mut descriptors = program.bindings();
 		descriptors.bind_texture("depth_texture", &mut depth);
+		descriptors.bind_texture("coarse_depth_texture", &mut coarse_depth);
 		descriptors.bind_image("result", &mut result);
 		descriptors.bind_texture("sky_view_lut", &mut sky_view);
 		descriptors.bind_texture("transmittance_lut", &mut transmittance);

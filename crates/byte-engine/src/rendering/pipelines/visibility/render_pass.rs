@@ -269,7 +269,7 @@ use self::min_depth_pyramid::MinDepthPyramidPass;
 #[cfg(test)]
 pub(crate) use self::min_depth_pyramid::ScreenViewData;
 use self::occlusion::OcclusionCulling;
-pub(crate) use self::occlusion::{OcclusionPhase, occlusion_table_len};
+pub(crate) use self::occlusion::{OcclusionPhase, create_max_depth_pyramid, occlusion_table_len};
 use self::screen_query::ScreenQueryPass;
 pub(crate) use self::screen_query::{NO_INSTANCE, SCREEN_QUERY_CAPACITY, ScreenQueryStages};
 use self::shading_rate::{FilledImages, ShadingRatePass};
@@ -429,6 +429,8 @@ pub(crate) struct SinkTargets {
 	pub(crate) lit: ghi::ImageHandle,
 	/// Per-frame reverse-Z depth; reflections sample the previous copy to find hit pixels.
 	pub(crate) depth: ghi::ImageHandle,
+	/// Fixed-size `R16F` hierarchical depth pyramid shared with occlusion culling and the sky pass.
+	pub(crate) max_depth_pyramid: ghi::BaseImageHandle,
 	/// The visibility IDs, one per pixel, which name each pixel's triangle through the frame's mesh dispatch work items.
 	pub(crate) visibility: ghi::BaseImageHandle,
 	/// The transient depth the transparent draw resolves its nearest blended surface in, so `depth` stays opaque.
@@ -735,6 +737,7 @@ impl VisibilityRenderPass {
 			layouts,
 			&pipeline_manager,
 			depth,
+			targets.max_depth_pyramid,
 			meshlet_groups,
 			virtual_shadow_maps.page_hierarchy,
 		);

@@ -94,11 +94,14 @@ impl PipelineManager for VisibilityPipelineManager {
 			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget).name("Transparent Visibility"),
 		);
 		let transparent_reflections = create_transparent_reflection_targets(render_pass_builder);
+		let max_depth_pyramid =
+			super::super::render_pass::create_max_depth_pyramid(render_pass_builder.context());
 		render_pass_builder.alias("Depth", "depth");
 		render_pass_builder.alias("Lit", "main");
 		render_pass_builder.create_scene_background(crate::rendering::render_pass::SceneBackgroundTargets {
 			color: lit.into(),
 			depth: depth.into(),
+			coarse_depth: Some(max_depth_pyramid),
 		});
 		let indirect_diffuse = create_indirect_diffuse_targets(render_pass_builder);
 		let diffuse_radiance = self
@@ -142,6 +145,7 @@ impl PipelineManager for VisibilityPipelineManager {
 			targets: SinkTargets {
 				lit,
 				depth,
+				max_depth_pyramid,
 				visibility: visibility.into(),
 				transparent_depth: transparent_depth.into(),
 				transparent_visibility: transparent_visibility.into(),

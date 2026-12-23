@@ -448,6 +448,9 @@ pub struct SceneBackgroundTargets {
 	pub color: ghi::BaseImageHandle,
 	/// The scene's reverse-Z depth, where `0` means no surface.
 	pub depth: ghi::BaseImageHandle,
+	/// Optional coarse reversed-depth pyramid whose texels hold the minimum (farthest) depth over their footprint;
+	/// non-zero texels guarantee zero sky pixels and let the sky pass skip full-resolution depth reads.
+	pub coarse_depth: Option<ghi::BaseImageHandle>,
 }
 
 /// Generated IBL cubemaps bound when no [`crate::rendering::Environment`] is selected.

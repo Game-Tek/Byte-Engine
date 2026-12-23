@@ -76,8 +76,8 @@ shadows, with one warning in the log. At most `render.lights.directional.max` di
 ## Shadow map updates
 
 A shadow map isn't drawn again every frame. Each frame draws a set of updates
-chosen within an update budget, `render.shadow-maps.update-texels`, 10,485,760
-texels by default: two and a half cascades at 2,048 texels per side. One update
+chosen within an update budget, `render.shadow-maps.update-texels`, 7,340,032
+texels by default: one and three-quarters cascades at 2,048 texels per side. One update
 draws one of these:
 
 | Update | Texels |
@@ -90,7 +90,7 @@ With virtual shadow maps, directional lights have no cascades to update:
 their pages stay cached instead, and every update is a cone map or a point cube
 face.
 
-Each frame reserves space for cascades 0 and 1 of every shadowed directional
+Each frame reserves space for cascade 0 of every shadowed directional
 light if the budget covers the full set. Otherwise all cascades compete for
 updates. Unreserved cascades, cone maps and point cube faces share the
 remaining budget plus unused texels carried over from earlier frames.
@@ -105,7 +105,8 @@ Candidates are ordered in three tiers:
 Within a tier, candidates are ordered by age times importance, highest first.
 Age is the number of frames since the map was drawn. Importance is the largest
 number of sink pixels the light's shadow range covers in any sink, and for a
-cascade, the pixel count of the largest sink. Candidates draw in that order
+cascade, the pixel count of the largest sink (weighted by 0.25 for far cascades
+2 and 3 so cascade 1 refreshes more often). Candidates draw in that order
 while their texels fit in what's left of the budget. A candidate that doesn't
 fit is skipped, and later candidates can still draw.
 
@@ -231,7 +232,7 @@ A value outside what a parameter here accepts stops startup.
 | Name | Accepts | Default | Effect |
 | --- | --- | --- | --- |
 | `render.shadow-maps.budget-mb` | Positive MiB | 128 | Shadow-map memory shared by every shadow-casting light. |
-| `render.shadow-maps.update-texels` | Positive texels | 10,485,760 | Shadow-map texels drawn each frame; what a frame leaves unspent carries over to the next. See [shadow map updates](#shadow-map-updates). |
+| `render.shadow-maps.update-texels` | Positive texels | 7,340,032 | Shadow-map texels drawn each frame; what a frame leaves unspent carries over to the next. See [shadow map updates](#shadow-map-updates). |
 | `render.directional-shadows.technique` | `cascades` or `virtual` | `cascades` | How directional lights cast shadows: through [cascades](#directional-shadows) or [virtual shadow maps](#virtual-shadow-maps). |
 | `render.directional-shadows.distance` | Positive meters | 100 | How far directional shadows reach: the cascades' range, or, with virtual shadow maps, the farthest receiver from the camera they shadow. |
 | `render.directional-shadows.split-blend` | 0 through 1 | 0.8 | The share of logarithmic versus even cascade splits. |

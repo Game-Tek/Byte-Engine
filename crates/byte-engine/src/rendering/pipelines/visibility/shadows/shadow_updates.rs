@@ -23,17 +23,20 @@ use super::shadow_selection::{
 	LightShadow, LocalShadowKind, ShadowLayout, ShadowLightSelection, ShadowSlot, slot_of, sun_cascade_view,
 };
 
-/// Near cascades reserved first when the frame budget covers the full set.
-pub(crate) const RESERVED_CASCADES: usize = 2;
-/// The texels a frame draws unless the application sets `render.shadow-maps.update-texels`: two and a half cascades of
-/// one sun at 2,048 texels per side. Cascades 0 and 1 take two of them every frame, so cascades 2 and 3 share the half
-/// that's left: one of them draws every other frame, and each one every fourth frame.
+/// Near cascades reserved first when the frame budget covers the full set: cascade 0 draws every frame while
+/// cascades 1, 2, and 3 stagger through the remaining texel budget.
+pub(crate) const RESERVED_CASCADES: usize = 1;
+/// The texels a frame draws unless the application sets `render.shadow-maps.update-texels`: one and three-quarters
+/// cascades of one sun at 2,048 texels per side. Cascade 0 takes one cascade every frame, leaving 0.75 cascades/frame
+/// for cascades 1, 2, and 3: cascade 1 keeps full importance (redrawing roughly every second frame) while far cascades
+/// 2 and 3 carry a quarter weight (redrawing roughly every sixth to eighth frame).
 ///
 /// The far cascades are most of the shadow work: their slices reach far, so they hold many more casters than the near
-/// ones. On the model viewer's slate quarry they took about 90 % of the shadow maps' time, and redrawing them every
-/// fourth frame took 13 % to 19 % off the frame. A still scene under a still camera looks the same, since a map that
-/// doesn't draw keeps what it holds; a moving caster's shadow in a far cascade follows it four times less often.
-pub(crate) const DEFAULT_SHADOW_UPDATE_TEXELS: u64 = 10_485_760;
+/// ones. A still scene under a still camera looks identical, since a map that doesn't draw keeps what it holds; a
+/// moving caster's shadow in a far cascade follows it less often.
+pub(crate) const DEFAULT_SHADOW_UPDATE_TEXELS: u64 = 7_340_032;
+/// Relative importance weight applied to far cascades (2 and 3) when competing against cascade 1 for the update budget.
+const FAR_CASCADE_IMPORTANCE_WEIGHT: f32 = 0.25;
 /// The most maps that compete for one frame's budget: all cascades per sun, every cone map, and every point cube face.
 pub(crate) const MAX_UPDATE_CANDIDATES: usize = SHADOW_CASCADE_COUNT * MAX_DIRECTIONAL_SHADOW_COUNT
 	+ MAX_CONE_SHADOW_COUNT
@@ -543,10 +546,14 @@ impl ShadowMapStates {
 		let always_drawn = (0..cascade_suns)
 			.flat_map(|slot| (0..reserved).map(move |index| cascade(slot, index)))
 			.collect::<SmallVec<[Unit; SHADOW_MAPS_INLINE]>>();
-		// Every competing map with its importance and texels.
+		// Every competing map with its importance and texels. Far cascades (2 and 3) carry a lower weight so cascade 1
+		// refreshes more frequently than distant cascades under steady-state staggering.
 		let competing = (0..cascade_suns)
-			.flat_map(|slot| (reserved..SHADOW_CASCADE_COUNT).map(move |index| cascade(slot, index)))
-			.map(|unit| (unit, sink_pixels, cascade_texels))
+			.flat_map(|slot| (reserved..SHADOW_CASCADE_COUNT).map(move |index| (slot, index)))
+			.map(|(slot, index)| {
+				let weight = if index >= 2 { FAR_CASCADE_IMPORTANCE_WEIGHT } else { 1.0 };
+				(cascade(slot, index), sink_pixels * weight, cascade_texels)
+			})
 			.chain(
 				selection
 					.cones
@@ -981,21 +988,21 @@ mod tests {
 	}
 
 	#[test]
-	fn the_first_two_cascades_draw_every_frame_and_count_first() {
+	fn the_first_cascade_draws_every_frame_and_counts_first() {
 		let (light, transform) = (cone(), Transform::default());
 		let selection = selection(&light, &transform, 1, 0, 1);
 		let mut states = ShadowMapStates::default();
 
-		// The budget holds exactly the two always-drawn cascades of 64 by 64 texels.
-		let draws = states.update(&selection, layout_of(&selection), &views(&[1.0], 1), 1.0, 64, 2 * 64 * 64);
+		// The budget holds exactly the one always-drawn cascade of 64 by 64 texels.
+		let draws = states.update(&selection, layout_of(&selection), &views(&[1.0], 1), 1.0, 64, 64 * 64);
 		let cascades = draws
 			.iter()
 			.filter(|draw| draw.image == ShadowImage::Directional)
 			.map(|draw| draw.layer)
 			.collect::<Vec<_>>();
 
-		assert_eq!(cascades[..2], [0, 1]);
-		assert_eq!(draws.len(), 2);
+		assert_eq!(cascades, [0]);
+		assert_eq!(draws.len(), 1);
 	}
 
 	#[test]
@@ -1003,55 +1010,58 @@ mod tests {
 		let (light, transform) = (cone(), Transform::default());
 		let selection = selection(&light, &transform, 0, 0, 1);
 		let mut states = ShadowMapStates::default();
-		for layer in 0..4 {
-			let draws = states.update(&selection, layout_of(&selection), &views(&[], 1), 1.0, 64, 64 * 64);
-			assert_eq!(draws.len(), 1);
-			assert_eq!(draws[0].layer, layer);
+		// Half a cascade per frame cannot reserve cascade 0, so every cascade draws in turn every other frame.
+		let mut drawn = Vec::new();
+		for _ in 0..8 {
+			let draws = states.update(&selection, layout_of(&selection), &views(&[], 1), 1.0, 64, 64 * 64 / 2);
+			assert!(draws.len() <= 1);
+			drawn.extend(draws.iter().map(|draw| draw.layer));
 		}
+		assert_eq!(drawn, [0, 1, 2, 3]);
 	}
 
 	#[test]
-	fn unspent_budget_carries_over_so_the_far_cascades_take_turns_every_other_frame() {
+	fn unspent_budget_carries_over_and_staggers_cascade_one_more_often_than_far_cascades() {
 		let (light, transform) = (cone(), Transform::default());
 		let selection = selection(&light, &transform, 0, 0, 1);
 		let mut states = ShadowMapStates::default();
-		let far_cascades = |draws: &ShadowDraws| {
+		let competing = |draws: &ShadowDraws| {
 			draws
 				.iter()
-				.filter(|draw| draw.image == ShadowImage::Directional && draw.layer >= 2)
+				.filter(|draw| draw.image == ShadowImage::Directional && draw.layer >= 1)
 				.map(|draw| draw.layer)
 				.collect::<Vec<_>>()
 		};
 
-		// Two and a half cascades of 64 by 64 texels: the first two, and half of one of the others.
-		let budget = 5 * 64 * 64 / 2;
-		let mut frames = Vec::new();
-		for _ in 0..10 {
-			frames.push(far_cascades(&states.update(
-				&selection,
-				layout_of(&selection),
-				&views(&[], 1),
-				1.0,
-				64,
-				budget,
-			)));
+		// Warm up all four cascades so every competing cascade enters steady-state staggering (`UpdateTier::Current`).
+		states.update(&selection, layout_of(&selection), &views(&[], 1), 1.0, 64, 4 * 64 * 64);
+
+		// One and three-quarters cascades per frame: cascade 0 every frame, and 0.75 cascades/frame for {1, 2, 3}.
+		let budget = 7 * 64 * 64 / 4;
+		let mut counts = [0u32; SHADOW_CASCADE_COUNT];
+		for _ in 0..16 {
+			let draws = states.update(&selection, layout_of(&selection), &views(&[], 1), 1.0, 64, budget);
+			assert!(
+				draws.iter().any(|draw| draw.layer == 0),
+				"Cascade 0 should draw every frame."
+			);
+			assert!(
+				competing(&draws).len() <= 1,
+				"At most one competing cascade should draw alongside cascade 0."
+			);
+			for draw in &draws {
+				counts[draw.layer as usize] += 1;
+			}
 		}
 
-		// Even the first draw must wait for enough credit.
-		assert_eq!(
-			frames,
-			[
-				vec![],
-				vec![2],
-				vec![],
-				vec![3],
-				vec![],
-				vec![2],
-				vec![],
-				vec![3],
-				vec![],
-				vec![2]
-			]
+		assert_eq!(counts[0], 16, "Cascade 0 should draw every frame: {counts:?}");
+		assert!(
+			counts[1] > counts[2] && counts[1] > counts[3],
+			"Cascade 1 should refresh more often than far cascades 2 and 3: {counts:?}"
+		);
+		assert!(
+			counts[2] > 0 && counts[3] > 0,
+			"Far cascades 2 and 3 should still refresh periodically: {counts:?}"
 		);
 	}
 

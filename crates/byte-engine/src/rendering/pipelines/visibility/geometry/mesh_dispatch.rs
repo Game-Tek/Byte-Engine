@@ -109,7 +109,18 @@ pub(crate) struct PhaseDispatches {
 const WORK_HEADER: usize = WORK_RANGES * 2;
 /// The entries of the instance list each workgroup of the count and scatter passes takes. Every phase's entries start
 /// at a multiple of it. `work_build.besl` spells it `WORK_GROUP_ENTRIES`.
-const GROUP_ENTRIES: usize = 32;
+const GROUP_ENTRIES: usize = 128;
+
+/// Logarithmic camera-distance buckets per phase. `work_build.besl` spells it `WORK_BUCKETS`.
+pub(in super::super) const WORK_BUCKETS: usize = 16;
+
+/// Push constant passed to `work-count.besl`: total instance entries and primary camera world-space position.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct WorkCountPushConstant {
+	entry_count: u32,
+	camera_eye: [f32; 3],
+}
 
 /// One workgroup scans all six phases. Matches the workgroup in `work-ranges.besl.bead`.
 pub(in super::super) const RANGE_LANES: u32 = 64;
@@ -161,7 +172,7 @@ impl MeshWork {
 		let group_items = context.build_buffer::<[[u32; 2]]>(device(
 			"Visibility Mesh Work Group Items",
 			ghi::Uses::Storage,
-			entries / GROUP_ENTRIES,
+			(entries / GROUP_ENTRIES) * WORK_BUCKETS,
 		));
 		let work_items = context.build_buffer::<[MeshDispatchWorkItem]>(device(
 			"Visibility Mesh Dispatch Work",
@@ -266,10 +277,16 @@ impl MeshWork {
 		])
 	}
 
-	/// Records the passes that build the frame's work from its instance records: count each listed instance's items,
-	/// lay the ranges out, and write the items. Record it before any pass that draws meshlets, and after anything
-	/// that writes the frame's instance records.
-	pub(crate) fn record(&self, c: &mut ghi::implementation::CommandBufferRecording, pipelines: [ghi::PipelineHandle; 3]) {
+	/// Records the passes that build and front-to-back bucket the frame's work from its instance records around
+	/// `camera_eye`: count each listed instance's items per distance bucket, lay the bucketed ranges out, and scatter
+	/// the items. Record it before any pass that draws meshlets, and after anything that writes the frame's instance
+	/// records.
+	pub(crate) fn record(
+		&self,
+		c: &mut ghi::implementation::CommandBufferRecording,
+		pipelines: [ghi::PipelineHandle; 3],
+		camera_eye: [f32; 3],
+	) {
 		use ghi::submission::command_buffer::{
 			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
 		};
@@ -281,7 +298,13 @@ impl MeshWork {
 		c.start_region(|label| label.write_str("Mesh Work"));
 		let bound = c.bind_compute_pipeline(count);
 		bound.bind_descriptor_sets(&[self.descriptor_set]);
-		bound.write_push_constant(0, [entries]);
+		bound.write_push_constant(
+			0,
+			WorkCountPushConstant {
+				entry_count: entries,
+				camera_eye,
+			},
+		);
 		bound.dispatch(groups());
 		let bound = c.bind_compute_pipeline(ranges);
 		bound.bind_descriptor_sets(&[self.descriptor_set]);

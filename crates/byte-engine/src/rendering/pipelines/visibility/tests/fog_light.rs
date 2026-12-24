@@ -345,10 +345,21 @@ pub(super) fn fog_light_of_a_cone_light_stays_inside_its_cone() {
 }
 
 pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 6], capacity: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
-	use super::super::geometry::mesh_dispatch::RANGE_LANES;
+	let positioned: [Vec<Option<(u32, [f32; 3])>>; 6] =
+		phases.map(|phase| phase.iter().map(|m| m.map(|count| (count, [0.0; 3]))).collect());
+	let slices: [&[Option<(u32, [f32; 3])>]; 6] = std::array::from_fn(|i| positioned[i].as_slice());
+	build_mesh_work_with_positions(slices, [0.0; 3], capacity)
+}
+
+pub(super) fn build_mesh_work_with_positions(
+	phases: [&[Option<(u32, [f32; 3])>]; 6],
+	camera_eye: [f32; 3],
+	capacity: u32,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+	use super::super::geometry::mesh_dispatch::{RANGE_LANES, WORK_BUCKETS};
 	use super::super::layout::shader_data::MESH_INSTANCE_FLAG_HIDDEN;
 
-	const GROUP: usize = 32;
+	const GROUP: usize = 128;
 	const DISPATCH_WORDS: usize = WORK_HEADER / 2 * 3;
 	let (count, ranges, scatter) = (
 		asset!("work-count.besl"),
@@ -361,14 +372,21 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 6], capacity: u32) -> (Ve
 	let mut list = Vec::new();
 	let mut phase_ends = [0; 6];
 	for (phase, listed) in phases.into_iter().enumerate() {
-		for &meshlets in listed {
+		for &entry in listed {
 			let inst = list.iter().filter(|&&e| e != u32::MAX).count();
-			let flags = if meshlets.is_some() { 0 } else { MESH_INSTANCE_FLAG_HIDDEN };
+			let flags = if entry.is_some() { 0 } else { MESH_INSTANCE_FLAG_HIDDEN };
+			let (meshlets, pos) = entry.unwrap_or((77, [0.0; 3]));
 			mesh_instances
 				.write(Place::from(inst).member("level"), Value::U32(inst as u32 | flags))
 				.expect("level");
+			mesh_instances
+				.write(
+					Place::from(inst).member("model"),
+					Value::Mat4x3F([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, pos[0], pos[1], pos[2]]),
+				)
+				.expect("model");
 			primitive_lods
-				.write(Place::from(inst).member("meshlet_count"), Value::U32(meshlets.unwrap_or(77)))
+				.write(Place::from(inst).member("meshlet_count"), Value::U32(meshlets))
 				.expect("meshlets");
 			list.push(inst as u32);
 		}
@@ -379,7 +397,7 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 6], capacity: u32) -> (Ve
 	let mut instance_list = count.array_buffer("instance_list", list.len().max(1));
 	write_pod_slice(&mut instance_list, &list);
 	let mut entry_items = count.array_buffer("entry_items", list.len().max(1));
-	let mut group_items = count.array_buffer("group_items", groups.max(1));
+	let mut group_items = count.array_buffer("group_items", (groups * WORK_BUCKETS).max(1));
 	let capacity = capacity + WORK_HEADER as u32;
 	let mut work_items = ranges.array_buffer("work_items", capacity as usize);
 	let mut work_dispatches = ranges.array_buffer("work_dispatches", DISPATCH_WORDS);
@@ -393,6 +411,9 @@ pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 6], capacity: u32) -> (Ve
 
 	let mut pc = count.push_constant_buffer();
 	pc.write("entry_count", Value::U32(list.len() as u32)).expect("entry_count");
+	pc.write("camera_x", Value::F32(camera_eye[0])).expect("camera_x");
+	pc.write("camera_y", Value::F32(camera_eye[1])).expect("camera_y");
+	pc.write("camera_z", Value::F32(camera_eye[2])).expect("camera_z");
 	for g in 0..groups {
 		let mut d = count.bindings();
 		for (n, b) in [

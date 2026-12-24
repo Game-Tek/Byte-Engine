@@ -1,28 +1,38 @@
-// The descriptor set of the passes that build the frame's mesh dispatch work on the GPU: the instances they list and
-// the work items, ranges, and dispatch counts they write.
+// The descriptor set of the passes that build and front-to-back bucket the frame's mesh dispatch work on the GPU:
+// the instances they list and the work items, ranges, and dispatch counts they write.
 //
-// The CPU only keeps the list of instances each raster phase draws, which changes when the scene does. How many
-// meshlets each instance draws follows the camera, so three passes turn the list into work items every frame:
-// `work-count.besl` counts each instance's items, `work-ranges.besl` lays the ranges out, and `work-scatter.besl`
-// writes the items. The meshlet passes then dispatch as many workgroups as `work_dispatches` says.
+// The CPU only keeps the list of instances each raster phase draws, which changes when the scene does. Every frame,
+// three compute passes perform a single-pass 16-bucket logarithmic camera-distance counting sort fused with work-item
+// expansion: `work-count.besl` classifies each instance into a logarithmic distance bucket and computes stable
+// intra-workgroup per-bucket prefix sums in threadgroup memory, `work-ranges.besl` scans bucket-major group totals
+// into global work offsets and writes indirect dispatch records, and `work-scatter.besl` scatters every instance's
+// work items in O(1) per thread.
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 
 // The entries of `instance_list` each workgroup of the count and scatter passes takes. Every phase's entries start at
 // a multiple of it, so a group belongs to one phase.
-WORK_GROUP_ENTRIES: const u32 = 32;
+WORK_GROUP_ENTRIES: const u32 = 128;
+
+// Logarithmic camera-distance buckets per phase (half-octave steps from ~1.4 m to 181 m+).
+WORK_BUCKETS: const u32 = 16;
+
+// Slices per bucket inside a 128-lane `work-count` workgroup (`WORK_GROUP_ENTRIES / WORK_BUCKETS = 8`).
+WORK_BUCKET_SLICES: const u32 = 8;
+WORK_SLICE_WIDTH: const u32 = 16;
 
 WorkBuild: layer {
 	mesh_instances: descriptor<{ type: MeshInstance[], binding: 0, access: read, memory: device }>;
 	primitive_lods: descriptor<{ type: PrimitiveLod[], binding: 1, access: read, memory: device }>;
 	// The instance of each listed entry, phase by phase, or `EMPTY_WORK_ITEM` for the entries that pad a phase.
 	instance_list: descriptor<{ type: u32[], binding: 2, access: read, memory: device }>;
-	// Each entry's work items: its chunk items in bits 0-15, or the items it shares workgroups with in bits 16-31.
+	// Packed per-entry scatter record written by `work-count` and read by `work-scatter`:
+	// bits 0-15: intra-workgroup bucket offset; bits 16-26: item count; bit 27: shared flag; bits 28-31: bucket (0..15).
 	entry_items: descriptor<{ type: u32[], binding: 3, access: read_write, memory: device }>;
-	// Each group of entries' chunk items in `x` and shared items in `y`: their totals as the count pass writes them,
-	// then the group's first item of each kind once the ranges pass has laid them out.
+	// Per-(group, bucket) chunk items in `x` and shared items in `y` (`group * WORK_BUCKETS + bucket`): their totals
+	// as the count pass writes them, then global base offsets once the ranges pass scans them in bucket-major order.
 	group_items: descriptor<{ type: vec2u[], binding: 4, access: read_write, memory: device }>;
-	// The frame's work: `WORK_HEADER` words of ranges, then the work items.
+	// The frame's work: `WORK_HEADER` words of ranges, then the work items ordered front-to-back by distance bucket.
 	work_items: descriptor<{ type: u32[], binding: 5, access: write, memory: device }>;
 	work_dispatches: descriptor<{ type: u32[], binding: 6, access: write, memory: device }>;
 }

@@ -669,6 +669,46 @@ fn mesh_work_clamps_to_work_buffer_capacity() {
 }
 
 #[test]
+fn mesh_work_buckets_instances_front_to_back_and_preserves_bucket_order() {
+	// Place masked instances across far (50 m), mid (18 m), and near (5 m) buckets, plus two instances sharing the
+	// mid bucket across separate 128-entry groups to verify cross-group stability within a bucket.
+	let mut foliage: Vec<Option<(u32, [f32; 3])>> = vec![None; 132];
+	foliage[0] = Some((2, [0.0, 0.0, 50.0])); // far shared (inst 0)
+	foliage[1] = Some((33, [0.0, 0.0, 50.0])); // far chunks (inst 1)
+	foliage[2] = Some((2, [0.0, 0.0, 18.0])); // mid shared #1 (inst 2)
+	foliage[3] = Some((2, [0.0, 0.0, 5.0])); // near shared (inst 3)
+	foliage[4] = Some((33, [0.0, 0.0, 5.0])); // near chunks (inst 4)
+	foliage[129] = Some((2, [0.0, 0.0, 18.0])); // mid shared #2 in second group (inst 129)
+
+	let (items, ranges, dispatches) = super::fog_light::build_mesh_work_with_positions(
+		[&[], &[], &[], &foliage, &[], &[]],
+		[0.0, 0.0, 0.0],
+		64,
+	);
+	// Phase 3 chunks: near (inst 4) before far (inst 1).
+	assert_eq!(
+		items[..4],
+		[work_item(4, 0), work_item(4, 1), work_item(1, 0), work_item(1, 1)]
+	);
+	// Phase 3 shared: near (inst 3), then mid #1 (inst 2) before mid #2 (inst 129), then far (inst 0).
+	assert_eq!(
+		items[4..12],
+		[
+			work_item(3, 0),
+			work_item(3, 1),
+			work_item(2, 0),
+			work_item(2, 1),
+			work_item(129, 0),
+			work_item(129, 1),
+			work_item(0, 0),
+			work_item(0, 1),
+		]
+	);
+	assert_eq!(ranges[12..16], [0, 4, 4, 1]);
+	assert_eq!(dispatches[18..24], [4, 1, 1, 1, 1, 1]);
+}
+
+#[test]
 fn visibility_ids_decode_instance_meshlet_and_triangle_for_all_workgroup_kinds() {
 	const DECODE_SOURCE: &str = r#"
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;

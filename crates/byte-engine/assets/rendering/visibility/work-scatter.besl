@@ -1,4 +1,5 @@
-// Writes each listed instance's work items where the ranges pass placed them.
+// Scatters each listed instance's work items directly to its bucketed front-to-back destination in O(1) per thread
+// using the intra-workgroup offset packed by `work-count.besl` and the global bucket base written by `work-ranges.besl`.
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::work_build::*;
@@ -21,36 +22,30 @@ main: fn (input: StageInput, work_build: WorkBuild) -> void {
 		}
 		false => {}
 	}
-	let items: u32 = work_build.entry_items[entry];
-	when items == 0 {
+	let packed: u32 = work_build.entry_items[entry];
+	when packed == 0 {
 		true => {
 			return;
 		}
 		false => {}
 	}
-	// The entry's items follow those of the group's earlier entries.
-	let chunk: u32 = 0;
-	let shared: u32 = 0;
-	for (let earlier: u32 = 0; earlier < lane; earlier = earlier + 1) {
-		let earlier_items: u32 = work_build.entry_items[group * WORK_GROUP_ENTRIES + earlier];
-		chunk = chunk + (earlier_items & 65535);
-		shared = shared + (earlier_items >> 16);
+	let bucket: u32 = packed >> 28;
+	let is_shared: u32 = (packed >> 27) & 1;
+	let count: u32 = (packed >> 16) & 2047;
+	let local_offset: u32 = packed & 65535;
+	let group_base: vec2u = work_build.group_items[group * WORK_BUCKETS + bucket];
+	let base: u32 = group_base.x + local_offset;
+	when is_shared != 0 {
+		true => {
+			base = group_base.y + local_offset;
+		}
+		false => {}
 	}
-	let first: vec2u = work_build.group_items[group];
 	let instance: u32 = work_build.instance_list[entry];
 
 	// Each chunk item names 32 of the instance's meshlets, and each shared item one.
-	for (let index: u32 = 0; index < (items & 65535); index = index + 1) {
-		let item: u32 = first.x + chunk + index;
-		when item < push_constant.capacity {
-			true => {
-				work_build.work_items[item] = (instance << 7) | index;
-			}
-			false => {}
-		}
-	}
-	for (let index: u32 = 0; index < (items >> 16); index = index + 1) {
-		let item: u32 = first.y + shared + index;
+	for (let index: u32 = 0; index < count; index = index + 1) {
+		let item: u32 = base + index;
 		when item < push_constant.capacity {
 			true => {
 				work_build.work_items[item] = (instance << 7) | index;

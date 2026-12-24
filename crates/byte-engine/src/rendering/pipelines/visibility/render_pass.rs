@@ -1353,6 +1353,10 @@ impl VisibilityRenderPass {
 		};
 		let shading_rate_fill = shading_rate.as_ref().and_then(|stages| stages.fill);
 
+		let camera_eye = {
+			let eye = sink.view().eye();
+			[eye.x, eye.y, eye.z]
+		};
 		let mut schedule = crate::rendering::render_pass::FrameSchedule::new(frame_allocator);
 
 		// Stage G1 (Graphics): environment capture/prefilter, vertex deformation, meshlet work build, early/late
@@ -1380,9 +1384,9 @@ impl VisibilityRenderPass {
 					pass.record(c, scene_set, render_info.displacement_chunks, pipeline)
 				});
 			}
-			// Every pass below that draws meshlets dispatches the work this builds.
+			// Every pass below that draws meshlets dispatches the front-to-back bucketed work this builds.
 			if let Some((work, pipelines)) = mesh_work {
-				work.record(c, pipelines);
+				work.record(c, pipelines, camera_eye);
 			}
 			// The meshlet passes below add to the counts, so they start from zero.
 			if let Some((counts, _)) = kept_meshlet_count {

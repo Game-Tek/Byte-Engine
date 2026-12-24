@@ -1,5 +1,6 @@
-// Converts group item counts to offsets and writes the indirect dispatch records. Each lane scans consecutive
-// groups so a stable instance list keeps its meshlets in the same order for next frame's occlusion tests.
+// Converts per-(group, bucket) item counts into global front-to-back work offsets and writes indirect dispatch records.
+// Scans each phase's `(bucket, group)` cells in bucket-major order (nearest bucket 0 first, farthest bucket 15 last)
+// while preserving exact instance order within every bucket for stable occlusion bits.
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::work_build::*;
@@ -32,17 +33,26 @@ main: fn (input: StageInput, work_build: WorkBuild) -> void {
 		when phase == 4 { true => { end_group = push_constant.transparent_end; } false => {} }
 		when phase == 5 { true => { end_group = push_constant.impostor_end; } false => {} }
 
-		// Sum a contiguous run per lane. Empty runs contribute zero, including in an empty phase.
-		let run: u32 = (end_group - first_group + RANGE_LANES - 1) / RANGE_LANES;
-		let first: u32 = min(first_group + lane * run, end_group);
-		let end: u32 = min(first + run, end_group);
+		let phase_groups: u32 = end_group - first_group;
+		let cell_count: u32 = phase_groups * WORK_BUCKETS;
+		// Sum a contiguous run of bucket-major `(bucket, group)` cells per lane.
+		let run: u32 = (cell_count + RANGE_LANES - 1) / RANGE_LANES;
+		let first_cell: u32 = min(lane * run, cell_count);
+		let end_cell: u32 = min(first_cell + run, cell_count);
 		let total: vec2u = vec2u(0, 0);
-		for (let group: u32 = first; group < end; group = group + 1) {
-			total = total + work_build.group_items[group];
+		when phase_groups != 0 {
+			true => {
+				for (let cell: u32 = first_cell; cell < end_cell; cell = cell + 1) {
+					let b: u32 = cell / phase_groups;
+					let g: u32 = first_group + (cell % phase_groups);
+					total = total + work_build.group_items[g * WORK_BUCKETS + b];
+				}
+			}
+			false => {}
 		}
 		lane_totals[lane] = total;
 		workgroup_barrier();
-		// Scan chunks and shared items together. Each step reads the previous step before any lane overwrites it.
+		// Scan chunks and shared items together across all 64 lanes.
 		for (let distance: u32 = 1; distance < RANGE_LANES; distance = distance * 2) {
 			let earlier: vec2u = vec2u(0, 0);
 			when lane >= distance {
@@ -61,10 +71,18 @@ main: fn (input: StageInput, work_build: WorkBuild) -> void {
 		let offset: vec2u = vec2u(first_item, shared_base) + (lane_totals[lane] - total);
 		// Every lane has read its prefix and the phase total before the next phase can reuse lane_totals.
 		workgroup_barrier();
-		for (let group: u32 = first; group < end; group = group + 1) {
-			let counts: vec2u = work_build.group_items[group];
-			work_build.group_items[group] = offset;
-			offset = offset + counts;
+		when phase_groups != 0 {
+			true => {
+				for (let cell: u32 = first_cell; cell < end_cell; cell = cell + 1) {
+					let b: u32 = cell / phase_groups;
+					let g: u32 = first_group + (cell % phase_groups);
+					let idx: u32 = g * WORK_BUCKETS + b;
+					let counts: vec2u = work_build.group_items[idx];
+					work_build.group_items[idx] = offset;
+					offset = offset + counts;
+				}
+			}
+			false => {}
 		}
 		// Shared items fill whole workgroups of 32 lanes, the last one padded with empty items.
 		let shared_groups: u32 = (phase_counts.y + 31) / 32;

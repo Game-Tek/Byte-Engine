@@ -66,7 +66,7 @@ impl Default for ReflectionSettings {
 	/// `reports/Cone-traced reflections 4K.md`.
 	fn default() -> Self {
 		Self {
-			max_steps: 32,
+			max_steps: 24,
 			max_roughness: 0.5,
 		}
 	}

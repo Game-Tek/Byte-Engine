@@ -40,7 +40,7 @@ impl GtaoSettings {
 			built_in,
 			radius: 1.0,
 			samples_per_ray: 3,
-			radial_rays: 4,
+			radial_rays: 2,
 		}
 	}
 

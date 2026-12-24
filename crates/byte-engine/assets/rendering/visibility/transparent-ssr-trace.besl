@@ -185,7 +185,7 @@ trace_screen_space_reflection: fn (
 	let inverse_far_z: f32 = 1.0 / end_clip.w;
 	let origin_uv: vec2f = vec2f(0.5 + 0.5 * start_clip.x * inverse_start_z, 0.5 - 0.5 * start_clip.y * inverse_start_z);
 	let far_uv: vec2f = vec2f(0.5 + 0.5 * end_clip.x * inverse_far_z, 0.5 - 0.5 * end_clip.y * inverse_far_z);
-	let mirror_reach: f32 = 0.5;
+	let mirror_reach: f32 = 0.2;
 	let path: vec2f = far_uv - origin_uv;
 	let exit_fraction: f32 = 1.0;
 	when path.x > 0.0 {
@@ -243,12 +243,12 @@ trace_screen_space_reflection: fn (
 	let delta_length: f32 = length(delta);
 	let cone_cells_rate: f32 = 2.0 * cone_radius_rate * delta_length;
 	let t: f32 = reflection_cell_exit(vec2f(floor(start.x), floor(start.y)), 1.0, boundary, exit_offset, inverse_delta);
-	let level: u32 = 0;
+	let last_level: u32 = material_evaluation.reflection_parameters.last_pyramid_level;
+	let level: u32 = min(1, last_level);
 	let was_in_front: bool = false;
 	let behind_steps: u32 = 0;
 	let hit: bool = false;
 	let max_steps: u32 = material_evaluation.reflection_parameters.max_steps;
-	let last_level: u32 = material_evaluation.reflection_parameters.last_pyramid_level;
 	for (let iteration: u32 = 0; iteration < max_steps; iteration = iteration + 1) {
 		when t >= 1.0 {
 			true => {

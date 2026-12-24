@@ -2,7 +2,7 @@
 // multiplying the result into the shadow-map visibility written by `sun-visibility.besl`.
 //
 // Runs after `sun-visibility.besl` so every pixel already in shadow-map umbra (suns <= 0) skips the ray march, the
-// surface-gradient reconstruction, and the bisection. Lit and penumbra pixels march up to 6 steps and 1 bisection,
+// surface-gradient reconstruction, and the bisection. Lit and penumbra pixels march up to 4 steps and 1 bisection,
 // reusing the 12x12 workgroup depth tile for nearby taps, rejecting in-front steps without a division, and keeping
 // `behind_penetration` so the bisection needs no fetch afterward. Nothing filters the trace across pixels: the march
 // offset changes every frame, and temporal antialiasing averages it.
@@ -23,7 +23,7 @@ ContactShadowRay: struct {
 }
 
 // The most samples one ray takes. A ray shorter than this many pixels takes one sample per pixel it crosses.
-CONTACT_SHADOW_MAX_STEP_COUNT: const f32 = 6.0;
+CONTACT_SHADOW_MAX_STEP_COUNT: const f32 = 4.0;
 // Screen-space reach in pixels. It bounds the march cost for pixels close to the camera.
 CONTACT_SHADOW_MAX_SCREEN_DISTANCE: const f32 = 64.0;
 // A ray is blocked only while it is less than this far behind the depth buffer.
@@ -331,9 +331,9 @@ halo_tile_index: fn (halo: u32) -> u32 {
 	return (2 + right / 2) * CONTACT_SHADOW_TILE_WIDTH + 10 + (right & 1);
 }
 
-// Beyond 20 m, a 0.1 m contact-shadow ray spans less than ~2 pixels at 4K, so skipping the march avoids halo loads
+// Beyond 16 m, a 0.1 m contact-shadow ray spans only ~2 pixels at 4K, so skipping the march avoids halo loads
 // and ray steps on distant surfaces while preserving their shadow-map visibility.
-CONTACT_SHADOW_MIN_INVERSE_DEPTH: const f32 = 0.05;
+CONTACT_SHADOW_MIN_INVERSE_DEPTH: const f32 = 0.0625;
 
 main: fn (input: StageInput, contact_shadows: ContactShadows) -> void {
 	let pixel: vec2u = input.thread_id;

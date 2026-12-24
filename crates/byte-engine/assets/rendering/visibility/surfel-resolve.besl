@@ -46,7 +46,7 @@ SURFEL_PARENT_FACING: const f32 = 0.9;
 // each tile gathers once every SURFEL_RESOLVE_INTERVAL frames, in turn with its neighbors, and otherwise keeps its
 // pixels' history. A subgroup with a pixel whose history holds less than
 // SURFEL_RESOLVE_WEAK_HISTORY gathers every frame, so newly seen surfaces take their light at once.
-SURFEL_RESOLVE_INTERVAL: const u32 = 2;
+SURFEL_RESOLVE_INTERVAL: const u32 = 4;
 SURFEL_RESOLVE_WEAK_HISTORY: const f32 = 4.0;
 
 // Returns `axis_tangent` with neighbor depths read from the workgroup's tile. `stride` steps one texel along `axis`

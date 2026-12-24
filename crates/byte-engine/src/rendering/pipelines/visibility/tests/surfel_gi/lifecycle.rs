@@ -128,7 +128,7 @@ pub(super) fn surfel_resolve_kills_the_heaviest_surfel_of_an_overcrowded_pixel()
 }
 
 #[test]
-pub(super) fn surfel_resolve_gathers_every_other_frame_unless_the_history_is_weak() {
+pub(super) fn surfel_resolve_gathers_every_fourth_frame_unless_the_history_is_weak() {
 	let passes = SurfelPasses::new();
 	let mut set = SurfelSet::new(&passes);
 	let mut sink = WallSink::new();
@@ -141,7 +141,7 @@ pub(super) fn surfel_resolve_gathers_every_other_frame_unless_the_history_is_wea
 
 	for (frame, conf, expected_light, expected_conf) in [
 		(1, 16.0, history, 16.0),
-		(2, 16.0, std::array::from_fn(|c| (history[c] * 16.0 + lit[c]) / 17.0), 17.0),
+		(4, 16.0, std::array::from_fn(|c| (history[c] * 16.0 + lit[c]) / 17.0), 17.0),
 		(1, 2.0, std::array::from_fn(|c| (history[c] * 2.0 + lit[c]) / 3.0), 3.0),
 	] {
 		set.parameters.write("frame_index", Value::U32(frame)).expect("frame_index");

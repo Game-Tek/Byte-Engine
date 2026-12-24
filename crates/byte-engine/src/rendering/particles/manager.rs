@@ -516,6 +516,10 @@ impl PipelineManager for ParticleManager {
 		self.adopt_messages(transforms);
 	}
 
+	fn has_in_place_motion(&self) -> bool {
+		!self.emitters.is_empty()
+	}
+
 	/// Advances the simulation clock, then records every system's simulation once and its draw for every sink.
 	fn prepare<'a>(
 		&'a mut self,

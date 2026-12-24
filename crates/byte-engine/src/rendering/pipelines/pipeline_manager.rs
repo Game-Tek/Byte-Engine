@@ -86,4 +86,10 @@ pub trait PipelineManager {
 
 	/// Creates the persistent pass state needed by one new render sink.
 	fn create_sink(&mut self, sink_id: usize, render_pass_builder: &mut RenderPassBuilder);
+
+	/// Reports whether the manager prepared any in-place motion this frame (such as skinning, vertex displacement, or
+	/// particles) that writes nonzero `Velocity` even while all entity transforms stay still.
+	fn has_in_place_motion(&self) -> bool {
+		false
+	}
 }

@@ -171,6 +171,8 @@ pub struct MotionBlurPass {
 	debug_views: DebugViews,
 	/// Counts the frames drawn, which cycles the sample jitter so it does not sit still on a still image.
 	frame: u32,
+	/// Previous frame's camera view, so static frames with zero transform/deformation motion bypass the pass zero-copy.
+	previous_view: Option<crate::rendering::View>,
 }
 
 impl Entity for MotionBlurPass {}
@@ -266,6 +268,7 @@ impl MotionBlurPass {
 			counters,
 			debug_views,
 			frame: 0,
+			previous_view: None,
 		}
 	}
 }
@@ -295,8 +298,10 @@ impl RenderPass<MotionBlur> for MotionBlurPass {
 		self.frame = self.frame.wrapping_add(1);
 		let fraction = shutter_fraction(settings.shutter, sink.frame_interval());
 		let shown = self.debug_views.shown(sink, 0..MOTION_BLUR_DEBUG_VIEWS.len());
-		// A closed shutter blurs nothing, so `main` passes through unless a debug view needs the stages.
-		if fraction <= 0.0 && shown.views == 0 {
+		let static_frame = !sink.has_scene_motion() && self.previous_view == Some(sink.view());
+		self.previous_view = Some(sink.view());
+		// A closed shutter or a static frame blurs nothing, so `main` passes through zero-copy unless a debug view runs.
+		if (fraction <= 0.0 || static_frame) && shown.views == 0 {
 			return None;
 		}
 		let extent = sink.extent();

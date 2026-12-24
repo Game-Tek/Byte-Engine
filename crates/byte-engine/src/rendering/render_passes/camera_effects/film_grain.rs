@@ -1,17 +1,19 @@
 //! Film grain that imitates scanned 35 mm, 16 mm, and 8 mm stock, applied to the display-encoded picture.
 //!
 //! The grain model follows cinegrain2 by mr-berndt, as published under the MIT license up to commit `fd9e8f3`; see
-//! `THIRD_PARTY_NOTICES.md`. White noise is shaped like the scans' grain, a narrow Gaussian blur minus a wide one, and
-//! changes the picture's density multiplicatively, with a five-zone equalizer over luma. Install it with
+//! `THIRD_PARTY_NOTICES.md`. White noise is shaped like the scans' grain, a narrow Gaussian blur minus a wide one,
+//! pre-baked once on the CPU into a tileable 256×256 `R16F` texture, and changes the picture's density
+//! multiplicatively with a five-zone equalizer over luma. Install it with
 //! `crate::application::graphics::GraphicsApplication::setup_film_grain_render_pass`.
 
-use ghi::submission::frame::Frame as _;
+use ghi::{context::ContextCreate as _, submission::frame::Frame as _};
 
 use crate::{
 	core::Entity,
 	rendering::{
 		Sink,
 		render_pass::{RenderFeature, RenderPassBuilder, simple_tile},
+		shaders::lookup_textures::create_lookup_texture,
 	},
 };
 
@@ -46,16 +48,17 @@ impl Default for FilmGrainPassSettings {
 struct FilmGrainShaderData {
 	zone_weights: [f32; 4],
 	white_weight: f32,
-	narrow_falloff: f32,
-	narrow_radius: u32,
-	wide_falloff: f32,
-	wide_radius: u32,
-	narrow_scale: f32,
-	wide_scale: f32,
 	amplitude: f32,
-	seed: u32,
+	uv_scale: f32,
+	symmetry: u32,
+	offset: [f32; 2],
+	_padding: [f32; 2],
 }
 
+/// Side length of the periodic two-band film grain texture in texels (power of two; 256×256 `R16F` = 128 KiB).
+const GRAIN_TILE_SIDE: usize = 256;
+/// Quarter-resolution cell grid side for the periodic wide blur (`GRAIN_TILE_SIDE / 4`).
+const WIDE_CELL_SIDE: usize = GRAIN_TILE_SIDE / 4;
 /// The picture height, in pixels, at which `size` is measured and the scans were taken.
 const REFERENCE_HEIGHT: f32 = 2160.0;
 /// How many times wider the wide blur is than the narrow one, fitted to the scans' power spectra.
@@ -66,53 +69,179 @@ const WIDE_SHARE: f32 = 0.95;
 const WIDE_FLOOR: f32 = 3.92;
 /// Below this standard deviation, in quarter-resolution cells, the wide blur changes nothing visible and is skipped.
 const MIN_WIDE_SIGMA: f32 = 0.3;
-const MAX_NARROW_RADIUS: u32 = 8;
-const MAX_WIDE_RADIUS: u32 = 16;
+const MAX_NARROW_RADIUS: usize = 8;
+const MAX_WIDE_RADIUS: usize = 16;
 /// The smallest narrow standard deviation, in pixels, so the weights stay finite.
 const MIN_NARROW_SIGMA: f32 = 0.05;
 /// The density exponent per unit-variance grain at level 1 on a 50 % grey card: cinegrain2's grain scale of 0.405
 /// times its level reference of 0.210.
 const LEVEL_SCALE: f32 = 0.405 * 0.210;
 
-/// Builds the grain constants for a sink `height` pixels tall, for the frame numbered `frame`.
-///
-/// Everything that is the same for every pixel is computed here: the blur kernels, the scales that bring the
-/// difference of blurs to unit variance, and the equalizer weights divided by the weight at mid grey, so `level` keeps
-/// its meaning whatever the zones do.
-fn film_grain_shader_data(settings: &FilmGrainPassSettings, height: u32, frame: u32) -> FilmGrainShaderData {
-	let narrow_sigma = (settings.size * height as f32 / REFERENCE_HEIGHT).max(MIN_NARROW_SIGMA);
-	let narrow_radius = ((2.5 * narrow_sigma).ceil() as u32).min(MAX_NARROW_RADIUS);
+/// PCG output permutation hash for deterministic grain generation and per-frame UV offsets.
+fn grain_hash(value: u32) -> u32 {
+	let state = value.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+	let word = ((state >> ((state >> 28).wrapping_add(4))) ^ state).wrapping_mul(277_803_737);
+	(word >> 22) ^ word
+}
 
-	// The wide blur runs on quarter-resolution cells, which already hold WIDE_FLOOR of its variance.
+/// Returns one zero-mean, ~1/3-variance draw from four centered 8-bit uniform values.
+fn grain_draw(x: usize, y: usize, seed: u32) -> f32 {
+	let h = grain_hash((x as u32) ^ grain_hash((y as u32) ^ seed));
+	let sum = (h & 255) + ((h >> 8) & 255) + ((h >> 16) & 255) + (h >> 24);
+	(sum as f32 + 2.0) * 0.003_906_25 - 2.0
+}
+
+/// Computes symmetric 1-D Gaussian weights `[w(0), w(1), ..., w(radius)]` normalized to sum to 1.
+fn gaussian_kernel(sigma: f32, radius: usize) -> Vec<f32> {
+	let mut weights = Vec::with_capacity(radius + 1);
+	let mut total = 1.0f32;
+	weights.push(1.0);
+	for d in 1..=radius {
+		let w = (-0.5 * (d * d) as f32 / (sigma * sigma)).exp();
+		weights.push(w);
+		total += 2.0 * w;
+	}
+	for w in &mut weights {
+		*w /= total;
+	}
+	weights
+}
+
+/// Runs a periodic separable 2-D Gaussian blur over a `side × side` power-of-two field.
+fn periodic_separable_blur(input: &[f32], side: usize, kernel: &[f32]) -> Vec<f32> {
+	let mask = side - 1;
+	let radius = kernel.len() - 1;
+	let mut rows = vec![0.0f32; side * side];
+	for y in 0..side {
+		let base = y * side;
+		for x in 0..side {
+			let mut sum = input[base + x] * kernel[0];
+			for (d, &w) in kernel.iter().enumerate().skip(1) {
+				sum += (input[base + ((x.wrapping_sub(d)) & mask)] + input[base + ((x + d) & mask)]) * w;
+			}
+			rows[base + x] = sum;
+		}
+	}
+	if radius == 0 {
+		return rows;
+	}
+	let mut out = vec![0.0f32; side * side];
+	for y in 0..side {
+		for x in 0..side {
+			let mut sum = rows[y * side + x] * kernel[0];
+			for (d, &w) in kernel.iter().enumerate().skip(1) {
+				sum += (rows[((y.wrapping_sub(d)) & mask) * side + x] + rows[((y + d) & mask) * side + x]) * w;
+			}
+			out[y * side + x] = sum;
+		}
+	}
+	out
+}
+
+/// Pre-bakes a periodic `GRAIN_TILE_SIDE × GRAIN_TILE_SIDE` two-band scanned film-grain field at the 2160-pixel
+/// reference height, normalized to exact zero mean and unit variance.
+fn generate_grain_field(size: f32) -> Vec<f32> {
+	let narrow_sigma = size.max(MIN_NARROW_SIGMA);
+	let narrow_radius = ((2.5 * narrow_sigma).ceil() as usize).min(MAX_NARROW_RADIUS);
+
 	let wide_pixels = WIDE_SCALE * narrow_sigma;
 	let wide_sigma = (wide_pixels * wide_pixels - WIDE_FLOOR).max(0.0).sqrt() * 0.25;
 	let (wide_sigma, wide_radius) = if wide_sigma < MIN_WIDE_SIGMA {
 		(1.0, 0)
 	} else {
-		(wide_sigma, ((2.5 * wide_sigma).ceil() as u32).min(MAX_WIDE_RADIUS))
+		(wide_sigma, ((2.5 * wide_sigma).ceil() as usize).min(MAX_WIDE_RADIUS))
 	};
 
-	// The shader sums each blur's taps without dividing by the kernel's total weight, once along each axis, so the scales
-	// carry that division.
-	let (narrow_total, narrow_squares) = kernel_sums(narrow_sigma, narrow_radius);
-	let (wide_total, _) = kernel_sums(wide_sigma, wide_radius);
-	let normalization = unit_variance_scale(narrow_sigma, narrow_squares / (narrow_total * narrow_total));
+	let mut noise = vec![0.0f32; GRAIN_TILE_SIDE * GRAIN_TILE_SIDE];
+	for y in 0..GRAIN_TILE_SIDE {
+		for x in 0..GRAIN_TILE_SIDE {
+			noise[y * GRAIN_TILE_SIDE + x] = grain_draw(x, y, 0x51A7_E9C3);
+		}
+	}
+	// Downsample into 64×64 quarter-resolution cells for the periodic wide band.
+	let mut cells = vec![0.0f32; WIDE_CELL_SIDE * WIDE_CELL_SIDE];
+	for cy in 0..WIDE_CELL_SIDE {
+		for cx in 0..WIDE_CELL_SIDE {
+			let mut sum = 0.0f32;
+			for dy in 0..4 {
+				let row = (cy * 4 + dy) * GRAIN_TILE_SIDE + cx * 4;
+				sum += noise[row] + noise[row + 1] + noise[row + 2] + noise[row + 3];
+			}
+			cells[cy * WIDE_CELL_SIDE + cx] = sum * 0.0625;
+		}
+	}
 
+	let narrow = periodic_separable_blur(&noise, GRAIN_TILE_SIDE, &gaussian_kernel(narrow_sigma, narrow_radius));
+	let wide_cells = periodic_separable_blur(&cells, WIDE_CELL_SIDE, &gaussian_kernel(wide_sigma, wide_radius));
+
+	let wide_mask = WIDE_CELL_SIDE - 1;
+	let mut field = vec![0.0f32; GRAIN_TILE_SIDE * GRAIN_TILE_SIDE];
+	let mut sum = 0.0f64;
+	for y in 0..GRAIN_TILE_SIDE {
+		let wy = (y as f32 + 0.5) * 0.25 - 0.5;
+		let y0 = wy.floor() as isize;
+		let fy = wy - y0 as f32;
+		let cy0 = (y0 as usize) & wide_mask;
+		let cy1 = (y0 + 1) as usize & wide_mask;
+		for x in 0..GRAIN_TILE_SIDE {
+			let wx = (x as f32 + 0.5) * 0.25 - 0.5;
+			let x0 = wx.floor() as isize;
+			let fx = wx - x0 as f32;
+			let cx0 = (x0 as usize) & wide_mask;
+			let cx1 = (x0 + 1) as usize & wide_mask;
+			let top = wide_cells[cy0 * WIDE_CELL_SIDE + cx0] * (1.0 - fx) + wide_cells[cy0 * WIDE_CELL_SIDE + cx1] * fx;
+			let bot = wide_cells[cy1 * WIDE_CELL_SIDE + cx0] * (1.0 - fx) + wide_cells[cy1 * WIDE_CELL_SIDE + cx1] * fx;
+			let wide = top * (1.0 - fy) + bot * fy;
+			let value = narrow[y * GRAIN_TILE_SIDE + x] - WIDE_SHARE * wide;
+			field[y * GRAIN_TILE_SIDE + x] = value;
+			sum += f64::from(value);
+		}
+	}
+
+	let count = field.len() as f64;
+	let mean = sum / count;
+	let variance = field
+		.iter()
+		.map(|&v| {
+			let d = f64::from(v) - mean;
+			d * d
+		})
+		.sum::<f64>()
+		/ count;
+	let inv_std = variance.max(1e-12).sqrt().recip() as f32;
+	let mean = mean as f32;
+	for v in &mut field {
+		*v = (*v - mean) * inv_std;
+	}
+	field
+}
+
+/// Encodes a grain field into compact `R16F` bytes for [`create_lookup_texture`].
+fn encode_grain_r16f(field: &[f32]) -> Vec<u8> {
+	let mut bytes = Vec::with_capacity(field.len() * 2);
+	for &value in field {
+		bytes.extend_from_slice(&half::f16::from_f32(value).to_le_bytes());
+	}
+	bytes
+}
+
+/// Builds the grain constants for a sink `height` pixels tall, for the frame numbered `frame`.
+fn film_grain_shader_data(settings: &FilmGrainPassSettings, height: u32, frame: u32) -> FilmGrainShaderData {
 	let [black, shadow, mid, high, white] = settings.zone_gains.map(|gain| 1.0 + gain);
 	let mid_grey = zone_weight_at_mid_grey(mid, high).max(0.05);
+	let seed = frame.wrapping_mul(0x9E37_79B9);
+	let hash = grain_hash(seed);
+	let ox = (hash & (GRAIN_TILE_SIDE as u32 - 1)) as f32 / GRAIN_TILE_SIDE as f32;
+	let oy = ((hash >> 8) & (GRAIN_TILE_SIDE as u32 - 1)) as f32 / GRAIN_TILE_SIDE as f32;
 
 	FilmGrainShaderData {
 		zone_weights: [black / mid_grey, shadow / mid_grey, mid / mid_grey, high / mid_grey],
 		white_weight: white / mid_grey,
-		narrow_falloff: gaussian_weight(1, narrow_sigma),
-		narrow_radius,
-		wide_falloff: gaussian_weight(1, wide_sigma),
-		wide_radius,
-		narrow_scale: normalization / (narrow_total * narrow_total),
-		wide_scale: WIDE_SHARE * normalization / (wide_total * wide_total),
 		amplitude: settings.level.max(0.0) * LEVEL_SCALE * downscale_retention(settings.size, height),
-		// Golden-ratio steps spread consecutive frames over the whole seed range.
-		seed: frame.wrapping_mul(0x9E37_79B9),
+		uv_scale: (REFERENCE_HEIGHT / height.max(1) as f32) / GRAIN_TILE_SIDE as f32,
+		symmetry: (hash >> 16) & 7,
+		offset: [ox, oy],
+		_padding: [0.0; 2],
 	}
 }
 
@@ -123,43 +252,10 @@ fn zone_weight_at_mid_grey(mid: f32, high: f32) -> f32 {
 	(mid + (high - mid) * eased).max(0.0)
 }
 
-/// Returns the unnormalized Gaussian weight `distance` taps from the center, for standard deviation `sigma`.
-fn gaussian_weight(distance: u32, sigma: f32) -> f32 {
-	(-0.5 * (distance * distance) as f32 / (sigma * sigma)).exp()
-}
-
-/// Returns the sum of a blur's weights along one axis, and the sum of their squares, for a kernel cut off `radius`
-/// taps from its center.
-fn kernel_sums(sigma: f32, radius: u32) -> (f32, f32) {
-	(1..=radius).fold((1.0, 1.0), |(sum, squares), distance| {
-		let weight = gaussian_weight(distance, sigma);
-		(sum + 2.0 * weight, squares + 2.0 * weight * weight)
-	})
-}
-
-/// Returns the scale that brings the difference of blurs over noise of variance 1/3 to unit variance.
-///
-/// The narrow part's variance is exact: `narrow` is the variance factor of its normalized weights along one axis. The
-/// wide part and the cross term use continuous Gaussians, with the wide width including the variance the
-/// quarter-resolution grid adds.
-fn unit_variance_scale(narrow_sigma: f32, narrow: f32) -> f32 {
-	// The 2-D kernel is separable, so the 1-D variance factor squares.
-	let wide = (WIDE_SCALE * narrow_sigma).max(WIDE_FLOOR.sqrt());
-	let variance = narrow * narrow - 2.0 * WIDE_SHARE / (std::f32::consts::TAU * (narrow_sigma * narrow_sigma + wide * wide))
-		+ WIDE_SHARE * WIDE_SHARE / (2.0 * std::f32::consts::TAU * wide * wide);
-	(variance / 3.0).max(1e-8).sqrt().recip()
-}
-
 /// Returns the share of the 2160-pixel grain's standard deviation that a picture `height` pixels tall can show.
-///
-/// The grain imitated is the film's own as a 2160-pixel scan shows it. Shrinking that scan to fewer pixels averages
-/// fine grain away and keeps coarse grain, so this is the standard deviation of one downscaled sample of the
-/// 2160-pixel grain field, through a Hermite downscaling kernel widened by the scale factor, averaged over 8 sample
-/// phases. The field is separable, so the 1-D variance is the 2-D field's standard deviation factor. It is 1 at 2160
-/// pixels and taller.
 fn downscale_retention(size: f32, height: u32) -> f32 {
 	const MAX_TAPS: usize = 24;
-	const MAX_RADIUS: usize = MAX_NARROW_RADIUS as usize;
+	const MAX_RADIUS: usize = MAX_NARROW_RADIUS;
 
 	let factor = REFERENCE_HEIGHT / height.max(1) as f32;
 	if factor <= 1.0 {
@@ -169,7 +265,6 @@ fn downscale_retention(size: f32, height: u32) -> f32 {
 	let sigma = size.max(MIN_NARROW_SIGMA);
 	let radius = ((2.5 * sigma).ceil() as usize).min(MAX_RADIUS);
 
-	// The 2160-pixel kernel's autocorrelation, normalized so lag 0 is 1.
 	let weight = |distance: usize| (-0.5 * (distance * distance) as f32 / (sigma * sigma)).exp();
 	let mut correlation = [0.0f32; 2 * MAX_RADIUS + 1];
 	for (lag, value) in correlation.iter_mut().enumerate().take(2 * radius + 1) {
@@ -213,13 +308,12 @@ fn downscale_retention(size: f32, height: u32) -> f32 {
 ///
 /// It is the last image effect before overlays: install it with
 /// `crate::application::graphics::GraphicsApplication::setup_film_grain_render_pass` after tone mapping, color grading, and
-/// anti-aliasing, so none of them smooths the grain away, and before the UI, so the UI stays clean. Each frame draws
-/// new grain. One tile pass builds the whole grain in workgroup memory and applies it to `main`, so no grain image
-/// reaches memory. Splitting it into passes, compute or tile, costs several times the grain's own work. Toggle it at
-/// runtime with `render.pass.film-grain`.
+/// anti-aliasing, so none of them smooths the grain away, and before the UI, so the UI stays clean. Each frame shifts
+/// and rotates a pre-baked tileable 256×256 `R16F` two-band grain texture, avoiding per-tile workgroup memory and
+/// barriers in fused post-process passes. Toggle it at runtime with `render.pass.film-grain`.
 pub struct FilmGrainPass {
 	settings: FilmGrainPassSettings,
-	resources: [simple_tile::Resource; 1],
+	resources: [simple_tile::Resource; 2],
 	parameters: ghi::BufferHandle<FilmGrainShaderData>,
 	frame: u32,
 	/// Cached height-dependent grain constants, recomputed only when the sink height changes.
@@ -252,12 +346,32 @@ impl FilmGrainPass {
 	/// The step's own pipeline, which fusions name it by.
 	pub const PIPELINE: &'static str = "byte_engine/rendering/film_grain/apply.pipeline";
 
-	/// Creates the grain step with `settings`.
+	/// Creates the grain step with `settings` and uploads its tileable 256×256 `R16F` two-band grain texture.
 	pub fn new(render_pass_builder: &mut RenderPassBuilder, settings: FilmGrainPassSettings) -> Self {
 		let parameters = render_pass_builder.create_parameters("Film Grain Parameters");
+		let field = generate_grain_field(settings.size);
+		let bytes = encode_grain_r16f(&field);
+		let (context, pending) = render_pass_builder.context_and_pending();
+		let texture = create_lookup_texture(
+			context,
+			pending,
+			ghi::resources::image::Builder::new(ghi::Formats::R16F, ghi::Uses::Image)
+				.name("Film Grain Tile")
+				.extent(utils::Extent::rectangle(GRAIN_TILE_SIDE as u32, GRAIN_TILE_SIDE as u32)),
+			&bytes,
+		);
+		let sampler = context.build_sampler(
+			ghi::resources::sampler::Builder::new()
+				.filtering_mode(ghi::FilteringModes::Linear)
+				.mip_map_mode(ghi::FilteringModes::Closest)
+				.addressing_mode(ghi::SamplerAddressingModes::Repeat),
+		);
 		Self {
 			settings,
-			resources: [simple_tile::Resource::buffer("grain_parameters", parameters)],
+			resources: [
+				simple_tile::Resource::buffer("grain_parameters", parameters),
+				simple_tile::Resource::combined_image_sampler("grain_texture", texture, sampler, ghi::Layouts::Read),
+			],
 			parameters,
 			frame: 0,
 			cached: None,
@@ -288,8 +402,12 @@ impl crate::rendering::render_pass::pixel_steps::PixelStep<FilmGrain> for FilmGr
 				data
 			}
 		};
-		// Golden-ratio steps spread consecutive frames over the whole seed range.
-		data.seed = self.frame.wrapping_mul(0x9E37_79B9);
+		let hash = grain_hash(self.frame.wrapping_mul(0x9E37_79B9));
+		data.offset = [
+			(hash & (GRAIN_TILE_SIDE as u32 - 1)) as f32 / GRAIN_TILE_SIDE as f32,
+			((hash >> 8) & (GRAIN_TILE_SIDE as u32 - 1)) as f32 / GRAIN_TILE_SIDE as f32,
+		];
+		data.symmetry = (hash >> 16) & 7;
 		*frame.map(self.parameters) = data;
 		true
 	}
@@ -307,8 +425,8 @@ mod tests {
 	/// The tile and lanes per side of the grain pass, as `apply.besl.bead` declares them.
 	const TILE: u32 = 16;
 
-	/// Runs the grain pixel step over a `size` by `size` scene with the constants `data`, as `FilmGrainPass` records it.
-	fn grain(size: u32, scene: &[[f32; 4]], data: &FilmGrainShaderData) -> Texture {
+	/// Runs the grain pixel step over a `size` by `size` scene with `settings` and `data`, as `FilmGrainPass` records it.
+	fn grain(size: u32, scene: &[[f32; 4]], settings: &FilmGrainPassSettings, data: &FilmGrainShaderData) -> Texture {
 		let builtins = besl::Builtins::new();
 		let linked = link_pixel_chain(&builtins, &["film_grain/apply.besl"]);
 		let program = compile(&linked);
@@ -316,20 +434,19 @@ mod tests {
 		for (name, value) in [
 			("zone_weights", Value::Vec4F(data.zone_weights)),
 			("white_weight", Value::F32(data.white_weight)),
-			("narrow_falloff", Value::F32(data.narrow_falloff)),
-			("narrow_radius", Value::U32(data.narrow_radius)),
-			("wide_falloff", Value::F32(data.wide_falloff)),
-			("wide_radius", Value::U32(data.wide_radius)),
-			("narrow_scale", Value::F32(data.narrow_scale)),
-			("wide_scale", Value::F32(data.wide_scale)),
 			("amplitude", Value::F32(data.amplitude)),
-			("seed", Value::U32(data.seed)),
+			("uv_scale", Value::F32(data.uv_scale)),
+			("symmetry", Value::U32(data.symmetry)),
+			("offset", Value::Vec2F(data.offset)),
 		] {
 			parameters.write(name, value).expect(
 				"Failed to initialize film grain parameters. The most likely cause is a changed production buffer layout.",
 			);
 		}
 
+		let field = generate_grain_field(settings.size);
+		let grain_texels: Vec<[f32; 4]> = field.into_iter().map(|v| [v, 0.0, 0.0, 1.0]).collect();
+		let mut grain_texture = Texture::from_texels(GRAIN_TILE_SIDE as u32, GRAIN_TILE_SIDE as u32, &grain_texels);
 		let mut scene = Texture::from_texels(size, size, scene);
 		let mut result = empty_image(size, size);
 		for position in tiles(TILE, [size, size]) {
@@ -337,6 +454,7 @@ mod tests {
 			descriptors.bind_texture("source", &mut scene);
 			descriptors.bind_output_image(0, &mut result);
 			descriptors.bind_buffer("grain_parameters", &mut parameters);
+			descriptors.bind_texture("grain_texture", &mut grain_texture);
 			program
 				.run_workgroup(
 					&mut descriptors,
@@ -344,7 +462,7 @@ mod tests {
 					&tile_lanes(position, TILE),
 				)
 				.expect(
-					"Failed to execute a film grain tile with the BESL VM. The most likely cause is invalid workgroup memory synchronization.",
+					"Failed to execute a film grain tile with the BESL VM. The most likely cause is invalid shader bindings.",
 				);
 		}
 		result
@@ -361,7 +479,7 @@ mod tests {
 			..Default::default()
 		};
 		let data = film_grain_shader_data(&settings, 2160, 7);
-		let result = grain(SIZE, &vec![[0.5, 0.5, 0.5, 1.0]; (SIZE * SIZE) as usize], &data);
+		let result = grain(SIZE, &vec![[0.5, 0.5, 0.5, 1.0]; (SIZE * SIZE) as usize], &settings, &data);
 
 		let grains: Vec<f32> = (0..SIZE * SIZE)
 			.map(|index| (rgba(&result, [index % SIZE, index / SIZE])[1] / 0.5).ln() / data.amplitude)
@@ -370,7 +488,7 @@ mod tests {
 		let deviation = (grains.iter().map(|grain| (grain - mean).powi(2)).sum::<f32>() / grains.len() as f32).sqrt();
 		assert!(
 			mean.abs() < 0.1 && (deviation - 1.0).abs() < 0.15,
-			"Grey-card grain has mean {mean} and standard deviation {deviation}, not 0 and 1. The most likely cause is a normalization that no longer matches the blurs. Compare `unit_variance_scale` with the shader's kernels."
+			"Grey-card grain has mean {mean} and standard deviation {deviation}, not 0 and 1. The most likely cause is a normalization that no longer matches the blurs."
 		);
 	}
 
@@ -378,7 +496,8 @@ mod tests {
 	#[test]
 	fn default_zones_leave_white_clean() {
 		const SIZE: u32 = 16;
-		let data = film_grain_shader_data(&FilmGrainPassSettings::default(), 2160, 3);
+		let settings = FilmGrainPassSettings::default();
+		let data = film_grain_shader_data(&settings, 2160, 3);
 		let scene: Vec<[f32; 4]> = (0..SIZE * SIZE)
 			.map(|index| {
 				if index % SIZE < SIZE / 2 {
@@ -388,7 +507,7 @@ mod tests {
 				}
 			})
 			.collect();
-		let result = grain(SIZE, &scene, &data);
+		let result = grain(SIZE, &scene, &settings, &data);
 
 		for y in 0..SIZE {
 			assert_eq!(rgba(&result, [1, y]), [1.0; 4], "White took grain in row {y}.");

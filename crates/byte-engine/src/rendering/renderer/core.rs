@@ -1061,6 +1061,7 @@ impl Renderer {
 								};
 								let scene = entry.target.scene();
 								let lighting = &self.scenes[scene.index()];
+								let non_camera_moved = transforms.changed().iter().any(|(handle, _)| *handle != *camera_handle);
 								let sink = Sink::new(view, extent, sink_id)
 									.with_camera(*camera_handle)
 									.with_history(history_continues)
@@ -1072,7 +1073,8 @@ impl Renderer {
 									.with_frame_interval(frame_interval)
 									.with_motion(self.motion)
 									.with_sun(lighting.sun_light.as_ref().map(|(handle, light)| Sun::new(light, &shown(*handle))))
-									.with_fog(lighting.fog);
+									.with_fog(lighting.fog)
+									.with_scene_motion(non_camera_moved || pose.is_some());
 								sinks.push(apply_pass_node_hints(
 									sink,
 									sink_id,
@@ -1190,6 +1192,11 @@ impl Renderer {
 							let shown = debug_view_registry.shown(scene_debug_views.get(pipeline_manager_id).copied().flatten());
 							for sink in &mut sinks[start..end] {
 								*sink = sink.with_debug_views(shown);
+							}
+							if pipeline_manager.has_in_place_motion() {
+								for sink in &mut sinks[start..end] {
+									*sink = sink.with_scene_motion(true);
+								}
 							}
 							let commands = pipeline_manager.prepare(
 								frame,

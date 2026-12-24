@@ -43,6 +43,12 @@ impl PipelineManager for VisibilityPipelineManager {
 		}
 	}
 
+	fn has_in_place_motion(&self) -> bool {
+		self.world.as_ref().is_some_and(|world| {
+			!world.scene.render_info.skinning_dispatches.is_empty() || world.scene.render_info.displacement_chunks != 0
+		})
+	}
+
 	fn prepare<'a>(
 		&'a mut self,
 		frame: &mut ghi::implementation::Frame,

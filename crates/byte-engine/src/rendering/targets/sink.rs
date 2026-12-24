@@ -140,6 +140,8 @@ pub struct Sink {
 	motion_blur: Option<MotionBlurReach>,
 	/// What the overlays over the sink's scene hide of it; see [`Self::with_coverage`].
 	coverage: ScreenCoverage,
+	/// Whether any entity transform, XR pose, or in-place deformation/particle simulation moved this frame.
+	scene_motion: bool,
 	index: usize,
 }
 
@@ -168,6 +170,7 @@ impl Sink {
 			lens_blur: None,
 			motion_blur: None,
 			coverage: ScreenCoverage::default(),
+			scene_motion: true,
 			index,
 		}
 	}
@@ -457,6 +460,17 @@ impl Sink {
 	/// Returns the scene the sink shows; see [`Self::with_scene`].
 	pub fn scene(&self) -> SceneId {
 		self.scene
+	}
+
+	/// Records whether the scene had any transform, pose, or in-place deformation motion this frame.
+	pub fn with_scene_motion(mut self, scene_motion: bool) -> Self {
+		self.scene_motion = scene_motion;
+		self
+	}
+
+	/// Reports whether the scene had any transform, pose, or in-place deformation motion this frame.
+	pub fn has_scene_motion(&self) -> bool {
+		self.scene_motion
 	}
 }
 

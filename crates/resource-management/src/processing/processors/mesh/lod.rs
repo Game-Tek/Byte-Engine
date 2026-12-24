@@ -407,8 +407,8 @@ fn point_triangle_distance_sq(point: [f32; 3], [a, b, c]: [[f32; 3]; 3]) -> f32 
 const LOD_TRIANGLE_RATIO: f32 = 0.5;
 /// Smallest share of the previous level's triangles a level must remove to be kept.
 pub(super) const LOD_MIN_REDUCTION: f32 = 0.25;
-/// Triangle count at or below which a level gets no coarser one, because it already fits in about two meshlets.
-const LOD_MIN_TRIANGLES: usize = 2 * MESHLET_MAX_TRIANGLES;
+/// Triangle count at or below which a level gets no coarser one (~half a meshlet, so distant foliage simplifies to 1 meshlet).
+const LOD_MIN_TRIANGLES: usize = MESHLET_MAX_TRIANGLES / 2;
 /// Weight of each normal component against position error, which is measured relative to the mesh extent.
 const LOD_NORMAL_WEIGHT: f32 = 0.5;
 

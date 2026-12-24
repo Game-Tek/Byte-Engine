@@ -5,7 +5,7 @@
 const LOD_SCREEN_ERROR: f32 = 1e-3;
 
 /// Error, in texels of a shadow view, a level may show at the default bias before a finer one is drawn.
-const LOD_SHADOW_TEXEL_ERROR: f32 = 1.0;
+const LOD_SHADOW_TEXEL_ERROR: f32 = 2.0;
 
 /// Record index and bounds for one primitive LOD; [`Self::level`] is mesh-relative until [`super::super::geometry::GeometryBuffers::append_mesh`] places it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -549,7 +549,7 @@ mod tests {
 		)
 	}
 
-	/// Verifies shadow texel error equals bias unless a sink or runtime setting forces a level.
+	/// Verifies shadow texel error scales by bias unless a sink or runtime setting forces a level.
 	#[test]
 	fn shadow_views_are_allowed_the_bias_unless_a_level_is_forced() {
 		let settings = LodSettings {
@@ -557,7 +557,7 @@ mod tests {
 			..LodSettings::default()
 		};
 
-		assert_eq!(settings.shadow_level_error(None), 2.5);
+		assert_eq!(settings.shadow_level_error(None), 2.5 * super::LOD_SHADOW_TEXEL_ERROR);
 		assert_eq!(settings.shadow_level_error(Some(1)), 0.0);
 		let forced = LodSettings {
 			force: Some(0),

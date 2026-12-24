@@ -771,6 +771,38 @@ pub(crate) mod tests {
 		Ok(processor.finish(&[test_material()], &[]))
 	}
 
+	#[test]
+	fn authored_takeover_caps_large_hausdorff_distance() {
+		let front = TestPrimitive {
+			positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+			indices: vec![0, 1, 2],
+			..TestPrimitive::triangle()
+		};
+		// A perpendicular card spanning the same volume has a large 3D Hausdorff distance (~0.5–1.0)
+		// even though its projected silhouette covers the same bounding sphere.
+		let card = TestPrimitive {
+			positions: vec![[0.5, 0.0, -0.5], [0.5, 0.0, 0.5], [0.5, 1.0, 0.5]],
+			indices: vec![0, 1, 2],
+			..TestPrimitive::triangle()
+		};
+		let mut processor = MeshProcessorSession::new(pos_layout(), None, Vec::new(), MeshSettings::default());
+		processor.push_primitive(&front).unwrap();
+		processor.push_primitive(&card).unwrap();
+		processor.replace_primitives(0..1, 1..2);
+		let mesh = processor.finish(&[test_material()], &[]);
+
+		let replaced_at = mesh.mesh.primitives[0]
+			.replaced_at
+			.expect("replaced primitive should record a takeover threshold");
+		let takeover_error = mesh.mesh.primitives[1].lods[0].error;
+		assert_eq!(replaced_at, takeover_error);
+		let radius = mesh.mesh.primitives[0].bounding_sphere[3];
+		assert!(
+			replaced_at < radius * 0.1,
+			"expected billboard takeover error ({replaced_at}) to be capped far below raw 3D Hausdorff distance for radius {radius}"
+		);
+	}
+
 	fn process_skinned(primitive: TestPrimitive) -> Result<ProcessedMesh, MeshProcessingError> {
 		process(
 			skinned_layout(),

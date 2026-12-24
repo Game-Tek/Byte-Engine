@@ -525,8 +525,14 @@ impl MeshProcessorSession {
 		self.primitives.len()
 	}
 
-	/// Makes `by` replace `replaced` past their measured full-detail error, unifying their bounding sphere so they switch together.
+	/// Makes `by` replace `replaced` past their measured full-detail error (capped by projected angular takeover size so
+	/// crossed-card billboards activate at mid-range instead of hundreds of meters away), unifying their bounding sphere
+	/// so they switch together.
 	pub fn replace_primitives(&mut self, replaced: std::ops::Range<usize>, by: std::ops::Range<usize>) {
+		/// Projected viewport-height fraction at which authored takeover primitives (such as foliage billboards) replace
+		/// 3D geometry when raw 3D Hausdorff distance would otherwise push the transition hundreds of meters away.
+		const AUTHORED_TAKEOVER_SWITCH_SIZE: f32 = 0.03;
+
 		let surface = |primitives: std::ops::Range<usize>, positions: &mut Vec<[f32; 3]>| {
 			let mut indices = Vec::new();
 			for primitive in &self.primitives[primitives] {
@@ -534,20 +540,24 @@ impl MeshProcessorSession {
 			}
 			indices
 		};
+		let involved = || replaced.clone().chain(by.clone());
+		let sphere = enclosing_sphere(involved().map(|index| &self.primitives[index]));
 		// Both surfaces index one list of positions, which is what the level measure takes.
 		let mut positions = Vec::new();
 		let replaced_indices = surface(replaced.clone(), &mut positions);
 		let by_indices = surface(by.clone(), &mut positions);
+		// Crossed-card billboards have a large 3D Hausdorff distance from a 3D foliage volume even when their projected
+		// silhouette matches, so cap the takeover error at the projected angular switch size.
+		let takeover_cap = super::super::impostor::takeover_error(sphere[3], AUTHORED_TAKEOVER_SWITCH_SIZE);
+		let geometric_error = level_distance(&positions, &replaced_indices, &by_indices).min(takeover_cap);
 		// The takeover can't come before the last level it replaces, and an error of zero would hide neither side.
 		let error = self.primitives[replaced.clone()]
 			.iter()
 			.filter_map(|primitive| primitive.lods.last())
 			.map(|lod| lod.error)
-			.fold(level_distance(&positions, &replaced_indices, &by_indices), f32::max)
+			.fold(geometric_error, f32::max)
 			.max(f32::MIN_POSITIVE);
 
-		let involved = || replaced.clone().chain(by.clone());
-		let sphere = enclosing_sphere(involved().map(|index| &self.primitives[index]));
 		for index in involved() {
 			self.primitives[index].bounding_sphere = sphere;
 		}

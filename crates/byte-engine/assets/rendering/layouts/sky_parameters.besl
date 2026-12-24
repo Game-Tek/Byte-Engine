@@ -38,4 +38,7 @@ SkyParameters: struct {
 	haze: vec4f,
 	sun_illuminance: vec4f,
 	sun_disk_radiance: vec4f,
+	// The size, in pixels, of the image the sky is drawn over.
+	extent: vec2f,
+	_padding: vec2f,
 }

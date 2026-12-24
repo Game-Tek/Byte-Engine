@@ -348,6 +348,33 @@ pub(super) fn pixel_mapping_zeroes_uncovered_pixels_only() {
 	}
 }
 
+/// The deferred draws skip the background, so its own draw must leave no light of an older frame there.
+#[test]
+pub(super) fn the_deferred_background_draw_zeroes_the_pixels_it_shades() {
+	const IMAGES: [&str; 4] = [DIFFUSE_RADIANCE_HISTORY, SUBSURFACE_ALBEDO, "velocity_map", "reactive_map"];
+	let program = baked_asset(
+		&crate::rendering::shaders::shader_vm_test::asset_source("visibility/deferred-background.besl"),
+		super::super::VisibilityFeatures {
+			material_evaluation: super::super::MaterialEvaluationMode::Deferred,
+			subsurface: true,
+			..Default::default()
+		},
+	);
+	let mut images: [Texture; IMAGES.len()] = std::array::from_fn(|_| Texture::from_texels(2, 2, &[STALE_LIGHT; 4]));
+	let mut motion_parameters = still_motion_parameters(&program, 2);
+	let mut descriptors = program.bindings();
+	for (name, image) in IMAGES.into_iter().zip(&mut images) {
+		descriptors.bind_image(name, image);
+	}
+	descriptors.bind_buffer("motion_parameters", &mut motion_parameters);
+	run_at(&program, &mut descriptors, [1, 0]);
+	drop(descriptors);
+	for (name, image) in IMAGES.into_iter().zip(&images) {
+		assert_rgba_close(rgba(image, [1, 0]), [0.0; 4], 1e-4);
+		assert_eq!(rgba(image, [0, 0]), STALE_LIGHT, "{name}");
+	}
+}
+
 #[test]
 pub(super) fn prepasses_keep_every_slot_of_a_quad_of_256_slots() {
 	let (count_prog, map_prog) = (prepass("material-count.besl"), prepass("pixel-mapping.besl"));

@@ -503,6 +503,8 @@ pub(crate) struct RasterState {
 	pub(crate) cull_mode: crate::resources::pipelines::raster::CullMode,
 	pub(crate) fill_mode: crate::resources::pipelines::raster::FillMode,
 	pub(crate) depth_write: bool,
+	/// Whether screen draws use the pipeline.
+	pub(crate) screen: bool,
 	/// Present only for mesh pipelines with an object stage.
 	pub(crate) object_threadgroup_size: Option<Extent>,
 	/// Present only for mesh pipelines.
@@ -742,7 +744,7 @@ impl crate::device::Device for Factory {
 					mesh_function = function;
 					mesh_threadgroup_size = shader.threadgroup_size;
 				}
-				crate::ShaderTypes::Fragment => fragment_function = function,
+				crate::ShaderTypes::Fragment | crate::ShaderTypes::Screen => fragment_function = function,
 				_ => {}
 			}
 		}
@@ -810,11 +812,20 @@ impl crate::device::Device for Factory {
 				cull_mode: builder.cull_mode,
 				fill_mode: builder.fill_mode,
 				depth_write: builder.depth_write,
+				screen: builder.is_screen(),
 				object_threadgroup_size,
 				mesh_threadgroup_size,
 			}),
 			layout: build_pipeline_layout(&self.shaders, builder.shaders, builder.push_constant_ranges),
 		}
+	}
+
+	fn create_screen_pipeline(&mut self, builder: crate::resources::pipelines::screen::Builder) -> Self::RasterPipeline {
+		let vertex = self
+			.screen_vertex
+			.unwrap_or_else(|| crate::resources::pipelines::screen::create_vertex_shader(self));
+		self.screen_vertex = Some(vertex);
+		self.create_raster_pipeline(builder.raster(&builder.stages(&vertex)))
 	}
 
 	/// Compiles a compute pipeline from one of this factory's compute shaders.

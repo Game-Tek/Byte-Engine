@@ -447,7 +447,15 @@ impl crate::context::ContextCreate for Context {
 		builder: crate::resources::pipelines::raster::Builder,
 	) -> graphics_hardware_interface::PipelineHandle {
 		let pipeline = build_raster_pipeline(&self.factory, builder);
-		self.add_pipeline(pipeline.pipeline, pipeline.layout)
+		self.add_raster_pipeline(pipeline)
+	}
+
+	fn create_screen_pipeline(
+		&mut self,
+		builder: crate::resources::pipelines::screen::Builder,
+	) -> graphics_hardware_interface::PipelineHandle {
+		let pipeline = crate::device::Device::create_screen_pipeline(&mut self.factory, builder);
+		self.add_raster_pipeline(pipeline)
 	}
 
 	fn create_compute_pipeline(

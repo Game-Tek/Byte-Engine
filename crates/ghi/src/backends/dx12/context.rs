@@ -46,6 +46,8 @@ pub struct Device {
 	indirect_draw_signature: Option<ID3D12CommandSignature>,
 	indirect_mesh_dispatch_signature: Option<ID3D12CommandSignature>,
 	shaders: Vec<Shader>,
+	/// The vertex shader of every screen pipeline, created with the first one.
+	pub(crate) screen_vertex: Option<crate::ShaderHandle>,
 	pub(crate) swapchains: crate::resources::swapchain::Swapchains<Swapchain>,
 	synchronizers: Vec<Synchronizer>,
 	synchronizer_masters: Vec<SynchronizerHandle>,
@@ -735,6 +737,8 @@ pub(crate) struct Pipeline {
 	pub(crate) kind: PipelineKind,
 	native: NativePipeline,
 	has_mesh_shader: bool,
+	/// Whether screen draws use the pipeline.
+	pub(crate) screen: bool,
 	/// Per-slot vertex strides patched onto bound vertex buffer views (D3D12 stores strides on views, not PSOs).
 	vertex_strides: SmallVec<[u32; 4]>,
 }
@@ -753,6 +757,8 @@ pub(crate) struct CompiledPipeline {
 	kind: PipelineKind,
 	native: NativePipeline,
 	has_mesh_shader: bool,
+	/// Whether screen draws use the pipeline.
+	pub(crate) screen: bool,
 	vertex_strides: SmallVec<[u32; 4]>,
 }
 
@@ -1035,6 +1041,10 @@ impl crate::device::Device for Device {
 		crate::backends::dx12::factory::RasterPipeline(self.compile_raster_pipeline(builder))
 	}
 
+	fn create_screen_pipeline(&mut self, builder: crate::resources::pipelines::screen::Builder) -> Self::RasterPipeline {
+		crate::backends::dx12::factory::RasterPipeline(self.compile_screen_pipeline(builder))
+	}
+
 	fn create_compute_pipeline(&mut self, builder: crate::resources::pipelines::compute::Builder) -> Self::ComputePipeline {
 		crate::backends::dx12::factory::ComputePipeline(self.compile_compute_pipeline(builder))
 	}
@@ -1077,6 +1087,10 @@ impl crate::context::ContextCreate for Device {
 	}
 	fn create_raster_pipeline(&mut self, builder: pipelines::raster::Builder) -> PipelineHandle {
 		let pipeline = self.compile_raster_pipeline(builder);
+		self.intern_pipeline(pipeline)
+	}
+	fn create_screen_pipeline(&mut self, builder: pipelines::screen::Builder) -> PipelineHandle {
+		let pipeline = self.compile_screen_pipeline(builder);
 		self.intern_pipeline(pipeline)
 	}
 	fn create_compute_pipeline(&mut self, builder: pipelines::compute::Builder) -> PipelineHandle {

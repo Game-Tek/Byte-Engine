@@ -30,8 +30,8 @@ pub(crate) const MATERIAL_PREPASS_PIPELINES: [&str; 3] = ["material-count", "mat
 /// The pass that lists each light cluster's decals, named as `Pipelines::request` takes it.
 pub(crate) const DECAL_PIPELINES: [&str; 1] = ["decal-clusters"];
 
-/// [`MaterialEvaluationMode::Deferred`] pipelines (`deferred-vertex` stays baked for shared passes, and
-/// `deferred-background` because every mode reads the visibility buffer set's layout from it).
+/// [`MaterialEvaluationMode::Deferred`] pipelines (`deferred-background` stays baked, because every mode reads the
+/// visibility buffer set's layout from it).
 pub(crate) const DEFERRED_PIPELINES: [&str; 3] = ["deferred-surface", "deferred-lighting", "deferred-lighting-local"];
 
 /// Probe GI compute pipelines in recording order (ray shade comes from [`super::super::ray_tracing::HitShading`]).

@@ -555,7 +555,7 @@ a variable.
 
 ### Bail out of a fragment
 
-A fragment shader can end without producing its outputs, so the pixel keeps
+A fragment or screen shader can end without producing its outputs, so the pixel keeps
 what its attachments held. Write `| ()` after `main`'s return type and bail out
 with `return ();`:
 
@@ -614,7 +614,7 @@ These rules apply:
   and only on a call to such a function. Its value has the callee's return
   type without `| ()`, so `opacity_or_bail(...)?` is an `f32`. A call to a
   function that can bail out needs `?`, so a bail-out is never ignored.
-- Only a fragment shader's `main` returns `| ()`. Any other stage's `main`
+- Only a fragment or screen shader's `main` returns `| ()`. Any other stage's `main`
   that does is an error, so no other stage can reach a bail-out.
 - Writes a fragment made to buffers or images before it bailed out are kept.
 

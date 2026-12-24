@@ -1,1 +1,1 @@
-{"name":"Sky Composite","kind":{"type":"compute","shader":"byte_engine/rendering/sky.besl"}}
+{"name":"Sky Composite","kind":{"type":"screen","shader":"byte_engine/rendering/sky.besl","attachments":[{"format":"rg11b10_float"},{"format":"depth32","writes":false}],"depth_compare":"equal"}}

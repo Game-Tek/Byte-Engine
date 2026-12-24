@@ -30,6 +30,9 @@ pub enum Stages {
 		/// Runs depth/stencil tests before the shader so storage writes only hit visible fragments (forbids `depth` output).
 		early_fragment_tests: bool,
 	},
+	/// Per-pixel stage without geometry: runs once for each pixel a screen draw covers, after the depth test unless it returns
+	/// `depth`. `PlatformShaderLanguage::lower_stage` turns it into the fragment stage backends generate.
+	Screen,
 	/// Per-tile screen stage (`tile`×`tile` pixels, `local_size` threads): Metal tile function (no UAV needed) or compute elsewhere.
 	Tile {
 		tile: u32,
@@ -49,7 +52,7 @@ impl Stages {
 			| Stages::Task { local_size, .. }
 			| Stages::Mesh { local_size, .. }
 			| Stages::Tile { local_size, .. } => Some(local_size),
-			Stages::Vertex | Stages::Fragment { .. } | Stages::RayGeneration | Stages::ClosestHit => None,
+			Stages::Vertex | Stages::Fragment { .. } | Stages::Screen | Stages::RayGeneration | Stages::ClosestHit => None,
 		}
 	}
 
@@ -483,6 +486,12 @@ impl Settings {
 		Self::from_stage(Stages::Fragment {
 			early_fragment_tests: true,
 		})
+	}
+
+	/// Settings for a screen shader, which a screen pipeline runs once per pixel. It tests depth before it runs unless it
+	/// returns `depth`.
+	pub fn screen() -> Settings {
+		Self::from_stage(Stages::Screen)
 	}
 
 	pub fn vertex() -> Settings {

@@ -23,7 +23,7 @@ The phase draws that layer forward in every material evaluation mode, in one
 render pass that `TransparentPass` in `render_pass/transparent.rs` records:
 
 1. **Depth copy.** `depth-copy.besl` fills `Transparent Depth` with `Depth`
-   over one fullscreen triangle.
+   with one [screen draw](/docs/use/ghi/screen-passes).
 2. **Depth prepass.** The blended meshlets draw with the visibility mesh and
    fragment stages into `Transparent Depth`, testing `GreaterEqual` under
    reversed depth and writing it. Each pixel ends with the depth of its
@@ -84,8 +84,8 @@ opaque, and blended surfaces test against it without writing it. Passes after
 the transparent phase, such as height fog, depth of field, SMAA, and the
 particles, see the opaque surface behind a blended one.
 
-The copy writes depth from the fragment, so that one triangle runs without
-early depth testing. The prepass and the forward draws keep early depth
+The copy returns the depth it writes, so that one draw runs without early depth
+testing. The prepass and the forward draws keep early depth
 testing and Apple's hidden surface removal, because their fragment shaders
 neither discard by depth nor write it.
 

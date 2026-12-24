@@ -386,6 +386,14 @@ impl crate::context::ContextCreate for Context {
 		self.intern_pipeline(pipeline)
 	}
 
+	fn create_screen_pipeline(
+		&mut self,
+		builder: crate::resources::pipelines::screen::Builder,
+	) -> graphics_hardware_interface::PipelineHandle {
+		let pipeline = self.factory.create_screen_pipeline(builder);
+		self.intern_pipeline(pipeline)
+	}
+
 	fn create_compute_pipeline(
 		&mut self,
 		builder: crate::resources::pipelines::compute::Builder,

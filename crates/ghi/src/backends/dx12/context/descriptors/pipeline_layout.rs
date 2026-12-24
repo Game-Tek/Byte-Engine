@@ -12,7 +12,7 @@ impl Device {
 	fn stage_visibility(stage: ShaderTypes) -> D3D12_SHADER_VISIBILITY {
 		match stage {
 			ShaderTypes::Vertex => D3D12_SHADER_VISIBILITY_VERTEX,
-			ShaderTypes::Fragment => D3D12_SHADER_VISIBILITY_PIXEL,
+			ShaderTypes::Fragment | ShaderTypes::Screen => D3D12_SHADER_VISIBILITY_PIXEL,
 			ShaderTypes::Task => D3D12_SHADER_VISIBILITY_AMPLIFICATION,
 			ShaderTypes::Mesh => D3D12_SHADER_VISIBILITY_MESH,
 			// Every shader of a DXR pipeline reads the one global root signature.

@@ -880,17 +880,19 @@ free text and its `type` selects the fields:
 | `type` | Fields | Defaults |
 | --- | --- | --- |
 | `compute` | `shader`, the shader's asset ID; `push_constants`, a list of ranges with `offset` and `size`. | No push constants. |
-| `raster` | `shaders`, a list of shader IDs; `push_constants`; `vertex_elements`, each with `name`, `format`, and `binding`; `attachments`, each with `format`, an optional `layer`, `blend`, and `writes`; `face_winding`; `cull_mode`; `fill_mode`; `depth_write`. | `clockwise`, `back`, `solid`, depth writes on, and each attachment written. |
+| `raster` | `shaders`, a list of shader IDs; `push_constants`; `vertex_elements`, each with `name`, `format`, and `binding`; `attachments`, each with `format`, an optional `layer`, `blend`, and `writes`; `face_winding`; `cull_mode`; `fill_mode`; `depth_write`; `depth_compare`. | `clockwise`, `back`, `solid`, depth writes on, `greater_equal`, and each attachment written. |
+| `screen` | `shader`, the ID of a [`Screen` stage](/docs/reference/besl/interface#screen-entry-points) shader; `push_constants`; `attachments`, as in `raster`; `depth_write`; `depth_compare`. | No push constants, depth writes off, `always`, and each attachment written. |
 | `tile` | `shader`, the ID of a `Tile` stage shader; `push_constants`. | No push constants. |
 
 | Field | Values |
 | --- | --- |
 | Vertex and attachment `format` | `float`, `float2`, `float3`, `float4`, `u16`, `u32`, `rgba8_unorm`, `rgba8_srgb`, `rgba16_unorm`, `rgba16_float`, `rg16_float`, `rg11b10_float`, `depth16`, `depth32` |
-| `blend` | `none`, `alpha`, `premultiplied` |
+| `blend` | `none`, `alpha`, `premultiplied`, `additive` |
 | `writes` | `true`, or `false` for an attachment the pipeline's draws leave as earlier draws of the render pass wrote it |
 | `face_winding` | `clockwise`, `counter_clockwise` |
 | `cull_mode` | `none`, `front`, `back` |
 | `fill_mode` | `solid`, `wireframe` |
+| `depth_compare` | `greater_equal`, `equal`, `not_equal`, `greater`, `always`: how a draw's reversed depth compares with the depth attachment for a pixel to pass. A screen draw's depth is `0.0`. |
 
 Baking a pipeline bakes each named shader. A `.pipeline` file can't have the
 `fused` type, which only a [fusion](#fusions) bakes.

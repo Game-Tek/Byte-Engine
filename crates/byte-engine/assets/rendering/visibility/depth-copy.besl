@@ -1,6 +1,5 @@
-// Fills the bound depth attachment with `source_depth`, one texel per pixel, under the full-screen triangle of
-// `deferred-vertex.besl`. The pipeline writes depth for every fragment and no color, so later draws of the render pass
-// test and write against the copy with the hardware depth test. See the transparent phase design note.
+// Fills the bound depth attachment with `source_depth`, one texel per pixel. The pipeline writes depth for every pixel
+// and no color, so later draws of the render pass test and write against the copy with the hardware depth test. See the transparent phase design note.
 
 use ::byte_engine::rendering::visibility::layouts::depth_copy::*;
 

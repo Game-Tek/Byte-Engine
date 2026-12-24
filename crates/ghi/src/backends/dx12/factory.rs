@@ -89,6 +89,10 @@ impl crate::device::Device for Factory {
 		RasterPipeline(self.context.compile_raster_pipeline(builder))
 	}
 
+	fn create_screen_pipeline(&mut self, builder: pipelines::screen::Builder) -> Self::RasterPipeline {
+		RasterPipeline(self.context.compile_screen_pipeline(builder))
+	}
+
 	fn create_compute_pipeline(&mut self, builder: pipelines::compute::Builder) -> Self::ComputePipeline {
 		ComputePipeline(self.context.compile_compute_pipeline(builder))
 	}

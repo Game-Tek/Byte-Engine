@@ -674,6 +674,11 @@ impl<'p> Generator<'p> {
 			// DXR shaders compile as libraries, and a closest hit runs as a callable shader. See `ray_tracing.rs`.
 			Stages::RayGeneration => ("raygeneration", "// Requires: Ray tracing tier 1.1\n"),
 			Stages::ClosestHit => ("callable", "// Requires: Ray tracing tier 1.1\n"),
+			Stages::Screen => {
+				unreachable!(
+					"A screen shader reaches HLSL already lowered to a fragment shader by `PlatformShaderLanguage::lower_stage`."
+				)
+			}
 			Stages::Tile { .. } => {
 				unreachable!(
 					"A tile shader reaches HLSL already rewritten into a compute shader by `PlatformShaderLanguage::lower_stage`."

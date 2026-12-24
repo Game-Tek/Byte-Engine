@@ -324,13 +324,23 @@ pub(super) fn render_without_attachments_through_image_atomics(
 	assert_eq!(texel(0, 0), 0.0);
 }
 
+/// The `AttachmentReads` enum selects the draw that reads what earlier draws of its render pass wrote.
+#[derive(Clone, Copy)]
+pub(super) enum AttachmentReads {
+	/// Draws a smaller triangle.
+	Raster,
+	/// Draws the screen.
+	Screen,
+}
+
 /// Draws a large triangle that writes two transient attachments, reads them back after an attachment read in a
-/// smaller triangle of the same render pass, and checks that the small triangle's pixels show what the large one
+/// draw `reads` selects of the same render pass, and checks that the pixels both cover show what the large one
 /// wrote, while the stored attachment keeps its clear color wherever only the large triangle, which marks it
 /// unwritten, drew.
 pub(super) fn render_pass_draws_read_earlier_draws_attachments(
 	device: &mut impl ghi::context::Context,
 	queue_handle: QueueHandle,
+	reads: AttachmentReads,
 ) {
 	// A white triangle over most of the target and a smaller one at its center.
 	let triangle = |scale: f32| -> [f32; 21] {
@@ -354,6 +364,10 @@ pub(super) fn render_pass_draws_read_earlier_draws_attachments(
 	);
 	let layout = ghi::DescriptorSetLayout::new("Transient Attachments", [color_resource, marker_resource]);
 	let (vertex_shader, _) = triangle_shaders(device, false);
+	let reader_stage = match reads {
+		AttachmentReads::Raster => ShaderTypes::Fragment,
+		AttachmentReads::Screen => ShaderTypes::Screen,
+	};
 	// Attachment 0 is the stored result, 1 a transient color, and 2 a transient unsigned marker.
 	let writer = shader(
 		device,
@@ -395,7 +409,7 @@ pub(super) fn render_pass_draws_read_earlier_draws_attachments(
 	let reader = shader(
 		device,
 		"Transient Attachment Reader",
-		ShaderTypes::Fragment,
+		reader_stage,
 		ShaderSource::PlatformNative {
 			// An input attachment's index decorates its variable, which a heap access has none of, so it's a
 			// `set`/`binding` declaration that the pipeline maps to the set's heap range: `set` is the set's position
@@ -413,9 +427,8 @@ pub(super) fn render_pass_draws_read_earlier_draws_attachments(
 			msl: r#"
 				#include <metal_stdlib>
 				using namespace metal;
-				struct VertexOutput { float4 position [[position]]; float4 color; };
 				struct Result { float4 result [[color(0)]]; };
-				fragment Result fragment_main(VertexOutput input [[stage_in]], float4 color [[color(1)]], uint marker [[color(2)]]) {
+				fragment Result fragment_main(float4 color [[color(1)]], uint marker [[color(2)]]) {
 					return Result { float4(0.0, color.g, marker == 7u ? 1.0 : 0.0, 1.0) };
 				}
 			"#,
@@ -462,7 +475,14 @@ pub(super) fn render_pass_draws_read_earlier_draws_attachments(
 		)
 	};
 	let writer_pipeline = pipeline(device, &writer, &writer_targets);
-	let reader_pipeline = pipeline(device, &reader, &reader_targets);
+	let reader_pipeline = match reads {
+		AttachmentReads::Raster => pipeline(device, &reader, &reader_targets),
+		AttachmentReads::Screen => device.create_screen_pipeline(pipelines::screen::Builder::new(
+			&[],
+			ShaderParameter::new(&reader, reader_stage),
+			&reader_targets,
+		)),
+	};
 
 	let extent = Extent::square(9);
 	let result = device.build_image(
@@ -501,9 +521,18 @@ pub(super) fn render_pass_draws_read_earlier_draws_attachments(
 		let render_pass = recording.start_render_pass(extent, &attachments);
 		large.draw(render_pass.bind_raster_pipeline(writer_pipeline));
 		render_pass.read_attachments(&[1, 2]);
-		let bound = render_pass.bind_raster_pipeline(reader_pipeline);
-		bound.bind_descriptor_sets(&[descriptor_set]);
-		small.draw(bound);
+		match reads {
+			AttachmentReads::Raster => {
+				let bound = render_pass.bind_raster_pipeline(reader_pipeline);
+				bound.bind_descriptor_sets(&[descriptor_set]);
+				small.draw(bound);
+			}
+			AttachmentReads::Screen => {
+				let bound = render_pass.bind_screen_pipeline(reader_pipeline);
+				bound.bind_descriptor_sets(&[descriptor_set]);
+				bound.draw_screen();
+			}
+		}
 		render_pass.end_render_pass();
 		transfer(recording, result)
 	});
@@ -516,7 +545,14 @@ pub(super) fn render_pass_draws_read_earlier_draws_attachments(
 	let pixel = |x: usize, y: usize| pixels[y * extent.width() as usize + x];
 	// The center lies in both triangles: green from the transient color and blue from the marker. A pixel near a
 	// bottom corner lies only in the large triangle, which left the result unwritten, so it keeps the clear color.
-	assert_eq!(pixel(4, 5), RGBAu8 { r: 0, g: 255, b: 255, a: 255 });
-	assert_eq!(pixel(1, 7), RED);
-	assert_eq!(pixel(0, 0), RED);
+	let read = RGBAu8 { r: 0, g: 255, b: 255, a: 255 };
+	assert_eq!(pixel(4, 5), read);
+	match reads {
+		AttachmentReads::Raster => {
+			assert_eq!(pixel(1, 7), RED);
+			assert_eq!(pixel(0, 0), RED);
+		}
+		// The screen draw reads every pixel, but the ones outside the large triangle hold nothing defined.
+		AttachmentReads::Screen => assert_eq!(pixel(1, 7), read),
+	}
 }

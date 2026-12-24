@@ -26,6 +26,7 @@ impl Device {
 			ray_tracing: device.ray_tracing.clone(),
 			shading_rate: device.shading_rate,
 			shaders: Vec::new(),
+			screen_vertex: None,
 			ray_tracing_libraries: Default::default(),
 		}
 	}

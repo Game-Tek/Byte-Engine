@@ -39,6 +39,11 @@ where
 	/// Creates a graphics/rasterization pipeline from a builder.
 	fn create_raster_pipeline(&mut self, builder: pipelines::raster::Builder) -> Self::RasterPipeline;
 
+	/// Creates a screen pipeline from a builder.
+	///
+	/// Next, intern the pipeline in the frame that renders with it, as a raster pipeline.
+	fn create_screen_pipeline(&mut self, builder: pipelines::screen::Builder) -> Self::RasterPipeline;
+
 	/// Creates a compute pipeline from a builder.
 	fn create_compute_pipeline(&mut self, builder: pipelines::compute::Builder) -> Self::ComputePipeline;
 

@@ -908,7 +908,7 @@ one draw per run of its records.
   same shape, clip, mask, fade, and turned edge as a plain fill, so a material
   only changes the color. The vertex stage is the ubershader's, through
   `ui-material.pipeline`, which lists no fragment stage. The render pass requests
-  each material's shader into it with `request_pipeline_with_fragment`.
+  each material's shader into it with `request_pipeline_with_shader`.
 - **Record.** A material fill is a normal rectangle, sector, or trapezoid record. Its paint
   table entry's axis, which a material doesn't use as a gradient, holds the
   pixels per element unit along x and y and where the element's entries start in

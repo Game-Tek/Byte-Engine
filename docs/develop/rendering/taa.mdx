@@ -86,7 +86,7 @@ code runs.
 
 Pixels without a surface move by the camera's turn alone. Each evaluation mode writes them where it already visits the
 background: pixel mapping in `pipelines` and `pipeline-tiles`, the opaque uber shader that clears the background in
-`uber`, and in `deferred` a full-screen draw in the deferred render pass whose depth test passes only where `Depth`
+`uber`, and in `deferred` a screen draw in the deferred render pass whose depth test passes only where `Depth`
 holds 0. So every pixel's motion is written once, by the shader that evaluates it or by its mode's background writer,
 and the same shader clears its `Reactive`. All of them read `writes_motion` in `MotionParameters`, which is 0 in a
 frame where no enabled pass reads `Velocity`.

@@ -471,6 +471,9 @@ pub enum ShaderTypes {
 	Vertex,
 	/// A fragment shader.
 	Fragment,
+	/// A shader that a [screen pipeline](crate::resources::pipelines::screen::Builder) runs once per pixel. Its native code is a
+	/// fragment shader without interpolated inputs.
+	Screen,
 	/// A compute shader.
 	Compute,
 	Task,
@@ -487,7 +490,7 @@ impl From<ShaderTypes> for Stages {
 	fn from(ty: ShaderTypes) -> Self {
 		match ty {
 			ShaderTypes::Vertex => Self::VERTEX,
-			ShaderTypes::Fragment => Self::FRAGMENT,
+			ShaderTypes::Fragment | ShaderTypes::Screen => Self::FRAGMENT,
 			ShaderTypes::Compute => Self::COMPUTE,
 			ShaderTypes::Task => Self::TASK,
 			ShaderTypes::Mesh => Self::MESH,

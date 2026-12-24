@@ -1544,8 +1544,8 @@ impl VisibilityLoader {
 					.await?;
 				(
 					self.pipeline_manager
-						.request_pipeline_with_fragment(super::render_pass::TRANSPARENT_FORWARD_PIPELINE, &assembled.shader),
-					Some(self.pipeline_manager.request_pipeline_with_fragment(
+						.request_pipeline_with_shader(super::render_pass::TRANSPARENT_FORWARD_PIPELINE, &assembled.shader),
+					Some(self.pipeline_manager.request_pipeline_with_shader(
 						super::render_pass::TRANSPARENT_FORWARD_PIPELINE,
 						&sun_only_reference.resource().shader,
 					)),
@@ -1553,8 +1553,8 @@ impl VisibilityLoader {
 			} else if self.material_evaluation == MaterialEvaluationMode::Deferred {
 				(
 					self.pipeline_manager
-						.request_pipeline_with_fragment(super::render_pass::DEFERRED_SURFACE_PIPELINE, &assembled.shader),
-					Some(self.pipeline_manager.request_pipeline_with_fragment(
+						.request_pipeline_with_shader(super::render_pass::DEFERRED_SURFACE_PIPELINE, &assembled.shader),
+					Some(self.pipeline_manager.request_pipeline_with_shader(
 						super::render_pass::DEFERRED_SURFACE_COMPACT_PIPELINE,
 						&assembled.shader,
 					)),
@@ -1613,16 +1613,16 @@ impl VisibilityLoader {
 			.await?;
 		let pipeline = self
 			.pipeline_manager
-			.request_pipeline_with_fragment(super::render_pass::DEFERRED_LIGHTING_PIPELINE, &reference.resource().shader);
-		let compact_pipeline = self.pipeline_manager.request_pipeline_with_fragment(
+			.request_pipeline_with_shader(super::render_pass::DEFERRED_LIGHTING_PIPELINE, &reference.resource().shader);
+		let compact_pipeline = self.pipeline_manager.request_pipeline_with_shader(
 			super::render_pass::DEFERRED_LIGHTING_COMPACT_PIPELINE,
 			&compact_reference.resource().shader,
 		);
-		let local_pipeline = self.pipeline_manager.request_pipeline_with_fragment(
+		let local_pipeline = self.pipeline_manager.request_pipeline_with_shader(
 			super::render_pass::DEFERRED_LIGHTING_LOCAL_PIPELINE,
 			&local_reference.resource().shader,
 		);
-		let local_compact_pipeline = self.pipeline_manager.request_pipeline_with_fragment(
+		let local_compact_pipeline = self.pipeline_manager.request_pipeline_with_shader(
 			super::render_pass::DEFERRED_LIGHTING_LOCAL_COMPACT_PIPELINE,
 			&local_reference.resource().shader,
 		);
@@ -1662,7 +1662,7 @@ impl VisibilityLoader {
 		keys.sort_unstable();
 		let request_one = |pipeline: &str, fragment: &str| {
 			self.pipeline_manager
-				.request_pipeline_with_fragment(&format!("byte_engine/rendering/visibility/{pipeline}.pipeline"), fragment)
+				.request_pipeline_with_shader(&format!("byte_engine/rendering/visibility/{pipeline}.pipeline"), fragment)
 		};
 		let request = |pipelines: [&str; 2], fragment: &str| pipelines.map(|pipeline| request_one(pipeline, fragment));
 		Ok(VisibilityResident::CoverageShaders {

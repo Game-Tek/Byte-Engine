@@ -67,7 +67,7 @@ struct DescriptorRequirement {
 /// The `DescriptorRequirementCollection` struct merges the requirements of large descriptor tables without quadratic
 /// native-resource scans, and keeps small tables allocation-free.
 #[derive(Default)]
-pub(super) struct DescriptorRequirementCollection {
+pub(in super::super) struct DescriptorRequirementCollection {
 	/// The requirements by native resource key.
 	entries: SmallVec<[(usize, DescriptorRequirement); DESCRIPTOR_LINEAR_SEARCH_LIMIT]>,
 	/// The position of each key in `entries`, built once the table outgrows a linear search.

@@ -73,7 +73,7 @@ impl SubsurfaceStage {
 	/// Records the fullscreen additive subsurface pass over `lit`, using `depth` read-only for Early-Z sky rejection.
 	pub(in super::super) fn record(&self, c: &mut ghi::implementation::CommandBufferRecording) {
 		use ghi::submission::command_buffer::{
-			BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
+			BoundPipelineLayoutMode as _, BoundScreenPipelineMode as _, CommandBufferRecording as _,
 			CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
 		};
 
@@ -91,9 +91,9 @@ impl SubsurfaceStage {
 		];
 		c.start_region(|label| label.write_str("Subsurface"));
 		let render_pass = c.start_render_pass(self.extent, &attachments);
-		let bound = render_pass.bind_raster_pipeline(self.pipeline);
+		let bound = render_pass.bind_screen_pipeline(self.pipeline);
 		bound.bind_descriptor_sets(&[self.descriptor_set]);
-		bound.draw(3, 1, 0, 0);
+		bound.draw_screen();
 		render_pass.end_render_pass();
 		c.end_region();
 	}

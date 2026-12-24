@@ -12,9 +12,20 @@ impl Context {
 		self.pipelines.push(Pipeline {
 			pipeline,
 			layout,
+			screen: false,
 			ray_tracing: None,
 		});
 		graphics_hardware_interface::PipelineHandle::from_index(self.pipelines.len() as u64 - 1)
+	}
+
+	/// Adds a built raster or screen pipeline and returns the handle commands bind it with.
+	pub(crate) fn add_raster_pipeline(
+		&mut self,
+		pipeline: crate::backends::vulkan::RasterPipeline,
+	) -> graphics_hardware_interface::PipelineHandle {
+		let handle = self.add_pipeline(pipeline.pipeline, pipeline.layout);
+		self.pipelines[handle.index() as usize].screen = pipeline.screen;
+		handle
 	}
 
 	/// Adds a linked ray tracing pipeline and returns the handle commands bind it with.
@@ -359,7 +370,11 @@ pub(crate) fn build_raster_pipeline(
 		"Vulkan raster pipeline creation failed. The most likely cause is a shader interface that does not match the render targets.",
 	);
 
-	crate::backends::vulkan::RasterPipeline { pipeline, layout }
+	crate::backends::vulkan::RasterPipeline {
+		pipeline,
+		layout,
+		screen: builder.is_screen(),
+	}
 }
 
 /// Creates a native compute pipeline that reads its descriptor sets from the descriptor heaps.

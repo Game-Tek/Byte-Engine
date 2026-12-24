@@ -6,7 +6,8 @@ use ghi::{
 	context::ContextCreate as _,
 	submission::command_buffer::{
 		BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _,
-		CommandBufferRecording as _, CommonCommandBufferMode as _, RasterizationRenderPassMode, TransferRecording as _,
+		BoundScreenPipelineMode as _, CommandBufferRecording as _, CommonCommandBufferMode as _, RasterizationRenderPassMode,
+		TransferRecording as _,
 	},
 	submission::frame::Frame as _,
 };
@@ -1228,7 +1229,7 @@ impl UiRenderPass {
 				crate::ui::material::UiMaterialRead::Ready(layout) => UiMaterialState::Ready {
 					pipeline: self
 						.pipeline_manager
-						.request_pipeline_with_fragment(crate::ui::material::UI_MATERIAL_PIPELINE, &layout.shader),
+						.request_pipeline_with_shader(crate::ui::material::UI_MATERIAL_PIPELINE, &layout.shader),
 					layout,
 				},
 				crate::ui::material::UiMaterialRead::Failed => UiMaterialState::Failed,
@@ -1488,10 +1489,10 @@ fn record_present(
 				ghi::StoreOp::Store,
 			)];
 			let render_pass = command_buffer.start_render_pass(extent, &attachments);
-			let draw = render_pass.bind_raster_pipeline(pipeline);
+			let draw = render_pass.bind_screen_pipeline(pipeline);
 			draw.bind_descriptor_sets(&[descriptor_set]);
 			draw.set_scissor(painted.origin, painted.extent);
-			draw.draw(3, 1, 0, 0);
+			draw.draw_screen();
 			render_pass.end_render_pass();
 		}
 		Presentation::Layer => {}

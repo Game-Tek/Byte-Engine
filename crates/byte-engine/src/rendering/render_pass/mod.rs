@@ -452,13 +452,10 @@ impl<F> RenderPass<F> for NoEnvironment {
 /// Scene pipeline color/depth targets lent directly to a scene background (owned by the scene node, not [`RenderPassBuilder::read_from`]/[`RenderPassBuilder::render_to`]).
 #[derive(Clone, Copy)]
 pub struct SceneBackgroundTargets {
-	/// The scene color, written in place wherever `depth` is at infinity.
+	/// The scene color, an `RGBu11u11u10` render target drawn over wherever `depth` is at infinity.
 	pub color: ghi::BaseImageHandle,
-	/// The scene's reverse-Z depth, where `0` means no surface.
+	/// The scene's `Depth32` reverse-Z depth, where `0` means no surface.
 	pub depth: ghi::BaseImageHandle,
-	/// Optional coarse reversed-depth pyramid whose texels hold the minimum (farthest) depth over their footprint;
-	/// non-zero texels guarantee zero sky pixels and let the sky pass skip full-resolution depth reads.
-	pub coarse_depth: Option<ghi::BaseImageHandle>,
 }
 
 /// Generated IBL cubemaps bound when no [`crate::rendering::Environment`] is selected.

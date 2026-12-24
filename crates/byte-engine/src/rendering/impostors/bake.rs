@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::command_buffer::{
-	BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, RasterizationRenderPassMode as _,
+	BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, BoundScreenPipelineMode as _,
+	RasterizationRenderPassMode as _,
 };
 use ghi::submission::frame::Frame as _;
 use ghi::submission::queue::{FrameRequest, Queue as _, QueueExecution as _};
@@ -196,15 +197,15 @@ impl BakeShaders {
 			.collect();
 		let visibility = [
 			pipelines.request_pipeline(VISIBILITY_PIPELINES[0]),
-			pipelines.request_pipeline_with_fragment(VISIBILITY_PIPELINES[1], &coverage.shader),
+			pipelines.request_pipeline_with_shader(VISIBILITY_PIPELINES[1], &coverage.shader),
 			pipelines.request_pipeline(VISIBILITY_PIPELINES[2]),
-			pipelines.request_pipeline_with_fragment(VISIBILITY_PIPELINES[3], &coverage.shader),
+			pipelines.request_pipeline_with_shader(VISIBILITY_PIPELINES[3], &coverage.shader),
 		];
 		Ok(Self {
 			coverage_keys,
 			bake_keys: bake.keys.clone().into_boxed_slice(),
 			visibility,
-			surface: pipelines.request_pipeline_with_fragment(IMPOSTOR_BAKE_PIPELINE, &bake.shader),
+			surface: pipelines.request_pipeline_with_shader(IMPOSTOR_BAKE_PIPELINE, &bake.shader),
 			surface_shader: bake.shader.as_str().into(),
 		})
 	}
@@ -636,10 +637,10 @@ fn record_draw(
 	];
 	// The pipeline's depth test passes only where the visibility pass drew, so background texels keep their clear.
 	let pass = recording.start_render_pass(extent, &attachments);
-	let bound = pass.bind_raster_pipeline(draw.surface);
+	let bound = pass.bind_screen_pipeline(draw.surface);
 	bound.bind_descriptor_sets(&[scene, visibility_buffer]);
 	bound.write_push_constant(0, MaterialEvaluationPushConstant::new(0, [0; 3], draw.view, 0, 0, false));
-	bound.draw(3, 1, 0, 0);
+	bound.draw_screen();
 	pass.end_render_pass();
 
 	targets.surfaces.map(|image| {

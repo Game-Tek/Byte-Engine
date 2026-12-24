@@ -35,6 +35,14 @@ impl crate::device::Device for Device {
 		crate::backends::vulkan::context::build_raster_pipeline(self, builder)
 	}
 
+	fn create_screen_pipeline(&mut self, builder: crate::resources::pipelines::screen::Builder) -> Self::RasterPipeline {
+		let vertex = self
+			.screen_vertex
+			.unwrap_or_else(|| crate::resources::pipelines::screen::create_vertex_shader(self));
+		self.screen_vertex = Some(vertex);
+		self.create_raster_pipeline(builder.raster(&builder.stages(&vertex)))
+	}
+
 	fn create_compute_pipeline(&mut self, builder: crate::resources::pipelines::compute::Builder) -> Self::ComputePipeline {
 		crate::backends::vulkan::context::build_compute_pipeline(self, builder)
 	}

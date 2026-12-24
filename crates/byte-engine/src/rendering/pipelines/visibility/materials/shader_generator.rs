@@ -1470,7 +1470,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 				let settings = if variant.transparent {
 					ShaderGenerationSettings::fragment_with_early_tests()
 				} else if self.features.material_evaluation == MaterialEvaluationMode::Deferred {
-					ShaderGenerationSettings::fragment()
+					ShaderGenerationSettings::screen()
 				} else {
 					ShaderGenerationSettings::compute(UBER_WORKGROUP)
 				};
@@ -1488,15 +1488,15 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			}
 			AssembledShader::Lighting => (
 				self.lighting_program(modules, read)?,
-				ShaderGenerationSettings::fragment().name("deferred_material_lighting".to_string()),
+				ShaderGenerationSettings::screen().name("deferred_material_lighting".to_string()),
 			),
 			AssembledShader::LightingCompact => (
 				self.lighting_compact_program(modules, read)?,
-				ShaderGenerationSettings::fragment().name("deferred_material_lighting_compact".to_string()),
+				ShaderGenerationSettings::screen().name("deferred_material_lighting_compact".to_string()),
 			),
 			AssembledShader::LightingLocal => (
 				self.lighting_local_program(modules, read)?,
-				ShaderGenerationSettings::fragment().name("deferred_material_lighting_local".to_string()),
+				ShaderGenerationSettings::screen().name("deferred_material_lighting_local".to_string()),
 			),
 			AssembledShader::Coverage(pass) => {
 				let name = match pass {
@@ -1520,7 +1520,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			}
 			AssembledShader::ImpostorBake => (
 				self.impostor_bake_program(arms, modules, read)?,
-				ShaderGenerationSettings::fragment().name("impostor_bake".to_string()),
+				ShaderGenerationSettings::screen().name("impostor_bake".to_string()),
 			),
 			AssembledShader::ProxyTransfer => (
 				self.proxy_transfer_program(arms, modules)?,

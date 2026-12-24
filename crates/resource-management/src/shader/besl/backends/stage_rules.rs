@@ -7,6 +7,7 @@ use super::{RAY_TRACING_STAGE_INTRINSICS, SUBGROUP_INTRINSICS, any_code_node, ti
 use crate::shader::generator::Stages;
 
 const RAY_TRACING_ENTRY_DOCS_PATH: &str = "reference/besl/interface#ray-tracing-entry-points";
+const SCREEN_ENTRY_DOCS_PATH: &str = "reference/besl/interface#screen-entry-points";
 const RAY_QUERIES_DOCS_PATH: &str = "reference/besl/intrinsics#ray-queries";
 const RAY_GENERATION_DOCS_PATH: &str = "reference/besl/intrinsics#ray-generation-stage";
 const CLOSEST_HIT_DOCS_PATH: &str = "reference/besl/intrinsics#closest-hit-stage";
@@ -44,6 +45,7 @@ pub(crate) fn validate_stage(stage: Stages, name: &str, program: &besl::Program)
 				validate_early_fragment_tests(name, program, &main)?;
 			}
 		}
+		Stages::Screen => validate_screen_inputs(name, program, &main)?,
 		Stages::Tile { tile, local_size } => validate_tile_input_attachments(tile, local_size, name, program)?,
 		_ => validate_no_input_attachments(stage, name, program)?,
 	}
@@ -60,7 +62,7 @@ pub(crate) fn validate_stage(stage: Stages, name: &str, program: &besl::Program)
 /// Rejects a `main` declared `-> T | ()` outside a fragment stage. The lexer lets only bailing functions bail out and
 /// call bailing functions, so with a non-bailing `main` no bail-out can run in another stage.
 fn validate_bail_out(program: &besl::Program, stage: Stages, name: &str, main: &besl::NodeId) -> Result<(), String> {
-	if matches!(stage, Stages::Fragment { .. }) || !matches!(program[main].node(), besl::Nodes::Function(f) if f.bails) {
+	if matches!(stage, Stages::Fragment { .. } | Stages::Screen) || !matches!(program[main].node(), besl::Nodes::Function(f) if f.bails) {
 		return Ok(());
 	}
 	Err(format!(
@@ -149,13 +151,37 @@ fn validate_no_input_attachments(stage: Stages, name: &str, program: &besl::Prog
 	))
 }
 
+/// Reports whether `main` returns a `depth` output, which replaces the draw's depth, so the depth test must wait for it.
+pub(crate) fn returns_depth(program: &besl::Program, main: &besl::NodeId) -> bool {
+	crate::shader::generator::ordered_shader_nodes(program, main, "BESL")
+		.iter()
+		.any(|node| matches!(program[node].node(), besl::Nodes::Output { name, .. } if besl::is_fragment_depth_output(program.text(*name))))
+}
+
+/// Rejects the inputs a screen shader has no geometry to take: `interface` fields and the primitive index.
+fn validate_screen_inputs(name: &str, program: &besl::Program, main: &besl::NodeId) -> Result<(), String> {
+	let nodes = crate::shader::generator::ordered_shader_nodes(program, main, "BESL");
+	let Some(input) = nodes.iter().find_map(|node| match program[node].node() {
+		besl::Nodes::Input { name, .. } => Some(program.text(*name)).filter(|name| *name != besl::PIXEL_BUILTIN),
+		_ => None,
+	}) else {
+		return Ok(());
+	};
+	// Authors know these inputs by the names they wrote, not by the ones linking gives them.
+	let input = match input {
+		besl::PRIMITIVE_INDEX_BUILTIN => "primitive_index",
+		_ => input.trim_start_matches("_besl_interface_"),
+	};
+	Err(format!(
+		"Screen shader `{name}` reads geometry input `{input}`. The most likely cause is a fragment shader moved to the `Screen` stage, whose draws have no vertices or primitives to supply values. Compute the value from `input.pixel`, or set `stage` to `Fragment` if the shader shades geometry. See {}.",
+		crate::online_docs_url(SCREEN_ENTRY_DOCS_PATH),
+	))
+}
+
 /// Rejects a `depth` output from a fragment stage with early fragment tests: the tests run on the rasterized depth
 /// before the shader could replace it.
 fn validate_early_fragment_tests(name: &str, program: &besl::Program, main: &besl::NodeId) -> Result<(), String> {
-	let writes_depth = crate::shader::generator::ordered_shader_nodes(program, main, "BESL")
-		.iter()
-		.any(|node| matches!(program[node].node(), besl::Nodes::Output { name, .. } if besl::is_fragment_depth_output(program.text(*name))));
-	if !writes_depth {
+	if !returns_depth(program, main) {
 		return Ok(());
 	}
 	Err(format!(
@@ -246,6 +272,11 @@ fn code_violation(program: &besl::Program, stage: Stages, name: &str, node: &bes
 				storage = program.text(*storage),
 			))
 		}
+		besl::Nodes::Workgroup { name: storage, .. } if matches!(stage, Stages::Screen) => Some(format!(
+			"Screen shader `{name}` uses workgroup storage `{storage}`. The most likely cause is compute code moved into a screen shader, whose pixels share no workgroup. Use a local variable, or set `stage` to `Tile` or `Compute` to share values between pixels. See {}.",
+			crate::online_docs_url(SCREEN_ENTRY_DOCS_PATH),
+			storage = program.text(*storage),
+		)),
 		besl::Nodes::Workgroup { name: storage, .. } if stage.is_ray_tracing() => Some(format!(
 			"{stage_name} shader `{name}` uses workgroup storage `{storage}`. The most likely cause is compute code moved into a ray tracing shader, whose invocations share no workgroup. Use a local variable or a buffer instead. See {}.",
 			ray_tracing_docs(),
@@ -300,6 +331,18 @@ fn call_violation(stage: Stages, name: &str, call: &str) -> Option<String> {
 			tile_docs()
 		));
 	}
+	// `thread_id` is the exception: it names the pixel, as it does in a fragment shader.
+	if matches!(stage, Stages::Screen)
+		&& call != "thread_id"
+		&& (call == "workgroup_barrier"
+			|| SUBGROUP_INTRINSICS.contains(&call)
+			|| COMPUTE_INVOCATION_INTRINSICS.contains(&call))
+	{
+		return Some(format!(
+			"Screen shader `{name}` calls `{call}`. The most likely cause is compute code moved into a screen shader, whose pixels share no workgroup or subgroup. Read the pixel from `input.pixel`, or set `stage` to `Tile` or `Compute` if the shader needs a workgroup. See {}.",
+			crate::online_docs_url(SCREEN_ENTRY_DOCS_PATH)
+		));
+	}
 	match call {
 		"invoke" if !matches!(stage, Stages::RayGeneration) => Some(format!(
 			"{stage_name} shader `{name}` calls `invoke`. The most likely cause is shading code outside the ray generation shader, the only stage with a shader binding table to run closest hits from. Call `invoke` only in `RayGeneration` shaders. See {}.",
@@ -341,6 +384,7 @@ fn stage_name(stage: Stages) -> &'static str {
 	match stage {
 		Stages::Vertex => "Vertex",
 		Stages::Fragment { .. } => "Fragment",
+		Stages::Screen => "Screen",
 		Stages::Compute { .. } => "Compute",
 		Stages::Tile { .. } => "Tile",
 		Stages::Task { .. } => "Task",
@@ -681,6 +725,63 @@ mod tests {
 			"#,
 		)
 		.expect("Expected a fragment shader to call dfdx and dfdy");
+	}
+
+	#[test]
+	fn screen_shaders_that_follow_their_stage_rules_are_accepted() {
+		for source in [
+			"Targets: layer { normal: descriptor<{ type: InputAttachment, binding: 0, access: read, attachment: 0 }>; shadow: descriptor<{ type: Texture2D, binding: 1, access: read }>; } main: fn (input: StageInput, targets: Targets) -> output { lit: vec4f } { let far: vec4f = texture_lod(targets.shadow, vec2f(0.9, 0.1), 0.0); return { lit: load(targets.normal) + far + vec4f(f32(input.pixel.x), f32(input.thread_id.y), 0.0, 0.0) }; }",
+			"main: fn (input: StageInput) -> output { lit: vec4f, depth: f32 } | () { when input.pixel.x > 4 { true => { return (); } false => {} } return { lit: vec4f(1.0, 0.0, 0.0, 1.0), depth: 0.5 }; }",
+		] {
+			if let Err(error) = validate(Stages::Screen, source) {
+				panic!("Expected the screen shader to be accepted, got: {error}");
+			}
+		}
+	}
+
+	#[test]
+	fn screen_shaders_that_need_geometry_or_a_workgroup_are_rejected() {
+		const LIT: &str = "return { lit: vec4f(1.0, 0.0, 0.0, 1.0) }; }";
+		for (declarations, statement, expected) in [
+			("shared_values: workgroup<u32, 64>;", "shared_values[0] = 1;", "workgroup storage `shared_values`"),
+			("", "workgroup_barrier();", "calls `workgroup_barrier`"),
+			("", "let ballot: vec4u = subgroup_ballot(true);", "calls `subgroup_ballot`"),
+			("", "let index: u32 = input.thread_idx;", "calls `thread_idx`"),
+			("", "let group: vec2u = input.threadgroup_position;", "calls `threadgroup_position`"),
+			("", "let primitive: u32 = input.primitive_index;", "reads geometry input `primitive_index`"),
+			("", "let blocked: bool = trace_occlusion(world.scene, 255, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), 0.0, 1.0);", "calls `trace_occlusion`"),
+		] {
+			assert_rejected(
+				Stages::Screen,
+				&format!("{declarations} main: fn (input: StageInput) -> output {{ lit: vec4f }} {{ {statement} {LIT}"),
+				expected,
+			);
+		}
+		assert_rejected(
+			Stages::Screen,
+			&format!("main: fn (surface: interface {{ uv: vec2f }}) -> output {{ lit: vec4f }} {{ return {{ lit: vec4f(surface.uv.x, surface.uv.y, 0.0, 1.0) }}; }}"),
+			"reads geometry input `uv`",
+		);
+	}
+
+	/// Rejected pixels must not run a screen shader, so its storage writes land only where the depth test passes. A
+	/// shader that returns its depth can't be tested before it runs.
+	#[test]
+	fn screen_shaders_run_as_fragments_that_test_depth_first_unless_they_return_it() {
+		use super::super::platform::PlatformShaderLanguage;
+		let builtins = besl::Builtins::new();
+		for (outputs, tests_first) in [("{ lit: vec4f }", true), ("{ lit: vec4f, depth: f32 }", false)] {
+			let depth = if tests_first { "" } else { ", depth: 0.5" };
+			let source = format!("main: fn () -> output {outputs} {{ return {{ lit: vec4f(1.0, 0.0, 0.0, 1.0){depth} }}; }}");
+			for language in [PlatformShaderLanguage::Glsl, PlatformShaderLanguage::Hlsl, PlatformShaderLanguage::Msl] {
+				let mut program = besl::compile_to_besl(&source, besl::Program::new(&builtins)).expect("the shader should link");
+				let lowered = language.lower_stage(Stages::Screen, "fixture", &mut program);
+				assert!(
+					matches!(lowered, Ok(Stages::Fragment { early_fragment_tests }) if early_fragment_tests == tests_first),
+					"{outputs} lowered to {lowered:?}"
+				);
+			}
+		}
 	}
 
 	#[test]

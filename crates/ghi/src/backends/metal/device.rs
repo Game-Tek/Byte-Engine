@@ -76,6 +76,12 @@ impl crate::device::Device for Device {
 		);
 	}
 
+	fn create_screen_pipeline(&mut self, _builder: crate::resources::pipelines::screen::Builder) -> Self::RasterPipeline {
+		panic!(
+			"Metal device screen pipeline creation moved to Factory. The most likely cause is that resource construction is using Device instead of Context or Factory. Create the pipeline through a Context or a Factory."
+		);
+	}
+
 	fn create_compute_pipeline(&mut self, _builder: crate::resources::pipelines::compute::Builder) -> Self::ComputePipeline {
 		panic!(
 			"Metal device compute pipeline creation moved to Factory. The most likely cause is that resource construction is using Device instead of Context or Factory."

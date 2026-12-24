@@ -1,0 +1,69 @@
+---
+title: Screen pipelines
+description: Keep screen draws exact and hidden behind one stage when you change how a GHI backend creates, binds, or records a screen pipeline.
+icon: Monitor
+---
+
+Read this page before you change how a graphics hardware interface (GHI)
+backend creates, binds, or draws a screen pipeline.
+[Shade every pixel of a render pass](/docs/use/ghi/screen-passes) shows how an
+application uses one.
+
+## One stage that BESL and the GHI agree on
+
+A BESL `Screen` shader and a GHI screen pipeline promise one thing: the shader
+runs once at each pixel that the scissor and depth test keep. How that happens
+belongs to the GHI. No shader, pipeline asset, or render pass names a vertex,
+so a backend can change the method without touching any of them.
+
+BESL lowers the stage to a fragment shader, as
+[Lower screen shaders](/docs/develop/besl/compilation#lower-screen-shaders)
+describes. The baked shader still records its stage as `Screen`. The GHI treats
+it as a fragment stage for descriptor visibility and barriers, and uses the
+recorded stage to refuse the shader in a raster pipeline.
+
+## Draw one large triangle
+
+Every backend draws a single triangle that reaches past the render area. Two
+triangles would share an edge across the screen, and GPUs shade the 2 × 2 pixel
+quads along such an edge twice.
+
+`crates/ghi/src/resources/pipelines/screen.rs` holds the pieces the backends
+share:
+
+- `create_vertex_shader` makes the vertex shader, which needs no vertex buffer.
+  Each owner of shaders, Metal's `Factory` and the Vulkan and DX12 `Device`,
+  creates it with the first screen pipeline and keeps its handle.
+- `Builder::raster` turns the screen pipeline into a raster builder without
+  culling, so each backend creates it through its raster path.
+- `VERTEX_COUNT` is the vertex count `draw_screen` records.
+
+## Rules to keep
+
+- Keep the triangle at depth `0.0`. Pipelines select background pixels with
+  `Equal` and covered pixels with `NotEqual`, and both compare exactly.
+- Test depth before the shader unless it returns `depth`. A shader without early
+  tests writes storage at the pixels the test rejects. The deferred surface and
+  lighting shaders did so at every background pixel before they became screen
+  shaders.
+- Keep the triangle out of the public API. `BoundScreenPipelineMode` has one
+  draw command, and binding a raster pipeline as a screen pipeline panics.
+- Share the raster path. State that raster pipelines gain, such as stencil,
+  belongs in both builders.
+
+## Tests
+
+`crates/ghi/tests/rendering/screen.rs` reads back what screen draws produce:
+
+- `screen_draws_cover_the_scissor` checks that a draw reaches each pixel of the
+  scissor and no other, and checks blending, depth writes, and unwritten
+  attachments.
+- `screen_draws_select_pixels_by_depth` checks `Equal` and `NotEqual` against a
+  partly covered depth buffer, and that rejected pixels write no storage.
+
+The attachment read test in `crates/ghi/tests/rendering/raster.rs` runs with
+both a raster and a screen pipeline. Run them on a machine with a GPU:
+
+```bash
+cargo nextest run -p byte-engine-ghi --test rendering --ignore-default-filter
+```

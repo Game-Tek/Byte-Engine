@@ -1,5 +1,10 @@
 use ghi::{
-	context::ContextCreate as _, submission::command_buffer::CommonCommandBufferMode as _, submission::frame::Frame as _,
+	context::ContextCreate as _,
+	submission::command_buffer::{
+		BoundPipelineLayoutMode as _, BoundScreenPipelineMode as _, CommandBufferRecording as _, CommonCommandBufferMode as _,
+		RasterizationRenderPassMode as _,
+	},
+	submission::frame::Frame as _,
 };
 use math::{Point, UnitVector, inverse};
 use maths_rs::Vec3f;
@@ -9,11 +14,12 @@ use crate::{
 	configuration::{ConfigurationPort, Setting},
 	core::Entity,
 	rendering::{
-		Configured, DirectionalLight, Sink, Sun, field_setting,
+		Configured, DirectionalLight, PipelineManagerClient, PipelineRef, Sink, Sun, field_setting,
 		render_pass::{
 			EnvironmentMaps, RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn, SceneBackground,
 			SceneBackgroundTargets, allocate_render_command, simple_compute,
 		},
+		scene::adoption::PublishedSets,
 	},
 };
 
@@ -24,7 +30,7 @@ const MULTIPLE_SCATTERING_LUT_EXTENT: Extent = Extent::square(32);
 /// Capped at half the `f16` max (65,504) so exposed sun-disk radiance never overflows or breaks additive passes.
 const SUN_DISK_MAX_RADIANCE: f32 = 32_768.0;
 
-/// Top `screen_height` fraction of `extent`'s rows so the composite only dispatches workgroups covering the sky.
+/// Top `screen_height` fraction of `extent`'s rows so the composite shades only the rows that show the sky.
 fn sky_composite_extent(extent: Extent, screen_height: f32) -> Extent {
 	let rows = (extent.height() as f32 * screen_height.clamp(0.0, 1.0)).ceil() as u32;
 	Extent::rectangle(extent.width(), rows)
@@ -140,6 +146,8 @@ struct SkyShaderData {
 	haze: [f32; 4],
 	sun_illuminance: [f32; 4],
 	sun_disk_radiance: [f32; 4],
+	extent: [f32; 2],
+	_padding: [f32; 2],
 }
 
 /// Cached transmittance, multiple-scattering, and sky-view LUTs rebuilt only when haze, camera height, or sun direction change.
@@ -311,7 +319,12 @@ fn sink_sun(sink: &Sink) -> Sun {
 /// Scene-background pass drawing atmosphere sky where opaque depth is at infinity (before transparents).
 pub struct AtmosphereSkyRenderPass {
 	tables: AtmosphereTables,
-	composite_pass: simple_compute::Pass,
+	targets: SceneBackgroundTargets,
+	pipeline_manager: PipelineManagerClient,
+	composite_pipeline: PipelineRef,
+	composite_sets: PublishedSets,
+	/// What the composite's shader reads, bound once its pipeline is published.
+	composite_resources: [simple_compute::Resource; 3],
 	/// The GPU counter of the composite, reported as `stage.sky-composite`.
 	composite_counter: ghi::CounterHandle,
 }
@@ -319,47 +332,31 @@ pub struct AtmosphereSkyRenderPass {
 impl Entity for AtmosphereSkyRenderPass {}
 
 impl AtmosphereSkyRenderPass {
-	/// Creates a sink's sky pass driven by the sink's [`Sun`], writing `targets.color` where `targets.depth` is empty within `screen_height`.
+	/// Creates a sink's sky pass driven by the sink's [`Sun`], drawing over `targets.color` where `targets.depth` is empty within `screen_height`.
 	pub fn new(render_pass_builder: &mut RenderPassBuilder, targets: SceneBackgroundTargets) -> Self {
-		let SceneBackgroundTargets {
-			color,
-			depth,
-			coarse_depth,
-		} = targets;
-		let composite_pipeline = render_pass_builder.compute_pipeline("Sky Composite", "byte_engine/rendering/sky.pipeline");
+		let pipeline_manager = render_pass_builder.pipeline_manager().clone();
+		let composite_pipeline = pipeline_manager.request_pipeline("byte_engine/rendering/sky.pipeline");
 		let composite_counter = render_pass_builder.create_gpu_counter("sky-composite");
 		let tables = AtmosphereTables::new(render_pass_builder, "Sky Render Pass Parameters", "sky");
 		let (sampler, parameters) = (tables.sampler, tables.parameters);
-		let composite_pass = composite_pipeline.bind(
-			"Sky Render Pass Descriptor Set",
-			&[
-				simple_compute::Resource::combined_image_sampler("depth_texture", depth, sampler, ghi::Layouts::Read),
-				simple_compute::Resource::image("result", color),
-				simple_compute::Resource::combined_image_sampler(
-					"sky_view_lut",
-					tables.sky_view_lut,
-					sampler,
-					ghi::Layouts::Read,
-				),
-				simple_compute::Resource::combined_image_sampler(
-					"transmittance_lut",
-					tables.transmittance_lut,
-					sampler,
-					ghi::Layouts::Read,
-				),
-				simple_compute::Resource::buffer("parameters", parameters),
-				simple_compute::Resource::combined_image_sampler(
-					"coarse_depth_texture",
-					coarse_depth.unwrap_or(depth),
-					sampler,
-					ghi::Layouts::Read,
-				),
-			],
-		);
+		let composite_resources = [
+			simple_compute::Resource::combined_image_sampler("sky_view_lut", tables.sky_view_lut, sampler, ghi::Layouts::Read),
+			simple_compute::Resource::combined_image_sampler(
+				"transmittance_lut",
+				tables.transmittance_lut,
+				sampler,
+				ghi::Layouts::Read,
+			),
+			simple_compute::Resource::buffer("parameters", parameters),
+		];
 
 		Self {
 			tables,
-			composite_pass,
+			targets,
+			pipeline_manager,
+			composite_pipeline,
+			composite_sets: PublishedSets::default(),
+			composite_resources,
 			composite_counter,
 		}
 	}
@@ -415,6 +412,8 @@ fn sky_shader_data(settings: &AtmosphereSkyRenderPassSettings, sun: &Sun, sink: 
 		],
 		sun_illuminance: [exposed_illuminance.x, exposed_illuminance.y, exposed_illuminance.z, 0.0],
 		sun_disk_radiance: [disk_radiance.x, disk_radiance.y, disk_radiance.z, 0.0],
+		extent: [sink.extent().width() as f32, sink.extent().height() as f32],
+		_padding: [0.0; 2],
 	}
 }
 
@@ -427,12 +426,37 @@ impl RenderPass<AtmosphereSky> for AtmosphereSkyRenderPass {
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<RenderPassReturn<'a>> {
 		let settings = feature.settings();
-		let composite_pass = self.composite_pass.ready(frame)?;
-		// Per-view sky constants come from the active camera before dispatch.
+		let composite_sets = self.composite_sets.get(
+			frame,
+			&self.pipeline_manager,
+			self.composite_pipeline,
+			"Sky Render Pass Descriptor Set",
+			&self.composite_resources,
+		)?;
+		let composite_pipeline = self.pipeline_manager.pipeline(self.composite_pipeline)?;
+		// Per-view sky constants come from the active camera before the draw.
 		let data = sky_shader_data(&settings, &sink_sun(sink), sink);
 		let tables = self.tables.prepare(frame, settings.haze, &data)?;
 		*frame.map(self.tables.parameters) = data;
-		let composite_extent = sky_composite_extent(sink.extent(), settings.screen_height);
+		let extent = sink.extent();
+		let composite_extent = sky_composite_extent(extent, settings.screen_height);
+		let attachments = [
+			ghi::AttachmentInformation::color(
+				self.targets.color,
+				ghi::Layouts::RenderTarget,
+				ghi::LoadOp::Load,
+				ghi::StoreOp::Store,
+			)
+			.format(crate::rendering::SCENE_COLOR_FORMAT),
+			ghi::AttachmentInformation::depth(
+				self.targets.depth,
+				ghi::Layouts::RenderTarget,
+				ghi::LoadOp::Load,
+				ghi::StoreOp::Discard,
+			)
+			.format(ghi::Formats::Depth32)
+			.read_only(),
+		];
 		let composite_counter = self.composite_counter;
 
 		Some(allocate_render_command(frame_allocator, move |command_buffer| {
@@ -440,10 +464,15 @@ impl RenderPass<AtmosphereSky> for AtmosphereSkyRenderPass {
 				|label| label.write_str("Sky"),
 				|command_buffer| {
 					tables.record(command_buffer);
-					// A sky that covers no rows dispatches nothing.
+					// A sky that covers no rows draws nothing.
 					if composite_extent.height() > 0 {
 						command_buffer.counter(composite_counter, |command_buffer| {
-							composite_pass.record(command_buffer, composite_extent)
+							let render_pass = command_buffer.start_render_pass(extent, &attachments);
+							render_pass.set_scissor([0, 0], composite_extent);
+							let bound = render_pass.bind_screen_pipeline(composite_pipeline);
+							bound.bind_descriptor_sets(&composite_sets.handles());
+							bound.draw_screen();
+							render_pass.end_render_pass();
 						});
 					}
 				},
@@ -876,34 +905,9 @@ mod tests {
 		);
 	}
 
-	/// Verifies composite preserves opaque surfaces and writes pre-exposed HDR sky scaled by sun illuminance.
+	/// Verifies the composite returns pre-exposed HDR sky scaled by sun illuminance.
 	#[test]
-	fn sky_besl_vm_preserves_surfaces_and_writes_exposed_sky() {
-		let program = compile_source(SKY_SHADER_BESL);
-		let sentinel = [0.2, 0.3, 0.4, 0.5];
-		let mut surface_depth = Texture::from_texels(1, 1, &[[0.5, 0.0, 0.0, 1.0]]);
-		let mut surface_coarse_depth = Texture::from_texels(1, 1, &[[0.5, 0.0, 0.0, 1.0]]);
-		let mut surface_color = Texture::from_texels(1, 1, &[sentinel]);
-		let mut surface_descriptors = program.bindings();
-		surface_descriptors.bind_texture("depth_texture", &mut surface_depth);
-		surface_descriptors.bind_texture("coarse_depth_texture", &mut surface_coarse_depth);
-		surface_descriptors.bind_image("result", &mut surface_color);
-		run_at(&program, &mut surface_descriptors, [0, 0]);
-		drop(surface_descriptors);
-		assert_rgba_close(rgba(&surface_color, [0, 0]), sentinel, 0.0);
-
-		// A coarser depth pyramid with a nonzero texel short-circuits before reading full-res depth.
-		let mut zero_full_depth = Texture::from_texels(4, 4, &[[0.0, 0.0, 0.0, 1.0]; 16]);
-		let mut covered_coarse = Texture::from_texels(1, 1, &[[0.25, 0.0, 0.0, 1.0]]);
-		let mut coarse_color = Texture::from_texels(4, 4, &[sentinel; 16]);
-		let mut coarse_descriptors = program.bindings();
-		coarse_descriptors.bind_texture("depth_texture", &mut zero_full_depth);
-		coarse_descriptors.bind_texture("coarse_depth_texture", &mut covered_coarse);
-		coarse_descriptors.bind_image("result", &mut coarse_color);
-		run_at(&program, &mut coarse_descriptors, [2, 2]);
-		drop(coarse_descriptors);
-		assert_rgba_close(rgba(&coarse_color, [2, 2]), sentinel, 0.0);
-
+	fn sky_besl_vm_returns_exposed_sky() {
 		let sky_scattering = [0.02, 0.03, 0.04, 1.0];
 		assert_rgba_close(
 			composite_background(sky_scattering, [400.0, 200.0, 100.0], 1.0),
@@ -957,9 +961,11 @@ mod tests {
 			exposure_scale,
 			UnitVector::z_axis(),
 		)
+		.expect("a full sky covers every background pixel")
 	}
 
-	/// Composites one background pixel for a camera looking along `looking`.
+	/// Composites one background pixel for a camera looking along `looking`, or returns `None` where the shader leaves
+	/// the pixel as it is.
 	fn composite_looking(
 		settings: &super::AtmosphereSkyRenderPassSettings,
 		sun: crate::rendering::Sun,
@@ -967,26 +973,22 @@ mod tests {
 		sun_transmittance: [f32; 3],
 		exposure_scale: f32,
 		looking: UnitVector,
-	) -> [f32; 4] {
+	) -> Option<[f32; 4]> {
 		let program = compile_source(SKY_SHADER_BESL);
 		let mut parameters = sky_parameters_looking(&program, "parameters", settings, sun, exposure_scale, looking);
 		let [r, g, b] = sun_transmittance;
 		let mut transmittance = Texture::from_texels(1, 1, &[[r, g, b, 1.0]]);
-		let mut depth = Texture::from_texels(1, 1, &[[0.0, 0.0, 0.0, 1.0]]);
-		let mut coarse_depth = Texture::from_texels(1, 1, &[[0.0, 0.0, 0.0, 1.0]]);
-		let mut result = empty_image(1, 1);
 		let mut descriptors = program.bindings();
-		descriptors.bind_texture("depth_texture", &mut depth);
-		descriptors.bind_texture("coarse_depth_texture", &mut coarse_depth);
-		descriptors.bind_image("result", &mut result);
 		descriptors.bind_texture("sky_view_lut", &mut sky_view);
 		descriptors.bind_texture("transmittance_lut", &mut transmittance);
 		descriptors.bind_buffer("parameters", &mut parameters);
 		run_at(&program, &mut descriptors, [0, 0]);
-		rgba(&result, [0, 0])
+		descriptors
+			.output(0)
+			.map(|lit| lit.try_into().expect("the sky's color has four channels"))
 	}
 
-	/// Verifies full sky mirrors the horizon below it while `skip_below_horizon` preserves clear color.
+	/// Verifies full sky mirrors the horizon below it while `skip_below_horizon` leaves the pixels below it alone.
 	#[test]
 	fn below_the_horizon_a_full_sky_shows_the_horizon() {
 		// Every texel holds its own index, so the pixel shows which direction it sampled.
@@ -997,9 +999,9 @@ mod tests {
 			composite_looking(settings, sun, Texture::from_texels(8, 8, &texels), [1.0; 3], 1.0, looking)
 		};
 		let full = super::AtmosphereSkyRenderPassSettings::default();
-		let horizon = shown(&full, Vector::new(0.0, 0.0, 1.0));
-		let below = shown(&full, Vector::new(0.0, -1.0, 1.0));
-		let straight_up = shown(&full, Vector::new(0.0, 1.0, 1.0));
+		let horizon = shown(&full, Vector::new(0.0, 0.0, 1.0)).unwrap();
+		let below = shown(&full, Vector::new(0.0, -1.0, 1.0)).unwrap();
+		let straight_up = shown(&full, Vector::new(0.0, 1.0, 1.0)).unwrap();
 		assert_rgba_close(below, horizon, 1e-6);
 		assert!(
 			straight_up != horizon,
@@ -1010,7 +1012,7 @@ mod tests {
 			skip_below_horizon: true,
 			..Default::default()
 		};
-		assert_rgba_close(shown(&skipping, Vector::new(0.0, -1.0, 1.0)), [0.0; 4], 0.0);
+		assert_eq!(shown(&skipping, Vector::new(0.0, -1.0, 1.0)), None);
 	}
 
 	/// Verifies single scattering is independent of sun transmittance while multiple scattering scales up to 16x.

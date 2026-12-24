@@ -1,5 +1,5 @@
 use crate::{
-	Formats,
+	Formats, ShaderTypes,
 	resources::pipelines::{ShaderParameter, VertexElement},
 };
 
@@ -18,7 +18,26 @@ pub struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
+	/// Starts a pipeline that draws geometry with `shaders`.
+	///
+	/// Panics if one of them is a [`ShaderTypes::Screen`] shader, which a [`super::screen::Builder`] takes.
 	pub fn new(
+		push_constant_ranges: &'a [crate::resources::pipelines::PushConstantRange],
+		vertex_elements: &'a [VertexElement],
+		shaders: &'a [ShaderParameter],
+		render_targets: &'a [AttachmentDescriptor],
+	) -> Self {
+		let builder = Self::with_stages(push_constant_ranges, vertex_elements, shaders, render_targets);
+		assert!(
+			!builder.is_screen(),
+			"A raster pipeline was given a screen shader. The most likely cause is a full-screen pass that still draws its own triangle. Create the pipeline with `create_screen_pipeline`. See {}.",
+			utils::online_docs_url("use/ghi/screen-passes")
+		);
+		builder
+	}
+
+	/// Starts a pipeline without checking its stages, so a screen pipeline can become a raster one.
+	pub(super) fn with_stages(
 		push_constant_ranges: &'a [crate::resources::pipelines::PushConstantRange],
 		vertex_elements: &'a [VertexElement],
 		shaders: &'a [ShaderParameter],
@@ -36,6 +55,11 @@ impl<'a> Builder<'a> {
 			depth_write: true,
 			depth_compare: DepthCompare::GreaterEqual,
 		}
+	}
+
+	/// Reports whether this pipeline came from a [`super::screen::Builder`].
+	pub(crate) fn is_screen(&self) -> bool {
+		self.shaders.iter().any(|shader| matches!(shader.stage, ShaderTypes::Screen))
 	}
 
 	/// Names this pipeline for graphics debuggers.

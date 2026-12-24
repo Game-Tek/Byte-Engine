@@ -5,6 +5,7 @@
 		"resources",
 		"frames",
 		"compute",
+		"screen-passes",
 		"attachment-reads",
 		"image-groups",
 		"shading-rate",

@@ -22,8 +22,18 @@ impl Device {
 			kind: PipelineKind::Raster,
 			native: NativePipeline::State(pipeline_state),
 			has_mesh_shader: builder.shaders.iter().any(|shader| matches!(shader.stage, ShaderTypes::Mesh)),
+			screen: builder.is_screen(),
 			vertex_strides,
 		}
+	}
+
+	/// Compiles a screen pipeline from this context's shaders, as [`Self::compile_raster_pipeline`] does a raster one.
+	pub(crate) fn compile_screen_pipeline(&mut self, builder: pipelines::screen::Builder) -> CompiledPipeline {
+		let vertex = self
+			.screen_vertex
+			.unwrap_or_else(|| crate::resources::pipelines::screen::create_vertex_shader(self));
+		self.screen_vertex = Some(vertex);
+		self.compile_raster_pipeline(builder.raster(&builder.stages(&vertex)))
 	}
 
 	/// Adds a compiled pipeline to this context and returns the handle recordings bind it with.
@@ -33,6 +43,7 @@ impl Device {
 			kind,
 			native,
 			has_mesh_shader,
+			screen,
 			vertex_strides,
 		} = pipeline;
 		let layout = self.store_pipeline_layout(layout);
@@ -41,6 +52,7 @@ impl Device {
 			kind,
 			native,
 			has_mesh_shader,
+			screen,
 			vertex_strides,
 		});
 		PipelineHandle::from_index((self.pipelines.len() - 1) as u64)
@@ -56,7 +68,12 @@ impl Device {
 		}
 
 		let vertex_shader = self.required_stage_dxil(builder.shaders, ShaderTypes::Vertex, "raster");
-		let fragment_shader = self.required_stage_dxil(builder.shaders, ShaderTypes::Fragment, "raster");
+		let pixel_stage = if builder.is_screen() {
+			ShaderTypes::Screen
+		} else {
+			ShaderTypes::Fragment
+		};
+		let fragment_shader = self.required_stage_dxil(builder.shaders, pixel_stage, "raster");
 
 		// Vertex attributes bind by position, as Vulkan locations and Metal attribute indices do, so element `n` feeds the
 		// `TEXCOORDn` semantic that generated HLSL declares for input location `n`.
@@ -451,6 +468,7 @@ impl Device {
 			kind: PipelineKind::Compute,
 			native: NativePipeline::State(pipeline_state),
 			has_mesh_shader: false,
+			screen: false,
 			vertex_strides: SmallVec::new(),
 		}
 	}

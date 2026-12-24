@@ -431,6 +431,11 @@ impl<'p> Generator<'p> {
 		match compilation_settings.stage {
 			Stages::Vertex => msl_block.push_str("// #pragma shader_stage(vertex)\n"),
 			Stages::Fragment { .. } => msl_block.push_str("// #pragma shader_stage(fragment)\n"),
+			Stages::Screen => {
+				unreachable!(
+					"A screen shader reaches MSL already lowered to a fragment shader by `PlatformShaderLanguage::lower_stage`."
+				)
+			}
 			Stages::Compute { .. } => msl_block.push_str("// #pragma shader_stage(compute)\n"),
 			Stages::Tile { .. } => msl_block.push_str("// #pragma shader_stage(tile)\n"),
 			Stages::Task { .. } => msl_block.push_str("// #pragma shader_stage(object)\n"),

@@ -8,6 +8,16 @@ impl crate::submission::command_buffer::RasterizationRenderPassMode for CommandB
 		self.record_pipeline_bind(vk::PipelineBindPoint::GRAPHICS, pipeline_handle)
 	}
 
+	fn bind_screen_pipeline(
+		&mut self,
+		pipeline_handle: graphics_hardware_interface::PipelineHandle,
+	) -> &mut impl crate::submission::command_buffer::BoundScreenPipelineMode {
+		if !self.device.pipelines[pipeline_handle.index() as usize].screen {
+			crate::resources::pipelines::screen::not_a_screen_pipeline(pipeline_handle);
+		}
+		self.record_pipeline_bind(vk::PipelineBindPoint::GRAPHICS, pipeline_handle)
+	}
+
 	fn bind_vertex_buffers(&mut self, buffer_descriptors: &[crate::BufferDescriptor]) {
 		let handles = buffer_descriptors
 			.iter()
@@ -184,6 +194,18 @@ impl crate::submission::command_buffer::BoundPipelineLayoutMode for CommandBuffe
 		self.bound_descriptor_sets_bind_point = self.pipeline_bind_point;
 		self.descriptor_resources_initialized = false;
 		self
+	}
+}
+
+impl crate::submission::command_buffer::BoundScreenPipelineMode for CommandBufferRecording<'_> {
+	fn draw_screen(&mut self) {
+		crate::submission::command_buffer::BoundRasterizationPipelineMode::draw(
+			self,
+			crate::resources::pipelines::screen::VERTEX_COUNT,
+			1,
+			0,
+			0,
+		);
 	}
 }
 

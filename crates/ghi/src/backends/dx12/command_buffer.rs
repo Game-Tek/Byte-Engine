@@ -7,7 +7,7 @@ use crate::{
 	PipelineHandle, PipelineLayoutHandle, SynchronizerHandle, TextureCopyHandle,
 	submission::command_buffer::{
 		BoundComputePipelineMode, BoundPipelineLayoutMode, BoundRasterizationPipelineMode, BoundRayTracingPipelineMode,
-		CommonCommandBufferMode, RasterizationRenderPassMode,
+		BoundScreenPipelineMode, CommonCommandBufferMode, RasterizationRenderPassMode,
 	},
 };
 
@@ -397,6 +397,13 @@ impl RasterizationRenderPassMode for CommandBufferRecording<'_> {
 		self.bind_pipeline(pipeline_handle)
 	}
 
+	fn bind_screen_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut impl BoundScreenPipelineMode {
+		if !self.device.pipelines[pipeline_handle.index() as usize].screen {
+			crate::resources::pipelines::screen::not_a_screen_pipeline(pipeline_handle);
+		}
+		self.bind_pipeline(pipeline_handle)
+	}
+
 	fn bind_vertex_buffers(&mut self, buffer_descriptors: &[BufferDescriptor]) {
 		self.refresh_descriptor_tables_if_dirty();
 		self.device
@@ -466,6 +473,12 @@ impl BoundPipelineLayoutMode for CommandBufferRecording<'_> {
 		let pipeline = self.pipeline();
 		self.device
 			.write_push_constants_native(self.command_buffer, pipeline, offset, bytemuck::bytes_of(&data));
+	}
+}
+
+impl BoundScreenPipelineMode for CommandBufferRecording<'_> {
+	fn draw_screen(&mut self) {
+		self.draw(crate::resources::pipelines::screen::VERTEX_COUNT, 1, 0, 0);
 	}
 }
 

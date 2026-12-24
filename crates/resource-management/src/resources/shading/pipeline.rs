@@ -19,6 +19,7 @@ pub enum PipelineKind {
 		push_constants: Vec<PushConstantRange>,
 	},
 	Raster(Box<RasterPipeline>),
+	Screen(ScreenPipeline),
 	/// A screen pass whose shader is a `Tile` stage shader. The pass that runs it supplies its outputs' formats, which
 	/// the pipeline is compiled for on platforms that run the shader as a tile function.
 	Tile {
@@ -61,12 +62,34 @@ pub struct RasterPipeline {
 	pub depth_compare: DepthCompare,
 }
 
+/// The `ScreenPipeline` struct holds the portable state needed by a [`PipelineKind`] that runs a `Screen` stage shader once
+/// per pixel of a render pass.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct ScreenPipeline {
+	/// The `Screen` stage shader, or `None` when the renderer supplies one with its request.
+	#[serde(default)]
+	pub shader: Option<Link<Shader>>,
+	#[serde(default)]
+	pub push_constants: Vec<PushConstantRange>,
+	pub attachments: Vec<Attachment>,
+	#[serde(default)]
+	pub depth_write: bool,
+	/// Compares the draw's depth, which is always the far plane, with the depth attachment.
+	#[serde(default = "default_screen_depth_compare")]
+	pub depth_compare: DepthCompare,
+}
+
+const fn default_screen_depth_compare() -> DepthCompare {
+	DepthCompare::Always
+}
+
 impl PipelineKind {
 	/// Returns the name of the kind, as the `type` field of a `.pipeline` file and the `kind` query property spell it.
 	pub fn name(&self) -> &'static str {
 		match self {
 			Self::Compute { .. } => "compute",
 			Self::Raster(_) => "raster",
+			Self::Screen(_) => "screen",
 			Self::Tile { .. } => "tile",
 			Self::Fused { .. } => "fused",
 		}
@@ -252,6 +275,7 @@ fn pipeline_references(pipeline: &Pipeline) -> Vec<&str> {
 	match &pipeline.kind {
 		PipelineKind::Compute { shader, .. } | PipelineKind::Tile { shader, .. } => vec![shader.id().as_str()],
 		PipelineKind::Raster(raster) => raster.shaders.iter().map(|shader| shader.id().as_str()).collect(),
+		PipelineKind::Screen(screen) => screen.shader.iter().map(|shader| shader.id().as_str()).collect(),
 		PipelineKind::Fused { shader, steps, .. } => std::iter::once(shader.id().as_str())
 			.chain(steps.iter().map(|step| step.id().as_str()))
 			.collect(),

@@ -31,6 +31,7 @@ impl Device {
 			kind: PipelineKind::RayTracing,
 			native: NativePipeline::RayTracing(Box::new(state)),
 			has_mesh_shader: false,
+			screen: false,
 			vertex_strides: SmallVec::new(),
 		}
 	}

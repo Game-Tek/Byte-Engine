@@ -255,6 +255,8 @@ impl Shader {
 pub(crate) struct Pipeline {
 	pipeline: vk::Pipeline,
 	layout: PipelineLayout,
+	/// Whether screen draws use the pipeline.
+	screen: bool,
 	/// What traces need of a ray tracing pipeline, and `None` for other pipelines.
 	ray_tracing: Option<Box<ray_tracing::RayTracingPipelineState>>,
 }

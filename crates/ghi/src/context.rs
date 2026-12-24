@@ -491,6 +491,11 @@ pub trait ContextCreate {
 	/// Creates a graphics/rasterization pipeline from a builder.
 	fn create_raster_pipeline(&mut self, builder: crate::resources::pipelines::raster::Builder) -> PipelineHandle;
 
+	/// Creates a pipeline that runs one shader per pixel of a render pass.
+	///
+	/// Next, bind it with [`crate::submission::command_buffer::RasterizationRenderPassMode::bind_screen_pipeline`].
+	fn create_screen_pipeline(&mut self, builder: crate::resources::pipelines::screen::Builder) -> PipelineHandle;
+
 	/// Creates a compute pipeline.
 	fn create_compute_pipeline(&mut self, builder: crate::resources::pipelines::compute::Builder) -> PipelineHandle;
 
@@ -591,6 +596,10 @@ macro_rules! delegate_context_create_to_device {
 
 		fn create_raster_pipeline(&mut self, builder: $crate::resources::pipelines::raster::Builder) -> $crate::PipelineHandle {
 			self.device.create_raster_pipeline(builder)
+		}
+
+		fn create_screen_pipeline(&mut self, builder: $crate::resources::pipelines::screen::Builder) -> $crate::PipelineHandle {
+			self.device.create_screen_pipeline(builder)
 		}
 
 		fn create_compute_pipeline(&mut self, builder: $crate::resources::pipelines::compute::Builder) -> $crate::PipelineHandle {

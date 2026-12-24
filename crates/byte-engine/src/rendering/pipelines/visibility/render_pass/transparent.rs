@@ -208,7 +208,7 @@ impl TransparentDraw<'_> {
 	/// Records the transparent render pass, then the reflection trace, its temporal blend, and the composite.
 	pub(super) fn record(&self, c: &mut ghi::implementation::CommandBufferRecording) {
 		use ghi::submission::command_buffer::{
-			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _,
+			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundScreenPipelineMode as _,
 			CommandBufferRecording as _, CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
 		};
 
@@ -247,9 +247,9 @@ impl TransparentDraw<'_> {
 				),
 			];
 			let c = c.start_render_pass(self.extent, &attachments);
-			let bound = c.bind_raster_pipeline(depth_copy);
+			let bound = c.bind_screen_pipeline(depth_copy);
 			bound.bind_descriptor_sets(&[pass.depth_copy_descriptor_set]);
-			bound.draw(3, 1, 0, 0);
+			bound.draw_screen();
 			// The prepass keeps the nearest blended surface in depth, against the opaque layer's occlusion pyramid. The
 			// sink's camera is the one view both draws cull against.
 			let ranges = [(self.dispatch, Some(prepass))];
@@ -297,9 +297,9 @@ impl TransparentDraw<'_> {
 			c.start_region(|label| label.write_str("Transparent SSR Composite"));
 			let attachments = [lit];
 			let render_pass = c.start_render_pass(self.extent, &attachments);
-			let bound = render_pass.bind_raster_pipeline(composite);
+			let bound = render_pass.bind_screen_pipeline(composite);
 			bound.bind_descriptor_sets(&[pass.reflections_descriptor_set]);
-			bound.draw(3, 1, 0, 0);
+			bound.draw_screen();
 			render_pass.end_render_pass();
 			c.end_region();
 		});

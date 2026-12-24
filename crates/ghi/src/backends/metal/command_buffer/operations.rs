@@ -1056,6 +1056,17 @@ impl RasterizationRenderPassMode for CommandBufferRecording<'_> {
 		self.bind_pipeline(pipeline_handle)
 	}
 
+	fn bind_screen_pipeline(
+		&mut self,
+		pipeline_handle: graphics_hardware_interface::PipelineHandle,
+	) -> &mut impl BoundScreenPipelineMode {
+		let pipeline = &self.device.pipelines[pipeline_handle.index() as usize].pipeline;
+		if !matches!(pipeline, PipelineState::Raster(raster) if raster.screen) {
+			crate::resources::pipelines::screen::not_a_screen_pipeline(pipeline_handle);
+		}
+		self.bind_pipeline(pipeline_handle)
+	}
+
 	fn bind_tile_pipeline(
 		&mut self,
 		pipeline_handle: graphics_hardware_interface::PipelineHandle,
@@ -1175,6 +1186,12 @@ impl BoundPipelineLayoutMode for CommandBufferRecording<'_> {
 		if let Some(state) = self.encoder.as_mut() {
 			state.push_constants_dirty = true;
 		}
+	}
+}
+
+impl BoundScreenPipelineMode for CommandBufferRecording<'_> {
+	fn draw_screen(&mut self) {
+		self.draw(crate::resources::pipelines::screen::VERTEX_COUNT, 1, 0, 0);
 	}
 }
 

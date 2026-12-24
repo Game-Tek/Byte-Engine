@@ -195,6 +195,12 @@ pub trait RasterizationRenderPassMode: CommonCommandBufferMode {
 	/// Binds a raster pipeline for subsequent draw commands in the render pass.
 	fn bind_raster_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut impl BoundRasterizationPipelineMode;
 
+	/// Binds a screen pipeline, which shades the pass's pixels without geometry. Raster and screen draws mix in one pass.
+	///
+	/// Panics if `pipeline_handle` isn't from [`crate::ContextCreate::create_screen_pipeline`]. Next, record
+	/// [`BoundScreenPipelineMode::draw_screen`].
+	fn bind_screen_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut impl BoundScreenPipelineMode;
+
 	/// Binds a tile pipeline inside an open [`CommandBufferRecording::start_tiled_render_pass`] for on-chip attachment access; panics without tile support.
 	#[allow(unreachable_code, unused_variables)]
 	fn bind_tile_pipeline(
@@ -258,6 +264,14 @@ pub trait BoundRasterizationPipelineMode: BoundPipelineLayoutMode + Rasterizatio
 
 	/// Records a non-indexed draw using GPU-written `[vertex_count, instance_count, first_vertex, first_instance]` at `entry_index`.
 	fn draw_indirect<const N: usize>(&mut self, buffer: BufferHandle<[[u32; 4]; N]>, entry_index: usize);
+}
+
+/// The `BoundScreenPipelineMode` trait provides the draw command for a bound screen pipeline.
+pub trait BoundScreenPipelineMode: BoundPipelineLayoutMode + RasterizationRenderPassMode {
+	/// Runs the pipeline's shader once for each pixel the scissor keeps and the depth test passes.
+	///
+	/// The draw's depth is the far plane, a reversed depth of `0.0`.
+	fn draw_screen(&mut self);
 }
 
 /// The `BoundComputePipelineMode` trait provides dispatch commands for a bound compute pipeline.

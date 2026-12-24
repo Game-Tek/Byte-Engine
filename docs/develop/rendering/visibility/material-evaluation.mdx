@@ -267,7 +267,7 @@ rasterizer's derivatives. A material without an arm keeps an `opacity` of 1.
 
 The masked pipelines are the solid `.pipeline` assets with a coverage shader as
 their fragment: the loader requests each through
-`PipelineManagerClient::request_pipeline_with_fragment`, because the compiled
+`PipelineManagerClient::request_pipeline_with_shader`, because the compiled
 shader's ID changes with what it holds. The manager publishes them in
 `RenderInfo::coverage_pipelines`, and keeps a masked material unavailable until
 both coverage shaders hold its arm. A development build rebakes both when one

@@ -14,11 +14,11 @@ use ghi::{
 	BufferDescriptor, BufferStridedRange, DataTypes, Formats, HostAccess, Layouts, QueueHandle, ShaderTypes, Uses,
 	submission::command_buffer::{
 		BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _,
-		BoundRayTracingPipelineMode as _, CommandBufferRecording, CommonCommandBufferMode as _,
+		BoundRayTracingPipelineMode as _, BoundScreenPipelineMode as _, CommandBufferRecording, CommonCommandBufferMode as _,
 		RasterizationRenderPassMode as _,
 	},
 	submission::frame::Frame as _,
-	resources::pipelines::{self, PushConstantRange, ShaderParameter, VertexElement, raster::AttachmentDescriptor},
+	resources::pipelines::{self, PushConstantRange, ShaderParameter, VertexElement, raster::{AttachmentDescriptor, DepthCompare}},
 	submission::queue::{FrameRequest, Queue as _, QueueExecution as _},
 	resources::rt,
 	resources::shader::{CompiledShaderSource, ShaderSource},
@@ -59,6 +59,8 @@ mod raster;
 mod ray_tracing;
 #[path = "rendering/resources.rs"]
 mod resources;
+#[path = "rendering/screen.rs"]
+mod screen;
 #[path = "rendering/upscaler.rs"]
 mod upscaler;
 
@@ -203,7 +205,14 @@ scenarios! {
 	raster_pipeline_can_disable_depth_writes => run(raster::render_without_depth_writes);
 	render_pass_without_attachments_writes_through_image_atomics =>
 		run(raster::render_without_attachments_through_image_atomics);
-	render_pass_draws_read_earlier_draws_attachments => run(raster::render_pass_draws_read_earlier_draws_attachments);
+	render_pass_draws_read_earlier_draws_attachments => run(|context, queue_handle| {
+		raster::render_pass_draws_read_earlier_draws_attachments(context, queue_handle, raster::AttachmentReads::Raster)
+	});
+	screen_draws_read_earlier_draws_attachments => run(|context, queue_handle| {
+		raster::render_pass_draws_read_earlier_draws_attachments(context, queue_handle, raster::AttachmentReads::Screen)
+	});
+	screen_draws_select_pixels_by_depth => run(screen::screen_draws_select_pixels_by_depth);
+	screen_draws_cover_the_scissor => run(screen::screen_draws_cover_the_scissor);
 
 	resize_render_target => run(|context, queue_handle| resources::resize(context, queue_handle, ghi::Copies::PerFrame));
 	resize_static_render_target => run(|context, queue_handle| resources::resize(context, queue_handle, ghi::Copies::One));

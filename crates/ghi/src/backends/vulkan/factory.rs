@@ -300,7 +300,7 @@ impl Context {
 impl Frame<'_> {
 	/// Interns a raster pipeline that a factory thread already compiled into this frame's device.
 	pub fn intern_raster_pipeline(&mut self, pipeline: RasterPipeline) -> graphics_hardware_interface::PipelineHandle {
-		self.device.add_pipeline(pipeline.pipeline, pipeline.layout)
+		self.device.add_raster_pipeline(pipeline)
 	}
 
 	/// Interns a factory-built compute pipeline into this frame's device.

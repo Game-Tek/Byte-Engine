@@ -12,8 +12,8 @@ use crate::{
 	ImageOrSwapchain, ResourceCollection,
 	submission::command_buffer::{
 		BoundComputePipelineMode, BoundPipelineLayoutMode, BoundRasterizationPipelineMode, BoundRayTracingPipelineMode,
-		BoundTilePipelineMode, CommandBufferRecording as CommandBufferRecordingTrait, CommonCommandBufferMode,
-		ComputeRecording as ComputeRecordingTrait, RasterizationRenderPassMode,
+		BoundScreenPipelineMode, BoundTilePipelineMode, CommandBufferRecording as CommandBufferRecordingTrait,
+		CommonCommandBufferMode, ComputeRecording as ComputeRecordingTrait, RasterizationRenderPassMode,
 		TransferRecording as TransferRecordingTrait,
 	},
 	resources::descriptors::DescriptorSetHandle,

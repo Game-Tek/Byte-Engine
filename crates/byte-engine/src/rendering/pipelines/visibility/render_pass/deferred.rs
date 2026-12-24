@@ -38,13 +38,13 @@ pub(crate) const LIGHTING_LOCAL_PIPELINE: &str = "byte_engine/rendering/visibili
 pub(crate) const LIGHTING_LOCAL_COMPACT_PIPELINE: &str =
 	"byte_engine/rendering/visibility/deferred-lighting-local-compact.pipeline";
 
-/// The raster pipeline the surface shaders draw with; the loader gives each one its surface shader as the fragment.
+/// The screen pipeline the surface shaders draw with; the loader gives each one its surface shader.
 pub(crate) const SURFACE_PIPELINE: &str = "byte_engine/rendering/visibility/deferred-surface.pipeline";
 
 /// The 7-color-attachment compact surface pipeline (omitting `surface_indirect`).
 pub(crate) const SURFACE_COMPACT_PIPELINE: &str = "byte_engine/rendering/visibility/deferred-surface-compact.pipeline";
 
-/// The raster pipelines that write the background's motion (full 8-color, then compact 7-color).
+/// The screen pipelines that write the background's storage images (full 8-color, then compact 7-color).
 const BACKGROUND_PIPELINES: [&str; 2] = ["deferred-background", "deferred-background-compact"];
 
 /// The attachment index of `Lit` in the deferred render pass, right after the 5 core G-buffer attachments.
@@ -103,7 +103,7 @@ pub(super) struct DeferredEvaluation {
 	point_sampler: ghi::SamplerHandle,
 	/// Absent until the lighting shaders, which alone take the set's layer, compiled.
 	gbuffer_descriptor_set: Option<ghi::DescriptorSetHandle>,
-	/// The pipelines that write the background's motion (full, compact); see [`BACKGROUND_PIPELINES`].
+	/// The pipelines that write the background's storage images (full, compact); see [`BACKGROUND_PIPELINES`].
 	background: super::Pipelines<2>,
 }
 
@@ -158,7 +158,7 @@ impl DeferredEvaluation {
 		self.gbuffer_descriptor_set = Some(descriptor_set);
 	}
 
-	/// Returns the compiled pipeline that writes the background's motion (`use_indirect` selects 8-color vs 7-color),
+	/// Returns the compiled pipeline that writes the background's storage images (`use_indirect` selects 8-color vs 7-color),
 	/// or `None` while it is still compiling.
 	pub(super) fn background_pipeline(
 		&self,
@@ -181,6 +181,21 @@ impl DeferredEvaluation {
 	}
 }
 
+/// Shades the pixels that pass `pipeline`'s depth test.
+fn shade(
+	render_pass: &mut impl ghi::submission::command_buffer::RasterizationRenderPassMode,
+	pipeline: ghi::PipelineHandle,
+	descriptor_sets: &[ghi::DescriptorSetHandle],
+	push_constant: super::super::layout::shader_data::MaterialEvaluationPushConstant,
+) {
+	use ghi::submission::command_buffer::{BoundPipelineLayoutMode as _, BoundScreenPipelineMode as _};
+
+	let bound = render_pass.bind_screen_pipeline(pipeline);
+	bound.bind_descriptor_sets(descriptor_sets);
+	bound.write_push_constant(0, push_constant);
+	bound.draw_screen();
+}
+
 impl DeferredHandles {
 	/// Records the deferred render pass over `extent`: attaches the transient G-buffer, `Lit` as color attachment 6
 	/// (cleared to zero so sky pixels need no shader write), the transient local-diffuse target as color attachment 7
@@ -189,8 +204,8 @@ impl DeferredHandles {
 	/// across every surface draw and both lighting draws. When `local_lighting` is present, it runs first under its
 	/// screen-space scissor rect, writing local specular into `Lit` and local diffuse into attachment 7; the primary
 	/// `lighting_pipeline` then reads attachment 7 into `diffuse` (feeding subsurface scattering and SSGI race-free)
-	/// and additively blends into `Lit`. `background`, in a frame that writes motion, draws last and runs only at sky
-	/// pixels.
+	/// and additively blends into `Lit`. `background` draws last and runs only at sky pixels, whose storage images
+	/// no other draw writes.
 	pub(super) fn record(
 		&self,
 		c: &mut ghi::implementation::CommandBufferRecording,
@@ -199,14 +214,11 @@ impl DeferredHandles {
 		surfaces: impl IntoIterator<Item = ghi::PipelineHandle>,
 		lighting_pipeline: ghi::PipelineHandle,
 		local_lighting: Option<(ghi::PipelineHandle, ([u32; 2], utils::Extent))>,
-		background: Option<ghi::PipelineHandle>,
+		background: ghi::PipelineHandle,
 		descriptor_sets: [ghi::DescriptorSetHandle; 4],
 		push_constant: super::super::layout::shader_data::MaterialEvaluationPushConstant,
 	) {
-		use ghi::submission::command_buffer::{
-			BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
-			RasterizationRenderPassMode as _,
-		};
+		use ghi::submission::command_buffer::{CommandBufferRecording as _, RasterizationRenderPassMode as _};
 
 		let depth = ghi::AttachmentInformation::depth(
 			self.depth,
@@ -257,10 +269,7 @@ impl DeferredHandles {
 		};
 		let render_pass = c.start_render_pass(extent, attachment_slice);
 		for pipeline in surfaces {
-			let bound = render_pass.bind_raster_pipeline(pipeline);
-			bound.bind_descriptor_sets(&descriptor_sets);
-			bound.write_push_constant(0, push_constant);
-			bound.draw(3, 1, 0, 0);
+			shade(render_pass, pipeline, &descriptor_sets, push_constant);
 		}
 		if use_indirect {
 			render_pass.read_attachments(&[0, 1, 2, 3, 4, INDIRECT_ATTACHMENT as u8]);
@@ -271,23 +280,12 @@ impl DeferredHandles {
 		let lighting_sets = [scene, visibility, evaluation, shadows, self.gbuffer_descriptor_set];
 		if let Some((local_pipeline, (origin, scissor_extent))) = local_lighting {
 			render_pass.set_scissor(origin, scissor_extent);
-			let bound = render_pass.bind_raster_pipeline(local_pipeline);
-			bound.bind_descriptor_sets(&lighting_sets);
-			bound.write_push_constant(0, push_constant);
-			bound.draw(3, 1, 0, 0);
+			shade(render_pass, local_pipeline, &lighting_sets, push_constant);
 			render_pass.set_scissor([0, 0], extent);
 			render_pass.read_attachments(&[LOCAL_DIFFUSE_ATTACHMENT as u8]);
 		}
-		let bound = render_pass.bind_raster_pipeline(lighting_pipeline);
-		bound.bind_descriptor_sets(&lighting_sets);
-		bound.write_push_constant(0, push_constant);
-		bound.draw(3, 1, 0, 0);
-		if let Some(background) = background {
-			let bound = render_pass.bind_raster_pipeline(background);
-			bound.bind_descriptor_sets(&descriptor_sets);
-			bound.write_push_constant(0, push_constant);
-			bound.draw(3, 1, 0, 0);
-		}
+		shade(render_pass, lighting_pipeline, &lighting_sets, push_constant);
+		shade(render_pass, background, &descriptor_sets, push_constant);
 		render_pass.end_render_pass();
 	}
 }

@@ -190,7 +190,7 @@ pub(crate) fn compile_hlsl_source_to_dxil(
 fn dxil_target_profile(stage: ShaderTypes) -> Result<&'static str, String> {
 	match stage {
 		ShaderTypes::Vertex => Ok("vs_6_9"),
-		ShaderTypes::Fragment => Ok("ps_6_9"),
+		ShaderTypes::Fragment | ShaderTypes::Screen => Ok("ps_6_9"),
 		// A tile shader is baked as a compute shader outside Metal.
 		ShaderTypes::Compute | ShaderTypes::Tile => Ok("cs_6_9"),
 		ShaderTypes::Task => Ok("as_6_9"),

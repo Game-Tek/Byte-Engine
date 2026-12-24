@@ -30,6 +30,8 @@ pub struct Device {
 	/// draw in such a pass.
 	pub(super) shading_rate: Option<crate::ShadingRateSupport>,
 	pub(super) shaders: Vec<crate::backends::vulkan::Shader>,
+	/// The vertex shader of every screen pipeline, created with the first one.
+	pub(super) screen_vertex: Option<crate::ShaderHandle>,
 	/// The closest hits and ray generation shaders this factory compiled for its ray tracing pipelines, so a pipeline
 	/// built again with more hit groups compiles only the new ones.
 	pub(super) ray_tracing_libraries: crate::backends::vulkan::ray_tracing::Libraries,
@@ -175,6 +177,8 @@ pub struct ComputePipeline {
 pub struct RasterPipeline {
 	pub(crate) pipeline: vk::Pipeline,
 	pub(crate) layout: crate::backends::vulkan::PipelineLayout,
+	/// Whether screen draws use the pipeline.
+	pub(crate) screen: bool,
 }
 
 /// Returns `flag` when `condition` holds and no flags otherwise.

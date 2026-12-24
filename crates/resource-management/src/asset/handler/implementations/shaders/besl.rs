@@ -236,6 +236,7 @@ pub(crate) fn parse_shader_settings(spec: Option<&BEADType>) -> Result<ShaderGen
 		"Vertex" => ShaderGenerationSettings::vertex(),
 		"Fragment" if early_fragment_tests => ShaderGenerationSettings::fragment_with_early_tests(),
 		"Fragment" => ShaderGenerationSettings::fragment(),
+		"Screen" => ShaderGenerationSettings::screen(),
 		"RayGeneration" => ShaderGenerationSettings::ray_generation(),
 		"ClosestHit" => ShaderGenerationSettings::closest_hit(),
 		"Compute" => ShaderGenerationSettings::compute(workgroup()?),
@@ -264,7 +265,7 @@ pub(crate) fn parse_shader_settings(spec: Option<&BEADType>) -> Result<ShaderGen
 		}
 		stage => {
 			return Err(format!(
-				"Unsupported BESL shader stage '{stage}'. The most likely cause is a misspelled stage name. Set `stage` to `Vertex`, `Fragment`, `Compute`, `Tile`, `Task`, `Mesh`, `RayGeneration`, or `ClosestHit`."
+				"Unsupported BESL shader stage '{stage}'. The most likely cause is a misspelled stage name. Set `stage` to `Vertex`, `Fragment`, `Screen`, `Compute`, `Tile`, `Task`, `Mesh`, `RayGeneration`, or `ClosestHit`."
 			));
 		}
 	})
@@ -696,6 +697,7 @@ mod tests {
 		for (stage, expected) in [
 			("Vertex", ShaderTypes::Vertex),
 			("Fragment", ShaderTypes::Fragment),
+			("Screen", ShaderTypes::Screen),
 			("RayGeneration", ShaderTypes::RayGen),
 			("ClosestHit", ShaderTypes::ClosestHit),
 		] {

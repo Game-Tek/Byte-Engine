@@ -1104,7 +1104,7 @@ impl VisibilityRenderPass {
 			double_sided_masked,
 			render_info.coverage_pipelines.map(|coverage| coverage.impostor[0]),
 		];
-		// Deferred mode requires lighting pipelines (and background motion pipeline when velocity is read).
+		// Deferred mode requires the lighting pipelines and the one that shades the background.
 		// Surfel GI, Probe GI, and GI-off frames omit `surface_indirect` (attachment 7) via the compact 7-color pipelines.
 		let use_gbuffer_indirect = matches!(
 			indirect_diffuse,
@@ -1128,11 +1128,7 @@ impl VisibilityRenderPass {
 					)),
 					None => None,
 				};
-				let background = if self.velocity.is_read(sink) {
-					Some(deferred.background_pipeline(&pipelines, use_gbuffer_indirect)?)
-				} else {
-					None
-				};
+				let background = deferred.background_pipeline(&pipelines, use_gbuffer_indirect)?;
 				Some((use_gbuffer_indirect, primary, local, background))
 			}
 			None => None,

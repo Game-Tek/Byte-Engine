@@ -13,6 +13,8 @@ pub struct Factory {
 	pub(crate) compiler: Retained<ProtocolObject<dyn mtl::MTL4Compiler>>,
 	pub settings: crate::device::Features,
 	pub(crate) shaders: Vec<Shader>,
+	/// The vertex shader of every screen pipeline, created with the first one.
+	pub(crate) screen_vertex: Option<crate::ShaderHandle>,
 }
 
 impl Factory {
@@ -27,6 +29,7 @@ impl Factory {
 			compiler,
 			settings,
 			shaders: Vec::new(),
+			screen_vertex: None,
 		}
 	}
 }

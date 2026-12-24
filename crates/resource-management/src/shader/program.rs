@@ -367,6 +367,8 @@ pub(crate) fn prepare_besl_shader(
 	parsed: besl::parser::Node<'_>,
 	settings: &ShaderGenerationSettings,
 ) -> Result<PreparedBeslShader, String> {
+	// A screen shader lowers to a fragment shader, but keeps its stage so only screen pipelines run it.
+	let screen = matches!(settings.stage, Stages::Screen);
 	let (mut program, mut interface, stage) =
 		prepare_shader_with_options(builtins, parsed, &settings.name, settings.stage, settings.flatten_sets)?;
 	let settings = ShaderGenerationSettings {
@@ -380,7 +382,7 @@ pub(crate) fn prepare_besl_shader(
 	}
 
 	Ok(PreparedBeslShader {
-		stage: stage.into(),
+		stage: if screen { ShaderTypes::Screen } else { stage.into() },
 		interface,
 		lowered,
 		source: None,

@@ -56,18 +56,25 @@ impl PlatformShaderLanguage {
 	///
 	/// Metal runs a `Tile` shader as a tile function, unchanged. Other platforms run it as a compute shader: the tile
 	/// stage's rules are checked while the program still has its outputs, and [`tile::lower_as_compute`] then rewrites
-	/// it. Every other stage runs as itself. `name` names the shader in errors. Call it after [`tile::reflect`] and
+	/// it. Every platform runs a `Screen` shader as a fragment shader that tests depth first, unless it returns `depth`.
+	/// Every other stage runs as itself. `name` names the shader in errors. Call it after [`tile::reflect`] and
 	/// before evaluating the program's sets.
 	pub(crate) fn lower_stage(self, stage: Stages, name: &str, program: &mut besl::Program) -> Result<Stages, String> {
-		let Stages::Tile { local_size, .. } = stage else {
-			return Ok(stage);
-		};
-		if self.is_msl() {
-			return Ok(stage);
+		match stage {
+			Stages::Screen => {
+				super::validate_stage(stage, name, program)?;
+				let writes_depth = program.get_main().is_some_and(|main| super::returns_depth(program, &main));
+				Ok(Stages::Fragment {
+					early_fragment_tests: !writes_depth,
+				})
+			}
+			Stages::Tile { local_size, .. } if !self.is_msl() => {
+				super::validate_stage(stage, name, program)?;
+				tile::lower_as_compute(program)?;
+				Ok(Stages::Compute { local_size })
+			}
+			stage => Ok(stage),
 		}
-		super::validate_stage(stage, name, program)?;
-		tile::lower_as_compute(program)?;
-		Ok(Stages::Compute { local_size })
 	}
 
 	pub const fn is_glsl(self) -> bool {

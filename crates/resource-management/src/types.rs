@@ -54,6 +54,9 @@ pub enum ShaderTypes {
 	Fragment,
 	/// A compute shader.
 	Compute,
+	/// A screen shader, which runs once per pixel of a screen draw. Its artifact is a fragment shader; see
+	/// [`Stages::Screen`](crate::shader::generator::Stages::Screen).
+	Screen,
 	/// A tile shader: compute-like, with color attachments as outputs. See
 	/// [`Stages::Tile`](crate::shader::generator::Stages::Tile).
 	Tile,
@@ -71,6 +74,7 @@ impl From<crate::shader::generator::Stages> for ShaderTypes {
 		match stage {
 			Stages::Vertex => Self::Vertex,
 			Stages::Fragment { .. } => Self::Fragment,
+			Stages::Screen => Self::Screen,
 			Stages::Compute { .. } => Self::Compute,
 			Stages::Tile { .. } => Self::Tile,
 			Stages::Task { .. } => Self::Task,

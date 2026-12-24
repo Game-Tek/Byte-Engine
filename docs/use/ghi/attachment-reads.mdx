@@ -36,14 +36,19 @@ pass's order and formats. The pipeline that draws after the read marks the
 attachments it reads as unwritten, so they keep the earlier draws' values:
 
 ```rust
-use ghi::resources::pipelines::raster::AttachmentDescriptor;
+use ghi::resources::pipelines::{raster::AttachmentDescriptor, screen};
 
 let geometry_attachments = [AttachmentDescriptor::new(color_format), AttachmentDescriptor::new(Formats::RGBA16F)];
 let lighting_attachments = [
 	AttachmentDescriptor::new(color_format),
 	AttachmentDescriptor::new(Formats::RGBA16F).unwritten(),
 ];
+let lighting_pipeline = context.create_screen_pipeline(screen::Builder::new(&[], lighting_shader, &lighting_attachments));
 ```
+
+A draw that shades every pixel, such as this lighting draw, takes a
+[screen pipeline](/docs/use/ghi/screen-passes). A raster pipeline reads
+attachments the same way.
 
 The lighting shader reads the image through an input attachment binding, of
 kind `ResourceKind::InputAttachment`, whose attachment index is the
@@ -62,8 +67,8 @@ attachment's index in the pass. Write the image into that binding with
 use ghi::{
 	AttachmentInformation, ClearValue, Layouts, LoadOp, StoreOp,
 	submission::command_buffer::{
-		BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
-		RasterizationRenderPassMode as _,
+		BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, BoundScreenPipelineMode as _,
+		CommandBufferRecording as _, RasterizationRenderPassMode as _,
 	},
 };
 use utils::RGBA;
@@ -75,9 +80,9 @@ let attachments = [
 let pass = recording.start_render_pass(extent, &attachments);
 pass.bind_raster_pipeline(geometry_pipeline).draw_mesh(&mesh);
 pass.read_attachments(&[1]);
-let lighting = pass.bind_raster_pipeline(lighting_pipeline);
+let lighting = pass.bind_screen_pipeline(lighting_pipeline);
 lighting.bind_descriptor_sets(&[normals_set]);
-lighting.draw(3, 1, 0, 0);
+lighting.draw_screen();
 pass.end_render_pass();
 ```
 

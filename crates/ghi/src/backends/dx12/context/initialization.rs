@@ -373,6 +373,7 @@ impl Device {
 			indirect_draw_signature: None,
 			indirect_mesh_dispatch_signature: None,
 			shaders: Vec::new(),
+			screen_vertex: None,
 			swapchains: Default::default(),
 			synchronizers: Vec::new(),
 			synchronizer_masters: Vec::new(),
@@ -502,7 +503,7 @@ impl Device {
 	pub(crate) fn dxc_target(stage: ShaderTypes) -> &'static str {
 		match stage {
 			ShaderTypes::Vertex => "vs_6_9",
-			ShaderTypes::Fragment => "ps_6_9",
+			ShaderTypes::Fragment | ShaderTypes::Screen => "ps_6_9",
 			ShaderTypes::Compute => "cs_6_9",
 			ShaderTypes::Task => "as_6_9",
 			ShaderTypes::Mesh => "ms_6_9",

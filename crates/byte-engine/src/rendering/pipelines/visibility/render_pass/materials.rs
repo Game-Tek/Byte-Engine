@@ -261,8 +261,8 @@ impl MaterialEvaluationPass {
 	/// opaque instance is active, because it also writes the background's zeros, which pixel mapping writes in the list
 	/// modes. Every pixel is rebuilt and shaded from the sink's camera at `camera_view` in the scene's views.
 	///
-	/// In a deferred bake, `lighting_pipeline` holds the compiled lighting pipelines and, in a frame that writes motion,
-	/// the background's, and the evaluations are surface shaders: the phase records the deferred render pass instead,
+	/// In a deferred bake, `lighting_pipeline` holds the compiled lighting pipelines and the background's, and the
+	/// evaluations are surface shaders: the phase records the deferred render pass instead,
 	/// see [`DeferredEvaluation::record`].
 	pub(super) fn prepare<'a>(
 		&self,
@@ -277,7 +277,7 @@ impl MaterialEvaluationPass {
 			bool,
 			ghi::PipelineHandle,
 			Option<(ghi::PipelineHandle, ([u32; 2], Extent))>,
-			Option<ghi::PipelineHandle>,
+			ghi::PipelineHandle,
 		)>,
 	) -> impl RenderPassFunction + use<'a> {
 		let deferred = self

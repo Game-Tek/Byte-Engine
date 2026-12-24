@@ -531,6 +531,21 @@ nothing the caller writes afterwards lands.
 The VM unwinds the whole call stack at a bail-out, as if `main` had returned.
 That's what passing it up through each `?` does, without a check per call.
 
+## Lower screen shaders
+
+The generators have no code of their own for a
+[screen shader](/docs/reference/besl/interface#screen-entry-points).
+`PlatformShaderLanguage::lower_stage` checks the program against the stage's
+rules in `stage_rules.rs`, then returns a fragment stage, as it returns a compute
+stage for a tile shader on platforms without tile shaders. Early fragment tests
+are on unless the program returns a `depth` output, which the test has to wait
+for.
+
+`prepare_besl_shader` stores the stage the author declared, `Screen`, and not the
+lowered one. The GHI relies on it to tell a screen shader from a fragment shader,
+so don't store the lowered stage. The VM runs a screen shader as it runs a
+fragment shader, one pixel at a time.
+
 ## Generate ray tracing shaders
 
 The MSL, GLSL, and HLSL generators lower ray tracing. Each follows the contract

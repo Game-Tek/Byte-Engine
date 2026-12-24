@@ -20,7 +20,7 @@ pub mod spirv;
 mod stage_rules;
 pub mod tile;
 
-pub(crate) use stage_rules::validate_stage;
+pub(crate) use stage_rules::{returns_depth, validate_stage};
 
 #[cfg(test)]
 mod fixtures {

@@ -81,7 +81,7 @@ compares it, and a fragment that passes writes it to the depth attachment. It
 isn't a color attachment, so the color fields take their locations as if it
 weren't declared. Its type is `f32`; another type is an error. A draw whose
 fragment stage returns it can't reject fragments before shading them, so return
-it only from draws that need it, such as a full-screen draw that fills a depth
+it only from draws that need it, such as a screen draw that fills a depth
 attachment from a depth image:
 
 ```rust
@@ -216,6 +216,51 @@ The shaders of one pipeline follow these rules:
 
 How a pipeline maps records to hit groups, and how instances give hits their
 records, is in [Trace rays](/docs/use/ghi/ray-tracing).
+
+## Screen entry points
+
+A screen shader runs once for each pixel that a screen draw covers, which is
+every pixel of the render pass inside its scissor rectangle. It has no
+geometry: it takes no `interface` parameter and no vertex stage feeds it. It
+returns its results in an `output` record, as a fragment shader does:
+
+```rust
+main: fn (input: StageInput, surface: Surface) -> output { lit: vec4f } | () {
+	let normal: vec4f = load(surface.normal);
+	when normal.w == 0.0 {
+		true => {
+			return ();
+		}
+		false => {}
+	}
+	return { lit: texture_lod(surface.environment, vec2f(normal.x, normal.y)) };
+}
+```
+
+A screen shader follows these rules:
+
+- It reads the pixel it shades from `input.pixel` or `input.thread_id`, which
+  hold the same value. It has no `primitive_index`.
+- It reads the attachments of its render pass with
+  [`load`](#input-attachments), which reaches only its own pixel. It can sample
+  or fetch any other texture at any coordinate.
+- It can return a `depth` output field and can
+  [bail out](/docs/reference/besl/language#bail-out-of-a-fragment) with `| ()`,
+  as a fragment shader can. It also has derivatives, so it can call `sample`,
+  `fwidth`, `dfdx`, and `dfdy`.
+- It doesn't use `workgroup` storage, `workgroup_barrier`, or subgroup
+  intrinsics, and it doesn't read `thread_idx`, `thread_layer`,
+  `threadgroup_position`, or `subgroup_lane_index`.
+
+A screen draw's depth is `0.0`, the far plane of a reversed depth buffer. An
+`equal` depth comparison therefore selects the pixels no surface covers, and
+`not_equal` selects the covered ones.
+
+The depth test runs before the shader, and a pixel that fails it doesn't run
+the shader, so the shader writes no storage image or buffer there. When the
+pipeline writes depth, a pixel that passes the test writes it even if the
+shader then bails out. A shader that returns `depth` is the exception: the test
+compares the returned depth, so it runs after the shader.
 
 ## Tile entry points
 
@@ -354,7 +399,8 @@ Fragment shaders can also read `input.pixel`, the `vec2u` pixel the fragment
 shades: the whole part of its window coordinates, counted from the top-left
 pixel, `(0, 0)`, of the render pass. It doesn't consume an interface location.
 
-This value is available only in the fragment stage.
+`primitive_index` is available only in the fragment stage, and `pixel` only in
+the fragment and screen stages.
 
 Fragment shaders can also read `input.thread_id`, the `vec2u` pixel of the
 render target the fragment covers, counted from the top-left corner: the
@@ -366,6 +412,9 @@ integer part of the fragment's window position.
 
 In VM tests, the execution config's invocation coordinate supplies it, as it
 does for a compute shader.
+
+Screen shaders read `pixel` and `thread_id` too, with the same values and
+mappings.
 
 Compute shaders can read their dispatch and lane values from the same parameter:
 
@@ -387,8 +436,8 @@ main: fn (input: StageInput) -> void {
 | `subgroup_lane_index` | `u32` | Lane index inside the current subgroup. |
 
 These values are available only in the compute stage, except `thread_id` and
-`thread_idx`, which tile shaders read too, and `thread_id`, which fragment
-shaders read as their pixel. Pass a value to a helper function
+`thread_idx`, which tile shaders read too, and `thread_id`, which fragment and
+screen shaders read as their pixel. Pass a value to a helper function
 when code outside `main` needs it.
 
 Tile shaders also read `extent`, a `vec2u` that holds the width and height of
@@ -788,7 +837,7 @@ packed_normal: descriptor<{ type: InputAttachment<r32ui>, binding: 1, access: re
 | `InputAttachment` | Floating-point, unsigned normalized, signed normalized, and sRGB color formats | `vec4f`, decoded like a sampled texel |
 | `InputAttachment<r32ui>` | `U32` | `vec4u` with the texel in `x` |
 
-- Only fragment shaders declare an input attachment. Another stage that
+- Only fragment, screen, and tile shaders declare an input attachment. Another stage that
   declares one is an error.
 - `access` is `read`. The descriptor takes no `count`, `memory`, or `sampler`.
 - `attachment` ranges from `0` through `7`. Two input attachments of one
@@ -804,8 +853,8 @@ On Direct3D 12 it reads the attachment's image as a shader resource.
 ## Standalone stage metadata
 
 Standalone `.besl` assets require an adjacent `.besl.bead` file. Set `stage` to
-`Vertex`, `Fragment`, `Compute`, `Tile`, `Task`, `Mesh`, `RayGeneration`, or
-`ClosestHit`.
+`Vertex`, `Fragment`, `Screen`, `Compute`, `Tile`, `Task`, `Mesh`,
+`RayGeneration`, or `ClosestHit`.
 
 Compute, task, and mesh stages can set `workgroup` with up to three positive
 dimensions. Omitted dimensions default to `1`, and omitting `workgroup` uses
@@ -850,7 +899,7 @@ Fragment stages can set `early_fragment_tests` to `true` to run
 { "stage": "Fragment", "early_fragment_tests": true }
 ```
 
-`Vertex`, `Fragment`, `RayGeneration`, and `ClosestHit` stages don't accept
+`Vertex`, `Fragment`, `Screen`, `RayGeneration`, and `ClosestHit` stages don't accept
 `workgroup`, `tile`, or mesh limits. Only `Fragment` stages accept
 `early_fragment_tests`.
 
@@ -962,6 +1011,7 @@ The normal generators support these stage and output-language combinations:
 | --- | --- | --- | --- |
 | Vertex | Supported | Supported | Supported |
 | Fragment | Supported | Supported | Supported |
+| Screen | Supported as a fragment shader | Supported as a pixel shader | Supported as a fragment function |
 | Compute | Supported | Supported | Supported |
 | Tile | Supported as a compute shader | Supported as a compute shader | Supported as a tile function |
 | Task | Supported through `GL_EXT_mesh_shader` | Supported as an amplification shader | Supported as an object stage |

@@ -197,6 +197,11 @@ impl<'p> Generator<'p> {
 				}
 			}
 			Stages::Compute { .. } => glsl_block.push_str("#pragma shader_stage(compute)\n"),
+			Stages::Screen => {
+				unreachable!(
+					"A screen shader reaches GLSL already lowered to a fragment shader by `PlatformShaderLanguage::lower_stage`."
+				)
+			}
 			Stages::Tile { .. } => {
 				unreachable!(
 					"A tile shader reaches GLSL already rewritten into a compute shader by `PlatformShaderLanguage::lower_stage`."

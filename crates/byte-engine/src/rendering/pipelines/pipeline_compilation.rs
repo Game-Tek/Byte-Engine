@@ -159,7 +159,7 @@ impl PipelineManagerClient {
 	pub fn request_pipeline(&self, id: &str) -> PipelineRef {
 		self.request(PipelineRequestKind::Resource {
 			id: id.to_string(),
-			fragment: None,
+			shader: None,
 			target: None,
 		})
 	}
@@ -168,16 +168,17 @@ impl PipelineManagerClient {
 	pub(crate) fn request_pipeline_for_target(&self, id: &str, target: ghi::Formats) -> PipelineRef {
 		self.request(PipelineRequestKind::Resource {
 			id: id.to_string(),
-			fragment: None,
+			shader: None,
 			target: Some(target),
 		})
 	}
 
-	/// Requests raster pipeline `id` with `fragment` overriding or supplying its fragment shader (for bake-assembled shaders).
-	pub(crate) fn request_pipeline_with_fragment(&self, id: &str, fragment: &str) -> PipelineRef {
+	/// Requests pipeline `id` with `shader` in place of a raster pipeline's fragment shader or a screen pipeline's shader
+	/// (for bake-assembled shaders).
+	pub(crate) fn request_pipeline_with_shader(&self, id: &str, shader: &str) -> PipelineRef {
 		self.request(PipelineRequestKind::Resource {
 			id: id.to_string(),
-			fragment: Some(fragment.to_string()),
+			shader: Some(shader.to_string()),
 			target: None,
 		})
 	}
@@ -341,8 +342,8 @@ impl PipelineManagerServer {
 		let resources = resources.requests(refreshes);
 		while let Ok(PipelineRequest { key, revision, kind }) = self.requests.recv().await {
 			let result = match kind {
-				PipelineRequestKind::Resource { id, fragment, target } => {
-					self.compile_resource_pipeline(resources, key, revision, &id, fragment.as_deref(), target)
+				PipelineRequestKind::Resource { id, shader, target } => {
+					self.compile_resource_pipeline(resources, key, revision, &id, shader.as_deref(), target)
 						.await
 				}
 				PipelineRequestKind::SpecializedCompute(request) => {
@@ -358,14 +359,14 @@ impl PipelineManagerServer {
 		}
 	}
 
-	/// Loads a pipeline's dependency graph and compiles it, optionally overriding its fragment shader or first attachment format.
+	/// Loads a pipeline's dependency graph and compiles it, optionally overriding its shader or first attachment format.
 	async fn compile_resource_pipeline(
 		&mut self,
 		resources: resource_management::resource::Requests<'_>,
 		key: PipelineRef,
 		revision: u64,
 		id: &str,
-		fragment: Option<&str>,
+		shader_override: Option<&str>,
 		target: Option<ghi::Formats>,
 	) -> Result<(DetachedPipeline, Arc<[SetLayout]>), String> {
 		use ghi::{Device as _, resources::pipelines::raster};
@@ -383,6 +384,7 @@ impl PipelineManagerServer {
 			| PipelineKind::Tile { push_constants, .. }
 			| PipelineKind::Fused { push_constants, .. } => push_constants,
 			PipelineKind::Raster(raster_pipeline) => &raster_pipeline.push_constants,
+			PipelineKind::Screen(screen_pipeline) => &screen_pipeline.push_constants,
 		};
 		let ranges = push_constants
 			.iter()
@@ -402,7 +404,6 @@ impl PipelineManagerServer {
 				let RasterPipeline {
 					shaders,
 					vertex_elements,
-					attachments,
 					face_winding,
 					cull_mode,
 					fill_mode,
@@ -415,11 +416,11 @@ impl PipelineManagerServer {
 					utils::r#async::try_join_all(shaders.iter().map(|shader| shared_shader(&self.shared, resources, shader)))
 						.await?;
 				// A fragment shader the request names takes the place of the one the pipeline lists.
-				if let Some(fragment) = fragment {
+				if let Some(fragment) = shader_override {
 					let fragment = shared_shader(&self.shared, resources, fragment).await?;
 					if !matches!(fragment.stage, ghi::ShaderTypes::Fragment) {
 						return Err(format!(
-							"Raster pipeline '{id}' was requested with shader '{}' as its fragment shader, which is another stage. The most likely cause is an assembled shader baked with the wrong generation settings. Bake it as a fragment shader.",
+							"Raster pipeline '{id}' was requested with shader '{}' as its fragment shader, which is another stage. The most likely cause is an assembled shader baked with the wrong generation settings. Bake it with the `Fragment` stage.",
 							fragment.id
 						));
 					}
@@ -443,12 +444,7 @@ impl PipelineManagerServer {
 						ghi::resources::pipelines::VertexElement::new(&element.name, data_type(element.format), element.binding)
 					})
 					.collect::<Vec<_>>();
-				// A format the request names takes the place of the first attachment's.
-				let targets = attachments
-					.iter()
-					.enumerate()
-					.map(|(index, value)| attachment(value, target.filter(|_| index == 0)))
-					.collect::<Vec<_>>();
+				let targets = attachments(&raster_pipeline.attachments, target);
 				let builder = raster::Builder::new(&ranges, &vertices, &parameters, &targets)
 					.name(&pipeline.name)
 					.face_winding(match face_winding {
@@ -465,20 +461,34 @@ impl PipelineManagerServer {
 						FillMode::Wireframe => raster::FillMode::Wireframe,
 					})
 					.depth_write(*depth_write)
-					.depth_compare(match depth_compare {
-						resource_management::resources::shading::pipeline::DepthCompare::GreaterEqual => {
-							raster::DepthCompare::GreaterEqual
-						}
-						resource_management::resources::shading::pipeline::DepthCompare::Equal => raster::DepthCompare::Equal,
-						resource_management::resources::shading::pipeline::DepthCompare::NotEqual => {
-							raster::DepthCompare::NotEqual
-						}
-						resource_management::resources::shading::pipeline::DepthCompare::Greater => {
-							raster::DepthCompare::Greater
-						}
-						resource_management::resources::shading::pipeline::DepthCompare::Always => raster::DepthCompare::Always,
-					});
+					.depth_compare(depth_compare_to_ghi(*depth_compare));
 				Ok((DetachedPipeline::Raster(self.factory.create_raster_pipeline(builder)), sets))
+			}
+			PipelineKind::Screen(screen_pipeline) => {
+				let shader = shader_override
+					.or(screen_pipeline.shader.as_ref().map(|shader| shader.as_str()))
+					.ok_or_else(|| {
+						format!(
+							"Screen pipeline '{id}' was requested without a shader. The most likely cause is a pipeline whose shader the renderer assembles, requested by ID alone. Name the shader in the pipeline's `shader` field or in the request."
+						)
+					})?;
+				let prepared = shared_shader(&self.shared, resources, shader).await?;
+				if !matches!(prepared.stage, ghi::ShaderTypes::Screen) {
+					return Err(format!(
+						"Screen pipeline '{id}' was requested with shader '{shader}', which is another stage. The most likely cause is an assembled shader baked with the wrong generation settings. Bake it with the `Screen` stage."
+					));
+				}
+				self.publish_sets(key, revision, &prepared.sets);
+				let handle = self.adopt_shader(&prepared)?;
+				let targets = attachments(&screen_pipeline.attachments, target);
+				let builder = ghi::resources::pipelines::screen::Builder::new(&ranges, prepared.parameter(&handle), &targets)
+					.name(&pipeline.name)
+					.depth_write(screen_pipeline.depth_write)
+					.depth_compare(depth_compare_to_ghi(screen_pipeline.depth_compare));
+				Ok((
+					DetachedPipeline::Raster(self.factory.create_screen_pipeline(builder)),
+					prepared.sets.clone(),
+				))
 			}
 		}
 	}
@@ -805,11 +815,40 @@ async fn shared_shader(
 	}
 }
 
+/// Converts a persisted pipeline's attachments. A `target` format takes the place of the first attachment's.
+fn attachments(
+	attachments: &[resource_management::resources::shading::pipeline::Attachment],
+	target: Option<ghi::Formats>,
+) -> Vec<ghi::resources::pipelines::raster::AttachmentDescriptor> {
+	attachments
+		.iter()
+		.enumerate()
+		.map(|(index, value)| attachment(value, target.filter(|_| index == 0)))
+		.collect()
+}
+
+/// Converts a persisted depth comparison into its GHI comparison.
+fn depth_compare_to_ghi(
+	compare: resource_management::resources::shading::pipeline::DepthCompare,
+) -> ghi::resources::pipelines::raster::DepthCompare {
+	use ghi::resources::pipelines::raster::DepthCompare;
+	use resource_management::resources::shading::pipeline::DepthCompare as Persisted;
+
+	match compare {
+		Persisted::GreaterEqual => DepthCompare::GreaterEqual,
+		Persisted::Equal => DepthCompare::Equal,
+		Persisted::NotEqual => DepthCompare::NotEqual,
+		Persisted::Greater => DepthCompare::Greater,
+		Persisted::Always => DepthCompare::Always,
+	}
+}
+
 /// Converts one persisted shader stage into its GHI stage.
 fn shader_type_to_ghi(stage: resource_management::types::ShaderTypes) -> ghi::ShaderTypes {
 	match stage {
 		resource_management::types::ShaderTypes::Vertex => ghi::ShaderTypes::Vertex,
 		resource_management::types::ShaderTypes::Fragment => ghi::ShaderTypes::Fragment,
+		resource_management::types::ShaderTypes::Screen => ghi::ShaderTypes::Screen,
 		resource_management::types::ShaderTypes::Compute => ghi::ShaderTypes::Compute,
 		resource_management::types::ShaderTypes::Task => ghi::ShaderTypes::Task,
 		resource_management::types::ShaderTypes::Mesh => ghi::ShaderTypes::Mesh,
@@ -1251,10 +1290,10 @@ struct PipelineRequest {
 
 #[derive(Clone, Hash)]
 enum PipelineRequestKind {
-	/// Pipeline resource with optional fragment-shader and first-attachment-format overrides.
+	/// Pipeline resource with optional shader and first-attachment-format overrides.
 	Resource {
 		id: String,
-		fragment: Option<String>,
+		shader: Option<String>,
 		target: Option<ghi::Formats>,
 	},
 	SpecializedCompute(SpecializedComputePipelineRequest),
@@ -1268,9 +1307,9 @@ impl PipelineRequestKind {
 		match self {
 			Self::Resource {
 				id: pipeline_id,
-				fragment,
+				shader,
 				..
-			} => pipeline_id == id || fragment.as_deref() == Some(id),
+			} => pipeline_id == id || shader.as_deref() == Some(id),
 			Self::SpecializedCompute(request) => request.shader_id == id,
 			Self::RayTracing(request) => {
 				request.ray_generation == id || request.hit_groups.iter().any(|group| group.shader_id == id)

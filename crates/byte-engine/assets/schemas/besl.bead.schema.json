@@ -38,7 +38,7 @@
     },
     "raster": {
       "type": "object",
-      "properties": { "$schema": { "type": "string" }, "stage": { "enum": ["Vertex", "Fragment"] } },
+      "properties": { "$schema": { "type": "string" }, "stage": { "enum": ["Vertex", "Fragment", "Screen"] } },
       "required": ["stage"],
       "additionalProperties": false
     },

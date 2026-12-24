@@ -15,7 +15,7 @@ mod tests;
 
 pub use field::{SetVectorFieldTexels, VectorField};
 use ghi::context::ContextCreate as _;
-use ghi::submission::command_buffer::{CommandBufferRecording as _, CommonCommandBufferMode as _};
+use ghi::submission::command_buffer::{CommonCommandBufferMode as _, TransferRecording as _};
 use ghi::submission::frame::Frame as _;
 use shader_data::{FieldRecord, FieldTable, FieldUpdateData};
 pub use slots::{FieldKind, MAX_FIELDS, MAX_FIELDS_PER_KIND};

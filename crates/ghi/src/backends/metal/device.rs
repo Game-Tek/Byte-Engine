@@ -26,7 +26,7 @@ impl Device {
 			)?;
 			let handle = graphics_hardware_interface::QueueHandle::from_index(created_queues.len() as u64);
 
-			created_queues.push(queue::StoredQueue::new(queue));
+			created_queues.push(queue::StoredQueue::new(queue, selection.r#type));
 
 			**output_handle = Some(handle);
 		}

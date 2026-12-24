@@ -87,6 +87,18 @@ impl<'a> Frame<'a> {
 		self.device
 	}
 
+	pub(crate) fn frame_key(&self) -> graphics_hardware_interface::FrameKey {
+		self.frame_key
+	}
+
+	pub(crate) fn primary_queue(&self) -> graphics_hardware_interface::QueueHandle {
+		self.queue_handle
+	}
+
+	pub(crate) fn allocator(&self) -> &'a dyn std::alloc::Allocator {
+		self.allocator
+	}
+
 	/// Submits the frame's command buffers, presents any direct-to-drawable swapchains directly, and copies each
 	/// proxy-backed swapchain's image into a drawable before presenting it.
 	///
@@ -112,6 +124,7 @@ impl<'a> Frame<'a> {
 				command_buffer,
 				texture_readbacks,
 				builds,
+				accesses: _,
 			} = command_buffer;
 
 			assert_eq!(
@@ -188,7 +201,7 @@ impl<'a> Frame<'a> {
 	///
 	/// The drawable is the one the display link handed out at acquisition, or for an immediate swapchain a new one from
 	/// `nextDrawable`. Returns the submitted resolve, or `None` when no swapchain had a drawable to present.
-	fn present(&mut self, present_keys: &[graphics_hardware_interface::PresentKey]) -> Option<queue::SubmittedBatch> {
+	pub(crate) fn present(&mut self, present_keys: &[graphics_hardware_interface::PresentKey]) -> Option<queue::SubmittedBatch> {
 		if present_keys.is_empty() {
 			return None;
 		}
@@ -245,7 +258,7 @@ impl<'a> Frame<'a> {
 
 /// Signals, records presentation timing for, and presents `drawable` on `stored_queue` after the command buffer writing
 /// it has been submitted.
-fn present_drawable(
+pub(crate) fn present_drawable(
 	stored_queue: &mut queue::StoredQueue,
 	swapchain: &Swapchain,
 	drawable: &ProtocolObject<dyn CAMetalDrawable>,

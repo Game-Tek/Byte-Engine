@@ -13,7 +13,8 @@ use crate::{
 	submission::command_buffer::{
 		BoundComputePipelineMode, BoundPipelineLayoutMode, BoundRasterizationPipelineMode, BoundRayTracingPipelineMode,
 		BoundTilePipelineMode, CommandBufferRecording as CommandBufferRecordingTrait, CommonCommandBufferMode,
-		RasterizationRenderPassMode,
+		ComputeRecording as ComputeRecordingTrait, RasterizationRenderPassMode,
+		TransferRecording as TransferRecordingTrait,
 	},
 	resources::descriptors::DescriptorSetHandle,
 };
@@ -501,6 +502,15 @@ pub struct CommandBufferRecording<'a> {
 	_autorelease_pool: Option<Retained<NSAutoreleasePool>>,
 }
 
+impl<'a> CommandBufferRecording<'a> {
+	/// Borrows this graphics recording as a compute-only recording so compute stages can fold onto the graphics queue
+	/// without creating a separate command buffer.
+	pub fn as_compute_mut(&mut self) -> &mut ComputeCommandBufferRecording<'a> {
+		// SAFETY: `ComputeCommandBufferRecording<'a>` is `#[repr(transparent)]` over `CommandBufferRecording<'a>`.
+		unsafe { &mut *(std::ptr::from_mut(self).cast::<ComputeCommandBufferRecording<'a>>()) }
+	}
+}
+
 impl Drop for CommandBufferRecording<'_> {
 	fn drop(&mut self) {
 		if self.resource_tracker.rollback_recording() {
@@ -514,6 +524,18 @@ impl Drop for CommandBufferRecording<'_> {
 	}
 }
 
+/// The `ComputeCommandBufferRecording` struct exposes only transfer, compute, ray-tracing, and acceleration-structure
+/// commands so graphics-only passes cannot be encoded onto a compute queue.
+#[repr(transparent)]
+pub struct ComputeCommandBufferRecording<'a>(pub(crate) CommandBufferRecording<'a>);
+
+impl<'a> ComputeCommandBufferRecording<'a> {
+	/// Ends the active encoder and hands the finished command buffer back to the frame submission plan.
+	pub(crate) fn into_finished(self) -> FinishedCommandBuffer {
+		self.0.into_finished()
+	}
+}
+
 /// The `FinishedCommandBuffer` struct carries one ended recording to the frame batch that submits it.
 pub struct FinishedCommandBuffer {
 	/// The queue the recording was made for, which must be the queue that submits it.
@@ -522,6 +544,8 @@ pub struct FinishedCommandBuffer {
 	pub(crate) texture_readbacks: SmallVec<[graphics_hardware_interface::TextureCopyHandle; 4]>,
 	/// The acceleration-structure builds the recording holds, which submitting it executes.
 	pub(crate) builds: acceleration_structures::RecordedBuilds,
+	/// Concrete resource accesses recorded by this command buffer for cross-queue hazard checking and event sync.
+	pub(crate) accesses: Vec<(synchronization::MetalResourceKey, synchronization::MetalResourceRegion, bool)>,
 }
 
 mod encoding;

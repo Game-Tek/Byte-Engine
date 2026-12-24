@@ -677,6 +677,7 @@ Set as described in [Startup parameters](/docs/reference/parameters).
 | --- | --- | --- | --- |
 | `render.startup.defer-sink-setup` | Lenient boolean | `false` | Presents the first window frame before building the sink render pipelines. |
 | `render.fusion` | Lenient boolean | `true` | Records runs of pixel steps with the fusions in the resource store. While `false`, every step records on its own. See [pixel steps and fusion](#pixel-steps-and-fusion). |
+| `render.async-compute` | Lenient boolean | `true` | Overlaps independent scene compute stages on a compute queue with graphics work. While `false`, every stage folds onto the graphics queue. |
 | `render.loading.batch-window` | Milliseconds, finite and zero or more; invalid is ignored | 4 | How long an upload batch collects requests. See the [loading timeline](/docs/develop/rendering/loading). |
 | `render.debug-views.enabled` | Strict boolean | `true` in debug builds, `false` in release builds | A [render feature](/docs/reference/parameters#render-features): whether the build has debug views. While `false`, the shaders have no debug view code and the renderer keeps no debug targets. |
 | `render.debug.targets` | Whole number from 1 to 15 | 4 | How many debug targets each sink keeps, which is how many debug views it shows at once. Another value stops startup. |

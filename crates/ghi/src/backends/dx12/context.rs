@@ -1354,6 +1354,7 @@ impl crate::context::ContextCreate for Device {
 
 impl crate::context::Context for Device {
 	type Queue<'a> = super::queue::Queue<'a>;
+	type FramePlan<'a> = super::queue::FramePlan<'a>;
 	type Recording<'a> = super::CommandBufferRecording<'a>;
 
 	fn has_errors(&self) -> bool {
@@ -1395,6 +1396,17 @@ impl crate::context::Context for Device {
 			device: self,
 			queue_handle,
 		}
+	}
+
+	fn execute_frame<'a, P>(
+		&'a mut self,
+		request: crate::submission::queue::FrameRequest<'a>,
+		primary_queue: QueueHandle,
+		execute: impl FnOnce(&mut Self::FramePlan<'a>) -> P,
+	) where
+		P: AsRef<[PresentKey]>,
+	{
+		super::queue::FramePlan::execute(self, request, primary_queue, execute);
 	}
 
 	fn record<'a, R>(

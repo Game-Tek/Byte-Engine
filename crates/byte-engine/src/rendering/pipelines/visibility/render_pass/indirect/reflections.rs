@@ -18,7 +18,8 @@ use ghi::submission::frame::Frame as _;
 use utils::Extent;
 
 use super::super::min_depth_pyramid::{mip_count, mip_inverse_extents};
-use super::super::{Pipelines, RenderPassFunction, SinkHistory};
+use super::super::{Pipelines, SinkHistory};
+use crate::rendering::render_pass::ComputePassFunction;
 use crate::configuration::{Read, Setting};
 use crate::rendering::field_setting;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
@@ -205,7 +206,7 @@ impl ScreenSpaceReflections {
 		history: Option<SinkHistory>,
 		settings: ReflectionSettings,
 		[first_pipeline, level_pipeline]: [ghi::PipelineHandle; 2],
-	) -> Option<impl RenderPassFunction + use<>> {
+	) -> Option<impl ComputePassFunction + use<>> {
 		// Graphics APIs reject an image with more mips than its largest side can halve into, so a sink a few pixels
 		// wide gets a padded pyramid; nothing it shows is large enough to read the padding.
 		let half_extent = sink_extent.scaled_down(2);
@@ -234,7 +235,7 @@ impl ScreenSpaceReflections {
 		history?;
 		let first_mip_set = self.first_mip_set;
 		let level_sets = self.level_sets;
-		Some(move |c: &mut ghi::implementation::CommandBufferRecording| {
+		Some(move |c: &mut ghi::implementation::ComputeCommandBufferRecording| {
 			use ghi::submission::command_buffer::{
 				BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
 			};

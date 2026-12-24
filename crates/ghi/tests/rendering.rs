@@ -43,6 +43,8 @@ macro_rules! record_frame {
 	}};
 }
 
+#[path = "rendering/async_compute.rs"]
+mod async_compute;
 #[path = "rendering/common.rs"]
 mod common;
 #[path = "rendering/compute.rs"]
@@ -103,6 +105,28 @@ fn run_traced(features: ghi::device::Features, scenario: impl FnOnce(&mut Backen
 /// Runs one rendering scenario on a fresh validated device setup.
 fn run(scenario: impl FnOnce(&mut BackendContext, QueueHandle)) {
 	run_with(validated(), scenario);
+}
+
+/// Runs one multi-queue scenario on a fresh validated device with both a graphics queue and a compute queue.
+fn run_async_compute(scenario: impl FnOnce(&mut BackendContext, QueueHandle, QueueHandle)) {
+	let features = validated();
+	let mut instance = Instance::new(features).expect(
+		"Failed to create the GHI test instance. The most likely cause is that the active backend has no available device.",
+	);
+	let mut graphics_queue = None;
+	let mut compute_queue = None;
+	let device = instance
+		.create_device(
+			features,
+			&mut [
+				(ghi::QueueSelection::new(ghi::types::WorkloadTypes::RASTER), &mut graphics_queue),
+				(ghi::QueueSelection::new(ghi::types::WorkloadTypes::COMPUTE), &mut compute_queue),
+			],
+		)
+		.expect("Failed to create the GHI multi-queue test device. The most likely cause is unavailable compute queue support.");
+	let mut context = ghi::device::Device::create_context(&device)
+		.expect("Failed to create the GHI test context. The most likely cause is unavailable backend command support.");
+	scenario(&mut context, graphics_queue.unwrap(), compute_queue.unwrap());
 }
 
 /// Runs the unordered dispatch scenario on a first device, then again on a second device that loaded the first
@@ -234,4 +258,13 @@ scenarios! {
 		run_traced(validated(), ray_tracing::rebuilt_pipeline_with_more_hit_groups_invokes_the_new_group);
 
 	a_still_frame_upscales_to_its_own_color => run(upscaler::a_still_frame_upscales_to_its_own_color);
+
+	execute_frame_orders_graphics_to_compute_to_graphics_handoff =>
+		run_async_compute(async_compute::execute_frame_orders_graphics_to_compute_to_graphics_handoff);
+	#[cfg(target_os = "macos")]
+	#[should_panic(expected = "Unordered cross-queue resource hazard")]
+	execute_frame_rejects_unordered_cross_queue_write_hazard =>
+		run_async_compute(async_compute::execute_frame_rejects_unordered_cross_queue_write_hazard);
+	execute_frame_orders_cross_frame_resource_handoff_automatically =>
+		run_async_compute(async_compute::execute_frame_orders_cross_frame_resource_handoff_automatically);
 }

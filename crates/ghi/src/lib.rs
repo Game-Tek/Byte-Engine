@@ -84,7 +84,8 @@ pub use submission::frame::Frame;
 pub use resources::image::{BufferImageCopyDescriptor, ImageCopyLayout, TEXTURE_COPY_PITCH_ALIGNMENT};
 pub use resources::image_group::ImageGroupMember;
 pub use resources::pipelines::ShaderParameter;
-pub use submission::queue::Queue;
+pub use submission::command_buffer::{ComputeRecording, TransferRecording};
+pub use submission::queue::{BatchToken, Queue, SubmissionPlan};
 pub use resources::shader::{DescriptorSetLayout, ResourceKind, ResourceSlot, ShaderDescriptorSet, ShaderResourceDescriptor};
 use smallvec::SmallVec;
 pub use types::{

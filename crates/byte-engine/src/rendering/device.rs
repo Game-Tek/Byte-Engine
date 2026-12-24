@@ -18,6 +18,7 @@ pub struct GraphicsDevice {
 	device: ghi::implementation::Device,
 	_instance: ghi::implementation::Instance,
 	graphics_queue: ghi::QueueHandle,
+	compute_queue: ghi::QueueHandle,
 	copy_queue: ghi::QueueHandle,
 }
 
@@ -58,6 +59,7 @@ impl GraphicsDevice {
 		};
 		let validation = flag("debug", cfg!(debug_assertions));
 
+		let ray_tracing = flag("ghi.features.ray-tracing", traces_rays);
 		let mut features = ghi::device::Features::new()
 			.validation(validation)
 			.api_dump(flag("debug.dump", false))
@@ -68,7 +70,7 @@ impl GraphicsDevice {
 			.counters(flag("ghi.features.counters", cfg!(debug_assertions)))
 			.mesh_shading(flag("ghi.features.mesh-shading", true))
 			// A project that builds in no ray-traced technique doesn't ask the device for ray tracing.
-			.ray_tracing(flag("ghi.features.ray-tracing", traces_rays))
+			.ray_tracing(ray_tracing)
 			.pipeline_cache(parameters.get_parameter("pipeline-cache.path").is_some())
 			.display_link(flag("display-link", false))
 			.xr(flag("ghi.features.xr", false));
@@ -91,7 +93,13 @@ impl GraphicsDevice {
 		};
 
 		let mut graphics_queue = None;
+		let mut compute_queue = None;
 		let mut copy_queue = None;
+		let compute_workloads = if ray_tracing {
+			ghi::types::WorkloadTypes::COMPUTE | ghi::types::WorkloadTypes::RAY_TRACING
+		} else {
+			ghi::types::WorkloadTypes::COMPUTE
+		};
 		let device = instance
 			.create_device(
 				features,
@@ -100,6 +108,7 @@ impl GraphicsDevice {
 						ghi::QueueSelection::new(ghi::types::WorkloadTypes::RASTER),
 						&mut graphics_queue,
 					),
+					(ghi::QueueSelection::new(compute_workloads), &mut compute_queue),
 					(ghi::QueueSelection::new(ghi::types::WorkloadTypes::TRANSFER), &mut copy_queue),
 				],
 			)
@@ -113,6 +122,7 @@ impl GraphicsDevice {
 			device,
 			_instance: instance,
 			graphics_queue: graphics_queue.expect("Device creation fills every requested queue."),
+			compute_queue: compute_queue.expect("Device creation fills every requested queue."),
 			copy_queue: copy_queue.expect("Device creation fills every requested queue."),
 		})
 	}
@@ -152,6 +162,12 @@ impl GraphicsDevice {
 	#[must_use]
 	pub fn graphics_queue(&self) -> ghi::QueueHandle {
 		self.graphics_queue
+	}
+
+	/// Returns the asynchronous compute queue the renderer overlaps compute and ray-tracing work on.
+	#[must_use]
+	pub fn compute_queue(&self) -> ghi::QueueHandle {
+		self.compute_queue
 	}
 
 	/// Returns the queue the loader submits its upload batches on.

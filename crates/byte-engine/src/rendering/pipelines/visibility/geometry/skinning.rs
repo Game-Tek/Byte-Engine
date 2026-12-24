@@ -122,8 +122,8 @@ impl SkinningPass {
 		pipeline: ghi::PipelineHandle,
 	) {
 		use ghi::submission::command_buffer::{
-			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommandBufferRecording as _,
-			CommonCommandBufferMode as _,
+			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
+			ComputeRecording as _,
 		};
 
 		if dispatches.is_empty() {

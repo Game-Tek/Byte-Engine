@@ -397,6 +397,8 @@ struct GraphState {
 	pipeline_compilation_client: crate::rendering::PipelineManagerClient,
 	/// The GHI queue where graphics commands are submitted. The main rendering operations occur on this queue.
 	graphics_queue_handle: ghi::QueueHandle,
+	/// The GHI queue where asynchronous compute and ray-tracing commands overlap with graphics work.
+	compute_queue_handle: ghi::QueueHandle,
 	/// Where the renderer reports the GPU time of completed frames.
 	metrics: Arc<Metrics>,
 	/// The counter around each pipeline manager's scene commands on each sink, reported as `scene.<manager>`.
@@ -542,6 +544,8 @@ pub struct Renderer {
 	fusions: FusionCatalog,
 	/// Whether runs of pixel steps use fusions; `render.fusion`.
 	fusion_enabled: bool,
+	/// Whether scene pipelines overlap independent compute stages on the compute queue; `render.async-compute`.
+	async_compute_enabled: bool,
 	/// Fusion catalog source; `None` until [`Self::set_resource_manager`] leaves each step unfused.
 	resource_manager: Option<EntityHandle<ResourceManager>>,
 	/// The registration of the scene background, when the application set one; see [`Self::set_scene_background`].
@@ -560,7 +564,6 @@ pub struct Renderer {
 	pipeline_managers: SmallVec<[(SceneId, Box<dyn PipelineManager>); 16]>,
 	pipeline_compilation_manager: crate::rendering::pipelines::pipeline_compilation::PipelineManager,
 
-	render_command_buffer: ghi::CommandBufferHandle,
 	render_finished_synchronizer: ghi::SynchronizerHandle,
 	defer_first_frame_sink_setup: bool,
 	/// Whether renderer state changed in a way that the last presented frame does not show.
@@ -635,6 +638,9 @@ impl Renderer {
 		let fusion_enabled = parameters
 			.get_parameter("fusion")
 			.is_none_or(|parameter| parameter.as_bool_simple());
+		let async_compute_enabled = parameters
+			.get_parameter("async-compute")
+			.is_none_or(|parameter| parameter.as_bool_simple());
 		let swapchain_images = parameters
 			.get_parameter("swapchain.images")
 			.and_then(|parameter| parameter.parse::<u8>().ok())
@@ -670,9 +676,9 @@ impl Renderer {
 			);
 
 		let graphics_queue_handle = device.graphics_queue();
+		let compute_queue_handle = device.compute_queue();
 		let fields = crate::rendering::fields::Fields::new(&mut context, world, pipeline_compilation_client.clone());
 
-		let render_command_buffer = context.queue(graphics_queue_handle).create_command_buffer(Some("Render"));
 		let render_finished_synchronizer = context.create_synchronizer(Some("Render Finisished"), true);
 		let frame_counter = metrics
 			.register(MetricKind::Gpu, "frame")
@@ -697,6 +703,7 @@ impl Renderer {
 			registrations: SmallVec::with_capacity(16),
 			fusions: FusionCatalog::Unread,
 			fusion_enabled,
+			async_compute_enabled,
 			resource_manager: None,
 			scene_background: None,
 			configuration: render_pass_configuration,
@@ -708,7 +715,6 @@ impl Renderer {
 			pipeline_managers: SmallVec::with_capacity(8),
 			pipeline_compilation_manager,
 
-			render_command_buffer,
 			render_finished_synchronizer,
 			defer_first_frame_sink_setup,
 			redraw_requested: true,
@@ -726,6 +732,7 @@ impl Renderer {
 				debug_view_configuration,
 				pipeline_compilation_client,
 				graphics_queue_handle,
+				compute_queue_handle,
 				metrics,
 				scene_counters: SmallVec::new(),
 				stage_counters: SmallVec::new(),
@@ -977,7 +984,6 @@ impl Renderer {
 			.map(|(sink, capture)| self.resolve_screenshot_capture(*sink, capture))
 			.collect::<Vec<_>>();
 
-		let mut queue = self.graph.context.queue(self.graph.graphics_queue_handle);
 		let frame = ghi::submission::queue::FrameRequest::new_in(
 			self.started_frame_count,
 			self.render_finished_synchronizer,
@@ -996,25 +1002,24 @@ impl Renderer {
 		let scene_counters = &self.graph.scene_counters;
 		let frame_counter = self.frame_counter;
 		let transforms = &self.shown_transforms;
+		let graphics_queue_handle = self.graph.graphics_queue_handle;
+		let compute_queue_handle = self.graph.compute_queue_handle;
+		let async_compute_enabled = self.async_compute_enabled;
 		let mut completed_frame = None;
 
 		{
 			let _span = debug_span!("Renderer::queue_execute").entered();
-			queue.execute(Some(frame), &[], self.render_finished_synchronizer, |execution| {
-				completed_frame = execution.completed_frame();
+			self.graph.context.execute_frame(frame, graphics_queue_handle, |plan| {
+				completed_frame = plan.completed_frame();
 				if let Some(resource_updates) = &self.resource_updates {
 					while let Some(update) = resource_updates.read() {
 						self.graph.pipeline_compilation_client.resource_updated(update.id());
 					}
 				}
-				self.pipeline_compilation_manager.publish(execution.frame().expect(
-					"Frame is required to publish compiled pipelines. The most likely cause is that Renderer::prepare called Queue::execute without a frame request.",
-				));
+				self.pipeline_compilation_manager.publish(plan.frame());
 
 				let prepare_frame_work = debug_span!("Renderer::prepare_frame_work").entered();
-				let frame = execution.frame().expect(
-					"Frame is required to prepare renderer frame work. The most likely cause is that Renderer::render called Queue::execute without a frame request.",
-				);
+				let frame = plan.frame();
 				let mut sinks: SmallVec<[Sink; 16]> = SmallVec::new();
 
 				// Update shared feature state first so settings like render scale take effect this frame.
@@ -1151,8 +1156,8 @@ impl Renderer {
 					}
 				};
 
-				// Per-manager sink slice and prepared commands.
-				type ManagerCommands<'a> = (std::ops::Range<usize>, SmallVec<[(SinkId, RenderPassReturn<'a>); 16]>);
+				// Per-manager sink slice and prepared schedules.
+				type ManagerCommands<'a> = (std::ops::Range<usize>, SmallVec<[(SinkId, FrameSchedule<'a>); 16]>);
 				let fields = &mut self.fields;
 				let pipeline_managers = &mut self.pipeline_managers;
 				let (debug_view_registry, scene_debug_views) = (&self.graph.debug_views, &self.graph.scene_debug_views);
@@ -1297,69 +1302,131 @@ impl Renderer {
 						SinkFrame::Hidden | SinkFrame::Unusable | SinkFrame::Removed | SinkFrame::Image(..) => None,
 					})
 					.collect::<SmallVec<[ghi::PresentKey; 16]>>();
+				let mut frame_schedule = FrameSchedule::new(frame_allocator);
+				// One-shot setup commands and vector-field updates must complete before any async compute scene stage reads them.
+				let has_setup_work = !self.graph.pending_commands.is_empty() || fields_command.is_some();
+				let mut prior_stage_waits: SmallVec<[WorkToken; 4]> = SmallVec::new();
+				if has_setup_work {
+					prior_stage_waits.push(frame_schedule.graphics("Frame Setup", &[], |_| {}));
+				}
+
+				for (pipeline_manager_id, (scene_sinks, mut schedules)) in
+					pipeline_manager_commands.into_iter().enumerate()
+				{
+					let mut manager_terminals: SmallVec<[WorkToken; 4]> = SmallVec::new();
+					for sink in &sinks[scene_sinks] {
+						let sink_index = sink.index();
+						let node = RenderNode::Scene(pipeline_manager_id);
+						let counter = scene_counters.iter().find_map(|(manager, counter_sink, counter)| {
+							(*manager == pipeline_manager_id && *counter_sink == sink_index).then_some(counter.0)
+						});
+						let sink_schedule = schedules
+							.iter()
+							.position(|(id, _)| *id == sink_index)
+							.map(|position| schedules.swap_remove(position).1)
+							.filter(|schedule| !schedule.is_empty());
+
+						let first_use_iter = first_uses
+							.iter()
+							.filter(|(first_use_sink, first_use)| *first_use_sink == sink_index && first_use.node == node)
+							.map(|(_, first_use)| first_use);
+
+						if let Some(sink_schedule) = sink_schedule {
+							let discard_list: SmallVec<[ghi::BaseImageHandle; 8]> =
+								first_use_iter.map(|first_use| first_use.image).collect();
+							if !discard_list.is_empty() || counter.is_some() {
+								frame_schedule.graphics("Scene Start", &prior_stage_waits, move |recording| {
+									if !discard_list.is_empty() {
+										recording.discard_images(&discard_list);
+									}
+									if let Some(counter) = counter {
+										recording.start_counter(counter);
+									}
+								});
+							}
+							let terminals = frame_schedule.append_subschedule(sink_schedule, &prior_stage_waits);
+							if let Some(counter) = counter {
+								let end_token = frame_schedule.graphics("Scene End", &terminals, move |recording| {
+									recording.end_counter(counter);
+								});
+								manager_terminals.push(end_token);
+							} else {
+								manager_terminals.extend(terminals);
+							}
+						} else {
+							let clears: SmallVec<[(ghi::BaseImageHandle, ghi::ClearValue); 8]> = first_use_iter
+								.filter_map(|first_use| Some((first_use.image, first_use.clear?)))
+								.collect();
+							if !clears.is_empty() {
+								let clear_token = frame_schedule.graphics("Scene Clear", &prior_stage_waits, move |recording| {
+									recording.clear_images(&clears);
+								});
+								manager_terminals.push(clear_token);
+							}
+						}
+					}
+					if !manager_terminals.is_empty() {
+						prior_stage_waits = manager_terminals;
+					}
+				}
+
 				drop(prepare_frame_work);
 
-				execution.record_with_present_keys(self.render_command_buffer, &present_keys, |command_buffer_recording| {
-					let _span = debug_span!("Renderer::record_commands", sinks = sinks.len()).entered();
-					if let Some((counter, _)) = frame_counter {
-						command_buffer_recording.start_counter(counter);
-					}
-					self.graph.pending_commands.drain_into(command_buffer_recording);
-					if let Some(fields_command) = fields_command {
-						fields_command(command_buffer_recording);
-					}
-					{
-						let _span = debug_span!("Renderer::record_pipeline_manager_commands").entered();
-						for (pipeline_manager_id, (scene_sinks, commands)) in pipeline_manager_commands.iter().enumerate() {
-							for sink in &sinks[scene_sinks.clone()] {
-								let command = commands
+				let _record_span = debug_span!("Renderer::record_commands", sinks = sinks.len()).entered();
+				frame_schedule.execute_frame(
+					plan,
+					graphics_queue_handle,
+					compute_queue_handle,
+					&present_keys,
+					async_compute_enabled,
+					|command_buffer_recording| {
+						if let Some((counter, _)) = frame_counter {
+							command_buffer_recording.start_counter(counter);
+						}
+						self.graph.pending_commands.drain_into(command_buffer_recording);
+						if let Some(fields_command) = fields_command {
+							fields_command(command_buffer_recording);
+						}
+					},
+					|command_buffer_recording| {
+						let mut capture_at = |recording: &mut ghi::implementation::CommandBufferRecording, at| {
+							record_captures(recording, &screenshot_captures, &mut screenshot_transfers, at);
+						};
+						capture_at(command_buffer_recording, CapturePoint::AfterScene);
+
+						{
+							let _span = debug_span!("Renderer::record_render_pass_commands").entered();
+							// Finish render images before windows so window passes sample this frame's picture.
+							let in_phase = |sink: SinkId, images: bool| matches!(swapchains[sink], SinkFrame::Image(..)) == images;
+							// Overlays that draw over a sink's final target record after the node or copy that fills it.
+							for (images, over) in [(true, false), (true, true), (false, false), (false, true)] {
+								for (commands, render_pass_id, sink, counter) in render_pass_commands
 									.iter()
-									.find_map(|(sink_id, command)| (*sink_id == sink.index()).then_some(*command));
-								let node = RenderNode::Scene(pipeline_manager_id);
-								let counter = scene_counters.iter().find_map(|(manager, sink_id, counter)| {
-									(*manager == pipeline_manager_id && *sink_id == sink.index()).then_some(counter.0)
-								});
-								record_node(command_buffer_recording, &first_uses, sink.index(), node, &[command], counter);
+									.filter(|(_, node, sink, _)| {
+										in_phase(*sink, images) && self.graph.pass_nodes[*node].node.is_over() == over
+									}) {
+									let node = self.graph.pass_nodes[*render_pass_id].node;
+									let counter = counter.as_ref().map(|(counter, _)| *counter);
+									record_node(command_buffer_recording, &first_uses, *sink, node, commands, counter);
+									capture_at(command_buffer_recording, CapturePoint::AfterPass(*render_pass_id));
+								}
+								// Presentation copies fill the final target before overlays; debug views tile last.
+								let tails = tail_commands
+									.iter()
+									.filter(|(_, sink, node)| in_phase(*sink, images) && (*node == RenderNode::DebugView) == over);
+								for (command, sink, node) in tails {
+									record_node(command_buffer_recording, &first_uses, *sink, *node, &[*command], None);
+								}
 							}
 						}
-					}
 
-					let mut capture_at = |recording: &mut ghi::implementation::CommandBufferRecording, at| {
-						record_captures(recording, &screenshot_captures, &mut screenshot_transfers, at);
-					};
-					capture_at(command_buffer_recording, CapturePoint::AfterScene);
-
-					{
-						let _span = debug_span!("Renderer::record_render_pass_commands").entered();
-						// Finish render images before windows so window passes sample this frame's picture.
-						let in_phase = |sink: SinkId, images: bool| matches!(swapchains[sink], SinkFrame::Image(..)) == images;
-						// Overlays that draw over a sink's final target record after the node or copy that fills it.
-						for (images, over) in [(true, false), (true, true), (false, false), (false, true)] {
-							for (commands, render_pass_id, sink, counter) in render_pass_commands
-								.iter()
-								.filter(|(_, node, sink, _)| in_phase(*sink, images) && self.graph.pass_nodes[*node].node.is_over() == over)
-							{
-								let node = self.graph.pass_nodes[*render_pass_id].node;
-								let counter = counter.as_ref().map(|(counter, _)| *counter);
-								record_node(command_buffer_recording, &first_uses, *sink, node, commands, counter);
-								capture_at(command_buffer_recording, CapturePoint::AfterPass(*render_pass_id));
-							}
-							// Presentation copies fill the final target before overlays; debug views tile last.
-							let tails = tail_commands
-								.iter()
-								.filter(|(_, sink, node)| in_phase(*sink, images) && (*node == RenderNode::DebugView) == over);
-							for (command, sink, node) in tails {
-								record_node(command_buffer_recording, &first_uses, *sink, *node, &[*command], None);
-							}
+						// Final captures remain after every pass; duplicate requests receive independent transfer handles.
+						capture_at(command_buffer_recording, CapturePoint::Final);
+						if let Some((counter, _)) = frame_counter {
+							command_buffer_recording.end_counter(counter);
 						}
-					}
-
-					// Final captures remain after every pass; duplicate requests receive independent transfer handles.
-					capture_at(command_buffer_recording, CapturePoint::Final);
-					if let Some((counter, _)) = frame_counter {
-						command_buffer_recording.end_counter(counter);
-					}
-				});
+					},
+				);
 
 				present_keys
 			});
@@ -2023,9 +2090,9 @@ use std::{collections::VecDeque, sync::Arc};
 
 use ghi::{
 	context::{Context as _, ContextCreate as _},
-	submission::command_buffer::{CommandBufferRecording, CommonCommandBufferMode as _},
+	submission::command_buffer::{CommandBufferRecording, CommonCommandBufferMode as _, TransferRecording as _},
 	submission::frame::Frame as _,
-	submission::queue::{Queue as _, QueueExecution as _},
+	submission::queue::SubmissionPlan as _,
 };
 use resource_management::parameters::Parameters;
 use resource_management::resource::resource_manager::ResourceManager;
@@ -2045,9 +2112,9 @@ use crate::rendering::{
 use crate::rendering::{
 	render_pass::bypass::ImageBypassPass,
 	render_pass::{
-		Installed, InstalledBackground, InstalledFeature, InstalledPasses, InstalledSceneBackground, MainPlace,
+		FrameSchedule, Installed, InstalledBackground, InstalledFeature, InstalledPasses, InstalledSceneBackground, MainPlace,
 		MainRenderTarget, PassHints, RenderFeature, RenderFeatureId, RenderPass, RenderPassBuilder, RenderPassState,
-		SceneBackground, SceneBackgroundFrame, SinkScope,
+		SceneBackground, SceneBackgroundFrame, SinkScope, WorkToken,
 		pixel_steps::{
 			Fusion, InstalledStep, InstalledSteps, PixelRun, PixelStep, Planned, has_adjacent_steps, load_fusions, plan,
 		},

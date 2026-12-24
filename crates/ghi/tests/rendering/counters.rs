@@ -62,7 +62,7 @@ pub(super) fn counters_measure_every_completed_frame(device: &mut impl ghi::cont
 				execution.record(frames.commands, |recording| {
 					let clears = |recording: &mut _| {
 						for _ in 0..8 {
-							CommandBufferRecording::clear_images(recording, &[(image.into(), clear_color(GREEN))]);
+							ghi::TransferRecording::clear_images(recording, &[(image.into(), clear_color(GREEN))]);
 						}
 					};
 					if frame_index < measured {

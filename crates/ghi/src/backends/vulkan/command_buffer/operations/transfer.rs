@@ -129,108 +129,11 @@ impl CommandBufferRecording<'_> {
 	}
 }
 
-impl crate::submission::command_buffer::CommandBufferRecording for CommandBufferRecording<'_> {
+impl crate::submission::command_buffer::TransferRecording for CommandBufferRecording<'_> {
 	fn frame_key(&self) -> FrameKey {
 		self.frame_key.expect(
 			"Command buffer recording has no frame key. The most likely cause is that it was created from a command buffer instead of a frame.",
 		)
-	}
-
-	fn unordered(&mut self, f: impl FnOnce(&mut Self)) {
-		self.unordered_group = Some(SmallVec::new());
-		f(self);
-		self.unordered_group = None;
-	}
-
-	fn transfer_texture(
-		&mut self,
-		source: graphics_hardware_interface::ImageOrSwapchain,
-	) -> Result<graphics_hardware_interface::TextureCopyHandle, crate::TextureTransferError> {
-		match source {
-			graphics_hardware_interface::ImageOrSwapchain::Image(handle) => {
-				if self.device.images.get(handle.index() as usize).is_none() {
-					return Err(crate::TextureTransferError::InvalidSource);
-				}
-				let source_handle = self.get_internal_base_image_handle(handle);
-				self.record_texture_transfer(source_handle, None, None)
-			}
-			graphics_hardware_interface::ImageOrSwapchain::Swapchain(handle) => {
-				let swapchain = self
-					.device
-					.swapchains
-					.get(handle.index() as usize)
-					.ok_or(crate::TextureTransferError::InvalidSource)?;
-				let image_index = usize::from(swapchain.acquired_image_indices[self.sequence_index as usize]);
-				let source_handle = *swapchain
-					.images
-					.get(image_index)
-					.ok_or(crate::TextureTransferError::InvalidSource)?;
-				// Native swapchain images keep no extent, and proxied swapchains were declared with the requested uses.
-				let extent = Extent::rectangle(swapchain.extent.width, swapchain.extent.height);
-				let declared_uses = swapchain.uses_proxy_images.then_some(swapchain.uses);
-				self.record_texture_transfer(source_handle, Some(extent), declared_uses)
-			}
-		}
-	}
-
-	fn transfer_texture_with_frame(
-		&mut self,
-		handle: graphics_hardware_interface::BaseImageHandle,
-		frame_offset: i32,
-	) -> Result<graphics_hardware_interface::TextureCopyHandle, crate::TextureTransferError> {
-		let Some(stored) = self.device.images.get(handle.index() as usize) else {
-			return Err(crate::TextureTransferError::InvalidSource);
-		};
-		crate::resources::descriptors::assert_frame_offset(stored.copies.count(self.device.frames) as usize, frame_offset);
-		// Descriptor writes select other frames' copies the same way, so both paths agree on which copy is "previous".
-		let source_handle = self.device.resolve_descriptor_image_handle(
-			graphics_hardware_interface::ImageHandle(handle),
-			self.sequence_index as usize,
-			frame_offset,
-		);
-		self.record_texture_transfer(source_handle, None, None)
-	}
-
-	fn start_render_pass(
-		&mut self,
-		extent: Extent,
-		attachments: &[graphics_hardware_interface::AttachmentInformation],
-	) -> &mut impl crate::submission::command_buffer::RasterizationRenderPassMode {
-		self.open_render_pass(extent, attachments)
-	}
-
-	fn start_tiled_render_pass(
-		&mut self,
-		extent: Extent,
-		attachments: &[graphics_hardware_interface::AttachmentInformation],
-		_tile: u32,
-		_threadgroup_memory: u32,
-	) -> &mut impl crate::submission::command_buffer::RasterizationRenderPassMode {
-		self.open_render_pass(extent, attachments)
-	}
-
-	fn build_top_level_acceleration_structure(
-		&mut self,
-		structure: crate::TopLevelAccelerationStructureHandle,
-		instances: &[crate::resources::rt::Instance],
-	) {
-		self.record_top_level_build(structure, instances);
-	}
-
-	fn build_bottom_level_acceleration_structures(&mut self, structures: &[crate::BottomLevelAccelerationStructureHandle]) {
-		self.record_bottom_level_builds(structures);
-	}
-
-	fn blit_image(
-		&mut self,
-		source_image: graphics_hardware_interface::BaseImageHandle,
-		source_layout: crate::Layouts,
-		destination_image: graphics_hardware_interface::BaseImageHandle,
-		destination_layout: crate::Layouts,
-	) {
-		let source = self.get_internal_base_image_handle(source_image);
-		let destination = self.get_internal_base_image_handle(destination_image);
-		self.record_blit(source, source_layout, destination, destination_layout);
 	}
 
 	fn discard_images(&mut self, images: &[graphics_hardware_interface::BaseImageHandle]) {
@@ -417,6 +320,107 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 			.map(|buffer_handle| self.get_internal_buffer_handle(*buffer_handle))
 			.collect::<SmallVec<[_; 8]>>();
 		self.clear_internal_buffers(&handles);
+	}
+}
+
+impl crate::submission::command_buffer::ComputeRecording for CommandBufferRecording<'_> {
+	fn unordered(&mut self, f: impl FnOnce(&mut Self)) {
+		self.unordered_group = Some(SmallVec::new());
+		f(self);
+		self.unordered_group = None;
+	}
+
+	fn build_top_level_acceleration_structure(
+		&mut self,
+		structure: crate::TopLevelAccelerationStructureHandle,
+		instances: &[crate::resources::rt::Instance],
+	) {
+		self.record_top_level_build(structure, instances);
+	}
+
+	fn build_bottom_level_acceleration_structures(&mut self, structures: &[crate::BottomLevelAccelerationStructureHandle]) {
+		self.record_bottom_level_builds(structures);
+	}
+}
+
+impl crate::submission::command_buffer::CommandBufferRecording for CommandBufferRecording<'_> {
+	fn transfer_texture(
+		&mut self,
+		source: graphics_hardware_interface::ImageOrSwapchain,
+	) -> Result<graphics_hardware_interface::TextureCopyHandle, crate::TextureTransferError> {
+		match source {
+			graphics_hardware_interface::ImageOrSwapchain::Image(handle) => {
+				if self.device.images.get(handle.index() as usize).is_none() {
+					return Err(crate::TextureTransferError::InvalidSource);
+				}
+				let source_handle = self.get_internal_base_image_handle(handle);
+				self.record_texture_transfer(source_handle, None, None)
+			}
+			graphics_hardware_interface::ImageOrSwapchain::Swapchain(handle) => {
+				let swapchain = self
+					.device
+					.swapchains
+					.get(handle.index() as usize)
+					.ok_or(crate::TextureTransferError::InvalidSource)?;
+				let image_index = usize::from(swapchain.acquired_image_indices[self.sequence_index as usize]);
+				let source_handle = *swapchain
+					.images
+					.get(image_index)
+					.ok_or(crate::TextureTransferError::InvalidSource)?;
+				// Native swapchain images keep no extent, and proxied swapchains were declared with the requested uses.
+				let extent = Extent::rectangle(swapchain.extent.width, swapchain.extent.height);
+				let declared_uses = swapchain.uses_proxy_images.then_some(swapchain.uses);
+				self.record_texture_transfer(source_handle, Some(extent), declared_uses)
+			}
+		}
+	}
+
+	fn transfer_texture_with_frame(
+		&mut self,
+		handle: graphics_hardware_interface::BaseImageHandle,
+		frame_offset: i32,
+	) -> Result<graphics_hardware_interface::TextureCopyHandle, crate::TextureTransferError> {
+		let Some(stored) = self.device.images.get(handle.index() as usize) else {
+			return Err(crate::TextureTransferError::InvalidSource);
+		};
+		crate::resources::descriptors::assert_frame_offset(stored.copies.count(self.device.frames) as usize, frame_offset);
+		// Descriptor writes select other frames' copies the same way, so both paths agree on which copy is "previous".
+		let source_handle = self.device.resolve_descriptor_image_handle(
+			graphics_hardware_interface::ImageHandle(handle),
+			self.sequence_index as usize,
+			frame_offset,
+		);
+		self.record_texture_transfer(source_handle, None, None)
+	}
+
+	fn start_render_pass(
+		&mut self,
+		extent: Extent,
+		attachments: &[graphics_hardware_interface::AttachmentInformation],
+	) -> &mut impl crate::submission::command_buffer::RasterizationRenderPassMode {
+		self.open_render_pass(extent, attachments)
+	}
+
+	fn start_tiled_render_pass(
+		&mut self,
+		extent: Extent,
+		attachments: &[graphics_hardware_interface::AttachmentInformation],
+		_tile: u32,
+		_threadgroup_memory: u32,
+	) -> &mut impl crate::submission::command_buffer::RasterizationRenderPassMode {
+		self.open_render_pass(extent, attachments)
+	}
+
+	fn blit_image(
+		&mut self,
+		source_image: graphics_hardware_interface::BaseImageHandle,
+		source_layout: crate::Layouts,
+		destination_image: graphics_hardware_interface::BaseImageHandle,
+		destination_layout: crate::Layouts,
+	) {
+		let source = self.get_internal_base_image_handle(source_image);
+		let destination = self.get_internal_base_image_handle(destination_image);
+		self.record_blit(source, source_layout, destination, destination_layout);
 	}
 }
 

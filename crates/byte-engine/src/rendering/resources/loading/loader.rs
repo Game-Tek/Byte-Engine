@@ -19,7 +19,7 @@ use ghi::{
 	context::{Context as _, ContextCreate as _},
 	io::{ResourceIoContext as _, ResourceIoQueue as _, ResourceIoTicket as _},
 	submission::{
-		command_buffer::CommandBufferRecording as _,
+		command_buffer::TransferRecording as _,
 		queue::{FrameRequest, Queue as _, QueueExecution as _},
 	},
 };

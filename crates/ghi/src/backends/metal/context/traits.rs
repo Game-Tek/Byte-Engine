@@ -10,6 +10,7 @@ use crate::resources::rt;
 
 impl crate::context::Context for Context {
 	type Queue<'a> = crate::backends::metal::queue::Queue<'a>;
+	type FramePlan<'a> = crate::backends::metal::queue::FramePlan<'a>;
 	type Recording<'a> = crate::backends::metal::CommandBufferRecording<'a>;
 
 	fn has_errors(&self) -> bool {
@@ -50,6 +51,20 @@ impl crate::context::Context for Context {
 			device: self,
 			queue_handle,
 		}
+	}
+
+	fn execute_frame<'a, P>(
+		&'a mut self,
+		request: crate::submission::queue::FrameRequest<'a>,
+		primary_queue: graphics_hardware_interface::QueueHandle,
+		execute: impl FnOnce(&mut Self::FramePlan<'a>) -> P,
+	) where
+		P: AsRef<[graphics_hardware_interface::PresentKey]>,
+	{
+		let started = self.start_frame(request.index, request.synchronizer, primary_queue, request.allocator);
+		let mut plan = queue::FramePlan::new(started.frame, started.completed_frame);
+		let present_keys = execute(&mut plan);
+		plan.finish(present_keys.as_ref(), request.synchronizer);
 	}
 
 	fn record<'a, R>(
@@ -311,6 +326,8 @@ impl crate::context::Context for Context {
 		if let Some(error) = first_error {
 			panic!("{error}");
 		}
+		// Every GPU queue has drained, so prior cross-queue timeline states are already satisfied.
+		self.cross_queue_history.clear();
 	}
 
 	fn counter_duration(&self, counter: graphics_hardware_interface::CounterHandle) -> Option<std::time::Duration> {

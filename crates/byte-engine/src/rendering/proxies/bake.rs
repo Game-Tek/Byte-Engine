@@ -12,7 +12,7 @@
 
 use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::command_buffer::{
-	BoundPipelineLayoutMode as _, BoundRayTracingPipelineMode as _, CommandBufferRecording as _, CommonCommandBufferMode as _,
+	BoundPipelineLayoutMode as _, BoundRayTracingPipelineMode as _, CommonCommandBufferMode as _, ComputeRecording as _,
 };
 use ghi::submission::frame::Frame as _;
 use ghi::submission::queue::{FrameRequest, Queue as _, QueueExecution as _};

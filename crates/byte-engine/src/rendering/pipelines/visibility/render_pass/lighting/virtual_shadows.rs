@@ -14,6 +14,7 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
+use ghi::TransferRecording as _;
 use ghi::context::ContextCreate as _;
 use utils::Extent;
 

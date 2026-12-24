@@ -34,6 +34,10 @@ impl crate::context::Context for Context {
 		= crate::backends::vulkan::queue::Queue<'a>
 	where
 		Self: 'a;
+	type FramePlan<'a>
+		= crate::backends::vulkan::queue::FramePlan<'a>
+	where
+		Self: 'a;
 	type Recording<'a> = crate::backends::vulkan::CommandBufferRecording<'a>;
 
 	fn has_errors(&self) -> bool {
@@ -90,6 +94,17 @@ impl crate::context::Context for Context {
 			device: self,
 			queue_handle,
 		}
+	}
+
+	fn execute_frame<'a, P>(
+		&'a mut self,
+		request: crate::submission::queue::FrameRequest<'a>,
+		primary_queue: graphics_hardware_interface::QueueHandle,
+		execute: impl FnOnce(&mut Self::FramePlan<'a>) -> P,
+	) where
+		P: AsRef<[graphics_hardware_interface::PresentKey]>,
+	{
+		crate::backends::vulkan::queue::FramePlan::execute(self, request, primary_queue, execute);
 	}
 
 	fn record<'a, R>(

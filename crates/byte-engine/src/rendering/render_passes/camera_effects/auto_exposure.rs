@@ -271,7 +271,7 @@ impl RenderPass<AutoExposureMeter> for AutoExposurePass {
 						command_buffer.counter(adapt_counter, |command_buffer| {
 							adapt_pass.record(command_buffer, Extent::new(1, 1, 1))
 						});
-						ghi::submission::command_buffer::CommandBufferRecording::copy_buffers(command_buffer, &[copy]);
+						ghi::TransferRecording::copy_buffers(command_buffer, &[copy]);
 					},
 				);
 			},

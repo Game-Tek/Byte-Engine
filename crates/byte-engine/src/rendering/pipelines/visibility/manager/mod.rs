@@ -97,7 +97,7 @@ use crate::rendering::fields::{FieldKind, Fields};
 use crate::rendering::lighting::csm::{self, CascadeFitting, CascadeSplits};
 use crate::rendering::lighting::lights::{ConeLight, DirectionalLight, Lights, LocalEmission, PointLight};
 use crate::rendering::pipelines::pipeline_manager::PipelineManager;
-use crate::rendering::render_pass::{PendingCommands, RenderPassBuilder, RenderPassReturn, allocate_render_command};
+use crate::rendering::render_pass::{PendingCommands, RenderPassBuilder};
 use crate::rendering::scene::renderable::mesh::MeshKey;
 use crate::rendering::shaders::lookup_textures::{blue_noise_slice, create_blue_noise_texture, create_lookup_texture};
 use crate::rendering::shaders::set_layout::SetLayouts;

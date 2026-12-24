@@ -24,6 +24,17 @@ fn transfer_consumption(handle: Handles, access: crate::AccessPolicies) -> Consu
 	}
 }
 
+/// The `ComputeCommandBufferRecording` type alias exposes Vulkan compute recordings under the shared cross-backend name.
+pub type ComputeCommandBufferRecording<'a> = CommandBufferRecording<'a>;
+
+impl<'a> CommandBufferRecording<'a> {
+	/// Borrows this graphics recording as a compute-only recording so compute stages can fold onto the graphics queue
+	/// without creating a separate command buffer.
+	pub fn as_compute_mut(&mut self) -> &mut ComputeCommandBufferRecording<'a> {
+		self
+	}
+}
+
 /// The `CommandBufferRecording` struct exists to encode Vulkan commands for one GHI command-buffer recording.
 pub struct CommandBufferRecording<'a> {
 	device: &'a mut Context,

@@ -91,6 +91,7 @@ impl Context {
 			argument_tables: Default::default(),
 			image_groups: crate::resources::image_group::ImageGroups::default(),
 			upscalers: Vec::new(),
+			cross_queue_history: HashMap::default(),
 			next_group_heap_serial: 0,
 		})
 	}

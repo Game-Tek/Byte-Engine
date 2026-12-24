@@ -33,7 +33,7 @@ pub(super) struct ComputeStage<const N: usize = 1> {
 
 /// Records each compute stage in its own debug region (nested in `region` when given; no-op when empty).
 pub(super) fn record_compute_stages<const N: usize>(
-	c: &mut ghi::implementation::CommandBufferRecording,
+	c: &mut impl ghi::ComputeRecording,
 	region: Option<&'static str>,
 	stages: &[ComputeStage<N>],
 ) {
@@ -302,7 +302,7 @@ use super::scene::RenderInfo;
 use super::shadows::virtual_shadows::ShaderVirtualShadowFrame;
 use crate::configuration::{Read, Setting};
 use crate::rendering::field_setting;
-use crate::rendering::render_pass::{RenderPassBuilder, RenderPassFunction};
+use crate::rendering::render_pass::RenderPassBuilder;
 use crate::rendering::{PipelineManagerClient, SetBinder, ShownDebugViews, Sink, View};
 
 /// Frame-wide work recorded once by the first sink in [`VisibilityRenderPass::prepare`] before any sink samples it.
@@ -1013,8 +1013,9 @@ impl VisibilityRenderPass {
 			.binder(self.material_evaluation.descriptor_set)
 	}
 
-	/// Prepares opaque visibility, `background`, and transparent passes for `camera_view` ([`super::layout::CAMERA_VIEW_OFFSET`]),
-	/// returning `None` while any required fixed pipeline compiles; only the first sink receives `frame_work` (cascades, GI updates).
+	/// Prepares opaque visibility, `background`, and transparent passes for `camera_view` ([`super::layout::CAMERA_VIEW_OFFSET`])
+	/// as a multi-queue [`crate::rendering::render_pass::FrameSchedule`], returning `None` while any required fixed
+	/// pipeline compiles; only the first sink receives `frame_work` (cascades, GI updates).
 	pub(crate) fn prepare<'a>(
 		&'a self,
 		frame: &mut ghi::implementation::Frame,
@@ -1040,7 +1041,7 @@ impl VisibilityRenderPass {
 		screen_queries: Option<ScreenQueryStages>,
 		count_meshlets: bool,
 		frame_allocator: &'a bumpalo::Bump,
-	) -> Option<impl RenderPassFunction + use<'a>> {
+	) -> Option<crate::rendering::render_pass::FrameSchedule<'a>> {
 		// Acquire the pipeline table read lock once for all visibility sub-passes, and drop it before background work.
 		let pipelines = self.pipeline_manager.compute_pipelines();
 		let kept_meshlet_count = count_meshlets.then(|| self.occlusion.kept_meshlet_count());
@@ -1338,16 +1339,29 @@ impl VisibilityRenderPass {
 			.occlusion
 			.descriptor_set(ghi::submission::frame::Frame::key(frame).frame_index());
 
-		Some(move |c: &mut ghi::implementation::CommandBufferRecording| {
+		let has_posed_uv_copies = frame_work.is_some() && !render_info.posed_uv_copies.is_empty();
+		let (early_shadows, late_shadows) = if fits_receivers {
+			(None, shadows)
+		} else {
+			(shadows, None)
+		};
+		let shading_rate_fill = shading_rate.as_ref().and_then(|stages| stages.fill);
+
+		let mut schedule = crate::rendering::render_pass::FrameSchedule::new(frame_allocator);
+
+		// Stage G1 (Graphics): environment capture/prefilter, vertex deformation, meshlet work build, early/late
+		// visibility rasterization, depth pyramids, prepasses, and cascade fitting. Keeping deformation and
+		// `cascade_fit` inside G1 means both deformed geometry and `views_buffer` are immutable for the rest of the
+		// frame, avoiding extra command-buffer splits and cross-queue syncs before ray-traced GI.
+		let g1 = schedule.graphics("Visibility Geometry", &[], move |c| {
 			use ghi::submission::command_buffer::CommonCommandBufferMode as _;
 
-			c.start_region(|label| label.write_str("Visibility Render Model"));
 			if let Some(environment) = environment {
 				environment(c);
 			}
 			// Copy rest UVs for newly allocated deformed ranges before any stage reads them.
-			if frame_work.is_some() && !render_info.posed_uv_copies.is_empty() {
-				ghi::submission::command_buffer::CommandBufferRecording::copy_buffers(c, &render_info.posed_uv_copies);
+			if has_posed_uv_copies {
+				ghi::TransferRecording::copy_buffers(c, &render_info.posed_uv_copies);
 			}
 			if let Some((pass, pipeline)) = skinning {
 				c.counter(counters.skinning, |c| {
@@ -1366,22 +1380,34 @@ impl VisibilityRenderPass {
 			}
 			// The meshlet passes below add to the counts, so they start from zero.
 			if let Some((counts, _)) = kept_meshlet_count {
-				ghi::submission::command_buffer::CommandBufferRecording::clear_buffers(c, &[counts]);
+				ghi::TransferRecording::clear_buffers(c, &[counts]);
 			}
 			// Receiver-fitted cascades wait until opaque depth exists; frustum cascades draw now.
-			if !fits_receivers && let Some(shadows) = &shadows {
+			if let Some(shadows) = &early_shadows {
 				shadows(c);
 			}
-			// Both material evaluation layers read the clusters, and nothing before them does.
-			c.counter(counters.light_clusters, &light_clusters);
-			// The opaque evaluation shaders read the decal masks, which bucket into the clusters the line above laid out.
-			if let Some(decal_clusters) = &decal_clusters {
-				c.counter(counters.decal_clusters, decal_clusters);
-			}
-			// Record frame-wide ray-traced GI before raster so the GPU can overlap them.
+			// Early pass draws last frame's unoccluded meshlets; late pass draws newly visible ones after max-depth pyramid.
+			let draw = |c: &mut ghi::implementation::CommandBufferRecording, occlusion| {
+				self.visibility.record(
+					c,
+					occlusion_set,
+					camera_view,
+					extent,
+					occlusion,
+					dispatches,
+					visibility_pipelines,
+				);
+			};
+			c.counter(counters.visibility_early, |c| draw(c, OcclusionPhase::Early));
+			c.counter(counters.max_depth_pyramid, &max_depth_pyramid);
+			c.counter(counters.visibility_late, |c| draw(c, OcclusionPhase::Late));
+			// Run frame-wide ray-traced GI (BLAS/TLAS + surfel/probe updates) after visibility rasterization so
+			// `visibility-early` overlaps C0's reflection pyramid cleanly from t = 0 without compute-vs-compute
+			// contention, while keeping `views_buffer` and deformed geometry single-queue and letting C2 start
+			// screen-space AO/GI immediately alongside shadow rasterization.
 			if let Some(work) = &acceleration_structures {
 				c.counter(counters.acceleration_structures, |c| {
-					use ghi::submission::command_buffer::CommandBufferRecording as _;
+					use ghi::ComputeRecording as _;
 
 					// The top level may place the bottom levels this recording builds, so they record first.
 					c.build_bottom_level_acceleration_structures(work.builds);
@@ -1401,7 +1427,7 @@ impl VisibilityRenderPass {
 				// The CPU logs the counts from this frame's copy once the frame completes.
 				let (counts, readback) = surfels.counts;
 				let copy = ghi::BufferCopyDescriptor::new(counts, 0, readback, 0, size_of::<SurfelPoolCounts>());
-				ghi::submission::command_buffer::CommandBufferRecording::copy_buffers(c, &[copy]);
+				ghi::TransferRecording::copy_buffers(c, &[copy]);
 			}
 			// Trace reads last frame's probes before update rewrites them for multi-bounce lighting.
 			if let Some(probes) = &probe_updates {
@@ -1413,24 +1439,8 @@ impl VisibilityRenderPass {
 				// The CPU logs the schedule from this frame's copy once the frame completes.
 				let (schedule, readback) = probes.schedule_counts;
 				let copy = ghi::BufferCopyDescriptor::new(schedule, 0, readback, 0, size_of::<ProbeSchedule>());
-				ghi::submission::command_buffer::CommandBufferRecording::copy_buffers(c, &[copy]);
+				ghi::TransferRecording::copy_buffers(c, &[copy]);
 			}
-
-			// Early pass draws last frame's unoccluded meshlets; late pass draws newly visible ones after max-depth pyramid.
-			let draw = |c: &mut ghi::implementation::CommandBufferRecording, occlusion| {
-				self.visibility.record(
-					c,
-					occlusion_set,
-					camera_view,
-					extent,
-					occlusion,
-					dispatches,
-					visibility_pipelines,
-				);
-			};
-			c.counter(counters.visibility_early, |c| draw(c, OcclusionPhase::Early));
-			c.counter(counters.max_depth_pyramid, &max_depth_pyramid);
-			c.counter(counters.visibility_late, |c| draw(c, OcclusionPhase::Late));
 			// The rates read the complete visibility buffer, and the prepasses and evaluation read the rates.
 			if let Some(stages) = &shading_rate {
 				c.counter(counters.shading_rate, |c| {
@@ -1448,80 +1458,126 @@ impl VisibilityRenderPass {
 			}
 			// The min depth pyramid also finds the directional shadow receiver bounds the cascade fit shrinks to.
 			c.counter(counters.min_depth_pyramid, &min_depth_pyramid);
-			// Mark and draw VSM pages from opaque depth before sun visibility samples them.
-			if let Some(virtual_shadows) = &virtual_shadows {
-				virtual_shadows(c);
-			}
 			if fits_receivers {
 				c.counter(counters.cascade_fit, &cascade_fit);
-				if let Some(shadows) = &shadows {
+			}
+		});
+
+		// Stage C0 (Async Compute): light/decal clustering and reflection pyramid (reads previous frame's Lit, completely
+		// independent of G1 geometry, so it overlaps G1 from t = 0).
+		let c0 = schedule.async_compute("Visibility Clusters & Reflections", &[], move |c| {
+			use ghi::submission::command_buffer::CommonCommandBufferMode as _;
+
+			// Both material evaluation layers read the clusters, and nothing before them does.
+			c.counter(counters.light_clusters, &light_clusters);
+			// The opaque evaluation shaders read the decal masks, which bucket into the clusters the line above laid out.
+			if let Some(decal_clusters) = &decal_clusters {
+				c.counter(counters.decal_clusters, decal_clusters);
+			}
+			// Material evaluation's reflections read the previous frame's light blurred into the pyramid.
+			if let Some(record) = &reflection_light_pyramid {
+				c.counter(counters.reflection_light_pyramid, record);
+			}
+		});
+
+		// Stage G2 (Graphics): virtual shadows, receiver-fitted shadow cascades, sun visibility, contact shadows, and fog.
+		// Runs directly after G1 on the graphics queue with zero cross-queue waits while C2 runs GI and AO concurrently.
+		let g2 = if virtual_shadows.is_some() || late_shadows.is_some() || sun_visibility.is_some() || fog_light.is_some() {
+			schedule.graphics("Visibility Shadows", &[g1], move |c| {
+				use ghi::submission::command_buffer::CommonCommandBufferMode as _;
+
+				// Mark and draw VSM pages from opaque depth before sun visibility samples them.
+				if let Some(virtual_shadows) = &virtual_shadows {
+					virtual_shadows(c);
+				}
+				if let Some(shadows) = &late_shadows {
 					shadows(c);
 				}
-			}
-			// Group independent screen-space stages by rank so the GPU overlaps them with a single barrier between ranks.
-			c.counter(counters.screen_space, |c| {
 				if let Some(sun_visibility) = &sun_visibility {
 					c.counter(counters.sun_visibility_resolve, |c| {
 						record_compute_stages(c, None, &[sun_visibility.resolve])
 					});
 				}
-				match ambient_occlusion.map(|stages| stages.evaluation) {
-					Some(AmbientOcclusionEvaluation::Gtao(evaluate)) => {
-						c.counter(counters.gtao_evaluate, |c| record_compute_stages(c, None, &[evaluate]));
-					}
-					// CORTAO's trace reads what its prepass packs, so the two record in order in the first rank.
-					Some(AmbientOcclusionEvaluation::Cortao(cortao)) => {
-						c.counter(counters.cortao_prepass, |c| record_compute_stages(c, None, &[cortao.prepass]));
-						c.counter(counters.cortao_trace, |c| record_compute_stages(c, None, &[cortao.trace]));
-					}
-					None => {}
-				}
-				if let Some(ssgi) = &ssgi {
-					c.counter(counters.ssgi_trace, |c| record_compute_stages(c, None, &[ssgi.trace]));
-				}
-				if let Some(surfels) = &surfel_resolve {
-					c.counter(counters.surfel_resolve, |c| {
-						record_compute_stages(c, None, &[surfels.resolve])
-					});
-				}
-				if let Some(resolve) = &probe_resolve {
-					c.counter(counters.probe_resolve, |c| record_compute_stages(c, None, &[*resolve]));
-				}
 				// Contact shadows run after the shadow-map resolve so umbra pixels skip the ray march completely.
 				if let Some(trace) = sun_visibility.and_then(|sun_visibility| sun_visibility.trace) {
 					c.counter(counters.sun_visibility_trace, |c| record_compute_stages(c, None, &[trace]));
 				}
-				if let Some(denoise) = ambient_occlusion.map(|stages| stages.denoise) {
-					c.counter(counters.ambient_occlusion_blur, |c| {
-						record_compute_stages(c, None, &[denoise.blur])
-					});
+				// The march reads the shadow maps and the opaque depth, which every order above records before it.
+				if let Some(stages) = &fog_light {
+					c.counter(counters.fog_light, |c| record_compute_stages(c, None, stages));
 				}
-				if let Some(ssgi) = &ssgi {
-					c.counter(counters.ssgi_temporal, |c| record_compute_stages(c, None, &[ssgi.temporal]));
-				}
-				// The surfel spatial pass reads the history the resolve accumulated, so it records with the second stages.
-				if let Some(surfels) = &surfel_resolve {
-					c.counter(counters.surfel_allocate, |c| {
-						record_compute_stages(c, None, &[surfels.allocate])
-					});
-					c.counter(counters.surfel_spatial, |c| {
-						record_compute_stages(c, None, &[surfels.spatial])
-					});
-				}
-			});
-			// Material evaluation's reflections read the previous frame's light blurred into the pyramid.
-			if let Some(record) = &reflection_light_pyramid {
-				c.counter(counters.reflection_light_pyramid, record);
-			}
-			// The march reads the shadow maps and the opaque depth, which every order above records before it.
-			if let Some(stages) = &fog_light {
-				c.counter(counters.fog_light, |c| record_compute_stages(c, None, stages));
-			}
+			})
+		} else {
+			g1
+		};
+
+		// Stage C2 (Async Compute): ambient occlusion and screen-space/surfel/probe GI resolve + denoise, overlapping
+		// G2 shadows and sun visibility immediately once G1 finishes opaque depth and ray-traced GI updates.
+		let has_screen_gi_ao =
+			ambient_occlusion.is_some() || ssgi.is_some() || surfel_resolve.is_some() || probe_resolve.is_some();
+		let c2 = has_screen_gi_ao.then(|| {
+			schedule.async_compute("Visibility Screen-Space GI & AO", &[g1], move |c| {
+				use ghi::submission::command_buffer::CommonCommandBufferMode as _;
+
+				c.counter(counters.screen_space, |c| {
+					match ambient_occlusion.map(|stages| stages.evaluation) {
+						Some(AmbientOcclusionEvaluation::Gtao(evaluate)) => {
+							c.counter(counters.gtao_evaluate, |c| record_compute_stages(c, None, &[evaluate]));
+						}
+						// CORTAO's trace reads what its prepass packs, so the two record in order in the first rank.
+						Some(AmbientOcclusionEvaluation::Cortao(cortao)) => {
+							c.counter(counters.cortao_prepass, |c| record_compute_stages(c, None, &[cortao.prepass]));
+							c.counter(counters.cortao_trace, |c| record_compute_stages(c, None, &[cortao.trace]));
+						}
+						None => {}
+					}
+					if let Some(ssgi) = &ssgi {
+						c.counter(counters.ssgi_trace, |c| record_compute_stages(c, None, &[ssgi.trace]));
+					}
+					if let Some(surfels) = &surfel_resolve {
+						c.counter(counters.surfel_resolve, |c| {
+							record_compute_stages(c, None, &[surfels.resolve])
+						});
+					}
+					if let Some(resolve) = &probe_resolve {
+						c.counter(counters.probe_resolve, |c| record_compute_stages(c, None, &[*resolve]));
+					}
+					if let Some(denoise) = ambient_occlusion.map(|stages| stages.denoise) {
+						c.counter(counters.ambient_occlusion_blur, |c| {
+							record_compute_stages(c, None, &[denoise.blur])
+						});
+					}
+					if let Some(ssgi) = &ssgi {
+						c.counter(counters.ssgi_temporal, |c| record_compute_stages(c, None, &[ssgi.temporal]));
+					}
+					// The surfel spatial pass reads the history the resolve accumulated, so it records with the second stages.
+					if let Some(surfels) = &surfel_resolve {
+						c.counter(counters.surfel_allocate, |c| {
+							record_compute_stages(c, None, &[surfels.allocate])
+						});
+						c.counter(counters.surfel_spatial, |c| {
+							record_compute_stages(c, None, &[surfels.spatial])
+						});
+					}
+				});
+			})
+		});
+
+		// Stage G3 (Graphics): opaque material evaluation, velocity, subsurface, sky, backdrop, transparents, and readbacks.
+		let mut g3_waits = smallvec::SmallVec::<[crate::rendering::render_pass::WorkToken; 3]>::new();
+		g3_waits.push(g2);
+		g3_waits.push(c0);
+		if let Some(c2) = c2 {
+			g3_waits.push(c2);
+		}
+		schedule.graphics("Visibility Shading & Transparent", &g3_waits, move |c| {
+			use ghi::submission::command_buffer::CommonCommandBufferMode as _;
+
 			c.counter(counters.material_evaluation, &opaque_materials);
 			// Fill VRS-skipped pixels from anchors before subsurface, backdrop, or transparents read them.
-			if let Some(fill) = shading_rate.as_ref().and_then(|stages| stages.fill.as_ref()) {
+			if let Some(fill) = shading_rate_fill {
 				c.counter(counters.shading_rate_fill, |c| {
-					record_compute_stages(c, None, std::slice::from_ref(fill))
+					record_compute_stages(c, None, std::slice::from_ref(&fill))
 				});
 			}
 			// Opaque evaluation read the previous frame's transforms for this frame's motion, so the store replaces them now.
@@ -1538,7 +1594,6 @@ impl VisibilityRenderPass {
 			if let Some(background) = background_command {
 				c.counter(counters.background, background);
 			}
-
 			// The copy reads the opaque light and the background, before the transparent phase composites over them.
 			if let Some(stage) = &backdrop {
 				c.counter(counters.backdrop, |c| stage.record(c));
@@ -1552,14 +1607,15 @@ impl VisibilityRenderPass {
 				}
 			}
 			if let Some(queries) = &screen_queries {
-				ghi::submission::command_buffer::CommandBufferRecording::copy_buffers(c, &[queries.copy]);
+				ghi::TransferRecording::copy_buffers(c, &[queries.copy]);
 			}
 			// The CPU logs the counts from this frame's copy once the frame completes.
 			if let Some((_, copy)) = kept_meshlet_count {
-				ghi::submission::command_buffer::CommandBufferRecording::copy_buffers(c, &[copy]);
+				ghi::TransferRecording::copy_buffers(c, &[copy]);
 			}
-			c.end_region();
-		})
+		});
+
+		Some(schedule)
 	}
 }
 

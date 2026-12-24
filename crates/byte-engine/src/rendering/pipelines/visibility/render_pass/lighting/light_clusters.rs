@@ -12,7 +12,6 @@ use super::super::super::layout::shader_data::{LightClusterParameters, LightingD
 use super::super::super::layout::{LIGHT_CLUSTER_COUNT, LIGHT_CLUSTER_MASK_WORD_COUNT, LIGHT_CLUSTER_MASK_WORDS};
 use super::super::Pipelines;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
-use crate::rendering::render_pass::RenderPassFunction;
 use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, SetBinder, Sink};
 
@@ -77,7 +76,7 @@ impl LightClusterPass {
 		frame: &mut ghi::implementation::Frame,
 		sink: &Sink,
 		pipeline: ghi::PipelineHandle,
-	) -> impl RenderPassFunction + use<> {
+	) -> impl crate::rendering::render_pass::ComputePassFunction + use<> {
 		*frame.map(self.parameters) = LightClusterParameters::from(sink.view());
 		// One workgroup per cluster, and one thread per mask word of 32 lights.
 		let workgroup_size = LIGHT_CLUSTER_MASK_WORDS as u32;

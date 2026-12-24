@@ -7,6 +7,7 @@
 //! depth, so only the nearest surface's fragments run. Raster positions are invariant, so both draws reach the same
 //! depth; see `forward-mesh.besl`. Every attachment but `Lit` stays in tile memory where the device keeps it there.
 
+use ghi::TransferRecording as _;
 use utils::Extent;
 
 use super::super::geometry::mesh_dispatch::MeshDispatch;

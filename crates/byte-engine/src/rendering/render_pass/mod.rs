@@ -4,8 +4,11 @@
 // Copies one image into another, so the `main` chain flows past a pass that records nothing this frame.
 pub(crate) mod bypass;
 pub mod pixel_steps;
+pub mod schedule;
 pub mod simple_compute;
 pub mod simple_tile;
+
+pub use schedule::{ComputePassFunction, FrameSchedule, WorkToken};
 
 use ghi::context::{Context as _, ContextCreate as _};
 use smallvec::SmallVec;
@@ -30,6 +33,11 @@ impl PendingCommands {
 	/// Queues `command` to record on the next frame's command buffer before any scene or render pass.
 	pub fn record(&mut self, command: impl FnOnce(&mut ghi::implementation::CommandBufferRecording) + 'static) {
 		self.commands.push(Box::new(command));
+	}
+
+	/// Reports whether any setup commands are queued.
+	pub(crate) fn is_empty(&self) -> bool {
+		self.commands.is_empty()
 	}
 
 	/// Drains and records all queued commands onto `recording` in submission order.

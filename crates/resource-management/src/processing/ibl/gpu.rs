@@ -741,6 +741,7 @@ use exr::prelude::f16;
 use ghi::{
 	submission::command_buffer::{
 		BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommandBufferRecording as _, CommonCommandBufferMode as _,
+		ComputeRecording as _, TransferRecording as _,
 	},
 	context::{Context as _, ContextCreate as _},
 	device::Device as _,

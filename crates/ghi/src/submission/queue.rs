@@ -1,4 +1,69 @@
-use crate::{CommandBufferHandle, FrameKey, PresentKey, SynchronizerHandle};
+use crate::{CommandBufferHandle, FrameKey, PresentKey, QueueHandle, SynchronizerHandle};
+
+/// The `BatchToken` struct names one batch recorded inside a [`SubmissionPlan`] so later batches on any queue can
+/// wait for it without risking cyclic waits or cross-frame misuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchToken {
+	frame_index: u64,
+	batch_index: u32,
+}
+
+impl BatchToken {
+	/// Creates a token naming batch `batch_index` of frame `frame_index`.
+	pub(crate) const fn new(frame_index: u64, batch_index: u32) -> Self {
+		Self { frame_index, batch_index }
+	}
+
+	/// Returns the frame index this token belongs to.
+	pub(crate) const fn frame_index(self) -> u64 {
+		self.frame_index
+	}
+
+	/// Returns the batch index within its frame's [`SubmissionPlan`].
+	pub(crate) const fn batch_index(self) -> u32 {
+		self.batch_index
+	}
+}
+
+/// The `SubmissionPlan` trait scopes one multi-queue frame's command recording and acyclic inter-queue dependencies.
+///
+/// Batches can only wait on [`BatchToken`]s returned earlier in the same plan, making cycles impossible. GHI tracks
+/// the resources each batch accesses automatically, rejects unordered cross-queue write hazards, inserts native queue
+/// barriers/events, and enforces cross-frame ordering on shared resources without exposing backend sync primitives.
+pub trait SubmissionPlan<'a> {
+	type Frame: crate::submission::frame::Frame<'a>;
+	type GraphicsRecording<'record>: crate::submission::command_buffer::CommandBufferRecording
+	where
+		Self: 'record;
+	type ComputeRecording<'record>: crate::submission::command_buffer::ComputeRecording
+	where
+		Self: 'record;
+
+	/// Returns the frame opened for this multi-queue execution.
+	fn frame(&mut self) -> &mut Self::Frame;
+
+	/// Returns the previous frame that completed before this frame began, if any.
+	fn completed_frame(&self) -> Option<FrameKey>;
+
+	/// Records a graphics batch on `queue` waiting on `waits` and returns a token later batches may wait on.
+	fn graphics<'record>(
+		&'record mut self,
+		queue: QueueHandle,
+		label: Option<&str>,
+		waits: &[BatchToken],
+		present_keys: &[PresentKey],
+		record: impl FnOnce(&mut Self::GraphicsRecording<'record>),
+	) -> BatchToken;
+
+	/// Records a compute-only batch on `queue` waiting on `waits` and returns a token later batches may wait on.
+	fn compute<'record>(
+		&'record mut self,
+		queue: QueueHandle,
+		label: Option<&str>,
+		waits: &[BatchToken],
+		record: impl FnOnce(&mut Self::ComputeRecording<'record>),
+	) -> BatchToken;
+}
 
 /// The `Queue` trait provides the queue-level entry points needed to build and submit graphics work.
 pub trait Queue {

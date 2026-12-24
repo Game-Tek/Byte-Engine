@@ -15,6 +15,7 @@ use ghi::{
 	submission::{
 		command_buffer::{
 			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommandBufferRecording as _, CommonCommandBufferMode as _,
+			ComputeRecording as _, TransferRecording as _,
 		},
 		queue::{FrameRequest, Queue as _, QueueExecution as _},
 	},

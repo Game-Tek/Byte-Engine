@@ -384,13 +384,14 @@ impl<'a> CommandBufferRecording<'a> {
 
 	pub(crate) fn into_finished(mut self) -> FinishedCommandBuffer {
 		self.end_encoder();
-		self.publish_resource_states();
+		let accesses = self.publish_resource_states();
 
 		FinishedCommandBuffer {
 			queue_handle: self.commit.queue_handle,
 			command_buffer: self.command_buffer.take(),
 			texture_readbacks: std::mem::take(&mut self.texture_readbacks),
 			builds: std::mem::take(&mut self.builds),
+			accesses,
 		}
 	}
 
@@ -528,11 +529,15 @@ impl<'a> CommandBufferRecording<'a> {
 		self.consume_resources_with_descriptors(false, uses);
 	}
 
-	/// Publishes this finalized recording's resource history to its queue.
-	pub(super) fn publish_resource_states(&mut self) {
+	/// Publishes this finalized recording's resource history to its queue and returns its recorded resource accesses.
+	pub(super) fn publish_resource_states(
+		&mut self,
+	) -> Vec<(synchronization::MetalResourceKey, synchronization::MetalResourceRegion, bool)> {
+		let accesses = self.resource_tracker.take_recording_accesses();
 		let recording = self.resource_tracker.finish_recording();
 		self.command_buffer.set_tracked_recording(recording);
 		self.commit.queue.resource_tracker = std::mem::take(&mut self.resource_tracker);
+		accesses
 	}
 
 	/// Sets buffer index `binding` of one stage table to `address`; see [`Self::set_stage_binding`].

@@ -8,7 +8,7 @@ use objc2_metal::MTL4CommandEncoder as _;
 use super::super::*;
 
 /// The `MetalResourceKey` enum identifies one native allocation across command recordings.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum MetalResourceKey {
 	Buffer(BufferHandle),
 	Image(ImageHandle),
@@ -46,7 +46,7 @@ pub(crate) enum MetalResourceRegion {
 }
 
 impl MetalResourceRegion {
-	fn overlaps(self, other: Self) -> bool {
+	pub(crate) fn overlaps(self, other: Self) -> bool {
 		match (self, other) {
 			(
 				Self::Buffer {
@@ -567,9 +567,29 @@ pub(crate) struct MetalResourceTracker {
 	barrier_encoder: u32,
 	/// What [`Self::record_final`] last recorded and the history it left, see [`FinalUses`].
 	last_final: Option<FinalUses>,
+	/// Resources touched by the active recording (`written == true` if any use in this recording wrote the region),
+	/// drained at [`Self::finish_recording`] for multi-queue hazard validation and automatic cross-frame ordering.
+	recording_accesses: HashMap<MetalResourceKey, SmallVec<[(MetalResourceRegion, bool); 2]>>,
 	/// The hazards behind the barrier of the most recently planned command.
 	#[cfg(debug_assertions)]
 	hazards: SmallVec<[MetalHazard; 4]>,
+}
+
+/// The `CrossQueueRegionState` struct tracks the latest GPU queue timeline values that wrote or read one concrete
+/// resource region across frames so cross-queue submissions wait automatically without user-managed sync handles.
+#[derive(Clone, Default)]
+pub(crate) struct CrossQueueRegionState {
+	pub(crate) region: MetalResourceRegion,
+	/// `(queue_index, event_value)` of the latest writer across all queues.
+	pub(crate) last_writer: Option<(usize, u64)>,
+	/// Latest `(queue_index, event_value)` per queue that read this region since `last_writer`.
+	pub(crate) last_readers: SmallVec<[(usize, u64); 2]>,
+}
+
+impl Default for MetalResourceRegion {
+	fn default() -> Self {
+		Self::Whole
+	}
 }
 
 /// Memoizes the last [`MetalResourceTracker::record_final`] call so repeated per-draw attachment writes are a no-op when state hasn't changed.
@@ -596,6 +616,7 @@ impl MetalResourceTracker {
 			"Metal resource tracker transaction failed. The most likely cause is that queue history was reused before its previous recording finished.",
 		);
 		self.undo_states.clear();
+		self.recording_accesses.clear();
 		// Encoder ids restart with each recording, so the first encoder must not inherit the last one's barriers.
 		self.encoder_barriers.clear();
 		self.barrier_encoder = u32::MAX;
@@ -610,6 +631,7 @@ impl MetalResourceTracker {
 		if !std::mem::take(&mut self.recording) {
 			return false;
 		}
+		self.recording_accesses.clear();
 		// A resource removed and changed again was saved twice, so the oldest save is restored last.
 		for (key, history) in self.undo_states.drain(..).rev() {
 			if let Some(history) = history {
@@ -827,6 +849,17 @@ impl MetalResourceTracker {
 		}
 	}
 
+	/// Drains the concrete resource accesses recorded during the active transaction for multi-queue hazard validation.
+	pub(crate) fn take_recording_accesses(&mut self) -> Vec<(MetalResourceKey, MetalResourceRegion, bool)> {
+		let mut accesses = Vec::with_capacity(self.recording_accesses.len());
+		for (key, regions) in self.recording_accesses.drain() {
+			for (region, written) in regions {
+				accesses.push((key, region, written));
+			}
+		}
+		accesses
+	}
+
 	/// Commits the recording transaction to queue history and returns its completion id for [`Self::complete_recording`].
 	pub(crate) fn finish_recording(&mut self) -> u64 {
 		assert!(
@@ -834,6 +867,7 @@ impl MetalResourceTracker {
 			"Metal resource tracker finalization failed. The most likely cause is that resource recording was not started.",
 		);
 		self.undo_states.clear();
+		self.recording_accesses.clear();
 		// Finished states now stand at queue scope (`scope_in`), requiring queue barriers rather than encoder barriers.
 		self.generation += 1;
 		let recording = self.next_recording;
@@ -958,6 +992,15 @@ impl MetalResourceTracker {
 	}
 
 	fn apply_use(&mut self, scope: MetalEncoderScope, resource_use: MetalResourceUse) {
+		if self.recording {
+			let written = resource_use.access.intersects(crate::AccessPolicies::WRITE);
+			let entries = self.recording_accesses.entry(resource_use.key).or_default();
+			if let Some((_, prev_written)) = entries.iter_mut().find(|(region, _)| *region == resource_use.region) {
+				*prev_written |= written;
+			} else {
+				entries.push((resource_use.region, written));
+			}
+		}
 		// Only the current encoder's barriers are logged; a state in any other scope sees none.
 		let barriers = match scope {
 			MetalEncoderScope::Encoder(encoder) if encoder == self.barrier_encoder => self.encoder_barriers.len() as u32,

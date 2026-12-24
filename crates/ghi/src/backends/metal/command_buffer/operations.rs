@@ -407,348 +407,11 @@ impl CommandBufferRecording<'_> {
 	}
 }
 
-impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
+impl TransferRecordingTrait for CommandBufferRecording<'_> {
 	fn frame_key(&self) -> graphics_hardware_interface::FrameKey {
 		self.frame_key.expect(
 			"Command buffer recording has no frame key. The most likely cause is that it was created from a command buffer instead of a frame.",
 		)
-	}
-
-	fn unordered(&mut self, f: impl FnOnce(&mut Self)) {
-		// Metal 4 orders nothing inside an encoder by itself, so leaving out the barriers is all the group needs.
-		self.resource_tracker.begin_unordered();
-		f(self);
-		self.resource_tracker.end_unordered();
-	}
-
-	fn upscale(&mut self, upscaler: crate::upscaler::TemporalUpscalerHandle, inputs: &crate::upscaler::Inputs) {
-		use objc2_metal::{MTL4CommandEncoder as _, MTLTexture as _};
-		use objc2_metal_fx::{MTL4FXTemporalScaler as _, MTLFXTemporalScalerBase as _};
-
-		// The context's upscalers and images outlive the recording, so holding them does not borrow it.
-		let (upscalers, images) = (self.device.upscalers, self.device.images);
-		let state = upscalers.get(upscaler.index() as usize).expect(
-			"Temporal upscaler is missing. The most likely cause is that the handle came from another context. Build the upscaler with the context that records it.",
-		);
-		assert_eq!(
-			inputs.reactive.is_some(),
-			state.reactive,
-			"Temporal upscaler '{}' got a reactive mask it wasn't built for, or lacks one it was. The most likely cause is a mismatch between `upscaler::Builder::reactive_format` and `upscaler::Inputs::reactive`. Pass a reactive image exactly when the upscaler was built with a reactive format.",
-			state.name
-		);
-		let scaler = &state.scaler;
-		let color = self.get_internal_image_handle(inputs.color);
-		let depth = self.get_internal_image_handle(inputs.depth);
-		let motion = self.get_internal_image_handle(inputs.motion);
-		let reactive = inputs.reactive.map(|image| self.get_internal_image_handle(image));
-		let output = self.get_internal_image_handle(inputs.output);
-		let texture = |image: ImageHandle| &*images.resource(image).texture;
-
-		// MetalFX rejects textures without the usage it reports, so name the GHI use that adds it.
-		// SAFETY: The usage queries only read the scaler's fixed configuration.
-		let required = unsafe {
-			[
-				(color, scaler.colorTextureUsage(), "color"),
-				(depth, scaler.depthTextureUsage(), "depth"),
-				(motion, scaler.motionTextureUsage(), "motion"),
-				(output, scaler.outputTextureUsage(), "output"),
-			]
-		};
-		for (image, usage, role) in required {
-			let actual = texture(image).usage();
-			assert!(
-				actual.contains(usage),
-				"Temporal upscaler '{}' can't use the {role} image '{}': it has texture usage {actual:?} and MetalFX needs {usage:?}. The most likely cause is an image built without the `ghi::Uses` MetalFX reads or writes through. Add `Uses::Storage` to an output image and `Uses::Image` to an input image.",
-				state.name,
-				images.resource(image).name.as_deref().unwrap_or_default()
-			);
-		}
-
-		let read = |image: ImageHandle, stages: mtl::MTLStages| {
-			synchronization::MetalResourceUse::image(image, None, None, stages, crate::AccessPolicies::READ)
-		};
-		let uses = |stages: mtl::MTLStages| {
-			let mut uses = SmallVec::<[synchronization::MetalResourceUse; 5]>::new();
-			uses.extend([color, depth, motion].map(|image| read(image, stages)));
-			uses.extend(reactive.map(|image| read(image, stages)));
-			uses.push(synchronization::MetalResourceUse::image(
-				output,
-				None,
-				None,
-				stages,
-				crate::AccessPolicies::WRITE,
-			));
-			uses
-		};
-
-		// MetalFX encodes its own encoders, and the textures sit in untracked heaps, so it can't see the barriers
-		// GHI plans. Plan them on a compute encoder of our own instead, then update the scaler's fence after that
-		// encoder's work: the barrier holds the encoder's stages until the inputs' writers finish, and MetalFX waits
-		// for the fence before it reads them.
-		let encoder = self.ensure_compute_encoder().clone();
-		let stages = mtl::MTLStages::Dispatch | mtl::MTLStages::Blit;
-		self.consume_resources(uses(stages));
-		encoder.updateFence_afterEncoderStages(&state.fence, stages);
-		self.end_encoder_outside_render_pass("a temporal upscale");
-
-		let command_buffer: &ProtocolObject<dyn mtl::MTL4CommandBuffer> = &self.command_buffer;
-		// SAFETY: Every texture is retained by the recording through the uses consumed above, the scaler was built
-		// for these formats and extents, and no encoder of this command buffer is open.
-		unsafe {
-			scaler.setColorTexture(Some(texture(color)));
-			scaler.setDepthTexture(Some(texture(depth)));
-			scaler.setMotionTexture(Some(texture(motion)));
-			scaler.setReactiveMaskTexture(reactive.map(texture));
-			scaler.setOutputTexture(Some(texture(output)));
-			scaler.setInputContentWidth(inputs.content_extent.width() as usize);
-			scaler.setInputContentHeight(inputs.content_extent.height() as usize);
-			scaler.setJitterOffsetX(inputs.jitter[0]);
-			scaler.setJitterOffsetY(inputs.jitter[1]);
-			scaler.setMotionVectorScaleX(inputs.motion_scale[0]);
-			scaler.setMotionVectorScaleY(inputs.motion_scale[1]);
-			scaler.setPreExposure(inputs.pre_exposure);
-			scaler.setReset(inputs.reset);
-			scaler.setFence(Some(&state.fence));
-			scaler.encodeToCommandBuffer(command_buffer);
-		}
-
-		// Record the scaler's accesses as an encoder of their own, so later commands order after it with a queue
-		// barrier, and later writes to its inputs, such as a target sharing their memory, wait for its reads.
-		let scope = self.next_encoder_scope();
-		let mut scaler_uses = uses(mtl::MTLStages::All);
-		for resource_use in scaler_uses.iter_mut() {
-			*resource_use = resource_use.in_group_memory(images);
-		}
-		synchronization::MetalResourceTracker::consolidate_in_place(&mut scaler_uses);
-		// MetalFX already waits for the fence, so the barrier this plans has nowhere to go and isn't needed.
-		let _ = self.resource_tracker.consume_consolidated(scope, &scaler_uses);
-	}
-
-	fn build_top_level_acceleration_structure(
-		&mut self,
-		structure: crate::TopLevelAccelerationStructureHandle,
-		instances: &[crate::resources::rt::Instance],
-	) {
-		let frame_key = self.frame_key.unwrap_or_else(|| crate::resources::rt::outside_frame("Metal"));
-		let copy = frame_key.sequence_index;
-		// Phase 1 reads the structures while it writes the instance records. The structures and the upload pages are
-		// separate fields of the commit, so both stay borrowed until the records are written.
-		let structures = &*self.commit.acceleration_structures;
-		let top_level = structures.top_level(structure);
-		crate::resources::rt::check_instance_count("Metal", instances.len(), top_level.max_instance_count);
-		if copy as usize >= top_level.copies.len() {
-			crate::resources::rt::missing_frame_copy("Metal");
-		}
-		let build_scratch_size = top_level.build_scratch_size as usize;
-		let epoch = structures.epoch;
-
-		// Metal reads the instance records while the build runs, so they live in the frame's upload pages, which stay
-		// untouched until the frame completes.
-		let (page, offset) = self
-			.commit
-			.upload_arena
-			.allocate(self.device.metal_device, instances.len().max(1) * INSTANCE_DESCRIPTOR_SIZE);
-		for (index, instance) in instances.iter().enumerate() {
-			let bottom_level = structures.bottom_level(instance.bottom_level);
-			crate::resources::rt::check_instance("Metal", instance, bottom_level.build_state != BuildState::Unbuilt);
-			let record = structures::instance_record(instance, bottom_level.resource_id);
-			// SAFETY: The allocation holds a record for every instance, and upload pages are CPU-visible shared memory.
-			unsafe {
-				page.contents
-					.add(offset + index * INSTANCE_DESCRIPTOR_SIZE)
-					.cast::<mtl::MTLIndirectAccelerationStructureInstanceDescriptor>()
-					.write_unaligned(record);
-			}
-		}
-		let descriptor = structures::instance_descriptor(
-			mtl::MTL4BufferRange {
-				bufferAddress: page.gpu_address + offset as u64,
-				length: (instances.len() * INSTANCE_DESCRIPTOR_SIZE) as u64,
-			},
-			instances.len(),
-		);
-		self.command_buffer.retain_allocation(&*page.buffer);
-		let (scratch, scratch_range) = self
-			.commit
-			.scratch_arena
-			.allocate(self.device.metal_device, build_scratch_size);
-		self.command_buffer.retain_allocation(&**scratch);
-
-		// Phase 2 encodes the build, which needs the whole recording.
-		let encoder = self.ensure_compute_encoder().clone();
-		// Reading every bottom-level slot orders the build after the bottom-level builds and compactions before it.
-		self.consume_resources([
-			synchronization::MetalResourceUse::every_bottom_level(),
-			synchronization::MetalResourceUse::top_level(
-				structure,
-				copy,
-				mtl::MTLStages::AccelerationStructure,
-				crate::AccessPolicies::WRITE,
-			),
-		]);
-		let target = self.commit.acceleration_structures.top_level_copy(structure, copy);
-		// SAFETY: The copy was sized for the structure's maximum instance count, which bounds this build; the scratch
-		// range covers the size Metal reported for it; the records name bottom-level structures that stay pinned
-		// resident; and the copy and every buffer are retained.
-		unsafe {
-			encoder.buildAccelerationStructure_descriptor_scratchBuffer(target, &descriptor, scratch_range);
-		}
-		self.builds.top_levels.push((structure, copy, epoch));
-	}
-
-	fn build_bottom_level_acceleration_structures(&mut self, handles: &[crate::BottomLevelAccelerationStructureHandle]) {
-		if handles.is_empty() {
-			return;
-		}
-		// Each build writes only its structure's slot, so the builds run without barriers between them.
-		for &handle in handles {
-			// Phase 1 claims the build and copies what encoding reads, so encoding can borrow the whole recording.
-			let bottom_level = self.commit.acceleration_structures.bottom_level_mut(handle);
-			crate::resources::rt::check_unbuilt("Metal", bottom_level.build_state == BuildState::Unbuilt);
-			bottom_level.build_state = BuildState::Recorded;
-			let geometries = bottom_level
-				.geometries
-				.iter()
-				.copied()
-				.collect::<SmallVec<[crate::resources::rt::TriangleGeometry; 4]>>();
-			let build_scratch_size = bottom_level.build_scratch_size;
-			self.command_buffer.retain_allocation(&*bottom_level.structure);
-
-			// Phase 2 resolves the geometry and encodes the build.
-			let mut uses = SmallVec::<[synchronization::MetalResourceUse; 8]>::new();
-			let descriptor = structures::primitive_descriptor(&geometries, |buffer, size| {
-				let (range, resource_use) =
-					self.resolve_acceleration_structure_buffer(buffer, size, crate::AccessPolicies::READ);
-				uses.push(resource_use);
-				range
-			});
-			let (scratch, scratch_range) = self
-				.commit
-				.scratch_arena
-				.allocate(self.device.metal_device, build_scratch_size);
-			self.command_buffer.retain_allocation(&**scratch);
-
-			let encoder = self.ensure_compute_encoder().clone();
-			let slot = crate::graphics_hardware_interface::slots::Slots::<BottomLevel>::index(handle.bits());
-			self.consume_resources(uses.into_iter().chain([synchronization::MetalResourceUse::bottom_level(
-				slot,
-				crate::AccessPolicies::WRITE,
-			)]));
-			let bottom_level = self.commit.acceleration_structures.bottom_level(handle);
-			// SAFETY: The structure was sized for this geometry at creation, the scratch range covers the size Metal
-			// reported for it, and the structure and every buffer are retained and resident.
-			unsafe {
-				encoder.buildAccelerationStructure_descriptor_scratchBuffer(
-					&bottom_level.structure,
-					&descriptor,
-					scratch_range,
-				);
-			}
-			self.note_bottom_level_work();
-		}
-
-		// The compacted sizes read what the builds wrote, so they follow all of them after one barrier. They land in
-		// the upload pages, which stay untouched until the recording completes and the context reads them.
-		let size_bytes = size_of::<u64>();
-		let (page, offset) = self
-			.commit
-			.upload_arena
-			.allocate(self.device.metal_device, handles.len() * size_bytes);
-		let size_buffer = page.buffer.clone();
-		let size_address = page.gpu_address + offset as u64;
-		self.command_buffer.retain_allocation(&*size_buffer);
-		for (index, &handle) in handles.iter().enumerate() {
-			let encoder = self.ensure_compute_encoder().clone();
-			self.consume_resources([synchronization::MetalResourceUse::bottom_level(
-				crate::graphics_hardware_interface::slots::Slots::<BottomLevel>::index(handle.bits()),
-				crate::AccessPolicies::READ,
-			)]);
-			let bottom_level = self.commit.acceleration_structures.bottom_level(handle);
-			let size_offset = offset + index * size_bytes;
-			// SAFETY: The structure is retained and resident, and the range is eight bytes of a retained shared page.
-			unsafe {
-				encoder.writeCompactedAccelerationStructureSize_toBuffer(
-					&bottom_level.structure,
-					mtl::MTL4BufferRange {
-						bufferAddress: size_address + (index * size_bytes) as u64,
-						length: size_bytes as u64,
-					},
-				);
-			}
-			self.note_bottom_level_work();
-			self.builds.bottom_levels.push(structures::RecordedBuild {
-				handle,
-				size_buffer: size_buffer.clone(),
-				size_offset,
-			});
-		}
-	}
-
-	fn start_render_pass(
-		&mut self,
-		extent: Extent,
-		attachments: &[graphics_hardware_interface::AttachmentInformation],
-	) -> &mut impl RasterizationRenderPassMode {
-		self.open_render_pass("start_render_pass", "Render", extent, attachments, None, true)
-	}
-
-	fn start_tiled_render_pass(
-		&mut self,
-		extent: Extent,
-		attachments: &[graphics_hardware_interface::AttachmentInformation],
-		tile: u32,
-		threadgroup_memory: u32,
-	) -> &mut impl RasterizationRenderPassMode {
-		let config = validate_tiled_render_pass_config(tile, threadgroup_memory)
-			.unwrap_or_else(|message| panic!("{message}"));
-		self.open_render_pass("start_tiled_render_pass", "Render", extent, attachments, Some(config), true)
-	}
-
-	/// Starts a render pass whose tile size is the pipeline's tile, with the pipeline's threadgroup memory reserved,
-	/// and binds the pipeline.
-	///
-	/// The pass draws nothing, so attachment accesses happen at the tile stage and its load and store actions.
-	fn start_tile_pass(
-		&mut self,
-		pipeline_handle: graphics_hardware_interface::PipelineHandle,
-		extent: Extent,
-		outputs: &[graphics_hardware_interface::AttachmentInformation],
-	) -> &mut Self
-	where
-		Self: BoundTilePipelineMode,
-	{
-		// The pipelines outlive the recording, so the tile state does not borrow it.
-		let pipelines = self.device.pipelines;
-		let tile = pipelines[pipeline_handle.index() as usize].tile().unwrap_or_else(|| {
-			panic!(
-				"Metal start_tile_pass received pipeline {pipeline_handle:?}, which is not a tile pipeline. The most likely cause is that a compute or raster pipeline handle was passed. Create the pipeline with create_tile_pipeline."
-			)
-		});
-		assert!(
-			outputs.len() == tile.outputs.len(),
-			"Metal start_tile_pass received {} outputs for a tile pipeline that writes {}. The most likely cause is an output left out or added. Pass one attachment per pipeline output, in output order.",
-			outputs.len(),
-			tile.outputs.len(),
-		);
-		for (index, output) in outputs.iter().enumerate() {
-			let surface = self.surface(output.target, 0).expect(MISSING_SURFACE);
-			assert!(
-				surface.format == tile.outputs[index],
-				"Metal start_tile_pass output {index} is {:?}, and the tile pipeline writes {:?} there. The most likely cause is an image of another format than the pipeline was created for. Create the pipeline for the outputs' formats.",
-				surface.format,
-				tile.outputs[index],
-			);
-			assert!(
-				output.role() == graphics_hardware_interface::AttachmentRole::Color,
-				"Metal start_tile_pass output {index} isn't a color attachment. The most likely cause is a depth or shading-rate attachment passed as a tile output. Attach every output with AttachmentInformation::color."
-			);
-		}
-		let config = TilePassConfig {
-			tile: tile.tile,
-			threadgroup_memory_bytes: tile.threadgroup_memory.iter().sum(),
-		};
-		self.open_render_pass("start_tile_pass", "Tile", extent, outputs, Some(config), false);
-		self.bind_pipeline(pipeline_handle)
 	}
 
 	fn discard_images(&mut self, images: &[graphics_hardware_interface::BaseImageHandle]) {
@@ -925,6 +588,347 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 				}
 			}
 		}
+	}
+}
+
+impl ComputeRecordingTrait for CommandBufferRecording<'_> {
+	fn unordered(&mut self, f: impl FnOnce(&mut Self)) {
+		// Metal 4 orders nothing inside an encoder by itself, so leaving out the barriers is all the group needs.
+		self.resource_tracker.begin_unordered();
+		f(self);
+		self.resource_tracker.end_unordered();
+	}
+
+	fn build_top_level_acceleration_structure(
+		&mut self,
+		structure: crate::TopLevelAccelerationStructureHandle,
+		instances: &[crate::resources::rt::Instance],
+	) {
+		let frame_key = self.frame_key.unwrap_or_else(|| crate::resources::rt::outside_frame("Metal"));
+		let copy = frame_key.sequence_index;
+		// Phase 1 reads the structures while it writes the instance records. The structures and the upload pages are
+		// separate fields of the commit, so both stay borrowed until the records are written.
+		let structures = &*self.commit.acceleration_structures;
+		let top_level = structures.top_level(structure);
+		crate::resources::rt::check_instance_count("Metal", instances.len(), top_level.max_instance_count);
+		if copy as usize >= top_level.copies.len() {
+			crate::resources::rt::missing_frame_copy("Metal");
+		}
+		let build_scratch_size = top_level.build_scratch_size as usize;
+		let epoch = structures.epoch;
+
+		// Metal reads the instance records while the build runs, so they live in the frame's upload pages, which stay
+		// untouched until the frame completes.
+		let (page, offset) = self
+			.commit
+			.upload_arena
+			.allocate(self.device.metal_device, instances.len().max(1) * INSTANCE_DESCRIPTOR_SIZE);
+		for (index, instance) in instances.iter().enumerate() {
+			let bottom_level = structures.bottom_level(instance.bottom_level);
+			crate::resources::rt::check_instance("Metal", instance, bottom_level.build_state != BuildState::Unbuilt);
+			let record = structures::instance_record(instance, bottom_level.resource_id);
+			// SAFETY: The allocation holds a record for every instance, and upload pages are CPU-visible shared memory.
+			unsafe {
+				page.contents
+					.add(offset + index * INSTANCE_DESCRIPTOR_SIZE)
+					.cast::<mtl::MTLIndirectAccelerationStructureInstanceDescriptor>()
+					.write_unaligned(record);
+			}
+		}
+		let descriptor = structures::instance_descriptor(
+			mtl::MTL4BufferRange {
+				bufferAddress: page.gpu_address + offset as u64,
+				length: (instances.len() * INSTANCE_DESCRIPTOR_SIZE) as u64,
+			},
+			instances.len(),
+		);
+		self.command_buffer.retain_allocation(&*page.buffer);
+		let (scratch, scratch_range) = self
+			.commit
+			.scratch_arena
+			.allocate(self.device.metal_device, build_scratch_size);
+		self.command_buffer.retain_allocation(&**scratch);
+
+		// Phase 2 encodes the build, which needs the whole recording.
+		let encoder = self.ensure_compute_encoder().clone();
+		// Reading every bottom-level slot orders the build after the bottom-level builds and compactions before it.
+		self.consume_resources([
+			synchronization::MetalResourceUse::every_bottom_level(),
+			synchronization::MetalResourceUse::top_level(
+				structure,
+				copy,
+				mtl::MTLStages::AccelerationStructure,
+				crate::AccessPolicies::WRITE,
+			),
+		]);
+		let target = self.commit.acceleration_structures.top_level_copy(structure, copy);
+		// SAFETY: The copy was sized for the structure's maximum instance count, which bounds this build; the scratch
+		// range covers the size Metal reported for it; the records name bottom-level structures that stay pinned
+		// resident; and the copy and every buffer are retained.
+		unsafe {
+			encoder.buildAccelerationStructure_descriptor_scratchBuffer(target, &descriptor, scratch_range);
+		}
+		self.builds.top_levels.push((structure, copy, epoch));
+	}
+
+	fn build_bottom_level_acceleration_structures(&mut self, handles: &[crate::BottomLevelAccelerationStructureHandle]) {
+		if handles.is_empty() {
+			return;
+		}
+		// Each build writes only its structure's slot, so the builds run without barriers between them.
+		for &handle in handles {
+			// Phase 1 claims the build and copies what encoding reads, so encoding can borrow the whole recording.
+			let bottom_level = self.commit.acceleration_structures.bottom_level_mut(handle);
+			crate::resources::rt::check_unbuilt("Metal", bottom_level.build_state == BuildState::Unbuilt);
+			bottom_level.build_state = BuildState::Recorded;
+			let geometries = bottom_level
+				.geometries
+				.iter()
+				.copied()
+				.collect::<SmallVec<[crate::resources::rt::TriangleGeometry; 4]>>();
+			let build_scratch_size = bottom_level.build_scratch_size;
+			self.command_buffer.retain_allocation(&*bottom_level.structure);
+
+			// Phase 2 resolves the geometry and encodes the build.
+			let mut uses = SmallVec::<[synchronization::MetalResourceUse; 8]>::new();
+			let descriptor = structures::primitive_descriptor(&geometries, |buffer, size| {
+				let (range, resource_use) =
+					self.resolve_acceleration_structure_buffer(buffer, size, crate::AccessPolicies::READ);
+				uses.push(resource_use);
+				range
+			});
+			let (scratch, scratch_range) = self
+				.commit
+				.scratch_arena
+				.allocate(self.device.metal_device, build_scratch_size);
+			self.command_buffer.retain_allocation(&**scratch);
+
+			let encoder = self.ensure_compute_encoder().clone();
+			let slot = crate::graphics_hardware_interface::slots::Slots::<BottomLevel>::index(handle.bits());
+			self.consume_resources(uses.into_iter().chain([synchronization::MetalResourceUse::bottom_level(
+				slot,
+				crate::AccessPolicies::WRITE,
+			)]));
+			let bottom_level = self.commit.acceleration_structures.bottom_level(handle);
+			// SAFETY: The structure was sized for this geometry at creation, the scratch range covers the size Metal
+			// reported for it, and the structure and every buffer are retained and resident.
+			unsafe {
+				encoder.buildAccelerationStructure_descriptor_scratchBuffer(
+					&bottom_level.structure,
+					&descriptor,
+					scratch_range,
+				);
+			}
+			self.note_bottom_level_work();
+		}
+
+		// The compacted sizes read what the builds wrote, so they follow all of them after one barrier. They land in
+		// the upload pages, which stay untouched until the recording completes and the context reads them.
+		let size_bytes = size_of::<u64>();
+		let (page, offset) = self
+			.commit
+			.upload_arena
+			.allocate(self.device.metal_device, handles.len() * size_bytes);
+		let size_buffer = page.buffer.clone();
+		let size_address = page.gpu_address + offset as u64;
+		self.command_buffer.retain_allocation(&*size_buffer);
+		for (index, &handle) in handles.iter().enumerate() {
+			let encoder = self.ensure_compute_encoder().clone();
+			self.consume_resources([synchronization::MetalResourceUse::bottom_level(
+				crate::graphics_hardware_interface::slots::Slots::<BottomLevel>::index(handle.bits()),
+				crate::AccessPolicies::READ,
+			)]);
+			let bottom_level = self.commit.acceleration_structures.bottom_level(handle);
+			let size_offset = offset + index * size_bytes;
+			// SAFETY: The structure is retained and resident, and the range is eight bytes of a retained shared page.
+			unsafe {
+				encoder.writeCompactedAccelerationStructureSize_toBuffer(
+					&bottom_level.structure,
+					mtl::MTL4BufferRange {
+						bufferAddress: size_address + (index * size_bytes) as u64,
+						length: size_bytes as u64,
+					},
+				);
+			}
+			self.note_bottom_level_work();
+			self.builds.bottom_levels.push(structures::RecordedBuild {
+				handle,
+				size_buffer: size_buffer.clone(),
+				size_offset,
+			});
+		}
+	}
+}
+
+impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
+	fn upscale(&mut self, upscaler: crate::upscaler::TemporalUpscalerHandle, inputs: &crate::upscaler::Inputs) {
+		use objc2_metal::{MTL4CommandEncoder as _, MTLTexture as _};
+		use objc2_metal_fx::{MTL4FXTemporalScaler as _, MTLFXTemporalScalerBase as _};
+
+		// The context's upscalers and images outlive the recording, so holding them does not borrow it.
+		let (upscalers, images) = (self.device.upscalers, self.device.images);
+		let state = upscalers.get(upscaler.index() as usize).expect(
+			"Temporal upscaler is missing. The most likely cause is that the handle came from another context. Build the upscaler with the context that records it.",
+		);
+		assert_eq!(
+			inputs.reactive.is_some(),
+			state.reactive,
+			"Temporal upscaler '{}' got a reactive mask it wasn't built for, or lacks one it was. The most likely cause is a mismatch between `upscaler::Builder::reactive_format` and `upscaler::Inputs::reactive`. Pass a reactive image exactly when the upscaler was built with a reactive format.",
+			state.name
+		);
+		let scaler = &state.scaler;
+		let color = self.get_internal_image_handle(inputs.color);
+		let depth = self.get_internal_image_handle(inputs.depth);
+		let motion = self.get_internal_image_handle(inputs.motion);
+		let reactive = inputs.reactive.map(|image| self.get_internal_image_handle(image));
+		let output = self.get_internal_image_handle(inputs.output);
+		let texture = |image: ImageHandle| &*images.resource(image).texture;
+
+		// MetalFX rejects textures without the usage it reports, so name the GHI use that adds it.
+		// SAFETY: The usage queries only read the scaler's fixed configuration.
+		let required = unsafe {
+			[
+				(color, scaler.colorTextureUsage(), "color"),
+				(depth, scaler.depthTextureUsage(), "depth"),
+				(motion, scaler.motionTextureUsage(), "motion"),
+				(output, scaler.outputTextureUsage(), "output"),
+			]
+		};
+		for (image, usage, role) in required {
+			let actual = texture(image).usage();
+			assert!(
+				actual.contains(usage),
+				"Temporal upscaler '{}' can't use the {role} image '{}': it has texture usage {actual:?} and MetalFX needs {usage:?}. The most likely cause is an image built without the `ghi::Uses` MetalFX reads or writes through. Add `Uses::Storage` to an output image and `Uses::Image` to an input image.",
+				state.name,
+				images.resource(image).name.as_deref().unwrap_or_default()
+			);
+		}
+
+		let read = |image: ImageHandle, stages: mtl::MTLStages| {
+			synchronization::MetalResourceUse::image(image, None, None, stages, crate::AccessPolicies::READ)
+		};
+		let uses = |stages: mtl::MTLStages| {
+			let mut uses = SmallVec::<[synchronization::MetalResourceUse; 5]>::new();
+			uses.extend([color, depth, motion].map(|image| read(image, stages)));
+			uses.extend(reactive.map(|image| read(image, stages)));
+			uses.push(synchronization::MetalResourceUse::image(
+				output,
+				None,
+				None,
+				stages,
+				crate::AccessPolicies::WRITE,
+			));
+			uses
+		};
+
+		// MetalFX encodes its own encoders, and the textures sit in untracked heaps, so it can't see the barriers
+		// GHI plans. Plan them on a compute encoder of our own instead, then update the scaler's fence after that
+		// encoder's work: the barrier holds the encoder's stages until the inputs' writers finish, and MetalFX waits
+		// for the fence before it reads them.
+		let encoder = self.ensure_compute_encoder().clone();
+		let stages = mtl::MTLStages::Dispatch | mtl::MTLStages::Blit;
+		self.consume_resources(uses(stages));
+		encoder.updateFence_afterEncoderStages(&state.fence, stages);
+		self.end_encoder_outside_render_pass("a temporal upscale");
+
+		let command_buffer: &ProtocolObject<dyn mtl::MTL4CommandBuffer> = &self.command_buffer;
+		// SAFETY: Every texture is retained by the recording through the uses consumed above, the scaler was built
+		// for these formats and extents, and no encoder of this command buffer is open.
+		unsafe {
+			scaler.setColorTexture(Some(texture(color)));
+			scaler.setDepthTexture(Some(texture(depth)));
+			scaler.setMotionTexture(Some(texture(motion)));
+			scaler.setReactiveMaskTexture(reactive.map(texture));
+			scaler.setOutputTexture(Some(texture(output)));
+			scaler.setInputContentWidth(inputs.content_extent.width() as usize);
+			scaler.setInputContentHeight(inputs.content_extent.height() as usize);
+			scaler.setJitterOffsetX(inputs.jitter[0]);
+			scaler.setJitterOffsetY(inputs.jitter[1]);
+			scaler.setMotionVectorScaleX(inputs.motion_scale[0]);
+			scaler.setMotionVectorScaleY(inputs.motion_scale[1]);
+			scaler.setPreExposure(inputs.pre_exposure);
+			scaler.setReset(inputs.reset);
+			scaler.setFence(Some(&state.fence));
+			scaler.encodeToCommandBuffer(command_buffer);
+		}
+
+		// Record the scaler's accesses as an encoder of their own, so later commands order after it with a queue
+		// barrier, and later writes to its inputs, such as a target sharing their memory, wait for its reads.
+		let scope = self.next_encoder_scope();
+		let mut scaler_uses = uses(mtl::MTLStages::All);
+		for resource_use in scaler_uses.iter_mut() {
+			*resource_use = resource_use.in_group_memory(images);
+		}
+		synchronization::MetalResourceTracker::consolidate_in_place(&mut scaler_uses);
+		// MetalFX already waits for the fence, so the barrier this plans has nowhere to go and isn't needed.
+		let _ = self.resource_tracker.consume_consolidated(scope, &scaler_uses);
+	}
+
+	fn start_render_pass(
+		&mut self,
+		extent: Extent,
+		attachments: &[graphics_hardware_interface::AttachmentInformation],
+	) -> &mut impl RasterizationRenderPassMode {
+		self.open_render_pass("start_render_pass", "Render", extent, attachments, None, true)
+	}
+
+	fn start_tiled_render_pass(
+		&mut self,
+		extent: Extent,
+		attachments: &[graphics_hardware_interface::AttachmentInformation],
+		tile: u32,
+		threadgroup_memory: u32,
+	) -> &mut impl RasterizationRenderPassMode {
+		let config = validate_tiled_render_pass_config(tile, threadgroup_memory)
+			.unwrap_or_else(|message| panic!("{message}"));
+		self.open_render_pass("start_tiled_render_pass", "Render", extent, attachments, Some(config), true)
+	}
+
+	/// Starts a render pass whose tile size is the pipeline's tile, with the pipeline's threadgroup memory reserved,
+	/// and binds the pipeline.
+	///
+	/// The pass draws nothing, so attachment accesses happen at the tile stage and its load and store actions.
+	fn start_tile_pass(
+		&mut self,
+		pipeline_handle: graphics_hardware_interface::PipelineHandle,
+		extent: Extent,
+		outputs: &[graphics_hardware_interface::AttachmentInformation],
+	) -> &mut Self
+	where
+		Self: BoundTilePipelineMode,
+	{
+		// The pipelines outlive the recording, so the tile state does not borrow it.
+		let pipelines = self.device.pipelines;
+		let tile = pipelines[pipeline_handle.index() as usize].tile().unwrap_or_else(|| {
+			panic!(
+				"Metal start_tile_pass received pipeline {pipeline_handle:?}, which is not a tile pipeline. The most likely cause is that a compute or raster pipeline handle was passed. Create the pipeline with create_tile_pipeline."
+			)
+		});
+		assert!(
+			outputs.len() == tile.outputs.len(),
+			"Metal start_tile_pass received {} outputs for a tile pipeline that writes {}. The most likely cause is an output left out or added. Pass one attachment per pipeline output, in output order.",
+			outputs.len(),
+			tile.outputs.len(),
+		);
+		for (index, output) in outputs.iter().enumerate() {
+			let surface = self.surface(output.target, 0).expect(MISSING_SURFACE);
+			assert!(
+				surface.format == tile.outputs[index],
+				"Metal start_tile_pass output {index} is {:?}, and the tile pipeline writes {:?} there. The most likely cause is an image of another format than the pipeline was created for. Create the pipeline for the outputs' formats.",
+				surface.format,
+				tile.outputs[index],
+			);
+			assert!(
+				output.role() == graphics_hardware_interface::AttachmentRole::Color,
+				"Metal start_tile_pass output {index} isn't a color attachment. The most likely cause is a depth or shading-rate attachment passed as a tile output. Attach every output with AttachmentInformation::color."
+			);
+		}
+		let config = TilePassConfig {
+			tile: tile.tile,
+			threadgroup_memory_bytes: tile.threadgroup_memory.iter().sum(),
+		};
+		self.open_render_pass("start_tile_pass", "Tile", extent, outputs, Some(config), false);
+		self.bind_pipeline(pipeline_handle)
 	}
 
 	fn transfer_texture(
@@ -1450,6 +1454,126 @@ impl CommandBufferRecording<'_> {
 		let submitted = self.commit.queue.submit_batch(self.commit.queue_handle, commands);
 		// The synchronizer owns the submitted batch until its completion message arrives.
 		self.commit.synchronizers.resource_mut(synchronizer).signal(submitted);
+	}
+}
+
+impl TransferRecordingTrait for ComputeCommandBufferRecording<'_> {
+	fn frame_key(&self) -> graphics_hardware_interface::FrameKey {
+		self.0.frame_key()
+	}
+
+	fn clear_images(
+		&mut self,
+		textures: &[(
+			graphics_hardware_interface::BaseImageHandle,
+			graphics_hardware_interface::ClearValue,
+		)],
+	) {
+		self.0.clear_images(textures);
+	}
+
+	fn discard_images(&mut self, images: &[graphics_hardware_interface::BaseImageHandle]) {
+		self.0.discard_images(images);
+	}
+
+	fn clear_buffers(&mut self, buffer_handles: &[graphics_hardware_interface::BaseBufferHandle]) {
+		self.0.clear_buffers(buffer_handles);
+	}
+
+	fn copy_buffers(&mut self, copies: &[crate::BufferCopyDescriptor]) {
+		self.0.copy_buffers(copies);
+	}
+
+	fn copy_buffer_to_images(&mut self, copies: &[crate::BufferImageCopyDescriptor]) {
+		self.0.copy_buffer_to_images(copies);
+	}
+}
+
+impl CommonCommandBufferMode for ComputeCommandBufferRecording<'_> {
+	fn bind_compute_pipeline(
+		&mut self,
+		pipeline_handle: graphics_hardware_interface::PipelineHandle,
+	) -> &mut impl BoundComputePipelineMode {
+		self.0.bind_pipeline(pipeline_handle);
+		self
+	}
+
+	fn bind_ray_tracing_pipeline(
+		&mut self,
+		pipeline_handle: graphics_hardware_interface::PipelineHandle,
+	) -> &mut impl BoundRayTracingPipelineMode {
+		self.0.bind_pipeline(pipeline_handle);
+		self
+	}
+
+	fn start_region(&mut self, write_label: impl FnOnce(&mut crate::submission::command_buffer::DebugLabelWriter) -> std::fmt::Result) {
+		self.0.start_region(write_label);
+	}
+
+	fn end_region(&mut self) {
+		self.0.end_region();
+	}
+
+	fn start_counter(&mut self, counter: graphics_hardware_interface::CounterHandle) {
+		self.0.start_counter(counter);
+	}
+
+	fn end_counter(&mut self, counter: graphics_hardware_interface::CounterHandle) {
+		self.0.end_counter(counter);
+	}
+}
+
+impl ComputeRecordingTrait for ComputeCommandBufferRecording<'_> {
+	fn build_bottom_level_acceleration_structures(
+		&mut self,
+		handles: &[graphics_hardware_interface::BottomLevelAccelerationStructureHandle],
+	) {
+		self.0.build_bottom_level_acceleration_structures(handles);
+	}
+
+	fn build_top_level_acceleration_structure(
+		&mut self,
+		structure: crate::TopLevelAccelerationStructureHandle,
+		instances: &[crate::resources::rt::Instance],
+	) {
+		self.0.build_top_level_acceleration_structure(structure, instances);
+	}
+
+	fn unordered(&mut self, f: impl FnOnce(&mut Self)) {
+		self.0.resource_tracker.begin_unordered();
+		f(self);
+		self.0.resource_tracker.end_unordered();
+	}
+}
+
+impl BoundPipelineLayoutMode for ComputeCommandBufferRecording<'_> {
+	fn bind_descriptor_sets(&mut self, sets: &[graphics_hardware_interface::DescriptorSetHandle]) -> &mut Self {
+		self.0.bind_descriptor_sets(sets);
+		self
+	}
+
+	fn write_push_constant<T: crate::Pod>(&mut self, offset: u32, data: T) {
+		self.0.write_push_constant(offset, data);
+	}
+}
+
+impl BoundComputePipelineMode for ComputeCommandBufferRecording<'_> {
+	fn dispatch(&mut self, dispatch: graphics_hardware_interface::DispatchExtent) {
+		self.0.dispatch(dispatch);
+	}
+
+	fn indirect_dispatch<const N: usize>(
+		&mut self,
+		buffer_handle: graphics_hardware_interface::BufferHandle<[[u32; 3]; N]>,
+		entry_index: usize,
+	) {
+		self.0.indirect_dispatch(buffer_handle, entry_index);
+	}
+}
+
+impl BoundRayTracingPipelineMode for ComputeCommandBufferRecording<'_> {
+	fn trace_rays(&mut self, table: graphics_hardware_interface::ShaderBindingTableHandle, extent: Extent) {
+		self.0.trace_rays(table, extent);
 	}
 }
 

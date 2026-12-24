@@ -96,6 +96,9 @@ pub struct Context {
 	pub(crate) image_groups: crate::resources::image_group::ImageGroups,
 	/// The temporal upscalers built with `build_temporal_upscaler`, indexed by their handles.
 	pub(crate) upscalers: Vec<super::presentation::upscaler::Upscaler>,
+	/// Per-resource cross-queue timeline states used to order inter-queue accesses across frames automatically.
+	pub(crate) cross_queue_history:
+		HashMap<synchronization::MetalResourceKey, SmallVec<[synchronization::CrossQueueRegionState; 2]>>,
 	/// The serial the next group heap receives; see [`GroupSlot::heap_serial`].
 	pub(crate) next_group_heap_serial: u64,
 }

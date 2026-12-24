@@ -6,7 +6,7 @@
 
 use ghi::{
 	context::ContextCreate as _,
-	submission::{command_buffer::CommandBufferRecording as _, frame::Frame as _},
+	submission::{command_buffer::TransferRecording as _, frame::Frame as _},
 };
 use utils::{Extent, RGBA};
 

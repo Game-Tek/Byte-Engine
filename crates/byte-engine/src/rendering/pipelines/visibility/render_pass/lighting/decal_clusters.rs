@@ -10,7 +10,6 @@ use super::super::super::layout::shader_data::{DecalTable, LightClusterParameter
 use super::super::super::layout::{DECAL_CLUSTER_MASK_WORD_COUNT, DECAL_CLUSTER_MASK_WORDS, LIGHT_CLUSTER_COUNT};
 use super::super::Pipelines;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
-use crate::rendering::render_pass::RenderPassFunction;
 use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, SetBinder};
 
@@ -70,7 +69,7 @@ impl DecalClusterPass {
 		&self,
 		pipeline: ghi::PipelineHandle,
 		decal_count: u32,
-	) -> Option<impl RenderPassFunction + use<>> {
+	) -> Option<impl crate::rendering::render_pass::ComputePassFunction + use<>> {
 		if decal_count == 0 {
 			return None;
 		}
@@ -84,6 +83,8 @@ impl DecalClusterPass {
 			workgroup: Extent::line(workgroup_size),
 		};
 
-		Some(move |c: &mut ghi::implementation::CommandBufferRecording| super::super::record_compute_stages(c, None, &[stage]))
+		Some(move |c: &mut ghi::implementation::ComputeCommandBufferRecording| {
+			super::super::record_compute_stages(c, None, &[stage])
+		})
 	}
 }

@@ -5,7 +5,7 @@
 //! [`crate::rendering::shaders::set_layout`]'s `sampled` binder method.
 
 use ghi::context::{Context as _, ContextCreate as _};
-use ghi::submission::command_buffer::CommandBufferRecording as _;
+use ghi::submission::command_buffer::TransferRecording as _;
 
 use crate::rendering::render_pass::PendingCommands;
 

@@ -148,9 +148,7 @@ pub(crate) struct RayStages<const N: usize> {
 
 impl<const N: usize> RayStages<N> {
 	/// Records the trace, the hit sort, and the shade pass, in that order.
-	pub(in super::super) fn record(&self, c: &mut ghi::implementation::CommandBufferRecording) {
-		use ghi::submission::command_buffer::CommonCommandBufferMode as _;
-
+	pub(in super::super) fn record(&self, c: &mut impl ghi::ComputeRecording) {
 		c.start_region(|label| label.write_str(self.label));
 		super::super::record_compute_stages(c, None, &[self.trace]);
 		super::super::record_compute_stages(c, None, &self.sort);
@@ -171,7 +169,7 @@ pub(in super::super) struct ShadeStage<const N: usize> {
 }
 
 impl<const N: usize> ShadeStage<N> {
-	fn record(&self, c: &mut ghi::implementation::CommandBufferRecording) {
+	fn record(&self, c: &mut impl ghi::ComputeRecording) {
 		use ghi::submission::command_buffer::{
 			BoundPipelineLayoutMode as _, BoundRayTracingPipelineMode as _, CommonCommandBufferMode as _,
 		};

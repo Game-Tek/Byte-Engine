@@ -322,6 +322,10 @@ pub trait Context: ContextCreate {
 	type Queue<'a>: crate::submission::queue::Queue
 	where
 		Self: 'a;
+	/// Multi-queue submission plan opened by [`Self::execute_frame`].
+	type FramePlan<'a>: crate::submission::queue::SubmissionPlan<'a>
+	where
+		Self: 'a;
 	/// The recording a workload records into; see [`Self::record`].
 	type Recording<'a>: crate::submission::command_buffer::CommandBufferRecording + crate::submission::command_buffer::CommonCommandBufferMode
 	where
@@ -369,6 +373,16 @@ pub trait Context: ContextCreate {
 
 	/// Returns a borrowed queue wrapper that exposes queue-local command submission.
 	fn queue<'a>(&'a mut self, queue_handle: QueueHandle) -> Self::Queue<'a>;
+
+	/// Opens a frame across one or more queues, records a validated multi-queue [`crate::submission::queue::SubmissionPlan`],
+	/// submits all batches with automatic cross-queue and cross-frame synchronization, and presents returned keys on `primary_queue`.
+	fn execute_frame<'a, P>(
+		&'a mut self,
+		request: crate::submission::queue::FrameRequest<'a>,
+		primary_queue: QueueHandle,
+		execute: impl FnOnce(&mut Self::FramePlan<'a>) -> P,
+	) where
+		P: AsRef<[crate::PresentKey]>;
 
 	/// Records and executes an out-of-frame GPU workload synchronously (flushing pending staged copies first), returning `record`'s result.
 	fn record<'a, R>(

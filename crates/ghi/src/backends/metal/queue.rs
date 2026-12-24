@@ -362,9 +362,14 @@ impl SubmittedBatch {
 	}
 }
 
-/// The `StoredQueue` struct owns one Metal 4 queue and its context-local native command pool.
+/// The `StoredQueue` struct owns one Metal 4 queue, its cross-queue GPU event timeline, and its native command pool.
 pub(crate) struct StoredQueue {
 	pub(crate) queue: Retained<ProtocolObject<dyn mtl::MTL4CommandQueue>>,
+	pub(crate) workloads: crate::WorkloadTypes,
+	/// Monotonic GPU-only event signaled after each submitted multi-queue batch on this queue.
+	pub(crate) event: Retained<ProtocolObject<dyn mtl::MTLEvent>>,
+	/// Next timeline value to signal on [`Self::event`] (starts at 1; 0 means nothing signaled yet).
+	pub(crate) next_signal: u64,
 	pub(crate) resource_tracker: synchronization::MetalResourceTracker,
 	command_pool: Vec<NativeCommand>,
 	/// What the queue keeps resident. Descriptor sets pin the allocations they hold here.
@@ -372,10 +377,20 @@ pub(crate) struct StoredQueue {
 }
 
 impl StoredQueue {
-	pub(crate) fn new(queue: Retained<ProtocolObject<dyn mtl::MTL4CommandQueue>>) -> Self {
-		let residency = QueueResidency::new(&queue.device());
+	pub(crate) fn new(
+		queue: Retained<ProtocolObject<dyn mtl::MTL4CommandQueue>>,
+		workloads: crate::WorkloadTypes,
+	) -> Self {
+		let device = queue.device();
+		let residency = QueueResidency::new(&device);
+		let event = device.newEvent().expect(
+			"Metal event creation failed. The most likely cause is that the device ran out of synchronization event resources.",
+		);
 		Self {
 			queue,
+			workloads,
+			event,
+			next_signal: 1,
 			resource_tracker: synchronization::MetalResourceTracker::default(),
 			command_pool: Vec::new(),
 			residency,
@@ -460,8 +475,569 @@ impl StoredQueue {
 
 impl Clone for StoredQueue {
 	fn clone(&self) -> Self {
-		// Every Context gets an independent completion timeline and native command pool.
-		Self::new(self.queue.clone())
+		// Every Context gets an independent completion timeline, event, and native command pool.
+		Self::new(self.queue.clone(), self.workloads)
+	}
+}
+
+/// One recorded batch queued inside [`FramePlan`] prior to hazard validation and topological submission.
+struct PlannedBatch {
+	queue_handle: graphics_hardware_interface::QueueHandle,
+	label: SmallVec<[u8; 64]>,
+	waits: SmallVec<[u32; 4]>,
+	present_keys: SmallVec<[graphics_hardware_interface::PresentKey; 4]>,
+	finished: super::FinishedCommandBuffer,
+}
+
+impl PlannedBatch {
+	/// Returns the batch label as UTF-8 for hazard diagnostics.
+	fn label(&self) -> &str {
+		std::str::from_utf8(&self.label).unwrap_or("Batch")
+	}
+}
+
+/// The `FramePlan` struct gathers multi-queue Metal batches for one frame, validates cross-queue hazards against
+/// recorded resource accesses, inserts `MTLEvent` waits/signals automatically, and retires all queues together.
+pub struct FramePlan<'a> {
+	frame: Option<super::Frame<'a>>,
+	completed_frame: Option<graphics_hardware_interface::FrameKey>,
+	batches: SmallVec<[PlannedBatch; 8]>,
+}
+
+impl<'a> FramePlan<'a> {
+	pub(crate) fn new(frame: super::Frame<'a>, completed_frame: Option<graphics_hardware_interface::FrameKey>) -> Self {
+		Self {
+			frame: Some(frame),
+			completed_frame,
+			batches: SmallVec::new(),
+		}
+	}
+
+	fn validate_waits(&self, waits: &[crate::submission::queue::BatchToken]) -> SmallVec<[u32; 4]> {
+		let frame_index = self
+			.frame
+			.as_ref()
+			.expect("FramePlan has already finished.")
+			.frame_key()
+			.frame_index;
+		let count = self.batches.len() as u32;
+		let mut indices = SmallVec::with_capacity(waits.len());
+		for &token in waits {
+			assert_eq!(
+				token.frame_index(),
+				frame_index,
+				"Invalid cross-frame BatchToken in SubmissionPlan. The most likely cause is reusing a BatchToken from an earlier frame. Use only tokens returned during the current execute_frame call."
+			);
+			assert!(
+				token.batch_index() < count,
+				"Out-of-range BatchToken {} in SubmissionPlan with {count} recorded batches. The most likely cause is a corrupted token.",
+				token.batch_index()
+			);
+			indices.push(token.batch_index());
+		}
+		indices
+	}
+
+	/// Validates intra-frame cross-queue write hazards, injects automatic cross-frame waits, and submits every batch.
+	pub(crate) fn finish(
+		mut self,
+		present_keys: &[graphics_hardware_interface::PresentKey],
+		synchronizer: graphics_hardware_interface::SynchronizerHandle,
+	) {
+		let Some(mut frame) = self.frame.take() else {
+			return;
+		};
+		let batches = std::mem::take(&mut self.batches);
+		let frame_key = frame.frame_key();
+		let sequence_index = frame_key.sequence_index as usize;
+		let sync_handle = context::synchronizer_for_sequence(
+			&frame.device().synchronizers,
+			synchronizer,
+			frame_key.sequence_index,
+		);
+
+		// 1. Validate that no two unordered batches on different queues race on an overlapping resource write.
+		validate_plan_hazards(&batches, frame.device());
+
+		// Partition direct-to-drawable vs proxy-backed swapchains for presentation.
+		let mut direct_drawables = SmallVec::<[
+			(
+				graphics_hardware_interface::PresentKey,
+				Retained<ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>>,
+			); 4
+		]>::new();
+		let mut proxy_keys = SmallVec::<[graphics_hardware_interface::PresentKey; 4]>::new();
+		for &present_key in present_keys {
+			let swapchain = &mut frame.device().swapchains[present_key.swapchain.index() as usize];
+			if swapchain.direct_drawable {
+				if let Some(drawable) = swapchain.drawables[sequence_index].take() {
+					direct_drawables.push((present_key, drawable));
+				}
+			} else {
+				proxy_keys.push(present_key);
+			}
+		}
+
+		// Attach direct-to-drawable presentation to the last graphics batch (preferring one that listed present_keys).
+		let direct_present_batch = (!direct_drawables.is_empty()).then_some(()).and_then(|()| {
+			batches
+				.iter()
+				.rposition(|batch| !batch.present_keys.is_empty())
+				.or_else(|| {
+					batches.iter().rposition(|batch| {
+						frame.device().queues[batch.queue_handle.index() as usize]
+							.workloads
+							.intersects(crate::WorkloadTypes::RASTER)
+					})
+				})
+		});
+
+		let queue_count = frame.device().queues.len();
+		// Only signal an event after a batch if another queue waits on it this frame, or if it is the last batch on its
+		// queue (which covers cross-frame ordering for every earlier batch on that queue without mid-frame pipeline drains).
+		let mut last_batch_on_queue: SmallVec<[Option<usize>; 4]> = SmallVec::from_elem(None, queue_count);
+		let mut needs_signal: SmallVec<[bool; 8]> = SmallVec::from_elem(false, batches.len());
+		for (index, batch) in batches.iter().enumerate() {
+			let q = batch.queue_handle.index() as usize;
+			last_batch_on_queue[q] = Some(index);
+			for &wait_idx in &batch.waits {
+				if batches[wait_idx as usize].queue_handle != batch.queue_handle {
+					needs_signal[wait_idx as usize] = true;
+				}
+			}
+		}
+		// Signal the last batch on every active queue so later frames on another queue can automatically wait on it
+		// without draining intermediate batches mid-frame.
+		for index in last_batch_on_queue.iter().flatten() {
+			needs_signal[*index] = true;
+		}
+
+		// Pre-assign the next signal value each queue will emit at or after each batch so un-signaled intermediate
+		// batches still record an exact upper-bound timeline value in `cross_queue_history`.
+		let mut next_signal_per_queue: SmallVec<[u64; 4]> = frame
+			.device()
+			.queues
+			.iter()
+			.map(|stored| stored.next_signal)
+			.collect();
+		let mut planned_batch_signal: SmallVec<[u64; 8]> = SmallVec::from_elem(0, batches.len());
+		for (index, batch) in batches.iter().enumerate() {
+			let q = batch.queue_handle.index() as usize;
+			planned_batch_signal[index] = next_signal_per_queue[q];
+			if needs_signal[index] {
+				next_signal_per_queue[q] += 1;
+			}
+		}
+
+		// Highest timeline value each queue has already waited for from every other queue within this submission.
+		let mut queue_waited: SmallVec<[SmallVec<[u64; 4]>; 4]> =
+			(0..queue_count).map(|_| SmallVec::from_elem(0u64, queue_count)).collect();
+		let mut batch_signals: SmallVec<[(usize, u64); 8]> = SmallVec::with_capacity(batches.len());
+
+		let rendered = !batches.is_empty();
+		for (batch_idx, batch) in batches.into_iter().enumerate() {
+			let q = batch.queue_handle.index() as usize;
+			let mut needed_waits: SmallVec<[u64; 4]> = SmallVec::from_elem(0u64, queue_count);
+
+			// Explicit intra-frame waits on batches belonging to other queues.
+			for &wait_idx in &batch.waits {
+				let (wq, wv) = batch_signals[wait_idx as usize];
+				if wq != q && wv > needed_waits[wq] {
+					needed_waits[wq] = wv;
+				}
+			}
+
+			// Automatic cross-frame waits derived from concrete resource accesses against prior queue timelines.
+			{
+				let history = &frame.device().cross_queue_history;
+				for &(key, region, written) in &batch.finished.accesses {
+					let Some(entries) = history.get(&key) else {
+						continue;
+					};
+					for entry in entries.iter().filter(|entry| entry.region.overlaps(region)) {
+						if let Some((wq, wv)) = entry.last_writer
+							&& wq != q
+							&& wv > needed_waits[wq]
+						{
+							needed_waits[wq] = wv;
+						}
+						if written {
+							for &(rq, rv) in &entry.last_readers {
+								if rq != q && rv > needed_waits[rq] {
+									needed_waits[rq] = rv;
+								}
+							}
+						}
+					}
+				}
+			}
+
+			// Collect cloned event references for queues we must wait on (avoids simultaneous mutable borrows).
+			let mut wait_events: SmallVec<[(Retained<ProtocolObject<dyn mtl::MTLEvent>>, u64); 4]> = SmallVec::new();
+			for (other_q, &val) in needed_waits.iter().enumerate() {
+				if other_q != q && val > queue_waited[q][other_q] {
+					wait_events.push((frame.device().queues[other_q].event.clone(), val));
+					queue_waited[q][other_q] = val;
+				}
+			}
+
+			let super::FinishedCommandBuffer {
+				queue_handle,
+				command_buffer,
+				texture_readbacks,
+				builds,
+				accesses,
+			} = batch.finished;
+
+			let attach_direct_present = direct_present_batch == Some(batch_idx);
+			let emit_signal = needs_signal[batch_idx];
+			let history_signal = planned_batch_signal[batch_idx];
+			let submitted = {
+				let stored_queue = &mut frame.device().queues[q];
+				for (event, val) in &wait_events {
+					stored_queue.queue.waitForEvent_value(event.as_ref(), *val);
+				}
+				if attach_direct_present {
+					for (_, drawable) in &direct_drawables {
+						stored_queue.queue.waitForDrawable(drawable.as_ref());
+					}
+				}
+				let mut commands = SmallVec::<[NativeCommand; 4]>::new();
+				commands.push(command_buffer);
+				let submitted = stored_queue.submit_batch(queue_handle, commands);
+				if emit_signal {
+					let signal = stored_queue.next_signal;
+					debug_assert_eq!(signal, history_signal);
+					stored_queue.next_signal += 1;
+					stored_queue.queue.signalEvent_value(stored_queue.event.as_ref(), signal);
+				}
+				submitted
+			};
+
+			if attach_direct_present {
+				for (present_key, drawable) in &direct_drawables {
+					let device = frame.device();
+					let swapchain = &device.swapchains[present_key.swapchain.index() as usize];
+					let stored_queue = &mut device.queues[q];
+					presentation::frame::present_drawable(stored_queue, swapchain, drawable.as_ref());
+					let texture: &ProtocolObject<dyn mtl::MTLTexture> = &drawable.texture();
+					let drawable_key = synchronization::MetalResourceKey::SwapchainDrawable(
+						std::ptr::from_ref(texture).cast::<()>() as usize,
+					);
+					device.cross_queue_history.remove(&drawable_key);
+				}
+				direct_drawables.clear();
+			}
+
+			{
+				let device = frame.device();
+				for handle in &texture_readbacks {
+					device.texture_readbacks.mark_submitted(*handle, Some(sync_handle));
+				}
+				builds.submit(
+					&mut device.acceleration_structures,
+					sync_handle,
+					&mut device.pending_compactions,
+				);
+				device.synchronizers.resource_mut(sync_handle).signal(submitted);
+
+				// Update cross-queue resource history with the signal that covers this batch's completion.
+				update_cross_queue_history(&mut device.cross_queue_history, q, history_signal, &accesses);
+			}
+			batch_signals.push((q, history_signal));
+		}
+
+		// Handle direct drawables when no graphics batch ran this frame.
+		if !direct_drawables.is_empty() {
+			let primary = frame.primary_queue();
+			let pq = primary.index() as usize;
+			let debug_labels = frame.device().settings.debug_labels;
+			let submitted = {
+				let stored_queue = &mut frame.device().queues[pq];
+				let mut command = stored_queue.acquire_native_command(Some("Direct Present"), debug_labels);
+				for (_, drawable) in &direct_drawables {
+					command.retain_drawable(drawable);
+					stored_queue.queue.waitForDrawable(drawable.as_ref());
+				}
+				stored_queue.submit_batch(primary, [command].into_iter().collect())
+			};
+			for (present_key, drawable) in &direct_drawables {
+				let device = frame.device();
+				let swapchain = &device.swapchains[present_key.swapchain.index() as usize];
+				let stored_queue = &mut device.queues[pq];
+				presentation::frame::present_drawable(stored_queue, swapchain, drawable.as_ref());
+			}
+			frame.device().synchronizers.resource_mut(sync_handle).signal(submitted);
+			return;
+		}
+
+		let submitted = match frame.present(&proxy_keys) {
+			Some(submitted) => submitted,
+			None if rendered => return,
+			None => {
+				let primary = frame.primary_queue();
+				let debug_labels = frame.device().settings.debug_labels;
+				let stored_queue = &mut frame.device().queues[primary.index() as usize];
+				let command = stored_queue.acquire_native_command(Some("Empty Frame"), debug_labels);
+				stored_queue.submit_batch(primary, [command].into_iter().collect())
+			}
+		};
+		frame.device().synchronizers.resource_mut(sync_handle).signal(submitted);
+	}
+}
+
+impl Drop for FramePlan<'_> {
+	fn drop(&mut self) {
+		let Some(frame) = self.frame.as_mut() else {
+			return;
+		};
+		let mut finished: SmallVec<[super::FinishedCommandBuffer; 4]> =
+			self.batches.drain(..).map(|batch| batch.finished).collect();
+		frame.abandon_unsubmitted(&mut finished);
+	}
+}
+
+impl<'a> crate::submission::queue::SubmissionPlan<'a> for FramePlan<'a> {
+	type Frame = super::Frame<'a>;
+	type GraphicsRecording<'record>
+		= super::CommandBufferRecording<'record>
+	where
+		Self: 'record;
+	type ComputeRecording<'record>
+		= super::ComputeCommandBufferRecording<'record>
+	where
+		Self: 'record;
+
+	fn frame(&mut self) -> &mut Self::Frame {
+		self.frame.as_mut().expect("FramePlan has already finished.")
+	}
+
+	fn completed_frame(&self) -> Option<graphics_hardware_interface::FrameKey> {
+		self.completed_frame
+	}
+
+	fn graphics<'record>(
+		&'record mut self,
+		queue: graphics_hardware_interface::QueueHandle,
+		label: Option<&str>,
+		waits: &[crate::submission::queue::BatchToken],
+		present_keys: &[graphics_hardware_interface::PresentKey],
+		record: impl FnOnce(&mut Self::GraphicsRecording<'record>),
+	) -> crate::submission::queue::BatchToken {
+		let wait_indices = self.validate_waits(waits);
+		let frame = self.frame.as_mut().expect("FramePlan has already finished.");
+		let frame_key = frame.frame_key();
+		let allocator = frame.allocator();
+		assert!(
+			frame.device().queues[queue.index() as usize]
+				.workloads
+				.intersects(crate::WorkloadTypes::RASTER),
+			"Metal SubmissionPlan::graphics received a queue without WorkloadTypes::RASTER. The most likely cause is passing the compute or transfer queue to `graphics`. Use `compute` for compute queues or pass the graphics queue."
+		);
+		let mut recording =
+			super::CommandBufferRecording::new(frame.device(), queue, label, Some(frame_key), allocator);
+		record(&mut recording);
+		let finished = recording.into_finished();
+		let batch_index = self.batches.len() as u32;
+		self.batches.push(PlannedBatch {
+			queue_handle: queue,
+			label: SmallVec::from_slice(label.unwrap_or("Graphics").as_bytes()),
+			waits: wait_indices,
+			present_keys: present_keys.iter().copied().collect(),
+			finished,
+		});
+		crate::submission::queue::BatchToken::new(frame_key.frame_index, batch_index)
+	}
+
+	fn compute<'record>(
+		&'record mut self,
+		queue: graphics_hardware_interface::QueueHandle,
+		label: Option<&str>,
+		waits: &[crate::submission::queue::BatchToken],
+		record: impl FnOnce(&mut Self::ComputeRecording<'record>),
+	) -> crate::submission::queue::BatchToken {
+		let wait_indices = self.validate_waits(waits);
+		let frame = self.frame.as_mut().expect("FramePlan has already finished.");
+		let frame_key = frame.frame_key();
+		let allocator = frame.allocator();
+		assert!(
+			frame.device().queues[queue.index() as usize]
+				.workloads
+				.intersects(crate::WorkloadTypes::COMPUTE | crate::WorkloadTypes::RASTER),
+			"Metal SubmissionPlan::compute received a queue without compute support. The most likely cause is passing a transfer-only queue to `compute`. Pass a compute or graphics queue."
+		);
+		let mut recording = super::ComputeCommandBufferRecording(super::CommandBufferRecording::new(
+			frame.device(),
+			queue,
+			label,
+			Some(frame_key),
+			allocator,
+		));
+		record(&mut recording);
+		let finished = recording.into_finished();
+		let batch_index = self.batches.len() as u32;
+		self.batches.push(PlannedBatch {
+			queue_handle: queue,
+			label: SmallVec::from_slice(label.unwrap_or("Compute").as_bytes()),
+			waits: wait_indices,
+			present_keys: SmallVec::new(),
+			finished,
+		});
+		crate::submission::queue::BatchToken::new(frame_key.frame_index, batch_index)
+	}
+}
+
+/// Validates that no two batches on different queues without a transitive wait edge touch an overlapping resource
+/// region when at least one of them writes it.
+fn validate_plan_hazards(batches: &[PlannedBatch], context: &context::Context) {
+	let n = batches.len();
+	if n < 2 {
+		return;
+	}
+	// Compute transitive ancestor bitsets (for plans > 64 batches, fall back to a flat boolean matrix).
+	let mut reaches = vec![false; n * n];
+	for i in 0..n {
+		reaches[i * n + i] = true;
+		for &w in &batches[i].waits {
+			let w = w as usize;
+			for k in 0..=w {
+				if reaches[w * n + k] {
+					reaches[i * n + k] = true;
+				}
+			}
+		}
+		// Same-queue batches are inherently ordered in submission order.
+		for prev in (0..i).rev() {
+			if batches[prev].queue_handle == batches[i].queue_handle {
+				for k in 0..=prev {
+					if reaches[prev * n + k] {
+						reaches[i * n + k] = true;
+					}
+				}
+				break;
+			}
+		}
+	}
+
+	for i in 0..n {
+		for j in (i + 1)..n {
+			if batches[i].queue_handle == batches[j].queue_handle || reaches[j * n + i] {
+				continue;
+			}
+			for &(key_a, region_a, write_a) in &batches[i].finished.accesses {
+				for &(key_b, region_b, write_b) in &batches[j].finished.accesses {
+					if key_a == key_b && (write_a || write_b) && region_a.overlaps(region_b) {
+						let resource_name = describe_resource_key(context, key_a);
+						panic!(
+							"Unordered cross-queue resource hazard on '{resource_name}' between batch '{}' (queue {}) and batch '{}' (queue {}). The most likely cause is two concurrent batches on different queues where at least one writes the same resource without a BatchToken wait edge. Pass the earlier batch's BatchToken in `waits` or separate their resource writes.",
+							batches[i].label(),
+							batches[i].queue_handle.index(),
+							batches[j].label(),
+							batches[j].queue_handle.index(),
+						);
+					}
+				}
+			}
+		}
+	}
+}
+
+/// Returns a human-readable label for a [`synchronization::MetalResourceKey`] in hazard diagnostics.
+fn describe_resource_key(context: &context::Context, key: synchronization::MetalResourceKey) -> String {
+	match key {
+		synchronization::MetalResourceKey::Buffer(handle) => context
+			.buffers
+			.resource(handle)
+			.name
+			.clone()
+			.unwrap_or_else(|| format!("Buffer({})", handle.index())),
+		synchronization::MetalResourceKey::Image(handle) => context
+			.images
+			.resource(handle)
+			.name
+			.clone()
+			.unwrap_or_else(|| format!("Image({})", handle.index())),
+		synchronization::MetalResourceKey::SwapchainDrawable(_) => "Swapchain Drawable".to_owned(),
+		synchronization::MetalResourceKey::BottomLevelAccelerationStructures => {
+			"Bottom-Level Acceleration Structures".to_owned()
+		}
+		synchronization::MetalResourceKey::TopLevelAccelerationStructure { handle, copy } => {
+			format!("Top-Level Acceleration Structure({handle}, copy {copy})")
+		}
+		synchronization::MetalResourceKey::GroupHeap(serial) => format!("Image Group Heap({serial})"),
+	}
+}
+
+/// Updates cross-queue resource timelines after submitting a batch on `queue` signaling `signal`.
+fn update_cross_queue_history(
+	history: &mut ::utils::hash::HashMap<
+		synchronization::MetalResourceKey,
+		SmallVec<[synchronization::CrossQueueRegionState; 2]>,
+	>,
+	queue: usize,
+	signal: u64,
+	accesses: &[(synchronization::MetalResourceKey, synchronization::MetalResourceRegion, bool)],
+) {
+	const MAX_REGIONS_PER_RESOURCE: usize = 16;
+	for &(key, region, written) in accesses {
+		let entries = history.entry(key).or_default();
+		if written {
+			if region == synchronization::MetalResourceRegion::Whole {
+				entries.clear();
+				entries.push(synchronization::CrossQueueRegionState {
+					region,
+					last_writer: Some((queue, signal)),
+					last_readers: SmallVec::new(),
+				});
+			} else if let Some(entry) = entries.iter_mut().find(|entry| entry.region == region) {
+				entry.last_writer = Some((queue, signal));
+				entry.last_readers.clear();
+			} else {
+				entries.push(synchronization::CrossQueueRegionState {
+					region,
+					last_writer: Some((queue, signal)),
+					last_readers: SmallVec::new(),
+				});
+			}
+		} else if let Some(entry) = entries.iter_mut().find(|entry| entry.region == region) {
+			if let Some((_, rv)) = entry.last_readers.iter_mut().find(|(rq, _)| *rq == queue) {
+				*rv = (*rv).max(signal);
+			} else {
+				entry.last_readers.push((queue, signal));
+			}
+		} else {
+			let mut readers = SmallVec::new();
+			readers.push((queue, signal));
+			entries.push(synchronization::CrossQueueRegionState {
+				region,
+				last_writer: None,
+				last_readers: readers,
+			});
+		}
+		// Bound per-resource region tracking by collapsing fragmented sub-ranges into Whole.
+		if entries.len() > MAX_REGIONS_PER_RESOURCE {
+			let mut latest_writer: Option<(usize, u64)> = None;
+			let mut merged_readers: SmallVec<[(usize, u64); 2]> = SmallVec::new();
+			for entry in entries.drain(..) {
+				if let Some((wq, wv)) = entry.last_writer {
+					if latest_writer.is_none_or(|(_, prev)| wv > prev) {
+						latest_writer = Some((wq, wv));
+					}
+				}
+				for (rq, rv) in entry.last_readers {
+					if let Some((_, prev)) = merged_readers.iter_mut().find(|(q, _)| *q == rq) {
+						*prev = (*prev).max(rv);
+					} else {
+						merged_readers.push((rq, rv));
+					}
+				}
+			}
+			entries.push(synchronization::CrossQueueRegionState {
+				region: synchronization::MetalResourceRegion::Whole,
+				last_writer: latest_writer,
+				last_readers: merged_readers,
+			});
+		}
 	}
 }
 

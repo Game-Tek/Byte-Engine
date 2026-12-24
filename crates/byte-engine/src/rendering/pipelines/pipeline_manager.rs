@@ -4,7 +4,7 @@ use crate::{
 	rendering::{
 		ShownTransforms, Sink,
 		fields::Fields,
-		render_pass::{PendingCommands, RenderPassBuilder, RenderPassReturn, SceneBackgroundFrame},
+		render_pass::{FrameSchedule, PendingCommands, RenderPassBuilder, SceneBackgroundFrame},
 	},
 	simulation::time::MediaTime,
 };
@@ -70,8 +70,8 @@ pub trait PipelineManager {
 	/// `fields` holds the application's vector fields as this frame shows them. A manager whose shaders read fields
 	/// resolves their names with [`Fields::slot`] and binds them with [`Fields::write`]; see [`Fields`].
 	///
-	/// Return one command per sink that renders this frame, paired with that sink's [`Sink::index`]. A sink without
-	/// an entry records nothing, so the renderer clears the targets this manager would have written first.
+	/// Return one [`FrameSchedule`] per sink that renders this frame, paired with that sink's [`Sink::index`]. A sink
+	/// without an entry records nothing, so the renderer clears the targets this manager would have written first.
 	fn prepare<'a>(
 		&'a mut self,
 		frame: &mut ghi::implementation::Frame,
@@ -82,7 +82,7 @@ pub trait PipelineManager {
 		time: MediaTime,
 		background: &mut SceneBackgroundFrame<'_>,
 		fields: &Fields,
-	) -> SmallVec<[(usize, RenderPassReturn<'a>); 16]>;
+	) -> SmallVec<[(usize, FrameSchedule<'a>); 16]>;
 
 	/// Creates the persistent pass state needed by one new render sink.
 	fn create_sink(&mut self, sink_id: usize, render_pass_builder: &mut RenderPassBuilder);

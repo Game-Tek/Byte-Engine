@@ -161,8 +161,8 @@ impl MaterialPrepasses {
 		[count, offset, pixel_mapping]: [ghi::PipelineHandle; 3],
 	) {
 		use ghi::submission::command_buffer::{
-			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommandBufferRecording as _,
-			CommonCommandBufferMode as _,
+			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
+			TransferRecording as _,
 		};
 
 		let stage = |label, pipeline, extent, workgroup| super::ComputeStage {
@@ -295,8 +295,8 @@ impl MaterialEvaluationPass {
 
 		move |c| {
 			use ghi::submission::command_buffer::{
-				BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommandBufferRecording as _,
-				CommonCommandBufferMode as _,
+				BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
+				ComputeRecording as _,
 			};
 
 			let active = evaluations

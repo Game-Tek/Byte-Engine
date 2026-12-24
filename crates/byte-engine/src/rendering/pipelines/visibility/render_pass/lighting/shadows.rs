@@ -733,8 +733,8 @@ impl CascadeFitPass {
 
 		Some(move |c: &mut ghi::implementation::CommandBufferRecording| {
 			use ghi::submission::command_buffer::{
-				BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommandBufferRecording as _,
-				CommonCommandBufferMode as _,
+				BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
+				TransferRecording as _,
 			};
 
 			if !fits_receivers {

@@ -2,6 +2,90 @@ use super::context::{Device, Execution};
 use crate::submission::frame::Frame as _;
 use crate::{CommandBufferHandle, PresentKey, QueueHandle, SynchronizerHandle};
 
+/// The `FramePlan` struct sequences multi-queue frame batches on DX12 (folding onto the primary queue until
+/// cross-queue fence support is added for DX12).
+pub struct FramePlan<'a> {
+	execution: Execution<'a>,
+	primary_queue: QueueHandle,
+	batch_count: u32,
+}
+
+impl<'a> crate::submission::queue::SubmissionPlan<'a> for FramePlan<'a> {
+	type Frame = super::Frame<'a>;
+	type GraphicsRecording<'record>
+		= super::CommandBufferRecording<'record>
+	where
+		Self: 'record;
+	type ComputeRecording<'record>
+		= super::CommandBufferRecording<'record>
+	where
+		Self: 'record;
+
+	fn frame(&mut self) -> &mut Self::Frame {
+		self.execution.frame.as_mut().expect("FramePlan has already finished.")
+	}
+
+	fn completed_frame(&self) -> Option<crate::FrameKey> {
+		self.execution.completed_frame
+	}
+
+	fn graphics<'record>(
+		&'record mut self,
+		_queue: QueueHandle,
+		label: Option<&str>,
+		_waits: &[crate::submission::queue::BatchToken],
+		present_keys: &[PresentKey],
+		record: impl FnOnce(&mut Self::GraphicsRecording<'record>),
+	) -> crate::submission::queue::BatchToken {
+		use crate::submission::queue::QueueExecution as _;
+
+		let frame = self.execution.frame.as_mut().expect("FramePlan has already finished.");
+		let frame_index = frame.key().frame_index;
+		let handle = frame.device().create_command_buffer(label, self.primary_queue);
+		self.execution.record_with_present_keys(handle, present_keys, record);
+		let batch_index = self.batch_count;
+		self.batch_count += 1;
+		crate::submission::queue::BatchToken::new(frame_index, batch_index)
+	}
+
+	fn compute<'record>(
+		&'record mut self,
+		queue: QueueHandle,
+		label: Option<&str>,
+		waits: &[crate::submission::queue::BatchToken],
+		record: impl FnOnce(&mut Self::ComputeRecording<'record>),
+	) -> crate::submission::queue::BatchToken {
+		self.graphics(queue, label, waits, &[], record)
+	}
+}
+
+impl<'a> FramePlan<'a> {
+	pub(crate) fn execute<P: AsRef<[PresentKey]>>(
+		device: &'a mut Device,
+		request: crate::submission::queue::FrameRequest<'a>,
+		primary_queue: QueueHandle,
+		run: impl FnOnce(&mut Self) -> P,
+	) {
+		device.validate_queue_submission_state();
+		let frames = device.frames;
+		let started_frame = device.start_frame(request.index, request.synchronizer);
+		let sequence_index = started_frame.key().sequence_index;
+		let mut plan = Self {
+			execution: Execution {
+				queue_handle: primary_queue,
+				frame: Some(started_frame),
+				completed_frame: crate::submission::queue::completed_frame_key(request.index, frames),
+				command_buffers: smallvec::SmallVec::new(),
+				prepared_present_keys: smallvec::SmallVec::new(),
+			},
+			primary_queue,
+			batch_count: 0,
+		};
+		let present_keys = run(&mut plan);
+		plan.execution.finish(request.synchronizer, sequence_index, present_keys.as_ref());
+	}
+}
+
 /// The `Queue` struct provides borrowed DX12 queue submission through the shared GHI queue API.
 pub struct Queue<'a> {
 	pub(crate) device: &'a mut Device,

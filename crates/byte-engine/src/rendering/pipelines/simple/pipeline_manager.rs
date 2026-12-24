@@ -236,7 +236,7 @@ impl crate::rendering::pipelines::pipeline_manager::PipelineManager for Pipeline
 		_time: crate::simulation::time::MediaTime,
 		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
 		_fields: &crate::rendering::fields::Fields,
-	) -> SmallVec<[(usize, RenderPassReturn<'a>); 16]> {
+	) -> SmallVec<[(usize, FrameSchedule<'a>); 16]> {
 		// Instances move even on frames that draw nothing, so none is left at a stale matrix.
 		self.move_instances(transforms);
 		while let Some(message) = self.deletions_listener.read() {
@@ -292,7 +292,7 @@ impl crate::rendering::pipelines::pipeline_manager::PipelineManager for Pipeline
 			);
 			commands.push((
 				sink.index(),
-				crate::rendering::render_pass::allocate_render_command(frame_allocator, command),
+				FrameSchedule::single_graphics(frame_allocator, "Simple", command),
 			));
 		}
 		commands
@@ -341,7 +341,7 @@ use crate::{
 			render_pass::InstanceBatch,
 			resource_manager::{ResidentSimpleMesh, SharedSimpleResourceStore, SimpleLoaderClient},
 		},
-		render_pass::{RenderPassBuilder, RenderPassReturn},
+		render_pass::{FrameSchedule, RenderPassBuilder},
 		scene::renderable::mesh::MeshKey,
 	},
 	simulation::space::Transform,

@@ -21,7 +21,7 @@ use crate::core::messaging::message_bus::MessageScope;
 use crate::core::{factory::CreateMessage, handle::Handle};
 use crate::rendering::pipelines::pipeline_manager::PipelineManager;
 use crate::rendering::pipelines::visibility::VELOCITY_TARGET;
-use crate::rendering::render_pass::{RenderPassBuilder, RenderPassReturn, allocate_render_command};
+use crate::rendering::render_pass::{RenderPassBuilder, allocate_render_command};
 use crate::rendering::resources::loading::{Event, LoaderClient};
 use crate::rendering::scene::adoption::PublishedSets;
 use crate::rendering::shaders::set_layout::{PipelineSets, Resource};
@@ -527,7 +527,7 @@ impl PipelineManager for ParticleManager {
 		time: MediaTime,
 		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
 		_fields: &crate::rendering::fields::Fields,
-	) -> SmallVec<[(usize, RenderPassReturn<'a>); 16]> {
+	) -> SmallVec<[(usize, crate::rendering::render_pass::FrameSchedule<'a>); 16]> {
 		let mut commands = SmallVec::new();
 		self.adopt_messages(transforms);
 		// Emitters move with the meshes and cameras of the frame.
@@ -822,7 +822,10 @@ impl PipelineManager for ParticleManager {
 					},
 				);
 			});
-			commands.push((sink.index(), command));
+			commands.push((
+				sink.index(),
+				crate::rendering::render_pass::FrameSchedule::from_graphics_return(frame_allocator, "Particles", command),
+			));
 		}
 		commands
 	}

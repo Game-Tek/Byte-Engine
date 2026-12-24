@@ -12,7 +12,8 @@ use ghi::{
 	device::Device as _,
 	submission::command_buffer::{
 		BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _,
-		CommandBufferRecording as _, CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
+		CommandBufferRecording as _, CommonCommandBufferMode as _, ComputeRecording as _, RasterizationRenderPassMode as _,
+		TransferRecording as _,
 	},
 };
 use utils::Extent;

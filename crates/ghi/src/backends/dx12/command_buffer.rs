@@ -11,6 +11,17 @@ use crate::{
 	},
 };
 
+/// The `ComputeCommandBufferRecording` type alias exposes DX12 compute recordings under the shared cross-backend name.
+pub type ComputeCommandBufferRecording<'a> = CommandBufferRecording<'a>;
+
+impl<'a> CommandBufferRecording<'a> {
+	/// Borrows this graphics recording as a compute-only recording so compute stages can fold onto the graphics queue
+	/// without creating a separate command buffer.
+	pub fn as_compute_mut(&mut self) -> &mut ComputeCommandBufferRecording<'a> {
+		self
+	}
+}
+
 pub struct CommandBufferRecording<'a> {
 	device: &'a mut super::Device,
 	command_buffer: crate::CommandBufferHandle,
@@ -231,51 +242,11 @@ impl<'a> CommandBufferRecording<'a> {
 	}
 }
 
-impl crate::submission::command_buffer::CommandBufferRecording for CommandBufferRecording<'_> {
+impl crate::submission::command_buffer::TransferRecording for CommandBufferRecording<'_> {
 	fn frame_key(&self) -> crate::FrameKey {
 		self.frame_key.expect(
 			"Command buffer recording has no frame key. The most likely cause is that it was created from a command buffer instead of a frame.",
 		)
-	}
-
-	fn unordered(&mut self, f: impl FnOnce(&mut Self)) {
-		self.device.unordered_group = Some(SmallVec::new());
-		f(self);
-		self.device.unordered_group = None;
-	}
-
-	fn build_top_level_acceleration_structure(
-		&mut self,
-		structure: crate::TopLevelAccelerationStructureHandle,
-		instances: &[crate::resources::rt::Instance],
-	) {
-		let frame_key = self.frame_key.unwrap_or_else(|| crate::resources::rt::outside_frame("DX12"));
-		self.device
-			.record_top_level_build(self.command_buffer, frame_key, structure, instances);
-	}
-
-	fn build_bottom_level_acceleration_structures(&mut self, structures: &[crate::BottomLevelAccelerationStructureHandle]) {
-		let frame_sequence = self.frame_key.map(|frame_key| frame_key.sequence_index);
-		self.device
-			.record_bottom_level_builds(self.command_buffer, frame_sequence, self.sequence_index(), structures);
-	}
-
-	fn start_render_pass(
-		&mut self,
-		extent: Extent,
-		attachments: &[AttachmentInformation],
-	) -> &mut impl RasterizationRenderPassMode {
-		self.open_render_pass(extent, attachments)
-	}
-
-	fn start_tiled_render_pass(
-		&mut self,
-		extent: Extent,
-		attachments: &[AttachmentInformation],
-		_tile: u32,
-		_threadgroup_memory: u32,
-	) -> &mut impl RasterizationRenderPassMode {
-		self.open_render_pass(extent, attachments)
 	}
 
 	fn discard_images(&mut self, images: &[BaseImageHandle]) {
@@ -306,6 +277,50 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 		self.device
 			.copy_buffer_to_images(self.command_buffer, copies, self.sequence_index());
 		self.descriptor_states_stale = true;
+	}
+}
+
+impl crate::submission::command_buffer::ComputeRecording for CommandBufferRecording<'_> {
+	fn unordered(&mut self, f: impl FnOnce(&mut Self)) {
+		self.device.unordered_group = Some(SmallVec::new());
+		f(self);
+		self.device.unordered_group = None;
+	}
+
+	fn build_top_level_acceleration_structure(
+		&mut self,
+		structure: crate::TopLevelAccelerationStructureHandle,
+		instances: &[crate::resources::rt::Instance],
+	) {
+		let frame_key = self.frame_key.unwrap_or_else(|| crate::resources::rt::outside_frame("DX12"));
+		self.device
+			.record_top_level_build(self.command_buffer, frame_key, structure, instances);
+	}
+
+	fn build_bottom_level_acceleration_structures(&mut self, structures: &[crate::BottomLevelAccelerationStructureHandle]) {
+		let frame_sequence = self.frame_key.map(|frame_key| frame_key.sequence_index);
+		self.device
+			.record_bottom_level_builds(self.command_buffer, frame_sequence, self.sequence_index(), structures);
+	}
+}
+
+impl crate::submission::command_buffer::CommandBufferRecording for CommandBufferRecording<'_> {
+	fn start_render_pass(
+		&mut self,
+		extent: Extent,
+		attachments: &[AttachmentInformation],
+	) -> &mut impl RasterizationRenderPassMode {
+		self.open_render_pass(extent, attachments)
+	}
+
+	fn start_tiled_render_pass(
+		&mut self,
+		extent: Extent,
+		attachments: &[AttachmentInformation],
+		_tile: u32,
+		_threadgroup_memory: u32,
+	) -> &mut impl RasterizationRenderPassMode {
+		self.open_render_pass(extent, attachments)
 	}
 
 	fn transfer_texture(&mut self, source: ImageOrSwapchain) -> Result<TextureCopyHandle, crate::TextureTransferError> {

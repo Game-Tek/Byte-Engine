@@ -58,11 +58,29 @@ impl std::fmt::Write for DebugLabelWriter {
 	}
 }
 
-/// The `CommandBufferRecording` trait captures backend command encoding so GPU work can be recorded before submission.
-pub trait CommandBufferRecording: Sized {
+/// The `TransferRecording` trait exposes copy, clear, and discard commands valid on transfer, compute, and graphics queues.
+pub trait TransferRecording: Sized {
 	/// Returns the frame key that scoped this command-buffer recording.
 	fn frame_key(&self) -> FrameKey;
 
+	/// Clears the provided images to their requested values.
+	fn clear_images(&mut self, textures: &[(BaseImageHandle, ClearValue)]);
+
+	/// Marks contents undefined to order an image-group member's first non-clear/non-discard write (e.g., storage write) after earlier aliased uses.
+	fn discard_images(&mut self, images: &[BaseImageHandle]);
+
+	/// Clears the provided buffers before later GPU work consumes them.
+	fn clear_buffers(&mut self, buffer_handles: &[BaseBufferHandle]);
+
+	/// Copies byte ranges between buffers.
+	fn copy_buffers(&mut self, copies: &[BufferCopyDescriptor]);
+
+	/// Copies buffer byte ranges into image mips or regions, e.g. from host-written [`crate::Copies::PerFrame`] staging.
+	fn copy_buffer_to_images(&mut self, copies: &[BufferImageCopyDescriptor]);
+}
+
+/// The `ComputeRecording` trait extends [`TransferRecording`] with compute, ray tracing, and acceleration structure commands valid on compute and graphics queues.
+pub trait ComputeRecording: TransferRecording + CommonCommandBufferMode {
 	/// Records one-time bottom-level acceleration structure builds (auto-managed scratch; dropped recordings leave structures unbuilt).
 	fn build_bottom_level_acceleration_structures(&mut self, structures: &[crate::BottomLevelAccelerationStructureHandle]);
 
@@ -73,7 +91,13 @@ pub trait CommandBufferRecording: Sized {
 		instances: &[rt::Instance],
 	);
 
-	/// Starts a render pass; draws inside it have unordered shader writes (like [`Self::unordered`]), while same-pixel color reads use [`RasterizationRenderPassMode::read_attachments`].
+	/// Lets dispatches inside `f` overlap without inter-dispatch barriers; caller guarantees disjoint writes, and groups must not nest.
+	fn unordered(&mut self, f: impl FnOnce(&mut Self));
+}
+
+/// The `CommandBufferRecording` trait extends [`ComputeRecording`] with graphics, tile, blit, upscaler, and readback commands valid on graphics queues.
+pub trait CommandBufferRecording: ComputeRecording {
+	/// Starts a render pass; draws inside it have unordered shader writes (like [`ComputeRecording::unordered`]), while same-pixel color reads use [`RasterizationRenderPassMode::read_attachments`].
 	fn start_render_pass(
 		&mut self,
 		extent: Extent,
@@ -104,18 +128,6 @@ pub trait CommandBufferRecording: Sized {
 		self
 	}
 
-	/// Clears the provided images to their requested values.
-	fn clear_images(&mut self, textures: &[(BaseImageHandle, ClearValue)]);
-
-	/// Marks contents undefined to order an image-group member's first non-clear/non-discard write (e.g., storage write) after earlier aliased uses.
-	fn discard_images(&mut self, images: &[BaseImageHandle]);
-	/// Clears the provided buffers before later GPU work consumes them.
-	fn clear_buffers(&mut self, buffer_handles: &[BaseBufferHandle]);
-
-	/// Copies byte ranges between buffers.
-	fn copy_buffers(&mut self, copies: &[BufferCopyDescriptor]);
-	/// Copies buffer byte ranges into image mips or regions, e.g. from host-written [`crate::Copies::PerFrame`] staging.
-	fn copy_buffer_to_images(&mut self, copies: &[BufferImageCopyDescriptor]);
 	/// Records a copy into CPU-readable staging, returning a unique handle to map via [`crate::Context::get_image_data`] after submission.
 	fn transfer_texture(&mut self, source: ImageOrSwapchain) -> Result<TextureCopyHandle, TextureTransferError>;
 
@@ -142,9 +154,6 @@ pub trait CommandBufferRecording: Sized {
 			"Temporal upscaler {upscaler:?} was recorded on a backend without one. The most likely cause is a handle from another context, since this backend never builds upscalers. Check `Context::temporal_upscaler_scale_range` and resolve frames another way when it is `None`."
 		);
 	}
-
-	/// Lets dispatches inside `f` overlap without inter-dispatch barriers; caller guarantees disjoint writes, and groups must not nest.
-	fn unordered(&mut self, f: impl FnOnce(&mut Self));
 }
 
 /// The `CommonCommandBufferMode` trait exposes commands that stay valid across multiple command-buffer recording states.
@@ -252,7 +261,7 @@ pub trait BoundRasterizationPipelineMode: BoundPipelineLayoutMode + Rasterizatio
 }
 
 /// The `BoundComputePipelineMode` trait provides dispatch commands for a bound compute pipeline.
-pub trait BoundComputePipelineMode: BoundPipelineLayoutMode + CommandBufferRecording {
+pub trait BoundComputePipelineMode: BoundPipelineLayoutMode + ComputeRecording {
 	/// Dispatches compute workgroups.
 	fn dispatch(&mut self, dispatch: DispatchExtent);
 
@@ -269,7 +278,7 @@ pub trait BoundTilePipelineMode: BoundPipelineLayoutMode + CommandBufferRecordin
 }
 
 /// The `BoundRayTracingPipelineMode` trait launches the ray generation shader of a bound ray tracing pipeline.
-pub trait BoundRayTracingPipelineMode: BoundPipelineLayoutMode + CommandBufferRecording {
+pub trait BoundRayTracingPipelineMode: BoundPipelineLayoutMode + ComputeRecording {
 	/// Traces rays over `extent` (no-op if any dimension is zero) using `table` written for the bound pipeline via [`crate::context::ContextCreate::write_shader_binding_table`].
 	fn trace_rays(&mut self, table: ShaderBindingTableHandle, extent: Extent);
 }

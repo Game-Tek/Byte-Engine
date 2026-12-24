@@ -53,7 +53,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		time: crate::simulation::time::MediaTime,
 		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
 		fields: &Fields,
-	) -> SmallVec<[(usize, RenderPassReturn<'a>); 16]> {
+	) -> SmallVec<[(usize, crate::rendering::render_pass::FrameSchedule<'a>); 16]> {
 		let Some(world) = &mut self.world else {
 			return SmallVec::new();
 		};
@@ -230,7 +230,7 @@ impl VisibilityWorld {
 		time: crate::simulation::time::MediaTime,
 		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
 		fields: &Fields,
-	) -> SmallVec<[(usize, RenderPassReturn<'a>); 16]> {
+	) -> SmallVec<[(usize, crate::rendering::render_pass::FrameSchedule<'a>); 16]> {
 		debug_span!("Visibility::adopt_scene_updates").in_scope(|| self.adopt_scene_updates(transforms));
 		self.apply_runtime_settings();
 		let generated_environment = background.environment_maps();
@@ -699,7 +699,7 @@ impl VisibilityWorld {
 					&sink.view(),
 					sink.extent(),
 				);
-				let command = render_pass.prepare(
+				let schedule = render_pass.prepare(
 					frame,
 					sink,
 					camera_view,
@@ -725,15 +725,15 @@ impl VisibilityWorld {
 					frame_allocator,
 				);
 				// Queries a frame doesn't read wait for the next one, ahead of newer queries.
-				if command.is_some() && query_stages.is_some() {
+				if schedule.is_some() && query_stages.is_some() {
 					screen_queries.record(sequence, sink.index(), &taken);
 				} else {
 					screen_queries.put_back(taken);
 				}
-				let command = command?;
+				let schedule = schedule?;
 				recorded_sinks.push(RecordedSink::from_sink(sink));
 				frame_work_recorded |= command_index == 0;
-				Some((sink.index(), allocate_render_command(frame_allocator, command)))
+				Some((sink.index(), schedule))
 			})
 			.collect();
 		// The reads name instance slots, which the answers turn into the entities the slots held in this frame.

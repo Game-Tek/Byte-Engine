@@ -267,4 +267,6 @@ scenarios! {
 		run_async_compute(async_compute::execute_frame_rejects_unordered_cross_queue_write_hazard);
 	execute_frame_orders_cross_frame_resource_handoff_automatically =>
 		run_async_compute(async_compute::execute_frame_orders_cross_frame_resource_handoff_automatically);
+	execute_frame_overlaps_batches_that_write_separate_ranges_of_one_buffer =>
+		run_async_compute(async_compute::execute_frame_overlaps_batches_that_write_separate_ranges_of_one_buffer);
 }

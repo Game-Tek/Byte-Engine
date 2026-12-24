@@ -633,6 +633,8 @@ impl<'a> FramePlan<'a> {
 		let mut queue_waited: SmallVec<[SmallVec<[u64; 4]>; 4]> =
 			(0..queue_count).map(|_| SmallVec::from_elem(0u64, queue_count)).collect();
 		let mut batch_signals: SmallVec<[(usize, u64); 8]> = SmallVec::with_capacity(batches.len());
+		// Each batch's accesses, which join the history once every batch has read it.
+		let mut batch_accesses: SmallVec<[_; 8]> = SmallVec::with_capacity(batches.len());
 
 		let rendered = !batches.is_empty();
 		for (batch_idx, batch) in batches.into_iter().enumerate() {
@@ -647,7 +649,11 @@ impl<'a> FramePlan<'a> {
 				}
 			}
 
-			// Automatic cross-frame waits derived from concrete resource accesses against prior queue timelines.
+			// Automatic cross-frame waits derived from concrete resource accesses against prior queue timelines. The
+			// history holds only earlier frames, whose signals are all submitted. This frame's batches order themselves
+			// with the explicit waits above, and `validate_plan_hazards` checked those. Waiting for one of this frame's
+			// batches here could deadlock: an intermediate batch only signals with a later one, which may itself wait
+			// for this batch.
 			{
 				let history = &frame.device().cross_queue_history;
 				for &(key, region, written) in &batch.finished.accesses {
@@ -740,11 +746,14 @@ impl<'a> FramePlan<'a> {
 					&mut device.pending_compactions,
 				);
 				device.synchronizers.resource_mut(sync_handle).signal(submitted);
-
-				// Update cross-queue resource history with the signal that covers this batch's completion.
-				update_cross_queue_history(&mut device.cross_queue_history, q, history_signal, &accesses);
 			}
 			batch_signals.push((q, history_signal));
+			batch_accesses.push(accesses);
+		}
+
+		// Publish the frame's accesses for later frames, each with the signal that covers its batch's completion.
+		for (&(queue, signal), accesses) in batch_signals.iter().zip(&batch_accesses) {
+			update_cross_queue_history(&mut frame.device().cross_queue_history, queue, signal, accesses);
 		}
 
 		// Handle direct drawables when no graphics batch ran this frame.
@@ -1014,30 +1023,36 @@ fn update_cross_queue_history(
 				last_readers: readers,
 			});
 		}
-		// Bound per-resource region tracking by collapsing fragmented sub-ranges into Whole.
+		// Bound per-resource region tracking by collapsing fragmented sub-ranges into one `Whole` entry per writing
+		// queue. Signal values of different queues don't compare, so a later access must wait for each queue's writer.
 		if entries.len() > MAX_REGIONS_PER_RESOURCE {
-			let mut latest_writer: Option<(usize, u64)> = None;
-			let mut merged_readers: SmallVec<[(usize, u64); 2]> = SmallVec::new();
+			let mut writers: SmallVec<[(usize, u64); 2]> = SmallVec::new();
+			let mut readers: SmallVec<[(usize, u64); 2]> = SmallVec::new();
 			for entry in entries.drain(..) {
-				if let Some((wq, wv)) = entry.last_writer {
-					if latest_writer.is_none_or(|(_, prev)| wv > prev) {
-						latest_writer = Some((wq, wv));
-					}
+				if let Some(writer) = entry.last_writer {
+					keep_latest_signal(&mut writers, writer);
 				}
-				for (rq, rv) in entry.last_readers {
-					if let Some((_, prev)) = merged_readers.iter_mut().find(|(q, _)| *q == rq) {
-						*prev = (*prev).max(rv);
-					} else {
-						merged_readers.push((rq, rv));
-					}
+				for reader in entry.last_readers {
+					keep_latest_signal(&mut readers, reader);
 				}
 			}
-			entries.push(synchronization::CrossQueueRegionState {
+			let whole = |last_writer, last_readers| synchronization::CrossQueueRegionState {
 				region: synchronization::MetalResourceRegion::Whole,
-				last_writer: latest_writer,
-				last_readers: merged_readers,
-			});
+				last_writer,
+				last_readers,
+			};
+			let mut writers = writers.into_iter();
+			entries.push(whole(writers.next(), readers));
+			entries.extend(writers.map(|writer| whole(Some(writer), SmallVec::new())));
 		}
+	}
+}
+
+/// Raises the signal value `signals` holds for a queue to `signal`, or adds the queue.
+fn keep_latest_signal(signals: &mut SmallVec<[(usize, u64); 2]>, (queue, signal): (usize, u64)) {
+	match signals.iter_mut().find(|(other, _)| *other == queue) {
+		Some((_, latest)) => *latest = (*latest).max(signal),
+		None => signals.push((queue, signal)),
 	}
 }
 

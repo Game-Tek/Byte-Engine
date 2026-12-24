@@ -198,3 +198,70 @@ pub(super) fn execute_frame_orders_cross_frame_resource_handoff_automatically(
 	assert_eq!(*buffer_contents(context, readbacks[2]), [300, 301, 302, 303]);
 	context.wait();
 }
+
+/// Verifies that concurrent batches may write many separate ranges of one buffer.
+///
+/// Compute and a second Graphics batch write disjoint ranges at once, and the last Graphics batch waits for Compute.
+/// Compute must not wait for the Graphics ranges: they only signal with the last Graphics batch, so the frame would
+/// deadlock until the GPU times out.
+pub(super) fn execute_frame_overlaps_batches_that_write_separate_ranges_of_one_buffer(
+	context: &mut impl ghi::context::Context,
+	graphics_queue: QueueHandle,
+	compute_queue: QueueHandle,
+) {
+	const WORD: usize = size_of::<u32>();
+	// Far more ranges than a backend is likely to track one by one.
+	const RANGES: usize = 64;
+	let seed = context.build_buffer_with::<[u32; RANGES]>(
+		ghi::resources::buffer::Builder::new(Uses::TransferSource)
+			.name("Range Seed")
+			.host_access(HostAccess::Write)
+			.copies(Copies::One),
+		|buffer| *buffer = std::array::from_fn(|index| index as u32 + 1),
+	);
+	let shared = context.build_buffer::<[u32; RANGES]>(
+		ghi::resources::buffer::Builder::new(Uses::TransferSource | Uses::TransferDestination)
+			.name("Range Shared")
+			.copies(Copies::One),
+	);
+	let out = context.build_buffer::<[u32; RANGES]>(
+		ghi::resources::buffer::Builder::new(Uses::TransferDestination)
+			.name("Range Out")
+			.host_access(HostAccess::Read)
+			.copies(Copies::One),
+	);
+	// Copies the seed words `range` names one at a time, so each is a range of its own.
+	let words = |range: std::ops::Range<usize>| {
+		range
+			.map(|word| BufferCopyDescriptor::new(seed.into(), word * WORD, shared.into(), word * WORD, WORD))
+			.collect::<Vec<_>>()
+	};
+	let sync = context.create_synchronizer(Some("Range Sync"), true);
+	let start = std::time::Instant::now();
+
+	for frame_index in 0..3u64 {
+		context.execute_frame(FrameRequest::new(frame_index, sync), graphics_queue, |plan| {
+			let first = plan.graphics(graphics_queue, Some("G0 First Range"), &[], &[], |c| c.copy_buffers(&words(0..1)));
+			plan.graphics(graphics_queue, Some("G1 Many Ranges"), &[], &[], |c| {
+				c.copy_buffers(&words(2..RANGES));
+			});
+			let compute = plan.compute(compute_queue, Some("C0 Own Range"), &[first], |c| c.copy_buffers(&words(1..2)));
+			plan.graphics(graphics_queue, Some("G2 Readback"), &[compute], &[], |c| {
+				c.copy_buffers(&[BufferCopyDescriptor::new(shared.into(), 0, out.into(), 0, RANGES * WORD)]);
+			});
+			[]
+		});
+	}
+
+	context.wait_for_synchronizer(sync);
+	// Metal may give up on a deadlocked wait after about five seconds without an error, so only the time shows it. The
+	// copies themselves take milliseconds.
+	let elapsed = start.elapsed();
+	assert!(
+		elapsed < std::time::Duration::from_secs(3),
+		"Three small frames took {elapsed:?}. The most likely cause is two queues waiting for each other until the GPU timed out."
+	);
+	assert!(!context.has_errors());
+	assert_eq!(*buffer_contents(context, out), std::array::from_fn(|index| index as u32 + 1));
+	context.wait();
+}

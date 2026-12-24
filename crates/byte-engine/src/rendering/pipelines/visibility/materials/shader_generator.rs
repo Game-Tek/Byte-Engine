@@ -315,6 +315,17 @@ impl VisibilityShaderGenerator {
 		modules: &'a ProgramModules,
 		read: &mut dyn FnMut(&str),
 	) -> Result<Node<'a>, String> {
+		self.uber_program_with_local_lights(variant, arms, modules, read, true)
+	}
+
+	fn uber_program_with_local_lights<'a>(
+		&self,
+		variant: UberVariant,
+		arms: &'a [AssembledArm<'a>],
+		modules: &'a ProgramModules,
+		read: &mut dyn FnMut(&str),
+		include_local_lights: bool,
+	) -> Result<Node<'a>, String> {
 		let transparent = variant.transparent;
 		let deferred = self.features.material_evaluation == MaterialEvaluationMode::Deferred;
 		// A deferred bake's opaque shaders are fragment surface shaders that write the G-buffer.
@@ -457,7 +468,7 @@ impl VisibilityShaderGenerator {
 				statements.extend(parse_besl_statements(MATERIAL_EVALUATION_GBUFFER_INDIRECT_SOURCE));
 			}
 		} else {
-			statements.extend(material_lighting_statements(transparent, transparent, true));
+			statements.extend(material_lighting_statements(transparent, transparent, include_local_lights));
 		}
 		// Strip left-out feature code; transparent forward shaders never use lightmaps (no triangle rebuild).
 		let visibility_features = if transparent {
@@ -825,6 +836,8 @@ pub(crate) const UBER_WORKGROUP: utils::Extent = utils::Extent::square(8);
 enum AssembledShader {
 	/// One of the uber material evaluation shaders; see [`UBER_MATERIAL_SHADERS`].
 	Evaluation(UberVariant),
+	/// A sun-only transparent uber shader omitting clustered local lights; see [`super::features::TRANSPARENT_SUN_ONLY_SHADERS`].
+	EvaluationSunOnly(UberVariant),
 	/// The deferred lighting shader; see [`LIGHTING_SHADER`].
 	Lighting,
 	/// The compact deferred lighting shader (without `surface_indirect`); see [`LIGHTING_COMPACT_SHADER`].
@@ -848,6 +861,12 @@ impl AssembledShader {
 	fn of(id: &str) -> Result<Self, String> {
 		if let Some(variant) = UberVariant::ALL.into_iter().find(|variant| variant.shader() == id) {
 			return Ok(Self::Evaluation(variant));
+		}
+		if let Some(variant) = UberVariant::ALL
+			.into_iter()
+			.find(|variant| variant.sun_only_shader() == Some(id))
+		{
+			return Ok(Self::EvaluationSunOnly(variant));
 		}
 		if id == DISPLACEMENT_SHADER {
 			return Ok(Self::Displacement);
@@ -1360,6 +1379,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 	fn assembled_query(&self, id: &str, query: Query) -> Result<Query, String> {
 		let alpha_mode = match AssembledShader::of(id)? {
 			AssembledShader::Evaluation(variant) if variant.transparent => AlphaMode::Blend,
+			AssembledShader::EvaluationSunOnly(_) => AlphaMode::Blend,
 			AssembledShader::Evaluation(_) => return Ok(query),
 			// The lighting shader holds no arm, so any query serves; it keys no material.
 			AssembledShader::Lighting | AssembledShader::LightingCompact | AssembledShader::LightingLocal => return Ok(query),
@@ -1385,7 +1405,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 				(!variant.transparent).then(|| decal_arm_key(material.identity, static_values))
 			}
 			// Each shader evaluates the materials assigned to its variant; deferred opaque materials share one draw.
-			AssembledShader::Evaluation(variant) => {
+			AssembledShader::Evaluation(variant) | AssembledShader::EvaluationSunOnly(variant) => {
 				let target = UberVariant::for_material(
 					self.features.material_evaluation,
 					matches!(material.alpha_mode, AlphaMode::Blend),
@@ -1428,6 +1448,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 		if matches!(
 			shader,
 			AssembledShader::Evaluation(_)
+				| AssembledShader::EvaluationSunOnly(_)
 				| AssembledShader::Lighting
 				| AssembledShader::LightingCompact
 				| AssembledShader::LightingLocal
@@ -1454,6 +1475,16 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 					ShaderGenerationSettings::compute(UBER_WORKGROUP)
 				};
 				(self.uber_program(variant, arms, modules, read)?, settings.name(name))
+			}
+			AssembledShader::EvaluationSunOnly(variant) => {
+				let name = format!(
+					"transparent{}_sun_only_uber_material_evaluation",
+					if variant.translucent { "_translucent" } else { "" }
+				);
+				(
+					self.uber_program_with_local_lights(variant, arms, modules, read, false)?,
+					ShaderGenerationSettings::fragment_with_early_tests().name(name),
+				)
 			}
 			AssembledShader::Lighting => (
 				self.lighting_program(modules, read)?,

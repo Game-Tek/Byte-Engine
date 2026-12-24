@@ -1114,3 +1114,141 @@ sample_directional_shadow_quad: fn (
 		sample_directional_shadow_cascade(shadows, shadow_map, layer, r11, filter_gradient, filter_depth_per_meter, shadow_map_extent, penumbra_texels, prove_filter, dithers.w)
 	);
 }
+
+// Lean single-cascade directional shadow filter for blended surfaces (water, glass): selects the single holding
+// cascade without loading unused cascade matrices, settles wide lit and deep-umbra regions in 1-2 coarse level-5
+// pyramid reads, and filters penumbra pixels with a fixed 4-gather 4x4 tent (zero blocker search or loop divergence).
+sample_directional_shadow_blended: fn (
+	scene: Scene,
+	shadows: DirectionalShadows,
+	shadow_map: ArrayTexture2D,
+	shadow_view0: u32,
+	shadow_view1: u32,
+	shadow_view2: u32,
+	shadow_view3: u32,
+	world_space_position: vec3f,
+	view_depth: f32,
+	surface_vector0: vec3f,
+	surface_vector1: vec3f,
+	normal_offset: vec3f
+) -> f32 {
+	when view_depth >= scene.views.views[shadow_view3].far {
+		true => {
+			return 1.0;
+		}
+		false => {}
+	}
+	let depth_cascade: u32 = 0;
+	when view_depth >= scene.views.views[shadow_view0].far {
+		true => {
+			depth_cascade = 1;
+			when view_depth >= scene.views.views[shadow_view1].far {
+				true => {
+					depth_cascade = 2;
+					when view_depth >= scene.views.views[shadow_view2].far {
+						true => {
+							depth_cascade = 3;
+						}
+						false => {}
+					}
+				}
+				false => {}
+			}
+		}
+		false => {}
+	}
+	let shadow_map_extent: vec2u = texture_size(shadow_map);
+	let shadow_map_width: f32 = f32(shadow_map_extent.x);
+	let first_layer: u32 = shadow_view0 - 1;
+	let holding_cascade: u32 = 4;
+	let holding_vp: mat4f = scene.views.views[shadow_view0].view_projection;
+	for (let cascade: u32 = depth_cascade; cascade < 4 && holding_cascade == 4; cascade = cascade + 1) {
+		let cascade_view: u32 = directional_shadow_cascade_view(cascade, shadow_view0, shadow_view1, shadow_view2, shadow_view3);
+		let vp: mat4f = scene.views.views[cascade_view].view_projection;
+		when directional_shadow_cascade_holds(vp, world_space_position, shadow_map_width) {
+			true => {
+				holding_cascade = cascade;
+				holding_vp = vp;
+			}
+			false => {}
+		}
+	}
+	when holding_cascade == 4 {
+		true => {
+			return 1.0;
+		}
+		false => {}
+	}
+	let tpm: f32 = directional_shadow_texels_per_meter(holding_vp, shadow_map_width);
+	let dpm: f32 = directional_shadow_depth_per_meter(holding_vp);
+	let receiver: vec4f = directional_shadow_receiver(
+		holding_vp, holding_cascade, world_space_position + normal_offset / tpm
+	);
+	when receiver.w == 0.0 {
+		true => {
+			return 1.0;
+		}
+		false => {}
+	}
+	let gradient: vec2f = directional_shadow_receiver_gradient_capped(
+		holding_vp,
+		surface_vector0,
+		surface_vector1,
+		20.0 * dpm * shadow_map_width / tpm
+	);
+	let shadow_layer: u32 = first_layer + holding_cascade;
+	let shadow_uv: vec2f = vec2f(receiver.x, receiver.y);
+	let shadow_map_extent_f: vec2f = vec2f(f32(shadow_map_extent.x), f32(shadow_map_extent.y));
+	let depth_gradient_per_texel: vec2f = gradient / shadow_map_extent_f;
+	let cell_size: f32 = f32(DIRECTIONAL_SHADOW_PYRAMID_CELL_SIZE);
+	let grid_position: vec2f = shadow_uv * shadow_map_extent_f / cell_size;
+	let first_cell: vec2f = vec2f(floor(grid_position.x - 1.5), floor(grid_position.y - 1.5));
+	let slope: f32 = abs(depth_gradient_per_texel.x) + abs(depth_gradient_per_texel.y);
+	let cell_plane_rise: f32 = 0.5 * cell_size * slope;
+	let umbra_plane_rise: f32 = 2.0 * slope;
+	let pyramid_size: vec2u = texture_size(shadows.directional_shadow_max_depth_pyramid);
+	let coarse_corner: vec2f = directional_shadow_coarse_corner(first_cell, shadow_layer, shadow_map_extent, pyramid_size);
+	when coarse_corner.x >= 0.0 {
+		true => {
+			let coarse_lod: f32 = f32(DIRECTIONAL_SHADOW_PYRAMID_LAST_LEVEL - DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL);
+			let coarse_maximum: f32 = downsample_max(
+				shadows.directional_shadow_max_depth_pyramid_reduced,
+				coarse_corner,
+				coarse_lod
+			);
+			when coarse_maximum <= receiver.z - 2.0 * cell_size * slope + cell_plane_rise {
+				true => {
+					return 1.0;
+				}
+				false => {}
+			}
+			when shadow_uv.x > 0.0 && shadow_uv.x < 1.0 && shadow_uv.y > 0.0 && shadow_uv.y < 1.0 {
+				true => {
+					let coarse_minimum: f32 = downsample_min(
+						shadows.directional_shadow_min_depth_pyramid,
+						coarse_corner,
+						coarse_lod
+					);
+					when coarse_minimum > receiver.z + umbra_plane_rise {
+						true => {
+							return 0.0;
+						}
+						false => {}
+					}
+				}
+				false => {}
+			}
+		}
+		false => {}
+	}
+	return sample_directional_shadow_penumbra_dithered(
+		shadow_map,
+		shadow_uv,
+		receiver.z,
+		gradient,
+		shadow_layer,
+		shadow_map_extent,
+		2.0,
+		0.0
+	);
+}

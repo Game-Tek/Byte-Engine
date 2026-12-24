@@ -1300,9 +1300,15 @@ impl VisibilityRenderPass {
 		let mut transparent_shaders = smallvec::SmallVec::<[ghi::PipelineHandle; 2]>::new();
 		let mut reads_backdrop = false;
 		if !dispatches.transparent.is_empty() {
+			let has_local_lights = local_lights_scissor.is_some();
 			for evaluation in &render_info.transparent_evaluations {
 				if evaluation_is_active(&render_info.transparent_evaluation_mask, evaluation.index) {
-					transparent_shaders.push(evaluation.pipeline);
+					let shader = if has_local_lights {
+						evaluation.pipeline
+					} else {
+						evaluation.compact_pipeline.unwrap_or(evaluation.pipeline)
+					};
+					transparent_shaders.push(shader);
 					reads_backdrop |= evaluation.reads_backdrop;
 				}
 			}

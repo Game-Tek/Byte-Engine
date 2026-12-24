@@ -311,7 +311,7 @@ sample_half_res_ao: fn (
 	extent: vec2u
 ) -> vec3f {
 	let uv: vec2f = (vec2f(f32(pixel.x), f32(pixel.y)) + vec2f(0.5, 0.5)) / vec2f(f32(extent.x), f32(extent.y));
-	let filtered: vec4f = sample(material_evaluation.ao, uv);
+	let filtered: vec4f = texture_lod(material_evaluation.ao, uv, 0.0);
 	return vec3f(filtered.x, filtered.y, filtered.z);
 }
 "#;

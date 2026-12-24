@@ -185,9 +185,13 @@ impl std::str::FromStr for MaterialEvaluationMode {
 pub(crate) const UBER_MATERIAL_SHADERS: [&str; 4] = [
 	ASSEMBLED_SHADERS[5],
 	ASSEMBLED_SHADERS[6],
-	ASSEMBLED_SHADERS[7],
-	ASSEMBLED_SHADERS[8],
+	ASSEMBLED_SHADERS[9],
+	ASSEMBLED_SHADERS[10],
 ];
+
+/// Sun-only transparent uber shaders (omitting clustered local lights and point/cone shadow filters) bound on frames
+/// without local lights to cut register pressure on blended surfaces such as water.
+pub(crate) const TRANSPARENT_SUN_ONLY_SHADERS: [&str; 2] = [ASSEMBLED_SHADERS[7], ASSEMBLED_SHADERS[8]];
 
 /// Identifies one uber shader (phase + translucency split so non-translucent pixels skip back-side lighting); index via [`Self::index`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -247,6 +251,15 @@ impl UberVariant {
 	pub(crate) const fn shader(self) -> &'static str {
 		UBER_MATERIAL_SHADERS[self.index()]
 	}
+
+	/// Returns the variant's sun-only shader ID (without local lights) for transparent variants, or `None` for opaques.
+	pub(crate) const fn sun_only_shader(self) -> Option<&'static str> {
+		if self.transparent {
+			Some(TRANSPARENT_SUN_ONLY_SHADERS[self.translucent as usize])
+		} else {
+			None
+		}
+	}
 }
 
 /// Assembled masked coverage shaders (visibility, then depth) used by every mode.
@@ -266,22 +279,23 @@ pub(crate) const PROXY_TRANSFER_HIT_SHADER: &str = "byte_engine/rendering/proxie
 pub(crate) const DISPLACEMENT_SHADER: &str = ASSEMBLED_SHADERS[4];
 
 /// Assembled deferred lighting shader ([`MaterialEvaluationMode::Deferred`] only; holds no material arms).
-pub(crate) const LIGHTING_SHADER: &str = ASSEMBLED_SHADERS[9];
+pub(crate) const LIGHTING_SHADER: &str = ASSEMBLED_SHADERS[11];
 
 /// Additive deferred local-lights shader (kept separate from [`LIGHTING_SHADER`] to reduce register pressure).
-pub(crate) const LIGHTING_LOCAL_SHADER: &str = ASSEMBLED_SHADERS[10];
+pub(crate) const LIGHTING_LOCAL_SHADER: &str = ASSEMBLED_SHADERS[12];
 
 /// Compact deferred lighting shader omitting `surface_indirect` for frames lit by Surfel GI, Probe GI, or GI off.
-pub(crate) const LIGHTING_COMPACT_SHADER: &str = ASSEMBLED_SHADERS[11];
+pub(crate) const LIGHTING_COMPACT_SHADER: &str = ASSEMBLED_SHADERS[13];
 
-/// Count of assembled shaders baked in every mode ([`COVERAGE_SHADERS`], [`IMPOSTOR_SHADERS`], [`DISPLACEMENT_SHADER`], transparent [`UBER_MATERIAL_SHADERS`]).
-const EVERY_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + IMPOSTOR_SHADERS.len() + 3;
+/// Count of assembled shaders baked in every mode ([`COVERAGE_SHADERS`], [`IMPOSTOR_SHADERS`], [`DISPLACEMENT_SHADER`], transparent [`UBER_MATERIAL_SHADERS`], and [`TRANSPARENT_SUN_ONLY_SHADERS`]).
+const EVERY_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + IMPOSTOR_SHADERS.len() + 3 + TRANSPARENT_SUN_ONLY_SHADERS.len();
 
 /// Count of assembled shaders for [`MaterialEvaluationMode::Uber`] (adds opaque [`UBER_MATERIAL_SHADERS`]).
-const UBER_MODE_SHADERS: usize = COVERAGE_SHADERS.len() + IMPOSTOR_SHADERS.len() + 1 + UBER_MATERIAL_SHADERS.len();
+const UBER_MODE_SHADERS: usize =
+	COVERAGE_SHADERS.len() + IMPOSTOR_SHADERS.len() + 1 + UBER_MATERIAL_SHADERS.len() + TRANSPARENT_SUN_ONLY_SHADERS.len();
 
 /// All assembled shaders ordered so prefixes match [`EVERY_MODE_SHADERS`], [`UBER_MODE_SHADERS`], and deferred ([`LIGHTING_SHADER`], [`LIGHTING_LOCAL_SHADER`], [`LIGHTING_COMPACT_SHADER`]).
-const ASSEMBLED_SHADERS: [&str; 12] = [
+const ASSEMBLED_SHADERS: [&str; 14] = [
 	"byte_engine/rendering/visibility/masked-visibility-coverage.uber",
 	"byte_engine/rendering/visibility/masked-depth-coverage.uber",
 	"byte_engine/rendering/visibility/impostor-visibility.uber",
@@ -289,6 +303,8 @@ const ASSEMBLED_SHADERS: [&str; 12] = [
 	"byte_engine/rendering/visibility/displacement.uber",
 	"byte_engine/rendering/visibility/material-evaluation-transparent.uber",
 	"byte_engine/rendering/visibility/material-evaluation-transparent-translucent.uber",
+	"byte_engine/rendering/visibility/material-evaluation-transparent-sun-only.uber",
+	"byte_engine/rendering/visibility/material-evaluation-transparent-translucent-sun-only.uber",
 	"byte_engine/rendering/visibility/material-evaluation-opaque.uber",
 	"byte_engine/rendering/visibility/material-evaluation-opaque-translucent.uber",
 	"byte_engine/rendering/visibility/material-lighting.uber",
@@ -1099,6 +1115,7 @@ mod tests {
 			&IMPOSTOR_SHADERS[..],
 			&[DISPLACEMENT_SHADER],
 			&transparent[..],
+			&TRANSPARENT_SUN_ONLY_SHADERS[..],
 		]
 		.concat();
 		assert_eq!(pipelines.assembled_resources(), every_mode);

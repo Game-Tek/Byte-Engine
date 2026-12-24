@@ -340,7 +340,7 @@ pub(super) fn material_lighting_statements(
 	let mut statements = parse_besl_statements(MATERIAL_EVALUATION_SUFFIX_DIRECT_SOURCE);
 	if include_local_lights {
 		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_LOCAL_LIGHTS_SOURCE));
-	} else {
+	} else if !transparent_reflections {
 		statements.extend(parse_besl_statements(MATERIAL_LIGHTING_LOCAL_COMBINE_SOURCE));
 	}
 	statements.extend(parse_besl_statements(MATERIAL_EVALUATION_SUFFIX_FINAL_SOURCE));

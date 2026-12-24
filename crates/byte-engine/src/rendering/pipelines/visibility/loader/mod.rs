@@ -1074,20 +1074,17 @@ impl<const N: usize> PipelineGroup for [PipelineRef; N] {
 	}
 }
 
-impl PipelineGroup for (PipelineRef, Option<PipelineRef>) {
-	type Ready = (ghi::PipelineHandle, Option<ghi::PipelineHandle>);
+impl<A: PipelineGroup, B: PipelineGroup> PipelineGroup for (A, Option<B>) {
+	type Ready = (A::Ready, Option<B::Ready>);
 
 	fn try_resolve(self, state: &mut impl FnMut(PipelineRef) -> PipelineState) -> Result<Option<Self::Ready>, ()> {
-		let primary = match state(self.0) {
-			PipelineState::Ready(handle) => handle,
-			PipelineState::Pending => return Ok(None),
-			PipelineState::Failed => return Err(()),
+		let Some(primary) = self.0.try_resolve(state)? else {
+			return Ok(None);
 		};
 		let secondary = match self.1 {
-			Some(pipeline) => match state(pipeline) {
-				PipelineState::Ready(handle) => Some(handle),
-				PipelineState::Pending => return Ok(None),
-				PipelineState::Failed => return Err(()),
+			Some(secondary) => match secondary.try_resolve(state)? {
+				Some(handle) => Some(handle),
+				None => return Ok(None),
 			},
 			None => None,
 		};
@@ -1537,10 +1534,21 @@ impl VisibilityLoader {
 		// Transparent and deferred opaque uber shaders run as raster fragments; compute uber shaders run as compute.
 		let (pipeline, compact_pipeline) =
 			if variant.transparent {
+				let sun_only_reference = self
+					.load_assembled_shader(
+						variant
+							.sun_only_shader()
+							.expect("transparent uber variant has a sun-only shader"),
+						"resources baked before sun-only transparent uber shaders were added. Bake them again with `beld bake`.",
+					)
+					.await?;
 				(
 					self.pipeline_manager
 						.request_pipeline_with_fragment(super::render_pass::TRANSPARENT_FORWARD_PIPELINE, &assembled.shader),
-					None,
+					Some(self.pipeline_manager.request_pipeline_with_fragment(
+						super::render_pass::TRANSPARENT_FORWARD_PIPELINE,
+						&sun_only_reference.resource().shader,
+					)),
 				)
 			} else if self.material_evaluation == MaterialEvaluationMode::Deferred {
 				(

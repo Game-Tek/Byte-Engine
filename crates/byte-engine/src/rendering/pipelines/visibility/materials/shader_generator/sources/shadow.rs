@@ -654,36 +654,18 @@ resolve_blended_sun_shadow: fn (
 	let normal_offset: vec3f = directional_shadow_normal_offset(
 		geometric_normal, dot(view_normal, vec3f(sun_direction.x, sun_direction.y, sun_direction.z))
 	);
-	let shadow_map_width: f32 = f32(texture_size(shadows.directional_shadow_map).x);
-	// Compute each cascade's scales one view at a time so only one matrix's rows stay live instead of four `mat4f`s.
-	let vp: mat4f = scene.views.views[first_view].view_projection;
-	let tpm0: f32 = directional_shadow_texels_per_meter(vp, shadow_map_width);
-	let dpm0: f32 = directional_shadow_depth_per_meter(vp);
-	vp = scene.views.views[first_view + 1].view_projection;
-	let tpm1: f32 = directional_shadow_texels_per_meter(vp, shadow_map_width);
-	let dpm1: f32 = directional_shadow_depth_per_meter(vp);
-	vp = scene.views.views[first_view + 2].view_projection;
-	let tpm2: f32 = directional_shadow_texels_per_meter(vp, shadow_map_width);
-	let dpm2: f32 = directional_shadow_depth_per_meter(vp);
-	vp = scene.views.views[first_view + 3].view_projection;
-	let tpm3: f32 = directional_shadow_texels_per_meter(vp, shadow_map_width);
-	let dpm3: f32 = directional_shadow_depth_per_meter(vp);
-	return sample_directional_shadow(
+	return sample_directional_shadow_blended(
 		scene, shadows,
 		shadows.directional_shadow_map,
 		first_view,
 		first_view + 1,
 		first_view + 2,
 		first_view + 3,
-		vec4f(tpm0, tpm1, tpm2, tpm3),
-		vec4f(dpm0, dpm1, dpm2, dpm3),
-		sun_direction.w,
 		world_space_position,
 		view_depth,
 		world_space_position_derivative_x,
 		world_space_position_derivative_y,
-		normal_offset,
-		0.0
+		normal_offset
 	);
 }
 "#;

@@ -1,0 +1,56 @@
+// Vertical pass of flipbook frame preparation: resamples premultiplied linear RGBA16F rows with a triangle (tent)
+// filter and encodes premultiplied sRGB RGBA8 into the mip pyramid's base level.
+
+source: descriptor<{ type: Texture2D, binding: 0, access: read }>;
+destination: descriptor<{ type: StorageImage<rgba8>, binding: 1, access: write }>;
+
+push_constant: push_constant {
+	dst_width: u32,
+	src_height: u32,
+	dst_height: u32,
+	_pad: u32,
+}
+
+linear_to_srgb_channel: fn (value: f32) -> f32 {
+	return when value <= 0.0031308 {
+		true => { value * 12.92 }
+		false => { 1.055 * pow(value, 1.0 / 2.4) - 0.055 }
+	};
+}
+
+main: fn (input: StageInput) -> void {
+	let p: vec2u = input.thread_id;
+	when p.x >= push_constant.dst_width || p.y >= push_constant.dst_height {
+		true => {
+			return;
+		}
+		false => {}
+	}
+
+	let ratio: f32 = f32(push_constant.src_height) / f32(push_constant.dst_height);
+	let scale: f32 = max(ratio, 1.0);
+	let center: f32 = (f32(p.y) + 0.5) * ratio;
+	let top: u32 = u32(max(floor(center - scale), 0.0));
+	let bottom: u32 = min(u32(ceil(center + scale)), push_constant.src_height);
+
+	let sum: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	let weight_sum: f32 = 0.0;
+	for (let iy: u32 = top; iy < bottom; iy = iy + 1) {
+		let dist: f32 = abs((f32(iy) + 0.5) - center) / scale;
+		let weight: f32 = max(1.0 - dist, 0.0);
+		when weight > 0.0 {
+			true => {
+				weight_sum = weight_sum + weight;
+				sum = sum + fetch(source, vec2u(p.x, iy)) * weight;
+			}
+			false => {}
+		}
+	}
+
+	let lin: vec4f = sum / max(weight_sum, 0.000001);
+	let r: f32 = linear_to_srgb_channel(min(max(lin.x, 0.0), 1.0));
+	let g: f32 = linear_to_srgb_channel(min(max(lin.y, 0.0), 1.0));
+	let b: f32 = linear_to_srgb_channel(min(max(lin.z, 0.0), 1.0));
+	let a: f32 = min(max(lin.w, 0.0), 1.0);
+	write(destination, p, vec4f(r, g, b, a));
+}

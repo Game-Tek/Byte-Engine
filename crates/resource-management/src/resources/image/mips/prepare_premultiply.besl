@@ -1,0 +1,64 @@
+// Premultiplies a straight-alpha sRGB RGBA8/BGRA8 frame in linear light and writes premultiplied sRGB RGBA8.
+
+source: descriptor<{ type: Texture2D, binding: 0, access: read }>;
+destination: descriptor<{ type: StorageImage<rgba8>, binding: 1, access: write }>;
+
+push_constant: push_constant {
+	width: u32,
+	height: u32,
+	// Bit 0: swizzle BGRA -> RGBA. Bit 1: force alpha to 1.0.
+	flags: u32,
+}
+
+srgb_to_linear_channel: fn (value: f32) -> f32 {
+	return when value <= 0.04045 {
+		true => { value / 12.92 }
+		false => { pow((value + 0.055) / 1.055, 2.4) }
+	};
+}
+
+linear_to_srgb_channel: fn (value: f32) -> f32 {
+	return when value <= 0.0031308 {
+		true => { value * 12.92 }
+		false => { 1.055 * pow(value, 1.0 / 2.4) - 0.055 }
+	};
+}
+
+main: fn (input: StageInput) -> void {
+	let p: vec2u = input.thread_id;
+	when p.x >= push_constant.width || p.y >= push_constant.height {
+		true => {
+			return;
+		}
+		false => {}
+	}
+
+	let raw: vec4f = fetch(source, p);
+	let swizzled: vec4f = when (push_constant.flags & 1) != 0 {
+		true => { vec4f(raw.z, raw.y, raw.x, raw.w) }
+		false => { raw }
+	};
+	let alpha: f32 = when (push_constant.flags & 2) != 0 {
+		true => { 1.0 }
+		false => { swizzled.w }
+	};
+
+	let result: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	when alpha >= 1.0 {
+		true => {
+			result = vec4f(swizzled.x, swizzled.y, swizzled.z, 1.0);
+		}
+		false => {
+			when alpha > 0.0 {
+				true => {
+					let r: f32 = linear_to_srgb_channel(min(max(srgb_to_linear_channel(swizzled.x) * alpha, 0.0), 1.0));
+					let g: f32 = linear_to_srgb_channel(min(max(srgb_to_linear_channel(swizzled.y) * alpha, 0.0), 1.0));
+					let b: f32 = linear_to_srgb_channel(min(max(srgb_to_linear_channel(swizzled.z) * alpha, 0.0), 1.0));
+					result = vec4f(r, g, b, alpha);
+				}
+				false => {}
+			}
+		}
+	}
+	write(destination, p, result);
+}

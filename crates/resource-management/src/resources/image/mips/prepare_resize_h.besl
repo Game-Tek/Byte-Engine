@@ -1,0 +1,70 @@
+// Horizontal pass of flipbook frame preparation: decodes straight-alpha sRGB RGBA8/BGRA8 to premultiplied linear
+// RGBA and resamples horizontally with a triangle (tent) filter into a linear RGBA16F intermediate image.
+
+source: descriptor<{ type: Texture2D, binding: 0, access: read }>;
+destination: descriptor<{ type: StorageImage<rgba16f>, binding: 1, access: write }>;
+
+push_constant: push_constant {
+	src_width: u32,
+	src_height: u32,
+	dst_width: u32,
+	// Bit 0: swizzle BGRA -> RGBA. Bit 1: force alpha to 1.0.
+	flags: u32,
+}
+
+srgb_to_linear_channel: fn (value: f32) -> f32 {
+	return when value <= 0.04045 {
+		true => { value / 12.92 }
+		false => { pow((value + 0.055) / 1.055, 2.4) }
+	};
+}
+
+main: fn (input: StageInput) -> void {
+	let p: vec2u = input.thread_id;
+	when p.x >= push_constant.dst_width || p.y >= push_constant.src_height {
+		true => {
+			return;
+		}
+		false => {}
+	}
+
+	let ratio: f32 = f32(push_constant.src_width) / f32(push_constant.dst_width);
+	let scale: f32 = max(ratio, 1.0);
+	let center: f32 = (f32(p.x) + 0.5) * ratio;
+	let left: u32 = u32(max(floor(center - scale), 0.0));
+	let right: u32 = min(u32(ceil(center + scale)), push_constant.src_width);
+
+	let sum: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	let weight_sum: f32 = 0.0;
+	for (let ix: u32 = left; ix < right; ix = ix + 1) {
+		let dist: f32 = abs((f32(ix) + 0.5) - center) / scale;
+		let weight: f32 = max(1.0 - dist, 0.0);
+		when weight > 0.0 {
+			true => {
+				weight_sum = weight_sum + weight;
+				let raw: vec4f = fetch(source, vec2u(ix, p.y));
+				let swizzled: vec4f = when (push_constant.flags & 1) != 0 {
+					true => { vec4f(raw.z, raw.y, raw.x, raw.w) }
+					false => { raw }
+				};
+				let alpha: f32 = when (push_constant.flags & 2) != 0 {
+					true => { 1.0 }
+					false => { swizzled.w }
+				};
+				when alpha > 0.0 {
+					true => {
+						let r: f32 = srgb_to_linear_channel(swizzled.x) * alpha;
+						let g: f32 = srgb_to_linear_channel(swizzled.y) * alpha;
+						let b: f32 = srgb_to_linear_channel(swizzled.z) * alpha;
+						sum = sum + vec4f(r, g, b, alpha) * weight;
+					}
+					false => {}
+				}
+			}
+			false => {}
+		}
+	}
+
+	let result: vec4f = sum / max(weight_sum, 0.000001);
+	write(destination, p, result);
+}

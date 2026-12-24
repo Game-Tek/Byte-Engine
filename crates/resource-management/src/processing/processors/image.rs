@@ -1,8 +1,10 @@
 mod decode;
+mod flipbook;
 mod preview;
 mod source;
 
 pub(crate) use decode::{decode_rgba16f_in, png_declared_gamma};
+pub(crate) use flipbook::{FlipbookBakeError, FramePixels, SequentialFlipbookFrame};
 pub use preview::{Preview, preview_rgba8};
 pub(crate) use source::canonicalize_rgba16f_in;
 pub use source::{ImageSource, SourceChannels, SourceEncoding};
@@ -210,6 +212,48 @@ impl ImageProcessor {
 		}
 
 		Ok(ProcessedImage { image, streams, data })
+	}
+
+	/// Decodes, prepares (premultiply + triangle resize), mip-filters, and BC7-compresses `unique_count` independent
+	/// flipbook frames in parallel across CPU cores and the async GPU ring, then interleaves mip levels in `frame_order`.
+	pub(crate) async fn process_flipbook_parallel_in<A, E>(
+		&self,
+		src_extent: Extent,
+		output_extent: Extent,
+		unique_count: usize,
+		frame_order: &[usize],
+		allocator: A,
+		decode_into: impl Fn(usize, &mut [u8], usize) -> Result<FramePixels, E> + Sync,
+	) -> Result<ProcessedImage<A>, FlipbookBakeError<E>>
+	where
+		A: Allocator + Clone,
+		E: Send,
+	{
+		flipbook::process_parallel(
+			&self.mips,
+			src_extent,
+			output_extent,
+			unique_count,
+			frame_order,
+			allocator,
+			decode_into,
+		)
+		.await
+	}
+
+	/// Pulls flipbook frames sequentially from `next_frame` (such as platform video decoders) while overlapping decode
+	/// with the async GPU ring, deduplicating repeated output frames via [`SequentialFlipbookFrame::RepeatLast`].
+	pub(crate) async fn process_flipbook_sequential_in<A, E>(
+		&self,
+		src_extent: Extent,
+		output_extent: Extent,
+		allocator: A,
+		next_frame: impl FnMut(&mut [u8], usize) -> Result<SequentialFlipbookFrame, E>,
+	) -> Result<ProcessedImage<A>, FlipbookBakeError<E>>
+	where
+		A: Allocator + Clone,
+	{
+		flipbook::process_sequential(&self.mips, src_extent, output_extent, allocator, next_frame).await
 	}
 
 	/// Total chain capacity to reserve so [`Self::process_owned_in`] filters in place without reallocating, or `None` if encoded/packed.

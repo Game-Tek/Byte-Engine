@@ -29,7 +29,12 @@ use super::{
 	coverage::{
 		COVERAGE_HISTOGRAM_KERNEL, COVERAGE_SCALE_KERNEL, COVERAGE_WORKGROUP_SIZE, HISTOGRAM_BINS, MAX_COVERAGE_LEVELS,
 	},
-	encode_levels, encoded_mip_chain_size, filtering_format, mip_extents, packed_lower_levels_size, stores_filtering_texels,
+	encode_levels, encoded_mip_chain_size, filtering_format, mip_extents, packed_lower_levels_size,
+	prepare::{
+		PREPARE_FLAG_FORCE_OPAQUE, PREPARE_FLAG_SWIZZLE_BGRA, PREPARE_PREMULTIPLY_KERNEL, PREPARE_RESIZE_H_KERNEL,
+		PREPARE_RESIZE_V_KERNEL, PREPARE_WORKGROUP_SIZE,
+	},
+	stores_filtering_texels,
 };
 use crate::{
 	processing::gpu_worker::{
@@ -140,6 +145,11 @@ impl UploadLease {
 		self.layout.padded_bytes_per_row == self.layout.compact_bytes_per_row
 	}
 
+	/// Returns the row stride in bytes of the mapped staging buffer.
+	pub(crate) fn row_pitch(&self) -> usize {
+		self.layout.padded_bytes_per_row
+	}
+
 	/// Returns the writable slice of `layout.padded_size` bytes backing this upload buffer.
 	pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
 		let slot = self.slot.as_ref().expect("An active UploadLease always holds its slot");
@@ -176,14 +186,37 @@ impl Drop for UploadLease {
 	}
 }
 
+/// Optional straight-alpha premultiplication, channel swizzle, and triangle resizing run on the GPU before mip
+/// generation and block compression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FramePrepare {
+	pub(crate) src_width: u32,
+	pub(crate) src_height: u32,
+	pub(crate) swizzle_bgra: bool,
+	pub(crate) force_opaque: bool,
+}
+
+impl FramePrepare {
+	fn flags(self) -> u32 {
+		(u32::from(self.swizzle_bgra) * PREPARE_FLAG_SWIZZLE_BGRA)
+			| (u32::from(self.force_opaque) * PREPARE_FLAG_FORCE_OPAQUE)
+	}
+
+	fn resizes(self, dst_width: u32, dst_height: u32) -> bool {
+		self.src_width != dst_width || self.src_height != dst_height
+	}
+}
+
 /// Commands sent from asset worker threads to the GPU mip worker thread.
 enum Command {
 	EnsureUpload {
 		slot_id: usize,
 		size: usize,
-		reply: oneshot::Sender<Result<(NonNull<u8>, usize), GPUMipError>>,
+		reply: flume::Sender<Result<(NonNull<u8>, usize), GPUMipError>>,
 	},
 	Process(ProcessRequest),
+	/// Drains any partially filled in-flight slots immediately instead of waiting for [`RING_COALESCE_TIMEOUT`].
+	Flush,
 }
 
 // SAFETY: `NonNull<u8>` inside `EnsureUpload`'s reply transfers exclusive ownership of a mapped buffer pointer from
@@ -200,6 +233,7 @@ struct ProcessRequest {
 	gamma: Gamma,
 	output_format: Formats,
 	coverage: Option<Coverage>,
+	prepare: Option<FramePrepare>,
 	reply: oneshot::Sender<Result<Vec<u8>, GPUMipError>>,
 }
 
@@ -207,7 +241,7 @@ struct ProcessRequest {
 fn upload_slot_count() -> usize {
 	std::thread::available_parallelism()
 		.map_or(4, |parallelism| parallelism.get())
-		.clamp(4, 8)
+		.clamp(4, 12)
 }
 
 impl MaterialMipGenerator {
@@ -256,36 +290,28 @@ impl MaterialMipGenerator {
 		let (sender, upload_take, upload_return) = self.active()?;
 		let layout = upload_layout(width, height);
 		let mut slot = upload_take.recv_async().await.map_err(|_| GpuWorkerError::Unavailable)?;
-
 		if slot.capacity < layout.padded_size {
-			let (reply, receiver) = oneshot::channel();
-			if sender
-				.send(Command::EnsureUpload {
-					slot_id: slot.id,
-					size: layout.padded_size,
-					reply,
-				})
-				.is_err()
-			{
-				let _ = upload_return.send(slot);
-				return Err(GpuWorkerError::Unavailable.into());
-			}
-			match receiver.await {
-				Ok(Ok((ptr, capacity))) => {
-					slot.ptr = Some(ptr);
-					slot.capacity = capacity;
-				}
-				Ok(Err(error)) => {
-					let _ = upload_return.send(slot);
-					return Err(error);
-				}
-				Err(_) => {
-					let _ = upload_return.send(slot);
-					return Err(GpuWorkerError::Unavailable.into());
-				}
-			}
+			let (returned_slot, receiver) = send_ensure_upload(&sender, &upload_return, slot, layout.padded_size)?;
+			slot = finish_ensure_upload(&upload_return, returned_slot, receiver.recv_async().await)?;
 		}
+		Ok(UploadLease {
+			upload_return,
+			slot: Some(slot),
+			width,
+			height,
+			layout,
+		})
+	}
 
+	/// Blocking variant of [`Self::acquire_upload`] for parallel worker threads inside `std::thread::scope`.
+	pub(crate) fn acquire_upload_blocking(&self, width: u32, height: u32) -> Result<UploadLease, GPUMipError> {
+		let (sender, upload_take, upload_return) = self.active()?;
+		let layout = upload_layout(width, height);
+		let mut slot = upload_take.recv().map_err(|_| GpuWorkerError::Unavailable)?;
+		if slot.capacity < layout.padded_size {
+			let (returned_slot, receiver) = send_ensure_upload(&sender, &upload_return, slot, layout.padded_size)?;
+			slot = finish_ensure_upload(&upload_return, returned_slot, receiver.recv())?;
+		}
 		Ok(UploadLease {
 			upload_return,
 			slot: Some(slot),
@@ -304,26 +330,51 @@ impl MaterialMipGenerator {
 		gamma: Gamma,
 		coverage: Option<Coverage>,
 	) -> Result<Vec<u8>, GPUMipError> {
-		let (sender, _, _) = self.active()?;
 		let (width, height) = (lease.width, lease.height);
+		let receiver = self.submit_prepared_nonblocking(lease, None, width, height, output_format, gamma, coverage)?;
+		receiver.await.map_err(|_| GpuWorkerError::Unavailable)?
+	}
+
+	/// Enqueues a filled [`UploadLease`] with optional GPU frame preparation (premultiply + resize) and returns the
+	/// completion receiver immediately so callers can pipeline multiple frames across the GPU ring.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn submit_prepared_nonblocking(
+		&self,
+		lease: UploadLease,
+		prepare: Option<FramePrepare>,
+		dst_width: u32,
+		dst_height: u32,
+		output_format: Formats,
+		gamma: Gamma,
+		coverage: Option<Coverage>,
+	) -> Result<oneshot::Receiver<Result<Vec<u8>, GPUMipError>>, GPUMipError> {
+		let (sender, _, _) = self.active()?;
 		let (upload, upload_return) = lease.into_parts();
 		let (reply, receiver) = oneshot::channel();
 		if sender
 			.send(Command::Process(ProcessRequest {
 				upload,
 				upload_return,
-				width,
-				height,
+				width: dst_width,
+				height: dst_height,
 				gamma,
 				output_format,
 				coverage,
+				prepare,
 				reply,
 			}))
 			.is_err()
 		{
 			return Err(GpuWorkerError::Unavailable.into());
 		}
-		receiver.await.map_err(|_| GpuWorkerError::Unavailable)?
+		Ok(receiver)
+	}
+
+	/// Asks the GPU worker to drain any pending in-flight slots immediately after a batch finishes submitting.
+	pub(crate) fn flush(&self) {
+		if let Ok((sender, _, _)) = self.active() {
+			let _ = sender.send(Command::Flush);
+		}
 	}
 
 	/// Filters `base_level` on the GPU (including optional alpha coverage preservation) and writes the chain, encoded
@@ -393,6 +444,51 @@ impl MaterialMipGenerator {
 	}
 }
 
+/// Sends a resize request for `slot` to the GPU worker, returning `slot` to the pool if the worker stopped.
+fn send_ensure_upload(
+	sender: &Sender<Command>,
+	upload_return: &flume::Sender<UploadSlotMeta>,
+	slot: UploadSlotMeta,
+	size: usize,
+) -> Result<(UploadSlotMeta, flume::Receiver<Result<(NonNull<u8>, usize), GPUMipError>>), GPUMipError> {
+	let (reply, receiver) = flume::bounded(1);
+	if sender
+		.send(Command::EnsureUpload {
+			slot_id: slot.id,
+			size,
+			reply,
+		})
+		.is_err()
+	{
+		let _ = upload_return.send(slot);
+		return Err(GpuWorkerError::Unavailable.into());
+	}
+	Ok((slot, receiver))
+}
+
+/// Applies the GPU worker's upload-buffer allocation reply to `slot`, returning `slot` to the pool on error.
+fn finish_ensure_upload(
+	upload_return: &flume::Sender<UploadSlotMeta>,
+	mut slot: UploadSlotMeta,
+	reply: Result<Result<(NonNull<u8>, usize), GPUMipError>, flume::RecvError>,
+) -> Result<UploadSlotMeta, GPUMipError> {
+	match reply {
+		Ok(Ok((ptr, capacity))) => {
+			slot.ptr = Some(ptr);
+			slot.capacity = capacity;
+			Ok(slot)
+		}
+		Ok(Err(error)) => {
+			let _ = upload_return.send(slot);
+			Err(error)
+		}
+		Err(_) => {
+			let _ = upload_return.send(slot);
+			Err(GpuWorkerError::Unavailable.into())
+		}
+	}
+}
+
 /// Spawns the dedicated GPU mip worker thread and waits for its device and mip kernel to finish initializing.
 fn spawn_worker() -> Result<ActiveWorker, GPUMipError> {
 	let slot_count = upload_slot_count();
@@ -452,6 +548,9 @@ fn serve_mips(mut processor: GPUMipProcessor, receiver: Receiver<Command>) {
 			}
 			Command::Process(request) => {
 				processor.process_request(request);
+			}
+			Command::Flush => {
+				processor.drain_in_flight();
 			}
 		}
 	}
@@ -540,6 +639,8 @@ struct GPUMipProcessor {
 	mip_kernel: ComputeKernel,
 	block_kernels: [CachedKernel<ComputeKernel>; BlockEncoding::COUNT],
 	coverage_kernels: CachedKernel<(ComputeKernel, ComputeKernel)>,
+	premultiply_kernel: CachedKernel<ComputeKernel>,
+	resize_kernels: CachedKernel<(ComputeKernel, ComputeKernel)>,
 	queue: ghi::QueueHandle,
 	command_buffer: ghi::CommandBufferHandle,
 	synchronizer: ghi::SynchronizerHandle,
@@ -550,24 +651,21 @@ struct GPUMipProcessor {
 	in_flight: VecDeque<InFlightMip>,
 }
 
+/// Which compiled frame-preparation kernel(s) a request runs before mip generation.
+enum PreparePass {
+	Premultiply(ComputeKernel),
+	Resize { horiz: ComputeKernel, vert: ComputeKernel },
+}
+
 impl GPUMipProcessor {
 	fn try_new(upload_slots: usize) -> Result<Self, GPUMipError> {
 		let (mut gpu, queue) = create_context(ghi::WorkloadTypes::COMPUTE | ghi::WorkloadTypes::TRANSFER)?;
 		gpu.context.set_frames_in_flight(GPU_SLOTS as u8);
-		let mip_resources = [
-			ghi::ShaderResourceDescriptor::single(
-				SOURCE_SLOT,
-				ghi::ResourceKind::CombinedImageSampler,
-				ghi::AccessPolicies::READ,
-			),
-			ghi::ShaderResourceDescriptor::single(OUTPUT_SLOT, ghi::ResourceKind::StorageImage, ghi::AccessPolicies::WRITE),
-		];
-		let mip_kernel = create_besl_compute_kernel(
+		let mip_kernel = compile_image_kernel(
 			&mut gpu.context,
 			"GPU material mip generation",
 			GPU_MIP_KERNEL,
-			Extent::square(MIP_WORKGROUP_SIZE),
-			mip_resources,
+			MIP_WORKGROUP_SIZE,
 			std::mem::size_of::<PushConstants>(),
 		)?;
 		let sampler = gpu.context.build_sampler(
@@ -583,6 +681,8 @@ impl GPUMipProcessor {
 			mip_kernel,
 			block_kernels: [const { CachedKernel::Uninitialized }; BlockEncoding::COUNT],
 			coverage_kernels: CachedKernel::Uninitialized,
+			premultiply_kernel: CachedKernel::Uninitialized,
+			resize_kernels: CachedKernel::Uninitialized,
 			queue,
 			command_buffer,
 			synchronizer,
@@ -717,6 +817,54 @@ impl GPUMipProcessor {
 		})
 	}
 
+	/// Compiles and caches the same-size straight-alpha premultiplication kernel on first use.
+	fn premultiply_kernel(&mut self) -> Option<ComputeKernel> {
+		let context = &mut self.gpu.context;
+		self.premultiply_kernel.get_or_init(|| {
+			compile_image_kernel(
+				context,
+				"GPU flipbook premultiply",
+				PREPARE_PREMULTIPLY_KERNEL,
+				PREPARE_WORKGROUP_SIZE,
+				std::mem::size_of::<PremultiplyPushConstants>(),
+			)
+			.inspect_err(|error| {
+				log::warn!("GPU flipbook premultiply kernel failed to compile; falling back to CPU. {error}");
+			})
+			.ok()
+		})
+	}
+
+	/// Compiles and caches the separable horizontal and vertical triangle-resize kernels on first use.
+	fn resize_kernels(&mut self) -> Option<(ComputeKernel, ComputeKernel)> {
+		let context = &mut self.gpu.context;
+		self.resize_kernels.get_or_init(|| {
+			let horiz = compile_image_kernel(
+				context,
+				"GPU flipbook resize horizontal",
+				PREPARE_RESIZE_H_KERNEL,
+				PREPARE_WORKGROUP_SIZE,
+				std::mem::size_of::<ResizeHPushConstants>(),
+			)
+			.inspect_err(|error| {
+				log::warn!("GPU flipbook horizontal resize kernel failed to compile; falling back to CPU. {error}");
+			})
+			.ok()?;
+			let vert = compile_image_kernel(
+				context,
+				"GPU flipbook resize vertical",
+				PREPARE_RESIZE_V_KERNEL,
+				PREPARE_WORKGROUP_SIZE,
+				std::mem::size_of::<ResizeVPushConstants>(),
+			)
+			.inspect_err(|error| {
+				log::warn!("GPU flipbook vertical resize kernel failed to compile; falling back to CPU. {error}");
+			})
+			.ok()?;
+			Some((horiz, vert))
+		})
+	}
+
 	/// Waits for all in-flight GPU submissions to complete and delivers their results.
 	fn drain_in_flight(&mut self) {
 		if self.in_flight.is_empty() {
@@ -729,13 +877,15 @@ impl GPUMipProcessor {
 		}
 	}
 
-	/// Ensures pyramid `slot_index` exists, fits at least `(width, height)`, and has bindings for any requested block
-	/// encoding or alpha coverage pass.
+	/// Ensures pyramid `slot_index` exists, fits at least `(width, height)`, and has bindings for any requested
+	/// frame-preparation, block-encoding, or alpha-coverage pass.
+	#[allow(clippy::too_many_arguments)]
 	fn prepare_pyramid(
 		&mut self,
 		slot_index: usize,
 		width: u32,
 		height: u32,
+		prepare: Option<(FramePrepare, &PreparePass)>,
 		block_kernel: Option<&(BlockEncoding, ComputeKernel)>,
 		coverage_kernels: Option<&(ComputeKernel, ComputeKernel)>,
 	) {
@@ -756,6 +906,10 @@ impl GPUMipProcessor {
 				new_w,
 				new_h,
 			));
+		}
+
+		if let Some((prep, pass)) = prepare {
+			self.ensure_prepare_scratch(slot_index, width, prep, pass);
 		}
 
 		let context = &mut self.gpu.context;
@@ -786,18 +940,130 @@ impl GPUMipProcessor {
 		}
 	}
 
-	/// Resolves the optional block-encoder and alpha-coverage kernels required by `request`.
+	/// Ensures pyramid `slot_index` holds reusable source and intermediate images plus descriptor sets for `prepare`.
+	fn ensure_prepare_scratch(&mut self, slot_index: usize, dst_width: u32, prep: FramePrepare, pass: &PreparePass) {
+		let needs_new_src = self.pyramids[slot_index]
+			.as_ref()
+			.and_then(|pyramid| pyramid.prepare.as_ref())
+			.is_none_or(|scratch| scratch.src_width < prep.src_width || scratch.src_height < prep.src_height);
+		if needs_new_src {
+			self.drain_in_flight();
+			let (new_sw, new_sh) = self.pyramids[slot_index]
+				.as_ref()
+				.and_then(|pyramid| pyramid.prepare.as_ref())
+				.map_or((prep.src_width, prep.src_height), |old| {
+					(old.src_width.max(prep.src_width), old.src_height.max(prep.src_height))
+				});
+			let src_image = self.gpu.context.build_image(
+				ghi::resources::image::Builder::new(
+					ghi::Formats::RGBA8UNORM,
+					ghi::Uses::Image | ghi::Uses::TransferDestination,
+				)
+				.name("Flipbook prepare source")
+				.extent(Extent::rectangle(new_sw, new_sh)),
+			);
+			if let Some(pyramid) = self.pyramids[slot_index].as_mut() {
+				pyramid.prepare = Some(PrepareScratch {
+					src_width: new_sw,
+					src_height: new_sh,
+					src_image,
+					premultiply_set: None,
+					resize: None,
+				});
+			}
+		}
+
+		match pass {
+			PreparePass::Premultiply(kernel) => {
+				let pyramid = self.pyramids[slot_index].as_mut().expect("Pyramid exists");
+				let base_image = pyramid.base_image;
+				let scratch = pyramid.prepare.as_mut().expect("PrepareScratch was created above");
+				if scratch.premultiply_set.is_none() {
+					scratch.premultiply_set = Some(bind_image_pair(
+						&mut self.gpu.context,
+						"Flipbook premultiply",
+						&kernel.layout,
+						self.sampler,
+						scratch.src_image,
+						base_image,
+					));
+				}
+			}
+			PreparePass::Resize { horiz, vert } => {
+				let needs_new_horiz = self.pyramids[slot_index]
+					.as_ref()
+					.and_then(|pyramid| pyramid.prepare.as_ref())
+					.and_then(|scratch| scratch.resize.as_ref())
+					.is_none_or(|resize| resize.horiz_width < dst_width || resize.horiz_height < prep.src_height);
+				if needs_new_horiz {
+					self.drain_in_flight();
+					let (new_hw, new_hh) = self.pyramids[slot_index]
+						.as_ref()
+						.and_then(|pyramid| pyramid.prepare.as_ref())
+						.and_then(|scratch| scratch.resize.as_ref())
+						.map_or((dst_width, prep.src_height), |old| {
+							(old.horiz_width.max(dst_width), old.horiz_height.max(prep.src_height))
+						});
+					let horiz_image = self.gpu.context.build_image(
+						ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Image | ghi::Uses::Storage)
+							.name("Flipbook resize horizontal")
+							.extent(Extent::rectangle(new_hw, new_hh)),
+					);
+					let pyramid = self.pyramids[slot_index].as_mut().expect("Pyramid exists");
+					let base_image = pyramid.base_image;
+					let scratch = pyramid.prepare.as_mut().expect("PrepareScratch exists");
+					let horiz_set = bind_image_pair(
+						&mut self.gpu.context,
+						"Flipbook resize horizontal",
+						&horiz.layout,
+						self.sampler,
+						scratch.src_image,
+						horiz_image,
+					);
+					let vert_set = bind_image_pair(
+						&mut self.gpu.context,
+						"Flipbook resize vertical",
+						&vert.layout,
+						self.sampler,
+						horiz_image,
+						base_image,
+					);
+					scratch.resize = Some(ResizeScratch {
+						horiz_width: new_hw,
+						horiz_height: new_hh,
+						horiz_set,
+						vert_set,
+					});
+				}
+			}
+		}
+	}
+
+	/// Resolves the optional prepare, block-encoder, and alpha-coverage kernels required by `request`.
+	#[allow(clippy::type_complexity)]
 	fn resolve_request_kernels(
 		&mut self,
 		request: &ProcessRequest,
 	) -> Result<
 		(
+			Option<(FramePrepare, PreparePass)>,
 			Option<(BlockEncoding, ComputeKernel)>,
 			Option<(u32, u32)>,
 			Option<(ComputeKernel, ComputeKernel)>,
 		),
 		GPUMipError,
 	> {
+		let prepare_pass = match request.prepare {
+			Some(prep) if prep.resizes(request.width, request.height) => {
+				let (horiz, vert) = self.resize_kernels().ok_or(GPUMipError::UnsupportedRequest)?;
+				Some((prep, PreparePass::Resize { horiz, vert }))
+			}
+			Some(prep) => {
+				let kernel = self.premultiply_kernel().ok_or(GPUMipError::UnsupportedRequest)?;
+				Some((prep, PreparePass::Premultiply(kernel)))
+			}
+			None => None,
+		};
 		let block_kernel = match BlockEncoding::of(request.output_format) {
 			Some(encoding) => Some((encoding, self.block_kernel(encoding).ok_or(GPUMipError::UnsupportedRequest)?)),
 			None => None,
@@ -810,12 +1076,12 @@ impl GPUMipProcessor {
 			Some(_) => Some(self.coverage_kernels().ok_or(GPUMipError::UnsupportedRequest)?),
 			None => None,
 		};
-		Ok((block_kernel, active_coverage, coverage_kernels))
+		Ok((prepare_pass, block_kernel, active_coverage, coverage_kernels))
 	}
 
 	/// Routes a submitted texture request through either the async BC5/BC7 ring or the synchronous level-readback path.
 	fn process_request(&mut self, request: ProcessRequest) {
-		let (block_kernel, active_coverage, coverage_kernels) = match self.resolve_request_kernels(&request) {
+		let (prepare_pass, block_kernel, active_coverage, coverage_kernels) = match self.resolve_request_kernels(&request) {
 			Ok(resolved) => resolved,
 			Err(error) => {
 				let _ = request.reply.send(Err(error));
@@ -825,16 +1091,18 @@ impl GPUMipProcessor {
 		};
 
 		if let Some((encoding, kernel)) = block_kernel {
-			self.submit_block_async(request, encoding, kernel, active_coverage, coverage_kernels);
+			self.submit_block_async(request, prepare_pass, encoding, kernel, active_coverage, coverage_kernels);
 		} else {
-			self.submit_levels_sync(request, active_coverage, coverage_kernels);
+			self.submit_levels_sync(request, prepare_pass, active_coverage, coverage_kernels);
 		}
 	}
 
-	/// Submits a BC5/BC7 mip + optional coverage + encode request asynchronously on the 3-slot GPU ring.
+	/// Submits a BC5/BC7 mip + optional prepare/coverage + encode request asynchronously on the 3-slot GPU ring.
+	#[allow(clippy::too_many_arguments)]
 	fn submit_block_async(
 		&mut self,
 		request: ProcessRequest,
+		prepare_pass: Option<(FramePrepare, PreparePass)>,
 		encoding: BlockEncoding,
 		block_kernel: ComputeKernel,
 		coverage: Option<(u32, u32)>,
@@ -842,10 +1110,12 @@ impl GPUMipProcessor {
 	) {
 		let slot_index = (self.frame_index % GPU_SLOTS as u64) as usize;
 		let block_pair = (encoding, block_kernel);
+		let prepare_ref = prepare_pass.as_ref().map(|(prep, pass)| (*prep, pass));
 		self.prepare_pyramid(
 			slot_index,
 			request.width,
 			request.height,
+			prepare_ref,
 			Some(&block_pair),
 			coverage_kernels.as_ref(),
 		);
@@ -899,6 +1169,7 @@ impl GPUMipProcessor {
 					record_mip_pipeline(
 						recording,
 						mip_kernel,
+						prepare_ref,
 						Some(&block_pair),
 						coverage_kernels.as_ref(),
 						pyramid,
@@ -926,11 +1197,13 @@ impl GPUMipProcessor {
 	fn submit_levels_sync(
 		&mut self,
 		request: ProcessRequest,
+		prepare_pass: Option<(FramePrepare, PreparePass)>,
 		coverage: Option<(u32, u32)>,
 		coverage_kernels: Option<(ComputeKernel, ComputeKernel)>,
 	) {
 		self.drain_in_flight();
-		self.prepare_pyramid(0, request.width, request.height, None, coverage_kernels.as_ref());
+		let prepare_ref = prepare_pass.as_ref().map(|(prep, pass)| (*prep, pass));
+		self.prepare_pyramid(0, request.width, request.height, prepare_ref, None, coverage_kernels.as_ref());
 		let upload_buffer = self.upload_buffers[request.upload.id]
 			.expect("Upload buffer must exist for a leased slot");
 		let Self {
@@ -946,6 +1219,7 @@ impl GPUMipProcessor {
 			record_mip_pipeline(
 				recording,
 				mip_kernel,
+				prepare_ref,
 				None,
 				coverage_kernels.as_ref(),
 				pyramid,
@@ -972,12 +1246,114 @@ impl GPUMipProcessor {
 	}
 }
 
-/// Records upload, mip downsampling, optional alpha coverage preservation, and optional BC5/BC7 encoding into one
-/// command buffer for the sub-rect `(width, height)` of `pyramid`.
+/// Uploads `upload_buffer` into the `(copy_width, copy_height)` top-left region of `target`.
+fn copy_buffer_to_image(
+	recording: &mut ghi::implementation::CommandBufferRecording<'_>,
+	upload_buffer: ghi::BufferHandle<[u8]>,
+	target: ghi::ImageHandle,
+	target_width: u32,
+	target_height: u32,
+	copy_width: u32,
+	copy_height: u32,
+) {
+	let layout = upload_layout(copy_width, copy_height);
+	let mut copy = layout.copy(upload_buffer.into(), 0, target.into(), 0);
+	if copy_width != target_width || copy_height != target_height {
+		copy = copy.region(ghi::resources::image::Region {
+			offset: [0, 0],
+			size: [copy_width, copy_height],
+		});
+	}
+	recording.copy_buffer_to_images(&[copy]);
+}
+
+/// Records the straight-alpha premultiply or two-pass separable triangle resize into `pyramid.base_image`.
+fn record_prepare_pass(
+	recording: &mut ghi::implementation::CommandBufferRecording<'_>,
+	upload_buffer: ghi::BufferHandle<[u8]>,
+	scratch: &PrepareScratch,
+	prep: FramePrepare,
+	pass: &PreparePass,
+	dst_width: u32,
+	dst_height: u32,
+) {
+	copy_buffer_to_image(
+		recording,
+		upload_buffer,
+		scratch.src_image,
+		scratch.src_width,
+		scratch.src_height,
+		prep.src_width,
+		prep.src_height,
+	);
+	match pass {
+		PreparePass::Premultiply(kernel) => {
+			let set = scratch.premultiply_set.expect("Premultiply descriptor set must exist");
+			let command = recording.bind_compute_pipeline(kernel.pipeline);
+			command.bind_descriptor_sets(&[set]);
+			command.write_push_constant(
+				0,
+				PremultiplyPushConstants {
+					width: dst_width,
+					height: dst_height,
+					flags: prep.flags(),
+				},
+			);
+			command.dispatch(ghi::DispatchExtent::new(
+				Extent::rectangle(dst_width, dst_height),
+				Extent::square(PREPARE_WORKGROUP_SIZE),
+			));
+		}
+		PreparePass::Resize { horiz, vert } => {
+			let resize = scratch
+				.resize
+				.as_ref()
+				.expect("Resize scratch must exist for a resized request");
+			{
+				let command = recording.bind_compute_pipeline(horiz.pipeline);
+				command.bind_descriptor_sets(&[resize.horiz_set]);
+				command.write_push_constant(
+					0,
+					ResizeHPushConstants {
+						src_width: prep.src_width,
+						src_height: prep.src_height,
+						dst_width,
+						flags: prep.flags(),
+					},
+				);
+				command.dispatch(ghi::DispatchExtent::new(
+					Extent::rectangle(dst_width, prep.src_height),
+					Extent::square(PREPARE_WORKGROUP_SIZE),
+				));
+			}
+			{
+				let command = recording.bind_compute_pipeline(vert.pipeline);
+				command.bind_descriptor_sets(&[resize.vert_set]);
+				command.write_push_constant(
+					0,
+					ResizeVPushConstants {
+						dst_width,
+						src_height: prep.src_height,
+						dst_height,
+						_pad: 0,
+					},
+				);
+				command.dispatch(ghi::DispatchExtent::new(
+					Extent::rectangle(dst_width, dst_height),
+					Extent::square(PREPARE_WORKGROUP_SIZE),
+				));
+			}
+		}
+	}
+}
+
+/// Records upload, optional frame preparation (premultiply + resize), mip downsampling, optional alpha coverage
+/// preservation, and optional BC5/BC7 encoding into one command buffer for the sub-rect `(width, height)` of `pyramid`.
 #[allow(clippy::too_many_arguments)]
 fn record_mip_pipeline(
 	recording: &mut ghi::implementation::CommandBufferRecording<'_>,
 	mip_kernel: &ComputeKernel,
+	prepare: Option<(FramePrepare, &PreparePass)>,
 	block_kernel: Option<&(BlockEncoding, ComputeKernel)>,
 	coverage_kernels: Option<&(ComputeKernel, ComputeKernel)>,
 	pyramid: &GPUMipScratch,
@@ -987,15 +1363,15 @@ fn record_mip_pipeline(
 	gamma: Gamma,
 	coverage: Option<(u32, u32)>,
 ) {
-	let layout = upload_layout(width, height);
-	let mut copy = layout.copy(upload_buffer.into(), 0, pyramid.base_image.into(), 0);
-	if width != pyramid.width || height != pyramid.height {
-		copy = copy.region(ghi::resources::image::Region {
-			offset: [0, 0],
-			size: [width, height],
-		});
+	if let Some((prep, pass)) = prepare {
+		let scratch = pyramid
+			.prepare
+			.as_ref()
+			.expect("Prepare scratch must exist for a prepared request");
+		record_prepare_pass(recording, upload_buffer, scratch, prep, pass, width, height);
+	} else {
+		copy_buffer_to_image(recording, upload_buffer, pyramid.base_image, pyramid.width, pyramid.height, width, height);
 	}
-	recording.copy_buffer_to_images(&[copy]);
 
 	let srgb = u32::from(gamma == Gamma::SRGB);
 	let extents: SmallVec<[(u32, u32); 16]> = mip_extents(width, height).collect();
@@ -1161,6 +1537,25 @@ struct GPUMipScratch {
 	levels: Vec<GPUMipScratchLevel>,
 	blocks: Option<BlockScratch>,
 	coverage: Option<CoverageScratch>,
+	prepare: Option<PrepareScratch>,
+}
+
+/// The `PrepareScratch` struct holds the reusable source image and descriptor sets for GPU frame premultiplication and
+/// triangle resizing.
+struct PrepareScratch {
+	src_width: u32,
+	src_height: u32,
+	src_image: ghi::ImageHandle,
+	premultiply_set: Option<ghi::DescriptorSetHandle>,
+	resize: Option<ResizeScratch>,
+}
+
+/// The `ResizeScratch` struct holds the linear `RGBA16F` intermediate image bindings for separable triangle resizing.
+struct ResizeScratch {
+	horiz_width: u32,
+	horiz_height: u32,
+	horiz_set: ghi::DescriptorSetHandle,
+	vert_set: ghi::DescriptorSetHandle,
 }
 
 #[derive(Clone, Copy)]
@@ -1190,6 +1585,50 @@ fn upload_layout(width: u32, height: u32) -> ghi::ImageCopyLayout {
 	)
 }
 
+/// Compiles a 2D image-to-image BESL compute kernel reading `SOURCE_SLOT` and writing `OUTPUT_SLOT`.
+fn compile_image_kernel(
+	context: &mut ghi::implementation::Context,
+	label: &'static str,
+	source: &str,
+	workgroup_size: u32,
+	push_constant_size: usize,
+) -> Result<ComputeKernel, GPUMipError> {
+	let resources = [
+		ghi::ShaderResourceDescriptor::single(
+			SOURCE_SLOT,
+			ghi::ResourceKind::CombinedImageSampler,
+			ghi::AccessPolicies::READ,
+		),
+		ghi::ShaderResourceDescriptor::single(OUTPUT_SLOT, ghi::ResourceKind::StorageImage, ghi::AccessPolicies::WRITE),
+	];
+	create_besl_compute_kernel(
+		context,
+		label,
+		source,
+		Extent::square(workgroup_size),
+		resources,
+		push_constant_size,
+	)
+	.map_err(GPUMipError::from)
+}
+
+/// Allocates and writes a descriptor set binding `source` as a sampled image and `destination` as a storage image.
+fn bind_image_pair(
+	context: &mut ghi::implementation::Context,
+	label: &'static str,
+	layout: &ghi::DescriptorSetLayout,
+	sampler: ghi::SamplerHandle,
+	source: ghi::ImageHandle,
+	destination: ghi::ImageHandle,
+) -> ghi::DescriptorSetHandle {
+	let descriptor_set = context.create_descriptor_set(Some(label), layout);
+	context.write(&[
+		ghi::DescriptorWrite::combined_image_sampler(descriptor_set, SOURCE_SLOT, source, sampler, ghi::Layouts::Read),
+		ghi::DescriptorWrite::image(descriptor_set, OUTPUT_SLOT, destination, ghi::Layouts::General),
+	]);
+	descriptor_set
+}
+
 /// Allocates and binds one reusable GPU pyramid for extents up to `width` by `height`.
 fn create_scratch(
 	context: &mut ghi::implementation::Context,
@@ -1199,9 +1638,12 @@ fn create_scratch(
 	height: u32,
 ) -> GPUMipScratch {
 	let base_image = context.build_image(
-		ghi::resources::image::Builder::new(ghi::Formats::RGBA8UNORM, ghi::Uses::Image | ghi::Uses::TransferDestination)
-			.name("Material mip base")
-			.extent(Extent::rectangle(width, height)),
+		ghi::resources::image::Builder::new(
+			ghi::Formats::RGBA8UNORM,
+			ghi::Uses::Image | ghi::Uses::Storage | ghi::Uses::TransferDestination,
+		)
+		.name("Material mip base")
+		.extent(Extent::rectangle(width, height)),
 	);
 	let mut source = base_image;
 	let levels = mip_extents(width, height)
@@ -1215,11 +1657,7 @@ fn create_scratch(
 				.name("Material mip level")
 				.extent(Extent::rectangle(lw, lh)),
 			);
-			let descriptor_set = context.create_descriptor_set(Some("Material mip level"), layout);
-			context.write(&[
-				ghi::DescriptorWrite::combined_image_sampler(descriptor_set, SOURCE_SLOT, source, sampler, ghi::Layouts::Read),
-				ghi::DescriptorWrite::image(descriptor_set, OUTPUT_SLOT, image, ghi::Layouts::General),
-			]);
+			let descriptor_set = bind_image_pair(context, "Material mip level", layout, sampler, source, image);
 			source = image;
 			GPUMipScratchLevel {
 				image,
@@ -1235,6 +1673,7 @@ fn create_scratch(
 		levels,
 		blocks: None,
 		coverage: None,
+		prepare: None,
 	}
 }
 
@@ -1362,6 +1801,32 @@ struct CoverageScalePushConstants {
 	level_offset: u32,
 	cutoff: u32,
 	base_texels: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PremultiplyPushConstants {
+	width: u32,
+	height: u32,
+	flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ResizeHPushConstants {
+	src_width: u32,
+	src_height: u32,
+	dst_width: u32,
+	flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ResizeVPushConstants {
+	dst_width: u32,
+	src_height: u32,
+	dst_height: u32,
+	_pad: u32,
 }
 
 const GPU_MIP_KERNEL: &str = r#"
@@ -1549,6 +2014,168 @@ mod tests {
 		assert!(
 			max_diff <= 2,
 			"GPU coverage-preserved mips should match CPU reference closely (max channel diff: {max_diff})"
+		);
+	}
+
+	#[crate::r#async::test]
+	async fn gpu_frame_prepare_premultiply_and_resize_match_cpu_reference() {
+		let Ok(generator) = MaterialMipGenerator::try_with_default_gpu() else {
+			return;
+		};
+		let src_extent = Extent::rectangle(64, 48);
+		let dst_extent = Extent::rectangle(16, 12);
+		let straight_rgba = test_image(src_extent.width(), src_extent.height(), true);
+
+		// 1. Same-size premultiply + BC7SRGB on GPU vs CPU `prepare_frame`.
+		let mut lease = generator
+			.acquire_upload(src_extent.width(), src_extent.height())
+			.await
+			.expect("upload lease should be acquired");
+		lease.write_compact(&straight_rgba);
+		let gpu_same = generator
+			.submit_prepared_nonblocking(
+				lease,
+				Some(super::FramePrepare {
+					src_width: src_extent.width(),
+					src_height: src_extent.height(),
+					swizzle_bgra: false,
+					force_opaque: false,
+				}),
+				src_extent.width(),
+				src_extent.height(),
+				Formats::BC7SRGB,
+				Gamma::SRGB,
+				None,
+			)
+			.expect("GPU same-size prepare should submit");
+		generator.flush();
+		let gpu_same = gpu_same.await.unwrap().expect("GPU same-size prepare should finish");
+		let cpu_same = crate::processing::processors::flipbook::prepare_frame(
+			&straight_rgba,
+			src_extent,
+			src_extent,
+			std::alloc::Global,
+		);
+		let base_blocks = (src_extent.width().div_ceil(4) * src_extent.height().div_ceil(4)) as usize;
+		let decoded_same = decode_image(src_extent.width(), src_extent.height(), &gpu_same.as_chunks::<16>().0[..base_blocks]);
+		let mut cpu_same_bc7 = vec![0u8; gpu_same.len()];
+		crate::resources::image::mips::encode_mip_chain_cpu(
+			Formats::BC7SRGB,
+			Gamma::SRGB,
+			src_extent.width(),
+			src_extent.height(),
+			&cpu_same.data,
+			&mut cpu_same_bc7,
+			None,
+		)
+		.expect("CPU BC7 chain should encode");
+		let cpu_decoded_same = decode_image(
+			src_extent.width(),
+			src_extent.height(),
+			&cpu_same_bc7.as_chunks::<16>().0[..base_blocks],
+		);
+		let (gpu_same_psnr, cpu_same_psnr) = (psnr(&cpu_same.data, &decoded_same, 4), psnr(&cpu_same.data, &cpu_decoded_same, 4));
+		assert!(
+			gpu_same_psnr > cpu_same_psnr - 0.5,
+			"GPU premultiplied BC7 base level should match CPU prepare_frame ({gpu_same_psnr:.2} dB vs CPU {cpu_same_psnr:.2} dB)"
+		);
+
+		// 2. Downscale + BGRA swizzle + premultiply + BC7SRGB on GPU vs CPU `prepare_frame`.
+		let mut straight_bgra = straight_rgba.clone();
+		for texel in straight_bgra.as_chunks_mut::<4>().0 {
+			texel.swap(0, 2);
+		}
+		let mut lease = generator
+			.acquire_upload(src_extent.width(), src_extent.height())
+			.await
+			.expect("upload lease should be acquired");
+		lease.write_compact(&straight_bgra);
+		let gpu_resized = generator
+			.submit_prepared_nonblocking(
+				lease,
+				Some(super::FramePrepare {
+					src_width: src_extent.width(),
+					src_height: src_extent.height(),
+					swizzle_bgra: true,
+					force_opaque: false,
+				}),
+				dst_extent.width(),
+				dst_extent.height(),
+				Formats::BC7SRGB,
+				Gamma::SRGB,
+				None,
+			)
+			.expect("GPU resized prepare should submit");
+		generator.flush();
+		let gpu_resized = gpu_resized.await.unwrap().expect("GPU resized prepare should finish");
+		let cpu_resized = crate::processing::processors::flipbook::prepare_frame(
+			&straight_rgba,
+			src_extent,
+			dst_extent,
+			std::alloc::Global,
+		);
+		let dst_blocks = (dst_extent.width().div_ceil(4) * dst_extent.height().div_ceil(4)) as usize;
+		let decoded_resized = decode_image(
+			dst_extent.width(),
+			dst_extent.height(),
+			&gpu_resized.as_chunks::<16>().0[..dst_blocks],
+		);
+		let mut cpu_resized_bc7 = vec![0u8; gpu_resized.len()];
+		crate::resources::image::mips::encode_mip_chain_cpu(
+			Formats::BC7SRGB,
+			Gamma::SRGB,
+			dst_extent.width(),
+			dst_extent.height(),
+			&cpu_resized.data,
+			&mut cpu_resized_bc7,
+			None,
+		)
+		.expect("CPU resized BC7 chain should encode");
+		let cpu_decoded_resized = decode_image(
+			dst_extent.width(),
+			dst_extent.height(),
+			&cpu_resized_bc7.as_chunks::<16>().0[..dst_blocks],
+		);
+		let (gpu_resized_psnr, cpu_resized_psnr) = (
+			psnr(&cpu_resized.data, &decoded_resized, 4),
+			psnr(&cpu_resized.data, &cpu_decoded_resized, 4),
+		);
+		assert!(
+			gpu_resized_psnr > cpu_resized_psnr - 0.5,
+			"GPU BGRA-swizzled resized BC7 base level should match CPU prepare_frame ({gpu_resized_psnr:.2} dB vs CPU {cpu_resized_psnr:.2} dB)"
+		);
+
+		// 3. Exact linear-light premultiply check on a uniform half-transparent red patch (lossless in BC7).
+		let uniform_bgra = [0u8, 0, 255, 128].repeat(16 * 16);
+		let mut lease = generator.acquire_upload(16, 16).await.expect("upload lease should be acquired");
+		lease.write_compact(&uniform_bgra);
+		let gpu_uniform = generator
+			.submit_prepared_nonblocking(
+				lease,
+				Some(super::FramePrepare {
+					src_width: 16,
+					src_height: 16,
+					swizzle_bgra: true,
+					force_opaque: false,
+				}),
+				8,
+				8,
+				Formats::BC7SRGB,
+				Gamma::SRGB,
+				None,
+			)
+			.expect("GPU uniform prepare should submit");
+		generator.flush();
+		let gpu_uniform = gpu_uniform.await.unwrap().expect("GPU uniform prepare should finish");
+		let decoded_uniform = decode_image(8, 8, &gpu_uniform.as_chunks::<16>().0[..4]);
+		let expected_red = (utils::color::linear_to_srgb(128.0 / 255.0) * 255.0).round() as u8;
+		assert!(
+			decoded_uniform[0].abs_diff(expected_red) <= 2
+				&& decoded_uniform[1] <= 1
+				&& decoded_uniform[2] <= 1
+				&& decoded_uniform[3].abs_diff(128) <= 2,
+			"GPU linear premultiply mismatch: got {:?}, expected [{expected_red}, 0, 0, 128]",
+			&decoded_uniform[..4]
 		);
 	}
 }

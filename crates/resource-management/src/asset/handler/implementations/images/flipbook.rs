@@ -88,39 +88,76 @@ impl AssetHandler for FlipbookAssetHandler {
 			return Err(LoadErrors::FailedToProcess);
 		}
 
-		// Each image is read as a source, so editing one rebakes the flipbook.
-		let mut frames = Vec::with_capacity(source.images.len());
+		// Deduplicate repeated frame IDs while preserving playback order, and resolve every unique source concurrently.
+		let mut unique_ids: Vec<&str> = Vec::new();
+		let mut frame_order = Vec::with_capacity(source.images.len());
 		for image in &source.images {
-			let bytes = context.resolve(ResourceId::new(image)).await?;
-			let decoded = image::load_from_memory(&bytes).map_err(|error| {
+			let index = match unique_ids.iter().position(|&existing| existing == image.as_str()) {
+				Some(existing) => existing,
+				None => {
+					unique_ids.push(image.as_str());
+					unique_ids.len() - 1
+				}
+			};
+			frame_order.push(index);
+		}
+		let resolved = utils::r#async::try_join_all(
+			unique_ids.iter().map(|&image| context.resolve(ResourceId::new(image))),
+		)
+		.await?;
+
+		// Inspect headers first so size mismatches and corrupt files report the offending image cleanly before decoding.
+		let mut extent = None;
+		for (&image, bytes) in unique_ids.iter().zip(&resolved) {
+			let frame_extent = image_extent(bytes).map_err(|error| {
 				context.error(format_args!(
 					"Flipbook '{}' image '{image}' could not be decoded: {error}. The most likely cause is a file that isn't a PNG or JPEG image. Re-export the frame as PNG.",
 					id.as_ref()
 				));
 				LoadErrors::FailedToProcess
 			})?;
-			frames.push(decoded.to_rgba8());
+			match extent {
+				None => extent = Some(frame_extent),
+				Some(expected) if frame_extent != expected => {
+					context.error(format_args!(
+						"Flipbook '{}' image '{image}' has a different size than its first image. The most likely cause is a frame exported at another resolution. Export every frame at {}×{} pixels.",
+						id.as_ref(),
+						expected.width(),
+						expected.height()
+					));
+					return Err(LoadErrors::FailedToProcess);
+				}
+				Some(_) => {}
+			}
 		}
+		let extent = extent.expect("Flipbook images list was checked non-empty above");
 
-		let extent = Extent::rectangle(frames[0].width(), frames[0].height());
-		if let Some((image, _)) = source
-			.images
-			.iter()
-			.zip(&frames)
-			.find(|(_, frame)| frame.width() != extent.width() || frame.height() != extent.height())
-		{
-			context.error(format_args!(
-				"Flipbook '{}' image '{image}' has a different size than its first image. The most likely cause is a frame exported at another resolution. Export every frame at {}×{} pixels.",
-				id.as_ref(),
-				extent.width(),
-				extent.height()
-			));
-			return Err(LoadErrors::FailedToProcess);
-		}
-
-		let allocator = context.allocator();
-		let layers = frames.iter().map(|frame| Ok(prepare_frame(frame.as_raw(), extent, extent, allocator)));
-		store_flipbook(&context, id, source.frames_per_second, layers).await
+		let resolved_slices: Vec<&[u8]> = resolved.iter().map(AsRef::as_ref).collect();
+		let image = context
+			.image_processor()
+			.process_flipbook_parallel_in(
+				extent,
+				extent,
+				unique_ids.len(),
+				&frame_order,
+				context.allocator(),
+				|index, dst, stride| {
+					decode_image_rgba8_into(resolved_slices[index], extent, dst, stride)
+						.map_err(|error| (unique_ids[index], error))
+				},
+			)
+			.await
+			.map_err(|error| match error {
+				FlipbookBakeError::Decode((image, reason)) => {
+					context.error(format_args!(
+						"Flipbook '{}' image '{image}' could not be decoded: {reason}. The most likely cause is a file that isn't a PNG or JPEG image. Re-export the frame as PNG.",
+						id.as_ref()
+					));
+					LoadErrors::FailedToProcess
+				}
+				FlipbookBakeError::Process(error) => error,
+			})?;
+		store_processed_flipbook(&context, id, source.frames_per_second, image).await
 	}
 }
 
@@ -157,40 +194,77 @@ impl AssetHandler for VideoFlipbookAssetHandler {
 			.unwrap_or_else(|| (source_fps.round() as u32).max(1));
 		let output_extent = fit_extent(info.extent, settings.max_extent);
 
-		// Frames decode in order, and each output frame shows a source frame at or after the previous one's, so the
-		// reader advances to the next selected frame and the processor pulls one prepared frame at a time.
-		let allocator = context.allocator();
-		let mut decoded = Vec::new();
-		// How many frames the reader has decoded; the last one is in `decoded`.
-		let mut decoded_count = 0;
-		let mut output = 0;
-		let mut failure = None;
-		let layers = std::iter::from_fn(|| {
-			let wanted = source_frame(output, settings.start, settings.end, source_fps, frames_per_second)?;
-			while decoded_count <= wanted {
-				match reader.read_frame(&mut decoded) {
-					Ok(true) => decoded_count += 1,
-					// The range may run past the last frame; the flipbook ends with the last decoded one.
-					Ok(false) => return None,
-					Err(error) => {
-						failure = Some(error);
-						return None;
-					}
-				}
+		let processed = if let Some(track) = reader.png_track() {
+			// PNG tracks are random-access: select and deduplicate kept source frames up front, then decode and
+			// GPU-process every unique frame in parallel across cores and the async GPU ring.
+			let (unique_frames, frame_order) =
+				plan_video_frames(track.frame_count(), settings.start, settings.end, source_fps, frames_per_second);
+			if frame_order.is_empty() {
+				context.error(format_args!(
+					"Video '{}' kept no frames. The most likely cause is a `start` at or past the last frame, or an `end` at or before `start`. Set a range that includes at least one frame.",
+					id.as_ref()
+				));
+				return Err(LoadErrors::FailedToProcess);
 			}
-			output += 1;
-			Some(Ok(prepare_frame(&decoded, info.extent, output_extent, allocator)))
-		});
-		let stored = store_flipbook(&context, id, frames_per_second, layers).await;
-		if let Some(error) = failure {
-			return Err(report(error));
-		}
-		stored.inspect_err(|_| {
-			context.error(format_args!(
-				"Video '{}' kept no frames. The most likely cause is a `start` at or past the last frame, or an `end` at or before `start`. Set a range that includes at least one frame.",
-				id.as_ref()
-			));
-		})
+			context
+				.image_processor()
+				.process_flipbook_parallel_in(
+					info.extent,
+					output_extent,
+					unique_frames.len(),
+					&frame_order,
+					context.allocator(),
+					|index, dst, stride| {
+						track.decode_frame_into(unique_frames[index], dst, stride)?;
+						Ok(FramePixels::Rgba8)
+					},
+				)
+				.await
+		} else {
+			// Platform decoders yield frames in decoding order; skip discarded frames without locking pixels and
+			// overlap decoding each kept frame with GPU processing of previous frames.
+			let mut decoded_count = 0_u32;
+			let mut output = 0_u32;
+			let mut last_emitted: Option<u32> = None;
+			context
+				.image_processor()
+				.process_flipbook_sequential_in(info.extent, output_extent, context.allocator(), |dst, stride| {
+					let Some(wanted) = source_frame(output, settings.start, settings.end, source_fps, frames_per_second) else {
+						return Ok(SequentialFlipbookFrame::End);
+					};
+					if last_emitted == Some(wanted) {
+						output += 1;
+						return Ok(SequentialFlipbookFrame::RepeatLast);
+					}
+					while decoded_count < wanted {
+						if !reader.skip_frame()? {
+							return Ok(SequentialFlipbookFrame::End);
+						}
+						decoded_count += 1;
+					}
+					let Some(pixels) = reader.read_frame_into(dst, stride)? else {
+						return Ok(SequentialFlipbookFrame::End);
+					};
+					decoded_count += 1;
+					last_emitted = Some(wanted);
+					output += 1;
+					Ok(SequentialFlipbookFrame::Decoded(pixels))
+				})
+				.await
+		};
+
+		let image = match processed {
+			Ok(image) => image,
+			Err(FlipbookBakeError::Decode(error)) => return Err(report(error)),
+			Err(FlipbookBakeError::Process(error)) => {
+				context.error(format_args!(
+					"Video '{}' kept no frames. The most likely cause is a `start` at or past the last frame, or an `end` at or before `start`. Set a range that includes at least one frame.",
+					id.as_ref()
+				));
+				return Err(error);
+			}
+		};
+		store_processed_flipbook(&context, id, frames_per_second, image).await
 	}
 }
 
@@ -247,17 +321,15 @@ pub(super) async fn bake_spritesheet<'a>(
 		LoadErrors::FailedToProcess
 	})?;
 
-	let atlas = image::load_from_memory(source)
-		.map_err(|error| {
-			context.error(format_args!(
-				"Spritesheet '{}' could not be decoded: {error}. The most likely cause is malformed data or a file extension that doesn't match its contents. Re-export the sheet as PNG.",
-				id.as_ref()
-			));
-			LoadErrors::FailedToProcess
-		})?
-		.to_rgba8();
+	let (atlas, atlas_extent, is_opaque) = decode_atlas_rgba8(source).map_err(|error| {
+		context.error(format_args!(
+			"Spritesheet '{}' could not be decoded: {error}. The most likely cause is malformed data or a file extension that doesn't match its contents. Re-export the sheet as PNG.",
+			id.as_ref()
+		));
+		LoadErrors::FailedToProcess
+	})?;
 
-	let (width, height) = atlas.dimensions();
+	let (width, height) = (atlas_extent.width(), atlas_extent.height());
 	if width % settings.columns != 0 || height % settings.rows != 0 {
 		context.error(format_args!(
 			"Spritesheet '{}' is {width}×{height} pixels, which {} columns and {} rows don't divide evenly. The most likely cause is a `columns` or `rows` that doesn't match the sheet's layout. Set them to the number of cells across and down. See {}.",
@@ -269,50 +341,203 @@ pub(super) async fn bake_spritesheet<'a>(
 		return Err(LoadErrors::FailedToProcess);
 	}
 	let cell_extent = Extent::rectangle(width / settings.columns, height / settings.rows);
+	let frame_count = settings.frames() as usize;
+	let frame_order: Vec<usize> = (0..frame_count).collect();
+	let frame_pixels = if is_opaque { FramePixels::OpaqueRgba8 } else { FramePixels::Rgba8 };
 
-	// One cell buffer is reused for every frame; `prepare_frame` copies it into the frame's own storage.
-	let allocator = context.allocator();
-	let mut cell = Vec::with_capacity(cell_extent.width() as usize * cell_extent.height() as usize * 4);
-	let layers = (0..settings.frames()).map(|frame| {
-		copy_cell(atlas.as_raw(), width, cell_extent, frame % settings.columns, frame / settings.columns, &mut cell);
-		Ok(prepare_frame(&cell, cell_extent, cell_extent, allocator))
-	});
-	store_flipbook(context, id, settings.frames_per_second, layers).await
+	let image = context
+		.image_processor()
+		.process_flipbook_parallel_in(
+			cell_extent,
+			cell_extent,
+			frame_count,
+			&frame_order,
+			context.allocator(),
+			|frame, dst, stride| {
+				copy_cell_into(
+					&atlas,
+					width,
+					cell_extent,
+					frame as u32 % settings.columns,
+					frame as u32 / settings.columns,
+					dst,
+					stride,
+				);
+				Ok::<_, std::convert::Infallible>(frame_pixels)
+			},
+		)
+		.await
+		.map_err(|error| match error {
+			FlipbookBakeError::Decode(never) => match never {},
+			FlipbookBakeError::Process(error) => error,
+		})?;
+	store_processed_flipbook(context, id, settings.frames_per_second, image).await
 }
 
 /// Copies the RGBA8 cell at `column` and `row` of a grid of `cell_extent` cells from `atlas`, which is `atlas_width`
-/// texels wide, into `cell`, replacing what it held.
-fn copy_cell(atlas: &[u8], atlas_width: u32, cell_extent: Extent, column: u32, row: u32, cell: &mut Vec<u8>) {
-	let (width, height) = (cell_extent.width() as usize * 4, cell_extent.height() as usize);
-	cell.clear();
-	for line in atlas.chunks_exact(atlas_width as usize * 4).skip(row as usize * height).take(height) {
-		cell.extend_from_slice(&line[column as usize * width..][..width]);
+/// texels wide, directly into `dst` (row stride `dst_stride` bytes).
+fn copy_cell_into(
+	atlas: &[u8],
+	atlas_width: u32,
+	cell_extent: Extent,
+	column: u32,
+	row: u32,
+	dst: &mut [u8],
+	dst_stride: usize,
+) {
+	let cell_row_bytes = cell_extent.width() as usize * 4;
+	let cell_height = cell_extent.height() as usize;
+	let atlas_stride = atlas_width as usize * 4;
+	let x_offset = column as usize * cell_row_bytes;
+	let y_start = row as usize * cell_height;
+	for y in 0..cell_height {
+		let src_start = (y_start + y) * atlas_stride + x_offset;
+		let dst_start = y * dst_stride;
+		dst[dst_start..dst_start + cell_row_bytes].copy_from_slice(&atlas[src_start..src_start + cell_row_bytes]);
 	}
 }
 
-/// Stores the prepared `layers` as the flipbook's frame image `<id>#frames`, then the flipbook `id` that plays it.
-async fn store_flipbook<'a>(
+/// Selects and deduplicates the source frame indices a random-access video track keeps for playback.
+fn plan_video_frames(
+	frame_count: usize,
+	start: u32,
+	end: Option<u32>,
+	source_fps: f64,
+	target_fps: u32,
+) -> (Vec<usize>, Vec<usize>) {
+	let mut unique = Vec::new();
+	let mut order = Vec::new();
+	for output in 0.. {
+		let Some(wanted) = source_frame(output, start, end, source_fps, target_fps) else {
+			break;
+		};
+		let wanted = wanted as usize;
+		if wanted >= frame_count {
+			break;
+		}
+		if unique.last() == Some(&wanted) {
+			order.push(unique.len() - 1);
+		} else {
+			order.push(unique.len());
+			unique.push(wanted);
+		}
+	}
+	(unique, order)
+}
+
+/// Builds a fast RGBA8 JPEG decoder for `bytes`.
+fn jpeg_rgba8_decoder(bytes: &[u8]) -> zune_jpeg::JpegDecoder<zune_jpeg::zune_core::bytestream::ZCursor<&[u8]>> {
+	let options = zune_jpeg::zune_core::options::DecoderOptions::new_fast()
+		.jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGBA);
+	zune_jpeg::JpegDecoder::new_with_options(zune_jpeg::zune_core::bytestream::ZCursor::new(bytes), options)
+}
+
+/// Reads a PNG's extent and whether its output color type is guaranteed opaque without decoding scanlines.
+fn png_header(bytes: &[u8]) -> Result<(Extent, bool), String> {
+	let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+	decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+	let reader = decoder.read_info().map_err(|error| error.to_string())?;
+	let extent = Extent::rectangle(reader.info().width, reader.info().height);
+	let (color_type, _) = reader.output_color_type();
+	let is_opaque = matches!(color_type, png::ColorType::Rgb | png::ColorType::Grayscale);
+	Ok((extent, is_opaque))
+}
+
+/// Reads an image's dimensions from its header without decoding its pixels.
+fn image_extent(bytes: &[u8]) -> Result<Extent, String> {
+	if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+		return png_header(bytes).map(|(extent, _)| extent);
+	}
+	if bytes.starts_with(&[0xff, 0xd8]) {
+		let mut decoder = jpeg_rgba8_decoder(bytes);
+		decoder.decode_headers().map_err(|error| error.to_string())?;
+		let (width, height) = decoder
+			.dimensions()
+			.ok_or_else(|| "JPEG header did not report dimensions".to_string())?;
+		return Ok(Extent::rectangle(width as u32, height as u32));
+	}
+	let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+		.with_guessed_format()
+		.map_err(|error| error.to_string())?
+		.into_dimensions()
+		.map_err(|error| error.to_string())?;
+	Ok(Extent::rectangle(width, height))
+}
+
+/// Decodes a PNG, JPEG, or fallback image directly into `dst` (row stride `dst_stride`) as straight-alpha RGBA8.
+fn decode_image_rgba8_into(bytes: &[u8], expected_extent: Extent, dst: &mut [u8], dst_stride: usize) -> Result<FramePixels, String> {
+	if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+		decode_png_rgba8_into(bytes, Some(expected_extent), dst, dst_stride)?;
+		return Ok(FramePixels::Rgba8);
+	}
+	let row_bytes = expected_extent.width() as usize * 4;
+	let height = expected_extent.height() as usize;
+	if bytes.starts_with(&[0xff, 0xd8]) {
+		let mut decoder = jpeg_rgba8_decoder(bytes);
+		decoder.decode_headers().map_err(|error| error.to_string())?;
+		let (width, h) = decoder
+			.dimensions()
+			.ok_or_else(|| "JPEG header did not report dimensions".to_string())?;
+		if Extent::rectangle(width as u32, h as u32) != expected_extent {
+			return Err(format!("it's {width}×{h}"));
+		}
+		if dst_stride == row_bytes {
+			decoder
+				.decode_into(&mut dst[..height * row_bytes])
+				.map_err(|error| error.to_string())?;
+		} else {
+			let pixels = decoder.decode().map_err(|error| error.to_string())?;
+			for y in 0..height {
+				dst[y * dst_stride..y * dst_stride + row_bytes]
+					.copy_from_slice(&pixels[y * row_bytes..(y + 1) * row_bytes]);
+			}
+		}
+		return Ok(FramePixels::OpaqueRgba8);
+	}
+	let decoded = image::load_from_memory(bytes)
+		.map_err(|error| error.to_string())?
+		.to_rgba8();
+	if Extent::rectangle(decoded.width(), decoded.height()) != expected_extent {
+		return Err(format!("it's {}×{}", decoded.width(), decoded.height()));
+	}
+	let raw = decoded.as_raw();
+	for y in 0..height {
+		dst[y * dst_stride..y * dst_stride + row_bytes].copy_from_slice(&raw[y * row_bytes..(y + 1) * row_bytes]);
+	}
+	Ok(FramePixels::Rgba8)
+}
+
+/// Decodes a spritesheet atlas into tightly packed RGBA8 pixels and reports whether every pixel is guaranteed opaque.
+fn decode_atlas_rgba8(bytes: &[u8]) -> Result<(Vec<u8>, Extent, bool), String> {
+	if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+		let (extent, is_opaque) = png_header(bytes)?;
+		let row_bytes = extent.width() as usize * 4;
+		let mut rgba = vec![0u8; row_bytes * extent.height() as usize];
+		decode_png_rgba8_into(bytes, Some(extent), &mut rgba, row_bytes)?;
+		return Ok((rgba, extent, is_opaque));
+	}
+	if bytes.starts_with(&[0xff, 0xd8]) {
+		let mut decoder = jpeg_rgba8_decoder(bytes);
+		let pixels = decoder.decode().map_err(|error| error.to_string())?;
+		let (width, height) = decoder
+			.dimensions()
+			.ok_or_else(|| "JPEG header did not report dimensions".to_string())?;
+		return Ok((pixels, Extent::rectangle(width as u32, height as u32), true));
+	}
+	let decoded = image::load_from_memory(bytes)
+		.map_err(|error| error.to_string())?
+		.to_rgba8();
+	let extent = Extent::rectangle(decoded.width(), decoded.height());
+	Ok((decoded.into_raw(), extent, false))
+}
+
+/// Stores a baked flipbook frame image `<id>#frames`, then the flipbook `id` that plays it.
+async fn store_processed_flipbook<'a>(
 	context: &BakeContext<'a>,
 	id: ResourceId<'_>,
 	frames_per_second: u32,
-	layers: impl Iterator<Item = Result<OwnedImageSource<&'a dyn std::alloc::Allocator>, LoadErrors>>,
+	image: ProcessedImage<&'a dyn std::alloc::Allocator>,
 ) -> Result<(), LoadErrors> {
-	let image = context
-		.image_processor()
-		// Every frame is color with alpha, stored as BC7SRGB with a full mip chain.
-		.process_layers_in(
-			Semantic::Albedo,
-			Gamma::SRGB,
-			ImageProcessorSettings {
-				mips: true,
-				compression: true,
-				coverage: None,
-				cpu_readable: false,
-			},
-			layers,
-			context.allocator(),
-		)
-		.await?;
 	let image_id = format!("{}#frames", id.as_ref());
 	let (asset, payload) = image.into_asset(ResourceId::new(&image_id));
 	let image = context.store(asset, &payload).await?.into();
@@ -331,19 +556,17 @@ use super::super::{
 use crate::{
 	ProcessedAsset,
 	processing::processors::{
-		OwnedImageSource,
-		flipbook::{fit_extent, prepare_frame, source_frame},
-		image::{ImageProcessorSettings, Semantic},
-		video::{VideoError, VideoReader},
+		flipbook::{fit_extent, source_frame},
+		image::{FlipbookBakeError, FramePixels, ProcessedImage, SequentialFlipbookFrame},
+		video::{VideoError, VideoReader, decode_png_rgba8_into},
 	},
 	resources::image::flipbook::FlipbookModel,
-	types::Gamma,
 };
 
 #[cfg(test)]
 mod tests {
 	use super::{
-		Extent, FlipbookAssetHandler, SpritesheetSettings, VideoFlipbookAssetHandler, VideoSettings, copy_cell,
+		Extent, FlipbookAssetHandler, SpritesheetSettings, VideoFlipbookAssetHandler, VideoSettings, copy_cell_into,
 		spritesheet_settings, video_settings,
 	};
 	use crate::{
@@ -473,11 +696,12 @@ mod tests {
 	fn cells_are_copied_row_by_row_from_their_grid_position() {
 		// A 4 × 2 atlas of 2 × 1 cells whose texels hold their own index in red.
 		let atlas: Vec<u8> = (0..8u8).flat_map(|texel| [texel, 0, 0, 255]).collect();
-		let mut cell = Vec::new();
-		copy_cell(&atlas, 4, Extent::rectangle(2, 1), 1, 1, &mut cell);
+		let mut cell = vec![0u8; 2 * 1 * 4];
+		copy_cell_into(&atlas, 4, Extent::rectangle(2, 1), 1, 1, &mut cell, 2 * 4);
 		assert_eq!(cell, [6, 0, 0, 255, 7, 0, 0, 255]);
 		// A cell two rows tall takes the same columns from each row.
-		copy_cell(&atlas, 4, Extent::rectangle(2, 2), 1, 0, &mut cell);
+		let mut cell = vec![0u8; 2 * 2 * 4];
+		copy_cell_into(&atlas, 4, Extent::rectangle(2, 2), 1, 0, &mut cell, 2 * 4);
 		assert_eq!(cell, [2, 0, 0, 255, 3, 0, 0, 255, 6, 0, 0, 255, 7, 0, 0, 255]);
 	}
 

@@ -2,11 +2,13 @@
 //!
 //! These functions know nothing about where frames come from (a video decoder or a list of images) or how the frame
 //! image is stored. A flipbook handler selects frames with [`source_frame`], prepares each kept frame with
-//! [`prepare_frame`], and stores them all through [`crate::processing::processors::ImageProcessor::process_layers_in`].
+//! [`prepare_frame`] (or on the GPU through [`crate::processing::processors::ImageProcessor`]), and stores them all
+//! through [`crate::processing::processors::ImageProcessor`].
 
-use utils::{Extent, color};
+use utils::Extent;
 
 use super::{OwnedImageSource, SourceChannels, SourceEncoding};
+use crate::resources::image::mips::{LINEAR_TO_SRGB8_THRESHOLDS, SRGB8_TO_LINEAR, encode_srgb8};
 
 /// Returns the extent a frame of `extent` is stored at so neither side exceeds `max_extent`.
 ///
@@ -45,33 +47,45 @@ pub fn source_frame(output: u32, start: u32, end: Option<u32>, source_fps: f64, 
 /// happen in linear light, so edges against transparency neither darken nor fringe, and the sampler's sRGB decode
 /// returns linear color already multiplied by alpha.
 pub fn prepare_frame<A: std::alloc::Allocator>(rgba8: &[u8], extent: Extent, output: Extent, allocator: A) -> OwnedImageSource<A> {
-	// Decoding once through a table avoids a `powf` per channel of every texel.
-	let decode: [f32; 256] = std::array::from_fn(|value| color::srgb_to_linear(value as f32 / 255.0));
-	let premultiply = |&[red, green, blue, alpha]: &[u8; 4]| {
-		let alpha = f32::from(alpha) / 255.0;
-		[
-			decode[usize::from(red)] * alpha,
-			decode[usize::from(green)] * alpha,
-			decode[usize::from(blue)] * alpha,
-			alpha,
-		]
-	};
-	let encode = |[red, green, blue, alpha]: [f32; 4]| {
-		let channel = |value: f32| (color::linear_to_srgb(value.clamp(0.0, 1.0)) * 255.0).round() as u8;
-		[channel(red), channel(green), channel(blue), (alpha.clamp(0.0, 1.0) * 255.0).round() as u8]
-	};
+	prepare_frame_from(rgba8, extent.width() as usize * 4, extent, output, false, false, allocator)
+}
 
-	let texels = rgba8.as_chunks::<4>().0;
-	let mut data = Vec::with_capacity_in(output.width() as usize * output.height() as usize * 4, allocator);
-	if output.width() == extent.width() && output.height() == extent.height() {
-		// Without scaling, each texel is premultiplied and written straight into the stored frame.
-		data.extend(texels.iter().flat_map(|texel| encode(premultiply(texel))));
+/// Prepares one decoded frame with arbitrary row stride and optional BGRA swizzle or opaque alpha override.
+///
+/// Used by CPU flipbook baking so video decoders (BGRA8/BGRX8) and strided buffers avoid an extra intermediate copy.
+pub(crate) fn prepare_frame_from<A: std::alloc::Allocator>(
+	src: &[u8],
+	src_stride: usize,
+	extent: Extent,
+	output: Extent,
+	swizzle_bgra: bool,
+	force_opaque: bool,
+	allocator: A,
+) -> OwnedImageSource<A> {
+	let (src_w, src_h) = (extent.width() as usize, extent.height() as usize);
+	let (dst_w, dst_h) = (output.width() as usize, output.height() as usize);
+	assert!(
+		src_stride >= src_w * 4 && src.len() >= src_h.saturating_sub(1) * src_stride + src_w * 4,
+		"Frame texel count matches its extent. The most likely cause is a decoder that returned a short frame."
+	);
+
+	let mut data = Vec::with_capacity_in(dst_w * dst_h * 4, allocator);
+	data.resize(dst_w * dst_h * 4, 0);
+
+	if dst_w == src_w && dst_h == src_h {
+		premultiply_same_size(src, src_stride, src_w, src_h, swizzle_bgra, force_opaque, &mut data);
 	} else {
-		let linear: Vec<f32> = texels.iter().flat_map(premultiply).collect();
-		let surface = image::ImageBuffer::<image::Rgba<f32>, _>::from_raw(extent.width(), extent.height(), linear)
-			.expect("Frame texel count matches its extent. The most likely cause is a decoder that returned a short frame.");
-		let scaled = image::imageops::resize(&surface, output.width(), output.height(), image::imageops::FilterType::Triangle);
-		data.extend(scaled.as_chunks::<4>().0.iter().flat_map(|&texel| encode(texel)));
+		premultiply_and_resize(
+			src,
+			src_stride,
+			src_w,
+			src_h,
+			dst_w,
+			dst_h,
+			swizzle_bgra,
+			force_opaque,
+			&mut data,
+		);
 	}
 
 	OwnedImageSource {
@@ -82,9 +96,181 @@ pub fn prepare_frame<A: std::alloc::Allocator>(rgba8: &[u8], extent: Extent, out
 	}
 }
 
+/// Premultiplies straight-alpha sRGB texels in linear light when source and destination extents match.
+fn premultiply_same_size(
+	src: &[u8],
+	src_stride: usize,
+	width: usize,
+	height: usize,
+	swizzle_bgra: bool,
+	force_opaque: bool,
+	dst: &mut [u8],
+) {
+	let dst_stride = width * 4;
+	for y in 0..height {
+		let src_row = &src[y * src_stride..y * src_stride + dst_stride];
+		let dst_row = &mut dst[y * dst_stride..y * dst_stride + dst_stride];
+		if force_opaque && !swizzle_bgra {
+			dst_row.copy_from_slice(src_row);
+			for texel in dst_row.as_chunks_mut::<4>().0 {
+				texel[3] = 255;
+			}
+			continue;
+		}
+		for (in_texel, out_texel) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0) {
+			let [r, g, b, a] = if swizzle_bgra {
+				[in_texel[2], in_texel[1], in_texel[0], if force_opaque { 255 } else { in_texel[3] }]
+			} else {
+				[in_texel[0], in_texel[1], in_texel[2], if force_opaque { 255 } else { in_texel[3] }]
+			};
+			*out_texel = match a {
+				0 => [0, 0, 0, 0],
+				255 => [r, g, b, 255],
+				alpha => {
+					let scale = f32::from(alpha) * (1.0 / 255.0);
+					[
+						encode_srgb8(SRGB8_TO_LINEAR[usize::from(r)] * scale, &LINEAR_TO_SRGB8_THRESHOLDS),
+						encode_srgb8(SRGB8_TO_LINEAR[usize::from(g)] * scale, &LINEAR_TO_SRGB8_THRESHOLDS),
+						encode_srgb8(SRGB8_TO_LINEAR[usize::from(b)] * scale, &LINEAR_TO_SRGB8_THRESHOLDS),
+						alpha,
+					]
+				}
+			};
+		}
+	}
+}
+
+/// Precomputed 1D triangle-filter tap weights for resampling `src_len` texels into `dst_len` texels.
+struct TriangleTaps {
+	/// For each destination index: `(first_src_index, tap_count, offset_into_weights)`.
+	spans: Vec<(usize, usize, usize)>,
+	/// Normalized weights for every span laid back to back.
+	weights: Vec<f32>,
+}
+
+impl TriangleTaps {
+	fn build(src_len: usize, dst_len: usize) -> Self {
+		let ratio = src_len as f32 / dst_len as f32;
+		let scale = ratio.max(1.0);
+		let max_taps = (2.0 * scale).ceil() as usize + 2;
+		let mut spans = Vec::with_capacity(dst_len);
+		let mut weights = Vec::with_capacity(dst_len * max_taps);
+
+		for out in 0..dst_len {
+			let center = (out as f32 + 0.5) * ratio;
+			let left = (center - scale).floor().max(0.0) as usize;
+			let right = ((center + scale).ceil() as usize).min(src_len);
+			let offset = weights.len();
+			let mut sum = 0.0_f32;
+			for i in left..right {
+				let dist = ((i as f32 + 0.5) - center).abs() / scale;
+				let weight = (1.0 - dist).max(0.0);
+				weights.push(weight);
+				sum += weight;
+			}
+			let inv_sum = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+			for weight in &mut weights[offset..] {
+				*weight *= inv_sum;
+			}
+			// Trim zero-weight taps at both ends to skip useless work in the inner loop.
+			let mut start = left;
+			let mut trim_head = 0;
+			let mut count = right - left;
+			while count > 0 && weights[offset + trim_head] == 0.0 {
+				trim_head += 1;
+				start += 1;
+				count -= 1;
+			}
+			while count > 0 && weights[offset + trim_head + count - 1] == 0.0 {
+				count -= 1;
+			}
+			spans.push((start, count, offset + trim_head));
+		}
+
+		Self { spans, weights }
+	}
+}
+
+/// Premultiplies and scales a frame in linear light using a separable triangle (tent) filter.
+#[allow(clippy::too_many_arguments)]
+fn premultiply_and_resize(
+	src: &[u8],
+	src_stride: usize,
+	src_w: usize,
+	src_h: usize,
+	dst_w: usize,
+	dst_h: usize,
+	swizzle_bgra: bool,
+	force_opaque: bool,
+	dst: &mut [u8],
+) {
+	let h_taps = TriangleTaps::build(src_w, dst_w);
+	let v_taps = TriangleTaps::build(src_h, dst_h);
+
+	// Horizontal pass writes linear premultiplied RGBA into a `dst_w × src_h` strip (much smaller than `src_w × src_h`).
+	let mut horiz = vec![[0.0_f32; 4]; dst_w * src_h];
+	for y in 0..src_h {
+		let src_row = src[y * src_stride..y * src_stride + src_w * 4].as_chunks::<4>().0;
+		let horiz_row = &mut horiz[y * dst_w..(y + 1) * dst_w];
+		for (x, &(start, count, w_offset)) in h_taps.spans.iter().enumerate() {
+			let weights = &h_taps.weights[w_offset..w_offset + count];
+			let mut acc = [0.0_f32; 4];
+			for (&texel, &weight) in src_row[start..start + count].iter().zip(weights) {
+				let alpha_u8 = if force_opaque { 255 } else { texel[3] };
+				if alpha_u8 == 0 {
+					continue;
+				}
+				let (r, g, b) = if swizzle_bgra {
+					(texel[2], texel[1], texel[0])
+				} else {
+					(texel[0], texel[1], texel[2])
+				};
+				let a = f32::from(alpha_u8) * (1.0 / 255.0);
+				let aw = a * weight;
+				acc[0] += SRGB8_TO_LINEAR[usize::from(r)] * aw;
+				acc[1] += SRGB8_TO_LINEAR[usize::from(g)] * aw;
+				acc[2] += SRGB8_TO_LINEAR[usize::from(b)] * aw;
+				acc[3] += aw;
+			}
+			horiz_row[x] = acc;
+		}
+	}
+
+	// Vertical pass accumulates rows in contiguous row order for cache locality, then encodes sRGB once per output row.
+	let mut accum_row = vec![[0.0_f32; 4]; dst_w];
+	for (y, &(start, count, w_offset)) in v_taps.spans.iter().enumerate() {
+		accum_row.fill([0.0; 4]);
+		let weights = &v_taps.weights[w_offset..w_offset + count];
+		for (tap, &weight) in weights.iter().enumerate() {
+			let src_row = &horiz[(start + tap) * dst_w..(start + tap + 1) * dst_w];
+			for (acc, sample) in accum_row.iter_mut().zip(src_row) {
+				acc[0] += sample[0] * weight;
+				acc[1] += sample[1] * weight;
+				acc[2] += sample[2] * weight;
+				acc[3] += sample[3] * weight;
+			}
+		}
+		let dst_row = dst[y * dst_w * 4..(y + 1) * dst_w * 4].as_chunks_mut::<4>().0;
+		for (out, acc) in dst_row.iter_mut().zip(&accum_row) {
+			if acc[3] <= 0.0 {
+				*out = [0, 0, 0, 0];
+			} else {
+				*out = [
+					encode_srgb8(acc[0].clamp(0.0, 1.0), &LINEAR_TO_SRGB8_THRESHOLDS),
+					encode_srgb8(acc[1].clamp(0.0, 1.0), &LINEAR_TO_SRGB8_THRESHOLDS),
+					encode_srgb8(acc[2].clamp(0.0, 1.0), &LINEAR_TO_SRGB8_THRESHOLDS),
+					(acc[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+				];
+			}
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use std::alloc::Global;
+
+	use utils::color;
 
 	use super::*;
 

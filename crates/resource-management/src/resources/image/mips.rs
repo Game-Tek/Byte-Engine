@@ -16,6 +16,8 @@ pub(crate) mod coverage;
 mod encoding;
 #[cfg(feature = "gpu-mips")]
 pub mod gpu;
+#[cfg(feature = "gpu-mips")]
+pub(crate) mod prepare;
 
 pub(crate) use encoding::encode_level_in;
 
@@ -92,31 +94,7 @@ impl MipGenerator {
 			}
 		}
 
-		// The CPU path filters and encodes on the calling thread.
-		let expected = encoded_mip_chain_size(output_format, Extent::rectangle(width, height))
-			.ok_or(MipGenerationError::UnsupportedFormat(output_format))?;
-		if output.len() != expected {
-			return Err(MipGenerationError::BufferSizeMismatch {
-				expected,
-				got: output.len(),
-			});
-		}
-
-		let filtering_format = filtering_format(output_format);
-		let (bytes_per_pixel, mut lower_levels) = generate_lower_levels(filtering_format, gamma, width, height, base_level)?;
-		if let Some(coverage) = coverage {
-			keep_coverage(filtering_format, width, height, base_level, &mut lower_levels, coverage)?;
-		}
-		encode_levels(
-			output_format,
-			width,
-			height,
-			bytes_per_pixel,
-			base_level,
-			&lower_levels,
-			output,
-		);
-		Ok(())
+		encode_mip_chain_cpu(output_format, gamma, width, height, base_level, output, coverage)
 	}
 
 	/// Filters the base level at the start of `chain` down to one texel, writing each level into `chain` right after
@@ -182,6 +160,42 @@ impl MipGenerator {
 		}
 		Ok(())
 	}
+}
+
+/// Filters `base_level` down to 1×1 and encodes every mip level into `output` on the calling thread.
+pub(crate) fn encode_mip_chain_cpu(
+	output_format: Formats,
+	gamma: Gamma,
+	width: u32,
+	height: u32,
+	base_level: &[u8],
+	output: &mut [u8],
+	coverage: Option<Coverage>,
+) -> Result<(), MipGenerationError> {
+	let expected = encoded_mip_chain_size(output_format, Extent::rectangle(width, height))
+		.ok_or(MipGenerationError::UnsupportedFormat(output_format))?;
+	if output.len() != expected {
+		return Err(MipGenerationError::BufferSizeMismatch {
+			expected,
+			got: output.len(),
+		});
+	}
+
+	let filtering_format = filtering_format(output_format);
+	let (bytes_per_pixel, mut lower_levels) = generate_lower_levels(filtering_format, gamma, width, height, base_level)?;
+	if let Some(coverage) = coverage {
+		keep_coverage(filtering_format, width, height, base_level, &mut lower_levels, coverage)?;
+	}
+	encode_levels(
+		output_format,
+		width,
+		height,
+		bytes_per_pixel,
+		base_level,
+		&lower_levels,
+		output,
+	);
+	Ok(())
 }
 
 /// Returns whether `format` stores the texels it is filtered in unchanged, so its mip chain can be filtered in the
@@ -570,7 +584,7 @@ fn downsample_rgba8_srgb(source_width: u32, source_height: u32, source: &[u8], d
 /// `srgb8_tables_decode_and_encode_like_the_transfer_function` test checks each against [`srgb_to_linear`] to within
 /// one ulp, the most the platforms' `powf` disagree by.
 #[rustfmt::skip]
-const SRGB8_TO_LINEAR: [f32; 256] = [
+pub(crate) const SRGB8_TO_LINEAR: [f32; 256] = [
 	0.0, 0.000303527, 0.000607054, 0.000910581, 0.001214108, 0.001517635, 0.001821162, 0.0021246888,
 	0.002428216, 0.002731743, 0.00303527, 0.0033465356, 0.003676507, 0.004024717, 0.004391442, 0.0047769533,
 	0.005181517, 0.0056053917, 0.0060488326, 0.006512091, 0.00699541, 0.0074990317, 0.008023192, 0.008568125,
@@ -612,7 +626,7 @@ const SRGB8_TO_LINEAR: [f32; 256] = [
 /// against the reference encoder itself. The `srgb8_tables_decode_and_encode_like_the_transfer_function` test checks
 /// that the search returns what the reference would, except within one ulp of a threshold.
 #[rustfmt::skip]
-const LINEAR_TO_SRGB8_THRESHOLDS: [f32; 256] = [
+pub(crate) const LINEAR_TO_SRGB8_THRESHOLDS: [f32; 256] = [
 	0.0001517635, 0.0004552905, 0.0007588175, 0.0010623444, 0.0013658715, 0.0016693984, 0.0019729254, 0.0022764525,
 	0.0025799794, 0.0028835065, 0.003188301, 0.0035092593, 0.0038483152, 0.0042057484, 0.004581833, 0.004976838,
 	0.0053910245, 0.0058246506, 0.006277969, 0.006751227, 0.007244668, 0.00775853, 0.008293048, 0.008848452,
@@ -651,7 +665,7 @@ const LINEAR_TO_SRGB8_THRESHOLDS: [f32; 256] = [
 ///
 /// The code is the number of thresholds at or below `value`, found with eight branch-free halving steps.
 #[inline(always)]
-fn encode_srgb8(value: f32, thresholds: &[f32; 256]) -> u8 {
+pub(crate) fn encode_srgb8(value: f32, thresholds: &[f32; 256]) -> u8 {
 	let mut code = 0;
 	for step in [128, 64, 32, 16, 8, 4, 2, 1] {
 		code += step * usize::from(thresholds[code + step - 1] <= value);

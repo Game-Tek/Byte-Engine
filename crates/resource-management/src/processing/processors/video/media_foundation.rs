@@ -22,7 +22,7 @@ use windows::{
 
 use utils::Extent;
 
-use super::{VideoError, VideoInfo, four_character_code};
+use super::{FramePixels, VideoError, VideoInfo, copy_strided_rows, four_character_code};
 
 /// The first video stream, as the source reader's stream index parameters take it.
 const VIDEO_STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -103,11 +103,36 @@ impl Reader {
 		self.info
 	}
 
-	/// Decodes the next frame into `rgba8`, or returns `false` at the end of the stream.
-	pub(super) fn read_frame(&mut self, rgba8: &mut Vec<u8>) -> Result<bool, VideoError> {
+	/// Advances past the next sample without locking or copying its pixel buffer.
+	pub(super) fn skip_frame(&mut self) -> Result<bool, VideoError> {
+		let failed = |error: windows::core::Error| VideoError::Unreadable(error.message());
+		// SAFETY: The reader is live.
+		unsafe {
+			loop {
+				let mut flags = 0u32;
+				let mut sample = None;
+				self.reader
+					.ReadSample(VIDEO_STREAM, 0, None, Some(&mut flags), None, Some(&mut sample))
+					.map_err(failed)?;
+				if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+					return Ok(false);
+				}
+				if sample.is_some() {
+					return Ok(true);
+				}
+			}
+		}
+	}
+
+	/// Decodes the next frame directly into `dst` (row stride `dst_stride` bytes) as top-down BGRX8.
+	pub(super) fn read_frame_into(&mut self, dst: &mut [u8], dst_stride: usize) -> Result<Option<FramePixels>, VideoError> {
 		let failed = |error: windows::core::Error| VideoError::Unreadable(error.message());
 		let (width, height) = (self.info.extent.width() as usize, self.info.extent.height() as usize);
+		let row_bytes = width * 4;
 		let row_size = self.stride.unsigned_abs() as usize;
+		if dst_stride < row_bytes || dst.len() < height.saturating_sub(1) * dst_stride + row_bytes {
+			return Err(VideoError::Unreadable("destination buffer is too small for the frame".into()));
+		}
 		// SAFETY: The reader is live; the buffer stays locked while it's read, and every row read stays within the
 		// locked length, which is checked against `row_size × height` first.
 		unsafe {
@@ -118,9 +143,8 @@ impl Reader {
 					.ReadSample(VIDEO_STREAM, 0, None, Some(&mut flags), None, Some(&mut sample))
 					.map_err(failed)?;
 				if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-					return Ok(false);
+					return Ok(None);
 				}
-				// A sample can be missing on a stream tick or gap; the next read continues the stream.
 				if let Some(sample) = sample {
 					break sample;
 				}
@@ -130,27 +154,35 @@ impl Reader {
 			let mut data = std::ptr::null_mut();
 			let mut length = 0u32;
 			buffer.Lock(&mut data, None, Some(&mut length)).map_err(failed)?;
-			if (length as usize) < row_size * height || row_size < width * 4 {
+			if (length as usize) < row_size * height || row_size < row_bytes {
 				let _ = buffer.Unlock();
 				return Err(VideoError::Unreadable("a decoded frame is smaller than its size says".into()));
 			}
 			let bytes = std::slice::from_raw_parts(data, row_size * height);
-
-			rgba8.clear();
-			rgba8.reserve(width * height * 4);
-			let rows = bytes.chunks_exact(row_size);
-			let mut convert = |row: &[u8]| {
-				// RGB32 is B, G, R, unused, so alpha is opaque.
-				rgba8.extend(row[..width * 4].chunks_exact(4).flat_map(|texel| [texel[2], texel[1], texel[0], 255]));
-			};
-			if self.stride < 0 {
-				rows.rev().for_each(&mut convert);
-			} else {
-				rows.for_each(&mut convert);
-			}
+			copy_strided_rows(bytes, row_size, dst, dst_stride, row_bytes, height, self.stride < 0);
 			buffer.Unlock().map_err(failed)?;
-			Ok(true)
+			Ok(Some(FramePixels::Bgrx8))
 		}
+	}
+
+	/// Decodes the next frame into `rgba8`, or returns `false` at the end of the stream.
+	pub(super) fn read_frame(&mut self, rgba8: &mut Vec<u8>) -> Result<bool, VideoError> {
+		let row_bytes = self.info.extent.width() as usize * 4;
+		let byte_len = row_bytes * self.info.extent.height() as usize;
+		let previous_len = rgba8.len();
+		if previous_len < byte_len {
+			rgba8.resize(byte_len, 0);
+		}
+		let Some(_) = self.read_frame_into(&mut rgba8[..byte_len], row_bytes)? else {
+			rgba8.truncate(previous_len);
+			return Ok(false);
+		};
+		rgba8.truncate(byte_len);
+		for texel in rgba8.as_chunks_mut::<4>().0 {
+			texel.swap(0, 2);
+			texel[3] = 255;
+		}
+		Ok(true)
 	}
 }
 

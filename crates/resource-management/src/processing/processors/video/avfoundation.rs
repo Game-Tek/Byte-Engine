@@ -18,7 +18,7 @@ use objc2_core_video::{
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 use utils::Extent;
 
-use super::{VideoError, VideoInfo, four_character_code};
+use super::{FramePixels, VideoError, VideoInfo, copy_strided_rows, four_character_code};
 
 /// The `Reader` struct holds the AVFoundation objects that decode one track, so frames are read on demand.
 pub(super) struct Reader {
@@ -101,14 +101,28 @@ impl Reader {
 		self.info
 	}
 
-	/// Decodes the next frame into `rgba8`, or returns `false` at the end of the track.
-	pub(super) fn read_frame(&mut self, rgba8: &mut Vec<u8>) -> Result<bool, VideoError> {
+	/// Advances past the next decoded sample without locking or copying its pixel buffer.
+	pub(super) fn skip_frame(&mut self) -> Result<bool, VideoError> {
+		// SAFETY: The output is live and its reader is reading.
+		let Some(_sample) = (unsafe { self.output.copyNextSampleBuffer() }) else {
+			// SAFETY: The reader is live.
+			return match unsafe { self.reader.status() } {
+				AVAssetReaderStatus::Failed => Err(reader_error(&self.reader, 0)),
+				_ => Ok(false),
+			};
+		};
+		Ok(true)
+	}
+
+	/// Decodes the next frame directly into `dst` (row stride `dst_stride` bytes) as raw BGRA8, avoiding per-pixel CPU
+	/// swizzling when the caller can swizzle on the GPU or during preparation.
+	pub(super) fn read_frame_into(&mut self, dst: &mut [u8], dst_stride: usize) -> Result<Option<FramePixels>, VideoError> {
 		// SAFETY: The output is live and its reader is reading.
 		let Some(sample) = (unsafe { self.output.copyNextSampleBuffer() }) else {
 			// SAFETY: The reader is live.
 			return match unsafe { self.reader.status() } {
 				AVAssetReaderStatus::Failed => Err(reader_error(&self.reader, 0)),
-				_ => Ok(false),
+				_ => Ok(None),
 			};
 		};
 		// SAFETY: `sample` is a live sample buffer.
@@ -123,29 +137,46 @@ impl Reader {
 		let base = CVPixelBufferGetBaseAddress(&pixels).cast::<u8>().cast_const();
 		let format = CVPixelBufferGetPixelFormatType(&pixels);
 
-		rgba8.clear();
-		rgba8.reserve(width * height * 4);
-		let converted = if format == kCVPixelFormatType_32BGRA {
-			// SAFETY: The buffer is locked, so its base address points at `bytes_per_row × height` readable bytes
-			// until the unlock below.
-			let bytes = unsafe { std::slice::from_raw_parts(base, stride * height) };
-			for row in bytes.chunks_exact(stride) {
-				rgba8.extend(row[..width * 4].as_chunks::<4>().0.iter().flat_map(|&[blue, green, red, alpha]| [red, green, blue, alpha]));
-			}
-			Ok(())
-		} else {
+		let row_bytes = width * 4;
+		let copied = if format != kCVPixelFormatType_32BGRA {
 			Err(VideoError::Unreadable("a frame arrived in another pixel format than BGRA".into()))
-		};
-		// SAFETY: The buffer was locked above with the same flags.
-		unsafe { CVPixelBufferUnlockBaseAddress(&pixels, CVPixelBufferLockFlags::ReadOnly) };
-		converted?;
-
-		if (width as u32, height as u32) != (self.info.extent.width(), self.info.extent.height()) {
-			return Err(VideoError::Unreadable(format!(
+		} else if (width as u32, height as u32) != (self.info.extent.width(), self.info.extent.height()) {
+			Err(VideoError::Unreadable(format!(
 				"a frame is {width}×{height} pixels, not the track's {}×{}",
 				self.info.extent.width(),
 				self.info.extent.height()
-			)));
+			)))
+		} else if dst_stride < row_bytes || dst.len() < height.saturating_sub(1) * dst_stride + row_bytes {
+			Err(VideoError::Unreadable("destination buffer is too small for the frame".into()))
+		} else {
+			// SAFETY: The buffer is locked, so its base address points at `stride × height` readable bytes until unlock.
+			let bytes = unsafe { std::slice::from_raw_parts(base, stride * height) };
+			copy_strided_rows(bytes, stride, dst, dst_stride, row_bytes, height, false);
+			Ok(())
+		};
+		// SAFETY: The buffer was locked above with the same flags.
+		unsafe { CVPixelBufferUnlockBaseAddress(&pixels, CVPixelBufferLockFlags::ReadOnly) };
+		copied?;
+		Ok(Some(FramePixels::Bgra8))
+	}
+
+	/// Decodes the next frame into `rgba8`, or returns `false` at the end of the track.
+	pub(super) fn read_frame(&mut self, rgba8: &mut Vec<u8>) -> Result<bool, VideoError> {
+		let row_bytes = self.info.extent.width() as usize * 4;
+		let byte_len = row_bytes * self.info.extent.height() as usize;
+		let previous_len = rgba8.len();
+		if previous_len < byte_len {
+			rgba8.resize(byte_len, 0);
+		}
+		let Some(format) = self.read_frame_into(&mut rgba8[..byte_len], row_bytes)? else {
+			rgba8.truncate(previous_len);
+			return Ok(false);
+		};
+		rgba8.truncate(byte_len);
+		if format == FramePixels::Bgra8 {
+			for texel in rgba8.as_chunks_mut::<4>().0 {
+				texel.swap(0, 2);
+			}
 		}
 		Ok(true)
 	}

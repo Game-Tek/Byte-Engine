@@ -248,18 +248,15 @@ impl Shell {
 /// The width of the scene drawer while it's whole, and of the entity's drawer beside it while it's slim. As they're
 /// equal, the two trade places in the same room: whichever is covered shows [`SLIM_WIDTH`] of itself.
 const PANEL_WIDTH: f32 = 300.0;
-/// The inset on the left of the slim scene drawer: small, so an icon in the middle of the drawer also looks centered in
-/// the selected row's square, which reaches the drawer's right edge.
-const SLIM_INSET: f32 = 2.0;
-/// The width of the scene drawer while it shows only its icons: past the inset, what shows of a row is a square.
-const SLIM_WIDTH: f32 = SLIM_INSET + ROW_HEIGHT;
-/// The room at the sides of a row of the scene list, which puts its icon in the middle of the slim drawer.
-const ROW_PADDING: f32 = (SLIM_WIDTH - ICON_SIZE) * 0.5 - SLIM_INSET;
+/// The width of the scene drawer while it shows only its icons: between the insets, what shows of a row is a square.
+const SLIM_WIDTH: f32 = ROW_HEIGHT + INSET * 2.0;
+/// The room at the sides of a row of the scene list, which puts its icon in the middle of the row's square.
+const ROW_PADDING: f32 = (ROW_HEIGHT - ICON_SIZE) * 0.5;
 /// The room inside the entity's name field before its text.
 const NAME_PADDING: f32 = 8.0;
-/// The room between a row's icon and its name, which starts the name exactly where the entity's drawer shows it in its
-/// name field, so the two read as one.
-const ICON_GAP: u32 = (SLIM_WIDTH + NAME_PADDING - ROW_PADDING - ICON_SIZE) as u32;
+/// The room between a row's icon and its name: the search field's between its icon and its text, so the names line up
+/// with the text under them.
+const ICON_GAP: u32 = ROW_PADDING as u32;
 /// How much of the window's left the scene drawer and the entity's cover together, whether or not an entity is selected.
 pub(crate) const DRAWERS_WIDTH: f32 = SLIM_WIDTH + PANEL_WIDTH;
 /// The width of what either drawer holds, inside its insets.
@@ -309,20 +306,15 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	let whole = root
 		.animation(drawer::shown(1.0), move |frame, v| {
 			let width = SLIM_WIDTH + (PANEL_WIDTH - SLIM_WIDTH) * v.current;
-			// As the drawer turns slim, its content moves left into the smaller inset, and its inset on the right shrinks
-			// to the seam's line.
-			let shift = (INSET - SLIM_INSET) * (1.0 - v.current);
-			let right = 1.0 + (INSET - 1.0) * v.current;
-			let inner = width - (INSET - shift) - right;
+			let inner = width - INSET * 2.0;
 			frame.update_container(frame_id, |c| {
 				c.display_width((kit::TUCK + width).into()).style(theme::shelf(v.current))
 			});
 			for id in [content_id, well] {
 				frame.update_container(id, |c| c.display_width(inner.into()));
 			}
-			frame.update_container(content_id, |c| c.transform(Transform::identity().translate_x(-shift)));
-			frame.update_curve(seam_line, |c| seam_outline(c, width, shift));
-			frame.update_container(seam_recess, |c| seam_recess_place(c, width, shift, v.current));
+			frame.update_curve(seam_line, |c| seam_outline(c, width));
+			frame.update_container(seam_recess, |c| seam_recess_place(c, width, v.current));
 			frame.update_container(divider_id, |c| c.transform(Transform::identity().translate_x(width)));
 		})
 		.await;
@@ -549,7 +541,7 @@ async fn seam(frame: &mut EvaluationContext<Shell>) -> (EvaluationContext<Shell>
 				.corner_radii([CONTROL_CORNER, 0.0, 0.0, CONTROL_CORNER])
 				.corner_exponent(SQUIRCLE)
 				.hit_testable(false);
-			seam_recess_place(c, PANEL_WIDTH, 0.0, 1.0)
+			seam_recess_place(c, PANEL_WIDTH, 1.0)
 		})
 		.await;
 	// The shade is wider than the recess ever is, so the clip cuts its right edge off and leaves that side open.
@@ -568,31 +560,28 @@ async fn seam(frame: &mut EvaluationContext<Shell>) -> (EvaluationContext<Shell>
 	let recess = recess.id();
 	let line = seam
 		.element("line")
-		.curve(|c| seam_outline(c.style([theme::selection_edge()]), PANEL_WIDTH, 0.0))
+		.curve(|c| seam_outline(c.style([theme::selection_edge()]), PANEL_WIDTH))
 		.await
 		.id();
 	(seam, line, recess)
 }
 
 /// Fits the selected row's recess inside the seam of a scene drawer that shows `width` of itself, `over` of the way
-/// open. `shift` moves its left side as it does the seam's.
+/// open.
 fn seam_recess_place(
 	recess: Properties<crate::ui::Container>,
 	width: f32,
-	shift: f32,
 	over: f32,
 ) -> Properties<crate::ui::Container> {
-	let across = width - INSET + shift;
+	let across = width - INSET;
 	recess
-		.transform(Transform::identity().translate_x(-shift))
 		.display_width(across.into())
 		.style([theme::opening(across, over)])
 }
 
 /// Routes the seam of a scene drawer that shows `width` of itself: down the drawers' shared edge, except around the
-/// selected row, whose outline flares into it as a browser's tab does. The row's left side sits `shift` left of the
-/// drawer's inset.
-fn seam_outline(curve: Properties<Curve>, width: f32, shift: f32) -> Properties<Curve> {
+/// selected row, whose outline flares into it as a browser's tab does.
+fn seam_outline(curve: Properties<Curve>, width: f32) -> Properties<Curve> {
 	// The corners match the row's recess, whose edge is half a unit outside the line's middle.
 	const R: f32 = CONTROL_CORNER - 0.5;
 	/// How far from the corner a cubic's control points sit to draw a [`SQUIRCLE`]'s, as a fraction of the radius: it puts
@@ -601,7 +590,7 @@ fn seam_outline(curve: Properties<Curve>, width: f32, shift: f32) -> Properties<
 	// The line's middle runs half a unit inside the row, which puts the one-unit line on whole units.
 	const TOP: f32 = LIST_TOP + 0.5;
 	const BOTTOM: f32 = LIST_TOP + ROW_HEIGHT - 0.5;
-	let left = 0.5 - shift;
+	let left = 0.5;
 	let edge = width - INSET - 0.5;
 	curve
 		.clear_segments()

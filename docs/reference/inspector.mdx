@@ -296,12 +296,13 @@ with the update's event, and the owning system applies it on a later tick.
   the viewport, debug camera, and editor responsive.
 - **Scene helpers (`GET /helpers`, `POST /helpers`).**
   Reads or updates the scene-helper overlay state (`active`, per-category flags
-  under `categories`, plus optional `selected` and `hovered` entity handles).
-  Enabled categories draw compact wireframe icons for intangible scene entities
-  (cameras, lights, decals, particle emitters, vector fields, and waypoints),
-  expanding full frustums, shadow ranges, and bounding volumes for the hovered
-  or selected handle (or for every visible helper when `categories.extents` is
-  `true`).
+  under `categories`, optional `selected` and `hovered` entity handles, and
+  optional local-space `selection_bounds` for drawing a visual selection box
+  around a selected mesh). Enabled categories draw compact wireframe icons for
+  intangible scene entities (cameras, lights, decals, particle emitters, vector
+  fields, and waypoints), expanding full frustums, shadow ranges, and bounding
+  volumes for the hovered or selected handle (or for every visible helper when
+  `categories.extents` is `true`).
 - **Debug data streams (`GET /streams`).**
   Returns the latest retained JSON snapshot of every registered debug data
   stream.

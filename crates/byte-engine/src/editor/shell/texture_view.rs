@@ -324,9 +324,10 @@ async fn switch(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationCont
 
 /// The coverage's field: a well that shows the cutoff, or `off`, and takes a typed one when clicked.
 async fn coverage_field(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationContext<Shell>) {
-	let mut field =
-		kit::Field::declare(control, "well", CONTROL_WIDTH, true, |c| c.label(Property::Coverage.label())).await;
-	let mut value = kit::label(&mut field.well, "value", "", TextRole::Value).await;
+	let mut field = kit::Field::declare(control, "well", CONTROL_WIDTH, true, TextRole::Value, None, |c| {
+		c.label(Property::Coverage.label())
+	})
+	.await;
 	let mut shown = None;
 	let mut current = ctx.proactive(|shell: &Shell| shell.layers.texture().and_then(|texture| texture.settings));
 	loop {
@@ -335,18 +336,16 @@ async fn coverage_field(ctx: &mut EvaluationContext<Shell>, control: &mut Evalua
 			_ = field.clicked() => true,
 		};
 		if clicked {
-			value.update_text(|t| t.content("")).await;
 			// Text that isn't `off` or a cutoff from 0 to 1 changes nothing.
-			if let Some(setting) = field.type_text("", typing).await.as_deref().and_then(parse_coverage) {
+			if let Some(setting) = field.type_text(typing).await.as_deref().and_then(parse_coverage) {
 				ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::EditTexture(setting))).await;
 			}
-			shown = None;
 		}
 		let current = current.latest().copied().flatten();
 		if shown != Some(current) {
 			shown = Some(current);
 			let text = current.map_or_else(|| "–".to_owned(), |settings| Property::Coverage.value(&settings));
-			value.update_text(|t| t.content(&text)).await;
+			field.show(&text, TEXT).await;
 		}
 	}
 }
@@ -358,7 +357,9 @@ async fn value_text(ctx: &mut EvaluationContext<Shell>, control: &mut Evaluation
 		.container(|c| {
 			c.width(CONTROL_WIDTH.into())
 				.height(FIELD_HEIGHT.into())
-				.flow(flow::centered_row)
+				// In line with the value in the coverage's field.
+				.padding(8.0, 0.0)
+				.flow(flow::centered_end_row)
 		})
 		.await;
 	let current = settings(ctx).await;

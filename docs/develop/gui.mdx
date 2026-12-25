@@ -1168,6 +1168,10 @@ stay under the width of an edge and no copies show.
 
 - Motion is measured only against a render of the same placement at the same
   size. A layout replay, a resize, and a first render draw still.
+- A render's motion is relative to the one before it, and a consumer draws only
+  the newest. An application that evaluates the UI apart from its frames waits
+  for the last render to be adopted before it builds another, as the
+  [editor](/docs/develop/editor#architecture) does.
 - A moving element is revisited by the next render, and that render is asked
   for, so no blur outlives its motion.
 - Damage of a moving element is the area both places span, and the next render repairs

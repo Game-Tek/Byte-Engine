@@ -21,8 +21,8 @@ pub(crate) use controls::{SWITCH, StepSlider, Switch};
 pub(crate) use drawer::{Drawer, Side, TUCK};
 pub(crate) use fields::{Field, Scrub, SearchField};
 pub(crate) use highlight::Highlight;
-pub(crate) use scroll::scroll_bar;
-pub(crate) use surfaces::{badge, block, glass, icon, keycap, label, labelled_row, panel, text_style};
+pub(crate) use scroll::{make_way, scroll_bar};
+pub(crate) use surfaces::{badge, block, glass, icon, keycap, label, labelled_row, panel};
 
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;

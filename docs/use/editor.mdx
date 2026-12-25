@@ -130,27 +130,31 @@ says Cmd+K.
    it; type `auto` to hand it back to the renderer.
 
    Scroll over the list or the panel to reach what doesn't fit the window. A bar on the
-   right shows how far you've scrolled; the rows of the list get narrower to make room for it. The selected entity's
-   row stays at the top while the rest of the list scrolls, and its name stays in place while its settings scroll.
-   Typing in the search brings the list back to its top.
+   right shows how far you've scrolled. The selected entity's row stays at the top while the rest of the list scrolls,
+   and its name stays in place while its settings scroll. Typing in the search brings the list back to its top.
 
    While an entity is selected, the scene list shrinks to a strip of icons to make room for the panel: a camera, a
    light bulb, a cube for a mesh, and two tiles for anything else. Point at the strip, or search the scene, and the list
    grows back over the panel for you to pick another entity. Move the pointer away to shrink it again.
 
-   To rename the entity, click its name, type the new one, and press Enter; Escape keeps the old name. An entity
+   To rename the entity, click its name, type the new one, and press Enter or click somewhere else; Escape keeps the old name. An entity
    without a name shows its type, which you can type over to name it. Undoing an entity's first name
    leaves it named after its type.
 
 4. Pick Move, Rotate, or Scale in the toolbar, which shows while an entity is selected, then drag a handle of the
-   gizmo. To set a value exactly, drag a property field sideways, or click it and type the value.
+   gizmo. The selected mesh also shows a gold oriented bounding box with overlay corner brackets in the viewport so
+   you can see its bounds even behind other geometry. To set a value exactly, drag a property field sideways, or click
+   it and type the value, which replaces the old one. Press Enter or click somewhere else to keep what you typed, or
+   Escape to drop it.
 
-   Hold Cmd while you drag to snap, as in Unity: a move goes in steps of 1 m, a turn in steps of 5°, and a scale
-   in steps of 0.1. Hold Shift too for steps a tenth that size. The steps count from where the drag began, and you
-   can press or release Cmd partway through a drag.
+   Click **Snap** in the toolbar (or pick **Gizmo snap** in Cmd+K) to keep snapping on for every drag, click the step
+   button beside it to cycle increments (`0.1 m` to `2 m` for Move, `5°` to `90°` for Rotate, `0.1×` to `1×` for Scale),
+   and click **Rel** / **Grid** to switch Move snapping between relative drag increments and absolute world-grid
+   multiples. Holding Cmd temporarily inverts snapping mid-drag (snapping while Snap is off, or freeing the drag while
+   Snap is on), and holding Shift uses steps a tenth the active increment.
 
    Hold Alt while you move an entity to bring the camera along: the camera moves as far as the entity does, so the
-   entity stays under the pointer while the scene slides past. Use it to carry an entity farther than the view shows.
+   entity stays in place on screen while the scene slides past. Use it to carry an entity farther than the view shows.
 
    Press Cmd+Z to undo what you did to the scene, and Cmd+Shift+Z to redo it: a move, a name, a light's or camera's
    setting, a mesh you placed, or an entity you deleted. One drag, from press to release, undoes at once, and so does
@@ -282,7 +286,8 @@ says Cmd+K.
 11. To change a material, find its graph with Cmd+E or Cmd+K and open it. The graph opens in a window of its own. In
     that window, drag between sockets to connect nodes, press Cmd+A to add one, and press Cmd+S to save the graph; your
     application reloads the material. A wire's color is the type of value it carries: green for a float, yellow,
-    orange, and purple for vectors of two, three, and four components, and blue while the graph can't tell yet. As you
+    orange, and purple for vectors of two, three, and four components, and blue while the graph can't tell yet. Drag a
+    number on a node sideways to change it, or click it and type a value. As you
     drag a wire, its plug pulls into the nearest socket that takes its type, and letting go plugs it in there. Press Escape in the window, or close it, when you're done. Undo and redo apply
     to the scene, in the game's window.
 

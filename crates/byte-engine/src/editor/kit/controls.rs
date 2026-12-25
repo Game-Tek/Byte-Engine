@@ -42,6 +42,7 @@ impl<C: 'static> Switch<C> {
 					c.width(SWITCH[0].into())
 						.height(SWITCH[1].into())
 						.corner_radius(SWITCH[1] * 0.5)
+						.corner_exponent(theme::SQUIRCLE)
 						.hit_testable(true)
 						// The caller names the setting in `setup`.
 						.role(crate::ui::Role::Switch)
@@ -58,6 +59,7 @@ impl<C: 'static> Switch<C> {
 					.width(knob.into())
 					.height(knob.into())
 					.corner_radius(knob * 0.5)
+					.corner_exponent(theme::SQUIRCLE)
 					.style(cap())
 			})
 			.await;
@@ -191,6 +193,7 @@ impl<C: 'static> StepSlider<C> {
 					.width((last - first + TRACK_HEIGHT).into())
 					.height(TRACK_HEIGHT.into())
 					.corner_radius(TRACK_HEIGHT * 0.5)
+					.corner_exponent(theme::SQUIRCLE)
 					.style(channel(0.0))
 			})
 			.await;
@@ -202,6 +205,7 @@ impl<C: 'static> StepSlider<C> {
 					.width(TRACK_HEIGHT.into())
 					.height(TRACK_HEIGHT.into())
 					.corner_radius(TRACK_HEIGHT * 0.5)
+					.corner_exponent(theme::SQUIRCLE)
 					.style([
 						solid(hex(0x000000, 0.0)),
 						ConcreteLayer::default().color(vertical(hex(darker(ACCENT_RGB), 1.0), hex(ACCENT_RGB, 1.0))),
@@ -218,6 +222,7 @@ impl<C: 'static> StepSlider<C> {
 						.width(TICK.into())
 						.height(TICK.into())
 						.corner_radius(TICK * 0.5)
+						.corner_exponent(theme::SQUIRCLE)
 						.style([solid(hex(0xFFFFFF, 0.22))])
 				})
 				.await;
@@ -245,6 +250,7 @@ impl<C: 'static> StepSlider<C> {
 					.width(KNOB.into())
 					.height(KNOB.into())
 					.corner_radius(KNOB * 0.5)
+					.corner_exponent(theme::SQUIRCLE)
 					.style(theme::cap())
 			})
 			.await;

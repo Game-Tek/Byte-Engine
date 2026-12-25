@@ -142,6 +142,8 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static 
 struct WindowUi {
 	engine: Engine<Shell>,
 	published: Option<(Size, RenderRevision)>,
+	/// Whether the last published render still waits for the window to adopt it; see [`Self::present`].
+	in_flight: bool,
 	thumbnails_seen: Option<(u64, u64)>,
 	accessible: bool,
 }
@@ -151,6 +153,7 @@ impl WindowUi {
 		Self {
 			engine,
 			published: None,
+			in_flight: false,
 			thumbnails_seen: None,
 			accessible: false,
 		}
@@ -158,7 +161,13 @@ impl WindowUi {
 
 	/// Evaluates the UI engine when due or resized and forwards changed renders, pointers, and accessibility updates
 	/// non-blockingly over `host`.
+	///
+	/// Does nothing until the window adopts the last render. The window draws only the newest render, and each one's
+	/// motion blur and damage are relative to the one before, so a render that replaced another would lose both.
 	fn present(&mut self, window: Option<Handle>, overlay_window: Option<Handle>, host: &OverlayClient, alloc: &bumpalo::Bump) {
+		if self.in_flight {
+			return;
+		}
 		let viewport = self.engine.ctx().viewport;
 		let due = self.engine.next_tick().is_some_and(|tick| tick <= Instant::now());
 		if !due && self.published.is_some_and(|(size, _)| size == viewport) {
@@ -181,6 +190,7 @@ impl WindowUi {
 				window: overlay_window,
 				render: render.clone(),
 			});
+			self.in_flight = true;
 		}
 		self.published = Some((viewport, render.revision()));
 	}
@@ -273,6 +283,8 @@ pub(crate) struct EditorState {
 	event_cursor: Option<EventCursor>,
 	/// Whether the initial full entity snapshot has been loaded since opening.
 	scene_loaded: bool,
+	/// Whether [`Self::entities`] changed since the shell last took them, which waits for a gizmo drag to end.
+	scene_dirty: bool,
 	/// Cached inspected entities kept updated via incremental `Event::Entity` deltas.
 	entities: Vec<InspectedEntity>,
 	/// The search the overview's rows were last found for.
@@ -293,6 +305,8 @@ pub(crate) struct EditorState {
 	helpers: crate::inspector::HelperSettings,
 	/// Intangible scene entity currently hovered by the pointer, highlighted with expanded extents.
 	hovered_helper: Option<Handle>,
+	/// Cached local-space AABBs for stored mesh resources so visual selection framing is instant after first load.
+	mesh_bounds: HashMap<String, Option<crate::inspector::SelectionBounds>>,
 	/// When the main screen's text last moved on, while any shows.
 	pictured: Option<Instant>,
 	/// Whether the main screen has shown, which it does by itself only the first time the editor opens.
@@ -391,6 +405,7 @@ impl EditorRuntime {
 				ascii_ready: false,
 				event_cursor: None,
 				scene_loaded: false,
+				scene_dirty: false,
 				entities: Vec::new(),
 				searched: String::new(),
 				raised: None,
@@ -401,6 +416,7 @@ impl EditorRuntime {
 				helpers_visible: true,
 				helpers: crate::inspector::HelperSettings::editor_defaults(),
 				hovered_helper: None,
+				mesh_bounds: HashMap::default(),
 				pictured: None,
 				greeted: false,
 				drag: None,
@@ -463,6 +479,8 @@ impl EditorRuntime {
 		let now = Instant::now();
 		let ui_due = std::iter::once(&self.ui)
 			.chain(self.resources.iter().map(|r| &r.ui))
+			// The host wakes the thread when it adopts the render in flight.
+			.filter(|ui| !ui.in_flight)
 			.filter_map(|ui| ui.engine.next_tick())
 			.min();
 		let active = self.state.flight.is_some()
@@ -593,6 +611,12 @@ impl EditorRuntime {
 					if let Some(index) = self.resources.iter().position(|r| r.window == window) {
 						let resource = self.resources.remove(index);
 						self.release(&resource);
+					}
+				}
+				HostEvent::UiAdopted { window: None } => self.ui.in_flight = false,
+				HostEvent::UiAdopted { window: Some(window) } => {
+					if let Some(resource) = self.resources.iter_mut().find(|resource| resource.window == window) {
+						resource.ui.in_flight = false;
 					}
 				}
 				HostEvent::Preferences { motion, text_scale } => {
@@ -742,7 +766,6 @@ impl EditorRuntime {
 		};
 		self.state.event_cursor = Some(batch.cursor);
 
-		let mut scene_dirty = false;
 		let mut needs_full_resync = open && !self.state.scene_loaded;
 
 		for event in batch.events {
@@ -770,7 +793,7 @@ impl EditorRuntime {
 				} => {
 					if lagged {
 						needs_full_resync = true;
-					} else if self.state.scene_loaded && self.state.drag.is_none() {
+					} else if self.state.scene_loaded {
 						let debug_cam = self
 							.state
 							.viewport
@@ -781,7 +804,7 @@ impl EditorRuntime {
 							self.state
 								.entities
 								.retain(|entity| !removed.contains(&entity.handle().id()));
-							scene_dirty = true;
+							self.state.scene_dirty = true;
 						}
 						for entity in updated {
 							if Some(entity.handle()) == debug_cam {
@@ -791,7 +814,7 @@ impl EditorRuntime {
 								Some(existing) => *existing = entity,
 								None => self.state.entities.push(entity),
 							}
-							scene_dirty = true;
+							self.state.scene_dirty = true;
 						}
 					}
 					self.state
@@ -802,9 +825,13 @@ impl EditorRuntime {
 			}
 		}
 
-		if needs_full_resync && self.state.drag.is_none() {
+		if self.state.drag.is_some() {
+			// The shell shows the dragged entity where the pointer puts it, ahead of what the game reports, so it takes
+			// the game's changes once the drag ends.
+			self.state.scene_loaded &= !needs_full_resync;
+		} else if needs_full_resync {
 			self.state.refresh_scene(&mut self.ui.engine);
-		} else if scene_dirty && open && self.state.drag.is_none() {
+		} else if self.state.scene_dirty && open {
 			self.state.apply_entities_to_shell(&mut self.ui.engine);
 		}
 	}
@@ -1586,15 +1613,34 @@ impl EditorState {
 		}
 	}
 
-	/// Publishes the editor's active scene helper state, selection, and hover to [`DefaultInspector::set_helpers`].
-	fn sync_helpers(&self, engine: &Engine<Shell>) {
-		let layers = &engine.ctx().layers;
-		let active = self.host.is_open() && self.helpers_visible && !layers.home() && layers.gym().is_none();
+	/// Publishes the editor's active scene helper state, selection, selection bounds, and hover to
+	/// [`DefaultInspector::set_helpers`].
+	fn sync_helpers(&mut self, engine: &Engine<Shell>) {
+		let shell = engine.ctx();
+		let editing_scene = self.host.is_open() && !shell.layers.home() && shell.layers.gym().is_none();
+		let active = editing_scene && self.helpers_visible;
+		let selected = editing_scene.then_some(shell.selected).flatten();
+		let selection_bounds = selected.and_then(|handle| {
+			let entity = shell.scene.iter().find(|entity| entity.handle == handle)?;
+			let mesh_id = entity
+				.properties
+				.iter()
+				.find(|(name, _)| *name == "mesh")
+				.and_then(|(_, mesh)| mesh["resource"].as_str())?;
+			match self.mesh_bounds.get(mesh_id) {
+				Some(cached) => *cached,
+				None => {
+					self.preparing.load_selection_bounds(&self.inspector, mesh_id);
+					None
+				}
+			}
+		});
 		let next = crate::inspector::HelperOverlayState {
 			active,
 			categories: self.helpers,
-			selected: active.then_some(engine.ctx().selected).flatten(),
+			selected,
 			hovered: active.then_some(self.hovered_helper).flatten(),
+			selection_bounds,
 		};
 		if self.inspector.set_helpers(next) {
 			self.waker.wake();
@@ -2047,6 +2093,16 @@ impl EditorState {
 				shell::ShellAction::ZoomPreview(delta) => zoom += delta,
 				shell::ShellAction::TogglePause => self.toggle_pause(engine),
 				shell::ShellAction::StepFrame => self.step_frame(engine),
+				shell::ShellAction::ToggleSnap => {
+					engine.ctx_mut().snap.enabled = !engine.ctx().snap.enabled;
+				}
+				shell::ShellAction::ToggleSnapGrid => {
+					engine.ctx_mut().snap.world_grid = !engine.ctx().snap.world_grid;
+				}
+				shell::ShellAction::CycleSnapStep => {
+					let tool = engine.ctx().tool;
+					engine.ctx_mut().snap.cycle_step(tool);
+				}
 			}
 		}
 		if let Some(preview) = preview
@@ -2246,13 +2302,11 @@ impl EditorState {
 		let held = self.held;
 		let situation = self.situation(engine, true);
 		let holding = |binding| interaction::bindings::holding(binding, &situation, held);
-		let snap = if holding(&interaction::bindings::SNAP_FINELY) {
-			interaction::gizmo::Snap::Fine
-		} else if holding(&interaction::bindings::SNAP) {
-			interaction::gizmo::Snap::Steps
-		} else {
-			interaction::gizmo::Snap::Free
-		};
+		let snap_config = engine.ctx().snap;
+		let snap = snap_config.resolve(
+			held.contains(interaction::bindings::Key::Cmd),
+			held.contains(interaction::bindings::Key::Shift),
+		);
 		let carry = holding(&interaction::bindings::CARRY);
 		let Some((handle, drag)) = &self.drag else {
 			return;
@@ -2266,10 +2320,10 @@ impl EditorState {
 			return;
 		};
 		let pixel = placement.pixel([pointer.x, pointer.y]);
-		let Some(transform) = drag.transform(&placement, pixel, snap) else {
+		let Some(transform) = drag.transform_with(&placement, pixel, snap, snap_config) else {
 			return;
 		};
-		state.stretch = drag.stretch(pixel, snap);
+		state.stretch = drag.stretch_with(pixel, snap, snap_config);
 		let operation = Operation {
 			entity: *handle,
 			action: Action::Transform(interaction::history::Delta::between(&entity.transform, &transform)),
@@ -2424,6 +2478,7 @@ impl EditorState {
 
 	/// Pushes `self.entities` into `engine`'s shell and recomputes filtered rows.
 	fn apply_entities_to_shell(&mut self, engine: &mut Engine<Shell>) {
+		self.scene_dirty = false;
 		let scene = scene::collect(&self.entities);
 		if scene != engine.ctx().scene {
 			let shell = engine.ctx_mut();
@@ -2538,6 +2593,7 @@ fn immediate_palette_entries(
 	include_main_screen: bool,
 	helpers_visible: bool,
 	helpers: crate::inspector::HelperSettings,
+	snap: interaction::gizmo::SnapConfig,
 ) -> Vec<views::palette::Entry> {
 	use views::palette::{Entry, HelperToggle, Kind, Scope};
 	let mut entries = Vec::new();
@@ -2559,6 +2615,8 @@ fn immediate_palette_entries(
 			if *scope == Scope::All {
 				entries.push(Entry::toggle_pause(inspector.time().paused));
 				entries.push(Entry::new("Step simulation 1 frame", Kind::StepFrame));
+				entries.push(Entry::toggle_snap(snap.enabled));
+				entries.push(Entry::toggle_snap_grid(snap.world_grid));
 				entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint));
 				entries.push(Entry::new("Save view as camera", Kind::SaveCamera));
 				entries.push(Entry::new("New level", Kind::NewLevel));
@@ -2649,6 +2707,7 @@ fn build_loaded_palette(
 	load: &preparing::PaletteLoad,
 	helpers_visible: bool,
 	helpers: crate::inspector::HelperSettings,
+	snap: interaction::gizmo::SnapConfig,
 ) -> Vec<views::palette::Entry> {
 	use views::palette::{Entry, HelperToggle, Kind, Scope};
 	let assets = match &load.assets_done {
@@ -2732,6 +2791,8 @@ fn build_loaded_palette(
 	if load.scope == Scope::All {
 		entries.push(Entry::toggle_pause(inspector.time().paused));
 		entries.push(Entry::new("Step simulation 1 frame", Kind::StepFrame));
+		entries.push(Entry::toggle_snap(snap.enabled));
+		entries.push(Entry::toggle_snap_grid(snap.world_grid));
 		entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint));
 		entries.push(Entry::new("Save view as camera", Kind::SaveCamera));
 		entries.push(Entry::new("New level", Kind::NewLevel));
@@ -2859,6 +2920,22 @@ mod tests {
 		assert!(commands.iter().any(|cmd| matches!(cmd, OverlayCommand::SetOpen(true))));
 		assert!(commands.iter().any(|cmd| matches!(cmd, OverlayCommand::PresentUi { window: None, .. })));
 
+		// The window draws only the newest render, so nothing replaces this one until the window adopts it.
+		let presents = |commands: &std::sync::mpsc::Receiver<OverlayCommand>| {
+			commands
+				.try_iter()
+				.filter(|command| matches!(command, OverlayCommand::PresentUi { window: None, .. }))
+				.count()
+		};
+		for _ in 0..3 {
+			runtime.ui.engine.ctx_mut().toasts.post(log::Level::Error, "changes what the editor shows");
+			runtime.step();
+		}
+		assert_eq!(presents(&commands_rx), 0);
+		events_tx.send(HostEvent::UiAdopted { window: None }).expect("send adopted");
+		runtime.step();
+		assert_eq!(presents(&commands_rx), 1);
+
 		// Rename the entity via editor operation -> queued non-blockingly through DefaultInspector::queue_message.
 		runtime.state.apply_entity_edit(
 			&mut runtime.ui.engine,
@@ -2966,6 +3043,116 @@ mod tests {
 			.expect("end fly");
 		runtime.step();
 		assert_eq!(runtime.state.thrust, [0.0; 3]);
+	}
+
+	/// A Move drag with Alt held moves the camera as far as the entity, and the editor keeps showing the entity there.
+	#[test]
+	fn a_move_drag_with_alt_held_brings_the_camera_and_keeps_the_entity_where_it_was_dropped() {
+		use crate::rendering::View;
+
+		let bus = MessageBus::default();
+		bus.observe().expect("observe bus");
+		let world = bus.new_scope("editor-carry-camera-test");
+		let inspector = DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		);
+		inspector.register_message(
+			TRANSFORMATION_UPDATE_MESSAGE_TYPE,
+			world.channel::<TransformationUpdate>(),
+		);
+		let inspector = EntityHandle::from(inspector);
+		let camera = world
+			.create(Name::new("main camera"))
+			.with(Transform::identity())
+			.with(Camera::new())
+			.handle();
+		let start = Point::new(0.0, 0.0, 5.0);
+		let entity = world
+			.create(Name::new("crate"))
+			.with(Transform::from_position(start))
+			.handle();
+		inspector.viewport_service().publish(crate::inspector::ViewportSnapshot {
+			window: Some(Handle::new()),
+			game_camera: Some(camera),
+			active_camera: Some(camera),
+			debug_camera_active: false,
+			extent: Some([1280, 720]),
+			view: Some(View::new_perspective(
+				math::Degrees::new(60.0),
+				1280.0 / 720.0,
+				0.1,
+				100.0,
+				Point::origin(),
+				math::UnitVector::z_axis(),
+			)),
+		});
+		let (client, _events_tx, actions_tx, _commands_rx) = OverlayClient::mock(inspector.event_signal());
+		let (toggle, drag) = (client.actions.toggle, client.actions.drag);
+		let alt = (client.actions.keys.iter())
+			.find(|(_, key)| *key == interaction::bindings::Key::Alt)
+			.expect("Alt has an action")
+			.0;
+		let mut runtime = EditorRuntime::new(
+			Size::new(1280, 720),
+			inspector.clone(),
+			client,
+			crate::core::execution::waker::LoopWaker::default(),
+		);
+		// Skip the initial home screen so we land directly on Layer::Scene.
+		runtime.state.greeted = true;
+		let play = |runtime: &mut EditorRuntime, action, value, phase| {
+			actions_tx
+				.send(ResolvedAction {
+					action,
+					handle: None,
+					value,
+					phase,
+					window: None,
+				})
+				.expect("send action");
+			runtime.step();
+		};
+		play(&mut runtime, toggle, Value::Bool(true), ActionPhase::Started);
+		runtime.ui.engine.ctx_mut().selected = Some(entity);
+		runtime.step();
+
+		let at = |x: f32| Value::Vector2(crate::input::Axis2 { x, y: 0.0 });
+		play(&mut runtime, drag, at(0.0), ActionPhase::Started);
+		assert!(runtime.state.drag.is_some(), "the press didn't grab the gizmo");
+		play(&mut runtime, alt, Value::Bool(true), ActionPhase::Started);
+		for step in 1..=5 {
+			play(&mut runtime, drag, at(step as f32 * 0.05), ActionPhase::Updated);
+		}
+
+		let moved = (runtime.ui.engine.ctx().scene.iter())
+			.find(|scene| scene.handle == entity)
+			.expect("the entity is listed")
+			.transform
+			.get_position()
+			- start;
+		assert!(moved.x().abs() > 0.1, "the drag moved nothing: {moved:?}");
+		let Some(DebugCameraCommand::Set { transform, .. }) = inspector.viewport_service().take_debug_camera() else {
+			panic!("the camera stayed behind");
+		};
+		let carried = transform.get_position() - Point::origin();
+		assert!((carried.x() - moved.x()).abs() < 1e-3, "the entity moved {moved:?}, the camera {carried:?}");
+
+		// The game reports the move while the pointer still holds the entity, and something else changes after the release.
+		inspector.deliver_queued_messages();
+		runtime.step();
+		play(&mut runtime, drag, at(0.25), ActionPhase::Ended);
+		world.create(Name::new("bystander"));
+		runtime.step();
+		let kept = (runtime.ui.engine.ctx().scene.iter())
+			.find(|scene| scene.handle == entity)
+			.expect("the entity is listed")
+			.transform
+			.get_position()
+			- start;
+		assert!((kept.x() - moved.x()).abs() < 1e-3, "the entity moved {moved:?}, but the editor shows it at {kept:?}");
 	}
 
 	#[test]

@@ -29,6 +29,12 @@ directly:
 - Slow engine ticks, GPU stalls, or backpressured message channels never block editor UI interaction.
 - Slow editor UI layout, file saves, asset scans, or thumbnail decodes never stall the game loop.
 
+The editor thread builds at most one UI render per window for each engine tick. `WindowUi::present` waits, without
+blocking the thread, until `OverlayHost` adopts the last render and answers with `HostEvent::UiAdopted`. The window draws
+only the newest render, and a render's motion blur and damage are relative to the one before it. A render that
+replaced another would lose both: panels would move without blur, and the whole UI would redraw.
+`editor_runtime_runs_headlessly_over_inspector_and_overlay_client_without_blocking` in `editor/mod.rs` guards this rule.
+
 ## Kit
 
 Every editor panel is put together from the kit (`editor/kit`): primitive
@@ -50,6 +56,14 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   sizes, and style recipes, such as `raised(hovered)`. A component picks a
   recipe by role and state and never takes raw colors; copy picks a
   `TextRole`. The theme is fixed at compile time.
+- **Fields.** One `Field` serves every value the user edits in place, from an
+  entity's position to an input of a graph's node, so they all look, scrub, and
+  type alike. A caption stands at its left and a value at its right. Typing
+  starts with the value selected, and leaving it untouched changes nothing.
+  The view shows the value and says what a typed one means.
+- **Squircles.** Every rounded corner takes `SQUIRCLE` as its exponent, except a
+  graph's plugs, which are circles. A box inside another leaves its parent's
+  radius less the gap between them, so the corners are concentric.
 - **Typing.** A field that reads typed text calls a `Typing` hook as the typing
   starts and ends, so the application can stand its own shortcuts down. The
   editor's hook pushes `Layer::Typing`, so Escape cancels the typing instead of
@@ -62,14 +76,17 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   drawer's display width moves, so its list is never laid out again. The pointer
   hits the logical width, so the shell sets that once, as the drawer starts to
   move, and the slim drawer leaves the entity's its clicks.
+- **Scroll bar.** `scroll_bar` reports where it stands down the window, and `make_way` narrows the entry under the
+  pointer while the bar is beside it. Entries paint no box otherwise, so the rest sleep. It changes only the entry's
+  display width, because a layout replay would draw the scrolling content without motion blur.
 - **Seam.** One curve, declared by `seam` in `shell.rs`, draws the line between
   the drawers and around the selected row, which looks cut into the scene drawer
   down to the entity's. `EditorState::find_shown` takes the selected entity
   out of the list and pins it, so its row stays over the rows that scroll, the
   seam stays at the top, and only the scene drawer's width moves it. The
   entity's title stays over the blocks that scroll for the same reason.
-  The row's name and the entity's name field start at the same place on screen;
-  `ICON_GAP` keeps them aligned.
+  The rows' names line up with the search field's text; `ICON_GAP` keeps them
+  aligned.
   Keep it one curve: two translucent strokes show where they overlap.
 - **Icons.** The icon registry is `Shell` state, so a view looks an icon up
   with `find_icon` and hands the kit the `Vector`. Every place has an icon: the

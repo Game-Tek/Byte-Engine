@@ -46,6 +46,7 @@ pub mod targets;
 pub use debug::debug_views::{DebugViewCatalog, DebugViews, ShownDebugViews};
 pub use debug::{
 	DebugDepthMode, DebugMesh, DebugMeshRenderPass, DebugSceneManager, DebugShape, HelperOverlayState, HelperSettings,
+	SelectionBounds,
 };
 pub use decal::Decal;
 pub use device::GraphicsDevice;

@@ -105,6 +105,8 @@ enum Job {
 	RestoreEntity { old_handle: Handle, response: LevelResponse },
 	/// Reads a mesh's bounds to frame an entity on Cmd+F without blocking.
 	FrameEntity { entity: Handle, req: AsyncRequest<Mesh> },
+	/// Reads a mesh's local AABB for drawing a visual selection box in the viewport.
+	SelectionBounds { mesh_id: String, req: AsyncRequest<Mesh> },
 	/// Reads a `.bemx` graph file to open its window.
 	OpenGraph { id: String, req: AsyncRequest<Vec<u8>> },
 	/// Reads a `.bema` variant file, then its parent `.bema` file, to open its window.
@@ -268,6 +270,21 @@ impl Preparing {
 		});
 	}
 
+	/// Reads a stored mesh's local bounding box asynchronously for viewport selection highlighting (deduplicated).
+	pub(super) fn load_selection_bounds(&mut self, inspector: &DefaultInspector, mesh_id: &str) {
+		if self
+			.jobs
+			.iter()
+			.any(|job| matches!(job, Job::SelectionBounds { mesh_id: existing, .. } if existing == mesh_id))
+		{
+			return;
+		}
+		self.jobs.push(Job::SelectionBounds {
+			mesh_id: mesh_id.to_owned(),
+			req: inspector.mesh_async(mesh_id),
+		});
+	}
+
 	/// Reads a `.bemx` graph source asynchronously to open it.
 	pub(super) fn open_graph(&mut self, inspector: &DefaultInspector, id: &str) {
 		self.jobs.push(Job::OpenGraph {
@@ -361,6 +378,7 @@ impl EditorRuntime {
 				Job::OpenMesh { .. }
 				| Job::PlaceMesh { .. }
 				| Job::FrameEntity { .. }
+				| Job::SelectionBounds { .. }
 				| Job::OpenGraph { .. }
 				| Job::OpenVariant { .. }
 				| Job::OpenVariantParent { .. }
@@ -560,6 +578,27 @@ impl EditorRuntime {
 					}
 					Err(TryRecvError::Empty) => false,
 				},
+				Job::SelectionBounds { req, .. } => match req.try_recv() {
+					Ok(res) => {
+						let Job::SelectionBounds { mesh_id, .. } = self.state.preparing.jobs.remove(index) else {
+							unreachable!()
+						};
+						let bounds = res.ok().and_then(|mesh| mesh.bounding_box()).map(|bounds| {
+							let (center, half) = (bounds.center(), bounds.half_extents());
+							crate::inspector::SelectionBounds {
+								center: [center.x(), center.y(), center.z()],
+								half_extents: [half.x(), half.y(), half.z()],
+							}
+						});
+						self.state.mesh_bounds.insert(mesh_id, bounds);
+						true
+					}
+					Err(TryRecvError::Disconnected) => {
+						self.state.preparing.jobs.remove(index);
+						true
+					}
+					Err(TryRecvError::Empty) => false,
+				},
 				Job::OpenGraph { req, .. } => match req.try_recv() {
 					Ok(res) => {
 						let Job::OpenGraph { id, .. } = self.state.preparing.jobs.remove(index) else {
@@ -740,6 +779,7 @@ impl EditorRuntime {
 						&load,
 						self.state.helpers_visible,
 						self.state.helpers,
+						self.ui.engine.ctx().snap,
 					);
 					let engine = match load.window {
 						None => Some(&mut self.ui.engine),

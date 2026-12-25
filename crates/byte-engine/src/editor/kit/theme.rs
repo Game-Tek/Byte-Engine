@@ -15,12 +15,14 @@ use crate::utils::RGBA;
 pub(crate) const MARGIN: f32 = 10.0;
 /// The gap between a panel's edge and its content.
 pub(crate) const INSET: f32 = 8.0;
-/// A panel's corner radius.
-pub(crate) const CORNER: f32 = 10.0;
+/// A panel's corner radius, which leaves [`INSET`] around the corners of a control in it, so the two are concentric.
+pub(crate) const CORNER: f32 = CONTROL_CORNER + INSET;
 /// The corner radius of a control inside a panel, such as a field, a row, or a button.
-pub(crate) const CONTROL_CORNER: f32 = 6.0;
-/// A squircle's exponent, for the softer corners Linear's surfaces have.
-pub(crate) const SQUIRCLE: f32 = 3.0;
+pub(crate) const CONTROL_CORNER: f32 = 9.0;
+/// The exponent of every rounded corner in the editor, pills and knobs included, which makes it a squircle; only a
+/// graph's plugs are circles. A squircle fills more of its corner than a circle does, so it takes a larger radius to
+/// look as round.
+pub(crate) const SQUIRCLE: f32 = 4.0;
 /// The height of a panel's title row.
 pub(crate) const HEADER_HEIGHT: f32 = 28.0;
 /// The height of a list's row.
@@ -173,6 +175,11 @@ pub(crate) fn typing(framed: bool) -> [ConcreteLayer; 3] {
 	}
 	let [fill, shadow, _] = well();
 	[fill, shadow, ConcreteLayer::default().color(ACCENT.into()).stroke(1.0)]
+}
+
+/// The tint behind a value that typing replaces, as over selected text.
+pub(crate) fn selected_text() -> ConcreteLayer {
+	solid(hex(ACCENT_RGB, 0.4))
 }
 
 /// A toggle on [`glass`]: a lighter pane of it, with a rim of its own, while chosen, otherwise clear with a faint lift under the pointer.

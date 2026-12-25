@@ -13,7 +13,7 @@ use super::preview_view::preview;
 use super::resource_panels::{Drawer, Side, base, hold};
 use super::Shell;
 use crate::editor::kit;
-use crate::editor::kit::theme::{CORNER, FIELD_HEIGHT, MUTED, ROW_GAP, SQUIRCLE, TEXT, VALUE_FONT, hairline, hex, solid, top_highlight};
+use crate::editor::kit::theme::{CONTROL_CORNER, FIELD_HEIGHT, MUTED, ROW_GAP, SQUIRCLE, TEXT, VALUE_FONT, hairline, hex, solid, top_highlight};
 use crate::ui::flow;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
@@ -253,7 +253,7 @@ async fn primitive_card(list: &mut EvaluationContext<Shell>, index: usize, card:
 		.container(|c| {
 			c.width(width.into())
 				.height(CARD_HEIGHT.into())
-				.corner_radius(CORNER * 0.6)
+				.corner_radius(CONTROL_CORNER)
 				.corner_exponent(SQUIRCLE)
 				.style([solid(hex(0xFFFFFF, 0.03)), top_highlight(0.05), hairline(0.35)])
 		})

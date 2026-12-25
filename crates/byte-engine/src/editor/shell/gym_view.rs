@@ -8,7 +8,7 @@
 
 use super::Shell;
 use crate::editor::kit;
-use crate::editor::kit::theme::{CORNER, SQUIRCLE, TEXT, panel, solid};
+use crate::editor::kit::theme::{CONTROL_CORNER, CORNER, SQUIRCLE, TEXT, panel, solid};
 use crate::editor::gym;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::flow;
@@ -80,7 +80,7 @@ async fn gym_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shel
 		.container(|c| {
 			c.width(picture_width.into())
 				.height(picture_height.into())
-				.corner_radius(6.0)
+				.corner_radius(CONTROL_CORNER)
 				.corner_exponent(SQUIRCLE)
 				.clip(true)
 		})

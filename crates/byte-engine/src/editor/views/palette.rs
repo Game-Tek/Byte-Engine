@@ -214,6 +214,10 @@ pub(crate) enum Kind {
 	TogglePause,
 	/// Advances world simulation time by one frame while paused.
 	StepFrame,
+	/// Toggles persistent gizmo snapping on or off.
+	ToggleSnap,
+	/// Toggles Move gizmo snapping between absolute world grid and relative drag increments.
+	ToggleSnapGrid,
 }
 
 impl Kind {
@@ -241,7 +245,9 @@ impl Kind {
 			Self::Waypoint(_) => GO_TO_WAYPOINT,
 			Self::SaveWaypoint | Self::SaveCamera => SAVE_WAYPOINT,
 			Self::Entity(_) => FIND_ENTITY,
-			Self::Helper(_) | Self::TogglePause | Self::StepFrame => OPEN_SETTING,
+			Self::Helper(_) | Self::TogglePause | Self::StepFrame | Self::ToggleSnap | Self::ToggleSnapGrid => {
+				OPEN_SETTING
+			}
 		}
 	}
 
@@ -262,6 +268,8 @@ impl Kind {
 					| Self::Entity(_)
 					| Self::TogglePause
 					| Self::StepFrame
+					| Self::ToggleSnap
+					| Self::ToggleSnapGrid
 			)
 	}
 }
@@ -329,6 +337,26 @@ impl Entry {
 		}
 	}
 
+	/// The entry for toggling persistent gizmo snapping.
+	pub(crate) fn toggle_snap(on: bool) -> Self {
+		Self {
+			detail: if on { "On" } else { "Off" }.to_owned(),
+			label: "Gizmo snap".to_owned(),
+			kind: Kind::ToggleSnap,
+			baked: true,
+		}
+	}
+
+	/// The entry for toggling Move gizmo snapping between absolute world grid and relative steps.
+	pub(crate) fn toggle_snap_grid(world_grid: bool) -> Self {
+		Self {
+			detail: if world_grid { "Grid" } else { "Relative" }.to_owned(),
+			label: "Gizmo snap: world grid".to_owned(),
+			kind: Kind::ToggleSnapGrid,
+			baked: true,
+		}
+	}
+
 	/// The name the row leads with: a resource's file name without its extension, or the whole label otherwise.
 	pub(crate) fn name(&self) -> &str {
 		match self.kind {
@@ -355,7 +383,9 @@ impl Entry {
 			| Kind::Entity(_)
 			| Kind::Helper(_)
 			| Kind::TogglePause
-			| Kind::StepFrame => &self.label,
+			| Kind::StepFrame
+			| Kind::ToggleSnap
+			| Kind::ToggleSnapGrid => &self.label,
 		}
 	}
 }

@@ -167,18 +167,38 @@ impl HelperSettings {
 	}
 }
 
+/// Local-space bounding box (`center` and `half_extents`) used to draw a visual selection frame around a selected
+/// mesh or entity in the viewport.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SelectionBounds {
+	/// Bounding-box center in the entity's local space.
+	pub center: [f32; 3],
+	/// Non-negative half-extents along each local axis.
+	pub half_extents: [f32; 3],
+}
+
+impl SelectionBounds {
+	/// Returns whether every coordinate is finite and every half-extent is non-negative.
+	pub fn is_valid(self) -> bool {
+		self.center.iter().all(|v| v.is_finite())
+			&& self.half_extents.iter().all(|v| v.is_finite() && *v >= 0.0)
+	}
+}
+
 /// Authoring overlay state published by a client (such as the in-game editor or a debug webpage) through
 /// [`crate::inspector::DefaultInspector::set_helpers`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HelperOverlayState {
 	/// Whether the client overlay is actively showing helpers (e.g. while the editor is open on the scene).
 	pub active: bool,
 	/// Per-category toggles requested while [`Self::active`] is `true`.
 	pub categories: HelperSettings,
-	/// Selected entity handle, rendered highlighted with expanded extents.
+	/// Selected entity handle, rendered highlighted with expanded extents (or a selection wireframe box for meshes).
 	pub selected: Option<Handle>,
 	/// Hovered entity handle, rendered highlighted with expanded extents.
 	pub hovered: Option<Handle>,
+	/// Optional local-space bounds of [`Self::selected`] (e.g. a stored mesh's AABB) for the viewport selection frame.
+	pub selection_bounds: Option<SelectionBounds>,
 }
 
 /// Shared non-blocking bridge for [`HelperOverlayState`] owned by [`crate::inspector::DefaultInspector`] and read by
@@ -282,6 +302,8 @@ pub(crate) struct HelperStore {
 	particles: TrackedSet<ParticleEmitter, ()>,
 	fields: TrackedSet<VectorField, ()>,
 	waypoints: TrackedSet<Waypoint, ()>,
+	/// Latest resolved world transform of [`HelperOverlayState::selected`] for viewport selection framing.
+	selected_transform: Option<(Handle, Transform)>,
 }
 
 impl HelperStore {
@@ -312,6 +334,7 @@ impl HelperStore {
 			particles: TrackedSet::new(world),
 			fields: TrackedSet::new(world),
 			waypoints: TrackedSet::new(world),
+			selected_transform: None,
 		}
 	}
 
@@ -391,15 +414,38 @@ impl HelperStore {
 		if settings.show_waypoints() {
 			self.waypoints.sync_transforms(transforms);
 		}
+		self.selected_transform = self
+			.overlay
+			.selected
+			.and_then(|handle| transforms.get(handle).cloned().map(|transform| (handle, transform)));
 	}
 
-	/// Emits wireframe [`DebugMesh`]es for every enabled scene helper visible to `sink`.
+	/// Returns whether `handle` is already rendered by an enabled intangible helper category.
+	fn has_enabled_helper(&self, handle: Handle, settings: HelperSettings) -> bool {
+		(settings.show_cameras() && self.cameras.entries.contains_key(&handle))
+			|| (settings.show_point_lights() && self.point_lights.entries.contains_key(&handle))
+			|| (settings.show_cone_lights() && self.cone_lights.entries.contains_key(&handle))
+			|| (settings.show_directional_lights() && self.directional_lights.entries.contains_key(&handle))
+			|| (settings.show_decals() && self.decals.entries.contains_key(&handle))
+			|| (settings.show_particles() && self.particles.entries.contains_key(&handle))
+			|| (settings.show_fields() && self.fields.entries.contains_key(&handle))
+			|| (settings.show_waypoints() && self.waypoints.entries.contains_key(&handle))
+	}
+
+	/// Emits wireframe [`DebugMesh`]es for every enabled scene helper and the viewport selection highlight visible to `sink`.
 	pub(crate) fn emit(&self, sink: &Sink, mut visit: impl FnMut(DebugMesh)) {
 		let settings = self.effective_settings();
+		let active_camera = sink.camera();
+		if let Some((selected, transform)) = &self.selected_transform
+			&& self.overlay.selected == Some(*selected)
+			&& active_camera != Some(*selected)
+			&& !self.has_enabled_helper(*selected, settings)
+		{
+			emit_selection_highlight(transform, self.overlay.selection_bounds, &mut visit);
+		}
 		if !settings.any_enabled() {
 			return;
 		}
-		let active_camera = sink.camera();
 		let aspect = sink.view().aspect_ratio();
 		let aspect = if aspect.is_finite() && aspect > 0.0 {
 			aspect
@@ -476,6 +522,58 @@ impl HelperStore {
 		if settings.show_waypoints() {
 			for (&handle, entry) in &self.waypoints.entries {
 				emit_waypoint(&entry.transform, focus_of(handle), &mut visit);
+			}
+		}
+	}
+}
+
+/// Emits a crisp oriented wireframe bounding box (depth-tested) plus L-shaped corner brackets (x-ray overlay) around
+/// the currently selected mesh or entity in the viewport.
+fn emit_selection_highlight(
+	transform: &Transform,
+	bounds: Option<SelectionBounds>,
+	visit: &mut impl FnMut(DebugMesh),
+) {
+	let bounds = bounds.filter(|bounds| bounds.is_valid()).unwrap_or(SelectionBounds {
+		center: [0.0; 3],
+		half_extents: [DEFAULT_SELECTION_HALF; 3],
+	});
+	let position = transform.position();
+	let orientation = transform.orientation();
+	let scale = transform.scale();
+	let local_center = Vector::new(
+		bounds.center[0] * scale.x(),
+		bounds.center[1] * scale.y(),
+		bounds.center[2] * scale.z(),
+	);
+	let world_center = position + orientation.rotate_vector(local_center);
+	let half = Vector::new(
+		(bounds.half_extents[0] * scale.x().abs()).max(MIN_SELECTION_HALF),
+		(bounds.half_extents[1] * scale.y().abs()).max(MIN_SELECTION_HALF),
+		(bounds.half_extents[2] * scale.z().abs()).max(MIN_SELECTION_HALF),
+	);
+
+	// Depth-tested oriented wireframe box hugs the visible mesh without cluttering occluded geometry.
+	visit(scene_mesh(
+		DebugShape::Box {
+			center: world_center,
+			half_extents: half,
+			orientation,
+		},
+		SELECTION_BOX_COLOR,
+	));
+
+	// Overlay corner brackets remain visible even when the selected entity sits behind walls or props.
+	let [x_axis, y_axis, z_axis] = orientation.axes();
+	let tick = |extent: f32| (extent * 0.35).clamp(0.04, 0.35).min(extent);
+	let (tx, ty, tz) = (tick(half.x()), tick(half.y()), tick(half.z()));
+	for sx in [-1.0_f32, 1.0] {
+		for sy in [-1.0_f32, 1.0] {
+			for sz in [-1.0_f32, 1.0] {
+				let corner = world_center + x_axis * (sx * half.x()) + y_axis * (sy * half.y()) + z_axis * (sz * half.z());
+				visit(overlay_segment(corner, corner - x_axis * (sx * tx), SELECTION_BRACKET_COLOR));
+				visit(overlay_segment(corner, corner - y_axis * (sy * ty), SELECTION_BRACKET_COLOR));
+				visit(overlay_segment(corner, corner - z_axis * (sz * tz), SELECTION_BRACKET_COLOR));
 			}
 		}
 	}
@@ -968,6 +1066,10 @@ fn segment(start: Point, end: Point, color: RGBA) -> DebugMesh {
 	scene_mesh(DebugShape::Segment { start, end }, color)
 }
 
+fn overlay_segment(start: Point, end: Point, color: RGBA) -> DebugMesh {
+	DebugMesh::new(DebugShape::Segment { start, end }, color).depth_mode(DebugDepthMode::Ignore)
+}
+
 const DEFAULT_CAMERA_ASPECT: f32 = 16.0 / 9.0;
 const CAMERA_ICON_DEPTH: f32 = 0.55;
 const CAMERA_COLOR: RGBA = RGBA::new(0.2, 0.85, 1.0, 0.9);
@@ -980,6 +1082,10 @@ const FIELD_COLOR: RGBA = RGBA::new(0.2, 0.95, 0.7, 0.8);
 const FIELD_VOLUME_COLOR: RGBA = RGBA::new(0.2, 0.95, 0.7, 0.4);
 const WAYPOINT_COLOR: RGBA = RGBA::new(1.0, 0.82, 0.2, 0.9);
 const WAYPOINT_RING_COLOR: RGBA = RGBA::new(1.0, 0.82, 0.2, 0.45);
+const SELECTION_BOX_COLOR: RGBA = RGBA::new(1.0, 0.72, 0.18, 0.92);
+const SELECTION_BRACKET_COLOR: RGBA = RGBA::new(1.0, 0.85, 0.35, 0.78);
+const DEFAULT_SELECTION_HALF: f32 = 0.25;
+const MIN_SELECTION_HALF: f32 = 0.02;
 
 const POINT_LIGHT_CORE_RADIUS: f32 = 0.12;
 const POINT_LIGHT_TICK_INNER: f32 = 0.16;
@@ -1124,6 +1230,7 @@ mod tests {
 			categories: HelperSettings::default(),
 			selected: Some(dof_camera),
 			hovered: None,
+			selection_bounds: None,
 		});
 		assert!(harness.store.poll_changes());
 		let with_selection = harness.emit(&test_sink(None));
@@ -1209,6 +1316,7 @@ mod tests {
 			categories: HelperSettings::default(),
 			selected: None,
 			hovered: Some(point_handle),
+			selection_bounds: None,
 		});
 		harness.sync();
 		let hovered = harness.emit(&sink);
@@ -1273,6 +1381,7 @@ mod tests {
 			categories: HelperSettings::editor_defaults(),
 			selected: Some(field),
 			hovered: Some(decal),
+			selection_bounds: None,
 		});
 		harness.sync();
 
@@ -1302,6 +1411,59 @@ mod tests {
 		)));
 
 		// Deactivating the overlay hides editor helpers when no `render.helpers.*` config is set.
+		harness.service.set(HelperOverlayState::default());
+		harness.sync();
+		assert!(harness.emit(&sink).is_empty());
+	}
+
+	#[test]
+	fn visual_selection_draws_oriented_box_and_corner_brackets_for_non_helper_entities() {
+		let mut harness = Harness::new();
+		let crate_handle = Handle::new();
+		harness
+			.world
+			.channel::<TransformationUpdate>()
+			.send(TransformationUpdate::new(
+				crate_handle,
+				Transform::new(
+					Point::new(2.0, 1.0, 0.0),
+					Scale::new(2.0, 1.0, 3.0),
+					Orientation::identity(),
+				),
+			));
+
+		// Even with intangible helpers toggled off, selecting a mesh entity draws its oriented selection box + 24 brackets.
+		harness.service.set(HelperOverlayState {
+			active: false,
+			categories: HelperSettings::default(),
+			selected: Some(crate_handle),
+			hovered: None,
+			selection_bounds: Some(SelectionBounds {
+				center: [0.0, 0.5, 0.0],
+				half_extents: [0.5, 0.5, 0.5],
+			}),
+		});
+		harness.sync();
+
+		let sink = test_sink(None);
+		let emitted = harness.emit(&sink);
+		assert!(emitted.iter().all(|mesh| valid_debug_mesh(*mesh)));
+		// 1 depth-tested oriented wireframe box + 24 overlay corner bracket segments (8 corners × 3 axes).
+		assert_eq!(emitted.len(), 25);
+		assert!(emitted.iter().any(|mesh| matches!(
+			mesh.shape(),
+			DebugShape::Box { center, half_extents, .. }
+				if center == Point::new(2.0, 1.5, 0.0) && half_extents == Vector::new(1.0, 0.5, 1.5)
+		)));
+		assert_eq!(
+			emitted
+				.iter()
+				.filter(|mesh| mesh.selected_depth_mode() == DebugDepthMode::Ignore)
+				.count(),
+			24
+		);
+
+		// Clearing selection removes the visual selection cage completely.
 		harness.service.set(HelperOverlayState::default());
 		harness.sync();
 		assert!(harness.emit(&sink).is_empty());

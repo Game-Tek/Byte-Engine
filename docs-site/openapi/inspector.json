@@ -3419,6 +3419,25 @@
 					"extents": { "type": "boolean", "default": false }
 				}
 			},
+			"SelectionBounds": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["center", "half_extents"],
+				"properties": {
+					"center": {
+						"type": "array",
+						"items": { "type": "number" },
+						"minItems": 3,
+						"maxItems": 3
+					},
+					"half_extents": {
+						"type": "array",
+						"items": { "type": "number", "minimum": 0 },
+						"minItems": 3,
+						"maxItems": 3
+					}
+				}
+			},
 			"HelperOverlayState": {
 				"type": "object",
 				"additionalProperties": false,
@@ -3426,7 +3445,13 @@
 					"active": { "type": "boolean", "default": false },
 					"categories": { "$ref": "#/components/schemas/HelperSettings" },
 					"selected": { "type": ["integer", "null"], "minimum": 1 },
-					"hovered": { "type": ["integer", "null"], "minimum": 1 }
+					"hovered": { "type": ["integer", "null"], "minimum": 1 },
+					"selection_bounds": {
+						"oneOf": [
+							{ "$ref": "#/components/schemas/SelectionBounds" },
+							{ "type": "null" }
+						]
+					}
 				}
 			},
 			"ViewportSnapshot": {

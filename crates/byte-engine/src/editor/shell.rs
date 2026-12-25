@@ -26,7 +26,7 @@ pub(crate) use panels::{Mount, Registration};
 pub(crate) use resource_panels::{fits, open_room};
 
 use crate::core::handle::Handle;
-use crate::editor::interaction::gizmo::Tool;
+use crate::editor::interaction::gizmo::{SnapConfig, Tool};
 use crate::editor::kit::theme::{
 	ACCENT, ACCENT_LIGHT, AXIS_COLORS, CONTROL_CORNER, CORNER, DANGER, FIELD_HEIGHT, INSET, MARGIN, MUTED, ROW_GAP, ROW_HEIGHT,
 	SQUIRCLE, TEXT, TextRole, VALUE_FONT, hex, solid,
@@ -62,6 +62,9 @@ pub(crate) enum ShellAction {
 	ZoomPreview(f32),
 	TogglePause,
 	StepFrame,
+	ToggleSnap,
+	ToggleSnapGrid,
+	CycleSnapStep,
 }
 
 /// Reactive UI state updated by [`Editor::frame`](crate::editor::Editor::frame); custom app panels access it via [`Panel`](crate::editor::Panel) inside [`EvaluationContext`].
@@ -86,12 +89,16 @@ pub struct Shell {
 	pub(crate) pointed: bool,
 	/// The selected entity while the search finds it, whose row stays over the list as the list scrolls.
 	pub(crate) pinned: Option<Handle>,
+	/// Where the scene list's scroll bar starts and ends down the window while it shows, for the row beside it.
+	scene_bar: Option<[f32; 2]>,
 	/// The other filtered entity handles in display order from [`Editor::frame`](crate::editor::Editor::frame); changes bump `scene_revision`.
 	pub(crate) shown: Vec<Handle>,
 	/// The editor's modes, from the scene up: what shows, and what takes input.
 	pub(crate) layers: Layers,
 	/// What the gizmo does to the selection, as the toolbar picked it.
 	pub(crate) tool: Tool,
+	/// Persistent gizmo snap settings (toggle, world-grid mode, and per-tool step preset).
+	pub(crate) snap: SnapConfig,
 	/// Whether world simulation time is currently paused, synced from [`DefaultInspector::time`].
 	pub(crate) paused: bool,
 	/// Queued UI→Editor commands drained once per frame.
@@ -154,9 +161,11 @@ impl Shell {
 			searching: false,
 			pointed: false,
 			pinned: None,
+			scene_bar: None,
 			shown: Vec::new(),
 			layers: Layers::default(),
 			tool: Tool::Move,
+			snap: SnapConfig::default(),
 			paused: false,
 			pending: smallvec::SmallVec::new(),
 			gym_image: None,
@@ -245,18 +254,13 @@ impl Shell {
 /// The width of the scene drawer while it's whole, and of the entity's drawer beside it while it's slim. As they're
 /// equal, the two trade places in the same room: whichever is covered shows [`SLIM_WIDTH`] of itself.
 const PANEL_WIDTH: f32 = 300.0;
-/// The inset on the left of the slim scene drawer: small, so an icon in the middle of the drawer also looks centered in
-/// the selected row's square, which reaches the drawer's right edge.
-const SLIM_INSET: f32 = 2.0;
-/// The width of the scene drawer while it shows only its icons: past the inset, what shows of a row is a square.
-const SLIM_WIDTH: f32 = SLIM_INSET + ROW_HEIGHT;
-/// The room at the sides of a row of the scene list, which puts its icon in the middle of the slim drawer.
-const ROW_PADDING: f32 = (SLIM_WIDTH - ICON_SIZE) * 0.5 - SLIM_INSET;
-/// The room inside the entity's name field before its text.
-const NAME_PADDING: f32 = 8.0;
-/// The room between a row's icon and its name, which starts the name exactly where the entity's drawer shows it in its
-/// name field, so the two read as one.
-const ICON_GAP: u32 = (SLIM_WIDTH + NAME_PADDING - ROW_PADDING - ICON_SIZE) as u32;
+/// The width of the scene drawer while it shows only its icons: between the insets, what shows of a row is a square.
+const SLIM_WIDTH: f32 = ROW_HEIGHT + INSET * 2.0;
+/// The room at the sides of a row of the scene list, which puts its icon in the middle of the row's square.
+const ROW_PADDING: f32 = (ROW_HEIGHT - ICON_SIZE) * 0.5;
+/// The room between a row's icon and its name: the search field's between its icon and its text, so the names line up
+/// with the text under them.
+const ICON_GAP: u32 = ROW_PADDING as u32;
 /// How much of the window's left the scene drawer and the entity's cover together, whether or not an entity is selected.
 pub(crate) const DRAWERS_WIDTH: f32 = SLIM_WIDTH + PANEL_WIDTH;
 /// The width of what either drawer holds, inside its insets.
@@ -273,9 +277,9 @@ const ROW_LABEL_WIDTH: f32 = 54.0;
 const ICON_SIZE: f32 = 14.0;
 const TOOL_WIDTH: f32 = 64.0;
 pub(crate) const TOOL_HEIGHT: f32 = 26.0;
-/// Leaves the tools as much room as the difference between the toolbar's corner radius and theirs, so the corners are
-/// concentric.
-const TOOLBAR_HEIGHT: f32 = TOOL_HEIGHT + (CORNER - CONTROL_CORNER) * 2.0;
+/// The room around the tools in a toolbar, and what its corners' radius is over theirs, so the corners are concentric.
+const TOOLBAR_INSET: f32 = 4.0;
+const TOOLBAR_HEIGHT: f32 = TOOL_HEIGHT + TOOLBAR_INSET * 2.0;
 
 /// Builds the chrome, then follows the scene, the selection, and whether the editor is open.
 pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
@@ -306,20 +310,15 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	let whole = root
 		.animation(drawer::shown(1.0), move |frame, v| {
 			let width = SLIM_WIDTH + (PANEL_WIDTH - SLIM_WIDTH) * v.current;
-			// As the drawer turns slim, its content moves left into the smaller inset, and its inset on the right shrinks
-			// to the seam's line.
-			let shift = (INSET - SLIM_INSET) * (1.0 - v.current);
-			let right = 1.0 + (INSET - 1.0) * v.current;
-			let inner = width - (INSET - shift) - right;
+			let inner = width - INSET * 2.0;
 			frame.update_container(frame_id, |c| {
 				c.display_width((kit::TUCK + width).into()).style(theme::shelf(v.current))
 			});
 			for id in [content_id, well] {
 				frame.update_container(id, |c| c.display_width(inner.into()));
 			}
-			frame.update_container(content_id, |c| c.transform(Transform::identity().translate_x(-shift)));
-			frame.update_curve(seam_line, |c| seam_outline(c, width, shift));
-			frame.update_container(seam_recess, |c| seam_recess_place(c, width, shift, v.current));
+			frame.update_curve(seam_line, |c| seam_outline(c, width));
+			frame.update_container(seam_recess, |c| seam_recess_place(c, width, v.current));
 			frame.update_container(divider_id, |c| c.transform(Transform::identity().translate_x(width)));
 		})
 		.await;
@@ -493,15 +492,6 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (EvaluationContex
 				.height(Sizing::fill())
 				.clip(true)
 				.scroll(Scroll::y())
-				.flow(flow::column)
-		})
-		.await;
-	// Apart from the list, so the rows shrink beside the scroll bar.
-	let mut rows = list
-		.element("rows")
-		.container(|c| {
-			c.width(Sizing::full())
-				.height(Sizing::fit())
 				.flow(flow::column_with_gap(ROW_GAP))
 				.placement(make_room)
 		})
@@ -517,9 +507,9 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (EvaluationContex
 		})
 		.await;
 	let empty = kit::label(&mut empty_line, "text", "", TextRole::Label).await;
-	rows.each(|shell: &Shell| &shell.shown, async |ctx, handle| row(ctx, handle).await)
+	list.each(|shell: &Shell| &shell.shown, async |ctx, handle| row(ctx, handle).await)
 		.await;
-	kit::scroll_bar(&mut list, Some(rows)).await;
+	kit::scroll_bar(&mut list, |shell: &mut Shell, bar| shell.scene_bar = bar).await;
 	(list, empty)
 }
 
@@ -555,7 +545,7 @@ async fn seam(frame: &mut EvaluationContext<Shell>) -> (EvaluationContext<Shell>
 				.corner_radii([CONTROL_CORNER, 0.0, 0.0, CONTROL_CORNER])
 				.corner_exponent(SQUIRCLE)
 				.hit_testable(false);
-			seam_recess_place(c, PANEL_WIDTH, 0.0, 1.0)
+			seam_recess_place(c, PANEL_WIDTH, 1.0)
 		})
 		.await;
 	// The shade is wider than the recess ever is, so the clip cuts its right edge off and leaves that side open.
@@ -574,40 +564,37 @@ async fn seam(frame: &mut EvaluationContext<Shell>) -> (EvaluationContext<Shell>
 	let recess = recess.id();
 	let line = seam
 		.element("line")
-		.curve(|c| seam_outline(c.style([theme::selection_edge()]), PANEL_WIDTH, 0.0))
+		.curve(|c| seam_outline(c.style([theme::selection_edge()]), PANEL_WIDTH))
 		.await
 		.id();
 	(seam, line, recess)
 }
 
 /// Fits the selected row's recess inside the seam of a scene drawer that shows `width` of itself, `over` of the way
-/// open. `shift` moves its left side as it does the seam's.
+/// open.
 fn seam_recess_place(
 	recess: Properties<crate::ui::Container>,
 	width: f32,
-	shift: f32,
 	over: f32,
 ) -> Properties<crate::ui::Container> {
-	let across = width - INSET + shift;
+	let across = width - INSET;
 	recess
-		.transform(Transform::identity().translate_x(-shift))
 		.display_width(across.into())
 		.style([theme::opening(across, over)])
 }
 
 /// Routes the seam of a scene drawer that shows `width` of itself: down the drawers' shared edge, except around the
-/// selected row, whose outline flares into it as a browser's tab does. The row's left side sits `shift` left of the
-/// drawer's inset.
-fn seam_outline(curve: Properties<Curve>, width: f32, shift: f32) -> Properties<Curve> {
+/// selected row, whose outline flares into it as a browser's tab does.
+fn seam_outline(curve: Properties<Curve>, width: f32) -> Properties<Curve> {
 	// The corners match the row's recess, whose edge is half a unit outside the line's middle.
 	const R: f32 = CONTROL_CORNER - 0.5;
 	/// How far from the corner a cubic's control points sit to draw a [`SQUIRCLE`]'s, as a fraction of the radius: it puts
-	/// the cubic's middle on the superellipse's, `1 - 2^(-1/3)` of the radius in from both sides.
-	const K: f32 = R * 0.2168;
+	/// the cubic's middle on the superellipse's, `1 - 2^(-1/4)` of the radius in from both sides.
+	const K: f32 = R * 0.0909;
 	// The line's middle runs half a unit inside the row, which puts the one-unit line on whole units.
 	const TOP: f32 = LIST_TOP + 0.5;
 	const BOTTOM: f32 = LIST_TOP + ROW_HEIGHT - 0.5;
-	let left = 0.5 - shift;
+	let left = 0.5;
 	let edge = width - INSET - 0.5;
 	curve
 		.clear_segments()
@@ -716,7 +703,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			.padding(palette::INSET, palette::INSET)
 			.flow(flow::column_with_gap(palette::GAP as u32))
 			.opacity(0.0)
-			.transform(look(0.0))
+			.transform(look(0.0, Edge::Top))
 	})
 	.await;
 	// The scope's prompt fills in the hint with the first results.
@@ -734,7 +721,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	let frame_id = frame.id();
 	let arrival = ctx
 		.animation(drawer::shown(0.0), move |frame, v| {
-			frame.update_container(frame_id, |c| c.opacity(v.current).transform(look(v.current)))
+			frame.update_container(frame_id, |c| c.opacity(v.current).transform(look(v.current, Edge::Top)))
 		})
 		.await;
 	arrival
@@ -832,12 +819,24 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	frame
 }
 
-/// Drop-in/scale transform for the palette panel animated by `shown` in `[0, 1]`.
-fn look(shown: f32) -> Transform {
+/// The `Edge` enum is the side of the window a floating surface arrives from; see [`look`].
+#[derive(Clone, Copy)]
+enum Edge {
+	Top,
+	Bottom,
+}
+
+/// Where a floating surface, such as the palette or the hint bar, draws while `shown`, from 0, hidden, to 1, in place,
+/// animates it in from `edge`: a short slide and a slight growth, so they all move alike.
+fn look(shown: f32, edge: Edge) -> Transform {
+	let (side, origin) = match edge {
+		Edge::Top => (-1.0, 0.0),
+		Edge::Bottom => (1.0, 1.0),
+	};
 	Transform::identity()
-		.translate_y(-10.0 * (1.0 - shown))
+		.translate_y(side * 10.0 * (1.0 - shown))
 		.scale(0.96 + 0.04 * shown)
-		.origin(UiPoint::new(0.5, 0.0))
+		.origin(UiPoint::new(0.5, origin))
 }
 
 /// Active palette rows/prompt, or the active setting editor's rows when editing a setting over the palette.
@@ -864,7 +863,7 @@ async fn palette_row(
 		.container(|c| {
 			c.width(width.into())
 				.height(palette::ROW_HEIGHT.into())
-				.corner_radius(6.0)
+				.corner_radius(CONTROL_CORNER)
 				.corner_exponent(SQUIRCLE)
 				.clip(false)
 				.padding(12.0, 0.0)
@@ -878,7 +877,7 @@ async fn palette_row(
 		.container(|c| {
 			c.width(ROW_PICTURE.into())
 				.height(ROW_PICTURE.into())
-				.corner_radius(4.0)
+				.corner_radius(6.0)
 				.corner_exponent(SQUIRCLE)
 				.clip(true)
 				.flow(flow::center)
@@ -938,7 +937,9 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		palette::Kind::Setting(_)
 		| palette::Kind::Helper(_)
 		| palette::Kind::TogglePause
-		| palette::Kind::StepFrame => [hex(0x7FE3E0, 1.0), hex(0x2BA8A4, 1.0)],
+		| palette::Kind::StepFrame
+		| palette::Kind::ToggleSnap
+		| palette::Kind::ToggleSnapGrid => [hex(0x7FE3E0, 1.0), hex(0x2BA8A4, 1.0)],
 		palette::Kind::MainScreen => [ACCENT_LIGHT, ACCENT],
 		palette::Kind::NewLevel
 		| palette::Kind::Folder
@@ -976,6 +977,9 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle) {
 		.element("mark")
 		.container(|c| c.width(ICON_SIZE.into()).height(ICON_SIZE.into()).flow(flow::row))
 		.await;
+	// The pinned row is over the list, so the bar is never beside it, only near.
+	let clear = move |shell: &Shell| shell.scene_bar.filter(|_| shell.pinned != Some(handle));
+	kit::make_way(&mut row.element, clear).await;
 	// The mark's icon, by its purpose.
 	let mut marked: Option<(&'static str, EvaluationContext<Shell>)> = None;
 	let mut label = kit::label(&mut row.element, "label", "", TextRole::Body).await;
@@ -1195,8 +1199,8 @@ async fn entity_drawer(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shel
 				.flow(flow::column_with_gap(BLOCK_GAP as u32))
 		})
 		.await;
-	// The bar fits in the inset, beside the blocks.
-	kit::scroll_bar(&mut blocks, None).await;
+	// The bar fits in the inset, beside the blocks, so none makes way.
+	kit::scroll_bar(&mut blocks, |_, _| {}).await;
 
 	let fields = Fields {
 		head,
@@ -1357,55 +1361,46 @@ pub(crate) async fn find_icon(ctx: &EvaluationContext<Shell>, purpose: &'static 
 
 /// Editable entity name field (shows `–` with no selection; ignores empty submissions).
 async fn name_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
-	let mut field = kit::Field::declare(ctx, "well", width, true, |c| c.label("Name").padding(NAME_PADDING, 0.0)).await;
-	let mut text = kit::label(&mut field.well, "name", "–", TextRole::Body).await;
-	let mut shown = None;
-	// What the well shows and typing starts from, and the name it replaces.
+	let mut field = kit::Field::declare(ctx, "well", width, true, TextRole::Body, None, |c| c.label("Name")).await;
+	// The entity, what the well shows and typing starts from, and the name it replaces.
 	let mut current = ctx.proactive(|shell: &Shell| {
 		shell
 			.selection()
-			.map(|entity| (entity.label().to_owned(), entity.name.clone()))
+			.map(|entity| (entity.handle, entity.label().to_owned(), entity.name.clone()))
 	});
 	loop {
 		let clicked = select! {
 			_ = field.clicked() => true,
 			_ = current.next() => false,
 		};
-		if clicked {
-			let Some((label, name)) = current.latest().cloned().flatten() else {
-				continue;
-			};
-			text.update_text(|t| t.content("")).await;
-			let typed = field.type_text(&label, typing).await;
-			if let Some(typed) = typed
-				.map(|typed| typed.trim().to_owned())
-				.filter(|typed| !typed.is_empty() && *typed != name)
-			{
-				ctx.with(move |shell: &mut Shell| shell.edit_selection(Change::Name(typed)))
-					.await;
-			}
-			shown = None;
+		let entity = current.latest().cloned().flatten();
+		if !clicked {
+			field.show(entity.as_ref().map_or("–", |(_, label, _)| label), TEXT).await;
+			continue;
 		}
-		let label = current.latest().cloned().flatten().map(|(label, _)| label);
-		if shown != Some(label.clone()) {
-			text.update_text(|t| t.content(label.as_deref().unwrap_or("–"))).await;
-			shown = Some(label);
+		let Some((entity, _, name)) = entity else {
+			continue;
+		};
+		if let Some(typed) = field
+			.type_text(typing)
+			.await
+			.map(|typed| typed.trim().to_owned())
+			.filter(|typed| !typed.is_empty() && *typed != name)
+		{
+			// The entity that was clicked, since the press that ended the typing may have picked another.
+			ctx.with(move |shell: &mut Shell| shell.queue(ShellAction::EditEntity(entity, Change::Name(typed))))
+				.await;
 		}
 	}
 }
 
 /// Scrubbable/typable setting field (`framed` draws its own well; unframed shares a parent vector well).
 async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Setting, width: f32, framed: bool) {
-	let mut field = kit::Field::declare(ctx, "well", width, framed, |c| c.label(setting.label)).await;
-	let label_color = setting.axis().map_or(MUTED, |axis| AXIS_COLORS[axis]);
-	field
-		.well
-		.element("label")
-		.text(setting.label, |t| {
-			kit::text_style(TextRole::Detail)(t).style([solid(label_color)])
-		})
-		.await;
-	let mut value = kit::label(&mut field.well, "value", "–", TextRole::Value).await;
+	let caption = (setting.label, setting.axis().map_or(MUTED, |axis| AXIS_COLORS[axis]));
+	let mut field = kit::Field::declare(ctx, "well", width, framed, TextRole::Value, Some(caption), |c| {
+		c.label(setting.label)
+	})
+	.await;
 
 	// The selection when the pointer pressed, which a scrub measures from, and the setting's value then.
 	let mut pressed: Option<(SceneEntity, Option<f32>)> = None;
@@ -1434,10 +1429,8 @@ async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Set
 			}
 			Some(kit::Scrub::Released) => pressed = None,
 			Some(kit::Scrub::Clicked) => {
-				if pressed.take().is_some() {
-					value.update_text(|t| t.content("")).await;
-					type_setting(ctx, &mut field, setting).await;
-					shown = None;
+				if let Some((entity, _)) = pressed.take() {
+					type_setting(ctx, &mut field, setting, entity.handle).await;
 				}
 			}
 			None => {}
@@ -1450,19 +1443,26 @@ async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Set
 				Some(value) => setting.display(value, &mut text),
 				None => text.replace_range(.., "–"),
 			}
-			value.update_text(|t| t.content(&text)).await;
+			field.show(&text, TEXT).await;
 		}
 	}
 }
 
-/// Reads a typed value into `setting`, ignoring unparseable or rejected inputs.
-async fn type_setting(ctx: &mut EvaluationContext<Shell>, field: &mut kit::Field<Shell>, setting: &'static Setting) {
-	let Some(value) = field.type_text("", typing).await.and_then(|typed| setting.parse(&typed)) else {
+/// Reads a typed value into `setting` of `entity`, ignoring unparseable or rejected inputs.
+async fn type_setting(
+	ctx: &mut EvaluationContext<Shell>,
+	field: &mut kit::Field<Shell>,
+	setting: &'static Setting,
+	entity: Handle,
+) {
+	let Some(value) = field.type_text(typing).await.and_then(|typed| setting.parse(&typed)) else {
 		return;
 	};
+	// The entity that was clicked, as it is now, since the press that ended the typing may have picked another.
 	ctx.with(move |shell: &mut Shell| {
-		if let Some(change) = shell.selection().and_then(|entity| setting.with(entity, value)) {
-			shell.edit_selection(change);
+		let current = shell.scene.iter().find(|scene| scene.handle == entity);
+		if let Some(change) = current.and_then(|current| setting.with(current, value)) {
+			shell.queue(ShellAction::EditEntity(entity, change));
 		}
 	})
 	.await;
@@ -1478,7 +1478,8 @@ async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 			// As wide as its tools, with the same room beside them as above and below.
 			.width(Sizing::fit())
 			.height(TOOLBAR_HEIGHT.into())
-			.padding((TOOLBAR_HEIGHT - TOOL_HEIGHT) * 0.5, 0.0)
+			.corner_radius(CONTROL_CORNER + TOOLBAR_INSET)
+			.padding(TOOLBAR_INSET, 0.0)
 			.flow(flow::centered_row_with_gap(4))
 			.transform(toolbar_transform(0.0))
 			.opacity(0.0)
@@ -1490,6 +1491,27 @@ async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 			.component(async move |ctx| tool_button(ctx, tool).await)
 			.await;
 	}
+	toolbar
+		.element("snap_divider")
+		.container(|c| {
+			c.width(1.0.into())
+				.height((TOOL_HEIGHT - 8.0).into())
+				.hit_testable(false)
+				.style([solid(hex(0xFFFFFF, 0.14))])
+		})
+		.await;
+	toolbar
+		.element("snap_toggle")
+		.component(async |ctx| snap_toggle_button(ctx).await)
+		.await;
+	toolbar
+		.element("snap_step")
+		.component(async |ctx| snap_step_button(ctx).await)
+		.await;
+	toolbar
+		.element("snap_grid")
+		.component(async |ctx| snap_grid_button(ctx).await)
+		.await;
 
 	// The engine slides the toolbar in as an entity is selected and out once none is.
 	let id = toolbar.id();
@@ -1522,7 +1544,8 @@ async fn playback(ctx: &mut EvaluationContext<Shell>) {
 			.position(Position::anchored(Anchor::End(MARGIN), Anchor::Start(MARGIN)))
 			.width(Sizing::fit())
 			.height(TOOLBAR_HEIGHT.into())
-			.padding((TOOLBAR_HEIGHT - TOOL_HEIGHT) * 0.5, 0.0)
+			.corner_radius(CONTROL_CORNER + TOOLBAR_INSET)
+			.padding(TOOLBAR_INSET, 0.0)
 			.flow(flow::centered_row_with_gap(4))
 			.transform(toolbar_transform(0.0))
 			.opacity(0.0)
@@ -1581,6 +1604,66 @@ async fn step_button(ctx: &mut EvaluationContext<Shell>) {
 	loop {
 		button.clicked().await;
 		ctx.with(|shell: &mut Shell| shell.queue(ShellAction::StepFrame)).await;
+	}
+}
+
+/// Toggle button inside [`toolbar`] enabling or disabling persistent gizmo snapping.
+async fn snap_toggle_button(ctx: &mut EvaluationContext<Shell>) {
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Label("Snap"), |c| {
+		c.width(TOOL_WIDTH.into()).height(TOOL_HEIGHT.into())
+	})
+	.await;
+	let mut enabled = ctx.proactive(|shell: &Shell| shell.snap.enabled);
+	loop {
+		let now = select! {
+			_ = button.clicked() => None,
+			enabled = enabled.next() => Some(*enabled),
+		};
+		match now {
+			None => ctx.with(|shell: &mut Shell| shell.queue(ShellAction::ToggleSnap)).await,
+			Some(on) => button.set_chosen(on).await,
+		}
+	}
+}
+
+/// Step-size cycler inside [`toolbar`] showing and cycling the active tool's snap increment.
+async fn snap_step_button(ctx: &mut EvaluationContext<Shell>) {
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Quiet(TEXT), kit::Face::Label("1 m"), |c| {
+		c.width(TOOL_WIDTH.into()).height(TOOL_HEIGHT.into())
+	})
+	.await;
+	let mut label = ctx.proactive(|shell: &Shell| shell.snap.step_label(shell.tool));
+	loop {
+		let now = select! {
+			_ = button.clicked() => None,
+			label = label.next() => Some(*label),
+		};
+		match now {
+			None => ctx.with(|shell: &mut Shell| shell.queue(ShellAction::CycleSnapStep)).await,
+			Some(text) => button.set_label(text).await,
+		}
+	}
+}
+
+/// Toggle button inside [`toolbar`] switching Move snapping between absolute world grid (`Grid`) and relative steps (`Rel`).
+async fn snap_grid_button(ctx: &mut EvaluationContext<Shell>) {
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Label("Rel"), |c| {
+		c.width(44.0.into()).height(TOOL_HEIGHT.into())
+	})
+	.await;
+	let mut grid = ctx.proactive(|shell: &Shell| shell.snap.world_grid);
+	loop {
+		let now = select! {
+			_ = button.clicked() => None,
+			grid = grid.next() => Some(*grid),
+		};
+		match now {
+			None => ctx.with(|shell: &mut Shell| shell.queue(ShellAction::ToggleSnapGrid)).await,
+			Some(world_grid) => {
+				button.set_label(if world_grid { "Grid" } else { "Rel" }).await;
+				button.set_chosen(world_grid).await;
+			}
+		}
 	}
 }
 
@@ -1955,26 +2038,38 @@ mod tests {
 		settle(&mut engine);
 		let first = top(&mut engine, "camera 0").expect("The first row shows.");
 		let list = at(150.0, 60.0);
-		// How wide the row under `place` is.
-		let row_width = |engine: &Engine<super::Shell>, place: UiPoint| {
+		// How wide the row under `place` draws with the pointer on it.
+		let lit_width = |engine: &mut Engine<super::Shell>, place: UiPoint| {
+			engine.pointer_moved(place);
+			settle(engine);
 			let row = engine.hit(place).and_then(|id| engine.geometry(id)).expect("A row is there.");
-			row.logical.width()
+			row.display.width()
 		};
-		engine.pointer_moved(list);
-		settle(&mut engine);
-		let narrow = row_width(&engine, list);
-		assert!(narrow < super::CONTENT_WIDTH, "The rows leave the scroll bar room.");
+		let (beside, below) = (at(150.0, 21.0), at(150.0, 100.0));
+		assert!(
+			lit_width(&mut engine, beside) < super::CONTENT_WIDTH,
+			"The row beside the bar makes way."
+		);
+		assert_eq!(lit_width(&mut engine, below), super::CONTENT_WIDTH, "The bar isn't beside it.");
 		let shown = std::mem::take(&mut engine.ctx_mut().shown);
 		engine.ctx_mut().shown.extend_from_slice(&shown[..3]);
-		settle(&mut engine);
-		assert_eq!(
-			row_width(&engine, list),
-			super::CONTENT_WIDTH,
-			"Without a bar, the rows take the list's width."
-		);
+		assert_eq!(lit_width(&mut engine, beside), super::CONTENT_WIDTH, "There's no bar.");
 		engine.ctx_mut().shown = shown;
 		settle(&mut engine);
-		assert_eq!(row_width(&engine, list), narrow, "They shrink again with the bar.");
+		// The rows keep moving between two renders while the bar and the lit row follow, so they draw with motion blur.
+		engine.pointer_moved(beside);
+		settle(&mut engine);
+		engine.render();
+		for by in [-10.0, -10.0, 10.0, 10.0] {
+			engine.update_scroll_state(UiVector::new(0.0, by));
+			engine.advance_clock(MediaTime::from_seconds_f32(0.016));
+			engine.evaluate(size, &allocator);
+			let render = engine.render();
+			assert!(
+				render.texts().any(|text| render.motion(&text.placement).is_some()),
+				"A scrolled frame moves the names."
+			);
+		}
 		scroll(&mut engine, list, -56.0);
 		assert_eq!(
 			top(&mut engine, "camera 2"),

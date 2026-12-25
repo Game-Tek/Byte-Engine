@@ -3,12 +3,13 @@
 
 use std::time::Duration;
 
-use super::{Shell};
+use super::{Edge, Shell, look};
 use crate::editor::kit;
 use crate::editor::kit::theme::{GLASS_MUTED, MARGIN, solid};
 use crate::editor::interaction::bindings::{self, Binding, Held, Situation};
-use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::{Anchor, Position, Sizing, flow};
+use crate::editor::views::{drawer, palette};
+use crate::ui::layout::engine::{AnimationHandle, EvaluationContext};
+use crate::ui::{Anchor, Easing, Position, Sizing, flow};
 use crate::utils::r#async::select;
 
 /// How long an action left partway, a gizmo held still or a modifier held without a second key, waits before the bar
@@ -36,7 +37,7 @@ const LABEL_SIZE: f32 = 12.0;
 /// editor publishes in [`Shell::held`], [`Shell::dragged`], and [`Shell::finished`], so it runs only when those
 /// change or the wait ends.
 pub(super) async fn hint_bar(ctx: &mut EvaluationContext<Shell>) {
-	let mut bar = pill(ctx, "bar", MARGIN).await;
+	let mut bar = Pill::declare(ctx, "bar", MARGIN).await;
 	let mut gesture = ctx.proactive(|shell: &Shell| (shell.held, shell.dragged, shell.finished));
 	// The offered bindings, and the rows showing them; both reused, so offering again allocates nothing.
 	let mut hints: Vec<&'static Binding> = Vec::new();
@@ -64,20 +65,19 @@ pub(super) async fn hint_bar(ctx: &mut EvaluationContext<Shell>) {
 				bindings::offered(&situation, held, &mut hints);
 			})
 			.await;
-			for (index, binding) in hints.iter().enumerate() {
-				rows.push(declare(&mut bar, index, binding).await);
-			}
-			if !hints.is_empty() {
-				bar.update_container(|c| c.opacity(1.0)).await;
-			}
-		}
-		current = *gesture.next().await;
-		if !rows.is_empty() {
+			// The last hints stayed in the bar while it left, which took less than the hesitation.
 			for mut row in rows.drain(..) {
 				row.remove().await;
 			}
-			bar.update_container(|c| c.opacity(0.0)).await;
+			for (index, binding) in hints.iter().enumerate() {
+				rows.push(declare(&mut bar.element, index, binding).await);
+			}
+			if !hints.is_empty() {
+				bar.show(true).await;
+			}
 		}
+		current = *gesture.next().await;
+		bar.show(false).await;
 	}
 }
 
@@ -88,8 +88,9 @@ const PATIENCE: Duration = Duration::from_millis(200);
 ///
 /// It follows [`Shell::preparing`], so it runs only when that changes or its wait ends.
 pub(super) async fn preparing(ctx: &mut EvaluationContext<Shell>) {
-	let mut pill = pill(ctx, "pill", MARGIN * 2.0 + HEIGHT).await;
+	let mut pill = Pill::declare(ctx, "pill", MARGIN * 2.0 + HEIGHT).await;
 	let mut label = pill
+		.element
 		.element("label")
 		.text("", |t| t.font_size(LABEL_SIZE).style([solid(GLASS_MUTED)]))
 		.await;
@@ -105,27 +106,52 @@ pub(super) async fn preparing(ctx: &mut EvaluationContext<Shell>) {
 				_ = ctx.wait(PATIENCE) => {},
 			}
 			label.update_text(|t| t.content(format!("Preparing {asset}…"))).await;
-			pill.update_container(|c| c.opacity(1.0)).await;
+			pill.show(true).await;
 		} else {
-			pill.update_container(|c| c.opacity(0.0)).await;
+			pill.show(false).await;
 		}
 		current = name.next().await.clone();
 	}
 }
 
-/// Declares the hidden pill `key`, centered `bottom` units above the window's bottom edge.
-async fn pill(ctx: &mut EvaluationContext<Shell>, key: &'static str, bottom: f32) -> EvaluationContext<Shell> {
-	kit::glass(ctx, key, |c| {
-		c.position(Position::anchored(Anchor::Center(0.0), Anchor::End(bottom)))
-			.width(Sizing::fit())
-			.height(HEIGHT.into())
-			.padding(PADDING, 0.0)
-			.opacity(0.0)
-			// It only shows things, so presses pass through it, hidden or not.
-			.hit_testable(false)
-			.flow(flow::centered_row_with_gap(HINT_GAP))
-	})
-	.await
+/// The `Pill` struct is a bar of glass over the window's bottom that arrives and leaves as the palette does.
+struct Pill {
+	/// The bar, for its owner to declare what it shows in.
+	element: EvaluationContext<Shell>,
+	/// How much of it shows, which the engine animates.
+	shown: AnimationHandle<Shell, f32, Easing>,
+}
+
+impl Pill {
+	/// Declares the hidden pill `key`, centered `bottom` units above the window's bottom edge.
+	async fn declare(ctx: &mut EvaluationContext<Shell>, key: &'static str, bottom: f32) -> Self {
+		let element = kit::glass(ctx, key, |c| {
+			c.position(Position::anchored(Anchor::Center(0.0), Anchor::End(bottom)))
+				.width(Sizing::fit())
+				.height(HEIGHT.into())
+				.padding(PADDING, 0.0)
+				.opacity(0.0)
+				.transform(look(0.0, Edge::Bottom))
+				// It only shows things, so presses pass through it, hidden or not.
+				.hit_testable(false)
+				.flow(flow::centered_row_with_gap(HINT_GAP))
+		})
+		.await;
+		let id = element.id();
+		let shown = ctx
+			.animation(drawer::shown(0.0), move |frame, v| {
+				frame.update_container(id, |c| c.opacity(v.current).transform(look(v.current, Edge::Bottom)))
+			})
+			.await;
+		Self { element, shown }
+	}
+
+	/// Brings the pill in or takes it out, from wherever it stands. What it holds stays in it while it leaves.
+	async fn show(&self, open: bool) {
+		self.shown
+			.update(|shown| drawer::head(shown, open, palette::ENTER, palette::EXIT))
+			.await;
+	}
 }
 
 /// Declares `binding` as hint `index` in `bar`: its keycaps, then what it does. Returns the hint's row.
@@ -177,5 +203,41 @@ mod tests {
 		engine.ctx_mut().held = Held::default();
 		frame(&mut engine);
 		assert_eq!(engine.next_tick(), None, "letting go of the modifier left the wait running");
+	}
+
+	/// The bar's hints arrive over several frames, stay while it leaves, and ask for no frames once it's at rest.
+	#[test]
+	fn the_bar_moves_in_and_out_and_then_rests() {
+		use crate::simulation::time::MediaTime;
+
+		let mut engine = Engine::with_context(Shell::new(Size::new(800, 600), crate::editor::views::icons::defaults()));
+		engine.ctx_mut().layers.push(crate::editor::views::layers::Layer::Scene);
+		engine.mount(async |ctx| hint_bar(ctx).await);
+		frame(&mut engine);
+		// Runs a frame every 16 ms until the bar rests, and returns how opaque it was in each.
+		let moves = |engine: &mut Engine<Shell>| {
+			let mut opacities = Vec::new();
+			for _ in 0..60 {
+				engine.advance_clock(MediaTime::from_millis(16));
+				frame(engine);
+				opacities.push(engine.render().elements().map(|element| element.placement.opacity).fold(0.0, f32::max));
+				if engine.next_tick().is_none() {
+					break;
+				}
+			}
+			opacities
+		};
+		engine.ctx_mut().held = Held::of(&[Key::Cmd]);
+		frame(&mut engine);
+		std::thread::sleep(HESITATION + Duration::from_millis(20));
+		let arriving = moves(&mut engine);
+		assert!(arriving.iter().any(|opacity| (0.01..0.99).contains(opacity)), "it popped in: {arriving:?}");
+		assert_eq!(arriving.last(), Some(&1.0));
+
+		engine.ctx_mut().held = Held::default();
+		let leaving = moves(&mut engine);
+		assert!(leaving.iter().any(|opacity| (0.01..0.99).contains(opacity)), "it popped out: {leaving:?}");
+		assert_eq!(leaving.last(), Some(&0.0));
+		assert_eq!(engine.next_tick(), None, "a hidden bar asked for frames");
 	}
 }

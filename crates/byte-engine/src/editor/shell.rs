@@ -703,7 +703,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			.padding(palette::INSET, palette::INSET)
 			.flow(flow::column_with_gap(palette::GAP as u32))
 			.opacity(0.0)
-			.transform(look(0.0))
+			.transform(look(0.0, Edge::Top))
 	})
 	.await;
 	// The scope's prompt fills in the hint with the first results.
@@ -721,7 +721,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	let frame_id = frame.id();
 	let arrival = ctx
 		.animation(drawer::shown(0.0), move |frame, v| {
-			frame.update_container(frame_id, |c| c.opacity(v.current).transform(look(v.current)))
+			frame.update_container(frame_id, |c| c.opacity(v.current).transform(look(v.current, Edge::Top)))
 		})
 		.await;
 	arrival
@@ -819,12 +819,24 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	frame
 }
 
-/// Drop-in/scale transform for the palette panel animated by `shown` in `[0, 1]`.
-fn look(shown: f32) -> Transform {
+/// The `Edge` enum is the side of the window a floating surface arrives from; see [`look`].
+#[derive(Clone, Copy)]
+enum Edge {
+	Top,
+	Bottom,
+}
+
+/// Where a floating surface, such as the palette or the hint bar, draws while `shown`, from 0, hidden, to 1, in place,
+/// animates it in from `edge`: a short slide and a slight growth, so they all move alike.
+fn look(shown: f32, edge: Edge) -> Transform {
+	let (side, origin) = match edge {
+		Edge::Top => (-1.0, 0.0),
+		Edge::Bottom => (1.0, 1.0),
+	};
 	Transform::identity()
-		.translate_y(-10.0 * (1.0 - shown))
+		.translate_y(side * 10.0 * (1.0 - shown))
 		.scale(0.96 + 0.04 * shown)
-		.origin(UiPoint::new(0.5, 0.0))
+		.origin(UiPoint::new(0.5, origin))
 }
 
 /// Active palette rows/prompt, or the active setting editor's rows when editing a setting over the palette.

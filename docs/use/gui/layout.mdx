@@ -160,6 +160,16 @@ card.element("message")
 A word wider than the line keeps a line of its own and runs past the edge;
 words are never broken. A text field never wraps.
 
+## Stack a label's letters
+
+To name a narrow strip, such as the side of a toolbar, turn on `vertical`. The
+letters stay upright, one under another, in a box as narrow as the widest one,
+so the strip's flow centers the label like any other child:
+
+```rust
+strip.element("name").text("Tools", |t| t.font_size(11.0).vertical(true)).await;
+```
+
 ## Size a container to its content and animate its resize
 
 To make a menu, toast, or panel hug what's inside it, set its width or height to

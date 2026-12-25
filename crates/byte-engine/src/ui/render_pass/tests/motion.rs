@@ -124,6 +124,7 @@ fn ui_fragment_besl_vm_a_moving_glyph_matches_still_glyphs_along_its_path() {
 					font_size: 24.0,
 					font: None,
 					wrap: None,
+					vertical: false,
 					text: "B".to_string(),
 				}],
 				clip_masks,

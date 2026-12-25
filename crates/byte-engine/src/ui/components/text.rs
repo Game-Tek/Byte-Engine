@@ -29,6 +29,11 @@ impl Text {
 	pub fn settings(&self) -> &TextSettings {
 		&self.settings
 	}
+
+	/// Whether the text lays out and draws as a column of upright characters.
+	pub(crate) fn vertical(&self) -> bool {
+		self.settings.vertical && !self.editable
+	}
 }
 
 /// The `TextSettings` struct captures the font choices that keep UI text consistent across layout and rendering.
@@ -39,6 +44,9 @@ pub struct TextSettings {
 	pub font: Option<&'static str>,
 	/// Whether lines break to fit the width the parent offers, which the text then takes. A text field never wraps.
 	pub wrap: bool,
+	/// Whether the characters stand upright one under another. A text field is never vertical, and a vertical text never
+	/// wraps.
+	pub vertical: bool,
 }
 
 impl Default for TextSettings {
@@ -47,6 +55,7 @@ impl Default for TextSettings {
 			font_size: 16.0,
 			font: None,
 			wrap: false,
+			vertical: false,
 		}
 	}
 }

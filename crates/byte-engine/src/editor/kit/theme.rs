@@ -153,6 +153,20 @@ pub(crate) fn glass() -> [ConcreteLayer; 5] {
 	]
 }
 
+/// The end of a [`glass`] bar that names it: a darker stretch of the glass, tinted with Byte Engine's green.
+pub(crate) fn glass_name() -> [ConcreteLayer; 2] {
+	[
+		solid(hex(0x000000, 0.28)),
+		ConcreteLayer::default().color(vertical(hex(ACCENT_RGB, 0.2), hex(ACCENT_RGB, 0.12))),
+	]
+}
+
+/// The part of a [`glass`] bar that belongs to its chosen tab: the tab and the pane it opens into, a lighter stretch of
+/// the glass. Both take the same even color, so no edge shows where they meet.
+pub(crate) fn glass_tab() -> ConcreteLayer {
+	solid(hex(0xFFFFFF, 0.07))
+}
+
 /// A field: a sunken well of its own when `framed`, otherwise clear over its parent's well; lifted faintly under the
 /// pointer to show it takes input.
 pub(crate) fn field(framed: bool, hovered: bool) -> [ConcreteLayer; 3] {

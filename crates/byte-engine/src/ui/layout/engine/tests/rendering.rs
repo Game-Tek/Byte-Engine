@@ -259,6 +259,21 @@ fn removing_an_element_drops_its_subtree_and_ends_components_declared_under_it()
 	assert!(frames(&mut engine, 2).contains(&node));
 }
 
+/// A vertical text is as narrow as its widest character and as tall as its characters stacked, and never wraps.
+#[test]
+fn a_vertical_text_takes_a_column_of_its_characters() {
+	let mut engine = mount_unit(async move |ctx| {
+		let mut row = ctx.element("row").container(|c| c.width(80.into()).height(90.into()).flow(flow::row)).await;
+		row.element("m").text("m", |t| t.font_size(10.0)).await;
+		row.element("stack").text("Giz\nmo", |t| t.font_size(10.0).vertical(true).wrap(true)).await;
+	});
+	eval100(&mut engine);
+	let render = engine.render();
+	let [m, stack] = render.texts().collect::<Vec<_>>()[..] else { panic!("two texts") };
+	assert_eq!(stack.placement.size, Size::new(m.placement.size.x(), 50.0));
+	assert_eq!((stack.vertical, stack.wrap), (true, None));
+}
+
 #[test]
 fn update_curve_repaints_segments_without_replaying_placement() {
 	let mut engine = mount(false, async move |ctx| {

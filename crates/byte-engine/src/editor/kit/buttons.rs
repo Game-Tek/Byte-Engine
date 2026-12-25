@@ -21,9 +21,12 @@ pub(crate) enum Look {
 	/// A key in the accent, for the one action a panel exists for, such as placing what was picked. It sinks into the
 	/// panel while it's off.
 	Accent,
-	/// One of a set of keys that pick one of several modes, such as the toolbar's gizmo tools: pressed into the panel
+	/// One of a set of keys that pick one of several modes, such as the toolbar's snapping: pressed into the panel
 	/// while chosen.
 	Toggle,
+	/// One of a set of tabs, one of which is chosen, over a surface its parent draws behind the chosen one, such as the
+	/// toolbar's gizmo tools: clear, with a faint lift under the pointer while it isn't the chosen one.
+	Tab,
 	/// Clear at rest and lifted faintly under the pointer, for a list's row or a small icon button. Its icon turns this
 	/// color under the pointer, such as red for a button that destroys. It stays clear while chosen, for a row the list
 	/// marks itself, such as with a [`super::Highlight`].
@@ -81,7 +84,7 @@ impl<C: 'static> Button<C> {
 						// A labelled button takes its name from its text; the caller labels an icon's in `setup`.
 						.role(crate::ui::Role::Button)
 						// A toggle reads as on or off, which `restyle` keeps current.
-						.toggled((look == Look::Toggle).then_some(false))
+						.toggled(matches!(look, Look::Toggle | Look::Tab).then_some(false))
 						.pointer(Pointer::Hand)
 						.style(layers),
 				)
@@ -141,7 +144,7 @@ impl<C: 'static> Button<C> {
 		}
 	}
 
-	/// Presses a [`Look::Toggle`] in while `chosen`, and keeps a [`Look::Quiet`] clear.
+	/// Presses a [`Look::Toggle`] in while `chosen`, and keeps a [`Look::Tab`] and a [`Look::Quiet`] clear.
 	pub(crate) async fn set_chosen(&mut self, chosen: bool) {
 		if self.chosen != chosen {
 			self.chosen = chosen;
@@ -151,7 +154,7 @@ impl<C: 'static> Button<C> {
 
 	async fn restyle(&mut self) {
 		let (layers, color) = style(self.look, self.on, self.chosen, self.hovered);
-		let toggled = (self.look == Look::Toggle).then_some(self.chosen);
+		let toggled = matches!(self.look, Look::Toggle | Look::Tab).then_some(self.chosen);
 		self.element.update_container(|c| c.style(layers).toggled(toggled)).await;
 		match &mut self.face {
 			Shown::Label(text) => text.update_text(|t| t.style([solid(color)])).await,
@@ -169,6 +172,10 @@ fn style(look: Look, on: bool, chosen: bool, hovered: bool) -> ([ConcreteLayer; 
 		Look::Raised => (theme::raised(lit), if on { TEXT } else { MUTED }),
 		Look::Accent => (theme::accent_key(on, hovered), if on { ON_ACCENT } else { MUTED }),
 		Look::Toggle => (theme::toggle(chosen, hovered), if chosen || hovered { TEXT } else { GLASS_MUTED }),
+		Look::Tab => (
+			theme::row(false, lit && !chosen),
+			if chosen || hovered { TEXT } else { GLASS_MUTED },
+		),
 		Look::Quiet(lit_color) => (
 			theme::row(false, lit && !chosen),
 			match (on, lit) {

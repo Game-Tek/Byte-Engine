@@ -47,7 +47,7 @@ use crate::core::EntityHandle;
 use crate::core::handle::Handle;
 use crate::editor::host::{HostEvent, OpenedPreview, OverlayClient, OverlayCommand, OverlayHost, PreviewSubject};
 use crate::editor::interaction::history::{Action, Operation};
-use crate::editor::persistence::PersistentState;
+use crate::editor::persistence::{GizmoSettings, PersistentState};
 use crate::editor::views::layers::Layer;
 use crate::editor::views::preview::Framing;
 use crate::gameplay::level::level_entity_handle_from_root;
@@ -389,6 +389,8 @@ impl EditorRuntime {
 		let default_icons = views::icons::defaults();
 		let mut engine = Engine::with_context(Shell::new(viewport, default_icons.clone()));
 		engine.set_waker(waker.clone().into());
+		let GizmoSettings { tool, snap } = persistent.gizmo;
+		(engine.ctx_mut().tool, engine.ctx_mut().snap) = (tool, snap);
 		engine.mount(async |root| shell::shell(root).await);
 		Self {
 			ui: WindowUi::new(engine),
@@ -561,6 +563,7 @@ impl EditorRuntime {
 
 		self.ui
 			.present(self.state.main_window, None, &self.state.host, &self.frame_allocator);
+		self.state.remember_gizmo(&self.ui.engine);
 		self.step_resources();
 		self.show_thumbnails();
 	}
@@ -1503,6 +1506,20 @@ impl EditorState {
 		}
 	}
 
+	/// Saves the gizmo's tool and snapping when they changed. The toolbar and the palette both change them in the main
+	/// window's [`Shell`], so comparing once a step covers every way to.
+	fn remember_gizmo(&mut self, engine: &Engine<Shell>) {
+		let shell = engine.ctx();
+		let gizmo = GizmoSettings {
+			tool: shell.tool,
+			snap: shell.snap,
+		};
+		if self.persistent.gizmo != gizmo {
+			self.persistent.gizmo = gizmo;
+			self.save_persistent();
+		}
+	}
+
 	/// Writes what the editor remembers to its file.
 	fn save_persistent(&self) {
 		if let Err(error) = self.persistent.write(&self.persistent_path) {
@@ -2097,7 +2114,7 @@ impl EditorState {
 					engine.ctx_mut().snap.enabled = !engine.ctx().snap.enabled;
 				}
 				shell::ShellAction::ToggleSnapGrid => {
-					engine.ctx_mut().snap.world_grid = !engine.ctx().snap.world_grid;
+					engine.ctx_mut().snap.grid = engine.ctx().snap.grid.toggled();
 				}
 				shell::ShellAction::CycleSnapStep => {
 					let tool = engine.ctx().tool;
@@ -2616,7 +2633,7 @@ fn immediate_palette_entries(
 				entries.push(Entry::toggle_pause(inspector.time().paused));
 				entries.push(Entry::new("Step simulation 1 frame", Kind::StepFrame));
 				entries.push(Entry::toggle_snap(snap.enabled));
-				entries.push(Entry::toggle_snap_grid(snap.world_grid));
+				entries.push(Entry::toggle_snap_grid(snap.grid));
 				entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint));
 				entries.push(Entry::new("Save view as camera", Kind::SaveCamera));
 				entries.push(Entry::new("New level", Kind::NewLevel));
@@ -2792,7 +2809,7 @@ fn build_loaded_palette(
 		entries.push(Entry::toggle_pause(inspector.time().paused));
 		entries.push(Entry::new("Step simulation 1 frame", Kind::StepFrame));
 		entries.push(Entry::toggle_snap(snap.enabled));
-		entries.push(Entry::toggle_snap_grid(snap.world_grid));
+		entries.push(Entry::toggle_snap_grid(snap.grid));
 		entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint));
 		entries.push(Entry::new("Save view as camera", Kind::SaveCamera));
 		entries.push(Entry::new("New level", Kind::NewLevel));
@@ -3100,6 +3117,7 @@ mod tests {
 			inspector.clone(),
 			client,
 			crate::core::execution::waker::LoopWaker::default(),
+			persistence::test_path(),
 		);
 		// Skip the initial home screen so we land directly on Layer::Scene.
 		runtime.state.greeted = true;
@@ -3435,6 +3453,38 @@ mod tests {
 		toggle(&mut runtime);
 		assert_eq!(shown(), Some(left));
 		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+	}
+
+	#[test]
+	fn the_gizmo_keeps_its_tool_and_snapping_in_the_next_run() {
+		let bus = MessageBus::default();
+		bus.observe().expect("observe bus");
+		let inspector = EntityHandle::from(DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			bus.new_scope("editor-gizmo-test"),
+			Arc::new(Metrics::new()),
+		));
+		let path = persistence::test_path();
+		let (mut runtime, _events, toggle) = editor_at(&inspector, &path);
+		toggle(&mut runtime);
+		assert!(!path.exists(), "nothing changed, so nothing is saved");
+
+		// As the toolbar's buttons do.
+		let shell = runtime.ui.engine.ctx_mut();
+		shell.tool = interaction::gizmo::Tool::Rotate;
+		shell.queue(shell::ShellAction::ToggleSnap);
+		shell.queue(shell::ShellAction::ToggleSnapGrid);
+		shell.queue(shell::ShellAction::CycleSnapStep);
+		runtime.step();
+		let set = (runtime.ui.engine.ctx().tool, runtime.ui.engine.ctx().snap);
+		assert!(set.1.enabled);
+		assert_eq!(set.1.grid, interaction::gizmo::SnapGrid::World);
+		assert_eq!(set.1.step_label(set.0), "15°");
+
+		let (next, _events, _toggle) = editor_at(&inspector, &path);
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+		assert_eq!((next.ui.engine.ctx().tool, next.ui.engine.ctx().snap), set);
 	}
 
 	#[test]

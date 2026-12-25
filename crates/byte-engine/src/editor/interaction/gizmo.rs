@@ -4,6 +4,7 @@
 use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 
 use maths_rs::{Quatf, Vec2f, Vec3f, Vec4f};
+use serde::{Deserialize, Serialize};
 
 use crate::core::handle::Handle;
 use crate::ghi;
@@ -63,61 +64,98 @@ pub(crate) const SCALE_STEPS: [(f32, &str); 4] = [
 	(1.0, "1×"),
 ];
 
-/// Persistent gizmo snapping configuration edited from the toolbar or command palette.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The `SnapGrid` enum names where the steps of a snapped Move drag are counted from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SnapGrid {
+	/// From where the drag starts, so an entity off the world's grid stays off it.
+	#[default]
+	Relative,
+	/// From the world's origin, so the entity lands on multiples of the step.
+	World,
+}
+
+impl SnapGrid {
+	/// Returns the other grid, which the toolbar's button and the palette switch to.
+	pub(crate) fn toggled(self) -> Self {
+		match self {
+			Self::Relative => Self::World,
+			Self::World => Self::Relative,
+		}
+	}
+}
+
+/// Persistent gizmo snapping configuration edited from the toolbar or command palette, and saved in
+/// [`PersistentState`](crate::editor::persistence::PersistentState).
+///
+/// It holds step sizes instead of places in the preset lists, so a saved step keeps its size when a list changes. A
+/// step that isn't a preset counts as the nearest one.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct SnapConfig {
 	/// When `true`, drags snap by default and holding `Cmd` temporarily frees them; when `false`, `Cmd` enables snap.
 	pub(crate) enabled: bool,
-	/// When `true`, Move drags snap to absolute world-grid multiples; when `false`, they step relative to drag start.
-	pub(crate) world_grid: bool,
-	/// Selected preset index into [`MOVE_STEPS`].
-	pub(crate) move_index: usize,
-	/// Selected preset index into [`TURN_STEPS`].
-	pub(crate) turn_index: usize,
-	/// Selected preset index into [`SCALE_STEPS`].
-	pub(crate) scale_index: usize,
+	/// The grid Move drags snap to.
+	pub(crate) grid: SnapGrid,
+	/// The Move step, in meters, from [`MOVE_STEPS`].
+	move_step: f32,
+	/// The Rotate step, in degrees, from [`TURN_STEPS`].
+	turn_step: f32,
+	/// The Scale step, from [`SCALE_STEPS`].
+	scale_step: f32,
 }
 
 impl Default for SnapConfig {
 	fn default() -> Self {
 		Self {
 			enabled: false,
-			world_grid: false,
-			move_index: 3, // 1 m
-			turn_index: 0, // 5°
-			scale_index: 0, // 0.1×
+			grid: SnapGrid::default(),
+			move_step: MOVE_STEP,
+			turn_step: TURN_STEPS[0].0,
+			scale_step: SCALE_STEP,
 		}
 	}
 }
 
+/// Returns the index of the preset in `steps` nearest to `step`.
+fn nearest_preset(steps: &[(f32, &str)], step: f32) -> usize {
+	let distance = |index: &usize| (steps[*index].0 - step).abs();
+	(0..steps.len())
+		.min_by(|a, b| distance(a).total_cmp(&distance(b)))
+		.unwrap_or(0)
+}
+
 impl SnapConfig {
-	pub(crate) fn move_step(self) -> f32 {
-		MOVE_STEPS[self.move_index.min(MOVE_STEPS.len() - 1)].0
+	/// Returns `tool`'s presets and the index of the one in effect.
+	fn preset(self, tool: Tool) -> (&'static [(f32, &'static str)], usize) {
+		let (steps, step): (&'static [_], f32) = match tool {
+			Tool::Move => (&MOVE_STEPS, self.move_step),
+			Tool::Rotate => (&TURN_STEPS, self.turn_step),
+			Tool::Scale => (&SCALE_STEPS, self.scale_step),
+		};
+		(steps, nearest_preset(steps, step))
 	}
 
-	pub(crate) fn turn_step_radians(self) -> f32 {
-		TURN_STEPS[self.turn_index.min(TURN_STEPS.len() - 1)].0 * TAU / 360.0
-	}
-
-	pub(crate) fn scale_step(self) -> f32 {
-		SCALE_STEPS[self.scale_index.min(SCALE_STEPS.len() - 1)].0
+	/// Returns `tool`'s step in effect: meters for Move, degrees for Rotate, and a factor for Scale.
+	fn step(self, tool: Tool) -> f32 {
+		let (steps, index) = self.preset(tool);
+		steps[index].0
 	}
 
 	/// Returns the compact toolbar label for `tool`'s active snap step.
 	pub(crate) fn step_label(self, tool: Tool) -> &'static str {
-		match tool {
-			Tool::Move => MOVE_STEPS[self.move_index.min(MOVE_STEPS.len() - 1)].1,
-			Tool::Rotate => TURN_STEPS[self.turn_index.min(TURN_STEPS.len() - 1)].1,
-			Tool::Scale => SCALE_STEPS[self.scale_index.min(SCALE_STEPS.len() - 1)].1,
-		}
+		let (steps, index) = self.preset(tool);
+		steps[index].1
 	}
 
 	/// Advances the step preset for `tool`, wrapping back to the first preset.
 	pub(crate) fn cycle_step(&mut self, tool: Tool) {
+		let (steps, index) = self.preset(tool);
+		let next = steps[(index + 1) % steps.len()].0;
 		match tool {
-			Tool::Move => self.move_index = (self.move_index + 1) % MOVE_STEPS.len(),
-			Tool::Rotate => self.turn_index = (self.turn_index + 1) % TURN_STEPS.len(),
-			Tool::Scale => self.scale_index = (self.scale_index + 1) % SCALE_STEPS.len(),
+			Tool::Move => self.move_step = next,
+			Tool::Rotate => self.turn_step = next,
+			Tool::Scale => self.scale_step = next,
 		}
 	}
 
@@ -164,7 +202,8 @@ const RING_SEGMENTS: usize = 64;
 const VIEW_RING_PIXELS: f32 = 112.0;
 
 /// The `Tool` enum names what the gizmo does to the selection, which the toolbar picks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Tool {
 	#[default]
 	Move,
@@ -702,9 +741,9 @@ impl Drag {
 		let p = Vec2f::new(pixel[0], pixel[1]);
 		let mut transform = self.start.clone();
 		let start = self.start.get_position().into_maths();
-		let move_step = config.move_step();
-		let turn_step = config.turn_step_radians();
-		let scale_step = config.scale_step();
+		let move_step = config.step(Tool::Move);
+		let turn_step = config.step(Tool::Rotate).to_radians();
+		let scale_step = config.step(Tool::Scale);
 		match self.motion {
 			Motion::Axis {
 				axis,
@@ -713,7 +752,7 @@ impl Drag {
 				world_per_pixel,
 			} => {
 				let raw = maths_rs::dot(p - grabbed, direction) * world_per_pixel;
-				let position = if config.world_grid {
+				let position = if config.grid == SnapGrid::World {
 					if let Some(step) = snap.step(move_step) {
 						let target = start + axis * raw;
 						let projected = maths_rs::dot(target, axis);
@@ -734,7 +773,7 @@ impl Drag {
 				camera,
 			} => {
 				let moved = plane_hit(origin, normal, camera, placement.direction(pixel))? - grab;
-				let position = if config.world_grid {
+				let position = if config.grid == SnapGrid::World {
 					if let Some(step) = snap.step(move_step) {
 						let target = start + moved;
 						Vec3f::new(
@@ -798,7 +837,7 @@ impl Drag {
 		let Motion::Stretch { mask, .. } = self.motion else {
 			return None;
 		};
-		let factor = self.stretch_factor(Vec2f::new(pixel[0], pixel[1]), snap, config.scale_step());
+		let factor = self.stretch_factor(Vec2f::new(pixel[0], pixel[1]), snap, config.step(Tool::Scale));
 		Some([0, 1, 2].map(|axis| 1.0 + mask[axis] * (factor - 1.0)))
 	}
 
@@ -1395,7 +1434,7 @@ mod tests {
 		assert_eq!(config.step_label(Tool::Move), "0.5 m");
 
 		// World-grid mode aligns an off-grid entity (x = 0.37) to multiples of 0.5 m along X while keeping Y/Z intact.
-		config.world_grid = true;
+		config.grid = SnapGrid::World;
 		let start = Point::new(0.37, 0.23, 0.0);
 		let p = placement(start);
 		let grab = pixel_of(Point::new(0.37 + 0.5 * p.size, 0.23, 0.0));

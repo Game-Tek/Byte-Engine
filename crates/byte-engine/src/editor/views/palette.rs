@@ -16,6 +16,7 @@
 use crate::configuration::{Accepts, Parameter};
 use crate::core::handle::Handle;
 use crate::editor::interaction::carry::Light;
+use crate::editor::interaction::gizmo::SnapGrid;
 use crate::inspector::fuzzy_find;
 use crate::ui::Size;
 use crate::ui::TextEdit;
@@ -348,9 +349,13 @@ impl Entry {
 	}
 
 	/// The entry for toggling Move gizmo snapping between absolute world grid and relative steps.
-	pub(crate) fn toggle_snap_grid(world_grid: bool) -> Self {
+	pub(crate) fn toggle_snap_grid(grid: SnapGrid) -> Self {
 		Self {
-			detail: if world_grid { "Grid" } else { "Relative" }.to_owned(),
+			detail: match grid {
+				SnapGrid::Relative => "Relative",
+				SnapGrid::World => "Grid",
+			}
+			.to_owned(),
 			label: "Gizmo snap: world grid".to_owned(),
 			kind: Kind::ToggleSnapGrid,
 			baked: true,

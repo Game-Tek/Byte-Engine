@@ -186,7 +186,7 @@ impl EditorState {
 				engine.ctx_mut().snap.enabled = !engine.ctx().snap.enabled;
 			}
 			views::palette::Kind::ToggleSnapGrid => {
-				engine.ctx_mut().snap.world_grid = !engine.ctx().snap.world_grid;
+				engine.ctx_mut().snap.grid = engine.ctx().snap.grid.toggled();
 			}
 			views::palette::Kind::Folder => {}
 			_ => self.spawn_carry(engine, entry, held),

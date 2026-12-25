@@ -10,6 +10,7 @@ use resource_management::parameters::Parameter;
 use serde::{Deserialize, Serialize};
 
 use crate::configuration::{ConfigurationValue, resolve_application_path};
+use crate::editor::interaction::gizmo::{SnapConfig, Tool};
 use crate::simulation::space::Transform;
 
 /// The `PersistentState` struct carries what the user set in the editor from one run to the next.
@@ -22,6 +23,18 @@ pub(crate) struct PersistentState {
 	pub(crate) configuration: BTreeMap<String, ConfigurationValue>,
 	/// The editor camera's last view, or `None` until it first took over from the game's.
 	pub(crate) camera: Option<Transform>,
+	/// How the gizmo was last set up.
+	pub(crate) gizmo: GizmoSettings,
+}
+
+/// The `GizmoSettings` struct groups what the user picks about the gizmo, so it comes back as they left it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct GizmoSettings {
+	/// What the gizmo does to the selection.
+	pub(crate) tool: Tool,
+	/// How its drags snap.
+	pub(crate) snap: SnapConfig,
 }
 
 impl PersistentState {
@@ -89,6 +102,7 @@ pub(super) fn test_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::editor::interaction::gizmo::SnapGrid;
 	use crate::math::{Point, Scale, orientation_from_direction};
 
 	fn read_text(text: &str) -> Result<PersistentState, String> {
@@ -115,16 +129,37 @@ mod tests {
 				Scale::identity(),
 				orientation_from_direction(direction),
 			)),
+			gizmo: gizmo_settings(),
 		};
 		state.write(&path).unwrap();
 		let read = PersistentState::read(&path).unwrap();
 		std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 
 		assert_eq!(read.configuration, state.configuration);
+		assert_eq!(read.gizmo, state.gizmo);
 		let (read, written) = (read.camera.unwrap(), state.camera.unwrap());
 		assert_eq!(read.get_position(), written.get_position());
 		let view = |transform: &Transform| crate::math::direction_from_orientation(transform.get_orientation()).into_vector();
 		assert!((view(&read) - view(&written)).length() < 1e-5, "it keeps its heading");
+	}
+
+	/// Returns settings that all differ from the defaults.
+	fn gizmo_settings() -> GizmoSettings {
+		let mut snap = SnapConfig::default();
+		(snap.enabled, snap.grid) = (true, SnapGrid::World);
+		Tool::ALL.into_iter().for_each(|tool| snap.cycle_step(tool));
+		GizmoSettings {
+			tool: Tool::Rotate,
+			snap,
+		}
+	}
+
+	#[test]
+	fn a_saved_step_that_is_no_preset_counts_as_the_nearest() {
+		let gizmo = read_text(r#"{ "gizmo": { "snap": { "move_step": 0.45, "turn_step": 1000 } } }"#)
+			.unwrap()
+			.gizmo;
+		assert_eq!(Tool::ALL.map(|tool| gizmo.snap.step_label(tool)), ["0.5 m", "90°", "0.1×"]);
 	}
 
 	#[test]
@@ -143,6 +178,7 @@ mod tests {
 			"{ \"configuration\": ",
 			r#"{ "configuration": { "render": { "lod": 1 } } }"#,
 			r#"{ "camera": { "orientation": [0, 0, 0, 0] } }"#,
+			r#"{ "gizmo": { "tool": "shear" } }"#,
 		] {
 			assert!(read_text(text).is_err(), "{text:?}");
 		}

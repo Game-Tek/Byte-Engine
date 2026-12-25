@@ -26,7 +26,7 @@ pub(crate) use panels::{Mount, Registration};
 pub(crate) use resource_panels::{fits, open_room};
 
 use crate::core::handle::Handle;
-use crate::editor::interaction::gizmo::{SnapConfig, Tool};
+use crate::editor::interaction::gizmo::{SnapConfig, SnapGrid, Tool};
 use crate::editor::kit::theme::{
 	ACCENT, ACCENT_LIGHT, AXIS_COLORS, CONTROL_CORNER, CORNER, DANGER, FIELD_HEIGHT, INSET, MARGIN, MUTED, ROW_GAP, ROW_HEIGHT,
 	SQUIRCLE, TEXT, TextRole, VALUE_FONT, hex, solid,
@@ -1651,7 +1651,7 @@ async fn snap_grid_button(ctx: &mut EvaluationContext<Shell>) {
 		c.width(44.0.into()).height(TOOL_HEIGHT.into())
 	})
 	.await;
-	let mut grid = ctx.proactive(|shell: &Shell| shell.snap.world_grid);
+	let mut grid = ctx.proactive(|shell: &Shell| shell.snap.grid);
 	loop {
 		let now = select! {
 			_ = button.clicked() => None,
@@ -1659,9 +1659,13 @@ async fn snap_grid_button(ctx: &mut EvaluationContext<Shell>) {
 		};
 		match now {
 			None => ctx.with(|shell: &mut Shell| shell.queue(ShellAction::ToggleSnapGrid)).await,
-			Some(world_grid) => {
-				button.set_label(if world_grid { "Grid" } else { "Rel" }).await;
-				button.set_chosen(world_grid).await;
+			Some(grid) => {
+				let label = match grid {
+					SnapGrid::Relative => "Rel",
+					SnapGrid::World => "Grid",
+				};
+				button.set_label(label).await;
+				button.set_chosen(grid == SnapGrid::World).await;
 			}
 		}
 	}

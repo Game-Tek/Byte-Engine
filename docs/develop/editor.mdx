@@ -223,7 +223,8 @@ The tests in `editor/saving.rs` and in
 
 ## Persistent state
 
-The editor remembers settings and its camera's view between runs.
+The editor remembers settings, its camera's view, and the gizmo's tool and
+snapping between runs.
 [Persistent state](/docs/reference/editor/state) defines the file, and
 `editor/persistence.rs` reads and writes it.
 
@@ -236,7 +237,8 @@ The editor remembers settings and its camera's view between runs.
   itself, warns when it isn't valid, and is the only one to write it.
 - **When it writes.** A setting is saved when its system accepts it, in
   `EditorState::report_settings`. The view is saved when the editor closes, in
-  `EditorState::land`, and when its thread ends. Writes happen on the editor
+  `EditorState::land`, and when its thread ends. The gizmo's settings are saved
+  in the step that changes them, by `EditorState::remember_gizmo`. Writes happen on the editor
   thread, so they never hold up a frame.
 
 To remember something new, add a member to `PersistentState`, fill it where the

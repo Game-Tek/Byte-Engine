@@ -23,6 +23,23 @@ ignored.
 | --- | --- | --- |
 | `configuration` | An object that maps the full name of a [runtime setting](/docs/reference/parameters#runtime-settings), such as `render.lod.bias`, to a Boolean, a number, or a string. Names are flat: nested objects aren't accepted. | No setting is changed at startup. |
 | `camera` | The view of the editor's camera, as an object with `position`, `scale`, and `orientation`, in the form a [level](/docs/reference/assets/levels) gives a transform. | The editor opens on the game's camera. |
+| `gizmo` | An object with the [gizmo settings](#gizmo-settings). | Each setting has its default. |
+
+### Gizmo settings
+
+Each member of `gizmo` is optional too.
+
+| Member | Value | Default |
+| --- | --- | --- |
+| `tool` | `"move"`, `"rotate"`, or `"scale"`. | `"move"` |
+| `snap.enabled` | Whether drags snap without a key held. | `false` |
+| `snap.grid` | Where Move counts its steps from: `"relative"` for where the drag starts, or `"world"` for the world's origin. | `"relative"` |
+| `snap.move_step` | Meters: 0.1, 0.25, 0.5, 1, or 2. | 1 |
+| `snap.turn_step` | Degrees: 5, 15, 45, or 90. | 5 |
+| `snap.scale_step` | Factor: 0.1, 0.25, 0.5, or 1. | 0.1 |
+
+Members written with a dot are inside the `snap` object. A step of another size
+counts as the nearest one listed.
 
 ## What is saved
 
@@ -32,6 +49,7 @@ ignored.
 | A system refuses the setting | None. |
 | The console, the inspector, or a [startup source](/docs/reference/parameters#sources) sets a setting | None. |
 | The editor closes, or the application closes while the editor is open | `camera` holds the editor camera's view. If the editor's camera never took over from the game's, `camera` keeps its value. |
+| The gizmo's tool or snapping changes, in the toolbar or the palette | `gizmo` holds the tool and every snap setting. |
 
 ## What is restored
 
@@ -39,6 +57,7 @@ ignored.
 | --- | --- | --- |
 | `configuration` | The application starts | Each entry is a [startup parameter](/docs/reference/parameters#sources) that replaces the value `config.json` gives, and that environment variables and process arguments replace. An `unattended` run ignores the entries. A name no system reads has no effect and stays in the file. |
 | `camera` | The editor opens | The editor's camera takes over from the game's at this view, once the scene has a camera. |
+| `gizmo` | The application starts | The editor's toolbar has this tool and snapping. |
 
 An entry stays in `configuration` until it's removed from the file.
 

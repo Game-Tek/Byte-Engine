@@ -4,3 +4,4 @@ mod lowering;
 mod support;
 
 pub(super) use lowering::compile;
+pub(super) use support::MAX_SHARED_ELEMENTS;

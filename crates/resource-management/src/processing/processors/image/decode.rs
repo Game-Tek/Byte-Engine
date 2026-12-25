@@ -14,6 +14,13 @@ use utils::Extent;
 use super::{ImageSource, SourceChannels, SourceEncoding, canonicalize_rgba16f_in};
 use crate::types::Gamma;
 
+/// Maximum width or height accepted when decoding high-precision images.
+pub(crate) const MAX_IMAGE_DIMENSION: u32 = 16_384;
+/// Maximum total pixels accepted when decoding high-precision images (64M pixels = 512 MiB in RGBA16F).
+const MAX_IMAGE_PIXELS: usize = 64 * 1024 * 1024;
+/// Maximum raw decoded buffer size accepted from image decoders (1 GiB).
+const MAX_IMAGE_DECODE_BYTES: usize = 1024 * 1024 * 1024;
+
 /// The `DecodedImage` struct owns one decoded linear RGBA16F image.
 pub(crate) struct DecodedImage<'a> {
 	format: image::ImageFormat,
@@ -126,13 +133,26 @@ fn decode_image_rs_in<'a>(
 	}
 
 	let gamma = source_gamma(encoded, format)?;
-	let decoder = image::ImageReader::with_format(Cursor::new(encoded), format)
-		.into_decoder()
-		.map_err(|_| ImageDecodeError::InvalidData)?;
+	let mut reader = image::ImageReader::with_format(Cursor::new(encoded), format);
+	let mut limits = image::Limits::default();
+	limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+	limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+	limits.max_alloc = Some(MAX_IMAGE_DECODE_BYTES as u64);
+	reader.limits(limits);
+	let decoder = reader.into_decoder().map_err(|_| ImageDecodeError::InvalidData)?;
 	let (width, height) = decoder.dimensions();
 
 	if width == 0 || height == 0 {
 		return Err(ImageDecodeError::ZeroDimensions);
+	}
+	if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+		return Err(ImageDecodeError::DimensionsTooLarge);
+	}
+	if (width as usize)
+		.checked_mul(height as usize)
+		.is_none_or(|pixels| pixels > MAX_IMAGE_PIXELS)
+	{
+		return Err(ImageDecodeError::DimensionsTooLarge);
 	}
 
 	let (channels, encoding) = source_layout(decoder.color_type())?;
@@ -141,7 +161,10 @@ fn decode_image_rs_in<'a>(
 		return Err(ImageDecodeError::InsufficientPrecision);
 	}
 
-	let byte_len = usize::try_from(decoder.total_bytes()).map_err(|_| ImageDecodeError::DimensionsTooLarge)?;
+	let byte_len = usize::try_from(decoder.total_bytes())
+		.ok()
+		.filter(|&bytes| bytes <= MAX_IMAGE_DECODE_BYTES)
+		.ok_or(ImageDecodeError::DimensionsTooLarge)?;
 	let mut data = Vec::new_in(allocator);
 
 	data.try_reserve_exact(byte_len)
@@ -176,7 +199,10 @@ fn source_gamma(encoded: &[u8], format: image::ImageFormat) -> Result<Gamma, Ima
 
 /// Reads PNG transfer metadata before the image decoder consumes the pixel stream.
 fn png_gamma(encoded: &[u8]) -> Result<Gamma, ImageDecodeError> {
-	let reader = png::Decoder::new(Cursor::new(encoded))
+	let limits = png::Limits {
+		bytes: MAX_IMAGE_DECODE_BYTES,
+	};
+	let reader = png::Decoder::new_with_limits(Cursor::new(encoded), limits)
 		.read_info()
 		.map_err(|_| ImageDecodeError::InvalidData)?;
 	let info = reader.info();
@@ -266,11 +292,19 @@ impl<'a> DecodedExr<'a> {
 		let extent = u32::try_from(resolution.width())
 			.ok()
 			.zip(u32::try_from(resolution.height()).ok())
+			.filter(|&(width, height)| {
+				width > 0
+					&& height > 0
+					&& width <= MAX_IMAGE_DIMENSION
+					&& height <= MAX_IMAGE_DIMENSION
+			})
 			.map(|(width, height)| Extent::rectangle(width, height));
 		let byte_len = resolution
 			.width()
 			.checked_mul(resolution.height())
-			.and_then(|pixel_count| pixel_count.checked_mul(4 * std::mem::size_of::<f16>()));
+			.filter(|&pixel_count| pixel_count <= MAX_IMAGE_PIXELS)
+			.and_then(|pixel_count| pixel_count.checked_mul(4 * std::mem::size_of::<f16>()))
+			.filter(|&bytes| bytes <= MAX_IMAGE_DECODE_BYTES);
 		let mut data = Vec::new_in(allocator);
 		let valid = extent.is_some()
 			&& byte_len
@@ -334,6 +368,31 @@ fn decode_exr_in<'a>(
 	allocator: &'a dyn Allocator,
 	capacity: impl FnOnce(Extent) -> usize,
 ) -> Result<DecodedImage<'a>, ImageDecodeError> {
+	// Validate EXR header dimensions before decoding blocks so oversized headers fail immediately.
+	let meta = exr::meta::MetaData::read_from_buffered(Cursor::new(encoded), false)
+		.map_err(|_| ImageDecodeError::InvalidData)?;
+	let header = meta
+		.headers
+		.iter()
+		.find(|header| !header.deep)
+		.ok_or(ImageDecodeError::InvalidData)?;
+	let width = u32::try_from(header.layer_size.width()).map_err(|_| ImageDecodeError::DimensionsTooLarge)?;
+	let height = u32::try_from(header.layer_size.height()).map_err(|_| ImageDecodeError::DimensionsTooLarge)?;
+	if width == 0 || height == 0 {
+		return Err(ImageDecodeError::ZeroDimensions);
+	}
+	if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+		return Err(ImageDecodeError::DimensionsTooLarge);
+	}
+	if header
+		.layer_size
+		.width()
+		.checked_mul(header.layer_size.height())
+		.is_none_or(|pixels| pixels > MAX_IMAGE_PIXELS)
+	{
+		return Err(ImageDecodeError::DimensionsTooLarge);
+	}
+
 	// The reader calls the layer constructor through `Fn`, though only for the one layer it keeps, so the callback is
 	// taken out of a cell.
 	let capacity = std::cell::Cell::new(Some(capacity));
@@ -561,5 +620,47 @@ mod tests {
 		.expect("unsupported explicit PNG gamma must fail");
 
 		assert_eq!(error, ImageDecodeError::UnsupportedTransferFunction);
+	}
+
+	fn crc32_ieee(data: &[u8]) -> u32 {
+		let mut crc = 0xFFFF_FFFF_u32;
+		for &byte in data {
+			crc ^= u32::from(byte);
+			for _ in 0..8 {
+				crc = if crc & 1 != 0 {
+					(crc >> 1) ^ 0xEDB8_8320
+				} else {
+					crc >> 1
+				};
+			}
+		}
+		!crc
+	}
+
+	#[test]
+	fn oversized_png_and_exr_dimension_bombs_are_rejected_before_allocating() {
+		let mut png_bomb = png_fixture(png::BitDepth::Sixteen, PngTransfer::Srgb);
+		png_bomb[16..20].copy_from_slice(&30_000_u32.to_be_bytes());
+		png_bomb[20..24].copy_from_slice(&30_000_u32.to_be_bytes());
+		let crc = crc32_ieee(&png_bomb[12..29]);
+		png_bomb[29..33].copy_from_slice(&crc.to_be_bytes());
+		assert!(matches!(
+			decode_rgba16f_in(&png_bomb, &Global, |_| 0).err(),
+			Some(ImageDecodeError::DimensionsTooLarge | ImageDecodeError::InvalidData)
+		));
+
+		let mut exr_bomb = exr_fixture();
+		let marker = b"dataWindow\0box2i\0";
+		let pos = exr_bomb
+			.windows(marker.len())
+			.position(|w| w == marker)
+			.expect("EXR fixture must contain dataWindow");
+		let box_start = pos + marker.len() + 4;
+		exr_bomb[box_start + 8..box_start + 12].copy_from_slice(&29_999_i32.to_le_bytes());
+		exr_bomb[box_start + 12..box_start + 16].copy_from_slice(&29_999_i32.to_le_bytes());
+		assert_eq!(
+			decode_rgba16f_in(&exr_bomb, &Global, |_| 0).err(),
+			Some(ImageDecodeError::DimensionsTooLarge)
+		);
 	}
 }

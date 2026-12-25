@@ -729,6 +729,16 @@ impl GraphBuilder {
 		Self::default()
 	}
 
+	/// Returns how many nodes have been added to the graph so far.
+	pub fn len(&self) -> usize {
+		self.nodes.len()
+	}
+
+	/// Returns whether no nodes have been added to the graph yet.
+	pub fn is_empty(&self) -> bool {
+		self.nodes.is_empty()
+	}
+
 	/// Validates and appends `node`; errors identify it by its would-be index.
 	pub fn add(&mut self, node: Node) -> Result<NodeId, GraphError> {
 		let id = NodeId(u32::try_from(self.nodes.len()).map_err(|_| GraphError::TooManyNodes)?);

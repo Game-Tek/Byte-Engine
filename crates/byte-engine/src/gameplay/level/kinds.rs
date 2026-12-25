@@ -228,11 +228,14 @@ fn body(body: BodyPayload, loaded: &Loaded) -> Result<Body, String> {
 			radius,
 			height,
 			center: [x, y, z],
-		} => Shapes::capsule(
-			positive(radius, "radius")?,
-			positive(height, "height")?,
-			Point::<LocalSpace>::new(x, y, z),
-		),
+		} => {
+			let [x, y, z] = finite_vec3([x, y, z], "capsule center")?;
+			Shapes::capsule(
+				positive(radius, "radius")?,
+				positive(height, "height")?,
+				Point::<LocalSpace>::new(x, y, z),
+			)
+		}
 	};
 	let body_type = match body.body_type {
 		BodyTypePayload::Static => BodyTypes::Static,
@@ -240,12 +243,14 @@ fn body(body: BodyPayload, loaded: &Loaded) -> Result<Body, String> {
 		BodyTypePayload::Dynamic => BodyTypes::Dynamic,
 		BodyTypePayload::Sensor => BodyTypes::Sensor,
 	};
-	let [x, y, z] = body.velocity;
+	let [x, y, z] = finite_vec3(body.velocity, "velocity")?;
+	let elasticity = unit_interval(body.elasticity, "elasticity")?;
+	let friction = non_negative(body.friction, "friction")?;
 	Ok(Body::new(body_type, shape)
 		.with_mass(positive(body.mass, "mass")?)
 		.with_velocity(Vector::new(x, y, z))
-		.with_elasticity(body.elasticity)
-		.with_friction(body.friction)
+		.with_elasticity(elasticity)
+		.with_friction(friction)
 		.with_rotation(body.rotates))
 }
 
@@ -305,6 +310,35 @@ fn positive(value: f32, field: &str) -> Result<f32, String> {
 		Ok(value)
 	} else {
 		Err(format!("a {field} is {value}. Give it a finite length above zero"))
+	}
+}
+
+/// Returns `value` when every coordinate is finite, or an error naming the field.
+fn finite_vec3(value: [f32; 3], field: &str) -> Result<[f32; 3], String> {
+	if value.into_iter().all(f32::is_finite) {
+		Ok(value)
+	} else {
+		Err(format!(
+			"the {field} is {value:?}, which contains a non-finite value. Give finite coordinates"
+		))
+	}
+}
+
+/// Returns `value` when it's finite and non-negative, or an error naming the field.
+fn non_negative(value: f32, field: &str) -> Result<f32, String> {
+	if value.is_finite() && value >= 0.0 {
+		Ok(value)
+	} else {
+		Err(format!("the {field} is {value}. Give a finite number of zero or more"))
+	}
+}
+
+/// Returns `value` when it's finite and in `0..=1`, or an error naming the field.
+fn unit_interval(value: f32, field: &str) -> Result<f32, String> {
+	if value.is_finite() && (0.0..=1.0).contains(&value) {
+		Ok(value)
+	} else {
+		Err(format!("the {field} is {value}. Give a finite number between 0 and 1"))
 	}
 }
 

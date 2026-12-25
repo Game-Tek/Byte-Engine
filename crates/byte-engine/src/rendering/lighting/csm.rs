@@ -78,20 +78,14 @@ pub(crate) fn make_cascade_split_ranges(
 ) -> impl ExactSizeIterator<Item = (f32, f32)> {
 	let near = camera_view.near();
 	let far = camera_view.far().min(splits.distance);
-	debug_assert!(
-		num_cascades > 0,
-		"Cascade count is zero. The most likely cause is creating a shadow pipeline without any cascade layers."
-	);
-	debug_assert!(
-		near.is_finite() && far.is_finite() && near > 0.0 && far > near,
-		"Camera depth range is invalid. The most likely cause is a nonpositive near plane, or a far plane or shadow distance that does not follow it."
-	);
-	let range = far - near;
-	let ratio = far / near;
+	let valid = num_cascades > 0 && near.is_finite() && far.is_finite() && near > 0.0 && far > near;
+	let count = if valid { num_cascades } else { 0 };
+	let range = if valid { far - near } else { 0.0 };
+	let ratio = if valid { far / near } else { 1.0 };
 	let mut cascade_near = near;
 
-	(0..num_cascades).map(move |index| {
-		let p = (index + 1) as f32 / num_cascades as f32;
+	(0..count).map(move |index| {
+		let p = (index + 1) as f32 / count as f32;
 		let log = near * ratio.powf(p);
 		let uniform = near + range * p;
 		let cascade_far = splits.logarithmic_share * (log - uniform) + uniform;
@@ -187,21 +181,25 @@ pub(crate) fn make_cascade_frames(
 	shadow_map_resolution: u32,
 	splits: CascadeSplits,
 ) -> impl ExactSizeIterator<Item = CascadeFrame> {
-	assert!(
-		shadow_map_resolution as f32 > 2.0 * EDGE_TEXELS,
-		"Shadow map resolution is too small. The most likely cause is a resolution of {shadow_map_resolution}, which leaves no texels inside the cascade's edge margin."
-	);
+	let effective_cascades = if (shadow_map_resolution as f32) > 2.0 * EDGE_TEXELS {
+		num_cascades
+	} else {
+		0
+	};
 	// The light's orientation at the world origin. Light-space coordinates relative to the origin are fixed in the
 	// world, so snapping them to texels keeps the texel grid still as the camera moves.
 	let light_rotation = View::new_orthographic(-1.0, 1.0, -1.0, 1.0, 0.0, 1.0, Point::origin(), light_direction).view();
 
-	make_cascade_split_ranges(camera_view, num_cascades, splits).map(move |(cascade_near, cascade_far)| {
+	make_cascade_split_ranges(camera_view, effective_cascades, splits).map(move |(cascade_near, cascade_far)| {
 		let corners = camera_view
 			.from_from_z_planes(cascade_near, cascade_far)
 			.get_frustum_corners();
 		fit_cascade_view(&corners, cascade_far, light_rotation, light_direction, shadow_map_resolution)
 	})
 }
+
+/// Minimum half extent in meters so degenerate zero-size slices cannot produce `-inf`/`NaN` in `log2()` or texel snaps.
+const MIN_CASCADE_HALF_EXTENT: f32 = 1e-3;
 
 /// Fits an orthographic light view around one cascade's slice of the camera frustum. The slice's bounds in the light's
 /// view give a square that is padded by the edge margin, rounded up to a size step, and centered on a texel corner.
@@ -225,18 +223,37 @@ fn fit_cascade_view(
 	);
 
 	let resolution = shadow_map_resolution as f32;
-	let fitted_half_extent = (maximum.x - minimum.x).max(maximum.y - minimum.y) / 2.0;
+	let raw_half_extent = (maximum.x - minimum.x).max(maximum.y - minimum.y) / 2.0;
+	let fitted_half_extent = if raw_half_extent.is_finite() {
+		raw_half_extent.max(MIN_CASCADE_HALF_EXTENT)
+	} else {
+		MIN_CASCADE_HALF_EXTENT
+	};
 	// A margin of m texels out of r leaves the slice (r - 2m) / r of the map.
-	let padded_half_extent = fitted_half_extent * resolution / (resolution - 2.0 * EDGE_TEXELS);
-	let half_extent = ((padded_half_extent.log2() * SIZE_STEPS_PER_OCTAVE).ceil() / SIZE_STEPS_PER_OCTAVE).exp2();
+	let padded_half_extent = (fitted_half_extent * resolution / (resolution - 2.0 * EDGE_TEXELS)).max(MIN_CASCADE_HALF_EXTENT);
+	let half_extent = ((padded_half_extent.log2() * SIZE_STEPS_PER_OCTAVE).ceil() / SIZE_STEPS_PER_OCTAVE)
+		.exp2()
+		.max(MIN_CASCADE_HALF_EXTENT);
 	let texel_size = 2.0 * half_extent / resolution;
-	let snap = |coordinate: f32| (coordinate / texel_size).round() * texel_size;
+	let snap = |coordinate: f32| {
+		let snapped = (coordinate / texel_size).round() * texel_size;
+		if snapped.is_finite() { snapped } else { 0.0 }
+	};
 	let center_x = snap((minimum.x + maximum.x) / 2.0);
 	let center_y = snap((minimum.y + maximum.y) / 2.0);
 
 	// The view starts CASTER_REACH meters toward the light from the slice and ends at its far side.
-	let front = minimum.z - CASTER_REACH;
-	let depth = maximum.z - front;
+	let front = if minimum.z.is_finite() {
+		minimum.z - CASTER_REACH
+	} else {
+		-CASTER_REACH
+	};
+	let raw_depth = maximum.z - front;
+	let depth = if raw_depth.is_finite() {
+		raw_depth.max(MIN_CASCADE_HALF_EXTENT)
+	} else {
+		CASTER_REACH
+	};
 	let light_position = inverse(light_rotation) * Vec4f::new(center_x, center_y, front, 1.0);
 	CascadeFrame {
 		view: View::new_orthographic(
@@ -486,5 +503,44 @@ mod tests {
 			);
 			assert_eq!(frame.slice_far, slice_far);
 		}
+	}
+
+	#[test]
+	fn csm_handles_zero_cascades_inverted_depth_small_shadow_map_and_degenerate_extents() {
+		let light = diagonal_light();
+		let camera_view = View::new_perspective(
+			math::Degrees::new(90.0),
+			1.0,
+			150.0,
+			500.0,
+			Point::origin(),
+			UnitVector::z_axis(),
+		);
+		// Camera near (150) exceeds default shadow distance (100): returns empty instead of panicking or inverting.
+		assert_eq!(make_cascade_split_ranges(camera_view, 4, CascadeSplits::default()).len(), 0);
+		assert_eq!(
+			make_csm_views(camera_view, light, 4, 1024, CascadeSplits::default()).len(),
+			0
+		);
+
+		let valid_camera = View::new_perspective(
+			math::Degrees::new(75.0),
+			1.0,
+			0.1,
+			100.0,
+			Point::origin(),
+			UnitVector::z_axis(),
+		);
+		// Zero cascades and shadow maps too small for the edge margin return empty cleanly.
+		assert_eq!(make_csm_views(valid_camera, light, 0, 1024, CascadeSplits::default()).len(), 0);
+		assert_eq!(make_csm_views(valid_camera, light, 4, 0, CascadeSplits::default()).len(), 0);
+		assert_eq!(make_csm_views(valid_camera, light, 4, 34, CascadeSplits::default()).len(), 0);
+
+		// Collapsed frustum corners (zero fitted half extent) produce finite positive half extent and depth.
+		let light_rotation = View::new_orthographic(-1.0, 1.0, -1.0, 1.0, 0.0, 1.0, Point::origin(), light).view();
+		let frame = fit_cascade_view(&[Point::origin(); 8], 1.0, light_rotation, light, 1024);
+		assert!(frame.half_extent.is_finite() && frame.half_extent > 0.0);
+		assert!(frame.center[0].is_finite() && frame.center[1].is_finite());
+		assert!(frame.depth.is_finite() && frame.depth > 0.0);
 	}
 }

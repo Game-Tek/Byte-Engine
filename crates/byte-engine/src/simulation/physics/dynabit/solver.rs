@@ -166,14 +166,24 @@ impl BodyState {
 		};
 
 		let position = body.position.to_array();
+		let elasticity = if body.elasticity.is_finite() {
+			body.elasticity.clamp(0.0, 1.0)
+		} else {
+			0.0
+		};
+		let friction = if body.friction.is_finite() && body.friction > 0.0 {
+			body.friction
+		} else {
+			0.0
+		};
 		let with = |[x, y, z]: [f32; 3], last: f32| f32x4::from_array([x, y, z, last]);
 		Self {
 			center: with(
 				[position[0] + offset[0], position[1] + offset[1], position[2] + offset[2]],
 				body.inv_mass,
 			),
-			moments: with(moments, body.elasticity),
-			products: with(products, body.friction),
+			moments: with(moments, elasticity),
+			products: with(products, friction),
 			linear_velocity: with(body.linear_velocity.to_array(), 0.0),
 		}
 	}
@@ -481,7 +491,11 @@ fn prepare(
 	let depth = f32x4::from_array(contacts.map(|contact| contact.depth));
 	// Negative depth is a remaining separation gap allowed to close within `dt`.
 	let gap = (zero - depth).simd_max(zero);
-	let allowance = (closing_speed.simd_max(zero) * time + gap) / f32x4::splat(dt);
+	let allowance = if dt.is_finite() && dt > 0.0 {
+		(closing_speed.simd_max(zero) * time + gap) / f32x4::splat(dt)
+	} else {
+		zero
+	};
 	let overlapping = touching & movable;
 	let overlap =
 		((depth - f32x4::splat(OVERLAP_SLACK)).simd_max(zero) * f32x4::splat(OVERLAP_SHARE)).simd_min(f32x4::splat(MAX_SHIFT));
@@ -494,15 +508,23 @@ fn prepare(
 			[0.0; 3]
 		}
 	});
-	let pushes = f32x4::from_array(last.map(|last| last[0]));
-	let pushes = solvable[0].select(pushes.simd_max(zero), zero);
+	let raw_pushes = f32x4::from_array(last.map(|last| last[0]));
+	let pushes = (solvable[0] & raw_pushes.is_finite()).select(raw_pushes.simd_max(zero), zero);
 	// Friction starts from what it held the bodies with in the last step, as far as the push it starts with allows.
-	let friction = a.friction * b.friction;
-	let held = [1, 2].map(|direction| solvable[direction].select(f32x4::from_array(last.map(|last| last[direction])), zero));
-	let limit = friction * pushes;
+	let raw_friction = a.friction * b.friction;
+	let friction = raw_friction.is_finite().select(raw_friction.simd_max(zero), zero);
+	let held = [1, 2].map(|direction| {
+		let raw = f32x4::from_array(last.map(|last| last[direction]));
+		(solvable[direction] & raw.is_finite()).select(raw, zero)
+	});
+	let limit = (friction * pushes).simd_max(zero);
 	let length = (held[0] * held[0] + held[1] * held[1]).sqrt();
-	let scale = length.simd_gt(limit).select(limit / length, one);
+	let scale = (length.simd_gt(zero) & length.simd_gt(limit)).select(limit / length, one);
 	let held = held.map(|held| held * scale);
+	let raw_elasticity = a.elasticity * b.elasticity;
+	let elasticity = raw_elasticity
+		.is_finite()
+		.select(raw_elasticity.simd_max(zero).simd_min(one), zero);
 	let contact = WideContact {
 		bodies,
 		corners,
@@ -513,7 +535,7 @@ fn prepare(
 		inverse_mass: [a.inverse_mass, b.inverse_mass],
 		masses,
 		friction,
-		parting: bounces.select(a.elasticity * b.elasticity * closing_speed, zero) - allowance,
+		parting: bounces.select(elasticity * closing_speed, zero) - allowance,
 		overlap: overlapping.select(overlap, zero),
 		shares: [
 			movable.select(a.inverse_mass / inverse_mass_sum, zero),
@@ -551,9 +573,9 @@ fn solve(contact: &WideContact, bodies: &mut BatchOwned<'_, BodyMotion, WIDTH>) 
 	// Friction acts in a plane, so the two directions are limited together, by length.
 	let wanted =
 		[1, 2].map(|direction| applied[direction] + closing_speed(contact, &motions, direction) * contact.masses[direction]);
-	let limit = contact.friction * applied[0];
+	let limit = (contact.friction * applied[0]).simd_max(zero);
 	let length = (wanted[0] * wanted[0] + wanted[1] * wanted[1]).sqrt();
-	let scale = length.simd_gt(limit).select(limit / length, f32x4::splat(1.0));
+	let scale = (length.simd_gt(zero) & length.simd_gt(limit)).select(limit / length, f32x4::splat(1.0));
 	for (wanted, direction) in wanted.into_iter().zip([1, 2]) {
 		let held = wanted * scale;
 		push(contact, &mut motions, direction, held - applied[direction]);

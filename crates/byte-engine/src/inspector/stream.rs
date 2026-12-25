@@ -136,7 +136,7 @@ impl StreamOutput {
 		start: Instant,
 		retained: Arc<RetainedStreams>,
 	) -> std::io::Result<Self> {
-		let destination = match destination {
+		let destination = match destination.filter(|value| !value.is_empty()) {
 			None => None,
 			Some("log") => Some(Destination::Log),
 			Some("stdout") => Some(Destination::Writer(Mutex::new(Box::new(std::io::stdout())))),
@@ -217,7 +217,12 @@ impl DebugDataStreamWriter {
 	pub fn write(&mut self, stream: &str, key: &impl Serialize, data: &impl Serialize) {
 		if self.output.changes_only {
 			self.line.clear();
-			serde_json::to_writer(&mut self.line, key).expect("stream keys serialize to JSON");
+			if let Err(error) = serde_json::to_writer(&mut self.line, key) {
+				log::warn!(
+					"Data stream key for '{stream}' could not be serialized and the record was skipped. The most likely cause is a non-JSON-serializable key (such as a map with non-string keys): {error}. Use a JSON-serializable key type."
+				);
+				return;
+			}
 			if self.line == self.key {
 				return;
 			}
@@ -232,7 +237,15 @@ impl DebugDataStreamWriter {
 			stream,
 			data,
 		};
-		serde_json::to_writer(&mut self.line, &record).expect("stream records serialize to JSON");
+		if let Err(error) = serde_json::to_writer(&mut self.line, &record) {
+			if self.output.changes_only {
+				self.key.clear();
+			}
+			log::warn!(
+				"Data stream record for '{stream}' could not be serialized and was skipped. The most likely cause is a non-JSON-serializable value (such as a map with non-string keys): {error}. Use JSON-serializable record data."
+			);
+			return;
+		}
 		self.output.retained.retain(stream, &self.line);
 		let writer = match &self.output.destination {
 			None => return,
@@ -401,5 +414,27 @@ mod tests {
 		stream.write("bakes", &"idle", &serde_json::json!({ "elapsed": 2 }));
 
 		assert_eq!(retained.latest("bakes").expect("a retained record").1["data"]["elapsed"], 1);
+	}
+
+	#[test]
+	fn unserializable_keys_and_data_are_skipped_without_panicking_and_empty_destination_is_ignored() {
+		struct FailingSerialize;
+		impl Serialize for FailingSerialize {
+			fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+				Err(serde::ser::Error::custom("intentional serialization failure"))
+			}
+		}
+
+		let retained = Arc::new(RetainedStreams::default());
+		let output = Arc::new(StreamOutput::open(Some(""), true, Instant::now(), Arc::clone(&retained)).expect("empty destination succeeds"));
+		let mut stream = DebugDataStreamWriter::new(output, Handle::new(), "A".into());
+
+		stream.write("bakes", &FailingSerialize, &serde_json::json!({ "ok": true }));
+		stream.write("bakes", &"key1", &FailingSerialize);
+		assert!(retained.latest("bakes").is_none());
+
+		// A subsequent valid record with the same key still succeeds after the failed data serialization.
+		stream.write("bakes", &"key1", &serde_json::json!({ "ok": 42 }));
+		assert_eq!(retained.latest("bakes").expect("valid record retained").1["data"]["ok"], 42);
 	}
 }

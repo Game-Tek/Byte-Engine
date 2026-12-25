@@ -208,12 +208,11 @@ impl World {
 		}
 	}
 
-	/// Applies a world-space linear impulse to `handle` (waking it); returns `false` if not yet registered or deleted.
+	/// Applies a world-space linear impulse to `handle` (waking it); returns `false` if not yet registered, deleted, or non-finite.
 	pub fn apply_impulse(&mut self, handle: Handle, impulse: Vector) -> bool {
-		debug_assert!(
-			impulse.x().is_finite() && impulse.y().is_finite() && impulse.z().is_finite(),
-			"Physics impulse is invalid. The most likely cause is non-finite force or mass data."
-		);
+		if !impulse.x().is_finite() || !impulse.y().is_finite() || !impulse.z().is_finite() {
+			return false;
+		}
 		let Some(index) = self.handles_to_bodies.get(&handle).copied() else {
 			return false;
 		};
@@ -274,9 +273,13 @@ impl World {
 	) {
 		// Listeners belong to the calling thread, so messages are adopted before the lanes start.
 		self.adopt_updates(transforms_rx);
-		self.move_kinematic(time.delta().as_seconds_f32(), transforms_tx);
+		if time.delta() > MediaTime::ZERO {
+			self.move_kinematic(time.delta().as_seconds_f32(), transforms_tx);
+		}
 		self.wake_disturbed();
-		self.step(time, transforms_tx, alley);
+		if time.delta() > MediaTime::ZERO {
+			self.step(time, transforms_tx, alley);
+		}
 		self.answer_ray_queries();
 		self.detect_overlaps();
 	}
@@ -284,6 +287,9 @@ impl World {
 	/// Runs the step that [`Self::update`] describes, once the world has adopted what was created and moved.
 	fn step(&mut self, time: Time, transforms_tx: &(impl Channel<TransformationUpdate> + Sync), alley: &mut Alley) {
 		let step = time.delta();
+		if step <= MediaTime::ZERO {
+			return;
+		}
 		let bodies = self.bodies.get_mut();
 		// Skip the entire step if no dynamic body is awake.
 		if !bodies.iter().any(|body| body.active_since() == 0) {
@@ -602,6 +608,13 @@ impl World {
 			let driven = body.driven.is_some();
 			let transform = message.transform();
 			let placed = (transform.get_position(), transform.get_orientation(), transform.scale());
+			if !math::is_finite(placed.0)
+				|| !placed.2.x().is_finite()
+				|| !placed.2.y().is_finite()
+				|| !placed.2.z().is_finite()
+			{
+				continue;
+			}
 			// A kinematic body that has been placed turns as it is told, and moves toward the position in the next step.
 			if body.body_type == BodyTypes::Kinematic
 				&& !driven && let Some(mover) = self.movers.iter_mut().find(|mover| mover.handle == handle)
@@ -678,8 +691,8 @@ impl World {
 					*stirs = moving;
 				}
 			}
-			if body.body_type == BodyTypes::Dynamic && body.gravity {
-				body.apply_linear_impulse(self.gravity * body.mass() * seconds);
+			if body.body_type == BodyTypes::Dynamic && body.gravity && body.inv_mass != 0.0 {
+				body.linear_velocity += self.gravity * seconds;
 			}
 			taken.take(slot, body);
 			share.bounds.push((slot, body.swept_bounds(seconds)));
@@ -751,7 +764,9 @@ impl World {
 		let (bodies, pull) = (self.bodies.get_mut(), self.gravity * dt.as_seconds_f32());
 		for slot in self.roused.drain(..) {
 			self.sleep.wake(bodies, slot as usize, round + 1, |slot, body| {
-				body.apply_linear_impulse(pull * body.mass());
+				if body.body_type == BodyTypes::Dynamic && body.gravity && body.inv_mass != 0.0 {
+					body.linear_velocity += pull;
+				}
 				self.solver.retake(slot, body);
 			});
 		}
@@ -866,10 +881,36 @@ impl World {
 			rotates,
 			gravity,
 		} = body;
-		debug_assert!(
-			body_type != BodyTypes::Dynamic || (mass.is_finite() && mass > 0.0),
-			"Dynamic body mass is invalid. The most likely cause is creating a body with a nonpositive or non-finite mass."
-		);
+		let inv_mass = if body_type == BodyTypes::Dynamic && mass.is_finite() && mass > 0.0 {
+			let inv = 1.0 / mass;
+			if inv.is_finite() { inv } else { 0.0 }
+		} else {
+			0.0
+		};
+		let linear_velocity = if linear_velocity.x().is_finite()
+			&& linear_velocity.y().is_finite()
+			&& linear_velocity.z().is_finite()
+		{
+			linear_velocity
+		} else {
+			Vector::zero()
+		};
+		let center_of_mass = if math::is_finite(center_of_mass) {
+			center_of_mass
+		} else {
+			math::Point::origin()
+		};
+		let elasticity = if elasticity.is_finite() {
+			elasticity.clamp(0.0, 1.0)
+		} else {
+			0.0
+		};
+		let friction = if friction.is_finite() && friction > 0.0 {
+			friction
+		} else {
+			0.0
+		};
+		let collision_shape = sanitize_shape(collision_shape);
 		let index = self.bodies.get_mut().push(PhysicsBody {
 			body_type,
 			// Spatial state arrives independently through TransformationUpdate.
@@ -879,7 +920,7 @@ impl World {
 			linear_velocity,
 			angular_velocity: Vector::zero(),
 			collision_shape,
-			inv_mass: if body_type == BodyTypes::Dynamic { 1.0 / mass } else { 0.0 },
+			inv_mass,
 			center_of_mass,
 			elasticity,
 			friction,
@@ -1003,9 +1044,12 @@ fn detect_contacts(
 fn first_hit(bodies: &StableVec<PhysicsBody>, query: &RayQuery) -> Option<RayHit> {
 	let ray = query.ray();
 	let radius = query.radius();
+	let mut reach = query.max_distance();
+	if !math::is_finite(ray.origin()) || !radius.is_finite() || radius < 0.0 || reach.is_nan() || reach < 0.0 {
+		return None;
+	}
 	let grow = Vector::new(radius, radius, radius);
 	let mut nearest = None;
-	let mut reach = query.max_distance();
 	for body in bodies.iter() {
 		if body.body_type == BodyTypes::Sensor || query.ignored() == Some(body.handle) {
 			continue;
@@ -1034,6 +1078,40 @@ struct OverlapBounds {
 /// Returns whether two axis-aligned boxes overlap or touch on all three axes.
 fn boxes_overlap(a_min: &[f32; 3], a_max: &[f32; 3], b_min: &[f32; 3], b_max: &[f32; 3]) -> bool {
 	(0..3).all(|axis| a_min[axis] <= b_max[axis] && b_min[axis] <= a_max[axis])
+}
+
+/// Replaces non-finite or negative collider dimensions with zero so degenerate shapes cannot poison the world.
+fn sanitize_shape(shape: crate::simulation::physics::collider::Shapes) -> crate::simulation::physics::collider::Shapes {
+	use crate::simulation::physics::{LocalSpace, collider::Shapes};
+
+	let non_neg = |value: f32| if value.is_finite() && value >= 0.0 { value } else { 0.0 };
+	let abs_finite = |value: f32| if value.is_finite() { value.abs() } else { 0.0 };
+	let finite_point = |point: math::Point<LocalSpace>| {
+		if math::is_finite(point) {
+			point
+		} else {
+			math::Point::origin()
+		}
+	};
+	match shape {
+		Shapes::Sphere { radius } => Shapes::Sphere {
+			radius: non_neg(radius),
+		},
+		Shapes::Cube { size } => Shapes::Cube {
+			size: Vector::new(abs_finite(size.x()), abs_finite(size.y()), abs_finite(size.z())),
+		},
+		Shapes::Capsule { radius, height, center } => Shapes::Capsule {
+			radius: non_neg(radius),
+			height: non_neg(height),
+			center: finite_point(center),
+		},
+		Shapes::Cone { radius, height, apex } => Shapes::Cone {
+			radius: non_neg(radius),
+			height: non_neg(height),
+			apex: finite_point(apex),
+		},
+		hull @ (Shapes::ConvexHull(_) | Shapes::HullSet(_)) => hull,
+	}
 }
 
 /// The `Recycled` struct gives a search for contacts the manifolds of the last step that it may recycle.

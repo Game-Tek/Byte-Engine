@@ -439,6 +439,46 @@ pub(crate) mod tests {
 		);
 	}
 
+	#[test]
+	fn out_of_range_triangle_indices_fail_before_meshopt_ffi() {
+		let bad = TestPrimitive {
+			positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+			indices: vec![0, 1, 99],
+			..TestPrimitive::triangle()
+		};
+		let error = process_pos(&[bad], settings_max_levels(1)).unwrap_err();
+		assert_eq!(
+			error,
+			MeshProcessingError::IndexOutOfRange {
+				index: 99,
+				vertices: 3,
+			}
+		);
+	}
+
+	#[test]
+	fn oversized_split_primitive_with_short_normals_returns_attribute_mismatch() {
+		let vertex_count = (1usize << 16) + 4;
+		let bad_split = TestPrimitive {
+			positions: (0..vertex_count).map(|v| [v as f32, 0.0, 0.0]).collect(),
+			normals: Some(vec![[0.0, 1.0, 0.0]; 3]),
+			indices: vec![0, 1, 2],
+			..TestPrimitive::triangle()
+		};
+		let layout = vec![
+			VertexComponent::canonical(VertexSemantics::Position),
+			VertexComponent::canonical(VertexSemantics::Normal),
+		];
+		let mut session = MeshProcessorSession::new(layout, None, Vec::new(), settings_max_levels(1));
+		let error = session.push_primitive(&bad_split).unwrap_err();
+		assert_eq!(
+			error,
+			MeshPrimitiveProcessingError::Processing(MeshProcessingError::AttributeLengthMismatch(
+				VertexSemantics::Normal
+			))
+		);
+	}
+
 	fn grid_with_authored_level(level: u8) -> TestPrimitive {
 		let mut authored = TestPrimitive::wavy_grid(32);
 		let coarse = TestPrimitive::wavy_grid_spanning(4, 32.0 * 0.25);

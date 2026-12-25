@@ -37,8 +37,20 @@ impl AudioStream {
 					.to_string(),
 			);
 		};
-		let expected =
-			metadata.sample_count as usize * usize::from(metadata.channel_count) * bytes_per_sample(metadata.bit_depth);
+		if read_ahead == 0 || metadata.sample_count == 0 || metadata.channel_count == 0 {
+			return Err(
+				"Invalid audio stream metadata. The most likely cause is a sample with zero frames, zero channels, or a zero read-ahead window. Re-bake the audio asset."
+					.to_string(),
+			);
+		}
+		let expected = usize::try_from(metadata.sample_count)
+			.ok()
+			.and_then(|frames| frames.checked_mul(usize::from(metadata.channel_count)))
+			.and_then(|samples| samples.checked_mul(bytes_per_sample(metadata.bit_depth)))
+			.ok_or_else(|| {
+				"Invalid audio sample layout. The most likely cause is metadata whose PCM byte length overflows platform addressing. Re-bake the audio asset."
+					.to_string()
+			})?;
 		if bytes.len() != expected {
 			return Err(format!(
 				"Invalid audio sample payload. The resource contains {} bytes but its metadata requires {expected}.",
@@ -93,5 +105,43 @@ impl AudioStream {
 
 		self.filled = self.filled.max(position);
 		if self.filled >= end { u64::MAX } else { self.filled }
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use resource_management::{
+		resource::ResourceReaderBacking,
+		resources::audio::Audio,
+		types::BitDepths,
+	};
+
+	use super::AudioStream;
+
+	#[test]
+	fn audio_stream_rejects_zero_or_mismatched_metadata() {
+		let valid_meta = Audio {
+			sample_rate: 48_000,
+			sample_count: 16,
+			channel_count: 2,
+			bit_depth: BitDepths::Sixteen,
+		};
+		assert!(
+			AudioStream::new(ResourceReaderBacking::Buffer(vec![0u8; 64].into_boxed_slice()), valid_meta, false, 0).is_err()
+		);
+
+		let zero_frames = Audio {
+			sample_count: 0,
+			..valid_meta
+		};
+		assert!(AudioStream::new(ResourceReaderBacking::Buffer(Box::new([])), zero_frames, false, 4).is_err());
+
+		let huge_meta = Audio {
+			sample_count: u32::MAX,
+			channel_count: u16::MAX,
+			bit_depth: BitDepths::ThirtyTwo,
+			..valid_meta
+		};
+		assert!(AudioStream::new(ResourceReaderBacking::Buffer(Box::new([])), huge_meta, false, 4).is_err());
 	}
 }

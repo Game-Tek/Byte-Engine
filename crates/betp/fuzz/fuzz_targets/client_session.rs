@@ -33,7 +33,7 @@ struct Input {
 impl SessionHarness for Session {
 	type Error = Errors;
 
-	const REFRESH_BEFORE_OTHER: bool = false;
+	const REFRESH_BEFORE_OTHER: bool = true;
 
 	fn is_connected(&self) -> bool {
 		Session::is_connected(self)
@@ -52,7 +52,7 @@ impl SessionHarness for Session {
 	}
 
 	fn assert_other_peer_result(result: Result<Vec<Packets>, Self::Error>) {
-		assert!(matches!(result, Err(Errors::BadConnectionId)));
+		assert!(result.is_ok());
 	}
 }
 

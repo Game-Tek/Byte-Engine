@@ -33,6 +33,9 @@ pub(crate) struct Choices {
 	pub(crate) text_scale: Option<f32>,
 }
 
+/// Largest `accessibility.text-scale` factor accepted, keeping glyph rasterization and layout sizes bounded.
+const MAX_TEXT_SCALE: f32 = 16.0;
+
 /// The `accessibility.` settings: `motion`, the player's [`MotionPreference`], and `text-scale`, the factor every
 /// text's font size is multiplied by. Under `system`, each follows the operating system's preference.
 pub(crate) const SETTINGS: &[Setting<Choices>] = &[
@@ -67,11 +70,12 @@ pub(crate) const SETTINGS: &[Setting<Choices>] = &[
 				Read::Word => None,
 				read => Some(read.number() as f32),
 			};
-			if text_scale == Some(0.0) {
-				return Err(
-					"The text scale 0 would draw no text. The most likely cause is a typo. Set `accessibility.text-scale` above 0, such as 1.5, or to `system`."
-						.to_string(),
-				);
+			if let Some(scale) = text_scale
+				&& (!scale.is_finite() || scale <= 0.0 || scale > MAX_TEXT_SCALE)
+			{
+				return Err(format!(
+					"The text scale {scale} is outside the supported range. The most likely cause is a typo or an extreme value. Set `accessibility.text-scale` above 0 and at most {MAX_TEXT_SCALE}, such as 1.5, or to `system`."
+				));
 			}
 			Ok(Choices { text_scale, ..choices })
 		},
@@ -93,7 +97,13 @@ pub(crate) fn motion_in_effect(
 /// The text scale in effect: the player's `chosen` one, or, when they follow the system, the operating system's, and 1
 /// where it doesn't say.
 pub(crate) fn text_scale_in_effect(chosen: Option<f32>, system: &ghi::platform::window::Preferences) -> f32 {
-	chosen.or(system.text_scale).unwrap_or(1.0)
+	chosen
+		.or_else(|| {
+			system
+				.text_scale
+				.filter(|scale| scale.is_finite() && *scale > 0.0 && *scale <= MAX_TEXT_SCALE)
+		})
+		.unwrap_or(1.0)
 }
 
 #[cfg(test)]
@@ -138,10 +148,15 @@ mod tests {
 		};
 
 		assert_eq!(apply(ConfigurationValue::Float(1.5)).unwrap(), Some(1.5));
+		assert_eq!(apply(ConfigurationValue::Float(16.0)).unwrap(), Some(16.0));
 		assert_eq!(apply(ConfigurationValue::Text("2".to_string())).unwrap(), Some(2.0));
 		assert_eq!(apply(ConfigurationValue::Text("System".to_string())).unwrap(), None);
 		assert!(apply(ConfigurationValue::Float(0.0)).is_err());
 		assert!(apply(ConfigurationValue::Float(-1.0)).is_err());
+		assert!(apply(ConfigurationValue::Float(16.1)).is_err());
+		assert!(apply(ConfigurationValue::Float(1e38)).is_err());
+		assert!(apply(ConfigurationValue::Float(f64::INFINITY)).is_err());
+		assert!(apply(ConfigurationValue::Float(f64::NAN)).is_err());
 		assert!(apply(ConfigurationValue::Text("large".to_string())).is_err());
 	}
 
@@ -155,5 +170,8 @@ mod tests {
 		assert_eq!(text_scale_in_effect(Some(2.0), &system(Some(1.25))), 2.0);
 		assert_eq!(text_scale_in_effect(None, &system(Some(1.25))), 1.25);
 		assert_eq!(text_scale_in_effect(None, &system(None)), 1.0);
+		assert_eq!(text_scale_in_effect(None, &system(Some(0.0))), 1.0);
+		assert_eq!(text_scale_in_effect(None, &system(Some(f32::NAN))), 1.0);
+		assert_eq!(text_scale_in_effect(None, &system(Some(1000.0))), 1.0);
 	}
 }

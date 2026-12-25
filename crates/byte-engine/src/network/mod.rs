@@ -33,20 +33,74 @@ fn payload(fill: u8) -> Payload {
 #[cfg(test)]
 mod udp_tests;
 
-/// Returns a fresh handshake salt. Both peers' salts make up the connection id, so each session needs its own.
+/// The most UDP datagrams one `update` call drains before running session timers and retries.
+pub(crate) const MAX_DATAGRAMS_PER_TICK: usize = 1024;
+/// The most transient socket errors (such as ICMP unreachable or oversized datagrams) tolerated in one `update` call.
+pub(crate) const MAX_TRANSIENT_ERRORS_PER_TICK: usize = 64;
+/// Windows socket error `WSAEMSGSIZE`: one received UDP datagram was larger than the receive buffer.
+#[cfg(windows)]
+const WSAEMSGSIZE: i32 = 10040;
+
+/// Returns a fresh handshake salt. Both peers' salts make up the connection id, so each session draws unpredictable
+/// entropy from the operating system's CSPRNG when available.
 fn random_salt() -> u64 {
+	if let Ok(salt) = getrandom::u64() {
+		return salt;
+	}
+
 	use std::hash::BuildHasher;
 
-	// Every `RandomState` carries new keys, which is enough to keep concurrent sessions apart. BETP salts are not a
-	// security boundary.
-	std::hash::RandomState::new().hash_one(std::time::SystemTime::now())
+	let now = std::time::SystemTime::now();
+	let instant = std::time::Instant::now();
+	std::hash::RandomState::new().hash_one((now, instant))
 }
 
-/// Returns whether a socket error reports a past datagram rather than a broken socket. Datagrams to a closed port
-/// come back as these on the next call, and they must not end the session.
+/// Returns whether a socket error reports a past datagram or oversized UDP packet rather than a broken socket.
+/// Datagrams to a closed port or larger than the receive buffer come back as these on the next call, and they must
+/// not end the session.
 fn is_transient(error: &std::io::Error) -> bool {
-	matches!(
+	if matches!(
 		error.kind(),
 		std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::Interrupted
-	)
+	) {
+		return true;
+	}
+
+	#[cfg(windows)]
+	if error.raw_os_error() == Some(WSAEMSGSIZE) {
+		return true;
+	}
+
+	false
+}
+
+#[cfg(test)]
+mod tests {
+	use std::io::{Error, ErrorKind};
+
+	use super::*;
+
+	#[test]
+	fn random_salt_produces_distinct_values_across_consecutive_calls() {
+		let mut salts: Vec<u64> = (0..64).map(|_| random_salt()).collect();
+		salts.sort_unstable();
+		salts.dedup();
+		assert_eq!(salts.len(), 64);
+	}
+
+	#[test]
+	fn is_transient_classifies_icmp_interrupted_and_fatal_socket_errors() {
+		for kind in [
+			ErrorKind::ConnectionRefused,
+			ErrorKind::ConnectionReset,
+			ErrorKind::Interrupted,
+		] {
+			assert!(is_transient(&Error::from(kind)), "{kind:?} should be transient");
+		}
+		for kind in [ErrorKind::WouldBlock, ErrorKind::PermissionDenied, ErrorKind::BrokenPipe] {
+			assert!(!is_transient(&Error::from(kind)), "{kind:?} should not be transient");
+		}
+		#[cfg(windows)]
+		assert!(is_transient(&Error::from_raw_os_error(WSAEMSGSIZE)));
+	}
 }

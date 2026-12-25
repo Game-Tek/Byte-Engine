@@ -155,3 +155,23 @@ fn processors_repeated_across_nested_graphs_are_rejected_when_selected() {
 
 	assert!(graph.select().unwrap_err().contains("more than one varispeed"));
 }
+
+#[test]
+fn expanding_a_single_input_random_baked_graph_optimizes_and_selects_cleanly() {
+	use resource_management::resources::audio::audio_graph::AudioGraphNode;
+
+	let mut files = HashMap::new();
+	files.insert(
+		"sfx/single_random.audiograph".to_string(),
+		BakedAudioGraph {
+			nodes: vec![
+				AudioGraphNode::Sample {
+					resource_id: resource_management::Link::new("audio/a.wav"),
+				},
+				AudioGraphNode::Random { inputs: vec![0] },
+			],
+		},
+	);
+	let mut graph = expand(&files, "sfx/single_random.audiograph").expect("single-input random should expand");
+	assert_eq!(spawns(&mut graph, 3), ["audio/a.wav", "audio/a.wav", "audio/a.wav"]);
+}

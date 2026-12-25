@@ -453,6 +453,17 @@ fn decode_resource(compressed: &[u8], output: &mut [u8]) -> Result<(), ()> {
 }
 
 fn decode_owned(compressed: &[u8], decoded_size: usize) -> Result<Box<[u8]>, ()> {
+	let table_decoded_size = compression::validated_decoded_size(compressed).map_err(|_| {
+		log::error!(
+			"Compressed resource metadata is invalid. The most likely cause is corrupt payload data or a malformed block table. Re-bake the resource."
+		);
+	})?;
+	if table_decoded_size != decoded_size {
+		log::error!(
+			"Compressed resource decoded size does not match its block table. The most likely cause is corrupt stored compression metadata. Re-bake the resource."
+		);
+		return Err(());
+	}
 	let mut decoded = Vec::new();
 	decoded.try_reserve_exact(decoded_size).map_err(|_| {
 		log::error!(
@@ -698,5 +709,16 @@ mod tests {
 			loaded.stream("known").map(crate::Stream::buffer),
 			Some([11, 12, 0, 0].as_slice())
 		);
+	}
+
+	#[crate::r#async::test]
+	async fn tampered_decoded_size_in_compressed_reader_is_rejected_before_allocation() {
+		// Claim a 10 GiB decoded size against a tiny corrupt compressed buffer; must fail without attempting a 10 GiB allocation.
+		let reader: Box<dyn ResourceReader> = Box::new(StoredResourceReader::new(
+			ResourceReaderBacking::Buffer(vec![0u8; 32].into_boxed_slice()),
+			ResourcePayloadEncoding::Cpu,
+			10 * 1024 * 1024 * 1024,
+		));
+		assert!(reader.into_backing_storage().await.is_err());
 	}
 }

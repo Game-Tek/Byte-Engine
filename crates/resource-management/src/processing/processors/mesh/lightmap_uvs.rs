@@ -56,6 +56,8 @@ pub enum LightmapUvSource {
 /// The texels a chart keeps from its neighbors on each side, so two charts lie twice this far apart and a chart lies
 /// this far from the square's edges.
 const CHART_BORDER_TEXELS: f32 = 1.0;
+/// The largest lightmap UV packing resolution accepted per side.
+pub(super) const MAX_LIGHTMAP_RESOLUTION: u32 = 16_384;
 /// The rounds of placement that grow the charts' border until it covers [`CHART_BORDER_TEXELS`] of the square.
 const PLACEMENT_ROUNDS: usize = 32;
 
@@ -124,14 +126,15 @@ pub(super) fn generate_lightmap_uvs(positions: &[[f32; 3]], indices: &mut [u32],
 /// side. Charts lie two texels apart at the settings' resolution where they fit.
 pub fn place_lightmap_charts(extents: &[[f32; 2]], settings: LightmapUvSettings) -> (Vec<[f32; 2]>, f32) {
 	let mut placed = vec![[0.0; 2]; extents.len()];
-	let side = place_charts(extents, &mut placed, settings.resolution);
+	let side = place_charts(extents, &mut placed, settings.resolution.clamp(1, MAX_LIGHTMAP_RESOLUTION));
 	(placed, side)
 }
 
 /// Returns `uv`, a coordinate of a chart that fills the unit square, moved inside the square's border, so a generated
 /// mesh with one chart keeps the gap from the edges that baked meshes keep.
 pub fn inset_lightmap_uv(uv: [f32; 2], settings: LightmapUvSettings) -> [f32; 2] {
-	let border = CHART_BORDER_TEXELS / settings.resolution as f32;
+	let resolution = settings.resolution.clamp(1, MAX_LIGHTMAP_RESOLUTION) as f32;
+	let border = (CHART_BORDER_TEXELS / resolution).min(0.5);
 	uv.map(|value| border + value * (1.0 - 2.0 * border))
 }
 
@@ -146,12 +149,15 @@ fn place_charts(extents: &[[f32; 2]], placed: &mut [[f32; 2]], resolution: u32) 
 	let mut order: Vec<u32> = (0..extents.len() as u32).collect();
 	order.sort_by(|&a, &b| extents[b as usize][1].total_cmp(&extents[a as usize][1]));
 
-	let texels = resolution as f32;
+	let texels = resolution.clamp(1, MAX_LIGHTMAP_RESOLUTION) as f32;
 	let mut border = 0.0f32;
 	let mut side = 0.0f32;
 	for _ in 0..PLACEMENT_ROUNDS {
 		side = place_rows(extents, &order, placed, border);
 		let needed = side * CHART_BORDER_TEXELS / texels;
+		if !needed.is_finite() {
+			break;
+		}
 		if side > 0.0 && border >= needed * 0.9999 {
 			return side;
 		}
@@ -159,7 +165,7 @@ fn place_charts(extents: &[[f32; 2]], placed: &mut [[f32; 2]], resolution: u32) 
 		border = needed * 1.01;
 	}
 	// When every chart is a point, any square holds them.
-	if side > 0.0 { side } else { 1.0 }
+	if side.is_finite() && side > 0.0 { side } else { 1.0 }
 }
 
 /// Places charts of `extents` in `order` in rows, each padded by `border` on every side, writes where each lands to
@@ -447,6 +453,28 @@ mod tests {
 				let apart = (0..2).any(|axis| a.1[axis] + gap <= b.0[axis] || b.1[axis] + gap <= a.0[axis]);
 				assert!(apart, "charts {a:?} and {b:?} lie closer than two texels");
 			}
+		}
+	}
+
+	#[test]
+	fn degenerate_lightmap_resolutions_do_not_panic_or_allocate_excessively() {
+		let (positions, source_indices) = cube();
+		for resolution in [0, u32::MAX] {
+			let settings = LightmapUvSettings {
+				resolution,
+				..LightmapUvSettings::default()
+			};
+			let mut indices = source_indices.clone();
+			let layout = generate_lightmap_uvs(&positions, &mut indices, settings);
+			assert!(layout.cramped);
+			assert!(layout.uvs.iter().all(|uv| uv[0].is_finite() && uv[1].is_finite()));
+
+			let (placed, side) = super::place_lightmap_charts(&[[1.0, 1.0], [2.0, 1.0]], settings);
+			assert!(side.is_finite() && side > 0.0);
+			assert!(placed.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
+
+			let inset = super::inset_lightmap_uv([0.5, 0.5], settings);
+			assert!(inset[0].is_finite() && inset[1].is_finite());
 		}
 	}
 }

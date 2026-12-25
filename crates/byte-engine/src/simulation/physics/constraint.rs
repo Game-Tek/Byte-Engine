@@ -84,10 +84,6 @@ impl Constraint {
 	/// The rod only acts along its own line. With a `length` of zero it has no line until the anchors have come
 	/// apart, so it follows them about as far behind as they move in a step, and does not pin them to each other.
 	pub fn distance(first: Handle, second: Handle, length: f32) -> Self {
-		debug_assert!(
-			length.is_finite() && length >= 0.0,
-			"Constraint length is invalid. The most likely cause is a length that is negative or was divided by zero."
-		);
 		Self::new(first, second, Kind::Distance { length })
 	}
 
@@ -107,7 +103,7 @@ impl Constraint {
 	/// range starts at, and no further on than the one it ends at. Angles count counterclockwise for someone the
 	/// axis points at, and are between a half turn back and a half turn on. A hinge without a limit turns freely.
 	pub fn hinge(first: Handle, second: Handle, axis: UnitVector<LocalSpace>, limit: Option<RangeInclusive<Radians>>) -> Self {
-		let limit = limit.map(turn_limit);
+		let limit = limit.and_then(turn_limit);
 		Self::new(first, second, Kind::Hinge { axis, limit })
 	}
 
@@ -127,7 +123,7 @@ impl Constraint {
 	/// `limit` is the angle, of no more than a half turn, that the second body may lean away from that pose, the
 	/// same in every direction. A joint without a limit bends freely.
 	pub fn constant_velocity(first: Handle, second: Handle, axis: UnitVector<LocalSpace>, limit: Option<Radians>) -> Self {
-		let limit = limit.map(lean_limit);
+		let limit = limit.and_then(lean_limit);
 		Self::new(first, second, Kind::ConstantVelocity { axis, limit })
 	}
 
@@ -157,7 +153,7 @@ impl Constraint {
 		lean: Option<Radians>,
 		twist: Option<RangeInclusive<Radians>>,
 	) -> Self {
-		let (lean, twist) = (lean.map(lean_limit), twist.map(turn_limit));
+		let (lean, twist) = (lean.and_then(lean_limit), twist.and_then(turn_limit));
 		Self::new(first, second, Kind::Ball { axis, lean, twist })
 	}
 
@@ -224,21 +220,21 @@ impl Constraint {
 	}
 }
 
-/// Returns the angles that a limit on a turn about an axis starts and ends at.
-fn turn_limit(limit: RangeInclusive<Radians>) -> [Radians; 2] {
+/// Returns the angles that a limit on a turn about an axis starts and ends at, or `None` when the range is invalid.
+fn turn_limit(limit: RangeInclusive<Radians>) -> Option<[Radians; 2]> {
 	let [back, on] = [*limit.start(), *limit.end()];
-	debug_assert!(
-		-PI <= back.value() && back <= on && on.value() <= PI,
-		"Turn limit is invalid. The most likely cause is a range that ends before it starts, or an angle given in degrees."
-	);
-	[back, on]
+	let (back_value, on_value) = (back.value(), on.value());
+	if !back_value.is_finite() || !on_value.is_finite() || back_value < -PI || on_value > PI || back_value > on_value {
+		return None;
+	}
+	Some([back, on])
 }
 
-/// Returns `limit`, the angle that a body may lean away from an axis, once it is checked.
-fn lean_limit(limit: Radians) -> Radians {
-	debug_assert!(
-		(0.0..=PI).contains(&limit.value()),
-		"Lean limit is invalid. The most likely cause is a negative angle, or an angle given in degrees."
-	);
-	limit
+/// Returns `limit`, the angle that a body may lean away from an axis, or `None` when it is negative, above π, or non-finite.
+fn lean_limit(limit: Radians) -> Option<Radians> {
+	let value = limit.value();
+	if !value.is_finite() || !(0.0..=PI).contains(&value) {
+		return None;
+	}
+	Some(limit)
 }

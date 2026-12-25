@@ -74,8 +74,8 @@ pub enum DatagramOutcome {
 	},
 	/// A validated disconnect or timeout ended this session.
 	Disconnected {
-		/// The ended connection identifier.
-		id: u64,
+		/// The ended connection identifier, or `None` when a client handshake timed out before receiving a challenge.
+		id: Option<u64>,
 	},
 	/// The packet was valid protocol traffic but produced no application event.
 	Handled,
@@ -114,6 +114,11 @@ macro_rules! impl_datagram_pipeline {
 					self.session.is_connected()
 				}
 
+				/// Returns whether this session or handshake attempt has ended, by either side or by a timeout.
+				pub fn has_ended(&self) -> bool {
+					self.session.has_ended()
+				}
+
 				/// Routes one raw datagram through decoding and session validation before exposing any payload.
 				pub fn process_datagram(
 					&mut self,
@@ -141,7 +146,7 @@ macro_rules! impl_datagram_pipeline {
 							};
 							encode_packets(packets, outbound);
 							if disconnect {
-								DatagramOutcome::Disconnected { id }
+								DatagramOutcome::Disconnected { id: Some(id) }
 							} else {
 								DatagramOutcome::Handled
 							}
@@ -153,21 +158,24 @@ macro_rules! impl_datagram_pipeline {
 				/// Advances handshake, retry, keepalive, and timeout work when no datagram was received.
 				pub fn advance(&mut self, current_time: Instant, outbound: &mut Vec<EncodedDatagram>) -> DatagramOutcome {
 					outbound.clear();
+					let was_ended = self.has_ended();
 					let active_id = self.session_connection_id();
 					let packets = match self.update_session(&[], current_time) {
 						Ok(packets) => packets,
 						Err(reason) => return DatagramOutcome::Dropped(reason),
 					};
 					encode_packets(packets, outbound);
-					match active_id {
-						Some(id) if self.has_disconnected() => DatagramOutcome::Disconnected { id },
-						_ => DatagramOutcome::Handled,
+					if !was_ended && self.has_ended() {
+						DatagramOutcome::Disconnected { id: active_id }
+					} else {
+						DatagramOutcome::Handled
 					}
 				}
 
-				/// Queues one application payload for reliable or unreliable delivery.
-				pub fn send(&mut self, reliable: bool, data: Payload) {
-					self.session.send(reliable, data);
+				/// Queues one application payload for reliable or unreliable delivery, returning `false` when the
+				/// session cannot accept more outbound data.
+				pub fn send(&mut self, reliable: bool, data: Payload) -> bool {
+					self.session.send(reliable, data)
 				}
 
 				/// Removes and returns the payloads delivered so far, reliable ones in the order they were sent.
@@ -203,14 +211,11 @@ impl ClientDatagramPipeline {
 		self.connection_id.filter(|_| self.session.is_connected())
 	}
 
-	fn session_connection_id(&self) -> Option<u64> {
+	/// Returns the negotiated connection identifier while connecting or connected, until the session ends.
+	pub(crate) fn session_connection_id(&self) -> Option<u64> {
 		// The first packet the server sends on this connection is what confirms it, so it must reach the
 		// session before `is_connected` turns true.
 		self.connection_id.filter(|_| !self.session.has_ended())
-	}
-
-	fn has_disconnected(&self) -> bool {
-		self.session.has_ended()
 	}
 
 	fn update_session(&mut self, packets: &[Packets], current_time: Instant) -> Result<Vec<Packets>, DatagramDrop> {
@@ -226,14 +231,17 @@ impl ClientDatagramPipeline {
 		outbound: &mut Vec<EncodedDatagram>,
 	) -> DatagramOutcome {
 		match packet {
-			Packets::Challenge(challenge) if self.connection_id.is_none() => {
+			Packets::Challenge(challenge) if self.connection_id.is_none() && !self.session.has_ended() => {
 				let id = challenge.get_client_salt() ^ challenge.get_server_salt();
 				let packets = match self.update_session(std::slice::from_ref(&Packets::Challenge(challenge)), current_time) {
 					Ok(packets) => packets,
 					Err(reason) => return DatagramOutcome::Dropped(reason),
 				};
-				self.connection_id = Some(id);
 				encode_packets(packets, outbound);
+				if self.session.has_ended() {
+					return DatagramOutcome::Disconnected { id: None };
+				}
+				self.connection_id = Some(id);
 				DatagramOutcome::Handled
 			}
 			_ => DatagramOutcome::Dropped(DatagramDrop::UnexpectedPacket),
@@ -246,7 +254,7 @@ impl ClientDatagramPipeline {
 pub struct ServerDatagramPipeline {
 	session: ServerSession,
 	server_salt: u64,
-	pending_connection_id: Option<u64>,
+	pending_client_salt: Option<u64>,
 }
 
 impl ServerDatagramPipeline {
@@ -255,7 +263,7 @@ impl ServerDatagramPipeline {
 		Self {
 			session: ServerSession::new(),
 			server_salt,
-			pending_connection_id: None,
+			pending_client_salt: None,
 		}
 	}
 
@@ -268,10 +276,6 @@ impl ServerDatagramPipeline {
 		self.session.connection_id()
 	}
 
-	fn has_disconnected(&self) -> bool {
-		!self.session.is_connected()
-	}
-
 	fn update_session(&mut self, packets: &[Packets], current_time: Instant) -> Result<Vec<Packets>, DatagramDrop> {
 		Ok(self.session.update(packets, current_time))
 	}
@@ -282,23 +286,34 @@ impl ServerDatagramPipeline {
 		current_time: Instant,
 		outbound: &mut Vec<EncodedDatagram>,
 	) -> DatagramOutcome {
+		if self.session.is_connected() || self.session.has_ended() {
+			return DatagramOutcome::Dropped(DatagramDrop::UnexpectedPacket);
+		}
+
 		match packet {
-			Packets::ConnectionRequest(request) if !self.session.is_connected() => {
-				let id = request.get_client_salt() ^ self.server_salt;
-				self.pending_connection_id = Some(id);
+			Packets::ConnectionRequest(request) => {
+				let client_salt = request.get_client_salt();
+				match self.pending_client_salt {
+					None => self.pending_client_salt = Some(client_salt),
+					// Allow retries of the same handshake request, but reject salt changes to prevent
+					// connection-id forging and handshake disruption once `server_salt` is known.
+					Some(existing) if existing == client_salt => {}
+					Some(_) => return DatagramOutcome::Dropped(DatagramDrop::UnexpectedPacket),
+				}
 				outbound.push(EncodedDatagram::encode(
-					ChallengePacket::new(request.get_client_salt(), self.server_salt).into(),
+					ChallengePacket::new(client_salt, self.server_salt).into(),
 				));
 				DatagramOutcome::Handled
 			}
-			Packets::ChallengeResponse(response) if !self.session.is_connected() => {
+			Packets::ChallengeResponse(response) => {
 				let id = response.get_connection_id();
-				if self.pending_connection_id != Some(id) {
+				let expected_id = self.pending_client_salt.map(|client_salt| client_salt ^ self.server_salt);
+				if expected_id != Some(id) {
 					return DatagramOutcome::Dropped(DatagramDrop::ConnectionIdMismatch);
 				}
 
 				self.session.accept(id, current_time);
-				self.pending_connection_id = None;
+				self.pending_client_salt = None;
 				DatagramOutcome::Connected { id }
 			}
 			_ => DatagramOutcome::Dropped(DatagramDrop::UnexpectedPacket),
@@ -310,7 +325,7 @@ impl_datagram_pipeline!(ClientDatagramPipeline, ServerDatagramPipeline);
 
 impl Default for ServerDatagramPipeline {
 	fn default() -> Self {
-		Self::new(0x4254_4550)
+		Self::new(crate::network::random_salt())
 	}
 }
 
@@ -330,7 +345,11 @@ fn encode_packets(packets: Vec<Packets>, outbound: &mut Vec<EncodedDatagram>) {
 
 #[cfg(test)]
 mod tests {
-	use betp::packets::{Acknowledgement, DataPacket, MessagePacket};
+	use std::time::Duration;
+
+	use betp::packets::{
+		Acknowledgement, ChallengeResponsePacket, ConnectionRequestPacket, DataPacket, DisconnectPacket, MessagePacket,
+	};
 
 	use super::*;
 	use crate::network::payload;
@@ -511,6 +530,185 @@ mod tests {
 			DatagramOutcome::Dropped(DatagramDrop::TooLarge {
 				actual: MAX_BETP_DATAGRAM_SIZE + 1,
 			})
+		);
+	}
+
+	#[test]
+	fn default_server_pipeline_uses_fresh_random_salts() {
+		let now = Instant::now();
+		let request = wire(ConnectionRequestPacket::new(CLIENT_SALT).into());
+		let mut first = ServerDatagramPipeline::default();
+		let mut second = ServerDatagramPipeline::default();
+		let mut out_a = Vec::new();
+		let mut out_b = Vec::new();
+
+		assert_eq!(
+			first.process_datagram(request.as_bytes(), now, &mut out_a),
+			DatagramOutcome::Handled
+		);
+		assert_eq!(
+			second.process_datagram(request.as_bytes(), now, &mut out_b),
+			DatagramOutcome::Handled
+		);
+
+		let Packets::Challenge(challenge_a) = betp::read_packet(out_a[0].as_bytes()).unwrap() else {
+			panic!("expected challenge packet");
+		};
+		let Packets::Challenge(challenge_b) = betp::read_packet(out_b[0].as_bytes()).unwrap() else {
+			panic!("expected challenge packet");
+		};
+		assert_ne!(challenge_a.get_server_salt(), challenge_b.get_server_salt());
+		assert_ne!(challenge_a.get_server_salt(), 0x4254_4550);
+	}
+
+	#[test]
+	fn pending_handshake_rejects_mismatched_client_salt_and_prevents_connection_id_forging() {
+		let now = Instant::now();
+		let mut server = ServerDatagramPipeline::new(SERVER_SALT);
+		let mut outbound = Vec::new();
+
+		// Legitimate client begins handshake and learns `SERVER_SALT` from the challenge.
+		let initial_request = wire(ConnectionRequestPacket::new(CLIENT_SALT).into());
+		assert_eq!(
+			server.process_datagram(initial_request.as_bytes(), now, &mut outbound),
+			DatagramOutcome::Handled
+		);
+		assert_eq!(outbound.len(), 1);
+
+		// An attacker tries to overwrite the pending salt to force a chosen `target_id`.
+		let target_id = 0xDEAD_BEEF_CAFE_BABEu64;
+		let forged_salt = target_id ^ SERVER_SALT;
+		assert_ne!(forged_salt, CLIENT_SALT);
+		let forged_request = wire(ConnectionRequestPacket::new(forged_salt).into());
+		assert_eq!(
+			server.process_datagram(forged_request.as_bytes(), now, &mut outbound),
+			DatagramOutcome::Dropped(DatagramDrop::UnexpectedPacket)
+		);
+		assert!(outbound.is_empty());
+
+		// Answering with the forged `target_id` must be rejected.
+		let forged_response = wire(ChallengeResponsePacket::new(target_id).into());
+		assert_eq!(
+			server.process_datagram(forged_response.as_bytes(), now, &mut outbound),
+			DatagramOutcome::Dropped(DatagramDrop::ConnectionIdMismatch)
+		);
+		assert!(!server.is_connected());
+
+		// A retry from the original client with the original salt still succeeds and completes cleanly.
+		assert_eq!(
+			server.process_datagram(initial_request.as_bytes(), now, &mut outbound),
+			DatagramOutcome::Handled
+		);
+		assert_eq!(outbound.len(), 1);
+		let valid_response = wire(ChallengeResponsePacket::new(CONNECTION_ID).into());
+		assert_eq!(
+			server.process_datagram(valid_response.as_bytes(), now, &mut outbound),
+			DatagramOutcome::Connected { id: CONNECTION_ID }
+		);
+	}
+
+	#[test]
+	fn disconnected_server_pipeline_never_resurrects_on_new_connection_request() {
+		let start = Instant::now();
+		let (_client, mut server) = connected_pair(start);
+		let mut outbound = Vec::new();
+
+		let disconnect = wire(DisconnectPacket::new(CONNECTION_ID).into());
+		assert_eq!(
+			server.process_datagram(disconnect.as_bytes(), start, &mut outbound),
+			DatagramOutcome::Disconnected {
+				id: Some(CONNECTION_ID),
+			}
+		);
+		assert!(server.has_ended());
+		assert!(!server.is_connected());
+
+		let new_salt = 0x9999_8888_7777_6666;
+		let request = wire(ConnectionRequestPacket::new(new_salt).into());
+		assert_eq!(
+			server.process_datagram(request.as_bytes(), start, &mut outbound),
+			DatagramOutcome::Dropped(DatagramDrop::UnexpectedPacket)
+		);
+		assert!(outbound.is_empty());
+
+		let response = wire(ChallengeResponsePacket::new(new_salt ^ SERVER_SALT).into());
+		assert_eq!(
+			server.process_datagram(response.as_bytes(), start, &mut outbound),
+			DatagramOutcome::Dropped(DatagramDrop::UnexpectedPacket)
+		);
+		assert!(!server.is_connected());
+		assert!(server.has_ended());
+	}
+
+	#[test]
+	fn client_pipeline_reports_disconnected_when_initiating_handshake_times_out() {
+		let start = Instant::now();
+		let mut client = ClientDatagramPipeline::new(CLIENT_SALT);
+		let mut outbound = Vec::new();
+
+		assert_eq!(client.advance(start, &mut outbound), DatagramOutcome::Handled);
+		assert_eq!(outbound.len(), 1);
+		assert!(!client.has_ended());
+
+		let expired = start + betp::TIMEOUT + Duration::from_nanos(1);
+		assert_eq!(
+			client.advance(expired, &mut outbound),
+			DatagramOutcome::Disconnected { id: None }
+		);
+		assert!(outbound.is_empty());
+		assert!(client.has_ended());
+		assert!(!client.is_connected());
+
+		// Subsequent advances stay quiet and late challenges cannot revive the timed-out attempt.
+		assert_eq!(
+			client.advance(expired + Duration::from_secs(1), &mut outbound),
+			DatagramOutcome::Handled
+		);
+		assert!(outbound.is_empty());
+		let late_challenge = wire(ChallengePacket::new(CLIENT_SALT, SERVER_SALT).into());
+		assert_eq!(
+			client.process_datagram(late_challenge.as_bytes(), expired + Duration::from_secs(1), &mut outbound),
+			DatagramOutcome::Dropped(DatagramDrop::UnexpectedPacket)
+		);
+	}
+
+	#[test]
+	fn client_pipeline_rejects_bad_challenge_arriving_after_timeout_without_recording_connection_id() {
+		let start = Instant::now();
+		let mut client = ClientDatagramPipeline::new(CLIENT_SALT);
+		let mut outbound = Vec::new();
+
+		assert_eq!(client.advance(start, &mut outbound), DatagramOutcome::Handled);
+		let expired = start + betp::TIMEOUT + Duration::from_nanos(1);
+		let bad_challenge = wire(ChallengePacket::new(!CLIENT_SALT, SERVER_SALT).into());
+
+		assert_eq!(
+			client.process_datagram(bad_challenge.as_bytes(), expired, &mut outbound),
+			DatagramOutcome::Disconnected { id: None }
+		);
+		assert!(client.has_ended());
+		assert_eq!(client.connection_id(), None);
+		assert_eq!(client.session_connection_id(), None);
+	}
+
+	#[test]
+	fn server_pipeline_emits_disconnect_packet_on_timeout() {
+		let start = Instant::now();
+		let (_client, mut server) = connected_pair(start);
+		let mut outbound = Vec::new();
+
+		let expired = start + betp::TIMEOUT + Duration::from_nanos(1);
+		assert_eq!(
+			server.advance(expired, &mut outbound),
+			DatagramOutcome::Disconnected {
+				id: Some(CONNECTION_ID),
+			}
+		);
+		assert!(server.has_ended());
+		assert_eq!(outbound.len(), 1);
+		assert_eq!(
+			betp::read_packet(outbound[0].as_bytes()),
+			Ok(DisconnectPacket::new(CONNECTION_ID).into())
 		);
 	}
 }

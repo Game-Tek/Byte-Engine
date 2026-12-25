@@ -9,10 +9,11 @@ use std::convert::Infallible;
 use math::{Point, Vector};
 
 use super::{
+	packing::MeshPrimitiveProcessingError,
 	source::{MeshPrimitiveSource, VertexSkin},
 	validation::MeshProcessingError,
 };
-use crate::resources::ModelSpace;
+use crate::{resources::ModelSpace, types::VertexSemantics};
 
 /// The `TrianglePart` struct is one group of triangles that fits a primitive, with the source vertices it copies.
 #[derive(Debug, PartialEq, Eq)]
@@ -113,17 +114,48 @@ fn collect_optional<T, E, I: Iterator<Item = Result<T, E>>>(stream: Result<Optio
 }
 
 impl SplitPrimitive {
-	/// Reads every stream of `primitive`, and what it tells the packer about itself, into owned storage.
-	pub(super) fn read<P: MeshPrimitiveSource>(primitive: &P) -> Result<Self, P::Error> {
+	/// Reads every stream of `primitive`, validates optional attribute lengths against `positions`, and stores them.
+	pub(super) fn read<P: MeshPrimitiveSource>(primitive: &P) -> Result<Self, MeshPrimitiveProcessingError<P::Error>> {
+		let indices = primitive
+			.indices()
+			.map_err(MeshPrimitiveProcessingError::Source)?
+			.collect::<Result<Vec<_>, _>>()
+			.map_err(MeshPrimitiveProcessingError::Source)?;
+		let positions = primitive
+			.positions()
+			.map_err(MeshPrimitiveProcessingError::Source)?
+			.collect::<Result<Vec<_>, _>>()
+			.map_err(MeshPrimitiveProcessingError::Source)?;
+		let vertex_count = positions.len();
+		let normals = collect_optional(primitive.normals()).map_err(MeshPrimitiveProcessingError::Source)?;
+		let tangents = collect_optional(primitive.tangents()).map_err(MeshPrimitiveProcessingError::Source)?;
+		let bitangents = collect_optional(primitive.bitangents()).map_err(MeshPrimitiveProcessingError::Source)?;
+		let uvs = collect_optional(primitive.uvs()).map_err(MeshPrimitiveProcessingError::Source)?;
+		let colors = collect_optional(primitive.colors()).map_err(MeshPrimitiveProcessingError::Source)?;
+		let vertex_skin = collect_optional(primitive.vertex_skin()).map_err(MeshPrimitiveProcessingError::Source)?;
+
+		for (length, semantic) in [
+			(normals.as_ref().map(Vec::len), VertexSemantics::Normal),
+			(tangents.as_ref().map(Vec::len), VertexSemantics::Tangent),
+			(bitangents.as_ref().map(Vec::len), VertexSemantics::BiTangent),
+			(uvs.as_ref().map(Vec::len), VertexSemantics::UV),
+			(colors.as_ref().map(Vec::len), VertexSemantics::Color),
+			(vertex_skin.as_ref().map(Vec::len), VertexSemantics::Joints),
+		] {
+			if length.is_some_and(|length| length != vertex_count) {
+				return Err(MeshProcessingError::AttributeLengthMismatch(semantic).into());
+			}
+		}
+
 		Ok(Self {
-			indices: primitive.indices()?.collect::<Result<_, _>>()?,
-			positions: primitive.positions()?.collect::<Result<_, _>>()?,
-			normals: collect_optional(primitive.normals())?,
-			tangents: collect_optional(primitive.tangents())?,
-			bitangents: collect_optional(primitive.bitangents())?,
-			uvs: collect_optional(primitive.uvs())?,
-			colors: collect_optional(primitive.colors())?,
-			vertex_skin: collect_optional(primitive.vertex_skin())?,
+			indices,
+			positions,
+			normals,
+			tangents,
+			bitangents,
+			uvs,
+			colors,
+			vertex_skin,
 			material_slot: primitive.material_slot(),
 			transform_node: primitive.transform_node(),
 			skin: primitive.skin(),

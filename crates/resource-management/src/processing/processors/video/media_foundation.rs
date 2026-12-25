@@ -22,7 +22,7 @@ use windows::{
 
 use utils::Extent;
 
-use super::{FramePixels, VideoError, VideoInfo, copy_strided_rows, four_character_code};
+use super::{FramePixels, VideoError, VideoInfo, copy_strided_rows, four_character_code, quicktime::MAX_VIDEO_DIMENSION};
 
 /// The first video stream, as the source reader's stream index parameters take it.
 const VIDEO_STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -75,6 +75,11 @@ impl Reader {
 			let current = reader.GetCurrentMediaType(VIDEO_STREAM).map_err(failed)?;
 			let size = current.GetUINT64(&MF_MT_FRAME_SIZE).map_err(failed)?;
 			let (width, height) = ((size >> 32) as u32, size as u32);
+			if width == 0 || height == 0 || width > MAX_VIDEO_DIMENSION || height > MAX_VIDEO_DIMENSION {
+				return Err(VideoError::Unreadable(format!(
+					"a video stream has invalid dimensions {width}×{height}"
+				)));
+			}
 			let frames_per_second = current
 				.GetUINT64(&MF_MT_FRAME_RATE)
 				.ok()
@@ -83,9 +88,13 @@ impl Reader {
 					(numerator > 0 && denominator > 0).then(|| f64::from(numerator) / f64::from(denominator))
 				})
 				.unwrap_or(30.0);
+			let default_stride = i32::try_from(width)
+				.ok()
+				.and_then(|width| width.checked_mul(4))
+				.ok_or_else(|| VideoError::Unreadable("video stream stride overflows".into()))?;
 			let stride = current
 				.GetUINT32(&MF_MT_DEFAULT_STRIDE)
-				.map_or(width as i32 * 4, |stride| stride as i32);
+				.map_or(default_stride, |stride| stride as i32);
 
 			Ok(Self {
 				reader,
@@ -128,13 +137,29 @@ impl Reader {
 	pub(super) fn read_frame_into(&mut self, dst: &mut [u8], dst_stride: usize) -> Result<Option<FramePixels>, VideoError> {
 		let failed = |error: windows::core::Error| VideoError::Unreadable(error.message());
 		let (width, height) = (self.info.extent.width() as usize, self.info.extent.height() as usize);
-		let row_bytes = width * 4;
+		if width == 0 || height == 0 {
+			return Err(VideoError::Unreadable("a frame has zero width or height".into()));
+		}
+		let row_bytes = width
+			.checked_mul(4)
+			.ok_or_else(|| VideoError::Unreadable("a frame's row size overflows".into()))?;
 		let row_size = self.stride.unsigned_abs() as usize;
-		if dst_stride < row_bytes || dst.len() < height.saturating_sub(1) * dst_stride + row_bytes {
+		if row_size < row_bytes {
+			return Err(VideoError::Unreadable("a frame's row stride is smaller than its width".into()));
+		}
+		let src_len = row_size
+			.checked_mul(height)
+			.ok_or_else(|| VideoError::Unreadable("a frame's buffer size overflows".into()))?;
+		let dst_needed = height
+			.saturating_sub(1)
+			.checked_mul(dst_stride)
+			.and_then(|offset| offset.checked_add(row_bytes))
+			.ok_or_else(|| VideoError::Unreadable("destination stride overflows".into()))?;
+		if dst_stride < row_bytes || dst.len() < dst_needed {
 			return Err(VideoError::Unreadable("destination buffer is too small for the frame".into()));
 		}
-		// SAFETY: The reader is live; the buffer stays locked while it's read, and every row read stays within the
-		// locked length, which is checked against `row_size × height` first.
+		// SAFETY: The reader is live; the buffer stays locked while it's read, `data` is checked non-null, and every
+		// row read stays within the locked length, which is checked against `src_len == row_size * height` first.
 		unsafe {
 			let sample = loop {
 				let mut flags = 0u32;
@@ -154,11 +179,11 @@ impl Reader {
 			let mut data = std::ptr::null_mut();
 			let mut length = 0u32;
 			buffer.Lock(&mut data, None, Some(&mut length)).map_err(failed)?;
-			if (length as usize) < row_size * height || row_size < row_bytes {
+			if data.is_null() || (length as usize) < src_len {
 				let _ = buffer.Unlock();
 				return Err(VideoError::Unreadable("a decoded frame is smaller than its size says".into()));
 			}
-			let bytes = std::slice::from_raw_parts(data, row_size * height);
+			let bytes = std::slice::from_raw_parts(data, src_len);
 			copy_strided_rows(bytes, row_size, dst, dst_stride, row_bytes, height, self.stride < 0);
 			buffer.Unlock().map_err(failed)?;
 			Ok(Some(FramePixels::Bgrx8))
@@ -167,10 +192,17 @@ impl Reader {
 
 	/// Decodes the next frame into `rgba8`, or returns `false` at the end of the stream.
 	pub(super) fn read_frame(&mut self, rgba8: &mut Vec<u8>) -> Result<bool, VideoError> {
-		let row_bytes = self.info.extent.width() as usize * 4;
-		let byte_len = row_bytes * self.info.extent.height() as usize;
+		let row_bytes = (self.info.extent.width() as usize)
+			.checked_mul(4)
+			.ok_or_else(|| VideoError::Unreadable("frame dimensions overflow buffer size".into()))?;
+		let byte_len = row_bytes
+			.checked_mul(self.info.extent.height() as usize)
+			.ok_or_else(|| VideoError::Unreadable("frame dimensions overflow buffer size".into()))?;
 		let previous_len = rgba8.len();
 		if previous_len < byte_len {
+			rgba8
+				.try_reserve(byte_len - previous_len)
+				.map_err(|_| VideoError::Unreadable("not enough memory for decoded frame".into()))?;
 			rgba8.resize(byte_len, 0);
 		}
 		let Some(_) = self.read_frame_into(&mut rgba8[..byte_len], row_bytes)? else {

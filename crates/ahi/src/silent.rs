@@ -26,13 +26,16 @@ pub struct Silent {
 
 impl Silent {
 	/// Creates a silent output of `period_size` frames per period, at `sample_rate` in `layout`.
+	///
+	/// A zero `sample_rate` or `period_size` is clamped to `1` so the clock and mixer always run at a positive rate.
 	pub fn with_period(sample_rate: u32, layout: ChannelLayout, period_size: usize) -> Self {
+		let sample_rate = sample_rate.max(1);
 		let period_size = period_size.max(1);
 		Self {
 			sample_rate,
 			layout,
 			period: vec![0.0; period_size * layout.channel_count()].into_boxed_slice(),
-			period_length: Duration::from_secs_f64(period_size as f64 / f64::from(sample_rate.max(1))),
+			period_length: Duration::from_secs_f64(period_size as f64 / f64::from(sample_rate)),
 			next_period: Instant::now(),
 		}
 	}
@@ -41,7 +44,7 @@ impl Silent {
 impl AudioHardwareInterface for Silent {
 	/// Opens in the requested layout, or stereo, with 10 ms periods, a usual shared-mode period.
 	fn new(params: HardwareParameters) -> Result<Self, String> {
-		let sample_rate = params.get_sample_rate();
+		let sample_rate = params.get_sample_rate().max(1);
 		let layout = params.get_layout().unwrap_or(ChannelLayout::Stereo);
 		Ok(Self::with_period(sample_rate, layout, (sample_rate / 100) as usize))
 	}
@@ -95,5 +98,14 @@ mod tests {
 		assert_eq!((first, written), (Ok(480), 480));
 		// The next period is due 10 ms later, so an immediate call takes nothing.
 		assert_eq!(output.play(|_| {}), Ok(0));
+	}
+
+	#[test]
+	fn a_silent_output_clamps_zero_sample_rate_and_period_size_to_positive_values() {
+		let mut output = Silent::with_period(0, ChannelLayout::Stereo, 0);
+
+		assert_eq!(output.get_sample_rate(), 1);
+		assert_eq!(output.get_period_size(), 1);
+		assert_eq!(output.play(|streams| assert_eq!(streams.frames(), 1)), Ok(1));
 	}
 }

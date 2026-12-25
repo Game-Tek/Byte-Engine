@@ -151,6 +151,11 @@ pub(super) fn level_distance(positions: &[[f32; 3]], full: &[u32], level: &[u32]
 	one_way(level, full).max(one_way(full, level))
 }
 
+/// Maximum total grid cells allocated by [`TriangleGrid`] so degenerate bounds cannot exhaust memory.
+const MAX_GRID_CELLS: usize = 65_536;
+/// Maximum total cell-triangle entries allocated by [`TriangleGrid`] (~36 MiB) before coarsening the grid.
+const MAX_GRID_ENTRIES: usize = 1_000_000;
+
 /// The `TriangleGrid` struct buckets a triangle list into a uniform grid so [`level_distance`] can find the triangles
 /// near a point without testing them all.
 struct TriangleGrid {
@@ -159,7 +164,7 @@ struct TriangleGrid {
 	inv_cell: f32,
 	dimensions: [usize; 3],
 	/// Where each cell's triangles start in `triangles`, with one extra entry at the end.
-	starts: Vec<u32>,
+	starts: Vec<usize>,
 	/// Pre-fetched triangle corner positions per cell for sequential cache-friendly distance tests.
 	triangles: Vec<[[f32; 3]; 3]>,
 }
@@ -176,41 +181,109 @@ impl TriangleGrid {
 			}
 		}
 		let extent = (0..3).map(|axis| max[axis] - min[axis]).fold(0.0f32, f32::max);
-		// About one cell per triangle along the cube root of the count, so a cell holds a few triangles.
-		let cell = (extent / (triangle_count as f32).cbrt().max(1.0)).max(f32::MIN_POSITIVE);
-		let inv_cell = 1.0 / cell;
-		let dimensions = std::array::from_fn(|axis| (((max[axis] - min[axis]) * inv_cell) as usize + 1).min(256));
-		let mut grid = Self {
-			origin: min,
-			cell,
-			inv_cell,
-			dimensions,
-			starts: Vec::new(),
-			triangles: Vec::new(),
-		};
 		let corners_of = |triangle: usize| -> [[f32; 3]; 3] {
 			std::array::from_fn(|corner| positions[indices[triangle * 3 + corner] as usize])
 		};
-		// Counts each cell's triangles, turns the counts into starts, then fills the cells.
-		let mut starts = vec![0u32; dimensions.iter().product::<usize>() + 1];
-		for triangle in 0..triangle_count {
-			grid.for_each_cell_of(corners_of(triangle), |cell| starts[cell + 1] += 1);
+		// About one cell per triangle along the cube root of the count, coarsened whenever spanning triangles would
+		// create too many cell references.
+		let mut cell = if extent.is_finite() && extent > 0.0 {
+			(extent / (triangle_count as f32).cbrt().max(1.0)).max(f32::MIN_POSITIVE)
+		} else {
+			1.0
+		};
+		let mut force_single_cell = !extent.is_finite() || extent <= 0.0;
+
+		loop {
+			let (inv_cell, dimensions) = if force_single_cell {
+				(1.0, [1, 1, 1])
+			} else {
+				let inv_cell = 1.0 / cell;
+				let dimensions = std::array::from_fn(|axis| {
+					let span = ((max[axis] - min[axis]) * inv_cell).max(0.0);
+					if span.is_finite() && span < 256.0 {
+						(span as usize + 1).min(256)
+					} else {
+						256
+					}
+				});
+				(inv_cell, dimensions)
+			};
+
+			let total_cells = dimensions
+				.iter()
+				.try_fold(1usize, |product, &axis| product.checked_mul(axis));
+			if !force_single_cell && total_cells.is_none_or(|cells| cells > MAX_GRID_CELLS) {
+				cell *= 2.0;
+				if !cell.is_finite() {
+					force_single_cell = true;
+				}
+				continue;
+			}
+			let total_cells = total_cells.unwrap_or(1);
+
+			let mut grid = Self {
+				origin: min,
+				cell,
+				inv_cell,
+				dimensions,
+				starts: Vec::new(),
+				triangles: Vec::new(),
+			};
+
+			// Counts each cell's triangles with checked arithmetic, coarsening if spanning triangles exceed the cap.
+			let mut starts = vec![0usize; total_cells + 1];
+			let mut total_entries = 0usize;
+			let mut exceeded = false;
+			for triangle in 0..triangle_count {
+				let corners = corners_of(triangle);
+				grid.for_each_cell_of(corners, |cell_index| {
+					if !exceeded {
+						starts[cell_index + 1] += 1;
+						match total_entries.checked_add(1) {
+							Some(next) if next <= MAX_GRID_ENTRIES || dimensions == [1, 1, 1] => total_entries = next,
+							_ => exceeded = true,
+						}
+					}
+				});
+				if exceeded {
+					break;
+				}
+			}
+			if exceeded && dimensions != [1, 1, 1] {
+				cell *= 2.0;
+				if !cell.is_finite() {
+					force_single_cell = true;
+				}
+				continue;
+			}
+
+			for cell_index in 1..starts.len() {
+				starts[cell_index] = starts[cell_index]
+					.checked_add(starts[cell_index - 1])
+					.expect("Triangle grid entry offsets should not overflow usize");
+			}
+			let mut triangles = Vec::new();
+			if triangles.try_reserve_exact(total_entries).is_err() {
+				if dimensions != [1, 1, 1] {
+					force_single_cell = true;
+					continue;
+				}
+				// Even the single-cell fallback could not allocate; return an empty grid rather than aborting.
+				return grid;
+			}
+			triangles.resize(total_entries, [[0.0f32; 3]; 3]);
+			let mut cursor = starts.clone();
+			for triangle in 0..triangle_count {
+				let corners = corners_of(triangle);
+				grid.for_each_cell_of(corners, |cell_index| {
+					triangles[cursor[cell_index]] = corners;
+					cursor[cell_index] += 1;
+				});
+			}
+			grid.starts = starts;
+			grid.triangles = triangles;
+			return grid;
 		}
-		for cell in 1..starts.len() {
-			starts[cell] += starts[cell - 1];
-		}
-		let mut cursor = starts.clone();
-		let mut triangles = vec![[[0.0f32; 3]; 3]; *starts.last().unwrap_or(&0) as usize];
-		for triangle in 0..triangle_count {
-			let corners = corners_of(triangle);
-			grid.for_each_cell_of(corners, |cell| {
-				triangles[cursor[cell] as usize] = corners;
-				cursor[cell] += 1;
-			});
-		}
-		grid.starts = starts;
-		grid.triangles = triangles;
-		grid
 	}
 
 	fn cell_of(&self, point: [f32; 3]) -> [usize; 3] {
@@ -341,8 +414,11 @@ impl TriangleGrid {
 
 	/// Lowers `nearest_sq` to the closest triangle in `cell`. Returns `true` if `nearest_sq <= cutoff_sq`.
 	fn visit_cell(&self, cell: [usize; 3], point: [f32; 3], cutoff_sq: f32, nearest_sq: &mut f32) -> bool {
+		if self.starts.is_empty() {
+			return false;
+		}
 		let index = self.cell_index(cell);
-		let range = self.starts[index] as usize..self.starts[index + 1] as usize;
+		let range = self.starts[index]..self.starts[index + 1];
 		if range.is_empty() || self.cell_distance_sq(cell, point) >= *nearest_sq {
 			return false;
 		}
@@ -469,5 +545,24 @@ mod tests {
 			(found - expected).abs() <= tolerance,
 			"level distance found {found}, brute force found {expected}"
 		);
+	}
+
+	#[test]
+	fn spanning_triangles_coarsen_the_grid_without_exhausting_memory() {
+		// 1,000 triangles each spanning the entire bounding box would overflow a fine grid; coarsening keeps memory
+		// bounded while still measuring the exact distance to an offset vertex.
+		let mut positions = vec![[0.0, 0.0, 0.0], [100.0, 100.0, 100.0], [100.0, 0.0, 100.0], [50.0, 200.0, 50.0]];
+		let mut full = Vec::with_capacity(1_000 * 3);
+		for i in 0..1_000u32 {
+			let jitter = (i as f32) * 1e-4;
+			let base = positions.len() as u32;
+			positions.push([jitter, 0.0, 0.0]);
+			positions.push([100.0, 100.0, 100.0 - jitter]);
+			positions.push([100.0 - jitter, 0.0, 100.0]);
+			full.extend([base, base + 1, base + 2]);
+		}
+		let coarse = [0, 1, 3];
+		let distance = level_distance(&positions, &full, &coarse);
+		assert!(distance.is_finite() && distance > 0.0);
 	}
 }

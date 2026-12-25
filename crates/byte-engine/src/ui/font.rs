@@ -198,7 +198,7 @@ impl TextSystem {
 		}
 
 		let face = self.face(font);
-		let font_size = font_size.max(1.0);
+		let font_size = sanitize_font_size(font_size);
 		let key = (
 			((face as u64) << 32) | font_size.to_bits() as u64,
 			wrap.map_or(u32::MAX, f32::to_bits),
@@ -255,7 +255,7 @@ impl TextSystem {
 
 	/// Returns the vertical metrics of font `face` for one pixel size, or `None` without a font.
 	pub fn line_metrics(&mut self, face: usize, font_size: f32) -> Option<LineMetrics> {
-		let font_size = font_size.max(1.0);
+		let font_size = sanitize_font_size(font_size);
 		if self.faces[face].em_line_metrics.is_none() {
 			let metrics = font_line_metrics(self.font(face)?, 1.0);
 			self.faces[face].em_line_metrics = Some(metrics);
@@ -320,7 +320,7 @@ impl TextSystem {
 			return false;
 		}
 		let face = self.face(font);
-		let font_size = font_size.max(1.0);
+		let font_size = sanitize_font_size(font_size);
 		let Some(line) = self.line_metrics(face, font_size) else {
 			return false;
 		};
@@ -354,6 +354,7 @@ impl TextSystem {
 	}
 
 	fn measure_with_glyphs(&mut self, text: &str, face: usize, font_size: f32, wrap: Option<f32>) -> Size {
+		let font_size = sanitize_font_size(font_size);
 		let Some(line) = self.line_metrics(face, font_size) else {
 			return measure_with_fallback(text, font_size, wrap);
 		};
@@ -400,7 +401,21 @@ impl TextSystem {
 	}
 }
 
+/// Minimum and maximum font sizes accepted for layout and glyph metrics.
+const MIN_FONT_SIZE: f32 = 1.0;
+const MAX_FONT_SIZE: f32 = 16_384.0;
+
+/// Clamps `font_size` to `[1.0, 16384.0]`, replacing non-finite values with `1.0`.
+fn sanitize_font_size(font_size: f32) -> f32 {
+	if font_size.is_finite() {
+		font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+	} else {
+		MIN_FONT_SIZE
+	}
+}
+
 fn measure_with_fallback(text: &str, font_size: f32, wrap: Option<f32>) -> Size {
+	let font_size = sanitize_font_size(font_size);
 	let (mut max_width, mut line_count) = (0.0f32, 0u32);
 	let mut lines = Lines::new(text);
 	while let Some(line) = lines.next(wrap, &mut |_| FALLBACK_WIDTH_FACTOR) {
@@ -1030,5 +1045,25 @@ mod tests {
 		let mut broken = Vec::new();
 		text.place_outlines("aa bb\ncc", None, 10.0, None, |glyph| broken.push(glyph.pen));
 		assert_eq!(wrapped, broken, "drawing breaks where measuring does");
+	}
+
+	#[test]
+	fn non_finite_and_extreme_font_sizes_are_clamped_to_finite_bounds() {
+		let mut text = TextSystem::new();
+		for size in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -10.0, 0.0, 1e9] {
+			let measured = text.measure("Hello", None, size, None);
+			assert!(
+				measured.x().is_finite() && measured.y().is_finite() && measured.y() > 0.0,
+				"font_size={size} produced {measured:?}"
+			);
+		}
+		assert_eq!(
+			text.measure("Hello", None, f32::NAN, None),
+			text.measure("Hello", None, 1.0, None)
+		);
+		assert_eq!(
+			text.measure("Hello", None, 1e9, None),
+			text.measure("Hello", None, 16_384.0, None)
+		);
 	}
 }

@@ -673,6 +673,11 @@ impl<'a> Compiler<'a> {
 				self.emit_cold(ImageInstruction::WriteImageU32 { slot, coord, value });
 			}
 			"guard_image_bounds" => {
+				if self.return_type.is_some() {
+					return Err(VmError::UnsupportedStatement {
+						message: "`guard_image_bounds` can only be called in a void function. The most likely cause is calling `guard_image_bounds` in a non-void helper or a closest-hit `main` that returns a payload. Check bounds explicitly or call it from a void function".to_string(),
+					});
+				}
 				let slot = self.resolve_image_slot(&arguments[0], RequiredAccess::Any)?;
 				let coord = self.compile_value_expression(&arguments[1], &ValueType::Vec2U)?;
 				self.emit_cold(ImageInstruction::GuardImageBounds { slot, coord });

@@ -253,7 +253,11 @@ impl Renderer {
 					continue;
 				}
 				Some(SinkTarget::Image { image, extent, .. }) => {
-					self.acquisitions.1.push(SinkFrame::Image(*extent, *image));
+					let sink_frame = match sink_extent_problem(*extent) {
+						None => SinkFrame::Image(*extent, *image),
+						Some(_) => SinkFrame::Unusable,
+					};
+					self.acquisitions.1.push(sink_frame);
 					continue;
 				}
 				// An XR view is acquired whenever its display shows frames, and the display paces the loop, so its display
@@ -301,11 +305,7 @@ impl Renderer {
 			let extent = acquisition.as_ref().map(|acquisition| acquisition.extent());
 			let problem = match extent {
 				None => Some("No swapchain image was available"),
-				Some(extent) if extent.width() == 0 || extent.height() == 0 => Some("The swapchain extent is too small"),
-				Some(extent) if extent.width() >= 65535 || extent.height() >= 65535 => {
-					Some("The swapchain extent is too large, since the renderer only supports 16-bit dimensions")
-				}
-				Some(_) => None,
+				Some(extent) => sink_extent_problem(extent),
 			};
 			crate::rendering::warn_once(warned, problem.is_some(), || {
 				format!(
@@ -325,5 +325,32 @@ impl Renderer {
 		}
 
 		xr_present_time.or(present_time)
+	}
+}
+
+/// Returns why `extent` cannot be rendered into by a sink (swapchain or render image), or `None` when both axes lie in
+/// `1..65535`.
+pub(super) fn sink_extent_problem(extent: Extent) -> Option<&'static str> {
+	if extent.width() == 0 || extent.height() == 0 {
+		Some("The extent is too small")
+	} else if extent.width() >= 65535 || extent.height() >= 65535 {
+		Some("The extent is too large, since the renderer only supports 16-bit dimensions")
+	} else {
+		None
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn sink_extent_problem_rejects_zero_and_oversized_extents() {
+		assert!(sink_extent_problem(Extent::rectangle(0, 100)).is_some());
+		assert!(sink_extent_problem(Extent::rectangle(100, 0)).is_some());
+		assert!(sink_extent_problem(Extent::rectangle(65535, 100)).is_some());
+		assert!(sink_extent_problem(Extent::rectangle(100, 65535)).is_some());
+		assert!(sink_extent_problem(Extent::rectangle(1, 1)).is_none());
+		assert!(sink_extent_problem(Extent::rectangle(65534, 65534)).is_none());
 	}
 }

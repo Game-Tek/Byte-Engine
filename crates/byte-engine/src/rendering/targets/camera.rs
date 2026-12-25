@@ -67,10 +67,19 @@ impl Camera {
 	///
 	/// Shadow cascades and depth of field spread over this range, so keep `far` no larger than the scene needs.
 	pub fn set_clip_planes(&mut self, near: f32, far: f32) {
-		debug_assert!(
-			near > 0.0 && near < far && far.is_finite(),
-			"Camera clip planes are invalid. The most likely cause is a near plane at or below zero, or not closer than the far plane. Pass 0 < near < far."
-		);
+		const MIN_CLIP: f32 = 1e-6;
+		const MAX_NEAR: f32 = 1e15;
+		const MAX_FAR: f32 = 1e16;
+		let near = if near.is_finite() && near > 0.0 {
+			near.clamp(MIN_CLIP, MAX_NEAR)
+		} else {
+			0.1
+		};
+		let far = if far.is_finite() && far > near {
+			far.min(MAX_FAR)
+		} else {
+			(near * 2.0).max(near + 0.1).min(MAX_FAR)
+		};
 		self.near = near;
 		self.far = far;
 	}
@@ -94,11 +103,11 @@ impl Camera {
 	/// give a scene the shallow focus of a miniature. The depth-of-field pass, installed with
 	/// `crate::application::graphics::GraphicsApplication::setup_depth_of_field_render_pass`, reads it.
 	pub fn set_f_number(&mut self, f_number: f32) {
-		debug_assert!(
-			f_number > 0.0 && !f_number.is_nan(),
-			"Camera f-number is invalid. The most likely cause is a zero, negative, or NaN f-number; use `f32::INFINITY` for a pinhole."
-		);
-		self.f_number = f_number;
+		self.f_number = if !f_number.is_nan() && f_number > 0.0 {
+			f_number
+		} else {
+			f32::INFINITY
+		};
 	}
 
 	/// Returns the distance in meters that is in focus. See [`Self::set_focus_distance`].
@@ -115,11 +124,11 @@ impl Camera {
 	/// Sets the distance in meters, along the view direction, at which surfaces are in focus. Surfaces nearer or
 	/// farther blur by how open the [f-number](Self::set_f_number) is. The default is `10.0`.
 	pub fn set_focus_distance(&mut self, meters: f32) {
-		debug_assert!(
-			meters > 0.0 && meters.is_finite(),
-			"Camera focus distance is invalid. The most likely cause is a zero, negative, or non-finite distance."
-		);
-		self.focus_distance = meters;
+		self.focus_distance = if meters.is_finite() && meters > 0.0 {
+			meters.max(1e-6)
+		} else {
+			10.0
+		};
 	}
 
 	/// Returns the sensor height in meters. See [`Self::set_sensor_height`].
@@ -137,11 +146,11 @@ impl Camera {
 	/// length, so at the same field of view and f-number a larger sensor blurs more. The default, `0.024`, is a full
 	/// frame sensor's height.
 	pub fn set_sensor_height(&mut self, meters: f32) {
-		debug_assert!(
-			meters > 0.0 && meters.is_finite(),
-			"Camera sensor height is invalid. The most likely cause is a zero, negative, or non-finite height."
-		);
-		self.sensor_height = meters;
+		self.sensor_height = if meters.is_finite() && meters > 0.0 {
+			meters.max(1e-6)
+		} else {
+			0.024
+		};
 	}
 
 	/// Sets the vertical field of view used by perspective rendering.
@@ -152,7 +161,13 @@ impl Camera {
 
 	/// Sets the vertical field of view used by perspective rendering.
 	pub fn set_fov(&mut self, fov: Degrees) {
-		self.fov = fov;
+		let value = fov.value();
+		let clamped = if value.is_finite() {
+			value.clamp(0.001, 179.999)
+		} else {
+			45.0
+		};
+		self.fov = Degrees::new(clamped);
 	}
 
 	/// Returns the camera exposure in stops. See [`Self::set_exposure`].
@@ -182,11 +197,11 @@ impl Camera {
 	/// as they write scene light. Storing light already exposed keeps real-world intensities within the half-float
 	/// range of the scene color target. Scenes drawn with other pipelines ignore it.
 	pub fn set_exposure(&mut self, stops: f32) {
-		debug_assert!(
-			stops.is_finite() && stops.abs() <= 64.0,
-			"Camera exposure is invalid. The most likely cause is a non-finite or out-of-range number of stops."
-		);
-		self.exposure = stops;
+		self.exposure = if stops.is_finite() {
+			stops.clamp(-64.0, 64.0)
+		} else {
+			0.0
+		};
 	}
 
 	/// Returns how the camera adapts its exposure, or `None` while it keeps its own. See [`Self::with_auto_exposure`].
@@ -528,5 +543,31 @@ mod tests {
 		] {
 			assert!(serde_json::from_str::<Camera>(payload).is_err(), "{payload}");
 		}
+	}
+
+	#[test]
+	fn camera_setters_sanitize_degenerate_and_non_finite_values() {
+		let camera = Camera::new()
+			.with_fov(Degrees::new(0.0))
+			.with_clip_planes(-1.0, f32::NAN)
+			.with_f_number(-2.0)
+			.with_focus_distance(0.0)
+			.with_sensor_height(f32::NAN)
+			.with_exposure(f32::INFINITY);
+
+		assert!(camera.vertical_fov().value() > 0.0 && camera.vertical_fov().value() < 180.0);
+		assert!(camera.near() > 0.0 && camera.far() > camera.near() && camera.far().is_finite());
+		assert_eq!(camera.f_number(), f32::INFINITY);
+		assert!(camera.focus_distance() > 0.0 && camera.focus_distance().is_finite());
+		assert!(camera.sensor_height() > 0.0 && camera.sensor_height().is_finite());
+		assert!(camera.exposure().is_finite() && camera.exposure().abs() <= 64.0);
+
+		let inverted = Camera::new()
+			.with_fov(Degrees::new(180.0))
+			.with_clip_planes(50.0, 10.0)
+			.with_exposure(-1000.0);
+		assert!(inverted.vertical_fov().value() < 180.0);
+		assert!(inverted.far() > inverted.near());
+		assert_eq!(inverted.exposure(), -64.0);
 	}
 }

@@ -14,6 +14,11 @@ pub(super) fn steer(
 	passing: &mut Option<(u32, bool)>,
 	others: impl Iterator<Item = (u32, Point, Vector, f32, f32)>,
 ) -> (Vector, f32, bool) {
+	let velocity = if velocity.x().is_finite() && velocity.y().is_finite() && velocity.z().is_finite() {
+		velocity
+	} else {
+		Vector::zero()
+	};
 	let mut following_speed = f32::INFINITY;
 	let mut queued = false;
 	let others = others.filter(|other| other.4 >= precedence);
@@ -23,7 +28,7 @@ pub(super) fn steer(
 		// avoids a discontinuous change of center and radius when two neighbors join or leave a group.
 		let cones: SmallVec<[(u32, f32, f32); 16]> = others
 			.filter_map(|(id, center, motion, other_radius, _)| {
-				let contact = radius + other_radius + COMFORT_DISTANCE;
+				let contact = (radius + other_radius + COMFORT_DISTANCE).max(0.0);
 				let current = center - position;
 				let along = current.dot(direction);
 				let across = (current - direction * along).length();
@@ -42,12 +47,17 @@ pub(super) fn steer(
 					return None;
 				}
 				let distance = offset.length();
-				if distance > requested_speed * HORIZON_SECONDS + contact {
+				if !distance.is_finite() || distance > requested_speed * HORIZON_SECONDS + contact {
 					return None;
 				}
 				let angle = (direction.x() * offset.z() - direction.z() * offset.x()).atan2(direction.dot(offset));
-				let half = (contact / distance.max(contact)).asin();
-				Some((id, angle - half, angle + half))
+				let ratio = if contact > 0.0 {
+					(contact / distance.max(contact)).clamp(-1.0, 1.0)
+				} else {
+					0.0
+				};
+				let half = ratio.asin();
+				(angle.is_finite() && half.is_finite()).then_some((id, angle - half, angle + half))
 			})
 			.collect();
 		let speed = requested_speed.min(following_speed);

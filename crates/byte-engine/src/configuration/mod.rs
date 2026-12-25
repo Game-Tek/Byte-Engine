@@ -21,6 +21,9 @@ use utils::sync::Mutex;
 
 const CONFIGURATION_PORT_CAPACITY: usize = 64;
 
+/// Maximum number of configuration events retained in memory before evicting the oldest entries.
+pub const MAX_CONFIGURATION_EVENTS: usize = 1024;
+
 /// The `ConfigurationEventId` struct identifies one configuration update from submission through application.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(transparent)]
@@ -216,7 +219,12 @@ impl Accepts {
 			Self::Bool => value.to_bool().map(Read::Bool),
 			Self::Number { min } => value
 				.to_f64()
-				.filter(|number| *number >= min && *number <= f32::MAX as f64)
+				.filter(|number| {
+					number.is_finite()
+						&& *number >= min
+						&& *number >= f64::from(f32::MIN)
+						&& *number <= f64::from(f32::MAX)
+				})
 				.map(Read::Number),
 			Self::Whole { min, max, step } => value
 				.to_u32()
@@ -487,6 +495,9 @@ impl Configuration {
 
 			state.revision += 1;
 			let revision = state.revision;
+			if state.events.len() >= MAX_CONFIGURATION_EVENTS {
+				state.events.pop_front();
+			}
 			state.events.push_back(ConfigurationEvent {
 				id,
 				parameter: parameter.clone(),
@@ -696,10 +707,12 @@ pub(crate) fn resolve_application_path(
 	parameter: Option<&resource_management::parameters::Parameter>,
 	default_path: &str,
 ) -> std::path::PathBuf {
-	parameter.map_or_else(
-		|| application_directory().join(default_path),
-		|parameter| parameter.value().into(),
-	)
+	parameter
+		.filter(|parameter| !parameter.value().is_empty())
+		.map_or_else(
+			|| application_directory().join(default_path),
+			|parameter| parameter.value().into(),
+		)
 }
 
 /// Returns the application directory (`CARGO_MANIFEST_DIR` in debug builds, else the executable's directory) for default config/assets.
@@ -730,7 +743,7 @@ pub(crate) fn cache_directory(
 	name: &str,
 	parameter: Option<&resource_management::parameters::Parameter>,
 ) -> std::path::PathBuf {
-	if let Some(parameter) = parameter {
+	if let Some(parameter) = parameter.filter(|parameter| !parameter.value().is_empty()) {
 		return parameter.value().into();
 	}
 	// A development build keeps its caches beside its sources, so deleting the project deletes them too.
@@ -774,7 +787,9 @@ pub(crate) fn resolve_cache_parameters(
 	let pipeline_cache = enabled.then(|| {
 		let file = parameters
 			.get_parameter(PIPELINE_CACHE)
-			.map_or("pipelines.cache", Parameter::value);
+			.map(Parameter::value)
+			.filter(|value| !value.is_empty())
+			.unwrap_or("pipelines.cache");
 		cache.join(file)
 	});
 
@@ -1018,5 +1033,73 @@ mod tests {
 			if reason.ends_with("Set it to a whole number from 1 through 32.")));
 		assert!(matches!(state(unknown), ConfigurationUpdateState::NotSet { reason }
 			if reason.starts_with("`render.motion-blur.shutter` was not set.") && reason.ends_with("Use `render.motion-blur.taps`.")));
+	}
+
+	#[test]
+	fn event_history_is_bounded_and_evicts_oldest_entries() {
+		let configuration = Configuration::new();
+		let total = MAX_CONFIGURATION_EVENTS + 50;
+		let ids: Vec<_> = (0..total)
+			.map(|index| configuration.update(format!("test.param.{index}"), ConfigurationValue::Integer(index as i64)))
+			.collect();
+
+		let events = configuration.events();
+		assert_eq!(events.len(), MAX_CONFIGURATION_EVENTS);
+		assert!(configuration.event(ids[0]).is_none(), "oldest events are evicted");
+		assert!(configuration.event(ids[49]).is_none());
+		assert!(configuration.event(ids[50]).is_some());
+		assert!(configuration.event(*ids.last().unwrap()).is_some());
+	}
+
+	#[test]
+	fn accepts_number_rejects_non_finite_and_out_of_f32_range_values() {
+		let unconstrained = Accepts::Number { min: f64::NEG_INFINITY };
+		assert_eq!(unconstrained.read(&ConfigurationValue::Float(f64::NAN)), None);
+		assert_eq!(unconstrained.read(&ConfigurationValue::Float(f64::INFINITY)), None);
+		assert_eq!(unconstrained.read(&ConfigurationValue::Float(f64::NEG_INFINITY)), None);
+		assert_eq!(unconstrained.read(&ConfigurationValue::Float(1e308)), None);
+		assert_eq!(unconstrained.read(&ConfigurationValue::Float(-1e308)), None);
+		assert_eq!(unconstrained.read(&ConfigurationValue::from("-1e308")), None);
+		assert_eq!(unconstrained.read(&ConfigurationValue::from("NaN")), None);
+		assert_eq!(
+			unconstrained.read(&ConfigurationValue::Float(f64::from(f32::MIN))),
+			Some(Read::Number(f64::from(f32::MIN)))
+		);
+		assert_eq!(
+			unconstrained.read(&ConfigurationValue::Float(f64::from(f32::MAX))),
+			Some(Read::Number(f64::from(f32::MAX)))
+		);
+
+		let or_word = Accepts::NumberOr {
+			min: f64::NEG_INFINITY,
+			word: "auto",
+		};
+		assert_eq!(or_word.read(&ConfigurationValue::Float(-1e308)), None);
+		assert_eq!(or_word.read(&ConfigurationValue::Float(1e308)), None);
+		assert_eq!(or_word.read(&ConfigurationValue::from("auto")), Some(Read::Word));
+	}
+
+	#[test]
+	fn empty_cache_and_pipeline_cache_parameters_fall_back_to_defaults() {
+		use resource_management::parameters::{Parameter, Parameters as _};
+
+		let default_cache = cache_directory("byte-engine-test", None);
+		assert_eq!(
+			cache_directory("byte-engine-test", Some(&Parameter::new("cache.path", ""))),
+			default_cache
+		);
+
+		let default_app_path = resolve_application_path(None, "resources");
+		assert_eq!(
+			resolve_application_path(Some(&Parameter::new("resources.path", "")), "resources"),
+			default_app_path
+		);
+
+		let cache = std::path::Path::new("/caches/game");
+		let resolved = resolve_cache_parameters(vec![Parameter::new("render.pipeline-cache.path", "")], cache);
+		assert_eq!(
+			resolved.get_parameter("render.pipeline-cache.path").unwrap().value(),
+			cache.join("pipelines.cache").to_string_lossy()
+		);
 	}
 }

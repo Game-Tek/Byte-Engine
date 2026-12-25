@@ -510,3 +510,37 @@ fn a_graph_lists_the_fields_it_reads_once_each_in_first_use_order() {
 	let stone = json::parse(r#"{ nodes: [{ name: "surface", node: "surface", roughness: 0.9 }] }"#).expect("a plain surface");
 	assert_eq!(stone.fields().count(), 0);
 }
+
+#[test]
+fn deep_reverse_ordered_bemx_graph_parses_iteratively_without_stack_overflow() {
+	const CHAIN_LEN: usize = 8_000;
+	let mut nodes = Vec::with_capacity(CHAIN_LEN + 2);
+	nodes.push(serde_json::json!({
+		"name": "surface",
+		"node": "surface",
+		"roughness": "n0"
+	}));
+	for i in 0..CHAIN_LEN {
+		nodes.push(serde_json::json!({
+			"name": format!("n{i}"),
+			"node": "add",
+			"in1": format!("n{}", i + 1),
+			"in2": 0.0
+		}));
+	}
+	nodes.push(serde_json::json!({
+		"name": format!("n{CHAIN_LEN}"),
+		"node": "constant",
+		"value": 0.5
+	}));
+
+	let document = serde_json::json!({ "nodes": nodes });
+	let graph = json::read(&document).expect("8,000-node reverse chain should parse without stack overflow");
+	assert!(graph.surface().roughness.is_some());
+
+	let types = json::types(&document);
+	assert_eq!(types.len(), CHAIN_LEN + 2);
+	assert_eq!(types[0], None);
+	assert_eq!(types[1], Some(Type::Float));
+	assert_eq!(types[CHAIN_LEN + 1], Some(Type::Float));
+}

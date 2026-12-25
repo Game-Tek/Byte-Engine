@@ -60,11 +60,18 @@ impl Placement {
 	/// heard by a microphone whose front is `front`: its distance from the microphone, and its direction past the
 	/// front.
 	pub(crate) fn at(position: [f32; 3], front: Front) -> Self {
+		if !position.iter().all(|component| component.is_finite()) {
+			return Self::Silent;
+		}
 		let [x, _, z] = position;
 		// Only the part of the lateral offset outside the front pans, so a source inside it is heard straight ahead.
 		let past = (x.abs() - front.half_width(z)).max(0.0).copysign(x);
+		let distance = <Vector>::from_array(position).length();
+		if !distance.is_finite() {
+			return Self::Silent;
+		}
 		Self::At {
-			distance: <Vector>::from_array(position).length(),
+			distance,
 			direction: direction([past, 0.0, z]),
 		}
 	}
@@ -134,7 +141,7 @@ impl Pan {
 
 	/// Returns this pan with every gain multiplied by `volume`, dropping the taps a zero volume silences.
 	pub(crate) fn scaled(self, volume: f32) -> Self {
-		if volume == 0.0 {
+		if !volume.is_finite() || volume <= 0.0 {
 			return Self::new(&[]);
 		}
 		let mut scaled = self;
@@ -182,7 +189,7 @@ pub(crate) fn pan(layout: ChannelLayout, placement: Placement, sample_channels: 
 				}
 			}
 		}
-		Placement::Around { gain: 0.0, .. } => Pan::of(&[]),
+		Placement::Around { gain, .. } if !gain.is_finite() || gain <= 0.0 => Pan::of(&[]),
 		Placement::Around { gain, left } => match (layout, mix_inputs(layout, placement, sample_channels)) {
 			(ChannelLayout::Mono, _) => Pan::of(&[(0, 0, gain)]),
 			// A mono sample comes from all around: every full-range speaker at the same gain, at unit power.
@@ -217,13 +224,17 @@ pub(crate) fn pan(layout: ChannelLayout, placement: Placement, sample_channels: 
 
 /// Returns OpenAL 1.1's inverse distance clamped gain at `distance` meters, with no maximum distance.
 pub(crate) fn attenuation(distance: f32) -> f32 {
+	if !distance.is_finite() {
+		return 0.0;
+	}
 	let distance = distance.max(REFERENCE_DISTANCE);
 	REFERENCE_DISTANCE / (REFERENCE_DISTANCE + ROLLOFF_FACTOR * (distance - REFERENCE_DISTANCE))
 }
 
 /// Returns the left and right gains of equal-power panning at lateral position `p`, from -1 (left) to 1 (right).
 pub(crate) fn equal_power(p: f32) -> [f32; 2] {
-	let angle = (p.clamp(-1.0, 1.0) + 1.0) * FRAC_PI_4;
+	let p = if p.is_finite() { p.clamp(-1.0, 1.0) } else { 0.0 };
+	let angle = (p + 1.0) * FRAC_PI_4;
 	[angle.cos(), angle.sin()]
 }
 
@@ -233,6 +244,9 @@ pub(crate) fn equal_power(p: f32) -> [f32; 2] {
 /// The pair is the one whose arc holds the direction: clockwise of its first speaker and anticlockwise of its second,
 /// both told by the sign of a cross product, so no angle is computed.
 pub(crate) fn vbap_five_point_one(direction: [f32; 2]) -> [(u8, f32); 2] {
+	if !direction[0].is_finite() || !direction[1].is_finite() {
+		return [(FRONT_CENTER, 1.0), (FRONT_RIGHT, 0.0)];
+	}
 	// The sine of the clockwise angle from `from` to `to`.
 	let clockwise = |from: [f32; 2], to: [f32; 2]| from[1] * to[0] - from[0] * to[1];
 	let pair = (0..FIVE_POINT_ONE_RING.len())
@@ -251,6 +265,9 @@ pub(crate) fn vbap_five_point_one(direction: [f32; 2]) -> [(u8, f32); 2] {
 	let first_gain = ((source_x * second_z - second_x * source_z) / determinant).max(0.0);
 	let second_gain = ((first_x * source_z - source_x * first_z) / determinant).max(0.0);
 	let norm = first_gain.hypot(second_gain);
+	if !norm.is_finite() || norm <= f32::EPSILON {
+		return [(FRONT_CENTER, 1.0), (FRONT_RIGHT, 0.0)];
+	}
 	[(first, first_gain / norm), (second, second_gain / norm)]
 }
 
@@ -258,7 +275,7 @@ pub(crate) fn vbap_five_point_one(direction: [f32; 2]) -> [(u8, f32); 2] {
 /// offset is heard straight ahead. Its `x` is the lateral position equal-power panning takes.
 fn direction([x, _, z]: [f32; 3]) -> [f32; 2] {
 	let horizontal = x.hypot(z);
-	if horizontal < DIRECTIONLESS_DISTANCE {
+	if !horizontal.is_finite() || horizontal < DIRECTIONLESS_DISTANCE {
 		[0.0, 1.0]
 	} else {
 		[x / horizontal, z / horizontal]
@@ -487,5 +504,41 @@ mod tests {
 			.as_slice(),
 			&[]
 		);
+	}
+
+	#[test]
+	fn degenerate_and_non_finite_spatial_inputs_never_produce_nan() {
+		for bad in [
+			[f32::NAN, 0.0, 0.0],
+			[0.0, f32::INFINITY, 0.0],
+			[1e30, 1e30, 1e30],
+		] {
+			assert_eq!(Placement::at(bad, Front::POINT), Placement::Silent);
+		}
+		assert_eq!(attenuation(f32::NAN), 0.0);
+		assert_eq!(attenuation(f32::INFINITY), 0.0);
+
+		for p in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+			let [l, r] = equal_power(p);
+			assert!(l.is_finite() && r.is_finite());
+		}
+
+		for dir in [[0.0, 0.0], [f32::NAN, f32::NAN], [f32::INFINITY, 0.0]] {
+			let [(_, g0), (_, g1)] = vbap_five_point_one(dir);
+			assert!(g0.is_finite() && g1.is_finite());
+			assert_float_eq!(g0 * g0 + g1 * g1, 1.0);
+		}
+
+		for layout in [ChannelLayout::Mono, ChannelLayout::Stereo, ChannelLayout::FivePointOne] {
+			let p = pan(
+				layout,
+				Placement::Around {
+					gain: f32::NAN,
+					left: [f32::NAN, 0.0],
+				},
+				2,
+			);
+			assert!(p.as_slice().is_empty());
+		}
 	}
 }

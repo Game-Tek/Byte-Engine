@@ -25,7 +25,7 @@ pub struct RayQuery {
 
 impl RayQuery {
 	/// Creates a query for the first body that `ray` meets within `max_distance` of its origin. Pass infinity for a
-	/// ray without an end.
+	/// ray without an end. Queries with a non-finite origin or a negative or NaN `max_distance` report no hit.
 	pub fn new(ray: Ray, max_distance: f32) -> Self {
 		Self {
 			ray,
@@ -36,7 +36,7 @@ impl RayQuery {
 	}
 
 	/// Returns the query sweeping a ball of `radius` along the ray instead of a point. Its hit distance is then how
-	/// far the ball's center travels before the ball touches a body.
+	/// far the ball's center travels before the ball touches a body. A negative or non-finite radius reports no hit.
 	pub fn with_radius(self, radius: f32) -> Self {
 		Self { radius, ..self }
 	}
@@ -52,9 +52,12 @@ impl RayQuery {
 
 	/// Creates a query for the first body that the segment from `start` to `end` meets, counted from `start`.
 	///
-	/// Returns an error when `start` and `end` are at the same place, which leaves the segment without a
-	/// direction.
+	/// Returns an error when `start` or `end` is non-finite or both are at the same place, which leaves the segment
+	/// without a direction.
 	pub fn segment(start: Point, end: Point) -> Result<Self, NormalizationError> {
+		if !math::is_finite(start) || !math::is_finite(end) {
+			return Err(NormalizationError::NonFinite);
+		}
 		let (direction, length) = (end - start).normalize_with_length()?;
 		Ok(Self::new(Ray::new(start, direction), length))
 	}

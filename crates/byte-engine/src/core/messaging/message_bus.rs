@@ -43,6 +43,14 @@ const STAMP_BYTES: usize = 8;
 const ACCOUNTING_BYTES: usize = 8;
 /// Chunks a bus needs so one route can seal a full chunk by attaching the next one.
 const MINIMUM_CHUNKS: usize = 2;
+/// Maximum byte capacity a bus pool may reserve, keeping chunk counts below [`NONE`] and allocations bounded.
+const MAX_CAPACITY: usize = if usize::BITS >= 64 {
+	4 * 1024 * 1024 * 1024
+} else {
+	256 * 1024 * 1024
+};
+/// Maximum chunks a bus pool may reserve without risking `u32` truncation or address-space overflow.
+const MAX_CHUNKS: usize = MAX_CAPACITY / CHUNK_BYTES;
 /// Marks an absent chunk index in chain links, the free list, and route cursors.
 const NONE: u32 = u32::MAX;
 /// Marks a slot whose retained payload has been destroyed.
@@ -101,6 +109,12 @@ impl MessageBusConfig {
 				minimum: MINIMUM_CHUNKS * CHUNK_BYTES,
 			});
 		}
+		if chunks > MAX_CHUNKS {
+			return Err(MessageBusConfigError::CapacityTooLarge {
+				capacity: self.capacity,
+				maximum: MAX_CHUNKS * CHUNK_BYTES,
+			});
+		}
 		Ok(chunks)
 	}
 }
@@ -109,7 +123,19 @@ impl MessageBusConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MessageBusConfigError {
 	/// The pool cannot hold the two chunks one route needs to seal a full chunk.
-	CapacityTooSmall { capacity: usize, minimum: usize },
+	CapacityTooSmall {
+		/// The requested capacity in bytes.
+		capacity: usize,
+		/// The smallest supported capacity in bytes.
+		minimum: usize,
+	},
+	/// The pool exceeds the maximum supported chunk storage limit.
+	CapacityTooLarge {
+		/// The requested capacity in bytes.
+		capacity: usize,
+		/// The largest supported capacity in bytes.
+		maximum: usize,
+	},
 }
 
 impl fmt::Display for MessageBusConfigError {
@@ -120,6 +146,13 @@ impl fmt::Display for MessageBusConfigError {
 				"Message bus capacity {} is below the {} minimum. The most likely cause is a messages.capacity parameter smaller than two chunks. Set messages.capacity to at least {minimum} bytes; see {}.",
 				ByteSize::from(*capacity),
 				ByteSize::from(*minimum),
+				crate::online_docs_url(CAPACITY_DOCS_PATH)
+			),
+			Self::CapacityTooLarge { capacity, maximum } => write!(
+				formatter,
+				"Message bus capacity {} exceeds the {} maximum. The most likely cause is an oversized messages.capacity parameter. Set messages.capacity to at most {maximum} bytes; see {}.",
+				ByteSize::from(*capacity),
+				ByteSize::from(*maximum),
 				crate::online_docs_url(CAPACITY_DOCS_PATH)
 			),
 		}
@@ -456,8 +489,16 @@ struct Pool {
 impl Pool {
 	/// Reserves zeroed chunk memory and threads every chunk onto the free list.
 	fn new(chunk_count: usize) -> Self {
+		let chunk_count_u32 = u32::try_from(chunk_count)
+			.ok()
+			.filter(|&count| count < NONE)
+			.expect("A validated chunk count must fit in a non-sentinel u32 index");
+		let total_bytes = chunk_count
+			.checked_mul(CHUNK_BYTES)
+			.and_then(|bytes| bytes.checked_add(CHUNK_ALIGNMENT))
+			.expect("A validated chunk count must not overflow pool byte size");
 		// Use 16-byte alloc alignment so OS zeroed pages stay lazy instead of being faulted in at startup.
-		let layout = Layout::from_size_align(chunk_count * CHUNK_BYTES + CHUNK_ALIGNMENT, 16)
+		let layout = Layout::from_size_align(total_bytes, 16)
 			.expect("A validated chunk count must produce an addressable pool");
 		// SAFETY: The layout is nonzero and has a power-of-two alignment.
 		let pointer = unsafe { alloc_zeroed(layout) };
@@ -476,7 +517,7 @@ impl Pool {
 			free_head: AtomicU64::new(u64::from(NONE)),
 			waits: AtomicU64::new(0),
 		};
-		for index in (0..chunk_count as u32).rev() {
+		for index in (0..chunk_count_u32).rev() {
 			pool.push_free(index);
 		}
 		pool

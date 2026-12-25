@@ -194,10 +194,17 @@ pub(crate) fn capsule_reach(radius: f32, height: f32) -> f32 {
 /// Returns the unit-mass moments of inertia of a solid capsule about the local axes through its middle.
 #[inline]
 fn capsule_principal_inertia(radius: f32, height: f32) -> Vec3f {
+	if !radius.is_finite() || !height.is_finite() || radius < 0.0 || height < 0.0 {
+		return Vec3f::new(0.0, 0.0, 0.0);
+	}
 	// A solid capsule is a cylinder between two half spheres. Each has the share of the mass that it has of the
 	// volume, which is as `1.5 * length` to `2 * radius`.
 	let length = 2.0 * capsule_reach(radius, height);
-	let cylinder = 1.5 * length / (1.5 * length + 2.0 * radius);
+	let total = 1.5 * length + 2.0 * radius;
+	if !total.is_finite() || total <= 0.0 {
+		return Vec3f::new(0.0, 0.0, 0.0);
+	}
+	let cylinder = 1.5 * length / total;
 	let caps = 1.0 - cylinder;
 	let around = (0.5 * cylinder + 0.4 * caps) * radius * radius;
 	// The caps sit half the cylinder's length from the middle, which adds to how much they resist turning end over
@@ -261,5 +268,29 @@ mod tests {
 		assert!((moments.z - 0.3 * 16.0).abs() <= 1e-5);
 		assert_eq!(moments.x, moments.y);
 		assert!((moments.x - (0.15 * 16.0 + 0.0375 * 100.0)).abs() <= 1e-5);
+	}
+
+	#[test]
+	fn degenerate_and_zero_extent_shapes_produce_finite_principal_inertia() {
+		let shapes = [
+			Shapes::capsule(0.0, 0.0, Point::origin()),
+			Shapes::capsule(0.0, 2.0, Point::origin()),
+			Shapes::capsule(-1.0, 1.0, Point::origin()),
+			Shapes::capsule(f32::NAN, 1.0, Point::origin()),
+			Shapes::sphere(0.0),
+			Shapes::cube(Vector::zero()),
+			Shapes::cone(0.0, 0.0, Point::origin()),
+		];
+		for shape in shapes {
+			let moments = shape.principal_inertia();
+			assert!(
+				moments.x.is_finite() && moments.y.is_finite() && moments.z.is_finite(),
+				"non-finite moments {moments:?} for {shape:?}"
+			);
+			assert!(
+				moments.x >= 0.0 && moments.y >= 0.0 && moments.z >= 0.0,
+				"negative moments {moments:?} for {shape:?}"
+			);
+		}
 	}
 }

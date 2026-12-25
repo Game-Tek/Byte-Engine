@@ -32,15 +32,19 @@ impl Parameter {
 		self.name == name
 	}
 
-	/// Parses the parameter's value as a bool.
+	/// Parses the parameter's value as a Boolean.
 	///
-	/// Returns `Some(true)` for `true`, `TRUE`, or `1`. Returns `Some(false)` for
-	/// `false`, `FALSE`, or `0`. Returns `None` for all other values.
+	/// Returns `Some(true)` for `true`, `1`, or `yes`, and `Some(false)` for
+	/// `false`, `0`, or `no`, ignoring ASCII case and surrounding whitespace.
+	/// Returns `None` for all other values.
 	pub fn as_bool(&self) -> Option<bool> {
-		match self.value.as_str() {
-			"true" | "TRUE" | "1" => Some(true),
-			"false" | "FALSE" | "0" => Some(false),
-			_ => None,
+		let value = self.value.trim();
+		if value.eq_ignore_ascii_case("true") || value == "1" || value.eq_ignore_ascii_case("yes") {
+			Some(true)
+		} else if value.eq_ignore_ascii_case("false") || value == "0" || value.eq_ignore_ascii_case("no") {
+			Some(false)
+		} else {
+			None
 		}
 	}
 
@@ -318,13 +322,12 @@ pub fn parameters_from_json(source: &str) -> Result<Vec<Parameter>, String> {
 }
 
 pub fn parse_argument(value: &str) -> Result<Parameter, ()> {
-	parse_parameter(value.trim_start_matches("--"))
+	let stripped = value.strip_prefix("--").ok_or(())?;
+	parse_parameter(stripped)
 }
 
 pub fn parse_parameter(value: &str) -> Result<Parameter, ()> {
-	let mut split = value.split('=');
-	let name = split.next().ok_or(())?;
-	let value = split.next().unwrap_or("");
+	let (name, value) = value.split_once('=').unwrap_or((value, ""));
 	Ok(Parameter::new(name, value))
 }
 
@@ -462,6 +465,32 @@ mod tests {
 	fn configuration_file_rejects_values_without_a_parameter_form() {
 		for source in ["[]", "{ invalid", r#"{ "log.level": null }"#] {
 			assert!(parameters_from_json(source).is_err(), "source: {source}");
+		}
+	}
+
+	#[test]
+	fn parameter_values_keep_embedded_equals_and_bools_ignore_case() {
+		let log = parse_argument("--log.level=info,byte_engine::simulation::physics=trace").unwrap();
+		assert_eq!(log.name(), "log.level");
+		assert_eq!(log.value(), "info,byte_engine::simulation::physics=trace");
+
+		let path = parse_argument("--resources.path=/tmp/a=b=c").unwrap();
+		assert_eq!(path.name(), "resources.path");
+		assert_eq!(path.value(), "/tmp/a=b=c");
+
+		assert!(parse_argument("missing_prefix=1").is_err());
+		let extra_dashes = parse_argument("----flag=1").unwrap();
+		assert_eq!(extra_dashes.name(), "--flag");
+		assert_eq!(extra_dashes.value(), "1");
+
+		for truthy in ["true", "True", "TRUE", "1", "yes", "Yes", "YES", " true "] {
+			assert_eq!(Parameter::new("flag", truthy).as_bool(), Some(true), "{truthy:?}");
+		}
+		for falsy in ["false", "False", "FALSE", "0", "no", "No", "NO", " false "] {
+			assert_eq!(Parameter::new("flag", falsy).as_bool(), Some(false), "{falsy:?}");
+		}
+		for invalid in ["", "2", "maybe", "trueish"] {
+			assert_eq!(Parameter::new("flag", invalid).as_bool(), None, "{invalid:?}");
 		}
 	}
 }

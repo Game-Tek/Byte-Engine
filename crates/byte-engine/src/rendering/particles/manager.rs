@@ -353,8 +353,10 @@ impl SystemPool {
 	fn new(
 		frame: &mut ghi::implementation::Frame,
 		pipeline_manager: &PipelineManagerClient,
-		LoadedParticleSystem { system, flipbook }: LoadedParticleSystem,
+		LoadedParticleSystem { mut system, flipbook }: LoadedParticleSystem,
 	) -> Self {
+		system.rate = sanitize_rate(system.rate);
+		system.longest_life = sanitize_longest_life(system.longest_life);
 		let frame_data = frame.build_buffer(
 			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
 				.name("Particle Frame")
@@ -407,10 +409,25 @@ fn remove_system_emitter(list: &mut Vec<Handle>, handle: Handle) {
 	}
 }
 
+/// Sanitizes an emission rate so non-finite or non-positive values cannot produce `Inf - Inf = NaN` spawn latches.
+fn sanitize_rate(rate: f32) -> f32 {
+	if rate.is_finite() && rate > 0.0 { rate } else { 0.0 }
+}
+
+/// Sanitizes a particle lifetime so `NaN` or infinite lifetimes cannot leak retiring emitter slots forever.
+fn sanitize_longest_life(longest_life: f32) -> f32 {
+	if longest_life.is_finite() && longest_life > 0.0 {
+		longest_life
+	} else {
+		0.0
+	}
+}
+
 /// Gives back a removed emitter's slot. Its particles keep the slot until the last of them has died.
 fn release(systems: &mut [SystemEntry], state: EmitterState, simulated_time: f64) {
 	if let (Some(slot), Some(pool)) = (state.slot, systems[state.system as usize].pool()) {
-		pool.slots[slot as usize] = Slot::Retiring(simulated_time + f64::from(pool.system.longest_life));
+		let longest_life = sanitize_longest_life(pool.system.longest_life);
+		pool.slots[slot as usize] = Slot::Retiring(simulated_time + f64::from(longest_life));
 	}
 }
 
@@ -421,6 +438,11 @@ fn has_spawning_emitter(
 	emitters: &HashMap<Handle, EmitterState>,
 	delta_time: f32,
 ) -> bool {
+	let delta = if delta_time.is_finite() && delta_time > 0.0 {
+		delta_time
+	} else {
+		0.0
+	};
 	for &handle in system_emitters {
 		let Some(state) = emitters.get(&handle) else {
 			continue;
@@ -432,8 +454,13 @@ fn has_spawning_emitter(
 		if burst > 0 && state.pending_bursts > 0 {
 			return true;
 		}
-		let rate = state.rate.unwrap_or(pool.system.rate).max(0.0);
-		if rate > 0.0 && state.fractional_spawn + rate * delta_time >= 1.0 {
+		let rate = sanitize_rate(state.rate.unwrap_or(pool.system.rate));
+		let base = if state.fractional_spawn.is_finite() && state.fractional_spawn >= 0.0 {
+			state.fractional_spawn
+		} else {
+			0.0
+		};
+		if rate > 0.0 && base + rate * delta >= 1.0 {
 			return true;
 		}
 	}
@@ -447,6 +474,11 @@ fn advance_idle_emitters(
 	emitters: &mut HashMap<Handle, EmitterState>,
 	delta_time: f32,
 ) {
+	let delta = if delta_time.is_finite() && delta_time > 0.0 {
+		delta_time
+	} else {
+		0.0
+	};
 	for &handle in system_emitters {
 		let Some(state) = emitters.get_mut(&handle) else {
 			continue;
@@ -454,9 +486,19 @@ fn advance_idle_emitters(
 		if state.slot.is_none() {
 			continue;
 		}
-		let rate = state.rate.unwrap_or(pool.system.rate).max(0.0);
+		let rate = sanitize_rate(state.rate.unwrap_or(pool.system.rate));
 		if rate > 0.0 {
-			state.fractional_spawn += rate * delta_time;
+			let base = if state.fractional_spawn.is_finite() && state.fractional_spawn >= 0.0 {
+				state.fractional_spawn
+			} else {
+				0.0
+			};
+			let next = base + rate * delta;
+			state.fractional_spawn = if next.is_finite() {
+				next.min(pool.system.capacity as f32)
+			} else {
+				0.0
+			};
 		}
 	}
 }
@@ -472,6 +514,12 @@ fn write_frame_data(
 	delta_time: f32,
 	seed: u32,
 ) -> u32 {
+	let capacity = pool.system.capacity;
+	let delta = if delta_time.is_finite() && delta_time > 0.0 {
+		delta_time
+	} else {
+		0.0
+	};
 	let mut spawn_total = 0u32;
 	let mut spawn_count = 0usize;
 	for &handle in system_emitters {
@@ -481,12 +529,29 @@ fn write_frame_data(
 		let Some(slot) = state.slot else {
 			continue;
 		};
-		let rate = state.rate.unwrap_or(pool.system.rate).max(0.0);
-		let spawn = state.fractional_spawn + rate * delta_time;
-		let streamed = spawn.floor();
-		state.fractional_spawn = spawn - streamed;
+		let rate = sanitize_rate(state.rate.unwrap_or(pool.system.rate));
+		let base = if state.fractional_spawn.is_finite() && state.fractional_spawn >= 0.0 {
+			state.fractional_spawn
+		} else {
+			0.0
+		};
+		let spawn = base + rate * delta;
+		let (streamed, remainder) = if spawn.is_finite() && spawn >= 0.0 {
+			let floored = spawn.floor();
+			let rem = spawn - floored;
+			(
+				floored.min(capacity as f32) as u32,
+				if rem.is_finite() && rem >= 0.0 { rem } else { 0.0 },
+			)
+		} else {
+			(0, 0.0)
+		};
+		state.fractional_spawn = remainder;
 		let burst = state.burst.unwrap_or(pool.system.burst);
-		let count = (streamed as u32).saturating_add(burst.saturating_mul(std::mem::take(&mut state.pending_bursts)));
+		let remaining_capacity = capacity.saturating_sub(spawn_total);
+		let count = streamed
+			.saturating_add(burst.saturating_mul(std::mem::take(&mut state.pending_bursts)))
+			.min(remaining_capacity);
 		if count == 0 {
 			continue;
 		}
@@ -712,9 +777,8 @@ impl PipelineManager for ParticleManager {
 			// new, the system has no GPU work. Its buffers then hold stale particles, so its next simulation must start
 			// from empty.
 			if spawn_total > 0 {
-				pool.alive_until = pool
-					.alive_until
-					.max(self.simulated_time + f64::from(pool.system.longest_life));
+				let longest_life = sanitize_longest_life(pool.system.longest_life);
+				pool.alive_until = pool.alive_until.max(self.simulated_time + f64::from(longest_life));
 			} else if self.simulated_time > pool.alive_until {
 				pool.reset = true;
 				continue;
@@ -951,4 +1015,19 @@ fn collision_frame(view: Option<&Sink>) -> (ghi::pod::Mat4f, ghi::pod::Mat4f, gh
 		(math::inverse(view_projection) * pixel_to_ndc).into(),
 		ghi::pod::Vec4f::new(eye.x, eye.y, eye.z, 1.0),
 	)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{sanitize_longest_life, sanitize_rate};
+
+	#[test]
+	fn non_finite_and_negative_rates_and_lifetimes_sanitize_to_zero() {
+		for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -1.0, 0.0] {
+			assert_eq!(sanitize_rate(bad), 0.0, "rate {bad}");
+			assert_eq!(sanitize_longest_life(bad), 0.0, "life {bad}");
+		}
+		assert_eq!(sanitize_rate(12.5), 12.5);
+		assert_eq!(sanitize_longest_life(3.25), 3.25);
+	}
 }

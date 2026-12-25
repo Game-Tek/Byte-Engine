@@ -127,17 +127,57 @@ impl TryFrom<SerializableValue> for Value {
 	type Error = String;
 
 	fn try_from(value: SerializableValue) -> Result<Self, Self::Error> {
+		let check_finite = |components: &[f32], kind: &str| {
+			if components.iter().all(|component| component.is_finite()) {
+				Ok(())
+			} else {
+				Err(format!(
+					"Input {kind} value is invalid. The most likely cause is a NaN or infinite component. Send finite floating-point numbers."
+				))
+			}
+		};
 		Ok(match value {
 			SerializableValue::Boolean(value) => Self::Bool(value),
 			SerializableValue::Unicode(value) => Self::Unicode(value),
-			SerializableValue::Float(value) => Self::Float(value),
+			SerializableValue::Float(value) => {
+				check_finite(&[value], "Float")?;
+				Self::Float(value)
+			}
 			SerializableValue::Integer(value) => Self::Int(value),
-			SerializableValue::Rgba([r, g, b, a]) => Self::Rgba(RGBA::new(r, g, b, a)),
-			SerializableValue::Vector2([x, y]) => Self::Vector2(Axis2::new(x, y)),
-			SerializableValue::Vector3([x, y, z]) => Self::Vector3(Axis3::new(x, y, z)),
-			SerializableValue::Quaternion([x, y, z, w]) => Self::Quaternion(Quaternion::new(x, y, z, w)),
-			SerializableValue::Circle([x, y]) => Self::Circle(Circle::new(x, y)),
-			SerializableValue::Sphere([x, y, z]) => Self::Sphere(Sphere::new(x, y, z)),
+			SerializableValue::Rgba([r, g, b, a]) => {
+				check_finite(&[r, g, b, a], "Rgba")?;
+				Self::Rgba(RGBA::new(r, g, b, a))
+			}
+			SerializableValue::Vector2([x, y]) => {
+				check_finite(&[x, y], "Vector2")?;
+				Self::Vector2(Axis2::new(x, y))
+			}
+			SerializableValue::Vector3([x, y, z]) => {
+				check_finite(&[x, y, z], "Vector3")?;
+				Self::Vector3(Axis3::new(x, y, z))
+			}
+			SerializableValue::Quaternion([x, y, z, w]) => {
+				check_finite(&[x, y, z, w], "Quaternion")?;
+				let norm_squared = f64::from(x) * f64::from(x)
+					+ f64::from(y) * f64::from(y)
+					+ f64::from(z) * f64::from(z)
+					+ f64::from(w) * f64::from(w);
+				if norm_squared == 0.0 || !norm_squared.is_finite() {
+					return Err(
+						"Input Quaternion value is invalid. The most likely cause is a zero-length quaternion. Send a non-zero finite quaternion, such as [0, 0, 0, 1]."
+							.to_string(),
+					);
+				}
+				Self::Quaternion(Quaternion::new(x, y, z, w))
+			}
+			SerializableValue::Circle([x, y]) => {
+				check_finite(&[x, y], "Circle")?;
+				Self::Circle(Circle::new(x, y))
+			}
+			SerializableValue::Sphere([x, y, z]) => {
+				check_finite(&[x, y, z], "Sphere")?;
+				Self::Sphere(Sphere::new(x, y, z))
+			}
 		})
 	}
 }

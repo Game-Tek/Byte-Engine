@@ -36,18 +36,37 @@ impl<Space> NavigationMesh<Space> {
 	}
 }
 
-/// Returns `polygon` counterclockwise on XZ, or [`None`] when it has no area to walk on or cut.
+/// Returns `polygon` counterclockwise on XZ with near-coincident consecutive vertices removed,
+/// or [`None`] when it has no area to walk on or cut.
 fn counterclockwise<Space>(polygon: &[Point<Space>]) -> Option<Vec<Point<Space>>> {
-	let area = polygon_area_xz(polygon);
-	if area.is_nan() || area.abs() <= NAVIGATION_TOLERANCE * NAVIGATION_TOLERANCE {
+	let mut cleaned: Vec<Point<Space>> = Vec::with_capacity(polygon.len());
+	for &point in polygon {
+		if !math::is_finite(point) {
+			return None;
+		}
+		if cleaned
+			.last()
+			.is_none_or(|&previous| distance_xz(previous, point) > NAVIGATION_TOLERANCE)
+		{
+			cleaned.push(point);
+		}
+	}
+	// Drop trailing vertices that wrap back onto the first vertex.
+	while cleaned.len() > 1 && distance_xz(*cleaned.last().expect("cleaned has at least two vertices"), cleaned[0]) <= NAVIGATION_TOLERANCE {
+		cleaned.pop();
+	}
+	if cleaned.len() < 3 {
+		return None;
+	}
+	let area = polygon_area_xz(&cleaned);
+	if !area.is_finite() || area.abs() <= NAVIGATION_TOLERANCE * NAVIGATION_TOLERANCE {
 		return None;
 	}
 
-	let mut polygon = polygon.to_vec();
 	if area < 0.0 {
-		polygon.reverse();
+		cleaned.reverse();
 	}
-	Some(polygon)
+	Some(cleaned)
 }
 
 /// Pushes the convex pieces of `piece` that lie outside the convex, counterclockwise `cutter` into `output`.
@@ -59,9 +78,14 @@ fn subtract_convex<Space>(piece: Vec<Point<Space>>, cutter: &[Point<Space>], out
 	let mut inside = piece.clone();
 	let mut left = Vec::with_capacity(inside.len() + 1);
 	let mut right = Vec::with_capacity(inside.len() + 1);
+	let mut cut = false;
 
 	for (index, &start) in cutter.iter().enumerate() {
 		let end = cutter[(index + 1) % cutter.len()];
+		if distance_xz(start, end) <= NAVIGATION_TOLERANCE {
+			continue;
+		}
+		cut = true;
 		// The cutter is counterclockwise, so its inside is left of every edge.
 		split_convex_polygon_xz(&inside, start, end, NAVIGATION_TOLERANCE, &mut left, &mut right);
 		if !right.is_empty() {
@@ -75,6 +99,9 @@ fn subtract_convex<Space>(piece: Vec<Point<Space>>, cutter: &[Point<Space>], out
 			output.push(piece);
 			return;
 		}
+	}
+	if !cut {
+		output.push(piece);
 	}
 }
 
@@ -328,6 +355,28 @@ mod tests {
 
 		assert_eq!(mesh.polygon_count(), 0);
 		assert_eq!(mesh.locate_polygon(point(0.5, 0.5)), None);
+	}
+
+	#[test]
+	fn obstacles_with_duplicate_or_near_coincident_consecutive_vertices_still_cut_their_hole() {
+		// Exact duplicate, near-coincident duplicate within tolerance, and wraparound last == first.
+		let duplicated_obstacle = vec![
+			point(-1.0, -1.0),
+			point(-1.0, -1.0),
+			point(1.0, -1.0),
+			point(1.0 + NAVIGATION_TOLERANCE * 0.25, -1.0),
+			point(1.0, 1.0),
+			point(-1.0, 1.0),
+			point(-1.0, -1.0),
+		];
+		let mesh = NavigationMesh::from_areas(&[rectangle([-5.0, -5.0], [5.0, 5.0])], &[duplicated_obstacle])
+			.expect("floor with duplicated-vertex obstacle");
+
+		assert_eq!(mesh.locate_polygon(point(0.0, 0.0)), None);
+		assert_eq!(mesh.locate_polygon(point(0.5, -0.5)), None);
+		assert!(mesh.locate_polygon(point(3.0, 0.0)).is_some());
+		let path = mesh.find_path(point(-3.0, 0.0), point(3.0, 0.0)).expect("path around hole");
+		assert!(path.len() > 2);
 	}
 }
 

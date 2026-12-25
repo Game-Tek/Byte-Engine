@@ -1579,7 +1579,11 @@ impl Renderer {
 	pub fn set_render_image_extent(&mut self, handle: Handle, extent: Extent) {
 		let sink_id = self.sink_of(handle);
 		let Some(SinkEntry {
-			target: SinkTarget::Image { extent: current, .. },
+			target: SinkTarget::Image {
+				extent: current,
+				image,
+				..
+			},
 			..
 		}) = sink_id.and_then(|sink_id| self.graph.sinks[sink_id].as_mut())
 		else {
@@ -1588,10 +1592,23 @@ impl Renderer {
 			);
 			return;
 		};
+		let image = *image;
 		*current = extent;
-		// A frame this tick already decided renders at the new extent too.
-		if let Some(SinkFrame::Image(decided, _)) = sink_id.and_then(|sink_id| self.acquisitions.1.get_mut(sink_id)) {
-			*decided = extent;
+		let invalid = windows::sink_extent_problem(extent);
+		if let Some(problem) = invalid {
+			log::warn!(
+				"Render image extent {extent:?} is unusable ({problem}), so rendering will be skipped until resized. The most likely cause is a collapsed panel or a dimension >= 65535. Pass width and height in 1..65535."
+			);
+		}
+		// A frame this tick already decided renders at the new extent too, or skips if out of bounds.
+		if let Some(decided) = sink_id.and_then(|sink_id| self.acquisitions.1.get_mut(sink_id))
+			&& matches!(decided, SinkFrame::Image(..) | SinkFrame::Unusable)
+		{
+			*decided = if invalid.is_some() {
+				SinkFrame::Unusable
+			} else {
+				SinkFrame::Image(extent, image)
+			};
 		}
 		self.redraw_requested = true;
 	}
@@ -1763,6 +1780,14 @@ impl Renderer {
 	/// resize via [`Self::set_render_image_extent`] and stop via [`Self::remove_render_image`].
 	pub fn create_render_image(&mut self, handle: Handle, render_image: RenderImage) -> ghi::ImageHandle {
 		let extent = render_image.extent();
+		let allocation_extent = if let Some(problem) = windows::sink_extent_problem(extent) {
+			log::warn!(
+				"Render image extent {extent:?} is unusable ({problem}), so rendering will be skipped until resized. The most likely cause is creating a render image with a zero or >= 65535 axis. Pass width and height in 1..65535, or resize it with `SetRenderImageExtent`."
+			);
+			Extent::rectangle(extent.width().clamp(1, 65534), extent.height().clamp(1, 65534))
+		} else {
+			extent
+		};
 		// Match swapchain uses for terminal passes, plus `Image` so window passes can sample it.
 		let image = self.graph.context.build_image(
 			ghi::resources::image::Builder::new(
@@ -1770,7 +1795,7 @@ impl Renderer {
 				ghi::Uses::RenderTarget | ghi::Uses::Storage | ghi::Uses::TransferSource | ghi::Uses::Image,
 			)
 			.name("Render image")
-			.extent(extent),
+			.extent(allocation_extent),
 		);
 		let scene = render_image.scene();
 		assert!(

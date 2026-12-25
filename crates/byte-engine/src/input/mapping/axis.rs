@@ -218,13 +218,23 @@ impl From<Sphere> for Axis3 {
 }
 
 /// Scales `components` along their direction to length 1 when they are longer, and keeps them otherwise.
+/// Non-finite inputs collapse to zero so bounded axis types never carry `NaN` or infinities.
 fn bounded<const N: usize>(components: [f32; N]) -> [f32; N] {
-	let length_squared: f32 = components.iter().map(|component| component * component).sum();
+	if !components.iter().all(|component| component.is_finite()) {
+		return [0.0; N];
+	}
+	let length_squared: f64 = components
+		.iter()
+		.map(|&component| {
+			let value = f64::from(component);
+			value * value
+		})
+		.sum();
 	if length_squared <= 1.0 {
 		return components;
 	}
-	let inverse_length = length_squared.sqrt().recip();
-	components.map(|component| component * inverse_length)
+	let length = length_squared.sqrt();
+	components.map(|component| (f64::from(component) / length) as f32)
 }
 
 #[cfg(test)]
@@ -249,5 +259,24 @@ mod tests {
 		let far = Sphere::new(0.0, 0.0, -5.0);
 		assert_eq!((far.x(), far.y(), far.z()), (0.0, 0.0, -1.0));
 		assert_eq!(Sphere::new(0.1, 0.2, 0.3), Sphere::from(Axis3::new(0.1, 0.2, 0.3)));
+	}
+
+	#[test]
+	fn bounded_values_handle_huge_magnitudes_and_reject_non_finite_components() {
+		// Values whose square overflows f32 still normalize cleanly along their direction.
+		let huge_circle = Circle::new(1e20, 0.0);
+		assert_eq!((huge_circle.x(), huge_circle.y()), (1.0, 0.0));
+		let max_circle = Circle::new(f32::MAX, f32::MAX);
+		assert!(max_circle.x().is_finite() && max_circle.y().is_finite());
+		assert!(((max_circle.x().hypot(max_circle.y())) - 1.0).abs() < 1e-5);
+
+		let huge_sphere = Sphere::new(0.0, -1e30, 0.0);
+		assert_eq!((huge_sphere.x(), huge_sphere.y(), huge_sphere.z()), (0.0, -1.0, 0.0));
+
+		// Non-finite inputs collapse to zero rather than propagating NaN or infinity.
+		assert_eq!(Circle::new(f32::NAN, 0.5), Circle::zero());
+		assert_eq!(Circle::new(f32::INFINITY, 0.0), Circle::zero());
+		assert_eq!(Sphere::new(0.0, f32::NEG_INFINITY, 0.0), Sphere::zero());
+		assert_eq!(Sphere::new(f32::NAN, f32::NAN, f32::NAN), Sphere::zero());
 	}
 }

@@ -142,7 +142,7 @@ impl MeshProcessorSession {
 		&mut self,
 		primitive: &P,
 	) -> Result<(), MeshPrimitiveProcessingError<P::Error>> {
-		let source = SplitPrimitive::read(primitive).map_err(MeshPrimitiveProcessingError::Source)?;
+		let source = SplitPrimitive::read(primitive)?;
 		if !source.indices.len().is_multiple_of(3) {
 			return Err(MeshProcessingError::InvalidTriangleIndexCount.into());
 		}
@@ -191,6 +191,19 @@ impl MeshProcessorSession {
 		}
 		if !self.scratch.indices.len().is_multiple_of(3) {
 			return Err(MeshProcessingError::InvalidTriangleIndexCount.into());
+		}
+		// Validate every triangle index before any FFI call into meshoptimizer or position-slice indexing.
+		if let Some(&index) = self
+			.scratch
+			.indices
+			.iter()
+			.find(|&&index| index as usize >= position_count)
+		{
+			return Err(MeshProcessingError::IndexOutOfRange {
+				index,
+				vertices: position_count,
+			}
+			.into());
 		}
 		let index_count = self.scratch.indices.len();
 		let authored_levels = primitive.authored_levels();

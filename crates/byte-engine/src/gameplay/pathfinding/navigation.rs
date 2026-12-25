@@ -32,19 +32,24 @@ impl NavigationArea {
 	}
 
 	/// Returns the rectangle's corners in the world, as `transform` places and stretches them, or `None` when the
-	/// transform's X or Z scale flattens the rectangle to nothing.
+	/// transform flattens the rectangle to nothing or produces non-finite coordinates.
 	fn corners(self, transform: &Transform) -> Option<[Point; 4]> {
 		let (Self::Walkable { half_extents: [x, z] } | Self::Obstacle { half_extents: [x, z] }) = self;
 		// A negative scale mirrors the rectangle onto itself, so only its magnitude counts, which also keeps the
 		// corners' winding the same for every transform.
 		let scale = transform.scale();
 		let (x, z) = (x * scale.x().abs(), z * scale.z().abs());
-		if !(x > 0.0 && z > 0.0) {
+		if !(x.is_finite() && x > 0.0 && z.is_finite() && z > 0.0) {
 			return None;
 		}
 		let position = transform.get_position();
+		if !math::is_finite(position) {
+			return None;
+		}
 		let orientation = transform.get_orientation();
-		Some([[-x, -z], [x, -z], [x, z], [-x, z]].map(|[x, z]| position + orientation.rotate_vector(Vector::new(x, 0.0, z))))
+		let corners =
+			[[-x, -z], [x, -z], [x, z], [-x, z]].map(|[x, z]| position + orientation.rotate_vector(Vector::new(x, 0.0, z)));
+		corners.into_iter().all(math::is_finite).then_some(corners)
 	}
 }
 
@@ -296,49 +301,31 @@ impl Navigation {
 		}
 		// The route carries every entity's transforms, so only the areas' own count as changes.
 		while let Some(message) = self.transforms.read() {
+			let transform = message.transform();
+			let position = transform.get_position();
+			let scale = transform.scale();
+			if !math::is_finite(position) || !scale.x().is_finite() || !scale.y().is_finite() || !scale.z().is_finite() {
+				continue;
+			}
 			let id = message.handle().id();
 			if !self.areas_by_id.is_empty()
-				&& let Some((_, transform)) = self.areas_by_id.get_mut(&id)
+				&& let Some((_, area_transform)) = self.areas_by_id.get_mut(&id)
 			{
-				*transform = Some(message.transform().clone());
+				*area_transform = Some(transform.clone());
 				changed = true;
 			}
 			if let Some(&index) = self.agent_indices.get(&id) {
 				let agent = &mut self.agents_storage[index].1;
-				let position = message.transform().get_position();
 				if let Some(previous) = agent.position {
-					agent.displacement += position - previous;
+					let step = position - previous;
+					if is_finite_vector(step) {
+						agent.displacement += step;
+					}
 				}
 				agent.position = Some(position);
 			}
 		}
-		// Root-motion strides speed up and slow down within each step, so velocities average this update's displacement
-		// into the last quarter of a second's instead of taking it alone.
-		if seconds > 0.0 {
-			let follow = 1.0 - (-seconds / VELOCITY_AVERAGE_SECONDS).exp();
-			#[cfg(feature = "headed")]
-			let drawing = &mut self.drawing;
-			for (id, agent) in &mut self.agents_storage {
-				let id = *id;
-				agent.velocity += (agent.displacement / seconds - agent.velocity) * follow;
-				#[cfg(not(feature = "headed"))]
-				let _ = id;
-				// An agent's radius is drawn where it stands, and again wherever it moves.
-				#[cfg(feature = "headed")]
-				if let (Some(drawing), Some(position)) = (drawing.as_mut(), agent.position)
-					&& (agent.displacement.length() > 0.0 || !drawing.radii.contains_key(&id))
-				{
-					let circle = DebugShape::Circle {
-						center: position + Vector::new(0.0, LINE_HEIGHT, 0.0),
-						radius: agent.agent.radius,
-						normal: UnitVector::y_axis(),
-					};
-					let mesh = DebugMesh::new(circle, RADIUS_COLOR);
-					drawing.show_for(|drawing| &mut drawing.radii, id, std::iter::once(mesh));
-				}
-				agent.displacement = Vector::new(0.0, 0.0, 0.0);
-			}
-		}
+		self.update_agent_velocities(seconds);
 		while let Some(message) = self.deletions.read() {
 			let id = message.handle().id();
 			self.driven.remove(&id);
@@ -474,6 +461,49 @@ impl Navigation {
 			})
 	}
 
+	/// Averages each agent's tick displacement into its smoothed velocity and clears per-tick displacement.
+	fn update_agent_velocities(&mut self, seconds: f32) {
+		if !seconds.is_finite() || seconds <= 0.0 {
+			for (_, agent) in &mut self.agents_storage {
+				agent.displacement = Vector::zero();
+			}
+			return;
+		}
+		// Root-motion strides speed up and slow down within each step, so velocities average this update's displacement
+		// into the last quarter of a second's instead of taking it alone.
+		let follow = 1.0 - (-seconds / VELOCITY_AVERAGE_SECONDS).exp();
+		#[cfg(feature = "headed")]
+		let drawing = &mut self.drawing;
+		for (id, agent) in &mut self.agents_storage {
+			let id = *id;
+			if !is_finite_vector(agent.velocity) {
+				agent.velocity = Vector::zero();
+			}
+			let next_velocity = agent.velocity + (agent.displacement / seconds - agent.velocity) * follow;
+			agent.velocity = if is_finite_vector(next_velocity) {
+				next_velocity
+			} else {
+				Vector::zero()
+			};
+			#[cfg(not(feature = "headed"))]
+			let _ = id;
+			// An agent's radius is drawn where it stands, and again wherever it moves.
+			#[cfg(feature = "headed")]
+			if let (Some(drawing), Some(position)) = (drawing.as_mut(), agent.position)
+				&& (agent.displacement.length() > 0.0 || !drawing.radii.contains_key(&id))
+			{
+				let circle = DebugShape::Circle {
+					center: position + Vector::new(0.0, LINE_HEIGHT, 0.0),
+					radius: agent.agent.radius,
+					normal: UnitVector::y_axis(),
+				};
+				let mesh = DebugMesh::new(circle, RADIUS_COLOR);
+				drawing.show_for(|drawing| &mut drawing.radii, id, std::iter::once(mesh));
+			}
+			agent.displacement = Vector::zero();
+		}
+	}
+
 	/// Builds a mesh from every placed area, in creation order.
 	fn build(&self) -> Result<NavigationMesh, NavigationMeshBuildError> {
 		let mut walkable = Vec::new();
@@ -489,6 +519,11 @@ impl Navigation {
 		}
 		NavigationMesh::from_areas(&walkable, &obstacles)
 	}
+}
+
+/// Returns whether every component of `vector` is finite.
+fn is_finite_vector(vector: Vector) -> bool {
+	vector.x().is_finite() && vector.y().is_finite() && vector.z().is_finite()
 }
 
 /// How long, in seconds, agent velocities average displacements over.
@@ -979,6 +1014,52 @@ mod tests {
 		let mut rig = NavRig::floor();
 		let unplaced: Handle = rig.world.create(NavigationAgent::new(0.35)).handle();
 		assert_eq!(rig.steer(unplaced, east() * 2.0).velocity, east() * 2.0);
+	}
+
+	#[test]
+	fn non_finite_transforms_and_overflowing_area_scales_do_not_corrupt_navigation() {
+		let mut rig = NavRig::empty();
+		rig.bus.begin_tick();
+		rig.place(NavigationArea::walkable(5.0, 5.0), Transform::identity());
+		// Infinite scale and finite scale that overflows `half_extents * scale` must be skipped cleanly.
+		rig.place(
+			NavigationArea::walkable(5.0, 5.0),
+			Transform::new(Point::origin(), Scale::new(f32::INFINITY, 1.0, 1.0), Orientation::identity()),
+		);
+		rig.place(
+			NavigationArea::obstacle(5.0, 5.0),
+			Transform::new(Point::origin(), Scale::new(1.0e38, 1.0, 1.0), Orientation::identity()),
+		);
+		let walker = rig.agent(0.0, 0.0);
+		let blocker = rig.agent(1.5, 0.0);
+		rig.update();
+
+		// Valid walkable floor still built despite the bad areas.
+		assert!(rig.navigation.mesh().locate_polygon(Point::origin()).is_some());
+
+		// Send NaN transform and zero/negative delta ticks; agent velocity must remain finite and steering functional.
+		rig.bus.begin_tick();
+		rig.set_transform(walker, Transform::from_position(Point::new(f32::NAN, 0.0, 0.0)));
+		rig.set_transform(blocker, Transform::from_position(Point::new(f32::INFINITY, 0.0, 0.0)));
+		rig.update();
+
+		rig.bus.begin_tick();
+		rig.navigation.update(MediaTime::ZERO).expect("zero dt");
+		rig.bus.begin_tick();
+		rig.navigation.update(MediaTime::from_seconds_f32(-1.0 / 60.0)).expect("negative dt");
+
+		rig.bus.begin_tick();
+		rig.move_to(walker, 0.1, 0.0);
+		rig.update();
+		let steered = rig.steer(walker, east() * WALK);
+		assert!(
+			steered.velocity.x().is_finite()
+				&& steered.velocity.y().is_finite()
+				&& steered.velocity.z().is_finite(),
+			"steered={:?}",
+			steered.velocity
+		);
+		assert!(steered.velocity.z().abs() > 0.0);
 	}
 }
 

@@ -12,9 +12,13 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
-use std::sync::{
-	Arc,
-	mpsc::{Receiver, SyncSender, sync_channel},
+use std::{
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+		mpsc::{Receiver, RecvError, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
+	},
+	time::Duration,
 };
 
 use resource_management::{
@@ -45,13 +49,46 @@ pub struct Spawned {
 	pub order: Vec<usize>,
 }
 
-/// How many levels transports can queue before [`DefaultInspector::request_level`] waits for the application.
+/// How many levels transports can queue before [`DefaultInspector::request_level`] rejects new requests with
+/// [`LevelSubmitError::QueueFull`].
 const LEVEL_QUEUE_CAPACITY: usize = 16;
+
+/// The `LevelSubmitError` enum reports why a level spawn request was not queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LevelSubmitError {
+	/// The level spawn queue already holds the maximum number of pending requests.
+	QueueFull,
+}
+
+/// The `LevelResponse` struct receives the result of one queued level spawn and signals abandonment when dropped.
+pub struct LevelResponse {
+	receiver: Receiver<Result<Handle, String>>,
+	abandoned: Arc<AtomicBool>,
+}
+
+impl LevelResponse {
+	/// Waits for the level spawn result up to `timeout`.
+	pub fn recv_timeout(&self, timeout: Duration) -> Result<Result<Handle, String>, RecvTimeoutError> {
+		self.receiver.recv_timeout(timeout)
+	}
+
+	/// Waits until the level spawn completes.
+	pub fn recv(&self) -> Result<Result<Handle, String>, RecvError> {
+		self.receiver.recv()
+	}
+}
+
+impl Drop for LevelResponse {
+	fn drop(&mut self) {
+		self.abandoned.store(true, Ordering::Release);
+	}
+}
 
 /// The `LevelRequest` struct is a level a transport asked to spawn, and where its result goes.
 struct LevelRequest {
 	source: String,
 	respond: SyncSender<Result<Handle, String>>,
+	abandoned: Arc<AtomicBool>,
 }
 
 /// The `LevelRequests` struct carries the levels transports on other threads ask to spawn to the application's thread,
@@ -100,24 +137,37 @@ impl DefaultInspector {
 	/// Use it from a transport's own thread, such as the HTTP inspector's: a spawn runs on the application's thread,
 	/// between ticks' systems, so nothing in the tick sees a level half spawned. The application spawns queued levels
 	/// at the start of its next tick through [`Self::spawn_requested_levels`], so wake its loop after queueing. When the
-	/// queue is full, this waits until the application takes a level from it.
-	pub fn request_level(&self, source: String) -> Receiver<Result<Handle, String>> {
-		let (respond, response) = sync_channel(1);
-		// The inspector keeps the receiver for its whole life, so sending only waits, never fails.
-		let _ = self.level_requests.requests.send(LevelRequest { source, respond });
-		response
+	/// queue is full, this returns [`LevelSubmitError::QueueFull`] immediately instead of blocking the transport thread.
+	pub fn request_level(&self, source: String) -> Result<LevelResponse, LevelSubmitError> {
+		let (respond, receiver) = sync_channel(1);
+		let abandoned = Arc::new(AtomicBool::new(false));
+		match self.level_requests.requests.try_send(LevelRequest {
+			source,
+			respond,
+			abandoned: Arc::clone(&abandoned),
+		}) {
+			Ok(()) => Ok(LevelResponse { receiver, abandoned }),
+			Err(TrySendError::Full(_)) => Err(LevelSubmitError::QueueFull),
+			Err(TrySendError::Disconnected(_)) => {
+				unreachable!("LevelRequests owns its request receiver for its entire lifetime")
+			}
+		}
 	}
 
 	/// Spawns every level transports queued with [`Self::request_level`], decoding on `alley`, and sends each its root
 	/// or error.
 	///
-	/// The application calls it once a tick, before its tick code, with its own alley.
+	/// Requests whose caller already dropped its [`LevelResponse`] (for example after an HTTP timeout) are skipped
+	/// before loading prefabs or spawning entities. The application calls it once a tick, before its tick code, with its
+	/// own alley.
 	pub fn spawn_requested_levels(&self, alley: &mut Alley) {
 		// Collected first, so the queue isn't locked while a level spawns.
 		let requests = self.level_requests.received.lock().try_iter().collect::<Vec<_>>();
 		for request in requests {
-			// A transport that stopped waiting dropped its receiver; the level is spawned all the same.
-			let _ = request.respond.send(self.spawn_level(&request.source, alley));
+			if request.abandoned.load(Ordering::Acquire) {
+				continue;
+			}
+			let _ = request.respond.try_send(self.spawn_level(&request.source, alley));
 		}
 	}
 
@@ -578,5 +628,34 @@ mod tests {
 		assert!(inspector.resources("Mesh").is_err());
 		assert!(inspector.source_assets("bemx").is_err());
 		assert!(inspector.write_source_asset("materials/floor.bemx", "{}").is_err());
+	}
+
+	#[test]
+	fn request_level_returns_queue_full_instead_of_blocking_and_skips_abandoned_requests() {
+		let (inspector, _world) = inspector();
+		inspector.set_spawner(Arc::new(Spawner::with_engine_kinds()));
+
+		let mut responses = Vec::new();
+		for _ in 0..LEVEL_QUEUE_CAPACITY {
+			responses.push(inspector.request_level(LEVEL.to_owned()).expect("queue fits capacity"));
+		}
+		assert!(matches!(
+			inspector.request_level(LEVEL.to_owned()),
+			Err(LevelSubmitError::QueueFull)
+		));
+
+		// Drop every response before the application ticks so all queued levels are abandoned.
+		drop(responses);
+		inspector.spawn_requested_levels(&mut Alley::with_parallelism(2));
+		assert!(
+			inspector.entities(None, None).is_empty(),
+			"abandoned level requests must be skipped without spawning"
+		);
+
+		// A fresh request whose caller stays connected spawns normally.
+		let live = inspector.request_level(LEVEL.to_owned()).expect("queue drained");
+		inspector.spawn_requested_levels(&mut Alley::with_parallelism(2));
+		assert!(live.recv().expect("response sent").is_ok());
+		assert!(!inspector.entities(None, None).is_empty());
 	}
 }

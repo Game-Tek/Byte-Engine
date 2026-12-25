@@ -55,13 +55,23 @@ impl Body {
 		Self { mass, ..self }
 	}
 
-	/// Returns this payload with replacement collision elasticity.
+	/// Returns this payload with replacement collision elasticity, clamped to `[0, 1]` (non-finite values become `0`).
 	pub fn with_elasticity(self, elasticity: f32) -> Self {
+		let elasticity = if elasticity.is_finite() {
+			elasticity.clamp(0.0, 1.0)
+		} else {
+			0.0
+		};
 		Self { elasticity, ..self }
 	}
 
-	/// Returns this payload with replacement collision friction.
+	/// Returns this payload with replacement collision friction, clamped to finite non-negative values (invalid values become `0`).
 	pub fn with_friction(self, friction: f32) -> Self {
+		let friction = if friction.is_finite() && friction > 0.0 {
+			friction
+		} else {
+			0.0
+		};
 		Self { friction, ..self }
 	}
 

@@ -132,11 +132,18 @@ pub fn build_hull_set(hulls: impl IntoIterator<Item = ConvexHull>) -> Option<Hul
 	let hulls: Vec<ConvexHull> = hulls.into_iter().collect();
 	let mut bounds = hulls.first()?.bounds();
 	let volume: f64 = hulls.iter().map(|hull| f64::from(hull.volume())).sum();
+	if !volume.is_finite() || volume <= 0.0 {
+		return None;
+	}
 
 	let mut center = [0.0f64; 3];
 	for hull in &hulls {
+		let hull_volume = f64::from(hull.volume());
+		if !hull_volume.is_finite() || hull_volume <= 0.0 {
+			return None;
+		}
 		bounds = bounds.union(&hull.bounds());
-		let share = f64::from(hull.volume()) / volume;
+		let share = hull_volume / volume;
 		let middle = hull.center_of_mass().to_array();
 		for axis in 0..3 {
 			center[axis] += share * f64::from(middle[axis]);
@@ -160,11 +167,16 @@ pub fn build_hull_set(hulls: impl IntoIterator<Item = ConvexHull>) -> Option<Hul
 	}
 
 	let [x, y, z] = center.map(|part| part as f32);
+	let center_of_mass = Point::new(x, y, z);
+	let inertia_tensor = tensor.map(|row| row.map(|entry| entry as f32));
+	if !math::is_finite(center_of_mass) || !inertia_tensor.iter().flatten().all(|entry| entry.is_finite()) {
+		return None;
+	}
 	Some(HullSet {
 		pieces: hulls.into_iter().map(Shapes::convex_hull).collect(),
 		bounds,
-		center_of_mass: Point::new(x, y, z),
-		inertia_tensor: tensor.map(|row| row.map(|entry| entry as f32)),
+		center_of_mass,
+		inertia_tensor,
 	})
 }
 
@@ -218,7 +230,11 @@ impl Corners {
 }
 
 /// Computes uniform-density center of mass, unit-mass inertia tensor, and volume in one tetrahedralized pass over `triangles`.
-fn mass_distribution(vertices: &[Point<LocalSpace>], triangles: &[[u32; 3]]) -> (Point<LocalSpace>, [[f32; 3]; 3], f32) {
+/// Returns `None` when the volume underflows/overflows `f32` or the resulting mass properties are not finite.
+fn mass_distribution(
+	vertices: &[Point<LocalSpace>],
+	triangles: &[[u32; 3]],
+) -> Option<(Point<LocalSpace>, [[f32; 3]; 3], f32)> {
 	// Anchor tetrahedra at `vertices[0]` for numerical accuracy far from origin and strictly non-negative volumes.
 	let reference = vertices[0].to_array().map(f64::from);
 	let mut volume = 0.0;
@@ -246,6 +262,14 @@ fn mass_distribution(vertices: &[Point<LocalSpace>], triangles: &[[u32; 3]]) -> 
 		}
 	}
 
+	if !volume.is_finite() || volume <= 0.0 {
+		return None;
+	}
+	let volume_f32 = volume as f32;
+	if !volume_f32.is_finite() || volume_f32 <= 0.0 {
+		return None;
+	}
+
 	// Shift second moments from reference vertex to center of mass via parallel-axis theorem.
 	let offset = first.map(|sum| sum / volume);
 	let spread = |row: usize, column: usize| {
@@ -261,7 +285,11 @@ fn mass_distribution(vertices: &[Point<LocalSpace>], triangles: &[[u32; 3]]) -> 
 		})
 	});
 	let [x, y, z] = [0, 1, 2].map(|axis| (reference[axis] + offset[axis]) as f32);
-	(Point::new(x, y, z), tensor, volume as f32)
+	let center_of_mass = Point::new(x, y, z);
+	if !math::is_finite(center_of_mass) || !tensor.iter().flatten().all(|entry| entry.is_finite()) {
+		return None;
+	}
+	Some((center_of_mass, tensor, volume_f32))
 }
 
 /// Builds the smallest convex hull enclosing `points`, or `None` if degenerate/non-finite (O(n * h); filters coplanar rounding noise).
@@ -276,7 +304,7 @@ pub fn build_convex_hull(points: &[Point<LocalSpace>]) -> Option<ConvexHull> {
 			max[axis] = max[axis].max(vertex[axis]);
 		}
 	}
-	let (center_of_mass, inertia_tensor, volume) = mass_distribution(&vertices, &triangles);
+	let (center_of_mass, inertia_tensor, volume) = mass_distribution(&vertices, &triangles)?;
 	// A hull that has no core collides as it is.
 	let (core, margin) = core(&vertices, &triangles, center_of_mass).unwrap_or_else(|| (vertices.clone(), 0.0));
 	Some(ConvexHull {
@@ -338,6 +366,9 @@ fn core(
 		let [a, b, c] = triangle.map(|vertex| from_center(vertices[vertex as usize]));
 		let outward = cross(subtract(b, a), subtract(c, a));
 		let length = dot(outward, outward).sqrt();
+		if !length.is_finite() || length <= 0.0 {
+			return None;
+		}
 		let outward = outward.map(|part| part / length);
 		let distance = dot(outward, a);
 		size = size.max(dot(a, a).sqrt());
@@ -669,5 +700,35 @@ mod tests {
 			}
 		}
 		assert!(build_hull_set([]).is_none());
+	}
+
+	#[test]
+	fn extreme_scale_hulls_do_not_underflow_or_overflow_into_non_finite_mass_properties() {
+		let scaled_cube = |half: f64| -> Vec<Point<LocalSpace>> {
+			local(&lattice(2, false).into_iter().map(|c| c.map(|v| v * half)).collect::<Vec<_>>())
+		};
+		// Volume underflows `f32` (`~8e-48`) or overflows `f32` (`~8e42`), so neither may yield a hull with 0/Inf volume.
+		assert!(build_convex_hull(&scaled_cube(1e-16)).is_none());
+		assert!(build_convex_hull(&scaled_cube(1e14)).is_none());
+		// A tiny subnormal-volume hull (if accepted) must still produce finite mass properties in a hull set.
+		if let Some(tiny) = build_convex_hull(&scaled_cube(1e-15)) {
+			let set = build_hull_set([tiny]).expect("positive subnormal hull volume should combine cleanly");
+			assert!(math::is_finite(set.center_of_mass()));
+			assert!(set.inertia_tensor().iter().flatten().all(|entry| entry.is_finite()));
+		}
+
+		// Two valid regular tetrahedra (inscribed in [-4.5e12, 4.5e12]^3, volume ≈ 2.43e38 < f32::MAX) whose
+		// parallel-axis separation (1.9e19)^2 = 3.61e38 overflows `f32` inertia are rejected by `build_hull_set`.
+		let tet_at = |x: f32| {
+			let h = 4.5e12_f32;
+			build_convex_hull(&[
+				Point::new(x - h, -h, -h),
+				Point::new(x + h, h, -h),
+				Point::new(x + h, -h, h),
+				Point::new(x - h, h, h),
+			])
+			.expect("a regular tetrahedron with volume < f32::MAX should build")
+		};
+		assert!(build_hull_set([tet_at(-1.9e19), tet_at(1.9e19)]).is_none());
 	}
 }

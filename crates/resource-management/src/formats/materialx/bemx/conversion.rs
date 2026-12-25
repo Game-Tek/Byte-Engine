@@ -15,6 +15,17 @@ use crate::formats::materialx::{Dag, DataType, DeclarationId, GraphId, Input, No
 /// connection across scopes, because a chain of those cannot be longer than the nesting itself.
 const INLINING_LIMIT: usize = 64;
 
+/// Maximum total instantiated node-graph frames across one conversion, preventing exponential ("billion laughs")
+/// nodegraph expansion.
+const MAX_FRAMES: usize = 4_096;
+
+/// Maximum total BEMX nodes emitted by one MaterialX conversion.
+const MAX_NODES: usize = 65_536;
+
+/// Maximum recursive node evaluation depth during MaterialX-to-BEMX conversion, preventing call-stack overflow on
+/// deep node chains (sized to stay safely within debug thread stacks).
+const MAX_NODE_DEPTH: usize = 64;
+
 /// The `Argument` struct holds one interface input of an instantiated node scope.
 ///
 /// The binding is kept as written rather than converted on the spot, because a node definition
@@ -82,6 +93,8 @@ pub(super) struct Converter<'a, 'd> {
 	constants: HashMap<(usize, [u32; 4]), bemx::NodeId>,
 	/// The geometric nodes added so far, indexed by [`Geometry`].
 	geometry: [Option<bemx::NodeId>; 7],
+	/// Current recursion depth inside [`Self::node_output`].
+	node_depth: usize,
 }
 
 impl<'a, 'd> Converter<'a, 'd> {
@@ -105,6 +118,7 @@ impl<'a, 'd> Converter<'a, 'd> {
 			values: HashMap::default(),
 			constants: HashMap::default(),
 			geometry: [None; 7],
+			node_depth: 0,
 		}
 	}
 
@@ -115,6 +129,12 @@ impl<'a, 'd> Converter<'a, 'd> {
 
 	/// Adds one BEMX node, naming the MaterialX node `hint` when it does not type-check.
 	pub fn add(&mut self, hint: &str, node: bemx::Node) -> Result<bemx::NodeId, ConvertError> {
+		if self.builder.len() >= MAX_NODES {
+			return Err(ConvertError::Graph {
+				node: hint.to_string(),
+				error: bemx::GraphError::TooManyNodes,
+			});
+		}
 		self.builder.add(node).map_err(|error| ConvertError::Graph {
 			node: hint.to_string(),
 			error,
@@ -230,8 +250,22 @@ impl<'a, 'd> Converter<'a, 'd> {
 		if let Some(value) = self.values.get(&(frame, node, output)) {
 			return Ok(*value);
 		}
+		if self.node_depth >= MAX_NODE_DEPTH {
+			return Err(ConvertError::InliningLimitExceeded {
+				node: self.dag.node(node).name.to_string(),
+			});
+		}
+		if self.builder.len() >= MAX_NODES {
+			return Err(ConvertError::Graph {
+				node: self.dag.node(node).name.to_string(),
+				error: bemx::GraphError::TooManyNodes,
+			});
+		}
 
-		let value = nodes::convert(self, frame, node, output)?;
+		self.node_depth += 1;
+		let result = nodes::convert(self, frame, node, output);
+		self.node_depth -= 1;
+		let value = result?;
 
 		self.values.insert((frame, node, output), value);
 
@@ -254,13 +288,22 @@ impl<'a, 'd> Converter<'a, 'd> {
 	/// A node written inside a node graph reads that graph's interface, so it can only be converted from
 	/// a frame that graph has been instantiated into.
 	pub fn enter(&mut self, graph: GraphId) -> Result<usize, ConvertError> {
-		if graph == GraphId::ROOT {
-			return Ok(Self::ROOT_FRAME);
+		let mut chain = Vec::new();
+		let mut current = graph;
+		while current != GraphId::ROOT {
+			if chain.len() >= INLINING_LIMIT {
+				return Err(ConvertError::InliningLimitExceeded {
+					node: self.dag.graph(current).name.to_string(),
+				});
+			}
+			chain.push(current);
+			current = self.dag.graph(current).parent.unwrap_or(GraphId::ROOT);
 		}
-
-		let outer = self.enter(self.dag.graph(graph).parent.unwrap_or(GraphId::ROOT))?;
-
-		self.scope(outer, graph)
+		let mut frame = Self::ROOT_FRAME;
+		for graph in chain.into_iter().rev() {
+			frame = self.scope(frame, graph)?;
+		}
+		Ok(frame)
 	}
 
 	/// Returns the frame a node scope read from `frame` is instantiated into, opening one on first read.
@@ -312,7 +355,7 @@ impl<'a, 'd> Converter<'a, 'd> {
 
 	/// Opens a frame for one instantiation of a node scope.
 	fn open(&mut self, frame: usize, graph: GraphId, arguments: Vec<Argument<'a>>, hint: &str) -> Result<usize, ConvertError> {
-		if self.depth(frame) >= INLINING_LIMIT {
+		if self.depth(frame) >= INLINING_LIMIT || self.frames.len() >= MAX_FRAMES {
 			return Err(ConvertError::InliningLimitExceeded { node: hint.to_string() });
 		}
 

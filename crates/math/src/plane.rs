@@ -52,7 +52,11 @@ impl<Space> Plane<Space> {
 
 	/// Returns whether any part of `sphere` is in this plane's positive half-space.
 	pub fn is_sphere_in_half_space(&self, sphere: &Sphere<Space>) -> bool {
-		self.signed_distance_to_point(sphere.center()) >= -sphere.radius()
+		self.distance.is_finite()
+			&& sphere.radius().is_finite()
+			&& sphere.radius() >= 0.0
+			&& crate::is_finite(sphere.center())
+			&& self.signed_distance_to_point(sphere.center()) >= -sphere.radius()
 	}
 }
 

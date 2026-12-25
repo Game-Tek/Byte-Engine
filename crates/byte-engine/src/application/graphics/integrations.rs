@@ -7,7 +7,7 @@
 #[cfg(feature = "dmx")]
 use std::{
 	net::{Ipv4Addr, UdpSocket},
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 #[cfg(feature = "dmx")]
@@ -39,25 +39,55 @@ impl GraphicsApplication {
 			.threads
 			.push(Thread::new(self.application.events().listener(), move |mut events| {
 				const ARTNET_PORT: u16 = 6454;
+				const POLL_INTERVAL: Duration = Duration::from_millis(500);
+				const LOOP_SLEEP: Duration = Duration::from_millis(50);
 
-				let socket = UdpSocket::bind((bind_address, ARTNET_PORT)).unwrap();
+				let socket = match UdpSocket::bind((bind_address, ARTNET_PORT)) {
+					Ok(socket) => socket,
+					Err(error) => {
+						log::error!(
+							"Art-Net worker could not bind {bind_address}:{ARTNET_PORT} and stopped. The most likely cause is that port {ARTNET_PORT} is already in use or the address is unavailable: {error}. Set `artnet.bind-address` to an available local IPv4 address or close the conflicting Art-Net application."
+						);
+						return;
+					}
+				};
 				let target = (poll_target, ARTNET_PORT);
-				socket.set_broadcast(true).unwrap();
+				if let Err(error) = socket.set_broadcast(true) {
+					log::error!(
+						"Art-Net worker could not enable UDP broadcast on {bind_address}:{ARTNET_PORT} and stopped. The most likely cause is an OS socket permission or interface restriction: {error}. Check network interface permissions or configure a unicast `artnet.poll-target`."
+					);
+					return;
+				}
+				let poll = match ArtCommand::Poll(Poll {
+					talk_to_me: ArtTalkToMe::EMIT_CHANGES,
+					diagnostics_priority: 0,
+					..Poll::default()
+				})
+				.write_to_buffer()
+				{
+					Ok(bytes) => bytes,
+					Err(error) => {
+						log::error!(
+							"Art-Net worker could not serialize its discovery poll packet and stopped. The most likely cause is an internal Art-Net protocol encoding error: {error}. Disable DMX output if the issue persists."
+						);
+						return;
+					}
+				};
 
+				let mut last_poll: Option<Instant> = None;
 				loop {
 					if matches!(events.read(), Some(Events::Close)) {
 						return;
 					}
 
-					let poll = ArtCommand::Poll(Poll {
-						talk_to_me: ArtTalkToMe::EMIT_CHANGES,
-						diagnostics_priority: 0,
-						..Poll::default()
-					})
-					.write_to_buffer()
-					.unwrap();
-					socket.send_to(&poll, target).unwrap();
-					socket.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+					if last_poll.is_none_or(|instant| instant.elapsed() >= POLL_INTERVAL) {
+						if let Err(error) = socket.send_to(&poll, target) {
+							log::warn!(
+								"Failed to send an Art-Net discovery poll packet to {poll_target}:{ARTNET_PORT}. The most likely cause is that the target address or broadcast route is unreachable from this host: {error}. Set `artnet.poll-target` to a reachable IPv4 address."
+							);
+						}
+						last_poll = Some(Instant::now());
+					}
 
 					while let Some(color) = receiver.read() {
 						let to_u8 = |value: f32| (value * 255.0).clamp(0.0, 255.0) as u8;
@@ -71,7 +101,7 @@ impl GraphicsApplication {
 							Ok(bytes) => bytes,
 							Err(error) => {
 								log::warn!(
-									"Failed to serialize an Art-Net output packet. The most likely cause is that the DMX payload or universe is invalid: {error}"
+									"Failed to serialize an Art-Net output packet. The most likely cause is that the DMX payload or universe is invalid: {error}. Verify the configured Art-Net universe and channel values."
 								);
 								continue;
 							}
@@ -79,10 +109,12 @@ impl GraphicsApplication {
 
 						if let Err(error) = socket.send_to(&bytes, target) {
 							log::warn!(
-								"Failed to send an Art-Net output packet. The most likely cause is that the node address is unreachable from this host: {error}"
+								"Failed to send an Art-Net output packet. The most likely cause is that the node address is unreachable from this host: {error}. Set `artnet.poll-target` to a reachable IPv4 address."
 							);
 						}
 					}
+
+					std::thread::sleep(LOOP_SLEEP);
 				}
 			}));
 	}

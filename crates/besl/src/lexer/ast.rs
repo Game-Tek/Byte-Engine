@@ -407,40 +407,45 @@ impl<'b> Program<'b> {
 
 	/// Returns `function` and all transitively called functions in first-call order (skipping intrinsic/macro bodies).
 	pub(crate) fn reachable_functions(&self, function: NodeId) -> Vec<NodeId> {
-		/// Adds `function` and walks its body once, so recursion and repeated calls add nothing new.
-		fn visit_function(program: &Program, function: NodeId, seen: &mut NodeSet, functions: &mut Vec<NodeId>) {
-			if !seen.insert(function) {
-				return;
-			}
+		let mut seen = NodeSet::for_program(self);
+		let mut functions = Vec::new();
+		let mut stack = Vec::new();
+		if seen.insert(function) {
 			functions.push(function);
-			visit_calls(program, function, seen, functions);
+			stack.push(function);
 		}
 
-		fn visit_calls(program: &Program, node: NodeId, seen: &mut NodeSet, functions: &mut Vec<NodeId>) {
-			let children = match program[node].node() {
+		// Iterative traversal keeps deep expression or constant chains from overflowing the call stack.
+		while let Some(node) = stack.pop() {
+			match self[node].node() {
 				Nodes::Expression(Expressions::FunctionCall { function, parameters }) => {
-					if matches!(program[function].node(), Nodes::Function(_)) {
-						visit_function(program, *function, seen, functions);
+					// Push parameters in reverse so the callee and earlier arguments run in source order.
+					stack.extend(parameters.iter().rev().copied());
+					if matches!(self[function].node(), Nodes::Function(_)) && seen.insert(*function) {
+						functions.push(*function);
+						stack.push(*function);
 					}
-					parameters.as_slice()
 				}
 				// Intrinsic bodies and macro bodies are expanded by each backend, so calls inside them are not followed.
-				Nodes::Expression(Expressions::IntrinsicCall(call)) => call.arguments.as_slice(),
-				Nodes::Expression(Expressions::Macro { .. }) => &[],
-				other => {
-					for child in other.children() {
-						visit_calls(program, *child, seen, functions);
-					}
-					&[]
+				Nodes::Expression(Expressions::IntrinsicCall(call)) => {
+					stack.extend(call.arguments.iter().rev().copied());
 				}
-			};
-			for child in children {
-				visit_calls(program, *child, seen, functions);
+				Nodes::Expression(Expressions::Macro { .. }) => {}
+				Nodes::Expression(Expressions::Member { source, .. }) => {
+					if let Nodes::Const { value, .. } = self[source].node()
+						&& seen.insert(*source)
+					{
+						stack.push(*value);
+					}
+				}
+				other => {
+					let start = stack.len();
+					stack.extend(other.children().copied());
+					stack[start..].reverse();
+				}
 			}
 		}
 
-		let mut functions = Vec::new();
-		visit_function(self, function, &mut NodeSet::for_program(self), &mut functions);
 		functions
 	}
 

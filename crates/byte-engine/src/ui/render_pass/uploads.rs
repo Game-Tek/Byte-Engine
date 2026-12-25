@@ -76,6 +76,9 @@ impl UiUploadWriter<'_> {
 		source: &[u8],
 		source_bytes_per_row: usize,
 	) {
+		if region.size[0] == 0 || region.size[1] == 0 {
+			return;
+		}
 		let layout = region_layout(format, region);
 		layout.write_rows(&mut self.bytes[self.offset..], source, source_bytes_per_row);
 		self.copies

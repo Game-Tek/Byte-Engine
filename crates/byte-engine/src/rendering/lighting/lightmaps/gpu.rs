@@ -1028,18 +1028,20 @@ fn grow(
 
 /// Writes `values` to the front of a host-written buffer that holds at least as many.
 fn write<T: bytemuck::Pod>(render: &mut ghi::implementation::Context, buffer: ghi::BufferHandle<[T]>, values: &[T]) {
-	// SAFETY: the bake waits for the GPU after every frame, so no command reads or writes the buffer while mapped.
+	// SAFETY: the bake waits for the GPU after every frame, so no command reads or writes the buffer while mapped,
+	// and the returned slice does not outlive the buffer.
 	#[allow(unsafe_code)]
-	let bytes = unsafe { render.map_unsynchronized(buffer) }.into_bytes();
+	let bytes = unsafe { render.map_unsynchronized(buffer).into_bytes() };
 	let bytes = &mut bytes[..std::mem::size_of_val(values)];
 	bytes.copy_from_slice(bytemuck::cast_slice(values));
 }
 
 /// Clears the first `count` elements of `buffer` to zero bytes in place.
 fn zero<T: bytemuck::Pod>(render: &mut ghi::implementation::Context, buffer: ghi::BufferHandle<[T]>, count: usize) {
-	// SAFETY: as in `write`, no submitted command uses the buffer while it's mapped.
+	// SAFETY: as in `write`, no submitted command uses the buffer while it's mapped, and the returned slice does
+	// not outlive the buffer.
 	#[allow(unsafe_code)]
-	let bytes = unsafe { render.map_unsynchronized(buffer) }.into_bytes();
+	let bytes = unsafe { render.map_unsynchronized(buffer).into_bytes() };
 	bytes[..count * std::mem::size_of::<T>()].fill(0);
 }
 
@@ -1279,9 +1281,10 @@ impl Bake {
 			};
 			self.run_frame(render, parameters, FrameWork::Dilate { pipeline, extent });
 		}
-		// SAFETY: `run_frame` waited for the GPU after the last dilation, so no submitted command uses the buffer.
+		// SAFETY: `run_frame` waited for the GPU after the last dilation, so no submitted command uses the buffer,
+		// and the returned slice does not outlive the buffer.
 		#[allow(unsafe_code)]
-		let light = unsafe { render.map_unsynchronized(self.page.light) }.into_bytes();
+		let light = unsafe { render.map_unsynchronized(self.page.light).into_bytes() };
 		let light: &[[f32; 4]] = bytemuck::cast_slice(light);
 		// Stored as half floats. A texel without light stores no view of the environment either.
 		let mut encoded = Vec::with_capacity((extent * extent) as usize * 8);

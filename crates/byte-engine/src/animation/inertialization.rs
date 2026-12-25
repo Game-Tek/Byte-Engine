@@ -51,17 +51,14 @@ impl PoseInertializer {
 	) {
 		self.debug_assert_pose_lengths(&[source_previous, source, destination_previous, destination]);
 		let delta = sample_delta.as_seconds_f32();
-		debug_assert!(
-			delta > 0.0 && duration >= MediaTime::ZERO,
-			"Inertialization timing is invalid. The most likely cause is a zero source frame interval or a negative transition duration."
-		);
-
+		let duration_seconds = duration.as_seconds_f32();
 		self.elapsed_seconds = 0.0;
-		self.duration_seconds = duration.as_seconds_f32();
-		if !self.is_active() {
+		if !delta.is_finite() || delta <= 0.0 || !duration_seconds.is_finite() || duration_seconds <= 0.0 {
+			self.duration_seconds = 0.0;
 			self.nodes.fill(InertializedTransform::default());
 			return;
 		}
+		self.duration_seconds = duration_seconds;
 
 		for ((((source_previous, source), destination_previous), destination), state) in source_previous
 			.iter()
@@ -88,12 +85,11 @@ impl PoseInertializer {
 	/// and marks the transition inactive. `delta` is not negative.
 	pub fn apply(&mut self, destination: &[LocalTransform], delta: MediaTime, output: &mut [LocalTransform]) {
 		self.debug_assert_pose_lengths(&[destination, output]);
-		debug_assert!(
-			delta >= MediaTime::ZERO,
-			"Inertialization frame interval is negative. The most likely cause is a clock that ran backward."
-		);
+		let step = delta.as_seconds_f32();
 		// An inactive transition has `elapsed == duration`, which this update leaves unchanged.
-		self.elapsed_seconds = (self.elapsed_seconds + delta.as_seconds_f32()).min(self.duration_seconds);
+		if step.is_finite() && step > 0.0 {
+			self.elapsed_seconds = (self.elapsed_seconds + step).min(self.duration_seconds);
+		}
 		if !self.is_active() {
 			output.copy_from_slice(destination);
 			return;
@@ -107,7 +103,7 @@ impl PoseInertializer {
 			*output = LocalTransform {
 				translation: destination.translation + translation_offset,
 				rotation: Orientation::try_from_rotation_vector(rotation_offset)
-					.expect("settling rotation offsets stay finite")
+					.unwrap_or_else(|_| Orientation::identity())
 					.compose(destination.rotation),
 				scale: destination.scale + scale_offset,
 			};
@@ -335,5 +331,43 @@ mod tests {
 		inertializer.apply(&destination, MediaTime::ZERO, &mut output);
 
 		assert_eq!(output, destination);
+	}
+
+	#[test]
+	fn non_positive_deltas_and_non_finite_offsets_recover_cleanly() {
+		let source = [transform(1.0, 0.2)];
+		let destination = [transform(2.0, 0.0)];
+		let mut output = [LocalTransform::identity()];
+		let mut inertializer = PoseInertializer::new(1);
+
+		// Zero or negative sample delta / negative duration resets inactive cleanly.
+		inertializer.begin(
+			&source,
+			&source,
+			&destination,
+			&destination,
+			MediaTime::ZERO,
+			MediaTime::from_millis(200),
+		);
+		assert!(!inertializer.is_active());
+		inertializer.apply(&destination, MediaTime::from_millis(-16), &mut output);
+		assert_eq!(output, destination);
+
+		// Active transition with negative apply delta does not panic and falls back cleanly on NaN rotation offset.
+		let nan_source = [LocalTransform {
+			translation: math::Vector::new(f32::NAN, 0.0, 0.0),
+			rotation: math::Orientation::identity(),
+			scale: math::Scale::identity(),
+		}];
+		inertializer.begin(
+			&nan_source,
+			&source,
+			&destination,
+			&destination,
+			MediaTime::from_millis(16),
+			MediaTime::from_millis(200),
+		);
+		inertializer.apply(&destination, MediaTime::from_millis(-16), &mut output);
+		assert!(output[0].rotation.to_array().iter().all(|c| c.is_finite()));
 	}
 }

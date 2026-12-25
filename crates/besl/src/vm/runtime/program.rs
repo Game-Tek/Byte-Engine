@@ -205,12 +205,12 @@ impl ExecutionFrame {
 		self.instruction_index = 0;
 		self.call_stack.clear();
 		if self.large_values.len() > self.registers.len().max(16) * 2 {
-			self.registers.fill(SlotValue::Uninit);
 			self.large_values.clear();
 		}
 		if self.registers.len() < function.register_count {
 			self.registers.resize(function.register_count, SlotValue::Uninit);
 		}
+		self.registers[..function.register_count].fill(SlotValue::Uninit);
 	}
 
 	/// Prepares retained register storage for `function` with one host-supplied argument value (used by ray-tracing `invoke`).

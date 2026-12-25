@@ -44,7 +44,11 @@ fn gamepad_analog_settings_keep_each_dead_zone_in_order_and_the_curve_above_zero
 	);
 	assert!(set(narrow, "trigger-dead-zone.outer", 1.5).is_err(), "an outer bound above 1");
 	assert_eq!(set(narrow, "response-curve", 2.0), Ok(((0.1, 0.5), (0.0, 1.0), 2.0)));
+	assert_eq!(set(narrow, "response-curve", 10.0), Ok(((0.1, 0.5), (0.0, 1.0), 10.0)));
 	assert!(set(narrow, "response-curve", 0.0).is_err(), "an exponent of 0");
+	assert!(set(narrow, "response-curve", 10.1).is_err(), "an exponent above 10");
+	assert!(set(narrow, "response-curve", 1e38).is_err(), "an extreme exponent");
+	assert!(set(narrow, "response-curve", f64::INFINITY).is_err(), "infinite exponent");
 }
 
 #[test]
@@ -180,4 +184,82 @@ fn startup_parameters_queue_only_configuration_under_the_prefix() {
 	assert_eq!(update.value(), &crate::configuration::ConfigurationValue::from("bypassed"));
 	assert!(port.read().is_none());
 	assert_eq!(configuration.events().len(), 1);
+}
+
+#[test]
+fn paired_gamepad_settings_apply_regardless_of_key_order_in_a_batch() {
+	use crate::configuration::{ConfigurationUpdateState, ConfigurationValue};
+
+	// Alphabetical order: `actuation.press` before `actuation.release` when lowering both below old release (0.45).
+	let configuration = Configuration::new();
+	let port = configuration.register(GAMEPAD_CONFIGURATION);
+	let press = configuration.update("input.gamepad.actuation.press", ConfigurationValue::Float(0.3));
+	let release = configuration.update("input.gamepad.actuation.release", ConfigurationValue::Float(0.2));
+	let mut analog = GamepadAnalog::DEFAULT;
+	drain_gamepad_analog(&mut analog, &port);
+	assert_eq!(analog.actuation.bounds(), (0.3, 0.2));
+	assert!(matches!(configuration.event(press).unwrap().state(), ConfigurationUpdateState::Set { .. }));
+	assert!(matches!(configuration.event(release).unwrap().state(), ConfigurationUpdateState::Set { .. }));
+
+	// Reverse order when raising both above old press (0.3): `release` before `press`.
+	let release2 = configuration.update("input.gamepad.actuation.release", ConfigurationValue::Float(0.7));
+	let press2 = configuration.update("input.gamepad.actuation.press", ConfigurationValue::Float(0.8));
+	drain_gamepad_analog(&mut analog, &port);
+	assert_eq!(analog.actuation.bounds(), (0.8, 0.7));
+	assert!(matches!(configuration.event(release2).unwrap().state(), ConfigurationUpdateState::Set { .. }));
+	assert!(matches!(configuration.event(press2).unwrap().state(), ConfigurationUpdateState::Set { .. }));
+
+	// Disjoint dead-zone shift: `inner` before `outer` and `outer` before `inner`.
+	analog.stick_dead_zone = input::DeadZone::new(0.15, 0.4).unwrap();
+	let inner = configuration.update("input.gamepad.stick-dead-zone.inner", ConfigurationValue::Float(0.6));
+	let outer = configuration.update("input.gamepad.stick-dead-zone.outer", ConfigurationValue::Float(0.8));
+	drain_gamepad_analog(&mut analog, &port);
+	assert_eq!(analog.stick_dead_zone.bounds(), (0.6, 0.8));
+	assert!(matches!(configuration.event(inner).unwrap().state(), ConfigurationUpdateState::Set { .. }));
+	assert!(matches!(configuration.event(outer).unwrap().state(), ConfigurationUpdateState::Set { .. }));
+
+	let outer2 = configuration.update("input.gamepad.stick-dead-zone.outer", ConfigurationValue::Float(0.3));
+	let inner2 = configuration.update("input.gamepad.stick-dead-zone.inner", ConfigurationValue::Float(0.1));
+	drain_gamepad_analog(&mut analog, &port);
+	assert_eq!(analog.stick_dead_zone.bounds(), (0.1, 0.3));
+	assert!(matches!(configuration.event(outer2).unwrap().state(), ConfigurationUpdateState::Set { .. }));
+	assert!(matches!(configuration.event(inner2).unwrap().state(), ConfigurationUpdateState::Set { .. }));
+
+	// A genuinely invalid pair still rejects the out-of-order bound.
+	let bad_press = configuration.update("input.gamepad.actuation.press", ConfigurationValue::Float(0.2));
+	let ok_release = configuration.update("input.gamepad.actuation.release", ConfigurationValue::Float(0.3));
+	drain_gamepad_analog(&mut analog, &port);
+	assert_eq!(analog.actuation.bounds(), (0.8, 0.3));
+	assert!(matches!(configuration.event(bad_press).unwrap().state(), ConfigurationUpdateState::NotSet { .. }));
+	assert!(matches!(configuration.event(ok_release).unwrap().state(), ConfigurationUpdateState::Set { .. }));
+}
+
+#[test]
+fn rate_parameters_and_step_guards_reject_extreme_or_non_positive_values() {
+	assert_eq!(parse_rate_hz(None), None);
+	assert_eq!(parse_rate_hz(Some(&Parameter::new("max-frame-rate", "60"))), Some(60.0));
+	assert_eq!(parse_rate_hz(Some(&Parameter::new("simulation-rate", "0.1"))), Some(0.1));
+	assert_eq!(parse_rate_hz(Some(&Parameter::new("simulation-rate", "10000"))), Some(10_000.0));
+
+	for invalid in ["", "0", "-60", "NaN", "inf", "-inf", "1e-308", "1e308", "0.05", "10000.1", "fast"] {
+		assert_eq!(
+			parse_rate_hz(Some(&Parameter::new("simulation-rate", invalid))),
+			None,
+			"rate {invalid:?} must be rejected"
+		);
+		let stopped = std::panic::catch_unwind(|| unattended_period(Some(&Parameter::new("unattended", invalid))));
+		assert!(stopped.is_err(), "unattended {invalid:?} must be rejected");
+	}
+
+	// Non-positive simulation steps return cleanly without dividing by zero.
+	assert_eq!(simulation_steps(MediaTime::from_millis(16), MediaTime::ZERO, 8), (0, MediaTime::ZERO));
+	assert_eq!(
+		simulation_steps(MediaTime::from_millis(16), MediaTime::from_ticks(-10), 8),
+		(0, MediaTime::ZERO)
+	);
+
+	// Huge rate differences do not overflow `rates_are_tied`.
+	assert!(!rates_are_tied(MediaTime::from_ticks(1), MediaTime::MAX));
+	assert!(!rates_are_tied(MediaTime::MAX, MediaTime::from_ticks(1)));
+	assert!(!rates_are_tied(MediaTime::ZERO, MediaTime::from_millis(16)));
 }

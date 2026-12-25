@@ -1,4 +1,38 @@
+use super::super::data::buffer::MAX_BUFFER_BYTE_SIZE;
 use super::super::*;
+
+/// The deepest struct nesting the VM lays out, stopping deep chains from overflowing the stack.
+const MAX_STRUCT_DEPTH: usize = 64;
+/// The most flattened member-layout nodes one struct or buffer type can expand into, stopping exponential struct DAGs.
+const MAX_STRUCT_LAYOUT_NODES: usize = 8192;
+/// The most elements one descriptor array can declare in the VM.
+const MAX_DESCRIPTOR_ARRAY_COUNT: u32 = 4096;
+/// The most elements one workgroup, task-payload, or stage-output array can declare in the VM.
+pub(in super::super) const MAX_SHARED_ELEMENTS: usize = 65_536;
+
+/// Tracks remaining flattened member-layout nodes while compiling one struct or buffer layout.
+struct LayoutBudget {
+	remaining_nodes: usize,
+}
+
+impl LayoutBudget {
+	const fn new() -> Self {
+		Self {
+			remaining_nodes: MAX_STRUCT_LAYOUT_NODES,
+		}
+	}
+
+	fn consume(&mut self, count: usize) -> Result<(), VmError> {
+		self.remaining_nodes = self.remaining_nodes.checked_sub(count).ok_or_else(|| {
+			VmError::UnsupportedBufferLayout {
+				message: format!(
+					"Struct layout exceeds the VM limit of {MAX_STRUCT_LAYOUT_NODES} flattened fields. The most likely cause is an oversized nested array or exponentially composed structs. Reduce the struct nesting or array length."
+				),
+			}
+		})?;
+		Ok(())
+	}
+}
 
 /// The `ResolvedBufferAccess` struct carries a validated packed-memory target into instruction lowering.
 pub(super) struct ResolvedBufferAccess {
@@ -64,11 +98,19 @@ pub(super) fn resolve_shared_access(
 			if index_expression.is_some() && declared_count.is_none() {
 				return Ok(None);
 			}
+			let count = declared_count.map_or(1, |count| count.get());
+			if count > MAX_SHARED_ELEMENTS {
+				return Err(VmError::StorageLimitExceeded {
+					kind: "workgroup",
+					requested: count,
+					limit: MAX_SHARED_ELEMENTS,
+				});
+			}
 			Ok(Some(ResolvedSharedAccess {
 				kind: SharedStorageKind::Workgroup,
 				name: program.text(*name).to_string(),
 				index_expression,
-				count: declared_count.map_or(1, |count| count.get()),
+				count,
 				value_type: resolve_value_type(program, format)?,
 			}))
 		}
@@ -76,11 +118,19 @@ pub(super) fn resolve_shared_access(
 			if index_expression.is_none() {
 				return Ok(None);
 			}
+			let count = count.get();
+			if count > MAX_SHARED_ELEMENTS {
+				return Err(VmError::StorageLimitExceeded {
+					kind: "task_payload",
+					requested: count,
+					limit: MAX_SHARED_ELEMENTS,
+				});
+			}
 			Ok(Some(ResolvedSharedAccess {
 				kind: SharedStorageKind::TaskPayload,
 				name: program.text(*name).to_string(),
 				index_expression,
-				count: count.get(),
+				count,
 				value_type: resolve_value_type(program, format)?,
 			}))
 		}
@@ -210,6 +260,16 @@ pub(super) fn extract_function_signature<'a>(
 		}
 	};
 
+	if params.len() > usize::from(u8::MAX) {
+		return Err(VmError::UnsupportedExpression {
+			message: format!(
+				"Function declares {} parameters, exceeding the VM limit of {}. The most likely cause is a function with too many parameters. Group related parameters into a struct.",
+				params.len(),
+				u8::MAX
+			),
+		});
+	}
+
 	let mut compiled_params = Vec::with_capacity(params.len());
 	for &param in params {
 		let param_ref = &program[param];
@@ -261,6 +321,24 @@ pub(super) fn resolve_callable_return_type(program: &Program, callable: &NodeId)
 }
 
 pub(super) fn resolve_value_type(program: &Program, node: &NodeId) -> Result<ValueType, VmError> {
+	let mut budget = LayoutBudget::new();
+	resolve_value_type_bounded(program, node, 0, &mut budget)
+}
+
+fn resolve_value_type_bounded(
+	program: &Program,
+	node: &NodeId,
+	depth: usize,
+	budget: &mut LayoutBudget,
+) -> Result<ValueType, VmError> {
+	if depth > MAX_STRUCT_DEPTH {
+		return Err(VmError::UnsupportedBufferLayout {
+			message: format!(
+				"Struct nesting exceeds the VM limit of {MAX_STRUCT_DEPTH} levels. The most likely cause is deeply nested or recursive structs. Flatten the struct hierarchy."
+			),
+		});
+	}
+
 	let node_ref = &program[node];
 	let type_name = program.name(*node).unwrap_or("unknown");
 	// Atomic storage types hold plain integers in VM memory.
@@ -278,7 +356,7 @@ pub(super) fn resolve_value_type(program: &Program, node: &NodeId) -> Result<Val
 			type_name: type_name.to_string(),
 		});
 	};
-	let (fields, size, alignment) = compile_member_layouts(program, fields, false)?;
+	let (fields, size, alignment) = compile_member_layouts_bounded(program, fields, false, depth + 1, budget)?;
 	Ok(ValueType::Struct(Box::new(StructLayout {
 		name: type_name.to_string(),
 		fields,
@@ -288,21 +366,45 @@ pub(super) fn resolve_value_type(program: &Program, node: &NodeId) -> Result<Val
 }
 
 /// Returns the array aggregate of `count` packed `element`s, named and laid out the way the lexer resolves `T[N]`.
-fn array_value_type(element: &ValueType, count: usize) -> ValueType {
-	let fields = (0..count)
-		.map(|index| BufferMemberLayout {
+fn array_value_type(element: &ValueType, count: usize, budget: &mut LayoutBudget) -> Result<ValueType, VmError> {
+	let max_length = crate::parser::MAX_ARRAY_LENGTH as usize;
+	if count == 0 || count > max_length {
+		return Err(VmError::UnsupportedBufferLayout {
+			message: format!(
+				"Struct array field length {count} is out of range (1..={max_length}). The most likely cause is an oversized fixed array inside a value struct. Use a smaller array or a top-level buffer array."
+			),
+		});
+	}
+	budget.consume(count)?;
+	let element_size = element.size();
+	let total_size = element_size
+		.checked_mul(count)
+		.filter(|&bytes| bytes <= MAX_BUFFER_BYTE_SIZE)
+		.ok_or_else(|| VmError::UnsupportedBufferLayout {
+			message: format!(
+				"Struct array field `{}`[{count}] exceeds the VM layout limit of {MAX_BUFFER_BYTE_SIZE} bytes. The most likely cause is an oversized nested array. Use a smaller count.",
+				element.name()
+			),
+		})?;
+	let mut fields = Vec::with_capacity(count);
+	for index in 0..count {
+		let offset = index.checked_mul(element_size).ok_or_else(|| VmError::UnsupportedBufferLayout {
+			message: "Struct array field offset overflows addressable CPU memory.".to_string(),
+		})?;
+		fields.push(BufferMemberLayout {
 			name: format!("value_{index}"),
-			offset: index * element.size(),
+			offset,
 			value_type: element.clone(),
 			count: 1,
-		})
-		.collect();
-	ValueType::Struct(Box::new(StructLayout {
+			is_array: false,
+		});
+	}
+	Ok(ValueType::Struct(Box::new(StructLayout {
 		name: format!("{}[{count}]", element.name()),
 		fields,
-		size: element.size() * count,
+		size: total_size,
 		alignment: element.alignment(),
-	}))
+	})))
 }
 
 pub(super) fn is_resource_type(value_type: &ValueType) -> bool {
@@ -357,12 +459,19 @@ pub(super) fn compile_buffer_array_layout(
 	if let Some(fixed) = fixed {
 		let count = fixed.count;
 		// Validating the total here lets `Buffer::new` allocate fixed arrays without a fallible size.
-		layout.size().checked_mul(count.get()).ok_or_else(|| {
+		let total_bytes = layout.size().checked_mul(count.get()).ok_or_else(|| {
 			VmError::UnsupportedBufferLayout {
-			message: "Buffer array exceeds addressable CPU memory. The most likely cause is that its fixed element count is too large."
-				.to_string(),
-		}
+				message: "Buffer array exceeds addressable CPU memory. The most likely cause is that its fixed element count is too large."
+					.to_string(),
+			}
 		})?;
+		if total_bytes > MAX_BUFFER_BYTE_SIZE {
+			return Err(VmError::UnsupportedBufferLayout {
+				message: format!(
+					"Buffer array requires {total_bytes} bytes, exceeding the VM limit of {MAX_BUFFER_BYTE_SIZE} bytes. The most likely cause is an oversized fixed buffer array. Use a smaller count or a runtime buffer array `T[]`."
+				),
+			});
+		}
 		layout.element_count = Some(count.get());
 		layout.array_member = Some(fixed.alias.clone());
 	}
@@ -376,15 +485,27 @@ pub(super) fn compile_member_layouts(
 	members: &[NodeId],
 	allow_array_members: bool,
 ) -> Result<(Vec<BufferMemberLayout>, usize, usize), VmError> {
+	let mut budget = LayoutBudget::new();
+	compile_member_layouts_bounded(program, members, allow_array_members, 0, &mut budget)
+}
+
+fn compile_member_layouts_bounded(
+	program: &Program,
+	members: &[NodeId],
+	allow_array_members: bool,
+	depth: usize,
+	budget: &mut LayoutBudget,
+) -> Result<(Vec<BufferMemberLayout>, usize, usize), VmError> {
 	let mut offset: usize = 0;
 	let mut alignment = 1;
+	budget.consume(members.len())?;
 	let mut compiled_members = Vec::with_capacity(members.len());
 	for member in members {
 		let member = &program[member];
 		match member.node() {
 			Nodes::Member { name, r#type, count } => {
 				let name = program.text(*name);
-				let mut value_type = resolve_value_type(program, r#type)?;
+				let mut value_type = resolve_value_type_bounded(program, r#type, depth, budget)?;
 				if is_resource_type(&value_type) {
 					return Err(VmError::UnsupportedBufferLayout {
 						message: format!("Buffer member `{}` cannot contain resource handles", name),
@@ -397,15 +518,22 @@ pub(super) fn compile_member_layouts(
 						),
 					});
 				}
+				let declared_array = count.is_some();
 				let mut count = count.map(std::num::NonZeroUsize::get).unwrap_or(1);
+				let mut is_array = declared_array;
 				// A struct value holds one `Value` per field, so a counted field of a nested struct becomes one array
 				// value, the same `value_0`..`value_N` aggregate a `T[N]` type resolves to. Outer buffer layouts keep the
 				// count, so buffer access indexes the elements in place.
 				if count > 1 && !allow_array_members {
-					value_type = array_value_type(&value_type, count);
+					value_type = array_value_type(&value_type, count, budget)?;
 					count = 1;
+					is_array = false;
 				}
-				offset = offset.next_multiple_of(value_type.alignment());
+				offset = offset.checked_next_multiple_of(value_type.alignment()).ok_or_else(|| {
+					VmError::UnsupportedBufferLayout {
+						message: format!("Buffer member `{name}` alignment overflows addressable CPU memory"),
+					}
+				})?;
 				alignment = alignment.max(value_type.alignment());
 				let member_size = value_type
 					.size()
@@ -418,12 +546,20 @@ pub(super) fn compile_member_layouts(
 					offset,
 					value_type: value_type.clone(),
 					count,
+					is_array,
 				});
 				offset = offset
 					.checked_add(member_size)
 					.ok_or_else(|| VmError::UnsupportedBufferLayout {
 						message: format!("Buffer member `{}` exceeds addressable CPU memory", name),
 					})?;
+				if offset > MAX_BUFFER_BYTE_SIZE {
+					return Err(VmError::UnsupportedBufferLayout {
+						message: format!(
+							"Buffer layout at member `{name}` exceeds the VM limit of {MAX_BUFFER_BYTE_SIZE} bytes. The most likely cause is an oversized array or struct. Lower the member array count or use a runtime buffer array `T[]`."
+						),
+					});
+				}
 			}
 			node => {
 				return Err(VmError::UnsupportedBufferLayout {
@@ -432,7 +568,15 @@ pub(super) fn compile_member_layouts(
 			}
 		}
 	}
-	Ok((compiled_members, offset.next_multiple_of(alignment), alignment))
+	let total_size = offset
+		.checked_next_multiple_of(alignment)
+		.filter(|&size| size <= MAX_BUFFER_BYTE_SIZE)
+		.ok_or_else(|| VmError::UnsupportedBufferLayout {
+			message: format!(
+				"Struct or buffer layout size exceeds the VM limit of {MAX_BUFFER_BYTE_SIZE} bytes. The most likely cause is an oversized array or deeply nested struct. Lower the array count."
+			),
+		})?;
+	Ok((compiled_members, total_size, alignment))
 }
 
 pub(super) enum AccessSelector {
@@ -482,6 +626,14 @@ pub(super) fn accessor_references_buffer(program: &Program, expression: &NodeId)
 
 /// Checks that a descriptor array of `count` elements starting at `slot` fits in the flat resource slot range.
 fn check_descriptor_array_range(slot: ResourceSlot, count: u32) -> Result<(), VmError> {
+	if count == 0 || count > MAX_DESCRIPTOR_ARRAY_COUNT {
+		return Err(VmError::UnsupportedDescriptor {
+			slot,
+			message: format!(
+				"Descriptor array count {count} is out of range (1..={MAX_DESCRIPTOR_ARRAY_COUNT}). The most likely cause is an oversized `count` on a texture or image descriptor. Lower `count` to {MAX_DESCRIPTOR_ARRAY_COUNT} or less."
+			),
+		});
+	}
 	slot.slot()
 		.checked_add(count - 1)
 		.map(|_| ())
@@ -648,13 +800,20 @@ pub(super) fn array_element_type(value_type: &ValueType) -> Result<(ValueType, u
 	Ok((elements[0].value_type().clone(), elements.len()))
 }
 
-pub(super) fn aggregate_member_layout(value_type: &ValueType, member_name: &str) -> Result<(usize, ValueType, usize), VmError> {
+pub(super) fn aggregate_member_layout(
+	value_type: &ValueType,
+	member_name: &str,
+) -> Result<(usize, ValueType, usize, bool), VmError> {
 	let (index, field_type) = aggregate_member(value_type, member_name)?;
-	let (offset, count) = match value_type {
-		ValueType::Struct(layout) => (layout.fields[index].offset(), layout.fields[index].count()),
-		_ => (index * field_type.size(), 1),
+	let (offset, count, is_array) = match value_type {
+		ValueType::Struct(layout) => (
+			layout.fields[index].offset(),
+			layout.fields[index].count(),
+			layout.fields[index].is_array,
+		),
+		_ => (index * field_type.size(), 1, false),
 	};
-	Ok((offset, field_type, count))
+	Ok((offset, field_type, count, is_array))
 }
 
 pub(super) fn vector_member(

@@ -2,8 +2,21 @@
 
 use super::*;
 
-/// Parses the brace-enclosed `name: type` fields of an anonymous record type of `role`.
+/// The most elements one fixed-size value array type can declare.
+pub(crate) const MAX_ARRAY_LENGTH: u32 = 4096;
+/// The most chained fixed-array dimensions one type name can nest, such as `f32[2][2]`.
+pub(crate) const MAX_ARRAY_DIMENSIONS: usize = 8;
+
+/// Parses the brace-enclosed `name: type` fields of an anonymous record type of `role`, one nesting level deeper.
 fn parse_record_type<'i, 'a: 'i>(
+	iterator: Tokens<'i, 'a>,
+	role: RecordRole,
+) -> Result<(Vec<TypeField<'a>>, Tokens<'i, 'a>), ParsingFailReasons> {
+	iterator.nested(|iterator| parse_record_type_nested(iterator, role))
+}
+
+/// Parses the body of an anonymous record type of `role` after [`parse_record_type`] records its nesting depth.
+fn parse_record_type_nested<'i, 'a: 'i>(
 	mut iterator: Tokens<'i, 'a>,
 	role: RecordRole,
 ) -> Result<(Vec<TypeField<'a>>, Tokens<'i, 'a>), ParsingFailReasons> {
@@ -66,14 +79,33 @@ pub(crate) fn parse_type_name<'i, 'a: 'i>(
 		TypeName::Named(base_type)
 	};
 
+	let mut dimensions = 0usize;
 	while iterator.clone().next().copied() == Some("[") {
+		if dimensions >= MAX_ARRAY_DIMENSIONS {
+			return Err(ParsingFailReasons::BadSyntax {
+				message: format!(
+					"Array type `{type_name}` exceeds the maximum of {MAX_ARRAY_DIMENSIONS} nested dimensions. The most likely cause is deeply chained `[N]` suffixes. Use at most {MAX_ARRAY_DIMENSIONS} array dimensions."
+				),
+			});
+		}
+		dimensions += 1;
 		iterator.next_str("[")?;
 		let count = iterator
-			.next_is(|token| token.chars().all(|c| c.is_ascii_digit()))?
-			.parse::<u32>()
+			.next_is(|token| !token.is_empty() && token.chars().all(|c| c.is_ascii_digit()))?
+			.parse::<NonZeroU32>()
 			.map_err(|_| ParsingFailReasons::BadSyntax {
-				message: format!("Invalid array count for type {}", type_name),
-			})?;
+				message: format!(
+					"Invalid array count for type {type_name}. The most likely cause is a zero length or a count that overflows a 32-bit integer. Use a positive length up to {MAX_ARRAY_LENGTH}."
+				),
+			})?
+			.get();
+		if count > MAX_ARRAY_LENGTH {
+			return Err(ParsingFailReasons::BadSyntax {
+				message: format!(
+					"Array type `{type_name}[{count}]` exceeds the maximum fixed array length of {MAX_ARRAY_LENGTH}. The most likely cause is an oversized fixed-size value array. Use a smaller length or a runtime buffer array `T[]`."
+				),
+			});
+		}
 		iterator.next_str("]")?;
 
 		type_name = TypeName::Array {

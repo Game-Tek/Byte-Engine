@@ -41,7 +41,7 @@ pub(crate) struct DatabaseInfo {
 
 impl DatabaseInfo {
 	pub(crate) fn dimensions(&self) -> usize {
-		self.search.dimensions()
+		self.search.dimensions().min(MAX_DIMENSIONS)
 	}
 }
 
@@ -58,26 +58,54 @@ pub(crate) fn pack_database(database: MotionDatabase) -> (DatabaseInfo, Box<[u32
 		ground,
 		search,
 	} = database;
-	let dimensions = search.dimensions();
+	let dimensions = search.dimensions().min(MAX_DIMENSIONS);
+	let expected_features = frames.saturating_mul(dimensions);
 	let mut words = Vec::with_capacity(packed_words(frames, dimensions));
-	words.extend(features.iter().map(|value| value.to_bits()));
-	words.extend(ground.iter().flatten().map(|value| value.to_bits()));
-	for block in [SMALL_BLOCK, LARGE_BLOCK] {
-		for rows in features.chunks(block * dimensions.max(1)) {
-			let mut minimum = [f32::INFINITY; MAX_DIMENSIONS];
-			let mut maximum = [f32::NEG_INFINITY; MAX_DIMENSIONS];
-			for row in rows.chunks_exact(dimensions) {
-				for (dimension, value) in row.iter().enumerate() {
-					minimum[dimension] = minimum[dimension].min(*value);
-					maximum[dimension] = maximum[dimension].max(*value);
+	for index in 0..expected_features {
+		let value = features.get(index).copied().unwrap_or(0.0);
+		let sanitized = if value.is_finite() { value } else { 0.0 };
+		words.push(sanitized.to_bits());
+	}
+	for index in 0..frames {
+		let entry = ground.get(index).copied().unwrap_or([0.0; 3]);
+		words.extend(entry.map(|value| (if value.is_finite() { value } else { 0.0 }).to_bits()));
+	}
+	if dimensions > 0 {
+		// Read from the sanitized feature words we just wrote so trailing partial rows and NaNs cannot poison bounds.
+		let feature_words_len = expected_features;
+		for block in [SMALL_BLOCK, LARGE_BLOCK] {
+			let block_count = frames.div_ceil(block);
+			for block_index in 0..block_count {
+				let start_frame = block_index * block;
+				let end_frame = (start_frame + block).min(frames);
+				let mut minimum = [f32::INFINITY; MAX_DIMENSIONS];
+				let mut maximum = [f32::NEG_INFINITY; MAX_DIMENSIONS];
+				for frame in start_frame..end_frame {
+					let row_start = frame * dimensions;
+					if row_start + dimensions > feature_words_len {
+						break;
+					}
+					for dimension in 0..dimensions {
+						let value = f32::from_bits(words[row_start + dimension]);
+						if value.is_finite() {
+							minimum[dimension] = minimum[dimension].min(value);
+							maximum[dimension] = maximum[dimension].max(value);
+						}
+					}
 				}
+				for dimension in 0..dimensions {
+					if !minimum[dimension].is_finite() || !maximum[dimension].is_finite() || minimum[dimension] > maximum[dimension] {
+						minimum[dimension] = 0.0;
+						maximum[dimension] = 0.0;
+					}
+				}
+				words.extend(
+					minimum[..dimensions]
+						.iter()
+						.chain(&maximum[..dimensions])
+						.map(|value| value.to_bits()),
+				);
 			}
-			words.extend(
-				minimum[..dimensions]
-					.iter()
-					.chain(&maximum[..dimensions])
-					.map(|value| value.to_bits()),
-			);
 		}
 	}
 	debug_assert_eq!(words.len(), packed_words(frames, dimensions));
@@ -309,10 +337,21 @@ pub(crate) fn search(
 ) -> SearchResult {
 	let info = database.info;
 	let rate = info.search.sample_rate;
-	let range = query.first_dimension..info.dimensions();
+	let dimensions = info.dimensions();
+	if dimensions == 0
+		|| dimensions > query.features.len()
+		|| query.first_dimension >= dimensions
+		|| !(rate.is_finite() && rate > 0.0)
+	{
+		return SearchResult::default();
+	}
+	let range = query.first_dimension..dimensions;
 	let query_features = &query.features[range.clone()];
 	let bar = playing.and_then(|playing| {
-		let clip = &info.clips[playing.clip];
+		let clip = info.clips.get(playing.clip)?;
+		if clip.frames == 0 || !playing.time.is_finite() {
+			return None;
+		}
 		// The nearest frame, the earlier of two equally near ones; past a looping clip's last frame, its first counts
 		// as standing at its duration.
 		let last = (clip.frames - 1) as f32 / rate;
@@ -320,19 +359,23 @@ pub(crate) fn search(
 			Some(looping) if playing.time - last > looping.duration - playing.time => 0,
 			_ => ((playing.time * rate - 0.5).ceil().max(0.0) as usize).min(clip.frames - 1),
 		};
-		(frame < clip.pickable).then(|| {
-			cost(
-				&database.features(clip.first + frame)[range.clone()],
-				query_features,
-				f32::INFINITY,
-			)
-		})
+		let database_frame = clip.first.checked_add(frame)?;
+		if frame >= clip.pickable || database_frame >= info.frames {
+			return None;
+		}
+		let score = cost(
+			&database.features(database_frame)[range.clone()],
+			query_features,
+			f32::INFINITY,
+		);
+		score.is_finite().then_some(score)
 	});
 
 	let mut best = bar.unwrap_or(f32::INFINITY);
 	let mut found = None;
 	for (index, clip) in info.clips.iter().enumerate() {
-		if clip.pickable == 0 || !resident(index) {
+		let end = clip.first.saturating_add(clip.pickable).min(info.frames);
+		if clip.frames == 0 || clip.pickable == 0 || clip.first >= end || !resident(index) {
 			continue;
 		}
 		// Around a looping clip, the distance runs the shorter way past its duration.
@@ -345,7 +388,6 @@ pub(crate) fn search(
 				distance < info.search.exclusion
 			}
 		});
-		let end = clip.first + clip.pickable;
 		let mut frame = clip.first;
 		while frame < end {
 			let large_end = end.min((frame / LARGE_BLOCK + 1) * LARGE_BLOCK);
@@ -408,10 +450,113 @@ fn bound_cost(bounds: &[u32], range: &std::ops::Range<usize>, query: &[f32]) -> 
 	let dimensions = bounds.len() / 2;
 	let (minimum, maximum) = bounds.split_at(dimensions);
 	let mut sum = 0.0;
-	for ((minimum, maximum), query) in minimum[range.clone()].iter().zip(&maximum[range.clone()]).zip(query) {
-		let nearest = query.clamp(f32::from_bits(*minimum), f32::from_bits(*maximum));
+	for ((minimum, maximum), &query) in minimum[range.clone()].iter().zip(&maximum[range.clone()]).zip(query) {
+		let min = f32::from_bits(*minimum);
+		let max = f32::from_bits(*maximum);
+		if !min.is_finite() || !max.is_finite() || !query.is_finite() || min > max {
+			continue;
+		}
+		let nearest = query.max(min).min(max);
 		let difference = nearest - query;
 		sum += difference * difference;
 	}
 	sum
+}
+
+#[cfg(test)]
+mod tests {
+	use resource_management::{
+		Link,
+		resources::geometry::motion_database::{MotionClip, MotionDatabase, MotionSearch},
+	};
+
+	use super::{MAX_DIMENSIONS, PackedDatabase, Playing, Query, TrajectorySample, bound_cost, pack_database, search};
+
+	fn empty_search(dimensions: usize) -> MotionSearch {
+		MotionSearch {
+			sample_rate: 30.0,
+			root: "Root".to_string(),
+			nodes: Vec::new(),
+			trajectory_times: Vec::new(),
+			trajectory_position: false,
+			trajectory_direction: false,
+			mean: vec![0.0; dimensions],
+			scale: vec![1.0; dimensions],
+			interval: 0.1,
+			exclusion: 0.2,
+			blend: 0.1,
+			velocity_halflife: 0.2,
+			facing_halflife: 0.2,
+		}
+	}
+
+	fn query_zeros() -> Query {
+		Query {
+			features: [0.0; MAX_DIMENSIONS],
+			first_dimension: 0,
+			trajectory: [TrajectorySample::default(); MAX_DIMENSIONS / 4],
+			trajectory_len: 0,
+		}
+	}
+
+	#[test]
+	fn pack_and_search_handle_zero_dimensions_nan_features_partial_rows_and_empty_clips() {
+		// Zero dimensions must not panic in chunks_exact(0) or search.
+		let zero_dim = MotionDatabase {
+			clips: vec![MotionClip {
+				id: Link::new("a.animation"),
+				frames: 0,
+				pickable: 0,
+				duration: 0.0,
+				cycle: None,
+			}],
+			features: Vec::new(),
+			ground: Vec::new(),
+			search: empty_search(0),
+		};
+		let (info, words) = pack_database(zero_dim);
+		let result = search(
+			PackedDatabase::new(&info, &words),
+			&query_zeros(),
+			Some(Playing { clip: 0, time: 0.0 }),
+			|_| true,
+		);
+		assert_eq!(result.found, None);
+
+		// NaN features, trailing partial row, and zero-frame clip must not panic.
+		let malformed = MotionDatabase {
+			clips: vec![
+				MotionClip {
+					id: Link::new("empty.animation"),
+					frames: 0,
+					pickable: 0,
+					duration: 0.0,
+					cycle: None,
+				},
+				MotionClip {
+					id: Link::new("nan.animation"),
+					frames: 2,
+					pickable: 2,
+					duration: 0.1,
+					cycle: None,
+				},
+			],
+			// 2 frames * 3 dims = 6 expected, give 4 with NaNs (trailing partial row).
+			features: vec![f32::NAN, f32::INFINITY, 1.0, f32::NAN],
+			ground: vec![[0.0; 3], [0.0; 3]],
+			search: empty_search(3),
+		};
+		let (info, words) = pack_database(malformed);
+		let db = PackedDatabase::new(&info, &words);
+		let res = search(db, &query_zeros(), Some(Playing { clip: 0, time: 0.0 }), |_| true);
+		assert!(res.found.is_some());
+		// Out-of-bounds playing clip index does not panic.
+		let _ = search(db, &query_zeros(), Some(Playing { clip: 99, time: 0.0 }), |_| true);
+
+		// Inverted or NaN bounds in bound_cost must not panic.
+		let inverted = [f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits()];
+		assert_eq!(bound_cost(&inverted, &(0..1), &[0.5]), 0.0);
+		let nan_bounds = [f32::NAN.to_bits(), 1.0f32.to_bits()];
+		assert_eq!(bound_cost(&nan_bounds, &(0..1), &[0.5]), 0.0);
+	}
 }

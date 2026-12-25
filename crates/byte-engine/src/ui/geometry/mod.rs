@@ -365,6 +365,7 @@ impl Sizing {
 	/// Layout resolves [`Sizing::Fit`] from the children instead. Anywhere else, it counts as full. A parent offers a
 	/// [`Sizing::Fill`] child its share as the available space, so fill resolves as full.
 	pub fn calculate(&self, available: f32) -> f32 {
+		let available = if available.is_finite() { available } else { 0.0 };
 		match self {
 			Sizing::Fill => available,
 			Sizing::Fit => {
@@ -375,13 +376,19 @@ impl Sizing {
 				available
 			}
 			Sizing::Relative(num, denom) => {
-				debug_assert_ne!(
-					*denom, 0,
-					"Relative sizing denominator is zero. The most likely cause is constructing `Sizing::Relative` directly with an invalid ratio."
-				);
-				available * *num as f32 / *denom as f32
+				if *denom == 0 {
+					return 0.0;
+				}
+				let result = available * *num as f32 / *denom as f32;
+				if result.is_finite() { result } else { 0.0 }
 			}
-			Sizing::Absolute(value) => *value,
+			Sizing::Absolute(value) => {
+				if value.is_finite() {
+					*value
+				} else {
+					0.0
+				}
+			}
 		}
 	}
 }
@@ -401,5 +408,20 @@ impl From<u32> for Sizing {
 impl From<f32> for Sizing {
 	fn from(val: f32) -> Self {
 		Sizing::Absolute(val)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::Sizing;
+
+	#[test]
+	fn sizing_guards_zero_denominator_and_non_finite_values() {
+		assert_eq!(Sizing::Relative(1, 0).calculate(100.0), 0.0);
+		assert_eq!(Sizing::Absolute(f32::NAN).calculate(100.0), 0.0);
+		assert_eq!(Sizing::Absolute(f32::INFINITY).calculate(100.0), 0.0);
+		assert_eq!(Sizing::Absolute(f32::NEG_INFINITY).calculate(100.0), 0.0);
+		assert_eq!(Sizing::Fill.calculate(f32::NAN), 0.0);
+		assert_eq!(Sizing::Relative(1, 2).calculate(100.0), 50.0);
 	}
 }

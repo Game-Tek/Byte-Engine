@@ -185,23 +185,46 @@ impl MeshOutputs {
 	}
 }
 
+/// Resizes `values` to `count` empty slots after validating `count` against `MAX_SHARED_ELEMENTS` and reserving
+/// fallibly so oversized declarations never abort the host process.
+fn resize_shared_slots(values: &mut Vec<Option<Value>>, kind: &'static str, count: usize) -> Result<(), VmError> {
+	let limit = super::super::compiler::MAX_SHARED_ELEMENTS;
+	if count > limit {
+		return Err(VmError::StorageLimitExceeded {
+			kind,
+			requested: count,
+			limit,
+		});
+	}
+	if values.len() != count {
+		values.clear();
+		values
+			.try_reserve_exact(count)
+			.map_err(|_| VmError::StorageLimitExceeded {
+				kind,
+				requested: count,
+				limit,
+			})?;
+		values.resize(count, None);
+	}
+	Ok(())
+}
+
 /// Returns element `index` of a named `count`-element array in `storage`, allocating or resizing when needed.
 fn named_element<'a>(
 	storage: &'a mut FxHashMap<String, Vec<Option<Value>>>,
+	kind: &'static str,
 	name: &str,
 	index: usize,
 	count: usize,
-) -> &'a mut Option<Value> {
+) -> Result<&'a mut Option<Value>, VmError> {
 	let values = if let Some(values) = storage.get_mut(name) {
 		values
 	} else {
-		storage.entry(name.to_string()).or_insert_with(|| vec![None; count])
+		storage.entry(name.to_string()).or_default()
 	};
-	if values.len() != count {
-		values.clear();
-		values.resize(count, None);
-	}
-	&mut values[index]
+	resize_shared_slots(values, kind, count)?;
+	Ok(&mut values[index])
 }
 
 /// The `TaskOutputs` struct captures task-stage mesh dispatch counts and payload values for VM assertions.
@@ -250,7 +273,7 @@ impl TaskOutputs {
 				count,
 			});
 		}
-		*named_element(&mut self.payloads, name, index, count) = Some(value);
+		*named_element(&mut self.payloads, "task_payload", name, index, count)? = Some(value);
 		Ok(())
 	}
 }
@@ -287,10 +310,7 @@ impl WorkgroupState {
 			self.values.resize_with(slot + 1, Vec::new);
 		}
 		let values = &mut self.values[slot];
-		if values.len() != count {
-			values.clear();
-			values.resize(count, None);
-		}
+		resize_shared_slots(values, "workgroup", count)?;
 		Ok(&mut values[index])
 	}
 
@@ -518,7 +538,10 @@ impl<'a> DescriptorBindings<'a> {
 	}
 
 	fn set_stage_input(&mut self, input: StageValue, value: Value) {
-		*self.stage_elements(input, 1) = vec![Some(value)];
+		let elements = self
+			.stage_elements(input, 1)
+			.expect("A single stage input element always fits within the VM storage limit");
+		elements[0] = Some(value);
 	}
 
 	fn stage_value(&self, value: StageValue, index: usize) -> Option<&Value> {
@@ -528,7 +551,7 @@ impl<'a> DescriptorBindings<'a> {
 
 	/// Returns the `count` elements kept for `value`, starting them unwritten when the stage value is new or held
 	/// another number of elements.
-	fn stage_elements(&mut self, value: StageValue, count: usize) -> &mut Vec<Option<Value>> {
+	fn stage_elements(&mut self, value: StageValue, count: usize) -> Result<&mut Vec<Option<Value>>, VmError> {
 		let position = match self.stage_values.iter().position(|(held, _)| *held == value) {
 			Some(position) => position,
 			None => {
@@ -537,11 +560,8 @@ impl<'a> DescriptorBindings<'a> {
 			}
 		};
 		let elements = &mut self.stage_values[position].1;
-		if elements.len() != count {
-			elements.clear();
-			elements.resize(count, None);
-		}
-		elements
+		resize_shared_slots(elements, "output", count)?;
+		Ok(elements)
 	}
 
 	/// Returns the stage input the host set, for a shader that reads it.
@@ -562,7 +582,7 @@ impl<'a> DescriptorBindings<'a> {
 		if index >= count {
 			return Err(VmError::BufferArrayIndexOutOfBounds { index, count });
 		}
-		match &mut self.stage_elements(output, count)[index] {
+		match &mut self.stage_elements(output, count)?[index] {
 			Some(held) => held.clone_from(value),
 			slot => *slot = Some(value.clone()),
 		}

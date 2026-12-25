@@ -392,10 +392,10 @@ impl Bake {
 	/// Reads back the color, normal, and surface sums of the first `texel_count` texels.
 	fn read(&mut self, render: &mut ghi::implementation::Context, texel_count: usize) -> [Vec<[f32; 4]>; 3] {
 		[self.color, self.normal, self.surface].map(|buffer| {
-			// SAFETY: `run_frame` waited for the GPU after the last launch, so no submitted command uses the buffer, and
-			// the mapping ends before the next one starts.
+			// SAFETY: `run_frame` waited for the GPU after the last launch, so no submitted command uses the buffer,
+			// the slice does not outlive the buffer, and the mapping ends before the next command starts.
 			#[allow(unsafe_code)]
-			let bytes = unsafe { render.map_unsynchronized(buffer) }.into_bytes();
+			let bytes = unsafe { render.map_unsynchronized(buffer).into_bytes() };
 			// A backend may round the allocation up past the texels.
 			bytemuck::cast_slice::<u8, [f32; 4]>(bytes)[..texel_count].to_vec()
 		})

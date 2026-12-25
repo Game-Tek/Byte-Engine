@@ -108,7 +108,7 @@ impl ReadStorageBackend for MemoryStorageBackend {
 	fn read<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Option<(SerializableResource, MultiResourceReader)>> {
 		crate::r#async::future(async move {
 			let (resource, data) = self.resources.lock().get(id.as_ref()).cloned()?;
-			let resource: SerializableResource = crate::from_slice(&resource).unwrap();
+			let resource: SerializableResource = crate::from_slice(&resource).ok()?;
 
 			let resource_reader: MultiResourceReader = Box::new(StoredResourceReader::new(
 				ResourceReaderBacking::Buffer(data),
@@ -124,7 +124,7 @@ impl ReadStorageBackend for MemoryStorageBackend {
 		crate::r#async::future(async move {
 			let resources = self.resources.lock();
 			let (metadata, _) = resources.get(id.as_ref())?;
-			Some(crate::from_slice(metadata).unwrap())
+			crate::from_slice(metadata).ok()
 		})
 	}
 
@@ -135,6 +135,12 @@ impl ReadStorageBackend for MemoryStorageBackend {
 		query: Query,
 	) -> BoxedFuture<'_, Result<QueryPage<(SerializableResource, MultiResourceReader)>, QueryError>> {
 		crate::r#async::future(async move {
+			if query.limit == 0 {
+				return Ok(QueryPage {
+					items: Vec::new(),
+					cursor: None,
+				});
+			}
 			let mut ids = {
 				let after = query.cursor.as_ref().map(|cursor| cursor.token.as_slice());
 				let mut aligned = rkyv::util::AlignedVec::<16>::new();
@@ -332,5 +338,30 @@ fn update_record(records: &mut HashMap<String, Provenance>, id: &str, update: &m
 				records.insert(id.to_owned(), record);
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::alloc::Global;
+
+	use super::*;
+
+	#[crate::r#async::test]
+	async fn zero_limit_query_on_non_empty_memory_store_returns_empty_without_underflow() {
+		let store = MemoryStorageBackend::new();
+		let asset = ProcessedAsset::new_with_serialized("item", "test_class", vec![1, 2, 3]);
+		store.store_in(asset, &[1, 2, 3], &Global).await.unwrap();
+
+		let mut query = Query::new("test_class");
+		query.limit = 0;
+
+		let page = store.query(query.clone()).await.unwrap();
+		assert!(page.items.is_empty());
+		assert!(page.cursor.is_none());
+
+		let meta_page = store.query_metadata(query).await.unwrap();
+		assert!(meta_page.items.is_empty());
+		assert!(meta_page.cursor.is_none());
 	}
 }

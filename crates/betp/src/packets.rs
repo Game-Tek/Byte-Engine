@@ -223,6 +223,12 @@ impl Acknowledgement {
 			.filter(|bit| (self.ack_bitfield >> bit) & 1 == 1)
 			.map(|bit| self.ack.wrapping_sub(bit as u16))
 	}
+
+	/// Returns whether `sequence` is explicitly acknowledged by this bitfield.
+	pub fn contains(&self, sequence: u16) -> bool {
+		let distance = u32::from(self.ack.wrapping_sub(sequence));
+		distance < u32::BITS && ((self.ack_bitfield >> distance) & 1) == 1
+	}
 }
 
 define_packet! {

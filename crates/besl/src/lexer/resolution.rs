@@ -297,6 +297,31 @@ pub(super) fn resolve_array_type(
 	element_type_name: &parser::TypeName,
 	count: usize,
 ) -> Result<NodeId, LexError> {
+	resolve_array_type_depth(program, chain, element_type_name, count, 0)
+}
+
+/// Resolves a structural array type at nesting `depth`, enforcing length and dimension bounds.
+fn resolve_array_type_depth(
+	program: &mut Program,
+	chain: &[NodeId],
+	element_type_name: &parser::TypeName,
+	count: usize,
+	depth: usize,
+) -> Result<NodeId, LexError> {
+	let max_length = parser::MAX_ARRAY_LENGTH as usize;
+	if count == 0 || count > max_length {
+		return Err(LexError::invalid(format!(
+			"Fixed array length {count} is out of range (1..={max_length}). The most likely cause is a zero-length or oversized fixed-size array type. Use a length between 1 and {max_length}, or a runtime buffer array `T[]`."
+		)));
+	}
+	if depth >= parser::MAX_ARRAY_DIMENSIONS {
+		return Err(LexError::invalid(format!(
+			"Array type exceeds the maximum of {} nested dimensions. The most likely cause is deeply chained `[N]` suffixes. Use at most {} array dimensions.",
+			parser::MAX_ARRAY_DIMENSIONS,
+			parser::MAX_ARRAY_DIMENSIONS
+		)));
+	}
+
 	let mut array_name = String::new();
 	append_type_name(&mut array_name, element_type_name);
 	let _ = write!(array_name, "[{count}]");
@@ -304,7 +329,7 @@ pub(super) fn resolve_array_type(
 		return Ok(existing);
 	}
 
-	let element_type = resolve_type_name(program, chain, element_type_name)?;
+	let element_type = resolve_type_name_depth(program, chain, element_type_name, depth + 1)?;
 	let fields = (0..count)
 		.map(|index| {
 			let name = program.intern(&format!("value_{index}"));
@@ -343,11 +368,21 @@ pub(super) fn resolve_type_name(
 	chain: &[NodeId],
 	type_name: &parser::TypeName,
 ) -> Result<NodeId, LexError> {
+	resolve_type_name_depth(program, chain, type_name, 0)
+}
+
+/// Resolves a parser type while tracking fixed-array nesting `depth`.
+fn resolve_type_name_depth(
+	program: &mut Program,
+	chain: &[NodeId],
+	type_name: &parser::TypeName,
+	depth: usize,
+) -> Result<NodeId, LexError> {
 	match type_name {
 		parser::TypeName::Named(type_name) => resolve_type(program, chain, type_name),
 		parser::TypeName::Array { element, count } => {
 			let count = usize::try_from(*count).map_err(|_| LexError::invalid("Invalid count"))?;
-			resolve_array_type(program, chain, element, count)
+			resolve_array_type_depth(program, chain, element, count, depth)
 		}
 		parser::TypeName::Record { role, .. } => Err(LexError::invalid(format!(
 			"Anonymous {role} types are valid only on main. The most likely cause is that a structural stage type was used as an ordinary value type."

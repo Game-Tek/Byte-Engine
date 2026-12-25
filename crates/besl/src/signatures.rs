@@ -4,6 +4,8 @@
 //! Entry normalization reads `main`'s parameters as parsed, so signatures expand on the parsed program, where a path
 //! resolves through the program's modules and `use` declarations the same way linking resolves it.
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use crate::lexer::LexError;
 use crate::parser::{Node, Nodes, SignaturePart, TypeName};
 
@@ -12,12 +14,34 @@ const SIGNATURES_DOCS_PATH: &str = "reference/besl/interface#layers-and-signatur
 
 /// How many signatures one signature can reach through its parts, which stops a signature that contains itself.
 const MAX_SIGNATURE_DEPTH: usize = 64;
+/// The most path-resolution steps one lookup may perform across `use` declarations before failing.
+const MAX_RESOLVE_STEPS: usize = 4096;
+
+/// One flattened signature cached by its parsed declaration pointer.
+type FlattenedSignature<'a> = (Vec<Node<'a>>, TypeName<'a>, Vec<&'a str>);
+
+/// The `FlattenState` struct memoizes flattened signatures and tracks active declarations so diamond DAGs expand in
+/// linear time and cycles fail immediately.
+#[derive(Default)]
+struct FlattenState<'a> {
+	cache: FxHashMap<*const Node<'a>, FlattenedSignature<'a>>,
+	active: FxHashSet<*const Node<'a>>,
+}
+
+/// The `ResolveState` struct bounds path resolution across `use` globs by tracking active `(scope, name)` lookups and
+/// a total step budget.
+#[derive(Default)]
+struct ResolveState<'a> {
+	active: FxHashSet<(*const Node<'a>, &'a str)>,
+	steps: usize,
+}
 
 /// Replaces every implementation in `program` with a function that has its signature's parameters and return type.
 pub(crate) fn expand_signatures(program: &mut Node<'_>) -> Result<(), LexError> {
 	// Resolve every implementation first, while the program is only read, then rewrite them.
 	let mut expansions = Vec::new();
-	collect_expansions(program, program, &mut Vec::new(), &mut expansions)?;
+	let mut state = FlattenState::default();
+	collect_expansions(program, program, &mut Vec::new(), &mut expansions, &mut state)?;
 
 	for (path, index, params, return_type, types) in expansions {
 		let scope = scope_at_mut(program, &path).expect("An expanded implementation's scope still exists");
@@ -52,6 +76,7 @@ fn collect_expansions<'a>(
 	scope: &Node<'a>,
 	path: &mut Vec<&'a str>,
 	expansions: &mut Vec<Expansion<'a>>,
+	state: &mut FlattenState<'a>,
 ) -> Result<(), LexError> {
 	let Nodes::Scope { children, .. } = scope.node() else {
 		return Ok(());
@@ -60,11 +85,11 @@ fn collect_expansions<'a>(
 		match child.node() {
 			Nodes::Scope { name, .. } => {
 				path.push(name);
-				collect_expansions(program, child, path, expansions)?;
+				collect_expansions(program, child, path, expansions, state)?;
 				path.pop();
 			}
 			Nodes::Implementation { name, signature, .. } => {
-				let (params, return_type, types) = flatten(program, path, signature, 0)
+				let (params, return_type, types) = flatten(program, path, signature, 0, state)
 					.map_err(|error| LexError::invalid(format!("Function `{name}` can't implement `{signature}`: {error}")))?;
 				expansions.push((path.clone(), index, params, return_type, types));
 			}
@@ -81,10 +106,11 @@ fn flatten<'a>(
 	scope: &[&'a str],
 	path: &'a str,
 	depth: usize,
-) -> Result<(Vec<Node<'a>>, TypeName<'a>, Vec<&'a str>), String> {
+	state: &mut FlattenState<'a>,
+) -> Result<FlattenedSignature<'a>, String> {
 	if depth > MAX_SIGNATURE_DEPTH {
 		return Err(format!(
-			"`{path}` contains itself. The most likely cause is a signature that names itself through its parts. Remove the cycle. See {}.",
+			"`{path}` contains itself or nests more than {MAX_SIGNATURE_DEPTH} signatures deep. The most likely cause is a signature that names itself through its parts. Remove the cycle or flatten the composition. See {}.",
 			crate::online_docs_url(SIGNATURES_DOCS_PATH)
 		));
 	}
@@ -101,65 +127,84 @@ fn flatten<'a>(
 		));
 	};
 
-	let mut params: Vec<Node<'a>> = Vec::new();
-	let mut return_type = TypeName::Named("void");
-	for part in parts {
-		let (part_params, part_return) = match part {
-			SignaturePart::Named(part) => {
-				let (params, return_type, part_owner) = flatten(program, &owner, part, depth + 1)?;
-				// Types resolve in one module, so a part from another module must name its types the same way there.
-				if part_owner != owner
-					&& params
-						.iter()
-						.any(|parameter| !names_same_type(program, &owner, &part_owner, parameter))
-				{
-					return Err(format!(
-						"its part `{part}` names types of another module. The most likely cause is a signature composed from signatures of two modules. Declare the combined signature in the module whose types its parameters name, or `use` those types where it is declared. See {}.",
-						crate::online_docs_url(SIGNATURES_DOCS_PATH)
-					));
-				}
-				(params, return_type)
-			}
-			SignaturePart::Inline { params, return_type } => (params.clone(), return_type.clone()),
-		};
-
-		for parameter in part_params {
-			let Nodes::Parameter { name, r#type } = parameter.node() else {
-				continue;
-			};
-			// A signature has fewer than ten parameters in practice, so the linear search over the parameters merged so
-			// far stays trivial; it runs once per composed signature at compile time.
-			match params.iter().find_map(|existing| match existing.node() {
-				Nodes::Parameter {
-					name: existing_name,
-					r#type: existing_type,
-				} if existing_name == name => Some(existing_type),
-				_ => None,
-			}) {
-				// Two parts that take the same parameter take it once.
-				Some(existing) if existing == r#type => {}
-				Some(existing) => {
-					return Err(format!(
-						"its parts take parameter `{name}` as both `{existing}` and `{type}`. The most likely cause is two signatures that use one parameter name for different things. Rename one of them. See {}.",
-						crate::online_docs_url(SIGNATURES_DOCS_PATH)
-					));
-				}
-				None => params.push(parameter),
-			}
-		}
-
-		if part_return != TypeName::Named("void") {
-			if return_type != TypeName::Named("void") && return_type != part_return {
-				return Err(format!(
-					"its parts return both `{return_type}` and `{part_return}`. The most likely cause is two signatures that each declare a return type. Return `void` from all but one of them. See {}.",
-					crate::online_docs_url(SIGNATURES_DOCS_PATH)
-				));
-			}
-			return_type = part_return;
-		}
+	let key = declaration as *const Node<'a>;
+	if let Some(cached) = state.cache.get(&key) {
+		return Ok(cached.clone());
+	}
+	if !state.active.insert(key) {
+		return Err(format!(
+			"`{path}` contains itself. The most likely cause is a signature that names itself through its parts. Remove the cycle. See {}.",
+			crate::online_docs_url(SIGNATURES_DOCS_PATH)
+		));
 	}
 
-	Ok((params, return_type, owner))
+	let result = (|| {
+		let mut params: Vec<Node<'a>> = Vec::new();
+		let mut return_type = TypeName::Named("void");
+		for part in parts {
+			let (part_params, part_return) = match part {
+				SignaturePart::Named(part) => {
+					let (params, return_type, part_owner) = flatten(program, &owner, part, depth + 1, state)?;
+					// Types resolve in one module, so a part from another module must name its types the same way there.
+					if part_owner != owner
+						&& params
+							.iter()
+							.any(|parameter| !names_same_type(program, &owner, &part_owner, parameter))
+					{
+						return Err(format!(
+							"its part `{part}` names types of another module. The most likely cause is a signature composed from signatures of two modules. Declare the combined signature in the module whose types its parameters name, or `use` those types where it is declared. See {}.",
+							crate::online_docs_url(SIGNATURES_DOCS_PATH)
+						));
+					}
+					(params, return_type)
+				}
+				SignaturePart::Inline { params, return_type } => (params.clone(), return_type.clone()),
+			};
+
+			for parameter in part_params {
+				let Nodes::Parameter { name, r#type } = parameter.node() else {
+					continue;
+				};
+				// A signature has fewer than ten parameters in practice, so the linear search over the parameters merged so
+				// far stays trivial; it runs once per composed signature at compile time.
+				match params.iter().find_map(|existing| match existing.node() {
+					Nodes::Parameter {
+						name: existing_name,
+						r#type: existing_type,
+					} if existing_name == name => Some(existing_type),
+					_ => None,
+				}) {
+					// Two parts that take the same parameter take it once.
+					Some(existing) if existing == r#type => {}
+					Some(existing) => {
+						return Err(format!(
+							"its parts take parameter `{name}` as both `{existing}` and `{type}`. The most likely cause is two signatures that use one parameter name for different things. Rename one of them. See {}.",
+							crate::online_docs_url(SIGNATURES_DOCS_PATH)
+						));
+					}
+					None => params.push(parameter),
+				}
+			}
+
+			if part_return != TypeName::Named("void") {
+				if return_type != TypeName::Named("void") && return_type != part_return {
+					return Err(format!(
+						"its parts return both `{return_type}` and `{part_return}`. The most likely cause is two signatures that each declare a return type. Return `void` from all but one of them. See {}.",
+						crate::online_docs_url(SIGNATURES_DOCS_PATH)
+					));
+				}
+				return_type = part_return;
+			}
+		}
+
+		Ok((params, return_type, owner))
+	})();
+
+	state.active.remove(&key);
+	if let Ok(flattened) = &result {
+		state.cache.insert(key, flattened.clone());
+	}
+	result
 }
 
 /// Reports whether `parameter`'s type names the same declaration from the modules at `a` and `b`. A built-in type,
@@ -187,10 +232,23 @@ pub(crate) fn resolve<'p, 'a>(
 	path: &'a str,
 	depth: usize,
 ) -> Option<(Vec<&'a str>, &'p Node<'a>)> {
+	let mut state = ResolveState::default();
+	resolve_with_state(program, scope, path, depth, &mut state)
+}
+
+/// Resolves `path` from `scope` while tracking active lookups and a step budget in `state`.
+fn resolve_with_state<'p, 'a>(
+	program: &'p Node<'a>,
+	scope: &[&'a str],
+	path: &'a str,
+	depth: usize,
+	state: &mut ResolveState<'a>,
+) -> Option<(Vec<&'a str>, &'p Node<'a>)> {
 	// A `use` that names itself through others would never end.
-	if depth > MAX_SIGNATURE_DEPTH {
+	if depth > MAX_SIGNATURE_DEPTH || state.steps >= MAX_RESOLVE_STEPS {
 		return None;
 	}
+	state.steps += 1;
 
 	// The module the path starts from, its own path, and the segments after it.
 	let (module_path, module, rest): (Vec<&'a str>, &'p Node<'a>, &'a str) = if let Some(rest) = path.strip_prefix("::") {
@@ -222,7 +280,7 @@ pub(crate) fn resolve<'p, 'a>(
 			first => {
 				let (owner, declaration) = (0..=scope.len())
 					.rev()
-					.find_map(|outer| lookup(program, &scope[..outer], first, depth))?;
+					.find_map(|outer| lookup(program, &scope[..outer], first, depth, state))?;
 				if rest.is_empty() {
 					return Some((owner, declaration));
 				}
@@ -260,8 +318,15 @@ fn walk<'p, 'a>(mut path: Vec<&'a str>, mut module: &'p Node<'a>, rest: &'a str)
 
 /// Finds `name` among the declarations of the scope at `scope` as code inside it sees them: its own declarations,
 /// then the names its `use` declarations bring in, explicit ones first.
-fn lookup<'p, 'a>(program: &'p Node<'a>, scope: &[&'a str], name: &str, depth: usize) -> Option<(Vec<&'a str>, &'p Node<'a>)> {
-	let Nodes::Scope { children, .. } = scope_at(program, scope)?.node() else {
+fn lookup<'p, 'a>(
+	program: &'p Node<'a>,
+	scope: &[&'a str],
+	name: &'a str,
+	depth: usize,
+	state: &mut ResolveState<'a>,
+) -> Option<(Vec<&'a str>, &'p Node<'a>)> {
+	let scope_node = scope_at(program, scope)?;
+	let Nodes::Scope { children, .. } = scope_node.node() else {
 		return None;
 	};
 
@@ -272,29 +337,42 @@ fn lookup<'p, 'a>(program: &'p Node<'a>, scope: &[&'a str], name: &str, depth: u
 		return Some((scope.to_vec(), declaration));
 	}
 
+	let key = (scope_node as *const Node<'a>, name);
+	if !state.active.insert(key) {
+		return None;
+	}
+
 	let uses = || {
 		children.iter().filter_map(|child| match child.node() {
 			Nodes::Use { path, glob } => Some((*path, *glob)),
 			_ => None,
 		})
 	};
-	if let Some((path, _)) = uses().find(|(path, glob)| !glob && path.rsplit("::").next() == Some(name)) {
-		return resolve(program, scope, path, depth + 1);
-	}
-	uses().filter(|(_, glob)| *glob).find_map(|(path, _)| {
-		let (owner, module) = resolve(program, scope, path, depth + 1)?;
-		let Nodes::Scope {
-			name: module_name,
-			children,
-		} = module.node()
-		else {
-			return None;
-		};
-		let declaration = children.iter().find(|child| child.name() == Some(name))?;
-		let mut owner = owner;
-		owner.push(module_name);
-		Some((owner, declaration))
-	})
+	let found = if let Some((path, _)) = uses().find(|(path, glob)| !glob && path.rsplit("::").next() == Some(name)) {
+		resolve_with_state(program, scope, path, depth + 1, state)
+	} else {
+		let mut visited_modules = FxHashSet::default();
+		uses().filter(|(_, glob)| *glob).find_map(|(path, _)| {
+			let (owner, module) = resolve_with_state(program, scope, path, depth + 1, state)?;
+			if !visited_modules.insert(module as *const Node<'a>) {
+				return None;
+			}
+			let Nodes::Scope {
+				name: module_name,
+				children,
+			} = module.node()
+			else {
+				return None;
+			};
+			let declaration = children.iter().find(|child| child.name() == Some(name))?;
+			let mut owner = owner;
+			owner.push(module_name);
+			Some((owner, declaration))
+		})
+	};
+
+	state.active.remove(&key);
+	found
 }
 
 /// Returns the scope at `path`, a list of module names from the program root.

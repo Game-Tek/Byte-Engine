@@ -155,9 +155,9 @@ pub struct EasingState {
 impl Easing {
 	fn new(duration: f32, shape: Shape, parameter: f32) -> Self {
 		Self {
-			duration: duration.max(0.0),
+			duration: if duration.is_finite() && duration > 0.0 { duration } else { 0.0 },
 			shape,
-			parameter,
+			parameter: if parameter.is_finite() { parameter } else { 0.0 },
 		}
 	}
 
@@ -307,14 +307,21 @@ impl Default for Spring {
 
 impl Spring {
 	pub fn mass(self, mass: f32) -> Self {
+		let mass = if mass.is_finite() && mass > 0.0 { mass } else { 1.0 };
 		Self { mass, ..self }
 	}
 
 	pub fn stiffness(self, stiffness: f32) -> Self {
+		let stiffness = if stiffness.is_finite() && stiffness >= 0.0 {
+			stiffness
+		} else {
+			0.0
+		};
 		Self { stiffness, ..self }
 	}
 
 	pub fn damping(self, damping: f32) -> Self {
+		let damping = if damping.is_finite() && damping >= 0.0 { damping } else { 0.0 };
 		Self { damping, ..self }
 	}
 }
@@ -334,20 +341,49 @@ impl Motion for Spring {
 	fn retarget(&self, _: &mut SpringState, _: f32) {}
 
 	fn step(&self, state: &mut SpringState, target: f32, seconds: f32) {
-		let seconds = seconds.min(MAX_SPRING_STEP);
-		debug_assert!(
-			self.mass.is_finite() && self.mass > 0.0,
-			"Spring mass is invalid. The most likely cause is building a spring with `Spring::mass` of 0 or less. Give it a positive mass."
-		);
-		if seconds <= 0.0 {
+		if !target.is_finite() {
+			state.value = 0.0;
+			state.velocity = 0.0;
 			return;
 		}
+		if !state.value.is_finite() || !state.velocity.is_finite() {
+			state.value = target;
+			state.velocity = 0.0;
+			return;
+		}
+		if !seconds.is_finite() || seconds <= 0.0 {
+			return;
+		}
+		let seconds = seconds.min(MAX_SPRING_STEP);
+		let mass = if self.mass.is_finite() && self.mass > 0.0 { self.mass } else { 1.0 };
+		let stiffness = if self.stiffness.is_finite() && self.stiffness >= 0.0 {
+			self.stiffness
+		} else {
+			0.0
+		};
+		let damping = if self.damping.is_finite() && self.damping >= 0.0 {
+			self.damping
+		} else {
+			0.0
+		};
 		// The exact motion of a damped spring over the step, so a stiff or heavily damped one can't gain energy from a
 		// long frame, as it would from adding up forces.
-		let pull = self.stiffness / self.mass;
-		let drag = self.damping / (2.0 * self.mass);
+		let pull = stiffness / mass;
+		let drag = damping / (2.0 * mass);
+		// A spring with zero stiffness or non-finite parameters has no restoring force toward `target`; snap instead of
+		// spinning forever.
+		if !pull.is_finite() || !drag.is_finite() || pull <= 0.0 {
+			state.value = target;
+			state.velocity = 0.0;
+			return;
+		}
 		let (offset, velocity) = (state.value - target, state.velocity);
 		let rate = (drag * drag - pull).abs().sqrt();
+		if !rate.is_finite() {
+			state.value = target;
+			state.velocity = 0.0;
+			return;
+		}
 		// How much of the offset is left, and how far the speed carries it, by the end of the step.
 		let (left, carried) = if rate * seconds < 1e-3 {
 			let fade = (-drag * seconds).exp();
@@ -360,8 +396,15 @@ impl Motion for Spring {
 			let (slow, fast) = ((-(drag - rate) * seconds).exp(), (-(drag + rate) * seconds).exp());
 			((slow + fast) * 0.5, (slow - fast) * 0.5 / rate)
 		};
-		state.value = target + offset * left + (velocity + drag * offset) * carried;
-		state.velocity = velocity * left - (pull * offset + drag * velocity) * carried;
+		let next_value = target + offset * left + (velocity + drag * offset) * carried;
+		let next_velocity = velocity * left - (pull * offset + drag * velocity) * carried;
+		if next_value.is_finite() && next_velocity.is_finite() {
+			state.value = next_value;
+			state.velocity = next_velocity;
+		} else {
+			state.value = target;
+			state.velocity = 0.0;
+		}
 	}
 
 	fn is_settled(&self, state: &SpringState, target: f32) -> bool {
@@ -389,12 +432,19 @@ impl Smoothing {
 	/// Sets the share of the distance that's still left after one second, between 0 and 1. Lower is snappier.
 	pub fn retention(self, retention: f32) -> Self {
 		Self {
-			retention: retention.clamp(0.0, 1.0),
+			retention: if retention.is_finite() {
+				retention.clamp(0.0, 1.0)
+			} else {
+				0.0
+			},
 		}
 	}
 
 	/// Sets the time in seconds it takes to close half of the distance left.
 	pub fn half_life(self, seconds: f32) -> Self {
+		if !seconds.is_finite() || seconds <= 0.0 {
+			return self.retention(0.0);
+		}
 		self.retention(0.5f32.powf(1.0 / seconds.max(f32::EPSILON)))
 	}
 }
@@ -501,10 +551,10 @@ impl<V: Animatable, M: Motion> Animation<V, M> {
 
 	/// Whether every lane has reached the target and stopped.
 	pub fn is_settled(&self) -> bool {
-		self.lanes
-			.iter()
-			.enumerate()
-			.all(|(index, lane)| self.motion.is_settled(lane, self.target.lane(index)))
+		self.lanes.iter().enumerate().all(|(index, lane)| {
+			let target = self.target.lane(index);
+			!target.is_finite() || self.motion.is_settled(lane, target)
+		})
 	}
 
 	/// Advances the animation by `elapsed` and returns where it stands. Once every lane settles, it stands exactly at
@@ -513,14 +563,32 @@ impl<V: Animatable, M: Motion> Animation<V, M> {
 	/// A run and the engine call this each frame; call it yourself to move an animation outside a UI engine.
 	pub fn step(&mut self, elapsed: MediaTime) -> V {
 		let seconds = elapsed.as_seconds_f32();
+		if !seconds.is_finite() {
+			return self.current();
+		}
 		for (index, lane) in self.lanes.iter_mut().enumerate() {
 			let target = self.target.lane(index);
+			if !target.is_finite() {
+				*lane = self.motion.rest(0.0);
+				continue;
+			}
+			if !M::value(lane).is_finite() {
+				*lane = self.motion.rest(target);
+				continue;
+			}
 			if !self.motion.is_settled(lane, target) {
 				self.motion.step(lane, target, seconds);
+				if !M::value(lane).is_finite() {
+					*lane = self.motion.rest(target);
+				}
 			}
 		}
 		if self.is_settled() {
-			self.snap(self.target);
+			let settled_target = V::from_lanes(|index| {
+				let target = self.target.lane(index);
+				if target.is_finite() { target } else { 0.0 }
+			});
+			self.snap(settled_target);
 		}
 		self.current()
 	}
@@ -530,11 +598,17 @@ impl<V: Animatable> Animation<V, Spring> {
 	/// Heads the animation to `target` from `current`, already moving at `velocity` units per second, such as content
 	/// a fling hands to a spring.
 	pub(crate) fn launch(&mut self, target: V, current: V, velocity: V) {
-		self.target = target;
+		self.target = V::from_lanes(|index| {
+			let lane = target.lane(index);
+			if lane.is_finite() { lane } else { 0.0 }
+		});
 		for (index, lane) in self.lanes.iter_mut().enumerate() {
+			let target_lane = self.target.lane(index);
+			let current_lane = current.lane(index);
+			let velocity_lane = velocity.lane(index);
 			*lane = SpringState {
-				value: current.lane(index),
-				velocity: velocity.lane(index),
+				value: if current_lane.is_finite() { current_lane } else { target_lane },
+				velocity: if velocity_lane.is_finite() { velocity_lane } else { 0.0 },
 			};
 		}
 	}
@@ -699,5 +773,27 @@ mod tests {
 		let mut instant = Animation::new(0.0, ease_out(0.0));
 		instant.set_target(1.0);
 		assert_eq!(instant.step(MediaTime::ZERO), 1.0);
+	}
+
+	#[test]
+	fn degenerate_spring_and_non_finite_targets_settle_cleanly() {
+		for spring in [
+			Spring::default().mass(0.0).stiffness(380.0).damping(16.0),
+			Spring::default().mass(-5.0).stiffness(f32::NAN).damping(f32::INFINITY),
+			Spring::default().mass(1e-38).stiffness(380.0).damping(16.0),
+			Spring::default().stiffness(0.0).damping(0.0),
+		] {
+			let mut animation = Animation::new(0.0f32, spring);
+			animation.set_target(100.0);
+			run(&mut animation, 1.0 / 60.0, 600);
+			assert!(animation.is_settled(), "spring {spring:?} failed to settle");
+			assert!(animation.current().is_finite());
+		}
+
+		let mut nan_target = Animation::new(5.0f32, Spring::default());
+		nan_target.set_target(f32::NAN);
+		assert!(nan_target.is_settled());
+		let value = nan_target.step(MediaTime::from_millis(16));
+		assert!(value.is_finite());
 	}
 }

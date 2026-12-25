@@ -193,6 +193,7 @@ pub struct BufferMemberLayout {
 	pub(in super::super) offset: usize,
 	pub(in super::super) value_type: ValueType,
 	pub(in super::super) count: usize,
+	pub(in super::super) is_array: bool,
 }
 
 impl BufferMemberLayout {
@@ -219,7 +220,13 @@ impl BufferMemberLayout {
 				count: self.count,
 			});
 		}
-		Ok(self.offset + self.value_type.size() * index)
+		self.value_type
+			.size()
+			.checked_mul(index)
+			.and_then(|delta| self.offset.checked_add(delta))
+			.ok_or_else(|| VmError::UnsupportedBufferLayout {
+				message: "Buffer element offset overflows addressable CPU memory. The most likely cause is an oversized array index or stride. Use a smaller index.".to_string(),
+			})
 	}
 }
 

@@ -7,6 +7,13 @@ use std::{alloc::Allocator, fmt, io::Cursor};
 
 use exr::prelude::{ReadChannels as _, ReadImage as _, ReadLayers as _};
 
+/// Maximum width or height accepted for a terrain height map.
+pub(crate) const MAX_HEIGHT_MAP_DIMENSION: u32 = 16_384;
+/// Maximum total samples accepted for a terrain height map (8192 × 8192 = 64M samples).
+const MAX_HEIGHT_MAP_SAMPLES: usize = 64 * 1024 * 1024;
+/// Maximum raw decoded pixel buffer accepted from PNG/EXR height-map decoders (512 MiB).
+const MAX_HEIGHT_MAP_DECODE_BYTES: usize = 512 * 1024 * 1024;
+
 /// The `HeightMap` struct holds a height map's samples while a terrain bake turns them into heights.
 ///
 /// Decode one with [`decode_height_map_in`], then pass it to
@@ -34,6 +41,8 @@ pub enum HeightMapError {
 	UnsupportedPng,
 	/// The image has fewer than two samples on a side.
 	TooSmall,
+	/// The image exceeds the maximum supported dimensions or sample count.
+	TooLarge,
 	/// An EXR sample is infinite or not a number.
 	NonFiniteSample,
 	/// The file is malformed or its extension doesn't match its contents.
@@ -51,6 +60,9 @@ impl fmt::Display for HeightMapError {
 			}
 			Self::TooSmall => {
 				"The height map has fewer than two samples on a side. The most likely cause is a wrong or empty export. Export a height map of at least 2 by 2 samples."
+			}
+			Self::TooLarge => {
+				"The height map dimensions exceed the supported limit. The most likely cause is an oversized or corrupt image header. Export a height map at most 16,384 samples per side and 64 million samples total."
 			}
 			Self::NonFiniteSample => {
 				"The height map EXR holds a sample that isn't a finite number. The most likely cause is an unfilled region in the source. Fill every sample before exporting it."
@@ -80,7 +92,10 @@ pub fn decode_height_map_in<'a>(encoded: &[u8], allocator: &'a dyn Allocator) ->
 /// Reads the first channel of every PNG pixel as a fraction of the bit depth's largest integer.
 fn decode_png_in<'a>(encoded: &[u8], allocator: &'a dyn Allocator) -> Result<HeightMap<'a>, HeightMapError> {
 	// No transformations: a 16-bit map must keep all 16 bits, and the decoder would otherwise expand palettes.
-	let mut reader = png::Decoder::new(Cursor::new(encoded))
+	let limits = png::Limits {
+		bytes: MAX_HEIGHT_MAP_DECODE_BYTES,
+	};
+	let mut reader = png::Decoder::new_with_limits(Cursor::new(encoded), limits)
 		.read_info()
 		.map_err(|_| HeightMapError::InvalidData)?;
 	let info = reader.info();
@@ -97,12 +112,34 @@ fn decode_png_in<'a>(encoded: &[u8], allocator: &'a dyn Allocator) -> Result<Hei
 		_ => return Err(HeightMapError::UnsupportedPng),
 	};
 	let extent = [info.width, info.height];
-	let mut pixels = vec![0; reader.output_buffer_size().ok_or(HeightMapError::InvalidData)?];
+	if extent.iter().any(|&side| side < 2) {
+		return Err(HeightMapError::TooSmall);
+	}
+	if extent.iter().any(|&side| side > MAX_HEIGHT_MAP_DIMENSION) {
+		return Err(HeightMapError::TooLarge);
+	}
+	let sample_count = (extent[0] as usize)
+		.checked_mul(extent[1] as usize)
+		.filter(|&count| count <= MAX_HEIGHT_MAP_SAMPLES)
+		.ok_or(HeightMapError::TooLarge)?;
+	let output_size = reader
+		.output_buffer_size()
+		.ok_or(HeightMapError::InvalidData)?;
+	if output_size > MAX_HEIGHT_MAP_DECODE_BYTES {
+		return Err(HeightMapError::TooLarge);
+	}
+	let mut pixels = Vec::new();
+	pixels
+		.try_reserve_exact(output_size)
+		.map_err(|_| HeightMapError::TooLarge)?;
+	pixels.resize(output_size, 0);
 	let frame = reader.next_frame(&mut pixels).map_err(|_| HeightMapError::InvalidData)?;
 	let pixel_size = channels * bytes_per_channel;
 
 	let mut values = Vec::new_in(allocator);
-	values.reserve_exact(extent[0] as usize * extent[1] as usize);
+	values
+		.try_reserve_exact(sample_count)
+		.map_err(|_| HeightMapError::TooLarge)?;
 	for row in pixels[..frame.buffer_size()].chunks_exact(frame.line_size) {
 		// Rows can carry padding past their last pixel, so only whole pixels are read.
 		let row = &row[..extent[0] as usize * pixel_size];
@@ -117,6 +154,36 @@ fn decode_png_in<'a>(encoded: &[u8], allocator: &'a dyn Allocator) -> Result<Hei
 
 /// Reads the height channel of an EXR's first layer: `Y`, else `R`, else the first channel in name order.
 fn decode_exr_in<'a>(encoded: &[u8], allocator: &'a dyn Allocator) -> Result<HeightMap<'a>, HeightMapError> {
+	// Inspect EXR header dimensions before allocating any channel buffers to block dimension bombs.
+	let meta = exr::meta::MetaData::read_from_buffered(Cursor::new(encoded), false)
+		.map_err(|_| HeightMapError::InvalidData)?;
+	let header = meta
+		.headers
+		.iter()
+		.find(|header| !header.deep)
+		.ok_or(HeightMapError::InvalidData)?;
+	let width = u32::try_from(header.layer_size.width()).map_err(|_| HeightMapError::TooLarge)?;
+	let height = u32::try_from(header.layer_size.height()).map_err(|_| HeightMapError::TooLarge)?;
+	if width < 2 || height < 2 {
+		return Err(HeightMapError::TooSmall);
+	}
+	if width > MAX_HEIGHT_MAP_DIMENSION || height > MAX_HEIGHT_MAP_DIMENSION {
+		return Err(HeightMapError::TooLarge);
+	}
+	let sample_count = header
+		.layer_size
+		.width()
+		.checked_mul(header.layer_size.height())
+		.filter(|&count| count <= MAX_HEIGHT_MAP_SAMPLES)
+		.ok_or(HeightMapError::TooLarge)?;
+	let estimated_bytes = sample_count
+		.checked_mul(header.channels.list.len().max(1))
+		.and_then(|samples| samples.checked_mul(4))
+		.ok_or(HeightMapError::TooLarge)?;
+	if estimated_bytes > MAX_HEIGHT_MAP_DECODE_BYTES {
+		return Err(HeightMapError::TooLarge);
+	}
+
 	// Bakes already run across the asset workers, and exr's thread pool can't be joined, so decode on this thread.
 	let image = exr::prelude::read()
 		.no_deep_data()
@@ -139,16 +206,22 @@ fn decode_exr_in<'a>(encoded: &[u8], allocator: &'a dyn Allocator) -> Result<Hei
 		u32::try_from(layer.size.width()).map_err(|_| HeightMapError::InvalidData)?,
 		u32::try_from(layer.size.height()).map_err(|_| HeightMapError::InvalidData)?,
 	];
+	let area = layer
+		.size
+		.width()
+		.checked_mul(layer.size.height())
+		.filter(|&count| count <= MAX_HEIGHT_MAP_SAMPLES)
+		.ok_or(HeightMapError::TooLarge)?;
 
 	let mut values = Vec::new_in(allocator);
-	values.reserve_exact(layer.size.area());
+	values.try_reserve_exact(area).map_err(|_| HeightMapError::TooLarge)?;
 	for value in channel.sample_data.values_as_f32() {
 		if !value.is_finite() {
 			return Err(HeightMapError::NonFiniteSample);
 		}
 		values.push(value);
 	}
-	if values.len() != layer.size.area() {
+	if values.len() != area {
 		return Err(HeightMapError::InvalidData);
 	}
 	Ok(HeightMap { extent, values })
@@ -261,5 +334,66 @@ pub(crate) mod tests {
 			decode_height_map_in(b"not an image", &Global).err(),
 			Some(HeightMapError::UnsupportedFormat)
 		);
+	}
+
+	/// Builds a PNG with a crafted IHDR claiming `width × height` pixels (valid CRC, no pixel data needed).
+	fn forged_png_header(width: u32, height: u32) -> Vec<u8> {
+		let mut png = grayscale_png(2, 2, png::BitDepth::Sixteen, &[0, 1, 2, 3]);
+		// IHDR data starts at byte 16 (8-byte signature + 4-byte length + 4-byte "IHDR").
+		png[16..20].copy_from_slice(&width.to_be_bytes());
+		png[20..24].copy_from_slice(&height.to_be_bytes());
+		// Recompute CRC32 over chunk type ("IHDR") + 13-byte IHDR data (bytes 12..29).
+		let crc = crc32_ieee(&png[12..29]);
+		png[29..33].copy_from_slice(&crc.to_be_bytes());
+		png
+	}
+
+	fn crc32_ieee(data: &[u8]) -> u32 {
+		let mut crc = 0xFFFF_FFFF_u32;
+		for &byte in data {
+			crc ^= u32::from(byte);
+			for _ in 0..8 {
+				crc = if crc & 1 != 0 {
+					(crc >> 1) ^ 0xEDB8_8320
+				} else {
+					crc >> 1
+				};
+			}
+		}
+		!crc
+	}
+
+	#[test]
+	fn oversized_png_dimension_bomb_is_rejected_before_allocating() {
+		let bomb = forged_png_header(30_000, 30_000);
+		assert_eq!(decode_height_map_in(&bomb, &Global).err(), Some(HeightMapError::TooLarge));
+	}
+
+	#[test]
+	fn oversized_exr_dimension_bomb_is_rejected_before_allocating() {
+		let mut bytes = Vec::new();
+		let layer = exr::prelude::Layer::new(
+			(2, 2),
+			exr::prelude::LayerAttributes::named("height"),
+			exr::prelude::Encoding::UNCOMPRESSED,
+			exr::prelude::SpecificChannels::build()
+				.with_channel("Y")
+				.with_pixels(|_: exr::prelude::Vec2<usize>| (0.5f32,)),
+		);
+		exr::prelude::Image::from_layer(layer)
+			.write()
+			.to_buffered(Cursor::new(&mut bytes))
+			.unwrap();
+		// Patch `dataWindow` (box2i: x_min, y_min, x_max, y_max) from [0, 0, 1, 1] to [0, 0, 29999, 29999].
+		let marker = b"dataWindow\0box2i\0";
+		let pos = bytes
+			.windows(marker.len())
+			.position(|w| w == marker)
+			.expect("EXR must contain dataWindow");
+		let box_start = pos + marker.len() + 4; // skip 4-byte attribute size
+		bytes[box_start + 8..box_start + 12].copy_from_slice(&29_999_i32.to_le_bytes());
+		bytes[box_start + 12..box_start + 16].copy_from_slice(&29_999_i32.to_le_bytes());
+
+		assert_eq!(decode_height_map_in(&bytes, &Global).err(), Some(HeightMapError::TooLarge));
 	}
 }

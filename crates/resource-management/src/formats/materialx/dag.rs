@@ -568,20 +568,52 @@ impl<'r, 'a> Resolver<'r, 'a> {
 
 	/// Turns every `<nodedef>` into a declaration, folding each one's inherited ports into it.
 	fn declare_declarations(&mut self) -> Result<(), ResolveError> {
+		let index_by_name = index_elements_by_name(&self.document.node_defs, self.allocator);
 		for (index, node_def) in self.document.node_defs.iter().enumerate() {
-			let chain = inheritance_chain(&self.document.node_defs, index, self.allocator, |node_def| node_def.inherit)?;
+			let chain = inheritance_chain(
+				&self.document.node_defs,
+				&index_by_name,
+				index,
+				self.allocator,
+				|node_def| node_def.inherit,
+			)?;
 
 			let mut inputs = Vec::new_in(self.allocator);
 			let mut tokens = Vec::new_in(self.allocator);
 			let mut outputs = Vec::new_in(self.allocator);
 
 			// The chain runs from the declaration outwards, so the nearest definition of a name wins.
-			for link in chain {
-				let link = &self.document.node_defs[link];
+			if chain.len() == 1 {
+				let link = &self.document.node_defs[chain[0]];
+				inputs.extend(link.inputs.iter().map(Port::from_input));
+				tokens.extend(link.tokens.iter().map(Port::from_input));
+				outputs.extend(link.outputs.iter().map(Port::from_output));
+			} else {
+				let mut seen_inputs = HashMap::with_hasher_in(FxBuildHasher, self.allocator);
+				let mut seen_tokens = HashMap::with_hasher_in(FxBuildHasher, self.allocator);
+				let mut seen_outputs = HashMap::with_hasher_in(FxBuildHasher, self.allocator);
+				for link in chain {
+					let link = &self.document.node_defs[link];
 
-				merge_by_name(&mut inputs, link.inputs.iter().map(Port::from_input));
-				merge_by_name(&mut tokens, link.tokens.iter().map(Port::from_input));
-				merge_by_name(&mut outputs, link.outputs.iter().map(Port::from_output));
+					merge_indexed(
+						&mut inputs,
+						&mut seen_inputs,
+						link.inputs.iter().map(Port::from_input),
+						|port| port.name,
+					);
+					merge_indexed(
+						&mut tokens,
+						&mut seen_tokens,
+						link.tokens.iter().map(Port::from_input),
+						|port| port.name,
+					);
+					merge_indexed(
+						&mut outputs,
+						&mut seen_outputs,
+						link.outputs.iter().map(Port::from_output),
+						|port| port.name,
+					);
+				}
 			}
 
 			let id = DeclarationId::new(self.declarations.len());
@@ -785,19 +817,30 @@ impl<'r, 'a> Resolver<'r, 'a> {
 		let colorspace = self.graphs[graph.index()].colorspace;
 		let file_prefix = self.graphs[graph.index()].file_prefix;
 
+		let index_by_name = index_elements_by_name(nodes, self.allocator);
 		for (index, node) in nodes.iter().enumerate() {
-			let chain = inheritance_chain(nodes, index, self.allocator, |node| node.inherit)?;
+			let chain = inheritance_chain(nodes, &index_by_name, index, self.allocator, |node| node.inherit)?;
 
 			let mut inputs = Vec::new_in(self.allocator);
 			let mut tokens = Vec::new_in(self.allocator);
 			let mut outputs = Vec::new_in(self.allocator);
 
-			for link in chain {
-				let link = &nodes[link];
+			if chain.len() == 1 {
+				let link = &nodes[chain[0]];
+				inputs.extend(link.inputs.iter());
+				tokens.extend(link.tokens.iter());
+				outputs.extend(link.outputs.iter());
+			} else {
+				let mut seen_inputs = HashMap::with_hasher_in(FxBuildHasher, self.allocator);
+				let mut seen_tokens = HashMap::with_hasher_in(FxBuildHasher, self.allocator);
+				let mut seen_outputs = HashMap::with_hasher_in(FxBuildHasher, self.allocator);
+				for link in chain {
+					let link = &nodes[link];
 
-				merge_by_name(&mut inputs, link.inputs.iter());
-				merge_by_name(&mut tokens, link.tokens.iter());
-				merge_by_name(&mut outputs, link.outputs.iter());
+					merge_indexed(&mut inputs, &mut seen_inputs, link.inputs.iter(), |port| port.name);
+					merge_indexed(&mut tokens, &mut seen_tokens, link.tokens.iter(), |port| port.name);
+					merge_indexed(&mut outputs, &mut seen_outputs, link.outputs.iter(), |port| port.name);
+				}
 			}
 
 			let declaration = self.select_declaration(node, &inputs, namespace)?;
@@ -1291,9 +1334,39 @@ fn declare_port<'a>(port: &Port<'a>) -> Input<'a> {
 	}
 }
 
+/// Maximum length of an `inherit` chain before resolution rejects the document.
+const MAX_INHERITANCE_DEPTH: usize = 64;
+
+/// Indexes each element's first occurrence by name so `inherit` lookups run in O(1).
+fn index_elements_by_name<'a, 'e, T: Named>(
+	elements: &'e [T],
+	allocator: Alloc<'a>,
+) -> HashMap<&'e str, usize, FxBuildHasher, Alloc<'a>> {
+	let mut map = HashMap::with_capacity_and_hasher_in(elements.len(), FxBuildHasher, allocator);
+	for (index, element) in elements.iter().enumerate() {
+		map.entry(element.name()).or_insert(index);
+	}
+	map
+}
+
+/// Appends elements whose name has not yet been seen, using `seen` to avoid quadratic scans.
+fn merge_indexed<'a, T>(
+	target: &mut Vec<T, Alloc<'a>>,
+	seen: &mut HashMap<&'a str, (), FxBuildHasher, Alloc<'a>>,
+	incoming: impl IntoIterator<Item = T>,
+	name_of: impl Fn(&T) -> &'a str,
+) {
+	for element in incoming {
+		if seen.insert(name_of(&element), ()).is_none() {
+			target.push(element);
+		}
+	}
+}
+
 /// Returns the elements an `inherit` chain visits, nearest first.
 fn inheritance_chain<'a, T: Named>(
 	elements: &[T],
+	index_by_name: &HashMap<&str, usize, FxBuildHasher, Alloc<'a>>,
 	start: usize,
 	allocator: Alloc<'a>,
 	inherit: impl Fn(&T) -> Option<&str>,
@@ -1303,23 +1376,22 @@ fn inheritance_chain<'a, T: Named>(
 
 	chain.push(start);
 
-	// Each level scans the whole document for the parent and the chain so far for a cycle. Authored MaterialX
-	// inheritance chains are a few levels deep, so the depth multiplies the document scan by a handful; a deep
-	// generated chain is the case that would need an index.
 	while let Some(parent) = inherit(&elements[current]) {
 		let name = elements[current].name();
 
-		let index =
-			elements
-				.iter()
-				.position(|element| element.name() == parent)
-				.ok_or_else(|| ResolveError::UnknownInheritance {
-					referrer: name.to_string(),
-					name: parent.to_string(),
-				})?;
+		let &index = index_by_name
+			.get(parent)
+			.ok_or_else(|| ResolveError::UnknownInheritance {
+				referrer: name.to_string(),
+				name: parent.to_string(),
+			})?;
 
 		if chain.contains(&index) {
 			return Err(ResolveError::InheritanceCycle { name: name.to_string() });
+		}
+
+		if chain.len() >= MAX_INHERITANCE_DEPTH {
+			return Err(ResolveError::InheritanceDepthExceeded { name: name.to_string() });
 		}
 
 		chain.push(index);

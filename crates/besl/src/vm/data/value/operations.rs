@@ -214,6 +214,8 @@ pub(crate) fn apply_comparison(operator: ComparisonOperator, left: &Value, right
 				return Err(VmError::mismatch("equality comparison for bool", format!("{:?}", operator)));
 			}
 		})),
+		(Value::U8(left), Value::U8(right)) => Ok(Value::Bool(compare_ord(operator, left, right))),
+		(Value::U16(left), Value::U16(right)) => Ok(Value::Bool(compare_ord(operator, left, right))),
 		(Value::U32(left), Value::U32(right)) => Ok(Value::Bool(compare_ord(operator, left, right))),
 		(Value::I32(left), Value::I32(right)) => Ok(Value::Bool(compare_ord(operator, left, right))),
 		(Value::F16(left), Value::F16(right)) => Ok(Value::Bool(compare_ord(operator, left, right))),
@@ -588,7 +590,8 @@ pub(crate) fn apply_scalar_ternary(
 	fn apply(operator: ScalarTernaryOperator, first: f32, second: f32, third: f32) -> f32 {
 		match operator {
 			ScalarTernaryOperator::Mix => first + (second - first) * third,
-			ScalarTernaryOperator::Clamp => first.clamp(second, third),
+			// Match GPU `clamp(x, lo, hi) = min(max(x, lo), hi)` so inverted or NaN bounds never panic.
+			ScalarTernaryOperator::Clamp => first.max(second).min(third),
 			ScalarTernaryOperator::Fma => first.mul_add(second, third),
 			ScalarTernaryOperator::Smoothstep => {
 				let t = ((third - first) / (second - first)).clamp(0.0, 1.0);
@@ -610,9 +613,9 @@ pub(crate) fn apply_scalar_ternary(
 		macro_rules! int_clamp {
 			(scalars: [$($s:ident),+], vecs: [$($v:ident),+]) => {
 				match (first, second, third) {
-					$((Value::$s(v), Value::$s(lo), Value::$s(hi)) => return Ok(Value::$s(*v.clamp(lo, hi))),)+
+					$((Value::$s(v), Value::$s(lo), Value::$s(hi)) => return Ok(Value::$s((*v).max(*lo).min(*hi))),)+
 					$((Value::$v(v), Value::$v(lo), Value::$v(hi)) => {
-						return Ok(Value::$v(std::array::from_fn(|i| v[i].clamp(lo[i], hi[i]))));
+						return Ok(Value::$v(std::array::from_fn(|i| v[i].max(lo[i]).min(hi[i]))));
 					})+
 					_ => {}
 				}

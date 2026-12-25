@@ -441,18 +441,13 @@ impl GraphicsApplication {
 				});
 			}));
 		}
-		let positive_rate = |name| {
-			application
-				.get_parameter(name)
-				.and_then(|parameter| parameter.parse::<f64>().ok())
-				.filter(|rate| *rate > 0.0)
-		};
 		// An unattended run paces itself, so no presentation cap applies.
-		let present_interval = positive_rate("max-frame-rate")
+		let present_interval = parse_rate_hz(application.get_parameter("max-frame-rate"))
 			.filter(|_| unattended.is_none())
 			.map(|rate| std::time::Duration::from_secs_f64(1.0 / rate));
 		renderer.set_present_interval(present_interval);
-		let simulation_step = positive_rate("simulation-rate").map(|rate| MediaTime::from_seconds_f64(1.0 / rate));
+		let simulation_step =
+			parse_rate_hz(application.get_parameter("simulation-rate")).map(|rate| MediaTime::from_seconds_f64(1.0 / rate));
 		let render_on_demand = application
 			.get_parameter("render-on-demand")
 			.is_some_and(|parameter| parameter.as_bool_simple());
@@ -485,7 +480,10 @@ impl GraphicsApplication {
 		let metrics_out = application
 			.get_parameter("metrics-out")
 			.map(|parameter| std::path::PathBuf::from(parameter.value()));
-		let destination = application.get_parameter("debug.streams").map(|parameter| parameter.value());
+		let destination = application
+			.get_parameter("debug.streams")
+			.map(Parameter::value)
+			.filter(|value| !value.is_empty());
 		let streams = (destination.is_some() || console_running).then(|| {
 			let changes_only = application
 				.get_parameter("debug.streams.changes-only")
@@ -619,7 +617,13 @@ impl GraphicsApplication {
 	/// The size in pixels of the window `id` and its UI scale, from its last resize.
 	fn window_pixels(&self, id: ghi::platform::window::WindowId) -> Option<(crate::ui::Size, f32)> {
 		let (_, pixels, scale) = self.window_scales.iter().find(|(window, ..)| *window == id)?;
-		Some((*pixels, scale * self.ui_scale.0))
+		let combined = scale * self.ui_scale.0;
+		let effective_scale = if combined.is_finite() && combined > 0.0 {
+			combined
+		} else {
+			1.0
+		};
+		Some((*pixels, effective_scale))
 	}
 
 	/// Routes window events and returns whether close was requested; window state changes trigger redraws, raw input does not.
@@ -636,7 +640,7 @@ impl GraphicsApplication {
 		let (choices, port) = &mut self.accessibility;
 		port.drain(choices, crate::accessibility::SETTINGS);
 		let (analog, port) = &mut self.input.gamepad_analog;
-		port.drain(analog, GAMEPAD_SETTINGS);
+		drain_gamepad_analog(analog, port);
 		if let Some(gamepad) = self.input.gamepad_class {
 			// Defaults that change nothing are left out, so stick values skip them.
 			let GamepadAnalog {
@@ -1454,6 +1458,9 @@ impl GamepadAnalog {
 	};
 }
 
+/// Largest `input.gamepad.response-curve` exponent accepted so stick remapping stays numerically stable.
+const MAX_GAMEPAD_RESPONSE_CURVE: f32 = 10.0;
+
 /// Runtime-validated `input.gamepad.` dead-zone, response-curve, and actuation settings.
 const GAMEPAD_SETTINGS: &[crate::configuration::Setting<GamepadAnalog>] = &[
 	crate::configuration::Setting {
@@ -1510,11 +1517,10 @@ const GAMEPAD_SETTINGS: &[crate::configuration::Setting<GamepadAnalog>] = &[
 		value: |analog| crate::configuration::Read::Number(f64::from(analog.curve)),
 		apply: |analog, read| {
 			let curve = read.number() as f32;
-			if curve == 0.0 {
-				return Err(
-					"`input.gamepad.response-curve` was not set. The most likely cause is an exponent of 0, which would push every stick to full. Set it above 0, such as 1 for a straight response or 2 for finer control near rest."
-						.to_string(),
-				);
+			if !curve.is_finite() || curve <= 0.0 || curve > MAX_GAMEPAD_RESPONSE_CURVE {
+				return Err(format!(
+					"`input.gamepad.response-curve` was not set. The most likely cause is an exponent outside (0, {MAX_GAMEPAD_RESPONSE_CURVE}]. Set it above 0 and at most {MAX_GAMEPAD_RESPONSE_CURVE}, such as 1 for a straight response or 2 for finer control near rest."
+				));
 			}
 			Ok(GamepadAnalog { curve, ..analog })
 		},
@@ -1569,6 +1575,84 @@ fn dead_zone_outer(dead_zone: input::DeadZone, outer: f64, name: &str) -> Result
 	})
 }
 
+/// Drains queued `input.gamepad.` updates, validating paired bounds across the batch so alphabetical key order
+/// (such as `actuation.press` arriving before `actuation.release`) never rejects a valid pair.
+fn drain_gamepad_analog(analog: &mut GamepadAnalog, port: &crate::configuration::ConfigurationPort) {
+	let mut pending: Vec<(usize, crate::configuration::ConfigurationUpdate, Option<String>)> = Vec::new();
+	let mut index = 0usize;
+	while let Some(update) = port.read() {
+		pending.push((index, update, None));
+		index += 1;
+	}
+	if pending.is_empty() {
+		return;
+	}
+	let mut highest_applied: Vec<(String, usize)> = Vec::new();
+	loop {
+		let mut made_progress = false;
+		let mut remaining = Vec::new();
+		for (idx, update, _) in pending {
+			let superseded = highest_applied
+				.iter()
+				.any(|(name, applied_idx)| name == update.parameter() && *applied_idx > idx);
+			if superseded {
+				let reason = match crate::configuration::apply_setting(
+					*analog,
+					GAMEPAD_SETTINGS,
+					GAMEPAD_CONFIGURATION,
+					update.parameter(),
+					update.value(),
+				) {
+					Err(reason) => reason,
+					Ok(_) => format!(
+						"`{GAMEPAD_CONFIGURATION}{}` was not set. The most likely cause is that a later update to the same setting in the same batch superseded it. Send only the desired value.",
+						update.parameter()
+					),
+				};
+				port.not_set(update.id(), reason);
+				continue;
+			}
+			match crate::configuration::apply_setting(
+				*analog,
+				GAMEPAD_SETTINGS,
+				GAMEPAD_CONFIGURATION,
+				update.parameter(),
+				update.value(),
+			) {
+				Ok((updated, effective_value)) => {
+					*analog = updated;
+					port.set(update.id(), effective_value);
+					if let Some((_, applied_idx)) = highest_applied
+						.iter_mut()
+						.find(|(name, _)| name == update.parameter())
+					{
+						*applied_idx = (*applied_idx).max(idx);
+					} else {
+						highest_applied.push((update.parameter().to_owned(), idx));
+					}
+					made_progress = true;
+				}
+				Err(reason) => remaining.push((idx, update, Some(reason))),
+			}
+		}
+		pending = remaining;
+		if !made_progress || pending.is_empty() {
+			break;
+		}
+	}
+	for (_, update, reason) in pending {
+		port.not_set(
+			update.id(),
+			reason.unwrap_or_else(|| {
+				format!(
+					"`{GAMEPAD_CONFIGURATION}{}` was not set. The most likely cause is an out-of-range or conflicting bound. Check the paired inner/outer or press/release limits.",
+					update.parameter()
+				)
+			}),
+		);
+	}
+}
+
 /// The prefix of the accessibility settings: `accessibility.motion` and `accessibility.text-scale`.
 const ACCESSIBILITY_CONFIGURATION: &str = "accessibility.";
 /// The configuration prefix of the debug views, named `<pass>.<view>` inside it.
@@ -1611,13 +1695,38 @@ fn idle_wait(
 	}
 }
 
+/// Smallest valid frame or simulation rate in Hz, preventing `Duration` and `MediaTime` overflows.
+const MIN_RATE_HZ: f64 = 0.1;
+/// Largest valid frame or simulation rate in Hz, keeping fixed steps strictly above zero engine ticks.
+const MAX_RATE_HZ: f64 = 10_000.0;
+
+/// Parses a finite rate in Hz within [`MIN_RATE_HZ`]..=[`MAX_RATE_HZ`], logging a warning and ignoring invalid values.
+fn parse_rate_hz(parameter: Option<&Parameter>) -> Option<f64> {
+	let parameter = parameter?;
+	match parameter.parse::<f64>() {
+		Ok(rate) if rate.is_finite() && (MIN_RATE_HZ..=MAX_RATE_HZ).contains(&rate) => Some(rate),
+		_ => {
+			log::warn!(
+				"Ignored invalid `{}` rate '{}'. The most likely cause is a non-numeric, non-finite, or out-of-range value. Set `{}` to a rate between {MIN_RATE_HZ} and {MAX_RATE_HZ} Hz, such as 60.",
+				parameter.name(),
+				parameter.value(),
+				parameter.name(),
+			);
+			None
+		}
+	}
+}
+
 /// Parses the required positive FPS from `unattended` into a frame period; panics on invalid values.
 fn unattended_period(parameter: Option<&Parameter>) -> Option<std::time::Duration> {
 	parameter.map(|parameter| {
-		let rate = parameter.parse::<f64>().ok().filter(|rate| rate.is_finite() && *rate > 0.0);
+		let rate = parameter
+			.parse::<f64>()
+			.ok()
+			.filter(|rate| rate.is_finite() && (MIN_RATE_HZ..=MAX_RATE_HZ).contains(rate));
 		let rate = rate.unwrap_or_else(|| {
 			panic!(
-				"The `unattended` parameter has no valid rendering rate: '{}'. The most likely cause is a bare `--unattended` or a value that is not a positive number. Pass a rate in frames per second, such as `--unattended=30`.",
+				"The `unattended` parameter has no valid rendering rate: '{}'. The most likely cause is a bare `--unattended` or a value outside {MIN_RATE_HZ}..={MAX_RATE_HZ} Hz. Pass a finite rate in frames per second between {MIN_RATE_HZ} and {MAX_RATE_HZ}, such as `--unattended=30`.",
 				parameter.value()
 			)
 		});
@@ -1653,10 +1762,13 @@ const TIED_RATE_TOLERANCE: i64 = 100;
 
 /// Splits `pending` into whole fixed steps (capped at `max_steps`, dropping excess debt to avoid spiral of death) and sub-step remainder.
 fn simulation_steps(pending: MediaTime, step: MediaTime, max_steps: u32) -> (u32, MediaTime) {
-	debug_assert!(
-		step > MediaTime::ZERO,
-		"Simulation step must be positive. The most likely cause is a zero or negative simulation rate."
-	);
+	if step <= MediaTime::ZERO {
+		log::warn!(
+			"Simulation step {} is not positive and was skipped. The most likely cause is a zero or negative simulation rate. Set `simulation-rate` to a rate between {MIN_RATE_HZ} and {MAX_RATE_HZ} Hz.",
+			step.as_ticks()
+		);
+		return (0, MediaTime::ZERO);
+	}
 	if pending < step {
 		return (0, pending);
 	}
@@ -1667,8 +1779,13 @@ fn simulation_steps(pending: MediaTime, step: MediaTime, max_steps: u32) -> (u32
 
 /// Returns whether `step` matches `present_interval` within `1 / TIED_RATE_TOLERANCE` (e.g. 59.94 Hz vs 60 Hz).
 fn rates_are_tied(step: MediaTime, present_interval: MediaTime) -> bool {
-	let difference = step.max(present_interval) - step.min(present_interval);
-	difference * TIED_RATE_TOLERANCE <= present_interval
+	if step <= MediaTime::ZERO || present_interval <= MediaTime::ZERO {
+		return false;
+	}
+	let difference = step.max(present_interval).as_ticks() - step.min(present_interval).as_ticks();
+	difference
+		.checked_mul(TIED_RATE_TOLERANCE)
+		.is_some_and(|scaled| scaled <= present_interval.as_ticks())
 }
 
 mod pipeline;

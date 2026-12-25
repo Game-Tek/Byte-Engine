@@ -335,6 +335,10 @@ fn offer_share(child: &IdedElement, offered: Size, shares: [Option<f32>; 2]) -> 
 	Size::new(pick(width, shares[0], offered.x()), pick(height, shares[1], offered.y()))
 }
 
+/// Maximum nesting depth traversed during UI measurement, placement, and paint ranking so deeply nested trees
+/// degrade cleanly instead of overflowing the call stack.
+const MAX_LAYOUT_DEPTH: usize = 256;
+
 /// Single-pass sizer: uses persistent cache for fixed/leaf nodes and per-pass [`Self::fits`] for fit containers.
 struct Measure<'t, 'a> {
 	tree: &'t retained_tree::RetainedTree,
@@ -348,7 +352,10 @@ struct Measure<'t, 'a> {
 
 impl Measure<'_, '_> {
 	/// Resolves the size of the element at `index` against the space its parent offers.
-	fn size(&mut self, index: usize, available: Size) -> Size {
+	fn size(&mut self, index: usize, available: Size, depth: usize) -> Size {
+		if depth >= MAX_LAYOUT_DEPTH {
+			return Size::new(0.0, 0.0);
+		}
 		let element = &self.tree.elements[index];
 		let container = match &element.primitive {
 			Primitives::Container(container) if container.width == Sizing::Fit || container.height == Sizing::Fit => container,
@@ -359,13 +366,13 @@ impl Measure<'_, '_> {
 		{
 			return size;
 		}
-		let size = self.content(index, container, available);
+		let size = self.content(index, container, available, depth);
 		self.fits[index] = Some((available, size));
 		size
 	}
 
 	/// Measures a fit container's flow children from zero to resolve its fit axes.
-	fn content(&mut self, index: usize, container: &Container, available: Size) -> Size {
+	fn content(&mut self, index: usize, container: &Container, available: Size, depth: usize) -> Size {
 		// Fit axes start at 0 so centering flows pack tightly instead of spreading across unknown space.
 		let resolve = |sizing: Sizing, available: f32| {
 			if sizing == Sizing::Fit {
@@ -382,8 +389,8 @@ impl Measure<'_, '_> {
 		let inner = container.inner_size(resolved);
 		// The flow starts inside the padding, and an empty container is as large as its padding on both sides.
 		let padding = container.padding;
-		let shares = self.fill_shares(index, container, inner, offered);
-		let (right, bottom) = self.extent(index, container, inner, offered, shares, padding.x(), padding.y());
+		let shares = self.fill_shares(index, container, inner, offered, depth);
+		let (right, bottom) = self.extent(index, container, inner, offered, shares, padding.x(), padding.y(), depth);
 		on_fit_axes(container, resolved, Size::new(right + padding.x(), bottom + padding.y()))
 	}
 
@@ -398,7 +405,11 @@ impl Measure<'_, '_> {
 		shares: [Option<f32>; 2],
 		x: f32,
 		y: f32,
+		depth: usize,
 	) -> (f32, f32) {
+		if depth + 1 >= MAX_LAYOUT_DEPTH {
+			return (x, y);
+		}
 		let tree = self.tree;
 		let mut cursor = Offset::new(x, y);
 		let (mut right, mut bottom) = (x, y);
@@ -408,7 +419,7 @@ impl Measure<'_, '_> {
 			if !in_flow(child) {
 				continue;
 			}
-			let child_size = self.size(child_index, offer_share(child, offered, shares));
+			let child_size = self.size(child_index, offer_share(child, offered, shares), depth + 1);
 			let output = container.flow.call(FlowInput::new(
 				inner,
 				cursor,
@@ -424,7 +435,14 @@ impl Measure<'_, '_> {
 	}
 
 	/// Computes equal main-axis free-space shares for `Sizing::Fill` flow children (`None` off the main axis).
-	fn fill_shares(&mut self, index: usize, container: &Container, inner: Size, offered: Size) -> [Option<f32>; 2] {
+	fn fill_shares(
+		&mut self,
+		index: usize,
+		container: &Container,
+		inner: Size,
+		offered: Size,
+		depth: usize,
+	) -> [Option<f32>; 2] {
 		let tree = self.tree;
 		let mut fills = [0u32; 2];
 		for &child_index in &tree.children[index] {
@@ -445,7 +463,7 @@ impl Measure<'_, '_> {
 		}
 		// A probe pass places the flow with every fill child at 0 on its filled axes; what's left is the free space.
 		let probe = [filled[0].then_some(0.0), filled[1].then_some(0.0)];
-		let (right, bottom) = self.extent(index, container, inner, offered, probe, 0.0, 0.0);
+		let (right, bottom) = self.extent(index, container, inner, offered, probe, 0.0, 0.0, depth);
 		let share =
 			|filled: bool, inner: f32, extent: f32, count: u32| filled.then(|| (inner - extent).max(0.0) / count as f32);
 		[
@@ -501,6 +519,7 @@ fn layout_elements<'a>(
 		size: Size,
 		root_size: Size,
 		offset: Offset,
+		depth: usize,
 		measure: &mut Measure,
 		slots: &mut [usize],
 		output: &mut Vec<LayoutElement, &bumpalo::Bump>,
@@ -523,6 +542,9 @@ fn layout_elements<'a>(
 			// The parent's placement loop writes the place it took.
 			position_choice: 0,
 		});
+		if depth + 1 >= MAX_LAYOUT_DEPTH {
+			return;
+		}
 		let Primitives::Container(container) = &element.primitive else {
 			return;
 		};
@@ -531,7 +553,7 @@ fn layout_elements<'a>(
 		let mut cursor = Offset::new(origin.x() + container.padding.x(), origin.y() + container.padding.y());
 		let inner = container.inner_size(size);
 		let offered = measure.offered_to_children(index, container, size);
-		let shares = measure.fill_shares(index, container, inner, offered);
+		let shares = measure.fill_shares(index, container, inner, offered, depth);
 		// Track flow children's far reach (matching fit extent) so components can detect overflow.
 		let (mut right, mut bottom) = (container.padding.x(), container.padding.y());
 		// Absolute-depth layers start from the viewport after ordinary flow children.
@@ -552,7 +574,7 @@ fn layout_elements<'a>(
 					(false, true) => offered,
 					(false, false) => offer_share(child, offered, shares),
 				};
-				let child_size = measure.size(child_index, available);
+				let child_size = measure.size(child_index, available, depth + 1);
 				// Absolute positions are anchored to the parent's box, at the first of their places that is clear.
 				let absolute = child_container.and_then(|value| value.position.resolve(origin, size, child_size));
 				let flow_output = match absolute {
@@ -571,6 +593,7 @@ fn layout_elements<'a>(
 					child_size,
 					root_size,
 					flow_output.child_offset(),
+					depth + 1,
 					measure,
 					slots,
 					output,
@@ -618,19 +641,25 @@ fn layout_elements<'a>(
 	}
 
 	// Assigns contiguous z-paint ranks per subtree (parent before children, sorted by relative depth).
+	#[allow(clippy::too_many_arguments)]
 	fn rank(
 		tree: &retained_tree::RetainedTree,
 		index: usize,
+		depth: usize,
 		next: &mut u32,
 		slots: &[usize],
 		siblings: &mut Vec<(i32, usize), &bumpalo::Bump>,
 		layers: &mut Layers<'_>,
 		output: &mut [LayoutElement],
 	) {
-		let position = &mut output[slots[index]].position;
+		let slot = slots[index];
+		if slot == usize::MAX || depth >= MAX_LAYOUT_DEPTH {
+			return;
+		}
+		let position = &mut output[slot].position;
 		*position = Location3::new(position.x(), position.y(), *next);
 		*next += 1;
-		if !matches!(tree.elements[index].primitive, Primitives::Container(_)) {
+		if depth + 1 >= MAX_LAYOUT_DEPTH || !matches!(tree.elements[index].primitive, Primitives::Container(_)) {
 			return;
 		}
 		// Every level sorts its own tail of the shared scratch list.
@@ -639,7 +668,7 @@ fn layout_elements<'a>(
 		let end = siblings.len();
 		for sibling in start..end {
 			let child = siblings[sibling].1;
-			rank(tree, child, next, slots, siblings, layers, output);
+			rank(tree, child, depth + 1, next, slots, siblings, layers, output);
 		}
 		siblings.truncate(start);
 	}
@@ -699,11 +728,11 @@ fn layout_elements<'a>(
 	let mut roots = Vec::new_in(frame_allocator);
 	roots.extend((0..tree.elements.len()).filter(|&index| tree.parent(index).is_none()));
 	let mut slots = Vec::with_capacity_in(tree.elements.len(), frame_allocator);
-	slots.resize(tree.elements.len(), 0);
+	slots.resize(tree.elements.len(), usize::MAX);
 	// Roots are placed apart from `place`'s child loop, which stays as small as the hot recursion needs.
 	for &root in &roots {
 		let element = &tree.elements[root];
-		let size = measure.size(root, available_space);
+		let size = measure.size(root, available_space, 0);
 		// A root's parent box is the viewport.
 		let absolute = match &element.primitive {
 			Primitives::Container(container) => container.position.resolve(Offset::new(0.0, 0.0), available_space, size),
@@ -716,6 +745,7 @@ fn layout_elements<'a>(
 			size,
 			available_space,
 			offset,
+			0,
 			&mut measure,
 			&mut slots,
 			&mut elements,
@@ -733,11 +763,11 @@ fn layout_elements<'a>(
 	queue(tree, &roots, &mut siblings, &mut layers);
 	for sibling in 0..siblings.len() {
 		let root = siblings[sibling].1;
-		rank(tree, root, &mut next, &slots, &mut siblings, &mut layers, &mut elements);
+		rank(tree, root, 0, &mut next, &slots, &mut siblings, &mut layers, &mut elements);
 	}
 	// Rank absolute-depth layers above ordinary content in `(depth, discovery)` order; nested layers queue after their host.
 	while let Some(index) = layers.pop() {
-		rank(tree, index, &mut next, &slots, &mut siblings, &mut layers, &mut elements);
+		rank(tree, index, 0, &mut next, &slots, &mut siblings, &mut layers, &mut elements);
 	}
 	elements
 }
@@ -1115,5 +1145,15 @@ mod tests {
 			assert!((placed[1].position.x() - x).abs() < 1e-3, "{:?}", placed[1].position);
 			assert!((placed[1].position.y() - 28.0).abs() < 1e-3, "{:?}", placed[1].position);
 		}
+	}
+
+	#[test]
+	fn deeply_nested_tree_caps_recursion_depth_without_stack_overflow() {
+		const DEPTH: usize = 2_000;
+		let containers = (0..DEPTH).map(|_| detached_container(|c| c.size(Sizing::fit())));
+		let relations: std::vec::Vec<(usize, usize)> = (0..DEPTH - 1).map(|i| (i, i + 1)).collect();
+		let placed = layout(containers, &relations, Size::new(800, 600));
+		assert!(!placed.is_empty());
+		assert!(placed.len() <= super::MAX_LAYOUT_DEPTH);
 	}
 }

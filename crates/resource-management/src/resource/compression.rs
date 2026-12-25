@@ -24,6 +24,12 @@ const PROBE_WINDOWS: usize = 4;
 const BLOCK_COUNT_SIZE: usize = 4;
 /// Bytes in each block table entry: the decoded size, the stored size, then the element size.
 const BLOCK_ENTRY_SIZE: usize = 24;
+/// Maximum decoded byte size accepted for any single compressed block (64 MiB).
+pub(crate) const MAX_BLOCK_DECODED_SIZE: usize = 64 * 1024 * 1024;
+/// Maximum expansion ratio accepted for a single LZ4-compressed block.
+const MAX_LZ4_EXPANSION_RATIO: usize = 256;
+/// Maximum expansion ratio accepted for a single meshopt array-coded block.
+const MAX_ARRAY_EXPANSION_RATIO: usize = 1024;
 
 /// Selects the explicit storage and delivery encoding for one resource payload.
 ///
@@ -198,15 +204,15 @@ impl Coding {
 		match self {
 			Self::Raw => Some(size),
 			Self::Lz4 => maximum_compressed_size(size),
-			Self::Array(element) => Some(maximum_compressed_size(size)?.max(array::maximum_encoded_size(size, element))),
+			Self::Array(element) => Some(maximum_compressed_size(size)?.max(array::maximum_encoded_size(size, element)?)),
 		}
 	}
 }
 
 /// Chooses how to code the `segment` of `data`.
 ///
-/// A segment is an array when it is exactly one of `streams` and that stream records an element size. Arrays of floats
-/// or integers look dense to the LZ4 probe however well their coder does, so they skip it.
+/// A segment is an array when it is exactly one of `streams` and that stream records an element size supported by the
+/// array coder. Arrays of floats or integers look dense to the LZ4 probe however well their coder does, so they skip it.
 fn choose_coding(data: &[u8], segment: Range<usize>, streams: &[StreamDescription]) -> Coding {
 	if segment.len() < MINIMUM_COMPRESSION_SIZE {
 		return Coding::Raw;
@@ -214,7 +220,8 @@ fn choose_coding(data: &[u8], segment: Range<usize>, streams: &[StreamDescriptio
 	let element_size = streams
 		.iter()
 		.filter(|stream| stream.offset() == segment.start && stream.size() == segment.len())
-		.find_map(StreamDescription::element_size);
+		.find_map(StreamDescription::element_size)
+		.filter(|&element_size| array::is_supported(segment.len(), element_size));
 	match element_size {
 		Some(element_size) => Coding::Array(element_size),
 		None if probe_suggests_savings(&data[segment]) => Coding::Lz4,
@@ -229,8 +236,10 @@ fn choose_coding(data: &[u8], segment: Range<usize>, streams: &[StreamDescriptio
 /// [`Coding::maximum_size`].
 fn append_block(payload: &mut Vec<u8>, segment: &[u8], coding: Coding) -> (usize, usize) {
 	let start = payload.len();
-	if let Coding::Array(element_size) = coding {
-		payload.resize(start + array::maximum_encoded_size(segment.len(), element_size), 0);
+	if let Coding::Array(element_size) = coding
+		&& let Some(bound) = array::maximum_encoded_size(segment.len(), element_size)
+	{
+		payload.resize(start + bound, 0);
 		if let Some(size) = array::encode(segment, element_size, &mut payload[start..])
 			&& is_worthwhile(segment.len(), size)
 		{
@@ -254,6 +263,18 @@ fn append_block(payload: &mut Vec<u8>, segment: &[u8], coding: Coding) -> (usize
 
 	payload.extend_from_slice(segment);
 	(segment.len(), 0)
+}
+
+/// Validates the block table of a CPU payload without allocating, returning the total decoded byte size.
+pub(crate) fn validated_decoded_size(payload: &[u8]) -> Result<usize, ()> {
+	let mut blocks = Blocks::parse(payload)?;
+	for block in &mut blocks {
+		let _ = block?;
+	}
+	if blocks.has_undecoded_bytes() {
+		return Err(());
+	}
+	Ok(blocks.decoded_offset)
 }
 
 /// Decodes a complete CPU payload into the exact post-decompression buffer.
@@ -385,9 +406,27 @@ impl<'a> Iterator for Blocks<'a> {
 			let decoded_size = size(&entry[..8])?;
 			let stored_size = size(&entry[8..16])?;
 			let element_size = size(&entry[16..])?;
-			// A compressed block larger than its decoded bytes is never kept, so a larger stored size means corrupt metadata.
-			if stored_size > decoded_size {
+			// A compressed block larger than its decoded bytes is never kept, and zero stored bytes cannot decode into
+			// non-empty output.
+			if stored_size > decoded_size || (stored_size == 0 && decoded_size > 0) {
 				return Err(());
+			}
+			// Guard against decompression bombs in compressed blocks before allocating scratch or output buffers.
+			if stored_size < decoded_size {
+				if decoded_size > MAX_BLOCK_DECODED_SIZE {
+					return Err(());
+				}
+				let max_ratio = if element_size != 0 {
+					if !array::is_supported(decoded_size, element_size) {
+						return Err(());
+					}
+					MAX_ARRAY_EXPANSION_RATIO
+				} else {
+					MAX_LZ4_EXPANSION_RATIO
+				};
+				if decoded_size > stored_size.saturating_mul(max_ratio) {
+					return Err(());
+				}
 			}
 			let (stored, data) = self.data.split_at_checked(stored_size).ok_or(())?;
 			let decoded_end = self.decoded_offset.checked_add(decoded_size).ok_or(())?;
@@ -599,5 +638,58 @@ mod tests {
 		let mut bytes = prepared.bytes;
 		bytes[28] = 0;
 		assert!(decompress_into(&bytes, &mut decoded).is_err());
+	}
+
+	#[test]
+	fn zero_stored_and_oversized_block_bombs_are_rejected() {
+		let make_single_block = |decoded_size: u64, stored_size: u64, element_size: u64, data: &[u8]| {
+			let mut bytes = Vec::new();
+			bytes.extend_from_slice(&1_u32.to_le_bytes());
+			bytes.extend_from_slice(&decoded_size.to_le_bytes());
+			bytes.extend_from_slice(&stored_size.to_le_bytes());
+			bytes.extend_from_slice(&element_size.to_le_bytes());
+			bytes.extend_from_slice(data);
+			bytes
+		};
+
+		// stored_size == 0 with decoded_size > 0 must be rejected.
+		let zero_stored = make_single_block(4096, 0, 0, &[]);
+		assert!(super::validated_decoded_size(&zero_stored).is_err());
+		let mut out = vec![0u8; 4096];
+		assert!(decompress_into(&zero_stored, &mut out).is_err());
+		let mut scratch = Vec::new();
+		assert!(decode_range_into(&zero_stored, 0..16, &mut out[..16], &mut scratch).is_err());
+
+		// Single block exceeding MAX_BLOCK_DECODED_SIZE must be rejected before allocation.
+		let huge_block = make_single_block((super::MAX_BLOCK_DECODED_SIZE as u64) + 4096, 16, 0, &[0u8; 16]);
+		assert!(super::validated_decoded_size(&huge_block).is_err());
+
+		// Extreme expansion ratio (> 256x for LZ4) must be rejected.
+		let ratio_bomb = make_single_block(100_000, 16, 0, &[0u8; 16]);
+		assert!(super::validated_decoded_size(&ratio_bomb).is_err());
+	}
+
+	#[test]
+	fn unsupported_stream_element_sizes_fall_back_safely_without_ffi_ub() {
+		let data = vec![42_u8; 4_099];
+		let mut out = vec![0_u8; 8_192];
+		for element_size in [0, 3, 5, 260, 1024] {
+			assert_eq!(super::array::maximum_encoded_size(data.len(), element_size), None);
+			assert_eq!(super::array::encode(&data, element_size, &mut out), None);
+		}
+		// Even if a StreamDescription with an unsupported element_size arrives via deserialization or truncation,
+		// `prepare` must fall back to LZ4 instead of passing an invalid element size to C++ meshopt FFI.
+		for element_size in [3_u16, 5, 260, 1024] {
+			let stream: StreamDescription = serde_json::from_str(&format!(
+				r#"{{"name":"odd","size":{},"offset":0,"element_size":{element_size}}}"#,
+				data.len()
+			))
+			.unwrap();
+			let prepared = prepare(&data, Some(&[stream]), ResourceCompressionPolicy::Enabled)
+				.expect("repetitive data should fall back to LZ4");
+			let mut decoded = vec![0; data.len()];
+			decompress_into(&prepared.bytes, &mut decoded).unwrap();
+			assert_eq!(decoded, data);
+		}
 	}
 }

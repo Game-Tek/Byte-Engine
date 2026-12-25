@@ -175,9 +175,10 @@ impl GPUThumbnailProcessor {
 		}
 		self.staging.reserve(&mut self.gpu.context, size);
 
-		// SAFETY: Every request waits for its submission, so no submitted work reads the staging buffer, and the mapping
-		// ends here.
-		let staging = unsafe { self.gpu.context.map_unsynchronized(self.staging.buffer) }.into_bytes();
+		// SAFETY: Every request waits for its submission, so no submitted work reads the staging buffer.
+		let mapping = unsafe { self.gpu.context.map_unsynchronized(self.staging.buffer) };
+		// SAFETY: The staging buffer stays mapped and unaliased for the slice's lifetime before the GPU copies are recorded.
+		let staging = unsafe { mapping.into_bytes() };
 		let mut used = Vec::with_capacity(textures.len());
 		let mut copies = Vec::with_capacity(textures.len());
 		for (texture, (offset, layout)) in textures.iter().zip(&layouts) {
@@ -455,8 +456,10 @@ impl GrowableBuffer {
 	/// Copies `bytes` to the start of the buffer, growing it first when they don't fit.
 	fn write(&mut self, context: &mut ghi::implementation::Context, bytes: &[u8]) {
 		self.reserve(context, bytes.len());
-		// SAFETY: Every request waits for its submission, so no submitted work reads the buffer, and the mapping ends here.
-		let mapped = unsafe { context.map_unsynchronized(self.buffer) }.into_bytes();
+		// SAFETY: Every request waits for its submission, so no submitted work reads the buffer.
+		let mapping = unsafe { context.map_unsynchronized(self.buffer) };
+		// SAFETY: The buffer remains mapped and unaliased for the slice's lifetime during the copy below.
+		let mapped = unsafe { mapping.into_bytes() };
 		mapped[..bytes.len()].copy_from_slice(bytes);
 	}
 }

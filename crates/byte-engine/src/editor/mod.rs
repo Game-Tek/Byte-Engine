@@ -280,6 +280,8 @@ pub(crate) struct EditorState {
 	event_cursor: Option<EventCursor>,
 	/// Whether the initial full entity snapshot has been loaded since opening.
 	scene_loaded: bool,
+	/// Whether [`Self::entities`] changed since the shell last took them, which waits for a gizmo drag to end.
+	scene_dirty: bool,
 	/// Cached inspected entities kept updated via incremental `Event::Entity` deltas.
 	entities: Vec<InspectedEntity>,
 	/// The search the overview's rows were last found for.
@@ -392,6 +394,7 @@ impl EditorRuntime {
 				ascii_ready: false,
 				event_cursor: None,
 				scene_loaded: false,
+				scene_dirty: false,
 				entities: Vec::new(),
 				searched: String::new(),
 				raised: None,
@@ -747,7 +750,6 @@ impl EditorRuntime {
 		};
 		self.state.event_cursor = Some(batch.cursor);
 
-		let mut scene_dirty = false;
 		let mut needs_full_resync = open && !self.state.scene_loaded;
 
 		for event in batch.events {
@@ -775,7 +777,7 @@ impl EditorRuntime {
 				} => {
 					if lagged {
 						needs_full_resync = true;
-					} else if self.state.scene_loaded && self.state.drag.is_none() {
+					} else if self.state.scene_loaded {
 						let debug_cam = self
 							.state
 							.viewport
@@ -786,7 +788,7 @@ impl EditorRuntime {
 							self.state
 								.entities
 								.retain(|entity| !removed.contains(&entity.handle().id()));
-							scene_dirty = true;
+							self.state.scene_dirty = true;
 						}
 						for entity in updated {
 							if Some(entity.handle()) == debug_cam {
@@ -796,7 +798,7 @@ impl EditorRuntime {
 								Some(existing) => *existing = entity,
 								None => self.state.entities.push(entity),
 							}
-							scene_dirty = true;
+							self.state.scene_dirty = true;
 						}
 					}
 					self.state
@@ -807,9 +809,13 @@ impl EditorRuntime {
 			}
 		}
 
-		if needs_full_resync && self.state.drag.is_none() {
+		if self.state.drag.is_some() {
+			// The shell shows the dragged entity where the pointer puts it, ahead of what the game reports, so it takes
+			// the game's changes once the drag ends.
+			self.state.scene_loaded &= !needs_full_resync;
+		} else if needs_full_resync {
 			self.state.refresh_scene(&mut self.ui.engine);
-		} else if scene_dirty && open && self.state.drag.is_none() {
+		} else if self.state.scene_dirty && open {
 			self.state.apply_entities_to_shell(&mut self.ui.engine);
 		}
 	}
@@ -2436,6 +2442,7 @@ impl EditorState {
 
 	/// Pushes `self.entities` into `engine`'s shell and recomputes filtered rows.
 	fn apply_entities_to_shell(&mut self, engine: &mut Engine<Shell>) {
+		self.scene_dirty = false;
 		let scene = scene::collect(&self.entities);
 		if scene != engine.ctx().scene {
 			let shell = engine.ctx_mut();
@@ -2998,6 +3005,116 @@ mod tests {
 			.expect("end fly");
 		runtime.step();
 		assert_eq!(runtime.state.thrust, [0.0; 3]);
+	}
+
+	/// A Move drag with Alt held moves the camera as far as the entity, and the editor keeps showing the entity there.
+	#[test]
+	fn a_move_drag_with_alt_held_brings_the_camera_and_keeps_the_entity_where_it_was_dropped() {
+		use crate::rendering::View;
+
+		let bus = MessageBus::default();
+		bus.observe().expect("observe bus");
+		let world = bus.new_scope("editor-carry-camera-test");
+		let inspector = DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		);
+		inspector.register_message(
+			TRANSFORMATION_UPDATE_MESSAGE_TYPE,
+			world.channel::<TransformationUpdate>(),
+		);
+		let inspector = EntityHandle::from(inspector);
+		let camera = world
+			.create(Name::new("main camera"))
+			.with(Transform::identity())
+			.with(Camera::new())
+			.handle();
+		let start = Point::new(0.0, 0.0, 5.0);
+		let entity = world
+			.create(Name::new("crate"))
+			.with(Transform::from_position(start))
+			.handle();
+		inspector.viewport_service().publish(crate::inspector::ViewportSnapshot {
+			window: Some(Handle::new()),
+			game_camera: Some(camera),
+			active_camera: Some(camera),
+			debug_camera_active: false,
+			extent: Some([1280, 720]),
+			view: Some(View::new_perspective(
+				math::Degrees::new(60.0),
+				1280.0 / 720.0,
+				0.1,
+				100.0,
+				Point::origin(),
+				math::UnitVector::z_axis(),
+			)),
+		});
+		let (client, _events_tx, actions_tx, _commands_rx) = OverlayClient::mock(inspector.event_signal());
+		let (toggle, drag) = (client.actions.toggle, client.actions.drag);
+		let alt = (client.actions.keys.iter())
+			.find(|(_, key)| *key == interaction::bindings::Key::Alt)
+			.expect("Alt has an action")
+			.0;
+		let mut runtime = EditorRuntime::new(
+			Size::new(1280, 720),
+			inspector.clone(),
+			client,
+			crate::core::execution::waker::LoopWaker::default(),
+		);
+		// Skip the initial home screen so we land directly on Layer::Scene.
+		runtime.state.greeted = true;
+		let play = |runtime: &mut EditorRuntime, action, value, phase| {
+			actions_tx
+				.send(ResolvedAction {
+					action,
+					handle: None,
+					value,
+					phase,
+					window: None,
+				})
+				.expect("send action");
+			runtime.step();
+		};
+		play(&mut runtime, toggle, Value::Bool(true), ActionPhase::Started);
+		runtime.ui.engine.ctx_mut().selected = Some(entity);
+		runtime.step();
+
+		let at = |x: f32| Value::Vector2(crate::input::Axis2 { x, y: 0.0 });
+		play(&mut runtime, drag, at(0.0), ActionPhase::Started);
+		assert!(runtime.state.drag.is_some(), "the press didn't grab the gizmo");
+		play(&mut runtime, alt, Value::Bool(true), ActionPhase::Started);
+		for step in 1..=5 {
+			play(&mut runtime, drag, at(step as f32 * 0.05), ActionPhase::Updated);
+		}
+
+		let moved = (runtime.ui.engine.ctx().scene.iter())
+			.find(|scene| scene.handle == entity)
+			.expect("the entity is listed")
+			.transform
+			.get_position()
+			- start;
+		assert!(moved.x().abs() > 0.1, "the drag moved nothing: {moved:?}");
+		let Some(DebugCameraCommand::Set { transform, .. }) = inspector.viewport_service().take_debug_camera() else {
+			panic!("the camera stayed behind");
+		};
+		let carried = transform.get_position() - Point::origin();
+		assert!((carried.x() - moved.x()).abs() < 1e-3, "the entity moved {moved:?}, the camera {carried:?}");
+
+		// The game reports the move while the pointer still holds the entity, and something else changes after the release.
+		inspector.deliver_queued_messages();
+		runtime.step();
+		play(&mut runtime, drag, at(0.25), ActionPhase::Ended);
+		world.create(Name::new("bystander"));
+		runtime.step();
+		let kept = (runtime.ui.engine.ctx().scene.iter())
+			.find(|scene| scene.handle == entity)
+			.expect("the entity is listed")
+			.transform
+			.get_position()
+			- start;
+		assert!((kept.x() - moved.x()).abs() < 1e-3, "the entity moved {moved:?}, but the editor shows it at {kept:?}");
 	}
 
 	#[test]

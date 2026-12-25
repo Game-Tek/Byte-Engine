@@ -375,6 +375,14 @@ impl Properties<'_, Text> {
 		self
 	}
 
+	/// Stacks the characters upright, one under another, so the text reads from top to bottom in a box as narrow as its
+	/// widest character (ignored on editable text fields). See
+	/// [Vertical text](/docs/reference/gui#vertical-text).
+	pub fn vertical(self, vertical: bool) -> Self {
+		self.target.settings.vertical = vertical;
+		self
+	}
+
 	/// Selects whether this text only decorates, such as a picture drawn in characters, so a screen reader skips it.
 	/// Texts start with it off. See [Accessibility tree](/docs/reference/gui/accessibility).
 	pub fn decorative(self, decorative: bool) -> Self {

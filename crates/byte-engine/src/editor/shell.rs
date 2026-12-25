@@ -26,7 +26,8 @@ pub(crate) use panels::{Mount, Registration};
 pub(crate) use resource_panels::{fits, open_room};
 
 use crate::core::handle::Handle;
-use crate::editor::interaction::gizmo::{SnapConfig, Tool};
+use crate::editor::interaction::bindings::Key as HeldKey;
+use crate::editor::interaction::gizmo::{Snap, SnapConfig, Tool};
 use crate::editor::kit::theme::{
 	ACCENT, ACCENT_LIGHT, AXIS_COLORS, CONTROL_CORNER, CORNER, DANGER, FIELD_HEIGHT, INSET, MARGIN, MUTED, ROW_GAP, ROW_HEIGHT,
 	SQUIRCLE, TEXT, TextRole, VALUE_FONT, hex, solid,
@@ -41,7 +42,7 @@ use crate::editor::views::palette;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
 use crate::ui::{
-	Anchor, Curve, Id, LayoutExtent, Offset, Position, Properties, Scroll, Size, Sizing, Spring, Transform, UiPoint, Vector,
+	Animation, AnimationHandle, Smoothing, Anchor, Curve, Id, LayoutExtent, Offset, Position, Properties, Scroll, Size, Sizing, Spring, Transform, UiPoint, Vector,
 	flow,
 };
 use crate::utils::RGBA;
@@ -280,6 +281,23 @@ pub(crate) const TOOL_HEIGHT: f32 = 26.0;
 /// The room around the tools in a toolbar, and what its corners' radius is over theirs, so the corners are concentric.
 const TOOLBAR_INSET: f32 = 4.0;
 const TOOLBAR_HEIGHT: f32 = TOOL_HEIGHT + TOOLBAR_INSET * 2.0;
+/// The width of one of the gizmo toolbar's buttons, which fill it edge to edge.
+const TOOL_TAB_WIDTH: f32 = 72.0;
+/// The size of the gizmo toolbar without its name: its tools side by side, over the pane the chosen one opens into.
+const TOOLS_WIDTH: f32 = TOOL_TAB_WIDTH * Tool::ALL.len() as f32;
+const TOOLS_HEIGHT: f32 = TOOLBAR_HEIGHT + OPTIONS_HEIGHT;
+/// The height of a button in the gizmo toolbar's pane, which leaves room under its label for [`toggle_bars`].
+const OPTION_HEIGHT: f32 = 34.0;
+/// The height of the gizmo toolbar's pane, with the same room around its buttons as a toolbar has.
+const OPTIONS_HEIGHT: f32 = OPTION_HEIGHT + TOOLBAR_INSET * 2.0;
+/// The width of the gizmo toolbar's end that holds its name.
+const TOOLBAR_NAME_WIDTH: f32 = 24.0;
+/// The radius of the corners of a line that goes around a control as a tab: the control's, whose edge is half a unit
+/// outside the line's middle.
+const SEAM_RADIUS: f32 = CONTROL_CORNER - 0.5;
+/// How far from the corner a cubic's control points sit to draw a [`SQUIRCLE`]'s: it puts the cubic's middle on the
+/// superellipse's, `1 - 2^(-1/4)` of the radius in from both sides.
+const SEAM_HANDLE: f32 = SEAM_RADIUS * 0.0909;
 
 /// Builds the chrome, then follows the scene, the selection, and whether the editor is open.
 pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
@@ -586,11 +604,8 @@ fn seam_recess_place(
 /// Routes the seam of a scene drawer that shows `width` of itself: down the drawers' shared edge, except around the
 /// selected row, whose outline flares into it as a browser's tab does.
 fn seam_outline(curve: Properties<Curve>, width: f32) -> Properties<Curve> {
-	// The corners match the row's recess, whose edge is half a unit outside the line's middle.
-	const R: f32 = CONTROL_CORNER - 0.5;
-	/// How far from the corner a cubic's control points sit to draw a [`SQUIRCLE`]'s, as a fraction of the radius: it puts
-	/// the cubic's middle on the superellipse's, `1 - 2^(-1/4)` of the radius in from both sides.
-	const K: f32 = R * 0.0909;
+	const R: f32 = SEAM_RADIUS;
+	const K: f32 = SEAM_HANDLE;
 	// The line's middle runs half a unit inside the row, which puts the one-unit line on whole units.
 	const TOP: f32 = LIST_TOP + 0.5;
 	const BOTTOM: f32 = LIST_TOP + ROW_HEIGHT - 0.5;
@@ -1468,47 +1483,82 @@ async fn type_setting(
 	.await;
 }
 
-/// Floating gizmo toolbar that slides in while an entity is selected and out otherwise; see [`drawer::head`].
+/// Floating gizmo toolbar that slides in while an entity is selected and out otherwise; see [`drawer::head`]. Its name
+/// stands at its left; its tools are tabs, and the chosen one opens into the pane under them, which holds its snapping.
 async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 	let mut toolbar = kit::glass(ctx, "toolbar", |c| {
 		c.role(crate::ui::Role::Toolbar)
 			.label("Gizmo tools")
 			// Centered in what the drawers leave of the window, since both are open while an entity is selected.
 			.position(Position::anchored(Anchor::Center(DRAWERS_WIDTH * 0.5), Anchor::Start(MARGIN)))
-			// As wide as its tools, with the same room beside them as above and below.
-			.width(Sizing::fit())
-			.height(TOOLBAR_HEIGHT.into())
+			.width((TOOLBAR_NAME_WIDTH + TOOLS_WIDTH).into())
+			.height(TOOLS_HEIGHT.into())
 			.corner_radius(CONTROL_CORNER + TOOLBAR_INSET)
-			.padding(TOOLBAR_INSET, 0.0)
-			.flow(flow::centered_row_with_gap(4))
-			.transform(toolbar_transform(0.0))
+			.transform(toolbar_transform(0.0, TOOLS_HEIGHT))
 			.opacity(0.0)
 	})
 	.await;
+	// Cuts what the toolbar holds to its corners, which the toolbar itself can't do without cutting its shadow.
+	let mut inside = toolbar
+		.element("inside")
+		.container(|c| {
+			c.size(Sizing::full())
+				.corner_radius(CONTROL_CORNER + TOOLBAR_INSET)
+				.corner_exponent(SQUIRCLE)
+				.clip(true)
+				.flow(flow::row)
+		})
+		.await;
+	let mut name = inside
+		.element("name")
+		.container(|c| {
+			c.width(TOOLBAR_NAME_WIDTH.into())
+				.height(Sizing::full())
+				.flow(flow::center)
+				.hit_testable(false)
+				.style(theme::glass_name())
+		})
+		.await;
+	name.element("text")
+		.text("Gizmo", |t| {
+			// The toolbar's own label already names it to a screen reader.
+			t.font_size(11.0).vertical(true).decorative(true).style([solid(theme::ACCENT)])
+		})
+		.await;
+	let mut body = inside
+		.element("body")
+		.container(|c| c.width(TOOLS_WIDTH.into()).height(Sizing::full()).flow(flow::column))
+		.await;
+	let follow = tool_tab(&mut body).await;
+	let mut tools = body
+		.element("tools")
+		.container(|c| c.width(Sizing::full()).height(TOOLBAR_HEIGHT.into()).flow(flow::row))
+		.await;
 	for tool in Tool::ALL {
-		toolbar
+		tools
 			.element(tool.label())
 			.component(async move |ctx| tool_button(ctx, tool).await)
 			.await;
 	}
-	toolbar
-		.element("snap_divider")
+	let mut options = body
+		.element("options")
 		.container(|c| {
-			c.width(1.0.into())
-				.height((TOOL_HEIGHT - 8.0).into())
-				.hit_testable(false)
-				.style([solid(hex(0xFFFFFF, 0.14))])
+			c.width(Sizing::full())
+				.height(OPTIONS_HEIGHT.into())
+				.padding(TOOLBAR_INSET, 0.0)
+				// Each button is centered under the tool over it.
+				.flow(flow::centered_row_with_gap(TOOL_TAB_WIDTH - TOOL_WIDTH))
 		})
 		.await;
-	toolbar
+	options
 		.element("snap_toggle")
 		.component(async |ctx| snap_toggle_button(ctx).await)
 		.await;
-	toolbar
+	options
 		.element("snap_step")
 		.component(async |ctx| snap_step_button(ctx).await)
 		.await;
-	toolbar
+	options
 		.element("snap_grid")
 		.component(async |ctx| snap_grid_button(ctx).await)
 		.await;
@@ -1517,23 +1567,117 @@ async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 	let id = toolbar.id();
 	let shown = ctx
 		.animation(drawer::shown(0.0), move |frame, v| {
-			frame.update_container(id, |c| c.transform(toolbar_transform(v.current)).opacity(v.current))
+			frame.update_container(id, |c| c.transform(toolbar_transform(v.current, TOOLS_HEIGHT)).opacity(v.current))
 		})
 		.await;
 	let mut selected = ctx.proactive(|shell: &Shell| shell.layers.editing() && shell.selection().is_some());
+	let mut tool = ctx.proactive(|shell: &Shell| shell.tool);
 	loop {
-		// A selection that changes before the toolbar arrives turns it around from where it is.
-		let selected = *selected.next().await;
-		shown
-			.update(|shown| drawer::head(shown, selected, drawer::ENTER, drawer::EXIT))
-			.await;
+		select! {
+			// A selection that changes before the toolbar arrives turns it around from where it is.
+			selected = selected.next() => {
+				let selected = *selected;
+				shown
+					.update(|shown| drawer::head(shown, selected, drawer::ENTER, drawer::EXIT))
+					.await;
+			}
+			tool = tool.next() => follow.set_target(tool_sides(*tool)).await,
+		}
 	}
 }
 
-/// The transform that shows `shown` of the toolbar, from 0, hidden above the window's top edge, to 1, in place.
-fn toolbar_transform(shown: f32) -> Transform {
+/// How far the left and right sides of `tool`'s tab stand from the left of the toolbar's body. The first tool's left side
+/// and the last one's right side stand far enough past the body that it cuts off their corners and flares, so the tab
+/// ends straight at the toolbar's edge.
+fn tool_sides(tool: Tool) -> [f32; 2] {
+	let place = Tool::ALL.iter().position(|&other| other == tool).unwrap_or(0);
+	let left = place as f32 * TOOL_TAB_WIDTH;
+	let right = left + TOOL_TAB_WIDTH;
+	[
+		if place == 0 { -CONTROL_CORNER } else { left },
+		if place + 1 == Tool::ALL.len() { TOOLS_WIDTH + CONTROL_CORNER } else { right },
+	]
+}
+
+/// Declares the chosen tool's tab in the toolbar's `body`, the pane it opens into, and the line around both, and
+/// returns the tab's sides, as [`tool_sides`] gives them, which slide it to the tool picked next.
+async fn tool_tab(body: &mut EvaluationContext<Shell>) -> AnimationHandle<Shell, [f32; 2], Smoothing> {
+	fn place(tab: Properties<crate::ui::Container>, [left, right]: [f32; 2]) -> Properties<crate::ui::Container> {
+		tab.display_width((right - left).into())
+			.transform(Transform::identity().translate_x(left))
+	}
+
+	let start = tool_sides(Tool::default());
+	// One layer behind the buttons, out of their flow.
+	let mut layer = body
+		.element("tabs")
+		.container(|c| c.absolute_position(0.0, 0.0).size(Sizing::full()).hit_testable(false))
+		.await;
+	let tab = layer
+		.element("tab")
+		.container(|c| {
+			let c = c
+				.absolute_position(0.0, 0.0)
+				.width(TOOL_TAB_WIDTH.into())
+				.height(TOOLBAR_HEIGHT.into())
+				// Square at the bottom, where it opens into the pane.
+				.corner_radii([CONTROL_CORNER, CONTROL_CORNER, 0.0, 0.0])
+				.corner_exponent(SQUIRCLE)
+				.hit_testable(false)
+				.style([theme::glass_tab()]);
+			place(c, start)
+		})
+		.await
+		.id();
+	layer
+		.element("pane")
+		.container(|c| {
+			c.absolute_position(0.0, TOOLBAR_HEIGHT)
+				.width(Sizing::full())
+				.height(OPTIONS_HEIGHT.into())
+				.hit_testable(false)
+				.style([theme::glass_tab()])
+		})
+		.await;
+	let line = layer
+		.element("line")
+		.curve(|c| tool_outline(c.style([theme::selection_edge()]), start))
+		.await
+		.id();
+	body.animation(Animation::new(start, drawer::following()), move |frame, v| {
+		frame.update_container(tab, |c| place(c, v.current));
+		frame.update_curve(line, |c| tool_outline(c, v.current));
+	})
+	.await
+}
+
+/// Routes the line over the toolbar's pane, except where the tab between `left` and `right` opens into it: around the
+/// tab, whose outline flares into the line as the selected row's does in [`seam_outline`].
+fn tool_outline(curve: Properties<Curve>, [left, right]: [f32; 2]) -> Properties<Curve> {
+	// The line's middle runs half a unit inside the tab, which puts the one-unit line on whole units.
+	const TOP: f32 = 0.5;
+	const BOTTOM: f32 = TOOLBAR_HEIGHT + 0.5;
+	let (left, right) = (left + 0.5, right - 0.5);
+	let (r, k) = (SEAM_RADIUS, SEAM_HANDLE);
+	// The body cuts off what runs past it, on the side of a tab that ends at its edge.
+	curve
+		.clear_segments()
+		.line(((left - r).min(0.0), BOTTOM), (left - r, BOTTOM))
+		.cubic((left - r, BOTTOM), (left - k, BOTTOM), (left, BOTTOM - k), (left, BOTTOM - r))
+		.line((left, BOTTOM - r), (left, TOP + r))
+		.cubic((left, TOP + r), (left, TOP + k), (left + k, TOP), (left + r, TOP))
+		.line((left + r, TOP), (right - r, TOP))
+		.cubic((right - r, TOP), (right - k, TOP), (right, TOP + k), (right, TOP + r))
+		.line((right, TOP + r), (right, BOTTOM - r))
+		.cubic((right, BOTTOM - r), (right, BOTTOM - k), (right + k, BOTTOM), (right + r, BOTTOM))
+		.line((right + r, BOTTOM), ((right + r).max(TOOLS_WIDTH), BOTTOM))
+}
+
+/// The transform that shows `shown` of a toolbar `height` tall, from 0, hidden above the window's top edge, to 1, in
+/// place.
+fn toolbar_transform(shown: f32, height: f32) -> Transform {
 	// It rises past the margin above it and its own height, its shadow included.
-	Transform::identity().translate_y((shown - 1.0) * (MARGIN + TOOLBAR_HEIGHT + 16.0))
+	Transform::identity().translate_y((shown - 1.0) * (MARGIN + height + 16.0))
 }
 
 /// Floating simulation playback bar (Play/Pause toggle and Step 1 frame) visible while editing the scene.
@@ -1547,7 +1691,7 @@ async fn playback(ctx: &mut EvaluationContext<Shell>) {
 			.corner_radius(CONTROL_CORNER + TOOLBAR_INSET)
 			.padding(TOOLBAR_INSET, 0.0)
 			.flow(flow::centered_row_with_gap(4))
-			.transform(toolbar_transform(0.0))
+			.transform(toolbar_transform(0.0, TOOLBAR_HEIGHT))
 			.opacity(0.0)
 	})
 	.await;
@@ -1561,7 +1705,7 @@ async fn playback(ctx: &mut EvaluationContext<Shell>) {
 	let id = bar.id();
 	let shown = ctx
 		.animation(drawer::shown(0.0), move |frame, v| {
-			frame.update_container(id, |c| c.transform(toolbar_transform(v.current)).opacity(v.current))
+			frame.update_container(id, |c| c.transform(toolbar_transform(v.current, TOOLBAR_HEIGHT)).opacity(v.current))
 		})
 		.await;
 	let mut editing = ctx.proactive(|shell: &Shell| shell.layers.editing());
@@ -1607,13 +1751,18 @@ async fn step_button(ctx: &mut EvaluationContext<Shell>) {
 	}
 }
 
-/// Toggle button inside [`toolbar`] enabling or disabling persistent gizmo snapping.
+/// Toggle button inside [`toolbar`] enabling or disabling persistent gizmo snapping. It shows whether a drag snaps right
+/// now, so holding Cmd, which inverts the setting, inverts the button too until it's let go.
 async fn snap_toggle_button(ctx: &mut EvaluationContext<Shell>) {
 	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Label("Snap"), |c| {
-		c.width(TOOL_WIDTH.into()).height(TOOL_HEIGHT.into())
+		c.width(TOOL_WIDTH.into()).height(OPTION_HEIGHT.into())
 	})
 	.await;
-	let mut enabled = ctx.proactive(|shell: &Shell| shell.snap.enabled);
+	let mut bars = toggle_bars(&mut button.element).await;
+	let mut enabled = ctx.proactive(|shell: &Shell| {
+		let held = |key| shell.held.contains(key);
+		shell.snap.resolve(held(HeldKey::Cmd), held(HeldKey::Shift)) != Snap::Free
+	});
 	loop {
 		let now = select! {
 			_ = button.clicked() => None,
@@ -1621,15 +1770,54 @@ async fn snap_toggle_button(ctx: &mut EvaluationContext<Shell>) {
 		};
 		match now {
 			None => ctx.with(|shell: &mut Shell| shell.queue(ShellAction::ToggleSnap)).await,
-			Some(on) => button.set_chosen(on).await,
+			Some(on) => {
+				button.set_chosen(on).await;
+				for (bar, lit) in bars.iter_mut().zip([!on, on]) {
+					bar.update_container(|c| c.opacity(if lit { 1.0 } else { UNLIT })).await;
+				}
+			}
 		}
 	}
+}
+
+/// How much of a [`toggle_bars`] bar shows while it isn't the lit one.
+const UNLIT: f32 = 0.22;
+
+/// Declares the two bars along the bottom of `button` that mark it as a toggle, and returns them, unlit: the red one,
+/// which lights while it's off, then the green one, which lights while it's on.
+async fn toggle_bars(button: &mut EvaluationContext<Shell>) -> [EvaluationContext<Shell>; 2] {
+	fn bar(color: RGBA) -> impl crate::ui::Setup<crate::ui::Container> {
+		move |c: Properties<'_, crate::ui::Container>| {
+			c.width(14.into())
+				.height(3.into())
+				.corner_radius(1.5)
+				.corner_exponent(SQUIRCLE)
+				.hit_testable(false)
+				.opacity(UNLIT)
+				.style([solid(color)])
+		}
+	}
+
+	let mut bars = button
+		.element("bars")
+		.container(|c| {
+			c.position(Position::anchored(Anchor::Center(0.0), Anchor::End(4.0)))
+				.width(Sizing::fit())
+				.height(3.into())
+				.flow(flow::row_with_gap(4))
+				.hit_testable(false)
+		})
+		.await;
+	[
+		bars.element("off").container(bar(theme::DANGER)).await,
+		bars.element("on").container(bar(theme::ACCENT)).await,
+	]
 }
 
 /// Step-size cycler inside [`toolbar`] showing and cycling the active tool's snap increment.
 async fn snap_step_button(ctx: &mut EvaluationContext<Shell>) {
 	let mut button = kit::Button::declare(ctx, "button", kit::Look::Quiet(TEXT), kit::Face::Label("1 m"), |c| {
-		c.width(TOOL_WIDTH.into()).height(TOOL_HEIGHT.into())
+		c.width(TOOL_WIDTH.into()).height(OPTION_HEIGHT.into())
 	})
 	.await;
 	let mut label = ctx.proactive(|shell: &Shell| shell.snap.step_label(shell.tool));
@@ -1645,13 +1833,14 @@ async fn snap_step_button(ctx: &mut EvaluationContext<Shell>) {
 	}
 }
 
-/// Toggle button inside [`toolbar`] switching Move snapping between absolute world grid (`Grid`) and relative steps (`Rel`).
+/// Toggle button inside [`toolbar`] switching Move snapping between absolute world grid (`Grid`) and relative steps
+/// (`Rel`). Only the Move tool's pane shows it, since the other tools have no grid.
 async fn snap_grid_button(ctx: &mut EvaluationContext<Shell>) {
 	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Label("Rel"), |c| {
-		c.width(44.0.into()).height(TOOL_HEIGHT.into())
+		c.width(TOOL_WIDTH.into()).height(OPTION_HEIGHT.into())
 	})
 	.await;
-	let mut grid = ctx.proactive(|shell: &Shell| shell.snap.world_grid);
+	let mut grid = ctx.proactive(|shell: &Shell| (shell.snap.world_grid, shell.tool == Tool::Move));
 	loop {
 		let now = select! {
 			_ = button.clicked() => None,
@@ -1659,18 +1848,22 @@ async fn snap_grid_button(ctx: &mut EvaluationContext<Shell>) {
 		};
 		match now {
 			None => ctx.with(|shell: &mut Shell| shell.queue(ShellAction::ToggleSnapGrid)).await,
-			Some(world_grid) => {
+			Some((world_grid, shown)) => {
 				button.set_label(if world_grid { "Grid" } else { "Rel" }).await;
 				button.set_chosen(world_grid).await;
+				button
+					.element
+					.update_container(|c| c.opacity(if shown { 1.0 } else { 0.0 }).hit_testable(shown))
+					.await;
 			}
 		}
 	}
 }
 
-/// One of the toolbar's tool buttons: pressed while its tool is chosen, and choosing its tool when clicked.
+/// One of the toolbar's tool buttons: a tab, open while its tool is chosen, that chooses its tool when clicked.
 async fn tool_button(ctx: &mut EvaluationContext<Shell>, tool: Tool) {
-	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Label(tool.label()), |c| {
-		c.width(TOOL_WIDTH.into()).height(TOOL_HEIGHT.into())
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Tab, kit::Face::Label(tool.label()), |c| {
+		c.width(TOOL_TAB_WIDTH.into()).height(TOOLBAR_HEIGHT.into())
 	})
 	.await;
 	let mut chosen = ctx.proactive(move |shell: &Shell| shell.tool == tool);
@@ -1977,6 +2170,94 @@ mod tests {
 		engine.ctx_mut().search_scene = true;
 		settle(&mut engine);
 		assert!(!engine.ctx().slim(), "It opens to be searched.");
+	}
+
+	#[test]
+	fn the_gizmo_toolbars_snapping_sits_under_the_tools_and_follows_the_chosen_one() {
+		use crate::editor::interaction::bindings::{Held, Key};
+		use crate::editor::scene::SceneEntity;
+		use crate::editor::views::layers::Layer;
+		use crate::simulation::space::Transform;
+		use crate::simulation::time::MediaTime;
+		use crate::ui::accesskit::{Affine, Toggled};
+		use crate::ui::{Engine, Size, UiPoint};
+
+		let size = Size::new(1200, 600);
+		let allocator = bumpalo::Bump::new();
+		let mut shell = super::Shell::new(size, super::icons::defaults());
+		let handle = crate::core::standalone::factory::<u8>().create(0);
+		shell.scene.push(SceneEntity {
+			handle,
+			name: "crate".to_owned(),
+			kind: String::new(),
+			transform: Transform::identity(),
+			camera: None,
+			light: None,
+			types: Vec::new(),
+			properties: Vec::new(),
+		});
+		shell.scene_revision = 1;
+		shell.selected = Some(handle);
+		shell.layers.push(Layer::Scene);
+		let mut engine = Engine::with_context(shell);
+		engine.mount(async |ctx| super::shell(ctx).await);
+		let settle = |engine: &mut Engine<super::Shell>| {
+			for _ in 0..40 {
+				engine.advance_clock(MediaTime::from_seconds_f32(0.05));
+				engine.evaluate(size, &allocator);
+			}
+		};
+		// The middle of the button labeled `label`.
+		let middle = |engine: &mut Engine<super::Shell>, label: &str| {
+			let tree = engine.accessibility_tree(Affine::IDENTITY);
+			let bounds = tree
+				.nodes
+				.iter()
+				.find(|(_, node)| [node.label(), node.value()].contains(&Some(label)))
+				.and_then(|(_, node)| node.bounds());
+			bounds.map(|b| ((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5))
+		};
+		let click = |engine: &mut Engine<super::Shell>, (x, y): (f64, f64)| {
+			let point = UiPoint::new(x as f32 * 2.0 / size.x() - 1.0, 1.0 - y as f32 * 2.0 / size.y());
+			engine.pointer_moved(point);
+			engine.evaluate(size, &allocator);
+			engine.pointer_pressed(point);
+			engine.pointer_released(point);
+			settle(engine);
+		};
+
+		let snapping = |engine: &mut Engine<super::Shell>| {
+			settle(engine);
+			let tree = engine.accessibility_tree(Affine::IDENTITY);
+			// The button takes its name from the text it holds.
+			let named = |node: &crate::ui::accesskit::Node| [node.label(), node.value()].contains(&Some("Snap"));
+			let (text, _) = tree.nodes.iter().find(|(_, node)| named(node))?;
+			let mut buttons = tree.nodes.iter().filter(|(_, node)| node.children().contains(text));
+			buttons.find_map(|(_, node)| node.toggled())
+		};
+
+		settle(&mut engine);
+		assert_eq!(snapping(&mut engine), Some(Toggled::False));
+		engine.ctx_mut().held = Held::of(&[Key::Cmd]);
+		assert_eq!(snapping(&mut engine), Some(Toggled::True), "Cmd snaps while it's held");
+		engine.ctx_mut().snap.enabled = true;
+		assert_eq!(snapping(&mut engine), Some(Toggled::False), "and frees a drag that would snap");
+		engine.ctx_mut().held = Held::default();
+		assert_eq!(snapping(&mut engine), Some(Toggled::True));
+
+		let [tool, rotate, snap, grid] =
+			["Move", "Rotate", "Snap", "Rel"].map(|label| middle(&mut engine, label).expect("the toolbar shows it"));
+		assert_eq!(tool.1, rotate.1);
+		assert!(snap.1 >= tool.1 + f64::from(super::TOOL_HEIGHT), "the snapping is under the tools");
+		click(&mut engine, grid);
+		assert_eq!(engine.ctx().pending.len(), 1, "Move's pane switches the grid");
+
+		click(&mut engine, rotate);
+		assert_eq!(engine.ctx().tool, super::Tool::Rotate);
+		let step = engine.ctx().snap.step_label(super::Tool::Rotate);
+		assert!(middle(&mut engine, step).is_some());
+		click(&mut engine, grid);
+		assert_eq!(engine.ctx().pending.len(), 1, "Rotate has no grid to switch");
 	}
 
 	#[test]

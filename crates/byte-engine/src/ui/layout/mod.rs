@@ -155,6 +155,8 @@ pub(crate) struct RenderTextElement {
 	pub(crate) font: Option<&'static str>,
 	/// The width lines break to, in multiples of the font size, or `None` for a text that doesn't wrap.
 	pub(crate) wrap: Option<f32>,
+	/// Whether the characters stand upright one under another.
+	pub(crate) vertical: bool,
 	pub(crate) content: String,
 }
 
@@ -274,6 +276,7 @@ fn measure_element(
 					available.x(),
 					text.measure(value.content(), settings.font, font_size, Some(wrap)).y(),
 				),
+				None if value.vertical() => text.measure_vertical(value.content(), settings.font, font_size),
 				None => text.measure(value.content(), settings.font, font_size, None),
 			}
 		}
@@ -285,7 +288,7 @@ fn measure_element(
 
 /// Returns `text` wrap width in ems (at `font_size * text_scale`), or `None` when non-wrapping.
 pub(crate) fn text_wrap(text: &crate::ui::Text, width: f32, text_scale: f32) -> Option<f32> {
-	(text.settings().wrap && !text.editable).then(|| width / (text.settings().font_size * text_scale).max(1.0))
+	(text.settings().wrap && !text.editable && !text.vertical()).then(|| width / (text.settings().font_size * text_scale).max(1.0))
 }
 
 /// Resolves a box's `width` and `height` sizings against the space its parent offers.

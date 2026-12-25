@@ -11,7 +11,7 @@
 //! [`build_ui_slug_geometry`] emits the glyph primitives that the UI ubershader draws.
 
 use super::*;
-use crate::ui::font::GlyphOutline;
+use crate::ui::font::{GlyphOutline, OutlinePlacement};
 
 /// Elements in each GPU curve buffer, glyph or path. A glyph takes about one per curve, so one buffer holds a few thousand
 /// glyphs or a few hundred icons.
@@ -384,7 +384,7 @@ pub(super) fn build_ui_slug_geometry<'a>(
 			let color = half(text.color.into());
 			let clip_mask = resolve_clip_mask(&draw_list.clip_masks, text.place.clip_mask);
 			let mask = masks.index(None, clip_mask, sx, sy);
-			text_system.place_outlines(&text.text, text.font, size, text.wrap, |placement| {
+			let place = |placement: OutlinePlacement<'_>| {
 				let Some(glyph) = glyphs.ensure(placement.face, placement.index, placement.outline) else {
 					geometry.dropped_glyphs += 1;
 					return;
@@ -405,7 +405,12 @@ pub(super) fn build_ui_slug_geometry<'a>(
 					glyph.set_mask(mask);
 					geometry.primitives.push(glyph);
 				}
-			});
+			};
+			if text.vertical {
+				text_system.place_vertical_outlines(&text.text, text.font, size, place);
+			} else {
+				text_system.place_outlines(&text.text, text.font, size, text.wrap, place);
+			}
 			geometry.labels.last_mut().unwrap().end = geometry.primitives.len();
 		}
 
@@ -461,6 +466,7 @@ pub(super) mod tests {
 			font_size: 16.0,
 			font: None,
 			wrap: None,
+			vertical: false,
 			text: content.to_string(),
 		}
 	}

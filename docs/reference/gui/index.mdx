@@ -38,6 +38,16 @@ layout space instead of a larger UI.
 | Display scale | The display's pixels per point, as the window reports it: macOS's backing scale factor, Wayland's buffer scale, the window's DPI divided by 96 on Windows, and 1 on X11. It changes as the window moves between displays. |
 | `ui.scale` | A runtime setting, 1 by default, that makes every UI larger above 1 and smaller below it. See [runtime settings](#parameters). |
 
+#### Vertical text
+
+| Rule | Value |
+| --- | --- |
+| Direction | Characters stand upright, one under another, from top to bottom. |
+| Width | The widest character's advance times the font size. Each character is centered in it. |
+| Height | The font size for each character, spaces included. |
+| Breaks | None. A vertical text never wraps, and a newline isn't drawn and takes no room. |
+| Text field | A text field is never vertical. |
+
 ### Text scale
 
 The engine's text scale multiplies the font size of every text, so a player can
@@ -127,6 +137,7 @@ descendants to its rectangle and corner radii.
 | Font size | Number | 16 | Measurement uses at least 1. |
 | Editable | Boolean | False for text, true for a text field | Fixed by the declaration. An editable text is always hit testable and receives backward deletes while focused. |
 | Wrap | Boolean | False | Breaks lines to fit the offered width. A text field never wraps. See [Wrapping](#wrapping). |
+| Vertical | Boolean | False | Stacks the characters upright, one under another. See [Vertical text](#vertical-text). |
 
 Text has no width or height; its size comes from its content and font size.
 A newline starts a new line. With a font, the width is the widest line's summed

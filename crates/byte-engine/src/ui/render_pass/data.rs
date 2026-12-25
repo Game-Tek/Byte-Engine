@@ -226,6 +226,8 @@ pub(super) struct UiTextDrawElement {
 	pub(super) font: Option<&'static str>,
 	/// The width lines break to, in multiples of the font size, or `None` for a text that doesn't wrap.
 	pub(super) wrap: Option<f32>,
+	/// Whether the characters stand upright one under another.
+	pub(super) vertical: bool,
 	pub(super) text: String,
 }
 
@@ -237,6 +239,7 @@ impl Clone for UiTextDrawElement {
 			font_size: self.font_size,
 			font: self.font,
 			wrap: self.wrap,
+			vertical: self.vertical,
 			text: self.text.clone(),
 		}
 	}
@@ -247,6 +250,7 @@ impl Clone for UiTextDrawElement {
 		self.font_size = source.font_size;
 		self.font = source.font;
 		self.wrap = source.wrap;
+		self.vertical = source.vertical;
 		self.text.clone_from(&source.text);
 	}
 }

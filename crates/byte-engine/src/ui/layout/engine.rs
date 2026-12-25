@@ -1799,6 +1799,7 @@ impl RenderLists<'_> {
 						font_size: text.settings().font_size * text_scale,
 						font: text.settings().font,
 						wrap: super::text_wrap(text, placement.size.x(), text_scale),
+						vertical: text.vertical(),
 						content,
 					}
 				})

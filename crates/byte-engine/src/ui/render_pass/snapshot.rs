@@ -302,6 +302,7 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 				font_size: text.font_size * text.placement.scale[0].min(text.placement.scale[1]),
 				font: text.font,
 				wrap: text.wrap,
+				vertical: text.vertical,
 				text: String::new(),
 			},
 			|entry| &mut entry.text,

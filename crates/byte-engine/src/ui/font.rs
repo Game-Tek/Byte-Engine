@@ -348,6 +348,55 @@ impl TextSystem {
 		true
 	}
 
+	/// Measures `text` as [`Self::place_vertical_outlines`] stacks it: as wide as its widest character, and one font size
+	/// tall for each. See [Vertical text](/docs/reference/gui#vertical-text).
+	pub fn measure_vertical(&mut self, text: &str, font: Option<&'static str>, font_size: f32) -> Size {
+		let face = self.face(font);
+		let font_size = sanitize_font_size(font_size);
+		let has_font = self.font(face).is_some();
+		let (width, count) = stacked(text).fold((0.0f32, 0u32), |(width, count), character| {
+			let advance = if has_font { self.em_advance(face, character) } else { FALLBACK_WIDTH_FACTOR };
+			(width.max(advance), count + 1)
+		});
+		Size::new(width * font_size, count as f32 * font_size)
+	}
+
+	/// Visits every visible glyph outline of `text` as [`Self::place_outlines`] does, with the characters upright, one
+	/// under another, each in the middle of the column. Returns `false` when no font is available.
+	pub fn place_vertical_outlines(
+		&mut self,
+		text: &str,
+		font: Option<&'static str>,
+		font_size: f32,
+		mut visit: impl FnMut(OutlinePlacement<'_>),
+	) -> bool {
+		let face = self.face(font);
+		let font_size = sanitize_font_size(font_size);
+		let Some(line) = self.line_metrics(face, font_size) else {
+			return false;
+		};
+		let middle = self.measure_vertical(text, font, font_size).x() * 0.5;
+		// Each character's line, from ascent to descent, is centered in its cell.
+		let baseline = (font_size + line.ascent + line.descent) * 0.5;
+		for (row, character) in stacked(text).enumerate() {
+			let Some((index, outline)) = self.outline(face, character) else {
+				return false;
+			};
+			if outline.is_visible() {
+				visit(OutlinePlacement {
+					face,
+					index,
+					pen: [
+						middle - outline.advance * font_size * 0.5,
+						baseline + row as f32 * font_size,
+					],
+					outline,
+				});
+			}
+		}
+		true
+	}
+
 	/// The advance of `character` in font `face`, in multiples of the font size, which [`Lines`] breaks against.
 	fn em_advance(&mut self, face: usize, character: char) -> f32 {
 		self.outline(face, character).map_or(0.0, |(_, outline)| outline.advance)
@@ -412,6 +461,11 @@ fn sanitize_font_size(font_size: f32) -> f32 {
 	} else {
 		MIN_FONT_SIZE
 	}
+}
+
+/// The characters a vertical text stacks: all but newlines, since each one is under the last already.
+fn stacked(text: &str) -> impl Iterator<Item = char> + '_ {
+	text.chars().filter(|&character| character != '\n')
 }
 
 fn measure_with_fallback(text: &str, font_size: f32, wrap: Option<f32>) -> Size {
@@ -1014,6 +1068,23 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	#[test]
+	fn vertical_characters_stand_centered_one_under_another() {
+		let mut text = TextSystem::new();
+		if !text.has_font() {
+			return;
+		}
+		let size = text.measure_vertical("mi", None, 10.0);
+		let narrow = text.measure("i", None, 10.0, None).x();
+		let mut pens = Vec::new();
+		text.place_vertical_outlines("mi", None, 10.0, |glyph| pens.push(glyph.pen));
+		let [wide, thin] = pens[..] else { panic!("two glyphs") };
+		assert_eq!(wide[0], 0.0);
+		assert!((thin[0] - (size.x() - narrow) * 0.5).abs() < 1e-4);
+		assert!((thin[1] - wide[1] - 10.0).abs() < 1e-4);
+		assert!(wide[1] > 0.0 && thin[1] < size.y());
 	}
 
 	#[test]

@@ -882,7 +882,7 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		| palette::Kind::NewVariant => [hex(0xF29BD4, 1.0), hex(0xD9539F, 1.0)],
 		palette::Kind::Texture => [hex(0x8CC4FF, 1.0), hex(0x3D8BE0, 1.0)],
 		palette::Kind::Node => [hex(0xB9BCC4, 1.0), hex(0x6E737C, 1.0)],
-		palette::Kind::Setting(_) => [hex(0x7FE3E0, 1.0), hex(0x2BA8A4, 1.0)],
+		palette::Kind::Setting(_) | palette::Kind::Helper(_) => [hex(0x7FE3E0, 1.0), hex(0x2BA8A4, 1.0)],
 		palette::Kind::MainScreen => [ACCENT_LIGHT, ACCENT],
 		palette::Kind::NewLevel
 		| palette::Kind::Folder

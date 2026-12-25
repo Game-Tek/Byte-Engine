@@ -73,7 +73,13 @@ impl EditorState {
 			_ => {
 				let load = start_palette_load(&self.inspector, window, scope.clone(), graph, include_main_screen);
 				self.preparing.load_palette(load);
-				immediate_palette_entries(&self.inspector, &scope, include_main_screen)
+				immediate_palette_entries(
+					&self.inspector,
+					&scope,
+					include_main_screen,
+					self.helpers_visible,
+					self.helpers,
+				)
 			}
 		};
 
@@ -163,6 +169,7 @@ impl EditorState {
 			views::palette::Kind::SaveWaypoint => self.save_view(engine, false),
 			views::palette::Kind::SaveCamera => self.save_view(engine, true),
 			views::palette::Kind::Entity(entity) => self.look_at(engine, entity),
+			views::palette::Kind::Helper(toggle) => self.toggle_helper(toggle),
 			views::palette::Kind::Folder => {}
 			_ => self.spawn_carry(engine, entry, held),
 		}

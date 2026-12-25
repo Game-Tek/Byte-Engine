@@ -284,6 +284,12 @@ pub(crate) struct EditorState {
 	gizmo: interaction::gizmo::State,
 	/// Last gizmo state sent to the host (avoids redundant sends when unchanged).
 	gizmo_sent: Option<interaction::gizmo::State>,
+	/// Whether the editor's scene helpers are enabled while editing the scene.
+	helpers_visible: bool,
+	/// Per-category scene helper toggles owned by the editor.
+	helpers: crate::inspector::HelperSettings,
+	/// Intangible scene entity currently hovered by the pointer, highlighted with expanded extents.
+	hovered_helper: Option<Handle>,
 	/// When the main screen's text last moved on, while any shows.
 	pictured: Option<Instant>,
 	/// Whether the main screen has shown, which it does by itself only the first time the editor opens.
@@ -379,6 +385,9 @@ impl EditorRuntime {
 				raycast: None,
 				gizmo: interaction::gizmo::State::default(),
 				gizmo_sent: None,
+				helpers_visible: true,
+				helpers: crate::inspector::HelperSettings::editor_defaults(),
+				hovered_helper: None,
 				pictured: None,
 				greeted: false,
 				drag: None,
@@ -507,6 +516,7 @@ impl EditorRuntime {
 		self.state.fly_camera(&mut self.ui.engine);
 		self.state.show_gym(&mut self.ui.engine);
 		self.state.place_gizmo(&self.ui.engine);
+		self.state.sync_helpers(&self.ui.engine);
 		self.state.publish_drag(&mut self.ui.engine);
 		self.state.write_picture(&mut self.ui.engine);
 		self.state.flush_gizmo();
@@ -1415,14 +1425,21 @@ impl EditorState {
 			self.inspector.set_debug_camera(DebugCameraCommand::Release);
 		}
 		engine.ctx_mut().view_camera = None;
+		self.hovered_helper = None;
 		self.thrust = [0.0; 3];
 		self.turned = [0.0; 2];
 		self.look = None;
 		self.held = interaction::bindings::Held::default();
 	}
 
-	/// Issues a non-blocking screen pick query through [`DefaultInspector::request_screen_pick`].
-	fn pick(&mut self, engine: &Engine<Shell>, pointer: UiPoint) {
+	/// Selects the scene helper under `pointer` immediately if one was hit; otherwise issues a non-blocking GPU
+	/// screen pick query through [`DefaultInspector::request_screen_pick`].
+	fn pick(&mut self, engine: &mut Engine<Shell>, pointer: UiPoint) {
+		if let Some(helper) = self.hit_helper(engine, pointer) {
+			self.picking = None;
+			engine.ctx_mut().selected = Some(helper);
+			return;
+		}
 		let shell = engine.ctx();
 		let Some(camera) = shell.camera() else {
 			return;
@@ -1432,6 +1449,90 @@ impl EditorState {
 		let point = [pixel(pointer.x, width), pixel(-pointer.y, height)];
 		if let Ok(pending) = self.inspector.request_screen_pick(camera, point) {
 			self.picking = Some(pending);
+		}
+	}
+
+	/// Hit-tests visible scene helpers in screen space around `pointer`, returning the closest to the camera within
+	/// [`HELPER_HIT_RADIUS_PX`] logical pixels.
+	fn hit_helper(&self, engine: &Engine<Shell>, pointer: UiPoint) -> Option<Handle> {
+		let shell = engine.ctx();
+		if !self.helpers_visible || !matches!(shell.layers.top(), Some(Layer::Scene)) {
+			return None;
+		}
+		let (view, extent) = self.gizmo.view?;
+		let active_camera = shell.camera();
+		let width = extent.width() as f32;
+		let height = extent.height() as f32;
+		if width <= 0.0 || height <= 0.0 {
+			return None;
+		}
+		let pointer_px = [(pointer.x + 1.0) * 0.5 * width, (1.0 - pointer.y) * 0.5 * height];
+		let radius = HELPER_HIT_RADIUS_PX * shell.scale.max(1.0);
+		let max_dist_sq = radius * radius;
+		let eye = view.eye();
+
+		let mut best: Option<(Handle, f32)> = None;
+		for entity in &shell.scene {
+			let Some(kind) = entity.helper_kind() else {
+				continue;
+			};
+			if !kind.enabled_in(self.helpers) {
+				continue;
+			}
+			if kind == scene::HelperKind::Camera && active_camera == Some(entity.handle) {
+				continue;
+			}
+			let world_pos = entity.transform.get_position();
+			let Some(ndc) = view.project(world_pos) else {
+				continue;
+			};
+			let px = [(ndc[0] + 1.0) * 0.5 * width, (1.0 - ndc[1]) * 0.5 * height];
+			let dx = px[0] - pointer_px[0];
+			let dy = px[1] - pointer_px[1];
+			if dx * dx + dy * dy > max_dist_sq {
+				continue;
+			}
+			let depth = maths_rs::length(world_pos.into_maths() - eye);
+			if best.is_none_or(|(_, best_depth)| depth < best_depth) {
+				best = Some((entity.handle, depth));
+			}
+		}
+		best.map(|(handle, _)| handle)
+	}
+
+	/// Toggles one scene helper category from the command palette.
+	pub(super) fn toggle_helper(&mut self, toggle: views::palette::HelperToggle) {
+		use views::palette::HelperToggle;
+		match toggle {
+			HelperToggle::All => self.helpers_visible = !self.helpers_visible,
+			HelperToggle::Cameras => self.helpers.cameras = !self.helpers.cameras,
+			HelperToggle::Lights => {
+				let any = self.helpers.point_lights || self.helpers.cone_lights || self.helpers.directional_lights;
+				let next = !any;
+				self.helpers.point_lights = next;
+				self.helpers.cone_lights = next;
+				self.helpers.directional_lights = next;
+			}
+			HelperToggle::Decals => self.helpers.decals = !self.helpers.decals,
+			HelperToggle::Particles => self.helpers.particles = !self.helpers.particles,
+			HelperToggle::Fields => self.helpers.fields = !self.helpers.fields,
+			HelperToggle::Waypoints => self.helpers.waypoints = !self.helpers.waypoints,
+			HelperToggle::Extents => self.helpers.extents = !self.helpers.extents,
+		}
+	}
+
+	/// Publishes the editor's active scene helper state, selection, and hover to [`DefaultInspector::set_helpers`].
+	fn sync_helpers(&self, engine: &Engine<Shell>) {
+		let layers = &engine.ctx().layers;
+		let active = self.host.is_open() && self.helpers_visible && !layers.home() && layers.gym().is_none();
+		let next = crate::inspector::HelperOverlayState {
+			active,
+			categories: self.helpers,
+			selected: active.then_some(engine.ctx().selected).flatten(),
+			hovered: active.then_some(self.hovered_helper).flatten(),
+		};
+		if self.inspector.set_helpers(next) {
+			self.waker.wake();
 		}
 	}
 
@@ -2035,11 +2136,12 @@ impl EditorState {
 		}
 	}
 
-	/// Lights the gizmo part under `pointer`, unless a part is being dragged.
+	/// Lights the gizmo part or scene helper under `pointer`, unless a part is being dragged or pointer is over UI.
 	fn hover(&mut self, engine: &Engine<Shell>, pointer: UiPoint) {
 		let shell = engine.ctx();
-		if self.drag.is_some() || !matches!(shell.layers.top(), Some(Layer::Scene)) {
+		if self.drag.is_some() || !matches!(shell.layers.top(), Some(Layer::Scene)) || engine.hit(pointer).is_some() {
 			self.gizmo.hovered = None;
+			self.hovered_helper = None;
 			return;
 		}
 		let target = shell.selection().map(|entity| entity.transform.clone());
@@ -2047,6 +2149,11 @@ impl EditorState {
 		state.hovered = target
 			.and_then(|target| state.placement(&target))
 			.and_then(|placement| placement.pick(placement.pixel([pointer.x, pointer.y])));
+		self.hovered_helper = if self.gizmo.hovered.is_some() {
+			None
+		} else {
+			self.hit_helper(engine, pointer)
+		};
 	}
 
 	/// Begins dragging the selection by the gizmo part under `pointer`.
@@ -2354,13 +2461,18 @@ fn post(inspector: &DefaultInspector, entity: &mut scene::SceneEntity, action: &
 	inspector.queue_message(message_type, entity.handle, &payload)
 }
 
+/// Screen-space click/hover radius around a scene helper's projected anchor, in logical pixels.
+const HELPER_HIT_RADIUS_PX: f32 = 18.0;
+
 /// Immediate local palette entries shown at 0 ms while async asset/folder queries complete.
 fn immediate_palette_entries(
 	inspector: &DefaultInspector,
 	scope: &views::palette::Scope,
 	include_main_screen: bool,
+	helpers_visible: bool,
+	helpers: crate::inspector::HelperSettings,
 ) -> Vec<views::palette::Entry> {
-	use views::palette::{Entry, Kind, Scope};
+	use views::palette::{Entry, HelperToggle, Kind, Scope};
 	let mut entries = Vec::new();
 	match scope {
 		Scope::Nodes => {
@@ -2383,6 +2495,11 @@ fn immediate_palette_entries(
 				entries.push(Entry::new("New level", Kind::NewLevel));
 				entries.push(Entry::new("New material", Kind::NewMaterial));
 				entries.push(Entry::new("New variant", Kind::NewVariant));
+				entries.extend(
+					HelperToggle::ALL
+						.into_iter()
+						.map(|toggle| Entry::helper(toggle, toggle.is_on(helpers_visible, helpers))),
+				);
 				entries.extend(inspector.configuration_parameters().into_iter().map(Entry::setting));
 				if include_main_screen {
 					entries.push(Entry::new("Main screen", Kind::MainScreen));
@@ -2458,8 +2575,13 @@ fn start_palette_load(
 }
 
 /// Builds the full palette entry list once a [`preparing::PaletteLoad`] completes.
-fn build_loaded_palette(inspector: &DefaultInspector, load: &preparing::PaletteLoad) -> Vec<views::palette::Entry> {
-	use views::palette::{Entry, Kind, Scope};
+fn build_loaded_palette(
+	inspector: &DefaultInspector,
+	load: &preparing::PaletteLoad,
+	helpers_visible: bool,
+	helpers: crate::inspector::HelperSettings,
+) -> Vec<views::palette::Entry> {
+	use views::palette::{Entry, HelperToggle, Kind, Scope};
 	let assets = match &load.assets_done {
 		Some(Ok(assets)) => assets.as_slice(),
 		Some(Err(error)) => {
@@ -2544,6 +2666,11 @@ fn build_loaded_palette(inspector: &DefaultInspector, load: &preparing::PaletteL
 		entries.push(Entry::new("New level", Kind::NewLevel));
 		entries.push(Entry::new("New material", Kind::NewMaterial));
 		entries.push(Entry::new("New variant", Kind::NewVariant));
+		entries.extend(
+			HelperToggle::ALL
+				.into_iter()
+				.map(|toggle| Entry::helper(toggle, toggle.is_on(helpers_visible, helpers))),
+		);
 		append_explorable(assets, headers, &load.graphs_done, &mut entries);
 		entries.extend(settings());
 		if load.include_main_screen {
@@ -2766,5 +2893,133 @@ mod tests {
 			.expect("end fly");
 		runtime.step();
 		assert_eq!(runtime.state.thrust, [0.0; 3]);
+	}
+
+	#[test]
+	fn editor_enables_helpers_when_open_and_picks_hovered_helpers_in_screen_space() {
+		use crate::rendering::{LightColor, PhotometricIntensity, PointLight, View};
+
+		let bus = MessageBus::default();
+		bus.observe().expect("observe bus");
+		let world = bus.new_scope("editor-helper-pick-test");
+		let inspector = EntityHandle::from(DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		));
+
+		let camera = world
+			.create(Name::new("main camera"))
+			.with(Transform::from_position(Point::new(0.0, 0.0, 0.0)))
+			.with(Camera::new())
+			.handle();
+		let light = world
+			.create(Name::new("key light"))
+			.with(Transform::from_position(Point::new(0.0, 0.0, 5.0)))
+			.with(
+				PointLight::new(
+					LightColor::Kelvin(4000.0),
+					PhotometricIntensity::LuminousIntensity {
+						candela: 100.0,
+						reference_distance_m: 1.0,
+					},
+				)
+				.unwrap(),
+			)
+			.handle();
+		let view = View::new_perspective(
+			math::Degrees::new(60.0),
+			16.0 / 9.0,
+			0.1,
+			100.0,
+			Point::origin(),
+			math::UnitVector::z_axis(),
+		);
+		inspector.viewport_service().publish(crate::inspector::ViewportSnapshot {
+			window: Some(Handle::new()),
+			game_camera: Some(camera),
+			active_camera: Some(camera),
+			debug_camera_active: false,
+			extent: Some([1280, 720]),
+			view: Some(view),
+		});
+
+		let (client, _events_tx, actions_tx, _commands_rx) = OverlayClient::mock(inspector.event_signal());
+		let toggle = client.actions.toggle;
+		let pointer_action = client.actions.pointer;
+		let drag_action = client.actions.drag;
+		let mut runtime = EditorRuntime::new(
+			Size::new(1280, 720),
+			inspector.clone(),
+			client,
+			crate::core::execution::waker::LoopWaker::default(),
+		);
+		runtime.state.greeted = true;
+
+		// Closed editor leaves helpers inactive.
+		runtime.step();
+		assert!(!inspector.helpers().active);
+
+		// Opening the editor activates helpers by default.
+		actions_tx
+			.send(ResolvedAction {
+				action: toggle,
+				handle: None,
+				value: Value::Bool(true),
+				phase: ActionPhase::Started,
+				window: None,
+			})
+			.expect("open");
+		runtime.step();
+		assert!(inspector.helpers().active);
+		assert!(inspector.helpers().categories.show_point_lights());
+
+		// Moving pointer to screen center (0, 0) where `light` sits at (0, 0, 5) highlights it.
+		actions_tx
+			.send(ResolvedAction {
+				action: pointer_action,
+				handle: None,
+				value: Value::Vector2(crate::input::Axis2 { x: 0.0, y: 0.0 }),
+				phase: ActionPhase::Updated,
+				window: None,
+			})
+			.expect("hover");
+		runtime.step();
+		assert_eq!(inspector.helpers().hovered, Some(light));
+
+		// Clicking at screen center immediately selects `light` without queuing a GPU pick.
+		actions_tx
+			.send(ResolvedAction {
+				action: drag_action,
+				handle: None,
+				value: Value::Vector2(crate::input::Axis2 { x: 0.0, y: 0.0 }),
+				phase: ActionPhase::Started,
+				window: None,
+			})
+			.expect("click");
+		runtime.step();
+		assert_eq!(runtime.ui.engine.ctx().selected, Some(light));
+		assert_eq!(inspector.helpers().selected, Some(light));
+		assert!(runtime.state.picking.is_none());
+
+		// Toggling lights off hides light helpers from screen-space picking too.
+		runtime.state.toggle_helper(views::palette::HelperToggle::Lights);
+		runtime.step();
+		assert!(!inspector.helpers().categories.show_point_lights());
+		assert!(runtime.state.hit_helper(&runtime.ui.engine, UiPoint::new(0.0, 0.0)).is_none());
+
+		// Closing the editor deactivates editor helpers.
+		actions_tx
+			.send(ResolvedAction {
+				action: toggle,
+				handle: None,
+				value: Value::Bool(true),
+				phase: ActionPhase::Started,
+				window: None,
+			})
+			.expect("close");
+		runtime.step();
+		assert!(!inspector.helpers().active);
 	}
 }

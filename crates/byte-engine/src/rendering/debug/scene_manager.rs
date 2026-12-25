@@ -6,7 +6,7 @@
 pub struct DebugSceneManager {
 	frame: Option<ghi::FrameKey>,
 	debug_meshes: DebugMeshStore,
-	primitives: Option<super::primitives::PrimitiveDebugStore>,
+	helpers: Option<super::helpers::HelperStore>,
 	meshes: DebugMeshes,
 }
 
@@ -20,39 +20,44 @@ impl DebugSceneManager {
 		Self {
 			frame: None,
 			debug_meshes: DebugMeshStore::new(listener, delete_listener),
-			primitives: None,
+			helpers: None,
 			meshes: DebugMeshes::new(context),
 		}
 	}
 
-	/// Attaches world renderer-primitive debug tracking controlled by `port` (`render.debug.primitives.*`).
-	pub(crate) fn with_primitives(
+	/// Attaches world scene-helper tracking controlled by `port` (`render.helpers.*`) and the shared inspector overlay state.
+	#[expect(
+		clippy::disallowed_types,
+		reason = "Shared non-blockingly between DefaultInspector (editor/HTTP clients) and DebugSceneManager (renderer)"
+	)]
+	pub(crate) fn with_helpers(
 		mut self,
 		world: &crate::core::messaging::message_bus::MessageScope,
 		port: crate::configuration::ConfigurationPort,
+		service: Option<std::sync::Arc<super::helpers::HelperService>>,
 	) -> Self {
-		self.primitives = Some(super::primitives::PrimitiveDebugStore::new(world, port));
+		self.helpers = Some(super::helpers::HelperStore::new(world, port, service));
 		self
 	}
 
-	/// Polls primitive debug configuration updates for render-on-demand wakeup.
-	pub(crate) fn poll_primitives_configuration(&mut self) -> bool {
-		self.primitives
+	/// Polls helper configuration and overlay updates for render-on-demand wakeup.
+	pub(crate) fn poll_helper_changes(&mut self) -> bool {
+		self.helpers
 			.as_mut()
-			.is_some_and(super::primitives::PrimitiveDebugStore::poll_configuration)
+			.is_some_and(super::helpers::HelperStore::poll_changes)
 	}
 
-	/// Adopts renderer primitive creations, updates, deletions, and resolved transforms for the current frame.
-	pub(crate) fn update_primitives(&mut self, transforms: &crate::rendering::ShownTransforms) {
-		if let Some(primitives) = &mut self.primitives {
-			primitives.update(transforms);
+	/// Adopts scene helper creations, updates, deletions, and resolved transforms for the current frame.
+	pub(crate) fn update_helpers(&mut self, transforms: &crate::rendering::ShownTransforms) {
+		if let Some(helpers) = &mut self.helpers {
+			helpers.update(transforms);
 		}
 	}
 
-	/// Visits all enabled renderer-primitive debug meshes visible to `sink`.
-	pub(crate) fn visit_primitive_meshes(&self, sink: &crate::rendering::Sink, visit: impl FnMut(DebugMesh)) {
-		if let Some(primitives) = &self.primitives {
-			primitives.emit(sink, visit);
+	/// Visits all enabled scene-helper meshes visible to `sink`.
+	pub(crate) fn visit_helper_meshes(&self, sink: &crate::rendering::Sink, visit: impl FnMut(DebugMesh)) {
+		if let Some(helpers) = &self.helpers {
+			helpers.emit(sink, visit);
 		}
 	}
 

@@ -102,10 +102,72 @@ impl SceneLight {
 	}
 }
 
+/// Intangible scene entity categories visualized and pickable through scene helpers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HelperKind {
+	Camera,
+	PointLight,
+	ConeLight,
+	DirectionalLight,
+	Decal,
+	ParticleEmitter,
+	VectorField,
+	Waypoint,
+}
+
+impl HelperKind {
+	/// Reports whether this helper category is enabled by `settings`.
+	pub(crate) fn enabled_in(self, settings: crate::inspector::HelperSettings) -> bool {
+		match self {
+			Self::Camera => settings.show_cameras(),
+			Self::PointLight => settings.show_point_lights(),
+			Self::ConeLight => settings.show_cone_lights(),
+			Self::DirectionalLight => settings.show_directional_lights(),
+			Self::Decal => settings.show_decals(),
+			Self::ParticleEmitter => settings.show_particles(),
+			Self::VectorField => settings.show_fields(),
+			Self::Waypoint => settings.show_waypoints(),
+		}
+	}
+}
+
 impl SceneEntity {
 	/// The text a row shows: the name, or the type for an unnamed entity.
 	pub(crate) fn label(&self) -> &str {
 		if self.name.is_empty() { &self.kind } else { &self.name }
+	}
+
+	/// The scene helper category of this entity, or `None` for regular mesh/non-helper entities.
+	pub(crate) fn helper_kind(&self) -> Option<HelperKind> {
+		if self.camera.is_some() {
+			return Some(HelperKind::Camera);
+		}
+		if let Some(light) = &self.light {
+			return Some(match light.kind {
+				LightKind::Point => HelperKind::PointLight,
+				LightKind::Cone => HelperKind::ConeLight,
+				LightKind::Directional => HelperKind::DirectionalLight,
+			});
+		}
+		if self.types.contains(&std::any::type_name::<crate::rendering::Decal>()) {
+			return Some(HelperKind::Decal);
+		}
+		if self
+			.types
+			.contains(&std::any::type_name::<crate::rendering::ParticleEmitter>())
+		{
+			return Some(HelperKind::ParticleEmitter);
+		}
+		if self
+			.types
+			.contains(&std::any::type_name::<crate::rendering::VectorField>())
+		{
+			return Some(HelperKind::VectorField);
+		}
+		if self.types.contains(&std::any::type_name::<crate::gameplay::Waypoint>()) {
+			return Some(HelperKind::Waypoint);
+		}
+		None
 	}
 
 	/// The purpose of the icon that marks the entity's row, by what it is; see [`icons`].

@@ -104,7 +104,7 @@ impl DebugMeshRenderPass {
 		for debug_mesh in scene.debug_meshes(frame.key()) {
 			push_mesh(debug_mesh);
 		}
-		scene.visit_primitive_meshes(sink, push_mesh);
+		scene.visit_helper_meshes(sink, push_mesh);
 
 		(depth_draws.into_bump_slice(), overlay_draws.into_bump_slice())
 	}
@@ -221,11 +221,11 @@ impl RenderFeature for DebugSceneManager {
 	}
 
 	fn update_with_transforms(&mut self, transforms: &crate::rendering::ShownTransforms) {
-		self.update_primitives(transforms);
+		self.update_helpers(transforms);
 	}
 
 	fn needs_frame(&mut self) -> bool {
-		self.poll_primitives_configuration()
+		self.poll_helper_changes()
 	}
 }
 

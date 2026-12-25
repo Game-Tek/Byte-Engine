@@ -6,11 +6,11 @@
 //! the same handle to update a mesh, or delete its handle through the world.
 
 pub mod debug_views;
-pub(crate) mod primitives;
+pub(crate) mod helpers;
 mod render_pass;
 mod scene_manager;
 
-pub use primitives::PrimitiveDebugSettings;
+pub use helpers::{HelperOverlayState, HelperSettings};
 pub use render_pass::DebugMeshRenderPass;
 pub use scene_manager::DebugSceneManager;
 

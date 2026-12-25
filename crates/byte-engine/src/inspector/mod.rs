@@ -57,6 +57,8 @@ pub use queries::{PickResponse, QuerySubmitError, RayHitInfo, RaycastResponse};
 mod viewport;
 #[cfg(feature = "headed")]
 pub use viewport::{DebugCameraCommand, ViewportSnapshot};
+#[cfg(feature = "headed")]
+pub use crate::rendering::{HelperOverlayState, HelperSettings};
 use message::{PendingMessages, SerializableMessage};
 pub use message::{
 	CAMERA_UPDATE_MESSAGE_TYPE, CONE_LIGHT_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE, DESTROY_MESSAGE_TYPE,
@@ -185,6 +187,9 @@ pub struct DefaultInspector {
 	/// Latest-wins viewport snapshot and debug camera override commands shared with the graphics application.
 	#[cfg(feature = "headed")]
 	viewport: viewport::ViewportService,
+	/// Shared non-blocking scene-helper overlay state (active categories, selection, hover) read by the debug pass.
+	#[cfg(feature = "headed")]
+	helpers: Arc<crate::rendering::debug::helpers::HelperService>,
 	/// Shared through `Arc` with the renderer, which fills the catalog, for the same reason as [`Self::screenshots`].
 	#[cfg(feature = "headed")]
 	debug_views: Option<Arc<crate::rendering::DebugViewCatalog>>,
@@ -250,6 +255,8 @@ impl DefaultInspector {
 			#[cfg(feature = "headed")]
 			viewport: viewport::ViewportService::default(),
 			#[cfg(feature = "headed")]
+			helpers: Arc::default(),
+			#[cfg(feature = "headed")]
 			debug_views: None,
 			metrics,
 			event_signal: Arc::new(EventSignal::new()),
@@ -278,6 +285,24 @@ impl DefaultInspector {
 	#[cfg(feature = "headed")]
 	pub(crate) fn screenshot_broker(&self) -> Arc<ScreenshotBroker> {
 		Arc::clone(&self.screenshots)
+	}
+
+	/// Returns the shared scene-helper overlay service read by [`crate::rendering::DebugSceneManager`].
+	#[cfg(feature = "headed")]
+	pub(crate) fn helper_service(&self) -> Arc<crate::rendering::debug::helpers::HelperService> {
+		Arc::clone(&self.helpers)
+	}
+
+	/// Returns the current scene-helper overlay state published by the active authoring client.
+	#[cfg(feature = "headed")]
+	pub fn helpers(&self) -> HelperOverlayState {
+		self.helpers.snapshot()
+	}
+
+	/// Updates the scene-helper overlay state (active categories, selected entity, hovered entity).
+	#[cfg(feature = "headed")]
+	pub fn set_helpers(&self, state: HelperOverlayState) -> bool {
+		self.helpers.set(state)
 	}
 
 	/// Returns the signal the application loop raises after each tick and on closing, which wakes requests waiting

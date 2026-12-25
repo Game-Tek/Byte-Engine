@@ -193,6 +193,8 @@ fn handle_request(inspector: &DefaultInspector, waker: &LoopWaker, request: &mut
 			inspector.set_debug_camera(DebugCameraCommand::Release);
 			response(StatusCode::NO_CONTENT, Body::empty())
 		}
+		(&Method::GET, "/helpers") => helpers_response(inspector),
+		(&Method::POST, "/helpers") => update_helpers_response(inspector, waker, request),
 		(&Method::GET, "/events") => events_response(inspector, request.uri().query()),
 		(&Method::DELETE, "/") => {
 			inspector.close_application();
@@ -736,6 +738,85 @@ fn viewport_camera_response(inspector: &DefaultInspector, request: &mut Request<
 	};
 	inspector.set_debug_camera(command);
 	response(StatusCode::NO_CONTENT, Body::empty())
+}
+
+/// JSON representation of [`crate::inspector::HelperOverlayState`] for `GET /helpers` and `POST /helpers`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HelpersBody {
+	#[serde(default)]
+	active: bool,
+	#[serde(default)]
+	categories: crate::inspector::HelperSettings,
+	#[serde(default)]
+	selected: Option<u32>,
+	#[serde(default)]
+	hovered: Option<u32>,
+}
+
+/// Returns the current scene-helper overlay state.
+fn helpers_response(inspector: &DefaultInspector) -> Response<Body> {
+	let state = inspector.helpers();
+	json_response(&HelpersBody {
+		active: state.active,
+		categories: state.categories,
+		selected: state.selected.map(Handle::id),
+		hovered: state.hovered.map(Handle::id),
+	})
+}
+
+/// Updates the scene-helper overlay state (active categories, selection, and hover) from a debug client or webpage.
+fn update_helpers_response(
+	inspector: &DefaultInspector,
+	waker: &LoopWaker,
+	request: &mut Request<Body>,
+) -> Response<Body> {
+	if let Some(refusal) = check_json_content_type(request) {
+		abort_request_body(request);
+		return refusal;
+	}
+	let bytes = match read_bounded_body(request, MAX_JSON_BODY_BYTES) {
+		Ok(bytes) => bytes,
+		Err(error) => return *error,
+	};
+	let body: HelpersBody = match serde_json::from_slice(&bytes) {
+		Ok(body) => body,
+		Err(error) => {
+			return response(
+				StatusCode::BAD_REQUEST,
+				format!(
+					"Helpers request is invalid. The most likely cause is an unknown field or malformed boolean/handle value: {error}"
+				),
+			);
+		}
+	};
+	let parse_handle = |id: Option<u32>, field: &str| -> Result<Option<Handle>, String> {
+		match id {
+			None => Ok(None),
+			Some(0) => Err(format!(
+				"Helpers `{field}` handle 0 is invalid. Pass a non-zero entity handle from `GET /entities` or null."
+			)),
+			Some(id) => Ok(Some(Handle::from_id(id))),
+		}
+	};
+	let selected = match parse_handle(body.selected, "selected") {
+		Ok(handle) => handle,
+		Err(error) => return response(StatusCode::BAD_REQUEST, error),
+	};
+	let hovered = match parse_handle(body.hovered, "hovered") {
+		Ok(handle) => handle,
+		Err(error) => return response(StatusCode::BAD_REQUEST, error),
+	};
+	let next = crate::inspector::HelperOverlayState {
+		active: body.active,
+		categories: body.categories,
+		selected,
+		hovered,
+	};
+	if inspector.set_helpers(next) {
+		waker.wake();
+	}
+	helpers_response(inspector)
 }
 
 /// Extracts a single required query parameter `name`, or returns a formatted error with `example`.
@@ -2557,5 +2638,23 @@ mod tests {
 		ray_responder.join().expect("ray responder");
 		assert_eq!(ray_json["hit"]["body"], picked.id());
 		assert_eq!(ray_json["hit"]["distance"], 4.5);
+
+		// Scene helpers overlay state over HTTP (`GET /helpers` & `POST /helpers`).
+		let initial_helpers = server.get_json("/helpers");
+		assert_eq!(initial_helpers["active"], false);
+		let updated_helpers = server.post_json(
+			"/helpers",
+			&format!(
+				r#"{{"active":true,"categories":{{"cameras":true,"lights":true,"extents":true}},"selected":{},"hovered":{}}}"#,
+				picked.id(),
+				camera_handle.id()
+			),
+			200,
+		);
+		assert_eq!(updated_helpers["active"], true);
+		assert_eq!(updated_helpers["categories"]["cameras"], true);
+		assert_eq!(updated_helpers["categories"]["extents"], true);
+		assert_eq!(updated_helpers["selected"], picked.id());
+		assert_eq!(updated_helpers["hovered"], camera_handle.id());
 	}
 }

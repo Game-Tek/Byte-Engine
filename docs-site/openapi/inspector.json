@@ -833,6 +833,57 @@
 				}
 			}
 		},
+		"/helpers": {
+			"get": {
+				"operationId": "getSceneHelpers",
+				"summary": "Read scene-helper overlay state",
+				"description": "Returns whether the scene-helper overlay is active, which helper categories are enabled, and which entity handles are currently selected or hovered for extent expansion.",
+				"tags": ["Inspection"],
+				"responses": {
+					"200": {
+						"description": "Current scene-helper overlay state.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/HelperOverlayState"
+								}
+							}
+						}
+					}
+				}
+			},
+			"post": {
+				"operationId": "setSceneHelpers",
+				"summary": "Update scene-helper overlay state",
+				"description": "Updates the scene-helper overlay categories and hovered/selected entity handles from an external debug client or webpage, and returns the resulting state.",
+				"tags": ["Control"],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/HelperOverlayState"
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "Updated scene-helper overlay state.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/HelperOverlayState"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					}
+				}
+			}
+		},
 		"/viewport": {
 			"get": {
 				"operationId": "getViewport",
@@ -3135,6 +3186,33 @@
 						}
 					}
 				]
+			},
+			"HelperSettings": {
+				"type": "object",
+				"additionalProperties": false,
+				"properties": {
+					"all": { "type": "boolean", "default": false },
+					"cameras": { "type": "boolean", "default": false },
+					"lights": { "type": "boolean", "default": false },
+					"point_lights": { "type": "boolean", "default": false },
+					"cone_lights": { "type": "boolean", "default": false },
+					"directional_lights": { "type": "boolean", "default": false },
+					"decals": { "type": "boolean", "default": false },
+					"particles": { "type": "boolean", "default": false },
+					"fields": { "type": "boolean", "default": false },
+					"waypoints": { "type": "boolean", "default": false },
+					"extents": { "type": "boolean", "default": false }
+				}
+			},
+			"HelperOverlayState": {
+				"type": "object",
+				"additionalProperties": false,
+				"properties": {
+					"active": { "type": "boolean", "default": false },
+					"categories": { "$ref": "#/components/schemas/HelperSettings" },
+					"selected": { "type": ["integer", "null"], "minimum": 1 },
+					"hovered": { "type": ["integer", "null"], "minimum": 1 }
+				}
 			},
 			"ViewportSnapshot": {
 				"type": "object",

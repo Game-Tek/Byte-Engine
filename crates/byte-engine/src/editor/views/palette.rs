@@ -108,6 +108,60 @@ pub(crate) struct Entry {
 	pub(crate) baked: bool,
 }
 
+/// Scene helper visibility toggles exposed in the `Cmd+K` command palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HelperToggle {
+	All,
+	Cameras,
+	Lights,
+	Decals,
+	Particles,
+	Fields,
+	Waypoints,
+	Extents,
+}
+
+impl HelperToggle {
+	pub(crate) const ALL: [Self; 8] = [
+		Self::All,
+		Self::Cameras,
+		Self::Lights,
+		Self::Decals,
+		Self::Particles,
+		Self::Fields,
+		Self::Waypoints,
+		Self::Extents,
+	];
+
+	pub(crate) fn label(self) -> &'static str {
+		match self {
+			Self::All => "Helpers: Show scene helpers",
+			Self::Cameras => "Helpers: Cameras",
+			Self::Lights => "Helpers: Lights",
+			Self::Decals => "Helpers: Decals",
+			Self::Particles => "Helpers: Particle emitters",
+			Self::Fields => "Helpers: Vector fields",
+			Self::Waypoints => "Helpers: Waypoints",
+			Self::Extents => "Helpers: Show full extents",
+		}
+	}
+
+	pub(crate) fn is_on(self, visible: bool, settings: crate::inspector::HelperSettings) -> bool {
+		match self {
+			Self::All => visible,
+			Self::Cameras => settings.show_cameras(),
+			Self::Lights => {
+				settings.show_point_lights() || settings.show_cone_lights() || settings.show_directional_lights()
+			}
+			Self::Decals => settings.show_decals(),
+			Self::Particles => settings.show_particles(),
+			Self::Fields => settings.show_fields(),
+			Self::Waypoints => settings.show_waypoints(),
+			Self::Extents => settings.extents,
+		}
+	}
+}
+
 /// The `Kind` enum is what choosing an entry does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Kind {
@@ -154,6 +208,8 @@ pub(crate) enum Kind {
 	SaveCamera,
 	/// Selects this entity of the scene and turns the camera's view onto it.
 	Entity(Handle),
+	/// Toggles scene helper visibility in the editor viewport.
+	Helper(HelperToggle),
 }
 
 impl Kind {
@@ -181,6 +237,7 @@ impl Kind {
 			Self::Waypoint(_) => GO_TO_WAYPOINT,
 			Self::SaveWaypoint | Self::SaveCamera => SAVE_WAYPOINT,
 			Self::Entity(_) => FIND_ENTITY,
+			Self::Helper(_) => OPEN_SETTING,
 		}
 	}
 
@@ -233,6 +290,16 @@ impl Entry {
 		}
 	}
 
+	/// The entry for a scene helper visibility toggle, showing `"On"` or `"Off"`.
+	pub(crate) fn helper(toggle: HelperToggle, on: bool) -> Self {
+		Self {
+			detail: if on { "On" } else { "Off" }.to_owned(),
+			label: toggle.label().to_owned(),
+			kind: Kind::Helper(toggle),
+			baked: true,
+		}
+	}
+
 	/// The name the row leads with: a resource's file name without its extension, or the whole label otherwise.
 	pub(crate) fn name(&self) -> &str {
 		match self.kind {
@@ -256,7 +323,8 @@ impl Entry {
 			| Kind::Waypoint(_)
 			| Kind::SaveWaypoint
 			| Kind::SaveCamera
-			| Kind::Entity(_) => &self.label,
+			| Kind::Entity(_)
+			| Kind::Helper(_) => &self.label,
 		}
 	}
 }

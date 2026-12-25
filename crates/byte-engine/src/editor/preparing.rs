@@ -735,7 +735,12 @@ impl EditorRuntime {
 					}
 				}
 				Job::Palette(load) => {
-					let entries = build_loaded_palette(&self.state.inspector, &load);
+					let entries = build_loaded_palette(
+						&self.state.inspector,
+						&load,
+						self.state.helpers_visible,
+						self.state.helpers,
+					);
 					let engine = match load.window {
 						None => Some(&mut self.ui.engine),
 						Some(handle) => self

@@ -56,6 +56,14 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   sizes, and style recipes, such as `raised(hovered)`. A component picks a
   recipe by role and state and never takes raw colors; copy picks a
   `TextRole`. The theme is fixed at compile time.
+- **Fields.** One `Field` serves every value the user edits in place, from an
+  entity's position to an input of a graph's node, so they all look, scrub, and
+  type alike. A caption stands at its left and a value at its right. Typing
+  starts with the value selected, and leaving it untouched changes nothing.
+  The view shows the value and says what a typed one means.
+- **Squircles.** Every rounded corner takes `SQUIRCLE` as its exponent, except a
+  graph's plugs, which are circles. A box inside another leaves its parent's
+  radius less the gap between them, so the corners are concentric.
 - **Typing.** A field that reads typed text calls a `Typing` hook as the typing
   starts and ends, so the application can stand its own shortcuts down. The
   editor's hook pushes `Layer::Typing`, so Escape cancels the typing instead of

@@ -831,6 +831,20 @@ impl App {
 		window.window.setDelegate(None);
 		window.window.close();
 		self.state.with(|state| state.windows.retain(|reports| reports.window != id));
+
+		// AppKit leaves the application without a key window when its key window closes, so keys would reach none of
+		// the windows left until the user clicked one. An inactive application takes no focus from the active one.
+		let app = NSApp(self.mtm);
+		if app.isActive() && app.keyWindow().is_none() {
+			// The windows are listed from front to back.
+			let next = app
+				.orderedWindows()
+				.iter()
+				.find(|window| window.isVisible() && window.canBecomeKeyWindow());
+			if let Some(next) = next {
+				next.makeKeyAndOrderFront(None);
+			}
+		}
 	}
 
 	fn window(&self, id: WindowId) -> Option<&NSWindow> {

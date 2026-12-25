@@ -7,7 +7,7 @@ use serde_json::Value as Json;
 use super::resource_panels::{BASE_COLOR, base};
 use super::{Shell, find_icon, typing};
 use crate::editor::kit;
-use crate::editor::kit::theme::{self, ACCENT, AXIS_COLORS, MARGIN, MUTED, SQUIRCLE, TEXT, VALUE_FONT, hairline, hex, solid, top_highlight, vertical};
+use crate::editor::kit::theme::{self, ACCENT, AXIS_COLORS, CONTROL_CORNER, INSET, MARGIN, MUTED, SQUIRCLE, TEXT, TextRole, hairline, hex, solid, top_highlight, vertical};
 use crate::editor::views::graph::{
 	Graph, HEADER_HEIGHT, NODE_WIDTH, PLUG_REACH, PendingWire, ROW_HEIGHT, Row, Source, Wire, distance,
 };
@@ -44,6 +44,9 @@ const PLUG_HALF_LIFE: f32 = 0.03;
 const FACE_REACH: (f32, f32) = (ROW_HEIGHT * 3.0, PLUG_REACH);
 /// Distance range `(start, full)` where a dragged knob magnetically snaps toward a socket (tight so passing drags aren't tugged).
 const PULL_REACH: (f32, f32) = (PLUG_REACH + ROW_HEIGHT * 0.5, PLUG_REACH);
+/// A value field's size: about half of its node's width, and as tall as its row leaves with a gap between two fields.
+const FIELD_WIDTH: f32 = NODE_WIDTH * 0.52;
+const VALUE_HEIGHT: f32 = ROW_HEIGHT - 3.0;
 /// Numeric scrub delta per graph unit so scrubbing feels identical across zoom levels.
 const SCRUB_STEP: f64 = 0.01;
 /// The color of a value the file leaves out, which its kind gives.
@@ -162,7 +165,7 @@ async fn graph_canvas(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<S
 		.container(|c| {
 			c.width(SAVE_WIDTH.into())
 				.height(24.into())
-				.corner_radius(6.0)
+				.corner_radius(CONTROL_CORNER)
 				.corner_exponent(SQUIRCLE)
 				.flow(flow::center)
 				.hit_testable(true)
@@ -395,7 +398,7 @@ async fn draw_world(
 				c.absolute_position(x, y)
 					.width(NODE_WIDTH.into())
 					.height(height.into())
-					.corner_radius(8.0)
+					.corner_radius(12.0)
 					.corner_exponent(SQUIRCLE)
 					.clip(false)
 					.style([
@@ -492,9 +495,9 @@ async fn draw_world(
 				let mut column = line
 					.element("value")
 					.container(|c| {
-						c.absolute_position(NODE_WIDTH * 0.44, ROW_HEIGHT * 0.1)
-							.width((NODE_WIDTH * 0.52).into())
-							.height((ROW_HEIGHT * 0.8).into())
+						c.absolute_position(NODE_WIDTH - FIELD_WIDTH - INSET, (ROW_HEIGHT - VALUE_HEIGHT) * 0.5)
+							.width(FIELD_WIDTH.into())
+							.height(VALUE_HEIGHT.into())
 					})
 					.await;
 				// Nodes aren't named to a screen reader, so the field names its node beside the row.
@@ -534,19 +537,10 @@ async fn draw_world(
 
 /// Editable node row field supporting horizontal number scrubbing ([`SCRUB_STEP`]) and click-to-type.
 async fn value_field(ctx: &mut EvaluationContext<Shell>, node: usize, row: usize, label: String) {
-	// A part of the node's surface rather than a well of its own, sized to the canvas's grid.
-	let mut well = kit::Field::declare(ctx, "well", NODE_WIDTH * 0.52, false, move |c| {
-		c.label(label)
-			.height((ROW_HEIGHT * 0.8).into())
-			.corner_radius(4.0)
-			.flow(flow::centered_row_with_gap(4))
+	let mut field = kit::Field::declare(ctx, "well", FIELD_WIDTH, true, TextRole::Value, None, move |c| {
+		c.label(label).height(VALUE_HEIGHT.into())
 	})
 	.await;
-	let mut value = well
-		.well
-		.element("value")
-		.text("", |t| t.font_size(11.0).font(VALUE_FONT).style([solid(TEXT)]))
-		.await;
 
 	// The number when the pointer pressed, which a drag measures from; `None` for a value that isn't one number.
 	let mut start: Option<Option<f64>> = None;
@@ -554,7 +548,7 @@ async fn value_field(ctx: &mut EvaluationContext<Shell>, node: usize, row: usize
 	let mut revision = ctx.proactive(|shell: &Shell| shell.layers.graph().map(|graph| graph.revision));
 	loop {
 		let event = select! {
-			event = well.scrub() => Some(event),
+			event = field.scrub() => Some(event),
 			_ = revision.next() => None,
 		};
 		match event {
@@ -574,14 +568,12 @@ async fn value_field(ctx: &mut EvaluationContext<Shell>, node: usize, row: usize
 			Some(kit::Scrub::Released) => start = None,
 			Some(kit::Scrub::Clicked) => {
 				if start.take().is_some() {
-					value.update_text(|t| t.content("")).await;
-					if let Some(typed) = well.type_text("", typing).await {
+					if let Some(typed) = field.type_text(typing).await {
 						ctx.with(move |shell: &mut Shell| {
 							edit(shell, node, row, |graph, field| graph.parse(node, field, &typed));
 						})
 						.await;
 					}
-					shown = None;
 				}
 			}
 			None => {}
@@ -597,7 +589,7 @@ async fn value_field(ctx: &mut EvaluationContext<Shell>, node: usize, row: usize
 				})
 				.await
 				.unwrap_or_default();
-			value.update_text(|t| t.content(&text).style([solid(color)])).await;
+			field.show(&text, color).await;
 		}
 	}
 }

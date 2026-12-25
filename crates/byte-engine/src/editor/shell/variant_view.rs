@@ -8,7 +8,7 @@ use super::preview_view::preview;
 use super::resource_panels::{Drawer, Side, base, hold};
 use super::{Shell, typing};
 use crate::editor::kit::{self, theme::TextRole};
-use crate::editor::kit::theme::{MUTED, solid};
+use crate::editor::kit::theme::{MUTED, TEXT, solid};
 use crate::editor::views::variant::{self, Kind};
 use crate::ui::flow;
 use crate::ui::layout::engine::EvaluationContext;
@@ -86,8 +86,7 @@ async fn parameter_row(ctx: &mut EvaluationContext<Shell>, index: usize, width: 
 	let field_width = (width * FIELD_SHARE).floor();
 	let mut line = kit::labelled_row(ctx, &name, width, width - field_width).await;
 	let label = name.clone();
-	let mut field = kit::Field::declare(&mut line, "well", field_width, true, move |c| c.label(label)).await;
-	let mut value = kit::label(&mut field.well, "value", "", TextRole::Value).await;
+	let mut field = kit::Field::declare(&mut line, "well", field_width, true, TextRole::Value, None, move |c| c.label(label)).await;
 	let mut shown = None;
 	let mut current = ctx.proactive(move |shell: &Shell| Some(shell.layers.variant()?.parameters.get(index)?.value.clone()));
 	loop {
@@ -101,19 +100,17 @@ async fn parameter_row(ctx: &mut EvaluationContext<Shell>, index: usize, width: 
 			ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::OpenPalette(scope)))
 				.await;
 		} else if clicked {
-			value.update_text(|t| t.content("")).await;
 			// Text that doesn't read as the parameter's kind changes nothing.
-			if let Some(typed) = field.type_text("", typing).await.as_deref().and_then(|typed| kind.parse(typed)) {
+			if let Some(typed) = field.type_text(typing).await.as_deref().and_then(|typed| kind.parse(typed)) {
 				let name = name.clone();
 				ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::EditVariant(name, typed)))
 					.await;
 			}
-			shown = None;
 		}
 		let current = current.latest().cloned().flatten();
 		if shown != Some(current.clone()) {
 			let text = current.as_ref().map_or_else(|| "–".to_owned(), variant::shown);
-			value.update_text(|t| t.content(&text)).await;
+			field.show(&text, TEXT).await;
 			shown = Some(current);
 		}
 	}

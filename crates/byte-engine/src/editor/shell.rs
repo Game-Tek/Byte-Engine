@@ -252,8 +252,6 @@ const PANEL_WIDTH: f32 = 300.0;
 const SLIM_WIDTH: f32 = ROW_HEIGHT + INSET * 2.0;
 /// The room at the sides of a row of the scene list, which puts its icon in the middle of the row's square.
 const ROW_PADDING: f32 = (ROW_HEIGHT - ICON_SIZE) * 0.5;
-/// The room inside the entity's name field before its text.
-const NAME_PADDING: f32 = 8.0;
 /// The room between a row's icon and its name: the search field's between its icon and its text, so the names line up
 /// with the text under them.
 const ICON_GAP: u32 = ROW_PADDING as u32;
@@ -273,9 +271,9 @@ const ROW_LABEL_WIDTH: f32 = 54.0;
 const ICON_SIZE: f32 = 14.0;
 const TOOL_WIDTH: f32 = 64.0;
 pub(crate) const TOOL_HEIGHT: f32 = 26.0;
-/// Leaves the tools as much room as the difference between the toolbar's corner radius and theirs, so the corners are
-/// concentric.
-const TOOLBAR_HEIGHT: f32 = TOOL_HEIGHT + (CORNER - CONTROL_CORNER) * 2.0;
+/// The room around the tools in a toolbar, and what its corners' radius is over theirs, so the corners are concentric.
+const TOOLBAR_INSET: f32 = 4.0;
+const TOOLBAR_HEIGHT: f32 = TOOL_HEIGHT + TOOLBAR_INSET * 2.0;
 
 /// Builds the chrome, then follows the scene, the selection, and whether the editor is open.
 pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
@@ -585,8 +583,8 @@ fn seam_outline(curve: Properties<Curve>, width: f32) -> Properties<Curve> {
 	// The corners match the row's recess, whose edge is half a unit outside the line's middle.
 	const R: f32 = CONTROL_CORNER - 0.5;
 	/// How far from the corner a cubic's control points sit to draw a [`SQUIRCLE`]'s, as a fraction of the radius: it puts
-	/// the cubic's middle on the superellipse's, `1 - 2^(-1/3)` of the radius in from both sides.
-	const K: f32 = R * 0.2168;
+	/// the cubic's middle on the superellipse's, `1 - 2^(-1/4)` of the radius in from both sides.
+	const K: f32 = R * 0.0909;
 	// The line's middle runs half a unit inside the row, which puts the one-unit line on whole units.
 	const TOP: f32 = LIST_TOP + 0.5;
 	const BOTTOM: f32 = LIST_TOP + ROW_HEIGHT - 0.5;
@@ -847,7 +845,7 @@ async fn palette_row(
 		.container(|c| {
 			c.width(width.into())
 				.height(palette::ROW_HEIGHT.into())
-				.corner_radius(6.0)
+				.corner_radius(CONTROL_CORNER)
 				.corner_exponent(SQUIRCLE)
 				.clip(false)
 				.padding(12.0, 0.0)
@@ -861,7 +859,7 @@ async fn palette_row(
 		.container(|c| {
 			c.width(ROW_PICTURE.into())
 				.height(ROW_PICTURE.into())
-				.corner_radius(4.0)
+				.corner_radius(6.0)
 				.corner_exponent(SQUIRCLE)
 				.clip(true)
 				.flow(flow::center)
@@ -1343,55 +1341,46 @@ pub(crate) async fn find_icon(ctx: &EvaluationContext<Shell>, purpose: &'static 
 
 /// Editable entity name field (shows `–` with no selection; ignores empty submissions).
 async fn name_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
-	let mut field = kit::Field::declare(ctx, "well", width, true, |c| c.label("Name").padding(NAME_PADDING, 0.0)).await;
-	let mut text = kit::label(&mut field.well, "name", "–", TextRole::Body).await;
-	let mut shown = None;
-	// What the well shows and typing starts from, and the name it replaces.
+	let mut field = kit::Field::declare(ctx, "well", width, true, TextRole::Body, None, |c| c.label("Name")).await;
+	// The entity, what the well shows and typing starts from, and the name it replaces.
 	let mut current = ctx.proactive(|shell: &Shell| {
 		shell
 			.selection()
-			.map(|entity| (entity.label().to_owned(), entity.name.clone()))
+			.map(|entity| (entity.handle, entity.label().to_owned(), entity.name.clone()))
 	});
 	loop {
 		let clicked = select! {
 			_ = field.clicked() => true,
 			_ = current.next() => false,
 		};
-		if clicked {
-			let Some((label, name)) = current.latest().cloned().flatten() else {
-				continue;
-			};
-			text.update_text(|t| t.content("")).await;
-			let typed = field.type_text(&label, typing).await;
-			if let Some(typed) = typed
-				.map(|typed| typed.trim().to_owned())
-				.filter(|typed| !typed.is_empty() && *typed != name)
-			{
-				ctx.with(move |shell: &mut Shell| shell.edit_selection(Change::Name(typed)))
-					.await;
-			}
-			shown = None;
+		let entity = current.latest().cloned().flatten();
+		if !clicked {
+			field.show(entity.as_ref().map_or("–", |(_, label, _)| label), TEXT).await;
+			continue;
 		}
-		let label = current.latest().cloned().flatten().map(|(label, _)| label);
-		if shown != Some(label.clone()) {
-			text.update_text(|t| t.content(label.as_deref().unwrap_or("–"))).await;
-			shown = Some(label);
+		let Some((entity, _, name)) = entity else {
+			continue;
+		};
+		if let Some(typed) = field
+			.type_text(typing)
+			.await
+			.map(|typed| typed.trim().to_owned())
+			.filter(|typed| !typed.is_empty() && *typed != name)
+		{
+			// The entity that was clicked, since the press that ended the typing may have picked another.
+			ctx.with(move |shell: &mut Shell| shell.queue(ShellAction::EditEntity(entity, Change::Name(typed))))
+				.await;
 		}
 	}
 }
 
 /// Scrubbable/typable setting field (`framed` draws its own well; unframed shares a parent vector well).
 async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Setting, width: f32, framed: bool) {
-	let mut field = kit::Field::declare(ctx, "well", width, framed, |c| c.label(setting.label)).await;
-	let label_color = setting.axis().map_or(MUTED, |axis| AXIS_COLORS[axis]);
-	field
-		.well
-		.element("label")
-		.text(setting.label, |t| {
-			kit::text_style(TextRole::Detail)(t).style([solid(label_color)])
-		})
-		.await;
-	let mut value = kit::label(&mut field.well, "value", "–", TextRole::Value).await;
+	let caption = (setting.label, setting.axis().map_or(MUTED, |axis| AXIS_COLORS[axis]));
+	let mut field = kit::Field::declare(ctx, "well", width, framed, TextRole::Value, Some(caption), |c| {
+		c.label(setting.label)
+	})
+	.await;
 
 	// The selection when the pointer pressed, which a scrub measures from, and the setting's value then.
 	let mut pressed: Option<(SceneEntity, Option<f32>)> = None;
@@ -1420,10 +1409,8 @@ async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Set
 			}
 			Some(kit::Scrub::Released) => pressed = None,
 			Some(kit::Scrub::Clicked) => {
-				if pressed.take().is_some() {
-					value.update_text(|t| t.content("")).await;
-					type_setting(ctx, &mut field, setting).await;
-					shown = None;
+				if let Some((entity, _)) = pressed.take() {
+					type_setting(ctx, &mut field, setting, entity.handle).await;
 				}
 			}
 			None => {}
@@ -1436,24 +1423,31 @@ async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Set
 				Some(value) => setting.display(value, &mut text),
 				None => text.replace_range(.., "–"),
 			}
-			value.update_text(|t| t.content(&text)).await;
+			field.show(&text, TEXT).await;
 		}
 	}
 }
 
-/// Reads a typed value into `setting`, ignoring unparseable or rejected inputs.
-async fn type_setting(ctx: &mut EvaluationContext<Shell>, field: &mut kit::Field<Shell>, setting: &'static Setting) {
-	let Some(value) = field.type_text("", typing).await.and_then(|typed| setting.parse(&typed)) else {
+/// Reads a typed value into `setting` of `entity`, ignoring unparseable or rejected inputs.
+async fn type_setting(
+	ctx: &mut EvaluationContext<Shell>,
+	field: &mut kit::Field<Shell>,
+	setting: &'static Setting,
+	entity: Handle,
+) {
+	let Some(value) = field.type_text(typing).await.and_then(|typed| setting.parse(&typed)) else {
 		return;
 	};
 	ctx.with(move |shell: &mut Shell| {
-		if let Some(change) = shell.selection().and_then(|entity| setting.with(entity, value)) {
-			shell.edit_selection(change);
+		let current = shell.scene.iter().find(|scene| scene.handle == entity);
+		if let Some(change) = current.and_then(|current| setting.with(current, value)) {
+			shell.queue(ShellAction::EditEntity(entity, change));
 		}
 	})
 	.await;
 }
 
+	// The entity that was clicked, as it is now, since the press that ended the typing may have picked another.
 /// Floating gizmo toolbar that slides in while an entity is selected and out otherwise; see [`drawer::head`].
 async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 	let mut toolbar = kit::glass(ctx, "toolbar", |c| {
@@ -1464,7 +1458,8 @@ async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 			// As wide as its tools, with the same room beside them as above and below.
 			.width(Sizing::fit())
 			.height(TOOLBAR_HEIGHT.into())
-			.padding((TOOLBAR_HEIGHT - TOOL_HEIGHT) * 0.5, 0.0)
+			.corner_radius(CONTROL_CORNER + TOOLBAR_INSET)
+			.padding(TOOLBAR_INSET, 0.0)
 			.flow(flow::centered_row_with_gap(4))
 			.transform(toolbar_transform(0.0))
 			.opacity(0.0)
@@ -1508,7 +1503,8 @@ async fn playback(ctx: &mut EvaluationContext<Shell>) {
 			.position(Position::anchored(Anchor::End(MARGIN), Anchor::Start(MARGIN)))
 			.width(Sizing::fit())
 			.height(TOOLBAR_HEIGHT.into())
-			.padding((TOOLBAR_HEIGHT - TOOL_HEIGHT) * 0.5, 0.0)
+			.corner_radius(CONTROL_CORNER + TOOLBAR_INSET)
+			.padding(TOOLBAR_INSET, 0.0)
 			.flow(flow::centered_row_with_gap(4))
 			.transform(toolbar_transform(0.0))
 			.opacity(0.0)

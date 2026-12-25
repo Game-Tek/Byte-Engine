@@ -5,24 +5,39 @@
 //! shortcuts down meanwhile, such as the editor keeping Escape from closing it.
 
 use super::surfaces::{icon, text_style};
-use super::theme::{self, CONTROL_CORNER, FIELD_HEIGHT, SQUIRCLE, TextRole};
+use super::theme::{self, CONTROL_CORNER, FIELD_HEIGHT, SQUIRCLE, TextRole, solid};
 use crate::rendering::Pointer;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
-use crate::ui::{Container, ElementKey, Setup, Vector, flow};
-use crate::utils::r#async::{FusedFuture, FutureExt as _, select};
+use crate::ui::{Container, ElementKey, Setup, Sizing, Vector, flow};
+use crate::utils::RGBA;
+use crate::utils::r#async::{FusedFuture, FutureExt as _, select, select_biased};
+
+/// The height of a value's place in a [`Field`], which its selection tints: a line of text with a little room.
+const SLOT_HEIGHT: f32 = 18.0;
+/// The room beside the text in a value's place, and between that place and the well's edge.
+const SLOT_PADDING: f32 = 4.0;
 
 /// The hook a field calls with `true` as typing into it starts and `false` as it ends; see the module's documentation.
 pub(crate) type Typing<C> = fn(&mut C, bool);
 
-/// The `Field` struct is a well that shows a value and takes a typed one when clicked, such as an entity's name or a
-/// texture's coverage cutoff, or a number a drag across it changes, such as an entity's position. The caller declares
-/// what the well shows inside [`Self::well`], and waits on [`Self::clicked`] or, to scrub, on [`Self::scrub`].
+/// The `Field` struct is the editor's one control for a value the user edits in place, such as an entity's name or
+/// position, a material parameter, or an input of a graph's node: a well that shows the value, takes a typed one when
+/// clicked, and reports drags across it.
+///
+/// The owner tells it what to show with [`Self::show`], and waits on [`Self::clicked`] or, for a value a drag also
+/// changes, on [`Self::scrub`]. On a click it reads a typed value with [`Self::type_text`].
 ///
 /// A framed field is a rounded well of its own; an unframed one is a part of a well its parent draws, such as one axis
 /// of a vector.
 pub(crate) struct Field<C: 'static> {
-	pub(crate) well: EvaluationContext<C>,
+	well: EvaluationContext<C>,
+	/// The value's place in the well, which the typed text takes while there is one.
+	slot: EvaluationContext<C>,
+	value: EvaluationContext<C>,
+	/// What the field shows, which typing starts from.
+	shown: String,
+	role: TextRole,
 	framed: bool,
 	hovered: bool,
 	/// Whether the pointer dragged since it last pressed, which tells a scrub's release from a click.
@@ -30,16 +45,20 @@ pub(crate) struct Field<C: 'static> {
 }
 
 impl<C: 'static> Field<C> {
-	/// Declares a field `width` wide under `parent`, laying out what it holds in a centered row; `setup` can change
-	/// any of that, such as a field sized to a grid.
+	/// Declares a field `width` wide under `parent`, whose text draws in `role`. A [`TextRole::Value`] stands at the
+	/// well's right end, so the values of stacked fields line up, and any other text starts at its left. `caption`, a
+	/// short name in a color, stands at the left when the field shows its own. `setup` names the field, and can change
+	/// its well.
 	pub(crate) async fn declare(
 		parent: &mut EvaluationContext<C>,
 		key: impl Into<ElementKey>,
 		width: f32,
 		framed: bool,
+		role: TextRole,
+		caption: Option<(&str, RGBA)>,
 		setup: impl Setup<Container>,
 	) -> Self {
-		let well = parent
+		let mut well = parent
 			.element(key)
 			.container(move |c| {
 				let c = c
@@ -48,8 +67,8 @@ impl<C: 'static> Field<C> {
 					.corner_radius(if framed { CONTROL_CORNER } else { 0.0 })
 					.corner_exponent(SQUIRCLE)
 					.clip(true)
-					.padding(8.0, 0.0)
-					.flow(flow::centered_row_with_gap(6))
+					.padding(SLOT_PADDING, 0.0)
+					.flow(flow::centered_row)
 					.hit_testable(true)
 					// A press scrubs the value sideways, so it must turn into a drag.
 					.draggable(true)
@@ -60,12 +79,59 @@ impl<C: 'static> Field<C> {
 				setup(c)
 			})
 			.await;
+		if let Some((caption, color)) = caption {
+			well.element("caption")
+				.container(|c| {
+					c.width(Sizing::fit())
+						.height(Sizing::full())
+						.padding(SLOT_PADDING, 0.0)
+						.flow(flow::centered_row)
+				})
+				.await
+				.element("text")
+				.text(caption, |t| text_style(TextRole::Detail)(t).style([solid(color)]))
+				.await;
+		}
+		// What the caption leaves of the well.
+		let mut rest = well
+			.element("rest")
+			.container(|c| {
+				let c = c.width(Sizing::fill()).height(Sizing::full());
+				if role == TextRole::Value {
+					c.flow(flow::centered_end_row)
+				} else {
+					c.flow(flow::centered_row)
+				}
+			})
+			.await;
+		let mut slot = rest
+			.element("slot")
+			.container(|c| {
+				c.width(Sizing::fit())
+					.height(SLOT_HEIGHT.into())
+					.padding(SLOT_PADDING, 0.0)
+					.corner_radius(6.0)
+					.corner_exponent(SQUIRCLE)
+					.flow(flow::centered_row)
+			})
+			.await;
+		let value = slot.element("value").text("", text_style(role)).await;
 		Self {
 			well,
+			slot,
+			value,
+			shown: String::new(),
+			role,
 			framed,
 			hovered: false,
 			dragged: false,
 		}
+	}
+
+	/// Shows `text` as the value, in `color`, such as a muted one for a value the user didn't set.
+	pub(crate) async fn show(&mut self, text: &str, color: RGBA) {
+		self.shown.replace_range(.., text);
+		self.value.update_text(|t| t.content(text).style([solid(color)])).await;
 	}
 
 	/// Waits for the next click, lifting the well while the pointer is over it.
@@ -117,39 +183,54 @@ impl<C: 'static> Field<C> {
 		}
 	}
 
-	/// Reads text typed into the well, starting from `initial`, which takes the keyboard's focus until Enter returns
-	/// the text, or Escape or a press outside the well returns `None`. The well is ringed in the accent meanwhile.
+	/// Reads text typed over the value, which takes the keyboard's focus until Enter or a press outside the well
+	/// returns the text. Escape, or leaving the value as it was, returns `None`. The well is ringed in the accent
+	/// meanwhile.
 	///
-	/// The caller hides what the well shows first, since the typed text takes its place.
-	pub(crate) async fn type_text(&mut self, initial: &str, typing: Typing<C>) -> Option<String> {
+	/// The value starts selected: the first character replaces it, and erasing first clears it, as in the palette's
+	/// settings.
+	pub(crate) async fn type_text(&mut self, typing: Typing<C>) -> Option<String> {
 		let framed = self.framed;
 		self.well.with(move |ctx: &mut C| typing(ctx, true)).await;
 		self.well.update_container(|c| c.style(theme::typing(framed))).await;
-		let mut input = self
-			.well
-			.element("input")
-			.text_field(initial, text_style(TextRole::Body))
-			.await;
+		// The typed text takes the value's place.
+		self.value.update_text(|t| t.content("")).await;
+		self.slot.update_container(|c| c.style([theme::selected_text()])).await;
+		let mut input = self.slot.element("input").text_field(&self.shown, text_style(self.role)).await;
 		input.request_focus().await;
-		let mut typed = initial.to_owned();
-		let apply = loop {
-			select! {
+		// `None` until the first keystroke, while the value stands selected.
+		let mut typed: Option<String> = None;
+		let applied = loop {
+			// In order, so the characters of a frame that also brought Enter are typed before it ends the typing.
+			select_biased! {
 				edit = input.on_text_edit() => {
-					edit.edit.apply_to(&mut typed);
-					input.update_text(|t| t.content(&typed)).await;
+					if let Some(typed) = &mut typed {
+						edit.edit.apply_to(typed);
+					} else {
+						let mut text = String::new();
+						edit.edit.apply_to(&mut text);
+						typed = Some(text);
+						self.slot.update_container(|c| c.style([])).await;
+					}
+					let text = typed.as_deref().unwrap_or_default();
+					input.update_text(|t| t.content(text)).await;
 				},
 				_ = input.on_key(Key::Enter) => break true,
 				_ = input.on_key(Key::Escape) => break false,
-				// A press outside the well takes the focus, which cancels the typing.
-				_ = input.focus_change(true) => break false,
+				// A press outside the well takes the focus, which ends the typing and keeps what was typed.
+				_ = input.focus_change(true) => break true,
 			}
 		};
 		// Removing the field takes its focus with it.
 		input.remove().await;
 		self.well.with(move |ctx: &mut C| typing(ctx, false)).await;
+		self.slot.update_container(|c| c.style([])).await;
+		// The old value stands until the owner shows the new one.
+		let shown = &self.shown;
+		self.value.update_text(|t| t.content(shown)).await;
 		let hovered = self.hovered;
 		self.well.update_container(|c| c.style(theme::field(framed, hovered))).await;
-		apply.then_some(typed)
+		typed.filter(|_| applied)
 	}
 }
 
@@ -251,5 +332,89 @@ impl<C: 'static> SearchField<C> {
 	pub(crate) async fn set_typing(&mut self, typing: bool) {
 		let style = if typing { theme::typing(true) } else { theme::well() };
 		self.well.update_container(|c| c.style(style)).await;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::simulation::time::MediaTime;
+	use crate::ui::{Engine, Size, UiPoint};
+
+	/// Clicks a field that shows `0.5`, does `keys` to it, and returns what each of its typings gave.
+	fn typed(keys: impl FnOnce(&mut Engine<Vec<Option<String>>>, &mut dyn FnMut(&mut Engine<Vec<Option<String>>>))) -> Vec<Option<String>> {
+		let size = Size::new(400, 200);
+		let allocator = bumpalo::Bump::new();
+		let mut engine = Engine::with_context(Vec::new());
+		engine.mount(async |ctx: &mut EvaluationContext<Vec<Option<String>>>| {
+			let mut field = Field::declare(ctx, "well", 100.0, true, TextRole::Value, None, |c| c.label("Roughness")).await;
+			field.show("0.5", theme::TEXT).await;
+			loop {
+				field.clicked().await;
+				let typed = field.type_text(|_, _| {}).await;
+				ctx.with(move |results: &mut Vec<Option<String>>| results.push(typed)).await;
+			}
+		});
+		let mut settle = |engine: &mut Engine<Vec<Option<String>>>| {
+			for _ in 0..4 {
+				engine.advance_clock(MediaTime::from_seconds_f32(0.1));
+				engine.evaluate(size, &allocator);
+			}
+		};
+		settle(&mut engine);
+		press(&mut engine, INSIDE);
+		settle(&mut engine);
+		keys(&mut engine, &mut settle);
+		settle(&mut engine);
+		engine.ctx().clone()
+	}
+
+	/// Points in the test's view, in and out of the field.
+	const INSIDE: [f32; 2] = [50.0, 13.0];
+	const OUTSIDE: [f32; 2] = [300.0, 150.0];
+
+	fn press(engine: &mut Engine<Vec<Option<String>>>, [x, y]: [f32; 2]) {
+		// The pointer takes normalized window coordinates, -1 to 1 with y up.
+		let point = UiPoint::new(x / 400.0 * 2.0 - 1.0, 1.0 - y / 200.0 * 2.0);
+		engine.pointer_moved(point);
+		engine.pointer_pressed(point);
+		engine.pointer_released(point);
+	}
+
+	#[test]
+	fn typing_replaces_the_value_and_enter_returns_it() {
+		let typed = typed(|engine, _| {
+			"12".chars().for_each(|character| engine.input_character(character));
+			engine.update_key_state(Key::Enter, true);
+		});
+		assert_eq!(typed, [Some("12".to_owned())]);
+	}
+
+	#[test]
+	fn a_press_outside_keeps_what_was_typed_and_escape_drops_it() {
+		let kept = typed(|engine, settle| {
+			engine.input_character('3');
+			settle(engine);
+			press(engine, OUTSIDE);
+		});
+		assert_eq!(kept, [Some("3".to_owned())]);
+		let dropped = typed(|engine, settle| {
+			engine.input_character('3');
+			settle(engine);
+			engine.update_key_state(Key::Escape, true);
+		});
+		assert_eq!(dropped, [None]);
+	}
+
+	#[test]
+	fn leaving_the_value_untouched_changes_nothing_and_erasing_it_returns_empty_text() {
+		let untouched = typed(|engine, _| engine.update_key_state(Key::Enter, true));
+		assert_eq!(untouched, [None]);
+		let erased = typed(|engine, settle| {
+			engine.delete_text_backward();
+			settle(engine);
+			engine.update_key_state(Key::Enter, true);
+		});
+		assert_eq!(erased, [Some(String::new())]);
 	}
 }

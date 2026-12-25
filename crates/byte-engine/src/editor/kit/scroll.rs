@@ -81,6 +81,7 @@ async fn follow<C: 'static>(ctx: &mut EvaluationContext<C>, placed: impl Fn(&mut
 				.width(WIDTH.into())
 				.height(SHORTEST.into())
 				.corner_radius(WIDTH * 0.5)
+				.corner_exponent(theme::SQUIRCLE)
 				.hit_testable(false)
 				.opacity(0.0)
 				.depth(Depth::Relative(1))

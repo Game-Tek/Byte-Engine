@@ -58,7 +58,7 @@ mod viewport;
 #[cfg(feature = "headed")]
 pub use viewport::{DebugCameraCommand, ViewportSnapshot};
 #[cfg(feature = "headed")]
-pub use crate::rendering::{HelperOverlayState, HelperSettings};
+pub use crate::rendering::{HelperOverlayState, HelperSettings, SelectionBounds};
 pub use crate::simulation::time::{TimeController, TimeSink, TimeSource, TimeState};
 use message::{PendingMessages, SerializableMessage};
 pub use message::{

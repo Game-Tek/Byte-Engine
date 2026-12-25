@@ -142,12 +142,16 @@ says Cmd+K.
    leaves it named after its type.
 
 4. Pick Move, Rotate, or Scale in the toolbar, which shows while an entity is selected, then drag a handle of the
-   gizmo. To set a value exactly, drag a property field sideways, or click it and type the value,
-   which replaces the old one. Press Enter or click somewhere else to keep what you typed, or Escape to drop it.
+   gizmo. The selected mesh also shows a gold oriented bounding box with overlay corner brackets in the viewport so
+   you can see its bounds even behind other geometry. To set a value exactly, drag a property field sideways, or click
+   it and type the value, which replaces the old one. Press Enter or click somewhere else to keep what you typed, or
+   Escape to drop it.
 
-   Hold Cmd while you drag to snap, as in Unity: a move goes in steps of 1 m, a turn in steps of 5°, and a scale
-   in steps of 0.1. Hold Shift too for steps a tenth that size. The steps count from where the drag began, and you
-   can press or release Cmd partway through a drag.
+   Click **Snap** in the toolbar (or pick **Gizmo snap** in Cmd+K) to keep snapping on for every drag, click the step
+   button beside it to cycle increments (`0.1 m` to `2 m` for Move, `5°` to `90°` for Rotate, `0.1×` to `1×` for Scale),
+   and click **Rel** / **Grid** to switch Move snapping between relative drag increments and absolute world-grid
+   multiples. Holding Cmd temporarily inverts snapping mid-drag (snapping while Snap is off, or freeing the drag while
+   Snap is on), and holding Shift uses steps a tenth the active increment.
 
    Hold Alt while you move an entity to bring the camera along: the camera moves as far as the entity does, so the
    entity stays under the pointer while the scene slides past. Use it to carry an entity farther than the view shows.

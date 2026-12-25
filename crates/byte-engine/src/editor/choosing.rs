@@ -79,6 +79,7 @@ impl EditorState {
 					include_main_screen,
 					self.helpers_visible,
 					self.helpers,
+					engine.ctx().snap,
 				)
 			}
 		};
@@ -172,6 +173,12 @@ impl EditorState {
 			views::palette::Kind::Helper(toggle) => self.toggle_helper(toggle),
 			views::palette::Kind::TogglePause => self.toggle_pause(engine),
 			views::palette::Kind::StepFrame => self.step_frame(engine),
+			views::palette::Kind::ToggleSnap => {
+				engine.ctx_mut().snap.enabled = !engine.ctx().snap.enabled;
+			}
+			views::palette::Kind::ToggleSnapGrid => {
+				engine.ctx_mut().snap.world_grid = !engine.ctx().snap.world_grid;
+			}
 			views::palette::Kind::Folder => {}
 			_ => self.spawn_carry(engine, entry, held),
 		}

@@ -10,7 +10,7 @@ pub(crate) mod helpers;
 mod render_pass;
 mod scene_manager;
 
-pub use helpers::{HelperOverlayState, HelperSettings};
+pub use helpers::{HelperOverlayState, HelperSettings, SelectionBounds};
 pub use render_pass::DebugMeshRenderPass;
 pub use scene_manager::DebugSceneManager;
 

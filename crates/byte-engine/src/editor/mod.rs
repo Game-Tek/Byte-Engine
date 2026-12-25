@@ -300,6 +300,8 @@ pub(crate) struct EditorState {
 	helpers: crate::inspector::HelperSettings,
 	/// Intangible scene entity currently hovered by the pointer, highlighted with expanded extents.
 	hovered_helper: Option<Handle>,
+	/// Cached local-space AABBs for stored mesh resources so visual selection framing is instant after first load.
+	mesh_bounds: HashMap<String, Option<crate::inspector::SelectionBounds>>,
 	/// When the main screen's text last moved on, while any shows.
 	pictured: Option<Instant>,
 	/// Whether the main screen has shown, which it does by itself only the first time the editor opens.
@@ -400,6 +402,7 @@ impl EditorRuntime {
 				helpers_visible: true,
 				helpers: crate::inspector::HelperSettings::editor_defaults(),
 				hovered_helper: None,
+				mesh_bounds: HashMap::default(),
 				pictured: None,
 				greeted: false,
 				drag: None,
@@ -1568,15 +1571,34 @@ impl EditorState {
 		}
 	}
 
-	/// Publishes the editor's active scene helper state, selection, and hover to [`DefaultInspector::set_helpers`].
-	fn sync_helpers(&self, engine: &Engine<Shell>) {
-		let layers = &engine.ctx().layers;
-		let active = self.host.is_open() && self.helpers_visible && !layers.home() && layers.gym().is_none();
+	/// Publishes the editor's active scene helper state, selection, selection bounds, and hover to
+	/// [`DefaultInspector::set_helpers`].
+	fn sync_helpers(&mut self, engine: &Engine<Shell>) {
+		let shell = engine.ctx();
+		let editing_scene = self.host.is_open() && !shell.layers.home() && shell.layers.gym().is_none();
+		let active = editing_scene && self.helpers_visible;
+		let selected = editing_scene.then_some(shell.selected).flatten();
+		let selection_bounds = selected.and_then(|handle| {
+			let entity = shell.scene.iter().find(|entity| entity.handle == handle)?;
+			let mesh_id = entity
+				.properties
+				.iter()
+				.find(|(name, _)| *name == "mesh")
+				.and_then(|(_, mesh)| mesh["resource"].as_str())?;
+			match self.mesh_bounds.get(mesh_id) {
+				Some(cached) => *cached,
+				None => {
+					self.preparing.load_selection_bounds(&self.inspector, mesh_id);
+					None
+				}
+			}
+		});
 		let next = crate::inspector::HelperOverlayState {
 			active,
 			categories: self.helpers,
-			selected: active.then_some(engine.ctx().selected).flatten(),
+			selected,
 			hovered: active.then_some(self.hovered_helper).flatten(),
+			selection_bounds,
 		};
 		if self.inspector.set_helpers(next) {
 			self.waker.wake();
@@ -2029,6 +2051,16 @@ impl EditorState {
 				shell::ShellAction::ZoomPreview(delta) => zoom += delta,
 				shell::ShellAction::TogglePause => self.toggle_pause(engine),
 				shell::ShellAction::StepFrame => self.step_frame(engine),
+				shell::ShellAction::ToggleSnap => {
+					engine.ctx_mut().snap.enabled = !engine.ctx().snap.enabled;
+				}
+				shell::ShellAction::ToggleSnapGrid => {
+					engine.ctx_mut().snap.world_grid = !engine.ctx().snap.world_grid;
+				}
+				shell::ShellAction::CycleSnapStep => {
+					let tool = engine.ctx().tool;
+					engine.ctx_mut().snap.cycle_step(tool);
+				}
 			}
 		}
 		if let Some(preview) = preview
@@ -2228,13 +2260,11 @@ impl EditorState {
 		let held = self.held;
 		let situation = self.situation(engine, true);
 		let holding = |binding| interaction::bindings::holding(binding, &situation, held);
-		let snap = if holding(&interaction::bindings::SNAP_FINELY) {
-			interaction::gizmo::Snap::Fine
-		} else if holding(&interaction::bindings::SNAP) {
-			interaction::gizmo::Snap::Steps
-		} else {
-			interaction::gizmo::Snap::Free
-		};
+		let snap_config = engine.ctx().snap;
+		let snap = snap_config.resolve(
+			held.contains(interaction::bindings::Key::Cmd),
+			held.contains(interaction::bindings::Key::Shift),
+		);
 		let carry = holding(&interaction::bindings::CARRY);
 		let Some((handle, drag)) = &self.drag else {
 			return;
@@ -2248,10 +2278,10 @@ impl EditorState {
 			return;
 		};
 		let pixel = placement.pixel([pointer.x, pointer.y]);
-		let Some(transform) = drag.transform(&placement, pixel, snap) else {
+		let Some(transform) = drag.transform_with(&placement, pixel, snap, snap_config) else {
 			return;
 		};
-		state.stretch = drag.stretch(pixel, snap);
+		state.stretch = drag.stretch_with(pixel, snap, snap_config);
 		let operation = Operation {
 			entity: *handle,
 			action: Action::Transform(interaction::history::Delta::between(&entity.transform, &transform)),
@@ -2520,6 +2550,7 @@ fn immediate_palette_entries(
 	include_main_screen: bool,
 	helpers_visible: bool,
 	helpers: crate::inspector::HelperSettings,
+	snap: interaction::gizmo::SnapConfig,
 ) -> Vec<views::palette::Entry> {
 	use views::palette::{Entry, HelperToggle, Kind, Scope};
 	let mut entries = Vec::new();
@@ -2541,6 +2572,8 @@ fn immediate_palette_entries(
 			if *scope == Scope::All {
 				entries.push(Entry::toggle_pause(inspector.time().paused));
 				entries.push(Entry::new("Step simulation 1 frame", Kind::StepFrame));
+				entries.push(Entry::toggle_snap(snap.enabled));
+				entries.push(Entry::toggle_snap_grid(snap.world_grid));
 				entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint));
 				entries.push(Entry::new("Save view as camera", Kind::SaveCamera));
 				entries.push(Entry::new("New level", Kind::NewLevel));
@@ -2631,6 +2664,7 @@ fn build_loaded_palette(
 	load: &preparing::PaletteLoad,
 	helpers_visible: bool,
 	helpers: crate::inspector::HelperSettings,
+	snap: interaction::gizmo::SnapConfig,
 ) -> Vec<views::palette::Entry> {
 	use views::palette::{Entry, HelperToggle, Kind, Scope};
 	let assets = match &load.assets_done {
@@ -2714,6 +2748,8 @@ fn build_loaded_palette(
 	if load.scope == Scope::All {
 		entries.push(Entry::toggle_pause(inspector.time().paused));
 		entries.push(Entry::new("Step simulation 1 frame", Kind::StepFrame));
+		entries.push(Entry::toggle_snap(snap.enabled));
+		entries.push(Entry::toggle_snap_grid(snap.world_grid));
 		entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint));
 		entries.push(Entry::new("Save view as camera", Kind::SaveCamera));
 		entries.push(Entry::new("New level", Kind::NewLevel));

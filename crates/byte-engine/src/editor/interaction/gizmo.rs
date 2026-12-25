@@ -41,10 +41,105 @@ const MIN_STRETCH_PIXELS: f32 = 10.0;
 const MIN_STRETCH: f32 = 0.01;
 /// The steps a snapped drag moves, turns, and scales by: Blender's increments, a metre, five degrees, and a tenth.
 const MOVE_STEP: f32 = 1.0;
-const TURN_STEP: f32 = 5.0 * TAU / 360.0;
 const SCALE_STEP: f32 = 0.1;
 /// How much finer the steps of a [`Snap::Fine`] drag are.
 const FINE: f32 = 0.1;
+
+/// Selectable Move snap increments (meters) and their compact toolbar labels.
+pub(crate) const MOVE_STEPS: [(f32, &str); 5] = [
+	(0.1, "0.1 m"),
+	(0.25, "0.25 m"),
+	(0.5, "0.5 m"),
+	(MOVE_STEP, "1 m"),
+	(2.0, "2 m"),
+];
+/// Selectable Rotate snap increments (degrees) and their compact toolbar labels.
+pub(crate) const TURN_STEPS: [(f32, &str); 4] = [(5.0, "5°"), (15.0, "15°"), (45.0, "45°"), (90.0, "90°")];
+/// Selectable Scale snap increments and their compact toolbar labels.
+pub(crate) const SCALE_STEPS: [(f32, &str); 4] = [
+	(SCALE_STEP, "0.1×"),
+	(0.25, "0.25×"),
+	(0.5, "0.5×"),
+	(1.0, "1×"),
+];
+
+/// Persistent gizmo snapping configuration edited from the toolbar or command palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapConfig {
+	/// When `true`, drags snap by default and holding `Cmd` temporarily frees them; when `false`, `Cmd` enables snap.
+	pub(crate) enabled: bool,
+	/// When `true`, Move drags snap to absolute world-grid multiples; when `false`, they step relative to drag start.
+	pub(crate) world_grid: bool,
+	/// Selected preset index into [`MOVE_STEPS`].
+	pub(crate) move_index: usize,
+	/// Selected preset index into [`TURN_STEPS`].
+	pub(crate) turn_index: usize,
+	/// Selected preset index into [`SCALE_STEPS`].
+	pub(crate) scale_index: usize,
+}
+
+impl Default for SnapConfig {
+	fn default() -> Self {
+		Self {
+			enabled: false,
+			world_grid: false,
+			move_index: 3, // 1 m
+			turn_index: 0, // 5°
+			scale_index: 0, // 0.1×
+		}
+	}
+}
+
+impl SnapConfig {
+	pub(crate) fn move_step(self) -> f32 {
+		MOVE_STEPS[self.move_index.min(MOVE_STEPS.len() - 1)].0
+	}
+
+	pub(crate) fn turn_step_radians(self) -> f32 {
+		TURN_STEPS[self.turn_index.min(TURN_STEPS.len() - 1)].0 * TAU / 360.0
+	}
+
+	pub(crate) fn scale_step(self) -> f32 {
+		SCALE_STEPS[self.scale_index.min(SCALE_STEPS.len() - 1)].0
+	}
+
+	/// Returns the compact toolbar label for `tool`'s active snap step.
+	pub(crate) fn step_label(self, tool: Tool) -> &'static str {
+		match tool {
+			Tool::Move => MOVE_STEPS[self.move_index.min(MOVE_STEPS.len() - 1)].1,
+			Tool::Rotate => TURN_STEPS[self.turn_index.min(TURN_STEPS.len() - 1)].1,
+			Tool::Scale => SCALE_STEPS[self.scale_index.min(SCALE_STEPS.len() - 1)].1,
+		}
+	}
+
+	/// Advances the step preset for `tool`, wrapping back to the first preset.
+	pub(crate) fn cycle_step(&mut self, tool: Tool) {
+		match tool {
+			Tool::Move => self.move_index = (self.move_index + 1) % MOVE_STEPS.len(),
+			Tool::Rotate => self.turn_index = (self.turn_index + 1) % TURN_STEPS.len(),
+			Tool::Scale => self.scale_index = (self.scale_index + 1) % SCALE_STEPS.len(),
+		}
+	}
+
+	/// Resolves the effective drag [`Snap`] from persistent [`Self::enabled`] and held `Cmd` / `Shift` modifiers.
+	pub(crate) fn resolve(self, cmd: bool, shift: bool) -> Snap {
+		if self.enabled {
+			if cmd {
+				Snap::Free
+			} else if shift {
+				Snap::Fine
+			} else {
+				Snap::Steps
+			}
+		} else if cmd && shift {
+			Snap::Fine
+		} else if cmd {
+			Snap::Steps
+		} else {
+			Snap::Free
+		}
+	}
+}
 
 /// How far around the shapes the shader draws, in pixels: the widest shape's half width and antialiasing.
 const MARGIN_PIXELS: f32 = 8.0;
@@ -590,11 +685,26 @@ pub(crate) struct Drag {
 }
 
 impl Drag {
-	/// Computes the dragged transform at `pixel` with `snap`, or `None` if the pointer ray misses the drag plane.
+	/// Computes the dragged transform at `pixel` with `snap` using default step sizes, or `None` if the ray misses.
+	#[cfg_attr(not(test), allow(dead_code))]
 	pub(crate) fn transform(&self, placement: &Placement, pixel: [f32; 2], snap: Snap) -> Option<Transform> {
+		self.transform_with(placement, pixel, snap, SnapConfig::default())
+	}
+
+	/// Computes the dragged transform at `pixel` with `snap` and `config`, or `None` if the pointer ray misses the drag plane.
+	pub(crate) fn transform_with(
+		&self,
+		placement: &Placement,
+		pixel: [f32; 2],
+		snap: Snap,
+		config: SnapConfig,
+	) -> Option<Transform> {
 		let p = Vec2f::new(pixel[0], pixel[1]);
 		let mut transform = self.start.clone();
 		let start = self.start.get_position().into_maths();
+		let move_step = config.move_step();
+		let turn_step = config.turn_step_radians();
+		let scale_step = config.scale_step();
 		match self.motion {
 			Motion::Axis {
 				axis,
@@ -602,8 +712,20 @@ impl Drag {
 				direction,
 				world_per_pixel,
 			} => {
-				let along = snap.round(maths_rs::dot(p - grabbed, direction) * world_per_pixel, MOVE_STEP);
-				transform.set_position(Point::from_maths(start + axis * along));
+				let raw = maths_rs::dot(p - grabbed, direction) * world_per_pixel;
+				let position = if config.world_grid {
+					if let Some(step) = snap.step(move_step) {
+						let target = start + axis * raw;
+						let projected = maths_rs::dot(target, axis);
+						let snapped = (projected / step).round() * step;
+						target + axis * (snapped - projected)
+					} else {
+						start + axis * raw
+					}
+				} else {
+					start + axis * snap.round(raw, move_step)
+				};
+				transform.set_position(Point::from_maths(position));
 			}
 			Motion::Plane {
 				origin,
@@ -612,12 +734,38 @@ impl Drag {
 				camera,
 			} => {
 				let moved = plane_hit(origin, normal, camera, placement.direction(pixel))? - grab;
-				let moved = Vec3f::new(
-					snap.round(moved.x, MOVE_STEP),
-					snap.round(moved.y, MOVE_STEP),
-					snap.round(moved.z, MOVE_STEP),
-				);
-				transform.set_position(Point::from_maths(start + moved));
+				let position = if config.world_grid {
+					if let Some(step) = snap.step(move_step) {
+						let target = start + moved;
+						Vec3f::new(
+							if normal.x.abs() < 0.5 {
+								(target.x / step).round() * step
+							} else {
+								start.x
+							},
+							if normal.y.abs() < 0.5 {
+								(target.y / step).round() * step
+							} else {
+								start.y
+							},
+							if normal.z.abs() < 0.5 {
+								(target.z / step).round() * step
+							} else {
+								start.z
+							},
+						)
+					} else {
+						start + moved
+					}
+				} else {
+					start
+						+ Vec3f::new(
+							snap.round(moved.x, move_step),
+							snap.round(moved.y, move_step),
+							snap.round(moved.z, move_step),
+						)
+				};
+				transform.set_position(Point::from_maths(position));
 			}
 			Motion::Turn {
 				axis,
@@ -625,12 +773,12 @@ impl Drag {
 				tangent,
 				radians_per_pixel,
 			} => {
-				let angle = snap.round(maths_rs::dot(p - grabbed, tangent) * radians_per_pixel, TURN_STEP);
+				let angle = snap.round(maths_rs::dot(p - grabbed, tangent) * radians_per_pixel, turn_step);
 				let turn = Orientation::try_from_maths(Quatf::from_axis_angle(axis, angle)).ok()?;
 				transform.set_orientation(turn.compose(self.start.get_orientation()));
 			}
 			Motion::Stretch { mask, .. } => {
-				let factor = self.stretch_factor(p, snap);
+				let factor = self.stretch_factor(p, snap, scale_step);
 				let scale = self.start.scale().into_maths();
 				let scaled = Vec3f::new(1.0, 1.0, 1.0) + mask * (factor - 1.0);
 				transform.set_scale(Scale::from_maths(scale * scaled));
@@ -639,17 +787,23 @@ impl Drag {
 		Some(transform)
 	}
 
-	/// Per-axis handle stretch for [`State::stretch`] while scaling, or `None` for other tools.
+	/// Per-axis handle stretch for [`State::stretch`] while scaling with default step size, or `None` for other tools.
+	#[cfg_attr(not(test), allow(dead_code))]
 	pub(crate) fn stretch(&self, pixel: [f32; 2], snap: Snap) -> Option<[f32; 3]> {
+		self.stretch_with(pixel, snap, SnapConfig::default())
+	}
+
+	/// Per-axis handle stretch for [`State::stretch`] while scaling with `config`, or `None` for other tools.
+	pub(crate) fn stretch_with(&self, pixel: [f32; 2], snap: Snap, config: SnapConfig) -> Option<[f32; 3]> {
 		let Motion::Stretch { mask, .. } = self.motion else {
 			return None;
 		};
-		let factor = self.stretch_factor(Vec2f::new(pixel[0], pixel[1]), snap);
+		let factor = self.stretch_factor(Vec2f::new(pixel[0], pixel[1]), snap, config.scale_step());
 		Some([0, 1, 2].map(|axis| 1.0 + mask[axis] * (factor - 1.0)))
 	}
 
 	/// Computes scale factor at `p` (1 at grab), clamping snapped values to at least one step so scale never hits zero.
-	fn stretch_factor(&self, p: Vec2f, snap: Snap) -> f32 {
+	fn stretch_factor(&self, p: Vec2f, snap: Snap, scale_step: f32) -> f32 {
 		let Motion::Stretch {
 			pixel, direction, base, ..
 		} = self.motion
@@ -657,7 +811,7 @@ impl Drag {
 			return 1.0;
 		};
 		let factor = (1.0 + maths_rs::dot(p - pixel, direction) / base).max(MIN_STRETCH);
-		snap.step(SCALE_STEP)
+		snap.step(scale_step)
 			.map_or(factor, |step| ((factor / step).round() * step).max(step))
 	}
 }
@@ -1213,5 +1367,54 @@ mod tests {
 		let carried = drag.transform(&followed, pixel, Snap::Free).unwrap().get_position();
 		let (carried, still) = (carried.into_maths(), still.into_maths());
 		assert!(maths_rs::length(carried - still) < 1e-4, "{still:?} became {carried:?}");
+	}
+
+	#[test]
+	fn snap_config_inverts_modifiers_cycles_presets_and_snaps_to_world_grid() {
+		let mut config = SnapConfig::default();
+		// Disabled by default: Cmd snaps, Cmd+Shift snaps finely.
+		assert_eq!(config.resolve(false, false), Snap::Free);
+		assert_eq!(config.resolve(true, false), Snap::Steps);
+		assert_eq!(config.resolve(true, true), Snap::Fine);
+
+		// Enabled: snaps by default, Shift snaps finely, Cmd temporarily frees the drag.
+		config.enabled = true;
+		assert_eq!(config.resolve(false, false), Snap::Steps);
+		assert_eq!(config.resolve(false, true), Snap::Fine);
+		assert_eq!(config.resolve(true, false), Snap::Free);
+
+		// Cycling Move step from default 1 m -> 2 m -> 0.1 m -> 0.25 m -> 0.5 m.
+		assert_eq!(config.step_label(Tool::Move), "1 m");
+		config.cycle_step(Tool::Move);
+		assert_eq!(config.step_label(Tool::Move), "2 m");
+		config.cycle_step(Tool::Move);
+		assert_eq!(config.step_label(Tool::Move), "0.1 m");
+		config.cycle_step(Tool::Move);
+		assert_eq!(config.step_label(Tool::Move), "0.25 m");
+		config.cycle_step(Tool::Move);
+		assert_eq!(config.step_label(Tool::Move), "0.5 m");
+
+		// World-grid mode aligns an off-grid entity (x = 0.37) to multiples of 0.5 m along X while keeping Y/Z intact.
+		config.world_grid = true;
+		let start = Point::new(0.37, 0.23, 0.0);
+		let p = placement(start);
+		let grab = pixel_of(Point::new(0.37 + 0.5 * p.size, 0.23, 0.0));
+		let drag = p.grab(&at(start), grab).unwrap();
+		let target = pixel_of(Point::new(0.37 + 0.5 * p.size + 0.45, 0.23, 0.0));
+		let moved = drag.transform_with(&p, target, Snap::Steps, config).unwrap().get_position();
+		assert!((moved.x() - 1.0).abs() < 1e-4, "expected x snapped to 1.0 grid, got {moved:?}");
+		assert!((moved.y() - 0.23).abs() < 1e-5, "y must stay unchanged: {moved:?}");
+
+		// Plane drag (view-facing XY plane at center) in world-grid mode snaps X and Y to 0.5 m multiples while keeping Z intact.
+		let plane_drag = p.grab(&at(start), [p.center.x, p.center.y]).unwrap();
+		assert_eq!(plane_drag.part, Part::Center);
+		let plane_target = pixel_of(Point::new(0.82, 0.63, 0.0));
+		let plane_moved = plane_drag
+			.transform_with(&p, plane_target, Snap::Steps, config)
+			.unwrap()
+			.get_position();
+		assert!((plane_moved.x() - 1.0).abs() < 1e-3, "{plane_moved:?}");
+		assert!((plane_moved.y() - 0.5).abs() < 1e-3, "{plane_moved:?}");
+		assert!((plane_moved.z() - 0.0).abs() < 1e-5, "{plane_moved:?}");
 	}
 }

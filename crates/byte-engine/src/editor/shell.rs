@@ -26,7 +26,7 @@ pub(crate) use panels::{Mount, Registration};
 pub(crate) use resource_panels::{fits, open_room};
 
 use crate::core::handle::Handle;
-use crate::editor::interaction::gizmo::Tool;
+use crate::editor::interaction::gizmo::{SnapConfig, Tool};
 use crate::editor::kit::theme::{
 	ACCENT, ACCENT_LIGHT, AXIS_COLORS, CONTROL_CORNER, CORNER, DANGER, FIELD_HEIGHT, INSET, MARGIN, MUTED, ROW_GAP, ROW_HEIGHT,
 	SQUIRCLE, TEXT, TextRole, VALUE_FONT, hex, solid,
@@ -62,6 +62,9 @@ pub(crate) enum ShellAction {
 	ZoomPreview(f32),
 	TogglePause,
 	StepFrame,
+	ToggleSnap,
+	ToggleSnapGrid,
+	CycleSnapStep,
 }
 
 /// Reactive UI state updated by [`Editor::frame`](crate::editor::Editor::frame); custom app panels access it via [`Panel`](crate::editor::Panel) inside [`EvaluationContext`].
@@ -94,6 +97,8 @@ pub struct Shell {
 	pub(crate) layers: Layers,
 	/// What the gizmo does to the selection, as the toolbar picked it.
 	pub(crate) tool: Tool,
+	/// Persistent gizmo snap settings (toggle, world-grid mode, and per-tool step preset).
+	pub(crate) snap: SnapConfig,
 	/// Whether world simulation time is currently paused, synced from [`DefaultInspector::time`].
 	pub(crate) paused: bool,
 	/// Queued UI→Editor commands drained once per frame.
@@ -160,6 +165,7 @@ impl Shell {
 			shown: Vec::new(),
 			layers: Layers::default(),
 			tool: Tool::Move,
+			snap: SnapConfig::default(),
 			paused: false,
 			pending: smallvec::SmallVec::new(),
 			gym_image: None,
@@ -919,7 +925,9 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		palette::Kind::Setting(_)
 		| palette::Kind::Helper(_)
 		| palette::Kind::TogglePause
-		| palette::Kind::StepFrame => [hex(0x7FE3E0, 1.0), hex(0x2BA8A4, 1.0)],
+		| palette::Kind::StepFrame
+		| palette::Kind::ToggleSnap
+		| palette::Kind::ToggleSnapGrid => [hex(0x7FE3E0, 1.0), hex(0x2BA8A4, 1.0)],
 		palette::Kind::MainScreen => [ACCENT_LIGHT, ACCENT],
 		palette::Kind::NewLevel
 		| palette::Kind::Folder
@@ -1438,6 +1446,7 @@ async fn type_setting(
 	let Some(value) = field.type_text(typing).await.and_then(|typed| setting.parse(&typed)) else {
 		return;
 	};
+	// The entity that was clicked, as it is now, since the press that ended the typing may have picked another.
 	ctx.with(move |shell: &mut Shell| {
 		let current = shell.scene.iter().find(|scene| scene.handle == entity);
 		if let Some(change) = current.and_then(|current| setting.with(current, value)) {
@@ -1447,7 +1456,6 @@ async fn type_setting(
 	.await;
 }
 
-	// The entity that was clicked, as it is now, since the press that ended the typing may have picked another.
 /// Floating gizmo toolbar that slides in while an entity is selected and out otherwise; see [`drawer::head`].
 async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 	let mut toolbar = kit::glass(ctx, "toolbar", |c| {
@@ -1471,6 +1479,27 @@ async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 			.component(async move |ctx| tool_button(ctx, tool).await)
 			.await;
 	}
+	toolbar
+		.element("snap_divider")
+		.container(|c| {
+			c.width(1.0.into())
+				.height((TOOL_HEIGHT - 8.0).into())
+				.hit_testable(false)
+				.style([solid(hex(0xFFFFFF, 0.14))])
+		})
+		.await;
+	toolbar
+		.element("snap_toggle")
+		.component(async |ctx| snap_toggle_button(ctx).await)
+		.await;
+	toolbar
+		.element("snap_step")
+		.component(async |ctx| snap_step_button(ctx).await)
+		.await;
+	toolbar
+		.element("snap_grid")
+		.component(async |ctx| snap_grid_button(ctx).await)
+		.await;
 
 	// The engine slides the toolbar in as an entity is selected and out once none is.
 	let id = toolbar.id();
@@ -1563,6 +1592,66 @@ async fn step_button(ctx: &mut EvaluationContext<Shell>) {
 	loop {
 		button.clicked().await;
 		ctx.with(|shell: &mut Shell| shell.queue(ShellAction::StepFrame)).await;
+	}
+}
+
+/// Toggle button inside [`toolbar`] enabling or disabling persistent gizmo snapping.
+async fn snap_toggle_button(ctx: &mut EvaluationContext<Shell>) {
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Label("Snap"), |c| {
+		c.width(TOOL_WIDTH.into()).height(TOOL_HEIGHT.into())
+	})
+	.await;
+	let mut enabled = ctx.proactive(|shell: &Shell| shell.snap.enabled);
+	loop {
+		let now = select! {
+			_ = button.clicked() => None,
+			enabled = enabled.next() => Some(*enabled),
+		};
+		match now {
+			None => ctx.with(|shell: &mut Shell| shell.queue(ShellAction::ToggleSnap)).await,
+			Some(on) => button.set_chosen(on).await,
+		}
+	}
+}
+
+/// Step-size cycler inside [`toolbar`] showing and cycling the active tool's snap increment.
+async fn snap_step_button(ctx: &mut EvaluationContext<Shell>) {
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Quiet(TEXT), kit::Face::Label("1 m"), |c| {
+		c.width(TOOL_WIDTH.into()).height(TOOL_HEIGHT.into())
+	})
+	.await;
+	let mut label = ctx.proactive(|shell: &Shell| shell.snap.step_label(shell.tool));
+	loop {
+		let now = select! {
+			_ = button.clicked() => None,
+			label = label.next() => Some(*label),
+		};
+		match now {
+			None => ctx.with(|shell: &mut Shell| shell.queue(ShellAction::CycleSnapStep)).await,
+			Some(text) => button.set_label(text).await,
+		}
+	}
+}
+
+/// Toggle button inside [`toolbar`] switching Move snapping between absolute world grid (`Grid`) and relative steps (`Rel`).
+async fn snap_grid_button(ctx: &mut EvaluationContext<Shell>) {
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Label("Rel"), |c| {
+		c.width(44.0.into()).height(TOOL_HEIGHT.into())
+	})
+	.await;
+	let mut grid = ctx.proactive(|shell: &Shell| shell.snap.world_grid);
+	loop {
+		let now = select! {
+			_ = button.clicked() => None,
+			grid = grid.next() => Some(*grid),
+		};
+		match now {
+			None => ctx.with(|shell: &mut Shell| shell.queue(ShellAction::ToggleSnapGrid)).await,
+			Some(world_grid) => {
+				button.set_label(if world_grid { "Grid" } else { "Rel" }).await;
+				button.set_chosen(world_grid).await;
+			}
+		}
 	}
 }
 

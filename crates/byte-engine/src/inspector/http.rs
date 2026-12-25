@@ -754,6 +754,8 @@ struct HelpersBody {
 	selected: Option<u32>,
 	#[serde(default)]
 	hovered: Option<u32>,
+	#[serde(default)]
+	selection_bounds: Option<crate::inspector::SelectionBounds>,
 }
 
 /// Returns the current scene-helper overlay state.
@@ -764,6 +766,7 @@ fn helpers_response(inspector: &DefaultInspector) -> Response<Body> {
 		categories: state.categories,
 		selected: state.selected.map(Handle::id),
 		hovered: state.hovered.map(Handle::id),
+		selection_bounds: state.selection_bounds,
 	})
 }
 
@@ -809,11 +812,20 @@ fn update_helpers_response(
 		Ok(handle) => handle,
 		Err(error) => return response(StatusCode::BAD_REQUEST, error),
 	};
+	if let Some(bounds) = body.selection_bounds
+		&& !bounds.is_valid()
+	{
+		return response(
+			StatusCode::BAD_REQUEST,
+			"Helpers `selection_bounds` is invalid. Pass finite `center` and finite non-negative `half_extents`.",
+		);
+	}
 	let next = crate::inspector::HelperOverlayState {
 		active: body.active,
 		categories: body.categories,
 		selected,
 		hovered,
+		selection_bounds: body.selection_bounds,
 	};
 	if inspector.set_helpers(next) {
 		waker.wake();

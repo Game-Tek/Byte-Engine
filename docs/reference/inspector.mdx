@@ -276,6 +276,12 @@ with the update's event, and the owning system applies it on a later tick.
   physics raycast (origin, direction, and maximum distance) to the application
   tick and returns the picked entity handle or nearest ray hit. Queues are
   bounded and time out after 5 seconds.
+- **World time (`GET /time`, `POST /time`).**
+  Reads or updates world simulation time (`paused` and `scale`), and optionally
+  queues one or more single-step frames (`step`, with optional `step_ms`
+  duration) while paused. Pausing freezes world simulation, GPU particles,
+  vector fields, time-driven material shaders, and audio mixing while keeping
+  the viewport, debug camera, and editor responsive.
 - **Scene helpers (`GET /helpers`, `POST /helpers`).**
   Reads or updates the scene-helper overlay state (`active`, per-category flags
   under `categories`, plus optional `selected` and `hovered` entity handles).

@@ -1223,7 +1223,7 @@ mod tests {
 		                  deleted: &mut DefaultListener<DeleteMessage>,
 		                  shown: &mut BTreeMap<u32, DebugShape>| {
 			while let Some(message) = created.read() {
-				shown.insert(message.handle().id(), message.data().shape().clone());
+				shown.insert(message.handle().id(), message.data().shape());
 			}
 			while let Some(message) = deleted.read() {
 				shown.remove(&message.handle().id());

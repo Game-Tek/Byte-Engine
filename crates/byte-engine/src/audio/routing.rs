@@ -66,6 +66,8 @@ pub(crate) enum AudioCommand {
 	},
 	/// Plays on the output device with this identifier, or follows the system default output when `None`.
 	OutputDevice(Option<String>),
+	/// Pauses or resumes audio mixing so world-time pauses freeze playback without underruns.
+	SetPaused(bool),
 }
 
 /// The `AudioWorkerLink` struct is the audio worker's end of its routes to the router: commands in, finished voices
@@ -240,6 +242,8 @@ pub(crate) struct AudioRouter {
 	slots: HashMap<Handle, StableVecHandle>,
 	commands: kanal::Sender<AudioCommand>,
 	finished: kanal::Receiver<Voice>,
+	/// Last pause state forwarded to the audio worker so redundant commands aren't sent.
+	paused: bool,
 }
 
 impl AudioRouter {
@@ -269,6 +273,7 @@ impl AudioRouter {
 				slots: HashMap::with_capacity_and_hasher(VOICE_CAPACITY, Default::default()),
 				commands,
 				finished,
+				paused: false,
 			},
 			AudioWorkerLink {
 				commands: command_receiver,
@@ -488,6 +493,20 @@ impl AudioRouter {
 		self.channel_routes
 			.get_mut(name.as_ref())
 			.expect("The route was just inserted.")
+	}
+
+	/// Sends a pause/resume command to the audio worker when `paused` changes.
+	pub(crate) fn set_paused(&mut self, paused: bool) {
+		if self.paused != paused {
+			self.paused = paused;
+			let _ = self.commands.send(AudioCommand::SetPaused(paused));
+		}
+	}
+}
+
+impl crate::simulation::time::TimeSink for AudioRouter {
+	fn on_time_state(&mut self, state: crate::simulation::time::TimeState) {
+		self.set_paused(state.paused);
 	}
 }
 
@@ -851,5 +870,24 @@ mod tests {
 		// Static NaN entities must not compare unequal to themselves and spam Place commands on subsequent ticks.
 		assert!(placements(&rig.tick()).is_empty());
 		assert!(placements(&rig.tick()).is_empty());
+	}
+
+	#[test]
+	fn time_sink_pauses_and_resumes_audio_without_redundant_commands() {
+		use crate::simulation::time::{TimeSink as _, TimeState};
+
+		let mut rig = Rig::new();
+		rig.router.on_time_state(TimeState { paused: false, scale: 1.0 });
+		assert!(rig.tick().is_empty(), "default running state emits no command");
+
+		rig.router.on_time_state(TimeState { paused: true, scale: 1.0 });
+		assert!(matches!(&rig.tick()[..], [AudioCommand::SetPaused(true)]));
+
+		// Repeated paused notifications do not spam the audio worker.
+		rig.router.on_time_state(TimeState { paused: true, scale: 0.5 });
+		assert!(rig.tick().is_empty());
+
+		rig.router.on_time_state(TimeState { paused: false, scale: 1.0 });
+		assert!(matches!(&rig.tick()[..], [AudioCommand::SetPaused(false)]));
 	}
 }

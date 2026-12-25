@@ -5,6 +5,9 @@ use std::{
 	time::Duration,
 };
 
+use serde::{Deserialize, Serialize};
+use utils::sync::Mutex;
+
 /// The number of engine ticks in one second.
 ///
 /// This rate exactly represents the engine's conventional frame rates and
@@ -331,11 +334,70 @@ mod tests {
 	fn dividing_min_by_negative_one_reports_timeline_overflow() {
 		let _ = MediaTime::MIN / -1;
 	}
+
+	#[test]
+	fn world_clock_pauses_scales_single_steps_and_reports_state_changes() {
+		use super::{TimeController, TimeSource, TimeState, WorldClock};
+
+		let controller = TimeController::new();
+		let mut clock = WorldClock::new();
+		let frame = MediaTime::from_frames(1, 60).unwrap();
+
+		// Running at 1.0x advances exact ticks with no state change on the first tick.
+		let t1 = clock.advance(frame, None, &controller);
+		assert!(t1.advances_simulation());
+		assert!(!t1.state_changed);
+		assert_eq!(t1.world.delta(), frame);
+		assert_eq!(t1.world.elapsed(), frame);
+
+		// Pausing freezes elapsed time, produces zero delta, and flags state_changed once.
+		assert_eq!(controller.set_paused(true), TimeState { paused: true, scale: 1.0 });
+		let t2 = clock.advance(frame, None, &controller);
+		assert!(!t2.advances_simulation());
+		assert!(t2.state_changed);
+		assert_eq!(t2.world.delta(), MediaTime::ZERO);
+		assert_eq!(t2.world.elapsed(), frame);
+
+		let t3 = clock.advance(frame, None, &controller);
+		assert!(!t3.state_changed);
+		assert_eq!(t3.world.delta(), MediaTime::ZERO);
+		assert_eq!(t3.world.elapsed(), frame);
+
+		// Single-stepping while paused advances exactly one frame, then freezes again.
+		controller.step(1, None);
+		let t4 = clock.advance(frame, None, &controller);
+		assert!(t4.advances_simulation());
+		assert_eq!(t4.world.delta(), frame);
+		assert_eq!(t4.world.elapsed(), frame * 2);
+
+		let t5 = clock.advance(frame, None, &controller);
+		assert!(!t5.advances_simulation());
+		assert_eq!(t5.world.elapsed(), frame * 2);
+
+		// Explicit step duration overrides frame delta.
+		let explicit = MediaTime::from_millis(25);
+		controller.step(1, Some(explicit));
+		let t6 = clock.advance(frame, None, &controller);
+		assert_eq!(t6.world.delta(), explicit);
+		assert_eq!(t6.world.elapsed(), frame * 2 + explicit);
+
+		// Unpausing clears any leftover queued steps and respects time scale.
+		controller.step(3, None);
+		assert!(controller.set_scale(-1.0).is_err());
+		assert!(controller.set_scale(f32::NAN).is_err());
+		assert_eq!(controller.set_scale(0.5).unwrap().scale, 0.5);
+		controller.set_paused(false);
+		assert_eq!(controller.take_step(), None);
+
+		let t7 = clock.advance(frame, None, &controller);
+		assert!(t7.state_changed);
+		assert_eq!(t7.world.delta(), MediaTime::from_frames(1, 120).unwrap());
+	}
 }
 
 /// The [`Time`] struct provides frame timing to application systems without exposing
 /// the lifecycle clock owned by the application.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Time {
 	elapsed: MediaTime,
 	delta: MediaTime,
@@ -356,4 +418,244 @@ impl Time {
 	pub fn delta(&self) -> MediaTime {
 		self.delta
 	}
+}
+
+/// Default single-step duration used when stepping a paused clock on a zero-delta tick with no fixed simulation step.
+const DEFAULT_SINGLE_STEP: MediaTime = MediaTime::from_ticks(TICKS_PER_SECOND / 60);
+
+/// World simulation time state: whether simulation time is paused and its speed multiplier.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TimeState {
+	/// When `true`, world time stops advancing (except on explicit single-step requests).
+	pub paused: bool,
+	/// World time multiplier when running (`1.0` = real time, `0.5` = half speed, `0.0` = frozen).
+	pub scale: f32,
+}
+
+impl Default for TimeState {
+	fn default() -> Self {
+		Self {
+			paused: false,
+			scale: 1.0,
+		}
+	}
+}
+
+/// Dependency-injected policy supplying world time state and single-step requests to [`WorldClock`].
+///
+/// Inject [`TimeController`] for live editor/HTTP/inspector control, or a custom implementation for deterministic
+/// tests, replays, or application-specific pause rules.
+pub trait TimeSource: Send + Sync {
+	/// Returns the desired [`TimeState`] for the current tick.
+	fn state(&self) -> TimeState;
+
+	/// Consumes one pending single-step request if queued.
+	///
+	/// Returns `Some(Some(delta))` to step by an explicit duration, `Some(None)` to step by the clock's default
+	/// step/frame delta, or `None` when no step is pending.
+	fn take_step(&self) -> Option<Option<MediaTime>>;
+}
+
+/// Dependency-injected observer notified whenever [`WorldClock`] observes a [`TimeState`] transition.
+pub trait TimeSink {
+	/// Called when world time pauses, resumes, or changes scale.
+	fn on_time_state(&mut self, state: TimeState);
+}
+
+#[derive(Debug)]
+struct ControllerInner {
+	state: TimeState,
+	pending_steps: u32,
+	step_delta: Option<MediaTime>,
+}
+
+/// Thread-safe [`TimeSource`] shared between an application's [`WorldClock`] and control clients (editor, HTTP
+/// inspector, or game code).
+#[derive(Debug)]
+pub struct TimeController {
+	inner: Mutex<ControllerInner>,
+}
+
+impl Default for TimeController {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
+impl TimeController {
+	/// Creates a running controller at `1.0×` speed.
+	pub fn new() -> Self {
+		Self {
+			inner: Mutex::new(ControllerInner {
+				state: TimeState::default(),
+				pending_steps: 0,
+				step_delta: None,
+			}),
+		}
+	}
+
+	/// Returns the current [`TimeState`].
+	pub fn state(&self) -> TimeState {
+		self.inner.lock().state
+	}
+
+	/// Sets whether world time is paused and returns the resulting [`TimeState`].
+	///
+	/// Unpausing clears any unconsumed single-step requests.
+	pub fn set_paused(&self, paused: bool) -> TimeState {
+		let mut inner = self.inner.lock();
+		Self::apply_paused(&mut inner, paused)
+	}
+
+	/// Toggles [`TimeState::paused`] and returns the resulting [`TimeState`].
+	pub fn toggle_paused(&self) -> TimeState {
+		let mut inner = self.inner.lock();
+		let next = !inner.state.paused;
+		Self::apply_paused(&mut inner, next)
+	}
+
+	fn apply_paused(inner: &mut ControllerInner, paused: bool) -> TimeState {
+		inner.state.paused = paused;
+		if !paused {
+			inner.pending_steps = 0;
+			inner.step_delta = None;
+		}
+		inner.state
+	}
+
+	/// Sets [`TimeState::scale`] after validating that it is finite and non-negative.
+	pub fn set_scale(&self, scale: f32) -> Result<TimeState, String> {
+		if !scale.is_finite() || scale < 0.0 {
+			return Err(format!(
+				"Time scale `{scale}` is invalid. The most likely cause is a negative, NaN, or infinite multiplier. Pass a finite scale of at least 0.0."
+			));
+		}
+		let mut inner = self.inner.lock();
+		inner.state.scale = scale;
+		Ok(inner.state)
+	}
+
+	/// Pauses world time and queues `frames` single-step ticks (each advancing by `delta`, or the clock's default
+	/// simulation/frame step when `None`).
+	pub fn step(&self, frames: u32, delta: Option<MediaTime>) -> TimeState {
+		let mut inner = self.inner.lock();
+		inner.state.paused = true;
+		if frames > 0 {
+			inner.pending_steps = inner.pending_steps.saturating_add(frames);
+			inner.step_delta = delta;
+		}
+		inner.state
+	}
+}
+
+impl TimeSource for TimeController {
+	fn state(&self) -> TimeState {
+		self.state()
+	}
+
+	fn take_step(&self) -> Option<Option<MediaTime>> {
+		let mut inner = self.inner.lock();
+		if inner.pending_steps == 0 {
+			return None;
+		}
+		inner.pending_steps -= 1;
+		let delta = inner.step_delta;
+		if inner.pending_steps == 0 {
+			inner.step_delta = None;
+		}
+		Some(delta)
+	}
+}
+
+/// Output of one [`WorldClock::advance`] call, separating wall frame pacing from world simulation time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldTick {
+	/// Unmodified wall/display frame delta for this tick.
+	pub wall_delta: MediaTime,
+	/// World simulation time (`delta == MediaTime::ZERO` while paused without a queued step).
+	pub world: Time,
+	/// World time state applied to this tick.
+	pub state: TimeState,
+	/// Whether [`Self::state`] changed since the previous tick.
+	pub state_changed: bool,
+}
+
+impl WorldTick {
+	/// Returns `true` when world time advanced on this tick (simulation systems should step).
+	pub fn advances_simulation(self) -> bool {
+		self.world.delta() > MediaTime::ZERO
+	}
+}
+
+/// Pure, deterministic world-time accumulator driven by any injected [`TimeSource`].
+#[derive(Clone, Copy, Debug)]
+pub struct WorldClock {
+	elapsed: MediaTime,
+	last_state: TimeState,
+}
+
+impl Default for WorldClock {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
+impl WorldClock {
+	/// Creates a world clock starting at [`MediaTime::ZERO`] in the default running state.
+	pub fn new() -> Self {
+		Self {
+			elapsed: MediaTime::ZERO,
+			last_state: TimeState::default(),
+		}
+	}
+
+	/// Returns accumulated world simulation time.
+	pub fn elapsed(&self) -> MediaTime {
+		self.elapsed
+	}
+
+	/// Returns the last observed [`TimeState`].
+	pub fn state(&self) -> TimeState {
+		self.last_state
+	}
+
+	/// Advances world time from a display `wall_delta` using `source`.
+	pub fn advance(&mut self, wall_delta: MediaTime, default_step: Option<MediaTime>, source: &dyn TimeSource) -> WorldTick {
+		let state = source.state();
+		let state_changed = state != self.last_state;
+		self.last_state = state;
+
+		let world_delta = if let Some(explicit) = source.take_step() {
+			let candidate = explicit
+				.or(default_step)
+				.unwrap_or_else(|| if wall_delta > MediaTime::ZERO { wall_delta } else { DEFAULT_SINGLE_STEP });
+			candidate.max(MediaTime::ZERO)
+		} else if state.paused || !state.scale.is_finite() || state.scale <= 0.0 {
+			MediaTime::ZERO
+		} else if (state.scale - 1.0).abs() <= f32::EPSILON {
+			wall_delta.max(MediaTime::ZERO)
+		} else {
+			scale_media_time(wall_delta.max(MediaTime::ZERO), state.scale)
+		};
+
+		self.elapsed += world_delta;
+		WorldTick {
+			wall_delta,
+			world: Time::new(self.elapsed, world_delta),
+			state,
+			state_changed,
+		}
+	}
+}
+
+/// Scales a non-negative `MediaTime` by a finite non-negative `scale`, rounded to the nearest tick.
+fn scale_media_time(delta: MediaTime, scale: f32) -> MediaTime {
+	let scaled = (delta.as_ticks() as f64) * f64::from(scale);
+	if !scaled.is_finite() || scaled <= 0.0 {
+		return MediaTime::ZERO;
+	}
+	if scaled >= i64::MAX as f64 {
+		return MediaTime::MAX;
+	}
+	MediaTime::from_ticks(scaled.round() as i64)
 }

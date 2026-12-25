@@ -833,6 +833,57 @@
 				}
 			}
 		},
+		"/time": {
+			"get": {
+				"operationId": "getTimeState",
+				"summary": "Read world time state",
+				"description": "Returns whether world simulation time is paused and its active speed multiplier.",
+				"tags": ["Inspection"],
+				"responses": {
+					"200": {
+						"description": "Current world time state.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/TimeState"
+								}
+							}
+						}
+					}
+				}
+			},
+			"post": {
+				"operationId": "updateTimeState",
+				"summary": "Pause, resume, scale, or single-step world time",
+				"description": "Pauses or resumes world simulation time, changes the time scale multiplier, or queues one or more single-step frames (with optional `step_ms` duration) while paused. Returns the resulting time state.",
+				"tags": ["Control"],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/TimeUpdateRequest"
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "Updated world time state.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/TimeState"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					}
+				}
+			}
+		},
 		"/helpers": {
 			"get": {
 				"operationId": "getSceneHelpers",
@@ -3186,6 +3237,25 @@
 						}
 					}
 				]
+			},
+			"TimeState": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["paused", "scale"],
+				"properties": {
+					"paused": { "type": "boolean" },
+					"scale": { "type": "number", "minimum": 0 }
+				}
+			},
+			"TimeUpdateRequest": {
+				"type": "object",
+				"additionalProperties": false,
+				"properties": {
+					"paused": { "type": "boolean" },
+					"scale": { "type": "number", "minimum": 0 },
+					"step": { "type": "integer", "minimum": 0 },
+					"step_ms": { "type": "number", "exclusiveMinimum": 0, "maximum": 10000 }
+				}
 			},
 			"HelperSettings": {
 				"type": "object",

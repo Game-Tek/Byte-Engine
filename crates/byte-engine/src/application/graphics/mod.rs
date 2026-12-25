@@ -122,6 +122,12 @@ struct FrameClock {
 	platform_waker_set: bool,
 	/// The earliest tick the application asked for; see [`GraphicsApplication::schedule_tick`].
 	requested_tick: Option<std::time::Instant>,
+	/// World simulation clock separated from wall-clock pacing.
+	world: crate::simulation::time::WorldClock,
+	/// Dependency-injected time policy controlling world pause, scale, and single-stepping.
+	time_source: std::sync::Arc<dyn crate::simulation::time::TimeSource>,
+	/// Additional dependency-injected observers notified on world time state transitions.
+	time_sinks: Vec<std::boxed::Box<dyn crate::simulation::time::TimeSink>>,
 }
 
 impl FrameClock {
@@ -591,6 +597,7 @@ impl GraphicsApplication {
 		});
 
 		let streams = crate::inspector::DebugDataStreams::new(&world_messages, streams);
+		let time_source = inspector.inspector.time_source();
 
 		GraphicsApplication {
 			application,
@@ -615,6 +622,9 @@ impl GraphicsApplication {
 				waker,
 				platform_waker_set: false,
 				requested_tick: None,
+				world: crate::simulation::time::WorldClock::new(),
+				time_source,
+				time_sinks: Vec::new(),
 			},
 			close: false,
 
@@ -1074,6 +1084,9 @@ impl GraphicsApplication {
 
 	/// Runs the whole fixed steps this frame owes and schedules the tick the next one is due in.
 	fn run_simulation_steps<S: FnMut(&mut Self, Time)>(&mut self, delta: MediaTime, simulate: &mut S) {
+		if delta <= MediaTime::ZERO {
+			return;
+		}
 		let step = self.clock.simulation_step.unwrap_or(DEFAULT_SIMULATION_STEP);
 		self.clock.simulation_pending += delta;
 		let (steps, remainder) = simulation_steps(self.clock.simulation_pending, step, MAX_SIMULATION_STEPS_PER_FRAME);
@@ -1098,10 +1111,12 @@ impl GraphicsApplication {
 		self.assert_tied_simulation_rate();
 		self.tick_internal(|application, time| {
 			let result = debug_span!("GraphicsApplication::user_tick").in_scope(|| f(application, time));
-			// The step's state is complete once the callback has stepped its systems.
-			application.renderer.step(time);
-			application.clock.simulation_alpha = 1.0;
-			application.clock.display_time = time.elapsed();
+			if time.delta() > MediaTime::ZERO {
+				// The step's state is complete once the callback has stepped its systems.
+				application.renderer.step(time);
+				application.clock.simulation_alpha = 1.0;
+				application.clock.display_time = time.elapsed();
+			}
 			result
 		})
 	}
@@ -1193,7 +1208,21 @@ impl GraphicsApplication {
 			// Skip sleeping on tick 0; sleep on later non-presenting, non-waiting ticks to avoid spinning a core.
 			std::thread::sleep(self.clock.skipped_frame_pace);
 		}
-		let time = self.clock.sample_frame_time(present_time, waited);
+		let wall_time = self.clock.sample_frame_time(present_time, waited);
+		let world_tick = self.clock.world.advance(
+			wall_time.delta(),
+			self.clock.simulation_step,
+			self.clock.time_source.as_ref(),
+		);
+		if world_tick.state_changed {
+			use crate::simulation::time::TimeSink as _;
+			if let Some(router) = &mut self.audio_router {
+				router.on_time_state(world_tick.state);
+			}
+			for sink in &mut self.clock.time_sinks {
+				sink.on_time_state(world_tick.state);
+			}
+		}
 
 		// Acquisition sampled the XR display's input for the frame it began, so it's recorded with the gamepads'.
 		close |= self.process_xr_events();
@@ -1201,8 +1230,8 @@ impl GraphicsApplication {
 
 		// Input layers pull first; the world sink pulls last without capturing.
 		debug_span!("GraphicsApplication::update_input").in_scope(|| {
-			// Held actions repeat against the frame's time, the same for every sink.
-			self.input.collector.set_time(time.elapsed().to_std());
+			// Held actions repeat against wall frame time so editor/UI repeat keeps working while world time is paused.
+			self.input.collector.set_time(wall_time.elapsed().to_std());
 			for layer in &mut self.input.layers {
 				layer(&mut self.input.collector);
 			}
@@ -1220,7 +1249,7 @@ impl GraphicsApplication {
 		self.apply_inspector_debug_camera();
 
 		self.streams.update();
-		let result = run(self, time);
+		let result = run(self, world_tick.world);
 		self.streams.update();
 		self.run_tick_hooks();
 		self.service_inspector_queries();
@@ -1234,7 +1263,7 @@ impl GraphicsApplication {
 		let changed = self.renderer.needs_frame() || !screenshot_requests.is_empty();
 		self.clock.rendering_active = changed || !self.clock.render_on_demand || self.clock.unattended.is_some();
 		let frame = (self.clock.rendering_active || self.renderer.presents_this_frame())
-			.then(|| self.render_frame(screenshot_requests, time));
+			.then(|| self.render_frame(screenshot_requests, world_tick.world));
 		self.publish_inspector_viewport();
 		// Step audio after transforms are adopted so playbacks match shown positions.
 		if let Some(router) = &mut self.audio_router {
@@ -1247,7 +1276,7 @@ impl GraphicsApplication {
 			tick: self.clock.tick_count,
 			frame,
 			time: self.clock.start_time.elapsed(),
-			delta: time.delta().to_std(),
+			delta: wall_time.delta().to_std(),
 			presented,
 		};
 		self.clock.tick_count += 1;
@@ -1612,6 +1641,21 @@ impl GraphicsApplication {
 	/// Effective text scale (`accessibility.text-scale` or OS default); pass to [`crate::ui::layout::engine::Engine::set_text_scale`].
 	pub fn text_scale(&self) -> f32 {
 		self.text_scale
+	}
+
+	/// Replaces the dependency-injected [`TimeSource`](crate::simulation::time::TimeSource) governing world simulation time.
+	///
+	/// By default, [`GraphicsApplication`] injects its [`DefaultInspector::time_source`] so the editor and HTTP `/time`
+	/// control world time. Applications or tests can inject a custom source to override pause/scale behavior.
+	pub fn set_time_source(&mut self, source: std::sync::Arc<dyn crate::simulation::time::TimeSource>) {
+		self.clock.time_source = source;
+	}
+
+	/// Registers a dependency-injected [`TimeSink`](crate::simulation::time::TimeSink) notified whenever world time
+	/// pauses, resumes, or changes scale (and immediately with the current state).
+	pub fn add_time_sink(&mut self, mut sink: std::boxed::Box<dyn crate::simulation::time::TimeSink>) {
+		sink.on_time_state(self.clock.world.state());
+		self.clock.time_sinks.push(sink);
 	}
 
 	/// Registers a runtime configuration port under `prefix` and queues any matching startup parameters so none are missed.

@@ -170,6 +170,8 @@ impl EditorState {
 			views::palette::Kind::SaveCamera => self.save_view(engine, true),
 			views::palette::Kind::Entity(entity) => self.look_at(engine, entity),
 			views::palette::Kind::Helper(toggle) => self.toggle_helper(toggle),
+			views::palette::Kind::TogglePause => self.toggle_pause(engine),
+			views::palette::Kind::StepFrame => self.step_frame(engine),
 			views::palette::Kind::Folder => {}
 			_ => self.spawn_carry(engine, entry, held),
 		}

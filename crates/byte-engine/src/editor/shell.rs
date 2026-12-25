@@ -41,7 +41,8 @@ use crate::editor::views::palette;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
 use crate::ui::{
-	Anchor, Curve, Id, LayoutExtent, Position, Properties, Size, Sizing, Spring, Transform, UiPoint, Vector, flow,
+	Anchor, Curve, Id, LayoutExtent, Offset, Position, Properties, Scroll, Size, Sizing, Spring, Transform, UiPoint, Vector,
+	flow,
 };
 use crate::utils::RGBA;
 use crate::utils::r#async::select;
@@ -59,6 +60,8 @@ pub(crate) enum ShellAction {
 	CopyText(String),
 	TurnPreview([f32; 2], [f32; 2]),
 	ZoomPreview(f32),
+	TogglePause,
+	StepFrame,
 }
 
 /// Reactive UI state updated by [`Editor::frame`](crate::editor::Editor::frame); custom app panels access it via [`Panel`](crate::editor::Panel) inside [`EvaluationContext`].
@@ -81,12 +84,16 @@ pub struct Shell {
 	pub(crate) searching: bool,
 	/// Whether the pointer is on the scene drawer, which keeps it whole; see [`point`].
 	pub(crate) pointed: bool,
-	/// Filtered entity handles in display order from [`Editor::frame`](crate::editor::Editor::frame); changes bump `scene_revision`.
+	/// The selected entity while the search finds it, whose row stays over the list as the list scrolls.
+	pub(crate) pinned: Option<Handle>,
+	/// The other filtered entity handles in display order from [`Editor::frame`](crate::editor::Editor::frame); changes bump `scene_revision`.
 	pub(crate) shown: Vec<Handle>,
 	/// The editor's modes, from the scene up: what shows, and what takes input.
 	pub(crate) layers: Layers,
 	/// What the gizmo does to the selection, as the toolbar picked it.
 	pub(crate) tool: Tool,
+	/// Whether world simulation time is currently paused, synced from [`DefaultInspector::time`].
+	pub(crate) paused: bool,
 	/// Queued UI→Editor commands drained once per frame.
 	pub(crate) pending: smallvec::SmallVec<[ShellAction; 4]>,
 	/// The editor's own camera, while the game window shows it instead of the game's.
@@ -146,9 +153,11 @@ impl Shell {
 			search_scene: false,
 			searching: false,
 			pointed: false,
+			pinned: None,
 			shown: Vec::new(),
 			layers: Layers::default(),
 			tool: Tool::Move,
+			paused: false,
 			pending: smallvec::SmallVec::new(),
 			gym_image: None,
 			view_camera: None,
@@ -184,6 +193,7 @@ impl Shell {
 			return;
 		};
 		self.scene.retain(|entity| entity.handle != selected);
+		self.pinned = None;
 		self.shown.retain(|handle| *handle != selected);
 		self.scene_revision += 1;
 		self.queue(ShellAction::DeleteEntity(selected));
@@ -272,7 +282,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	// The scene drawer goes over the entity's.
 	let (entity, mut fields) = entity_drawer(root).await;
 	let (mut sidebar, mut content) = sidebar(root).await;
-	let mut empty = scene_list(&mut content).await;
+	let (mut list, mut empty) = scene_list(&mut content).await;
 	let well = scene_search(&mut content).await;
 	let (mut seam, seam_line, seam_recess) = seam(&mut sidebar.frame).await;
 	// The line where the drawers meet while the list shows no selected entity, and so no seam is drawn.
@@ -314,6 +324,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 		})
 		.await;
 	root.element("toolbar").component(async |ctx| toolbar(ctx).await).await;
+	root.element("playback").component(async |ctx| playback(ctx).await).await;
 	root.element("home").component(async |ctx| home::home(ctx).await).await;
 
 	// The gym's panel goes under the palette, which finds the gym's waypoints over it.
@@ -334,18 +345,22 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 		let selection = shell
 			.selection()
 			.map(|entity| (entity.handle, Part::of(entity), shell.panels_of(entity)));
-		// Whether the list shows the selected entity, whose row the seam then goes around.
-		let listed = selection
-			.as_ref()
-			.is_some_and(|(selected, ..)| shell.shown.contains(selected));
+		// Whether the selected entity's row shows over the list, which the seam then goes around.
+		let listed = shell.pinned.is_some();
 		// Whether the list is empty, and if so whether a search emptied it.
-		let emptied = shell.shown.is_empty().then(|| !shell.search.trim().is_empty());
+		let emptied = (shell.shown.is_empty() && !listed).then(|| !shell.search.trim().is_empty());
 		(shell.layers.editing(), selection, listed, emptied, shell.slim())
 	});
+	// A search lists its best match first, so it brings the list's top back in view.
+	let mut searched = root.proactive(|shell: &Shell| shell.search.clone());
 	loop {
 		let changed = select! {
 			_ = state.next() => true,
 			_ = sidebar.shown.moved() => false,
+			_ = searched.next() => {
+				list.scroll_to(Offset::default()).await;
+				false
+			},
 		};
 		if changed && let Some(&(open, _, listed, emptied, slim)) = state.latest() {
 			// A drawer turned back partway starts from where it stands.
@@ -433,22 +448,53 @@ async fn point(ctx: &mut EvaluationContext<Shell>) {
 	}
 }
 
-/// Declares the reactive scene list via [`EvaluationContext::each`], returning its empty-state label.
-async fn scene_list(content: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
+/// Declares the scene's rows via [`EvaluationContext::each`]: the selected entity's in place at the top, over the list
+/// of the others, which scrolls. Returns the list, to scroll, and its empty-state label.
+async fn scene_list(content: &mut EvaluationContext<Shell>) -> (EvaluationContext<Shell>, EvaluationContext<Shell>) {
 	let width = CONTENT_WIDTH;
-	let mut list = content
-		.element("list")
+	// The other rows make room as the selected one leaves the list for the top.
+	let make_room = Spring::default().stiffness(900.0).damping(60.0);
+	let mut scene = content
+		.element("scene")
 		.container(|c| {
-			// The list takes the drawer's height under the header and the search field.
+			// The rows take the drawer's height over the search field.
 			c.width(width.into())
 				.height(Sizing::fill())
-				// The UI has no scroll container, so rows past the bottom are cut.
-				.clip(true)
-				.flow(flow::column_with_gap(ROW_GAP))
-				// The selected row rises to the top as the others make room.
-				.placement(Spring::default().stiffness(900.0).damping(60.0))
+				.flow(flow::column)
+				.placement(make_room)
 				.role(crate::ui::Role::List)
 				.label("Scene")
+		})
+		.await;
+	// As tall as what it holds, so the list starts at the top while nothing is selected.
+	scene
+		.element("pinned")
+		.container(|c| c.width(width.into()).height(Sizing::fit()).flow(flow::column))
+		.await
+		.each(
+			|shell: &Shell| shell.pinned.as_slice(),
+			async move |ctx, handle| {
+				let mut place = ctx
+					.element("place")
+					.container(|c| {
+						c.width(width.into())
+							.height((ROW_HEIGHT + ROW_GAP as f32).into())
+							.flow(flow::column)
+					})
+					.await;
+				row(&mut place, handle, width).await
+			},
+		)
+		.await;
+	let mut list = scene
+		.element("list")
+		.container(|c| {
+			c.width(width.into())
+				.height(Sizing::fill())
+				.clip(true)
+				.scroll(Scroll::y())
+				.flow(flow::column_with_gap(ROW_GAP))
+				.placement(make_room)
 		})
 		.await;
 	// Out of the list's flow, so it takes no row's place.
@@ -467,13 +513,14 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> EvaluationContext
 		async move |ctx, handle| row(ctx, handle, width).await,
 	)
 	.await;
-	empty
+	kit::scroll_bar(&mut list).await;
+	(list, empty)
 }
 
 /// How tall the seam is: beyond any window, so it never follows the window's height.
 const SEAM_HEIGHT: f32 = 8192.0;
 
-/// Declares the line where the entity's drawer meets the scene drawer `frame`, around the selected row at the top of the
+/// Declares the line where the entity's drawer meets the scene drawer `frame`, around the selected row over the
 /// list, and returns it with the ids of its curve and of the row's recess; see [`seam_outline`] and
 /// [`seam_recess_place`].
 async fn seam(frame: &mut EvaluationContext<Shell>) -> (EvaluationContext<Shell>, Id, Id) {
@@ -882,7 +929,10 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		| palette::Kind::NewVariant => [hex(0xF29BD4, 1.0), hex(0xD9539F, 1.0)],
 		palette::Kind::Texture => [hex(0x8CC4FF, 1.0), hex(0x3D8BE0, 1.0)],
 		palette::Kind::Node => [hex(0xB9BCC4, 1.0), hex(0x6E737C, 1.0)],
-		palette::Kind::Setting(_) | palette::Kind::Helper(_) => [hex(0x7FE3E0, 1.0), hex(0x2BA8A4, 1.0)],
+		palette::Kind::Setting(_)
+		| palette::Kind::Helper(_)
+		| palette::Kind::TogglePause
+		| palette::Kind::StepFrame => [hex(0x7FE3E0, 1.0), hex(0x2BA8A4, 1.0)],
 		palette::Kind::MainScreen => [ACCENT_LIGHT, ACCENT],
 		palette::Kind::NewLevel
 		| palette::Kind::Folder
@@ -1019,8 +1069,10 @@ impl PartialEq for Part {
 /// Manages what the entity's drawer shows: the entity's name, transform, camera/light settings, and app panels, or
 /// nothing while no entity is selected.
 struct Fields {
-	/// The panel, which fits the blocks it stacks.
-	panel: EvaluationContext<Shell>,
+	/// The place of the title, over the blocks, which keeps its room while there's no title.
+	head: EvaluationContext<Shell>,
+	/// The column under the title that stacks the blocks, and scrolls once they don't fit.
+	blocks: EvaluationContext<Shell>,
 	/// The title and the transform block, while an entity is selected. Their fields follow the selection on their own.
 	entity: Option<[EvaluationContext<Shell>; 2]>,
 	/// The settings block and the part it shows, while the selection is a camera or a light.
@@ -1062,6 +1114,10 @@ impl Fields {
 		if !part_changed && !selected_changed && !panels_changed {
 			return;
 		}
+		// Another entity's settings start from the top.
+		if self.panels.0.0 != handle {
+			self.blocks.scroll_to(Offset::default()).await;
+		}
 		// Blocks stack in declaration order, so tear down and rebuild any blocks below a changed one.
 		for mut block in self.panels.1.drain(..) {
 			block.remove().await;
@@ -1079,20 +1135,20 @@ impl Fields {
 					}
 				}
 				// The scene holds only entities with a transform, so every selection has one.
-				None => self.entity = Some([title(&mut self.panel).await, transform_block(&mut self.panel).await]),
+				None => self.entity = Some([title(&mut self.head).await, transform_block(&mut self.blocks).await]),
 			}
 		}
 		if let Some(part) = part
 			&& self.part.is_none()
 		{
-			self.part = Some((part, settings_block(&mut self.panel, part).await));
+			self.part = Some((part, settings_block(&mut self.blocks, part).await));
 		}
 		self.panels.0 = (handle, shown_panels);
 		if let Some(handle) = handle {
 			for (index, (title, mount)) in panels.into_iter().enumerate() {
 				self.panels
 					.1
-					.push(panel_block(&mut self.panel, handle, index, title, mount).await);
+					.push(panel_block(&mut self.blocks, handle, index, title, mount).await);
 			}
 		}
 	}
@@ -1116,8 +1172,27 @@ async fn entity_drawer(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shel
 		})
 		.await;
 
+	let head = content
+		.element("head")
+		.container(|c| c.width(CONTENT_WIDTH.into()).height(ROW_HEIGHT.into()).clip(false))
+		.await;
+	// Apart from the title, so the name stays beside the selected row while the blocks scroll.
+	let mut blocks = content
+		.element("blocks")
+		.container(|c| {
+			// Over the inset on the right too, which holds the scroll bar and the blocks' shadows.
+			c.width((CONTENT_WIDTH + INSET).into())
+				.height(Sizing::fill())
+				.clip(true)
+				.scroll(Scroll::y())
+				.flow(flow::column_with_gap(BLOCK_GAP as u32))
+		})
+		.await;
+	kit::scroll_bar(&mut blocks).await;
+
 	let fields = Fields {
-		panel: content,
+		head,
+		blocks,
 		entity: None,
 		part: None,
 		panels: ((None, 0), Vec::new()),
@@ -1431,6 +1506,76 @@ fn toolbar_transform(shown: f32) -> Transform {
 	Transform::identity().translate_y((shown - 1.0) * (MARGIN + TOOLBAR_HEIGHT + 16.0))
 }
 
+/// Floating simulation playback bar (Play/Pause toggle and Step 1 frame) visible while editing the scene.
+async fn playback(ctx: &mut EvaluationContext<Shell>) {
+	let mut bar = kit::glass(ctx, "playback", |c| {
+		c.role(crate::ui::Role::Toolbar)
+			.label("Simulation playback")
+			.position(Position::anchored(Anchor::End(MARGIN), Anchor::Start(MARGIN)))
+			.width(Sizing::fit())
+			.height(TOOLBAR_HEIGHT.into())
+			.padding((TOOLBAR_HEIGHT - TOOL_HEIGHT) * 0.5, 0.0)
+			.flow(flow::centered_row_with_gap(4))
+			.transform(toolbar_transform(0.0))
+			.opacity(0.0)
+	})
+	.await;
+	bar.element("play_pause")
+		.component(async |ctx| play_pause_button(ctx).await)
+		.await;
+	bar.element("step")
+		.component(async |ctx| step_button(ctx).await)
+		.await;
+
+	let id = bar.id();
+	let shown = ctx
+		.animation(drawer::shown(0.0), move |frame, v| {
+			frame.update_container(id, |c| c.transform(toolbar_transform(v.current)).opacity(v.current))
+		})
+		.await;
+	let mut editing = ctx.proactive(|shell: &Shell| shell.layers.editing());
+	loop {
+		let editing = *editing.next().await;
+		shown
+			.update(|shown| drawer::head(shown, editing, drawer::ENTER, drawer::EXIT))
+			.await;
+	}
+}
+
+/// Play/Pause toggle button inside [`playback`]: highlighted while simulation time is running.
+async fn play_pause_button(ctx: &mut EvaluationContext<Shell>) {
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Label("Play"), |c| {
+		c.width(TOOL_WIDTH.into()).height(TOOL_HEIGHT.into())
+	})
+	.await;
+	let mut paused = ctx.proactive(|shell: &Shell| shell.paused);
+	loop {
+		let now = select! {
+			_ = button.clicked() => None,
+			paused = paused.next() => Some(*paused),
+		};
+		match now {
+			None => ctx.with(|shell: &mut Shell| shell.queue(ShellAction::TogglePause)).await,
+			Some(is_paused) => {
+				button.set_label(if is_paused { "Play" } else { "Pause" }).await;
+				button.set_chosen(!is_paused).await;
+			}
+		}
+	}
+}
+
+/// Single-step button inside [`playback`] advancing world simulation by one frame while paused.
+async fn step_button(ctx: &mut EvaluationContext<Shell>) {
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Quiet(TEXT), kit::Face::Label("Step"), |c| {
+		c.width(TOOL_WIDTH.into()).height(TOOL_HEIGHT.into())
+	})
+	.await;
+	loop {
+		button.clicked().await;
+		ctx.with(|shell: &mut Shell| shell.queue(ShellAction::StepFrame)).await;
+	}
+}
+
 /// One of the toolbar's tool buttons: pressed while its tool is chosen, and choosing its tool when clicked.
 async fn tool_button(ctx: &mut EvaluationContext<Shell>, tool: Tool) {
 	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Label(tool.label()), |c| {
@@ -1741,6 +1886,115 @@ mod tests {
 		engine.ctx_mut().search_scene = true;
 		settle(&mut engine);
 		assert!(!engine.ctx().slim(), "It opens to be searched.");
+	}
+
+	#[test]
+	fn the_scene_list_and_the_entitys_drawer_scroll_under_the_selected_row_and_the_title() {
+		use crate::editor::scene::SceneEntity;
+		use crate::editor::views::layers::Layer;
+		use crate::rendering::Camera;
+		use crate::simulation::space::Transform;
+		use crate::simulation::time::MediaTime;
+		use crate::ui::accesskit::Affine;
+		use crate::ui::{Engine, Size, UiPoint, UiVector};
+
+		// Shorter than either panel's content.
+		let size = Size::new(800, 200);
+		let allocator = bumpalo::Bump::new();
+		let mut shell = super::Shell::new(size, super::icons::defaults());
+		let factory = crate::core::standalone::factory::<u8>();
+		let handles: Vec<_> = (0..40).map(|index| factory.create(index)).collect();
+		for (index, &handle) in handles.iter().enumerate() {
+			shell.scene.push(SceneEntity {
+				handle,
+				name: format!("camera {index}"),
+				kind: String::new(),
+				transform: Transform::identity(),
+				camera: Some(Camera::default()),
+				light: None,
+				types: Vec::new(),
+				properties: Vec::new(),
+			});
+			shell.shown.push(handle);
+		}
+		shell.scene_revision = 1;
+		shell.layers.push(Layer::Scene);
+		let mut engine = Engine::with_context(shell);
+		engine.mount(async |ctx| super::shell(ctx).await);
+		let settle = |engine: &mut Engine<super::Shell>| {
+			for _ in 0..40 {
+				engine.advance_clock(MediaTime::from_seconds_f32(0.05));
+				engine.evaluate(size, &allocator);
+			}
+		};
+		let at = |x: f32, y: f32| UiPoint::new(x * 2.0 / size.x() - 1.0, 1.0 - y * 2.0 / size.y());
+		// How far down the window the element labeled `label` starts.
+		let top = |engine: &mut Engine<super::Shell>, label: &str| {
+			let tree = engine.accessibility_tree(Affine::IDENTITY);
+			tree.nodes
+				.iter()
+				.find(|(_, node)| [node.label(), node.value()].contains(&Some(label)))
+				.and_then(|(_, node)| node.bounds())
+				.map(|bounds| bounds.y0)
+		};
+		let scroll = |engine: &mut Engine<super::Shell>, place: UiPoint, by: f32| {
+			engine.pointer_moved(place);
+			settle(engine);
+			engine.update_scroll_state(UiVector::new(0.0, by));
+			settle(engine);
+		};
+
+		settle(&mut engine);
+		let first = top(&mut engine, "camera 0").expect("The first row shows.");
+		let list = at(150.0, 60.0);
+		scroll(&mut engine, list, -56.0);
+		assert_eq!(
+			top(&mut engine, "camera 2"),
+			Some(first),
+			"The wheel moves the list by two rows."
+		);
+
+		// A click on the row now at the top picks the one that scrolled there.
+		let row = at(150.0, 21.0);
+		engine.pointer_pressed(row);
+		engine.evaluate(size, &allocator);
+		engine.pointer_released(row);
+		settle(&mut engine);
+		assert_eq!(engine.ctx().selected, Some(handles[2]));
+		// The editor pins what's selected, as `EditorState::find_shown` does.
+		let shell = engine.ctx_mut();
+		shell.shown.retain(|&handle| handle != handles[2]);
+		shell.pinned = Some(handles[2]);
+		settle(&mut engine);
+		assert_eq!(top(&mut engine, "camera 2"), Some(first), "The selected row is at the top.");
+		let next = top(&mut engine, "camera 9");
+		scroll(&mut engine, list, -56.0);
+		assert_ne!(top(&mut engine, "camera 9"), next, "The others scroll.");
+		assert_eq!(
+			top(&mut engine, "camera 2"),
+			Some(first),
+			"The selected row stays at the top."
+		);
+
+		// Beside the slim list, the wheel scrolls the properties and leaves the name in place.
+		let properties = at(250.0, 120.0);
+		engine.pointer_moved(at(700.0, 100.0));
+		settle(&mut engine);
+		assert!(engine.ctx().slim(), "The list turns slim once the pointer leaves it.");
+		engine.pointer_moved(properties);
+		settle(&mut engine);
+		let delete = top(&mut engine, "Delete entity").expect("The drawer shows the entity.");
+		let hit = |engine: &Engine<super::Shell>| {
+			engine
+				.hit(properties)
+				.and_then(|id| engine.geometry(id))
+				.map(|g| g.logical.y())
+		};
+		let before = hit(&engine);
+		scroll(&mut engine, properties, -40.0);
+		assert_ne!(hit(&engine), before, "The wheel moves the properties.");
+		assert_eq!(top(&mut engine, "Delete entity"), Some(delete), "The title stays.");
+		assert_eq!(top(&mut engine, "camera 2"), Some(first), "The selected row stays.");
 	}
 
 	#[test]

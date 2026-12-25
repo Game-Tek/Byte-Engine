@@ -210,6 +210,10 @@ pub(crate) enum Kind {
 	Entity(Handle),
 	/// Toggles scene helper visibility in the editor viewport.
 	Helper(HelperToggle),
+	/// Pauses or resumes world simulation time.
+	TogglePause,
+	/// Advances world simulation time by one frame while paused.
+	StepFrame,
 }
 
 impl Kind {
@@ -237,7 +241,7 @@ impl Kind {
 			Self::Waypoint(_) => GO_TO_WAYPOINT,
 			Self::SaveWaypoint | Self::SaveCamera => SAVE_WAYPOINT,
 			Self::Entity(_) => FIND_ENTITY,
-			Self::Helper(_) => OPEN_SETTING,
+			Self::Helper(_) | Self::TogglePause | Self::StepFrame => OPEN_SETTING,
 		}
 	}
 
@@ -248,7 +252,17 @@ impl Kind {
 
 	/// Whether choosing the entry acts in the scene, which then has to show, so the main screen closes.
 	pub(crate) fn shows_scene(self) -> bool {
-		self.places() || matches!(self, Self::Gym | Self::Waypoint(_) | Self::SaveWaypoint | Self::SaveCamera | Self::Entity(_))
+		self.places()
+			|| matches!(
+				self,
+				Self::Gym
+					| Self::Waypoint(_)
+					| Self::SaveWaypoint
+					| Self::SaveCamera
+					| Self::Entity(_)
+					| Self::TogglePause
+					| Self::StepFrame
+			)
 	}
 }
 
@@ -300,6 +314,21 @@ impl Entry {
 		}
 	}
 
+	/// The entry for toggling world simulation pause, showing `"Paused"` or `"Running"`.
+	pub(crate) fn toggle_pause(paused: bool) -> Self {
+		Self {
+			detail: if paused { "Paused" } else { "Running" }.to_owned(),
+			label: if paused {
+				"Play simulation"
+			} else {
+				"Pause simulation"
+			}
+			.to_owned(),
+			kind: Kind::TogglePause,
+			baked: true,
+		}
+	}
+
 	/// The name the row leads with: a resource's file name without its extension, or the whole label otherwise.
 	pub(crate) fn name(&self) -> &str {
 		match self.kind {
@@ -324,7 +353,9 @@ impl Entry {
 			| Kind::SaveWaypoint
 			| Kind::SaveCamera
 			| Kind::Entity(_)
-			| Kind::Helper(_) => &self.label,
+			| Kind::Helper(_)
+			| Kind::TogglePause
+			| Kind::StepFrame => &self.label,
 		}
 	}
 }

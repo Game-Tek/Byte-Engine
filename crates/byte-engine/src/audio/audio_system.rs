@@ -137,6 +137,7 @@ impl DefaultAudioSystem {
 				audio_graphs: Vec::with_capacity(VOICE_CAPACITY),
 				context: AudioProcessContext::new(),
 				scratch: vec![0.0; period_size * 2],
+				paused: false,
 			},
 			voices: vec![VoiceSlot::EMPTY; VOICE_CAPACITY].into_boxed_slice(),
 			channel_volumes: [1.0; CHANNEL_CAPACITY],
@@ -240,6 +241,11 @@ impl DefaultAudioSystem {
 			Err(AudioDeviceError::SwitchFailed) => self.fall_back_to_silent(&AudioDeviceError::SwitchFailed),
 			Err(error) => log::warn!("Audio output device was not changed: {error}"),
 		}
+	}
+
+	/// Pauses or resumes audio mixing; while paused, output periods fill with silence and voices hold their sample positions.
+	pub(crate) fn set_paused(&mut self, paused: bool) {
+		self.mixer.paused = paused;
 	}
 
 	/// Replaces a device that stopped accepting periods with a silent output of the same format, so playbacks keep
@@ -402,7 +408,9 @@ impl DefaultAudioSystem {
 			return;
 		}
 
-		self.mixer.advance_sources(frames);
+		if !self.mixer.paused {
+			self.mixer.advance_sources(frames);
+		}
 		let mut index = 0;
 		while index < self.mixer.audio_graphs.len() {
 			let player = &self.mixer.audio_graphs[index];
@@ -429,6 +437,8 @@ struct Mixer {
 	/// Two periods of samples: planar runs for graphs that process their block, the mono block generators add into,
 	/// or a stereo run averaged to one point.
 	scratch: Vec<f32>,
+	/// When `true`, output fills with silence without advancing generators or graph players.
+	paused: bool,
 }
 
 impl Mixer {
@@ -438,6 +448,9 @@ impl Mixer {
 	/// converts the result.
 	fn mix<const C: usize>(&mut self, buffer: &mut [[f32; C]]) {
 		buffer.fill([0.0; C]);
+		if self.paused {
+			return;
+		}
 		let frames = buffer.len();
 		if !self.sources.is_empty() {
 			// Generators add into one mono block, which then mixes like a non-diegetic mono playback.
@@ -1434,6 +1447,7 @@ mod tests {
 			audio_graphs: Vec::new(),
 			context: AudioProcessContext::new(),
 			scratch: vec![0.0; 8],
+			paused: false,
 		};
 		let mut buffer = [[0.5]; 4];
 		mixer.mix(&mut buffer);

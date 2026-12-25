@@ -274,7 +274,7 @@ pub(crate) struct EditorState {
 	entities: Vec<InspectedEntity>,
 	/// The search the overview's rows were last found for.
 	searched: String,
-	/// The selected entity [`Self::find_shown`] last raised to the top of the scene overview.
+	/// The selected entity [`Self::find_shown`] last pinned over the scene overview.
 	raised: Option<Handle>,
 	/// Pending non-blocking screen scene pick response.
 	picking: Option<PickResponse>,
@@ -302,6 +302,8 @@ pub(crate) struct EditorState {
 	held: interaction::bindings::Held,
 	/// Whether the editor closed and its pass keeps drawing for the scene drawer to leave.
 	closing: bool,
+	/// World pause state observed right before the editor opened, restored when the editor closes.
+	paused_before_open: bool,
 	/// The operations an undo or redo still has to apply.
 	applying: Vec<Operation>,
 	/// What the editor changed in the game, to undo and redo.
@@ -394,6 +396,7 @@ impl EditorRuntime {
 				pointer: UiPoint::new(0.0, 0.0),
 				held: interaction::bindings::Held::default(),
 				closing: false,
+				paused_before_open: false,
 				applying: Vec::new(),
 				history: interaction::history::History::default(),
 				saving: saving::Saving::default(),
@@ -468,6 +471,7 @@ impl EditorRuntime {
 			return;
 		}
 		self.sync_viewport();
+		self.sync_time();
 		self.poll_inspector_events();
 		self.finish_save();
 
@@ -692,6 +696,15 @@ impl EditorRuntime {
 			.zip(snapshot.extent)
 			.map(|(view, [w, h])| (view, utils::Extent::rectangle(w, h)));
 		self.state.viewport = snapshot;
+	}
+
+	/// Reads the latest world time state from [`DefaultInspector::time`] so the playback bar stays in sync with
+	/// external clients (such as HTTP `/time`).
+	fn sync_time(&mut self) {
+		let paused = self.state.inspector.time().paused;
+		if self.ui.engine.ctx().paused != paused {
+			self.ui.engine.ctx_mut().paused = paused;
+		}
 	}
 
 	/// Polls incremental entity deltas, log records, and closing status through [`DefaultInspector::wait_for_events`].
@@ -1283,15 +1296,32 @@ impl EditorState {
 		if open {
 			tracing::info!("Editor opened");
 			self.closing = false;
+			self.paused_before_open = self.inspector.time().paused;
+			let state = self.inspector.set_time_paused(true);
+			engine.ctx_mut().paused = state.paused;
 			self.inspector
 				.update_configuration("render.pass.editor", ConfigurationValue::from("enabled"));
 			self.refresh_scene(engine);
 		} else {
 			self.closing = true;
+			let state = self.inspector.set_time_paused(self.paused_before_open);
+			engine.ctx_mut().paused = state.paused;
 			engine.cancel();
 			self.release_gizmo();
 			self.land(engine);
 		}
+	}
+
+	/// Toggles world simulation pause from the playback bar, `Cmd+P`, or palette.
+	pub(super) fn toggle_pause(&mut self, engine: &mut Engine<Shell>) {
+		let state = self.inspector.toggle_time_paused();
+		engine.ctx_mut().paused = state.paused;
+	}
+
+	/// Pauses world simulation (if running) and advances it by one frame from the playback bar, `Cmd+Shift+P`, or palette.
+	pub(super) fn step_frame(&mut self, engine: &mut Engine<Shell>) {
+		let state = self.inspector.step_time(1, None);
+		engine.ctx_mut().paused = state.paused;
 	}
 
 	/// True when fly keys/look drag should steer the camera.
@@ -1979,6 +2009,8 @@ impl EditorState {
 					turn = Some((turn.map_or(from, |(start, _)| start), to));
 				}
 				shell::ShellAction::ZoomPreview(delta) => zoom += delta,
+				shell::ShellAction::TogglePause => self.toggle_pause(engine),
+				shell::ShellAction::StepFrame => self.step_frame(engine),
 			}
 		}
 		if let Some(preview) = preview
@@ -2374,12 +2406,12 @@ impl EditorState {
 		self.searched.clone_from(&shell.search);
 		self.raised = shell.selected;
 		let mut shown = scene::shown(&self.entities, &shell.scene, &shell.search);
-		if let Some(row) = shown.iter().position(|handle| Some(*handle) == shell.selected) {
-			shown[..=row].rotate_right(1);
-		}
-		if shown != shell.shown {
+		let row = shown.iter().position(|handle| Some(*handle) == shell.selected);
+		let pinned = row.map(|row| shown.remove(row));
+		if shown != shell.shown || pinned != shell.pinned {
 			let shell = engine.ctx_mut();
 			shell.shown = shown;
+			shell.pinned = pinned;
 			shell.scene_revision += 1;
 		}
 	}
@@ -2489,6 +2521,8 @@ fn immediate_palette_entries(
 			);
 			entries.push(Entry::new("Browse gym", Kind::BrowseGym));
 			if *scope == Scope::All {
+				entries.push(Entry::toggle_pause(inspector.time().paused));
+				entries.push(Entry::new("Step simulation 1 frame", Kind::StepFrame));
 				entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint));
 				entries.push(Entry::new("Save view as camera", Kind::SaveCamera));
 				entries.push(Entry::new("New level", Kind::NewLevel));
@@ -2660,6 +2694,8 @@ fn build_loaded_palette(
 	);
 	entries.push(Entry::new("Browse gym", Kind::BrowseGym));
 	if load.scope == Scope::All {
+		entries.push(Entry::toggle_pause(inspector.time().paused));
+		entries.push(Entry::new("Step simulation 1 frame", Kind::StepFrame));
 		entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint));
 		entries.push(Entry::new("Save view as camera", Kind::SaveCamera));
 		entries.push(Entry::new("New level", Kind::NewLevel));
@@ -3020,5 +3056,76 @@ mod tests {
 			.expect("close");
 		runtime.step();
 		assert!(!inspector.helpers().active);
+	}
+
+	#[test]
+	fn editor_pauses_world_time_on_open_toggles_playback_steps_and_restores_on_close() {
+		let bus = MessageBus::default();
+		bus.observe().expect("observe bus");
+		let world = bus.new_scope("editor-time-test");
+		let inspector = EntityHandle::from(DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world,
+			Arc::new(Metrics::new()),
+		));
+
+		let (client, _events_tx, actions_tx, _commands_rx) = OverlayClient::mock(inspector.event_signal());
+		let toggle = client.actions.toggle;
+		let mut runtime = EditorRuntime::new(
+			Size::new(1280, 720),
+			inspector.clone(),
+			client,
+			crate::core::execution::waker::LoopWaker::default(),
+		);
+		runtime.state.greeted = true;
+
+		// Before opening, world time is running.
+		runtime.step();
+		assert!(!inspector.time().paused);
+		assert!(!runtime.ui.engine.ctx().paused);
+
+		// Opening the editor pauses world time automatically.
+		actions_tx
+			.send(ResolvedAction {
+				action: toggle,
+				handle: None,
+				value: Value::Bool(true),
+				phase: ActionPhase::Started,
+				window: None,
+			})
+			.expect("open");
+		runtime.step();
+		assert!(inspector.time().paused);
+		assert!(runtime.ui.engine.ctx().paused);
+
+		// Clicking the Play/Pause button resumes world time while staying in the editor.
+		runtime.ui.engine.ctx_mut().queue(shell::ShellAction::TogglePause);
+		runtime.step();
+		assert!(!inspector.time().paused);
+		assert!(!runtime.ui.engine.ctx().paused);
+
+		// Clicking Step pauses world time and queues one simulation step on the injected TimeSource.
+		let source = inspector.time_source();
+		runtime.ui.engine.ctx_mut().queue(shell::ShellAction::StepFrame);
+		runtime.step();
+		assert!(inspector.time().paused);
+		assert!(runtime.ui.engine.ctx().paused);
+		assert_eq!(source.take_step(), Some(None));
+		assert_eq!(source.take_step(), None);
+
+		// Closing the editor restores the pre-open running state.
+		actions_tx
+			.send(ResolvedAction {
+				action: toggle,
+				handle: None,
+				value: Value::Bool(true),
+				phase: ActionPhase::Started,
+				window: None,
+			})
+			.expect("close");
+		runtime.step();
+		assert!(!inspector.time().paused);
+		assert!(!runtime.ui.engine.ctx().paused);
 	}
 }

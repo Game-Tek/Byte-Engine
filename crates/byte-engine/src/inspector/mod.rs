@@ -31,7 +31,7 @@ use crate::{
 	},
 	gameplay::Name,
 	input::{Action, Types},
-	simulation::space::TransformationUpdate,
+	simulation::{space::TransformationUpdate, time::MediaTime},
 };
 
 // Only the graphics application raises the event signal and the HTTP inspector reads events; headless builds leave both
@@ -59,6 +59,7 @@ mod viewport;
 pub use viewport::{DebugCameraCommand, ViewportSnapshot};
 #[cfg(feature = "headed")]
 pub use crate::rendering::{HelperOverlayState, HelperSettings};
+pub use crate::simulation::time::{TimeController, TimeSink, TimeSource, TimeState};
 use message::{PendingMessages, SerializableMessage};
 pub use message::{
 	CAMERA_UPDATE_MESSAGE_TYPE, CONE_LIGHT_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE, DESTROY_MESSAGE_TYPE,
@@ -190,6 +191,8 @@ pub struct DefaultInspector {
 	/// Shared non-blocking scene-helper overlay state (active categories, selection, hover) read by the debug pass.
 	#[cfg(feature = "headed")]
 	helpers: Arc<crate::rendering::debug::helpers::HelperService>,
+	/// Injected world-time controller read by `GraphicsApplication`'s [`crate::simulation::time::WorldClock`].
+	time: Arc<TimeController>,
 	/// Shared through `Arc` with the renderer, which fills the catalog, for the same reason as [`Self::screenshots`].
 	#[cfg(feature = "headed")]
 	debug_views: Option<Arc<crate::rendering::DebugViewCatalog>>,
@@ -256,6 +259,7 @@ impl DefaultInspector {
 			viewport: viewport::ViewportService::default(),
 			#[cfg(feature = "headed")]
 			helpers: Arc::default(),
+			time: Arc::new(TimeController::new()),
 			#[cfg(feature = "headed")]
 			debug_views: None,
 			metrics,
@@ -303,6 +307,36 @@ impl DefaultInspector {
 	#[cfg(feature = "headed")]
 	pub fn set_helpers(&self, state: HelperOverlayState) -> bool {
 		self.helpers.set(state)
+	}
+
+	/// Returns the current world time state (`paused`, `scale`).
+	pub fn time(&self) -> TimeState {
+		self.time.state()
+	}
+
+	/// Pauses or resumes world simulation time and returns the resulting [`TimeState`].
+	pub fn set_time_paused(&self, paused: bool) -> TimeState {
+		self.time.set_paused(paused)
+	}
+
+	/// Toggles world simulation pause and returns the resulting [`TimeState`].
+	pub fn toggle_time_paused(&self) -> TimeState {
+		self.time.toggle_paused()
+	}
+
+	/// Sets the world time scale multiplier (must be finite and `>= 0.0`).
+	pub fn set_time_scale(&self, scale: f32) -> Result<TimeState, String> {
+		self.time.set_scale(scale)
+	}
+
+	/// Pauses world time and queues `frames` single-step ticks (with optional explicit `delta`).
+	pub fn step_time(&self, frames: u32, delta: Option<MediaTime>) -> TimeState {
+		self.time.step(frames, delta)
+	}
+
+	/// Returns this inspector's [`TimeController`] as a [`TimeSource`] for dependency injection into a clock.
+	pub fn time_source(&self) -> Arc<dyn TimeSource> {
+		Arc::clone(&self.time) as Arc<dyn TimeSource>
 	}
 
 	/// Returns the signal the application loop raises after each tick and on closing, which wakes requests waiting

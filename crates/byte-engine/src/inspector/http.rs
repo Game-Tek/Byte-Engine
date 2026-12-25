@@ -195,6 +195,8 @@ fn handle_request(inspector: &DefaultInspector, waker: &LoopWaker, request: &mut
 		}
 		(&Method::GET, "/helpers") => helpers_response(inspector),
 		(&Method::POST, "/helpers") => update_helpers_response(inspector, waker, request),
+		(&Method::GET, "/time") => json_response(&inspector.time()),
+		(&Method::POST, "/time") => update_time_response(inspector, waker, request),
 		(&Method::GET, "/events") => events_response(inspector, request.uri().query()),
 		(&Method::DELETE, "/") => {
 			inspector.close_application();
@@ -817,6 +819,69 @@ fn update_helpers_response(
 		waker.wake();
 	}
 	helpers_response(inspector)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimeUpdateBody {
+	#[serde(default)]
+	paused: Option<bool>,
+	#[serde(default)]
+	scale: Option<f32>,
+	#[serde(default)]
+	step: Option<u32>,
+	#[serde(default)]
+	step_ms: Option<f64>,
+}
+
+/// Updates world time pause, speed scale, or queues single-step frames from a debug client or webpage.
+fn update_time_response(inspector: &DefaultInspector, waker: &LoopWaker, request: &mut Request<Body>) -> Response<Body> {
+	if let Some(refusal) = check_json_content_type(request) {
+		abort_request_body(request);
+		return refusal;
+	}
+	let bytes = match read_bounded_body(request, MAX_JSON_BODY_BYTES) {
+		Ok(bytes) => bytes,
+		Err(error) => return *error,
+	};
+	let body: TimeUpdateBody = match serde_json::from_slice(&bytes) {
+		Ok(body) => body,
+		Err(error) => {
+			return response(
+				StatusCode::BAD_REQUEST,
+				format!(
+					"Time request is invalid. The most likely cause is an unknown field or malformed value: {error}"
+				),
+			);
+		}
+	};
+	let step_delta = match body.step_ms {
+		Some(ms) if !ms.is_finite() || ms <= 0.0 || ms > 10_000.0 => {
+			return response(
+				StatusCode::BAD_REQUEST,
+				format!(
+					"Time `step_ms` value `{ms}` is invalid. Pass a finite duration above 0 and at most 10000 ms."
+				),
+			);
+		}
+		Some(ms) => Some(crate::simulation::time::MediaTime::from_seconds_f64(ms / 1_000.0)),
+		None => None,
+	};
+	if let Some(scale) = body.scale
+		&& let Err(error) = inspector.set_time_scale(scale)
+	{
+		return response(StatusCode::BAD_REQUEST, error);
+	}
+	if let Some(paused) = body.paused {
+		inspector.set_time_paused(paused);
+	}
+	if let Some(frames) = body.step {
+		inspector.step_time(frames, step_delta);
+	} else if step_delta.is_some() {
+		inspector.step_time(1, step_delta);
+	}
+	waker.wake();
+	json_response(&inspector.time())
 }
 
 /// Extracts a single required query parameter `name`, or returns a formatted error with `example`.
@@ -2656,5 +2721,17 @@ mod tests {
 		assert_eq!(updated_helpers["categories"]["extents"], true);
 		assert_eq!(updated_helpers["selected"], picked.id());
 		assert_eq!(updated_helpers["hovered"], camera_handle.id());
+
+		// World time control over HTTP (`GET /time` & `POST /time`).
+		let initial_time = server.get_json("/time");
+		assert_eq!(initial_time["paused"], false);
+		assert_eq!(initial_time["scale"], 1.0);
+		let paused_time = server.post_json("/time", r#"{"paused":true,"scale":0.5,"step":1,"step_ms":16.0}"#, 200);
+		assert_eq!(paused_time["paused"], true);
+		assert_eq!(paused_time["scale"], 0.5);
+		server.send("POST", "/time", r#"{"scale":-2.0}"#, 400);
+		let resumed_time = server.post_json("/time", r#"{"paused":false,"scale":1.0}"#, 200);
+		assert_eq!(resumed_time["paused"], false);
+		assert_eq!(resumed_time["scale"], 1.0);
 	}
 }

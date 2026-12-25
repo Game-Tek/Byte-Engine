@@ -153,6 +153,7 @@ impl GraphicsApplication {
 		for scene in &self.scenes[1..] {
 			router.follow(&scene.scope);
 		}
+		crate::simulation::time::TimeSink::on_time_state(&mut router, self.clock.world.state());
 		self.audio_router = Some(router);
 
 		let pool = self
@@ -203,6 +204,7 @@ impl GraphicsApplication {
 							AudioCommand::Place { voice, placement } => audio_system.place_voice(voice, placement),
 							AudioCommand::ChannelVolume { channel, volume } => audio_system.set_channel_volume(channel, volume),
 							AudioCommand::OutputDevice(device) => audio_system.set_output_device(device.as_deref()),
+							AudioCommand::SetPaused(paused) => audio_system.set_paused(paused),
 						}
 					}
 

@@ -74,9 +74,13 @@ while the editor is closed.
 The shortcuts below name the Cmd key, as on macOS. On Linux and Windows, press Ctrl instead: Ctrl+K where a step
 says Cmd+K.
 
-1. Press F5 to open the editor. It frees the cursor and takes all of your application's input until you close it
-   with F5 or Escape. Escape steps back one thing at a time: it cancels what you're carrying or typing, closes the
-   palette, and then the editor. Closing the editor also closes the windows of the graphs and textures it opened.
+1. Press F5 to open the editor. It pauses world simulation time (physics, sequences, animations, time-driven shaders,
+   particles, and audio), frees the cursor, and takes all of your application's input until you close it with F5 or
+   Escape, which restores the simulation's prior playback state. Click **Play** / **Pause** or **Step** in the top-right
+   playback bar (or press Cmd+P to toggle playback and Cmd+Shift+P to advance one frame) whenever you want to watch the
+   scene run live while editing. Escape steps back one thing at a time: it cancels what you're carrying or typing,
+   closes the palette, and then the editor. Closing the editor also closes the windows of the graphs and textures it
+   opened.
 
    The first time you open the editor in a run, it starts on the main screen: your running game drawn as text, with
    the engine's logo and a few actions in the middle. Press Enter or pick **Edit scene** to turn the text
@@ -124,6 +128,10 @@ says Cmd+K.
    transform while it has one, and its camera or light settings. A light shows its color and intensity in the form it
    was authored in, such as a temperature in kelvin and a flux in lumens. Its shadow range shows `auto` until you set
    it; type `auto` to hand it back to the renderer.
+
+   Scroll over the list or the panel to reach what doesn't fit the window. A bar on the
+   right shows how far you've scrolled. The selected entity's row stays at the top while the rest of the list scrolls,
+   and its name stays in place while its settings scroll. Typing in the search brings the list back to its top.
 
    While an entity is selected, the scene list shrinks to a strip of icons to make room for the panel: a camera, a
    light bulb, a cube for a mesh, and two tiles for anything else. Point at the strip, or search the scene, and the list

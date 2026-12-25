@@ -32,8 +32,8 @@ directly:
 ## Kit
 
 Every editor panel is put together from the kit (`editor/kit`): primitive
-components such as panels, headers, buttons, fields, switches, sliders, and
-drawers. One `Button` serves every pressable surface, from a toolbar tool to a
+components such as panels, headers, buttons, fields, switches, sliders, scroll
+bars, and drawers. One `Button` serves every pressable surface, from a toolbar tool to a
 list's row, in the `Look` it's declared with. Add a new reusable piece there rather than in a view.
 
 - **Any context.** A kit component works under any application context, not
@@ -64,8 +64,10 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   move, and the slim drawer leaves the entity's its clicks.
 - **Seam.** One curve, declared by `seam` in `shell.rs`, draws the line between
   the drawers and around the selected row, which looks cut into the scene drawer
-  down to the entity's. `EditorState::find_shown` lists the selected entity
-  first, so the seam stays at the top and only follows the scene drawer's width.
+  down to the entity's. `EditorState::find_shown` takes the selected entity
+  out of the list and pins it, so its row stays over the rows that scroll, the
+  seam stays at the top, and only the scene drawer's width moves it. The
+  entity's title stays over the blocks that scroll for the same reason.
   The row's name and the entity's name field start at the same place on screen;
   `ICON_GAP` keeps them aligned.
   Keep it one curve: two translucent strokes show where they overlap.

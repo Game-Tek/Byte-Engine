@@ -243,10 +243,16 @@ impl<C: 'static> Runtime<C> {
 	}
 
 	/// Advances the active loop by `time.delta()`, ends deleted-entity tasks, and wakes due tick/sleep waits (call before [`Self::poll`]).
+	///
+	/// When `time.delta() <= MediaTime::ZERO` (such as while world time is paused), attached tasks still register and
+	/// deleted entities' tasks still end, while the loop's tick counter, elapsed clock, and tick/sleep waits stay frozen.
 	pub fn advance(&mut self, time: Time) {
 		// Attached tasks start before deletions end tasks, so an entity created and deleted in one tick ends both.
 		self.start_attached();
 		self.end_deleted();
+		if time.delta() <= MediaTime::ZERO {
+			return;
+		}
 
 		// Only the active loop moves; the waits on every other loop keep what they had counted.
 		let State {

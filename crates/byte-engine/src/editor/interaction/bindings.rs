@@ -28,6 +28,7 @@ pub(crate) enum Key {
 	E,
 	F,
 	G,
+	P,
 	Period,
 	S,
 	Z,
@@ -42,7 +43,7 @@ pub(crate) enum Key {
 
 impl Key {
 	/// Every key the editor makes an action for, the ones with a [`Self::binding`].
-	pub(crate) const LISTENED: [Key; 15] = [
+	pub(crate) const LISTENED: [Key; 16] = [
 		Key::Cmd,
 		Key::Shift,
 		Key::Alt,
@@ -51,6 +52,7 @@ impl Key {
 		Key::E,
 		Key::F,
 		Key::G,
+		Key::P,
 		Key::Period,
 		Key::S,
 		Key::Z,
@@ -74,6 +76,7 @@ impl Key {
 			Key::E => shortcut("Keyboard.E"),
 			Key::F => shortcut("Keyboard.F"),
 			Key::G => shortcut("Keyboard.G"),
+			Key::P => shortcut("Keyboard.P"),
 			Key::Period => shortcut("Keyboard.Period"),
 			Key::S => shortcut("Keyboard.S"),
 			Key::Z => shortcut("Keyboard.Z"),
@@ -96,6 +99,7 @@ impl Key {
 			Key::E => "E",
 			Key::F => "F",
 			Key::G => "G",
+			Key::P => "P",
 			Key::Period => ".",
 			Key::S => "S",
 			Key::Z => "Z",
@@ -320,6 +324,15 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 	&runs(&[Key::Cmd, Key::S], "Save", undoes, |editor, engine| {
 		editor.save_levels(engine)
 	}),
+	&runs(&[Key::Cmd, Key::P], "Play / Pause", undoes, |editor, engine| {
+		editor.toggle_pause(engine)
+	}),
+	&runs(
+		&[Key::Cmd, Key::Shift, Key::P],
+		"Step frame",
+		undoes,
+		|editor, engine| editor.step_frame(engine),
+	),
 	// The scene list, whose selection steps through its rows as the palette's highlight does.
 	&repeating(
 		&[Key::Up],
@@ -559,7 +572,7 @@ mod tests {
 			shortcuts.contains(&"Search everything") && shortcuts.contains(&"Redo"),
 			"{shortcuts:?}"
 		);
-		assert_eq!(labels(&s, &[Key::Cmd, Key::Shift]), ["Redo"]);
+		assert_eq!(labels(&s, &[Key::Cmd, Key::Shift]), ["Redo", "Step frame"]);
 
 		let dragging = Situation { dragging: true, ..s };
 		assert_eq!(labels(&dragging, &[]), ["Snap", "Snap finely", "Bring the camera", "Finish"]);

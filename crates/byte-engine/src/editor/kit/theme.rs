@@ -253,6 +253,11 @@ pub(crate) fn well() -> [ConcreteLayer; 3] {
 	]
 }
 
+/// The bar that shows where a scrolling panel stands: light enough to find, and quieter than the copy it sits beside.
+pub(crate) fn scroll_bar() -> [ConcreteLayer; 1] {
+	[solid(hex(0xFFFFFF, 0.28))]
+}
+
 /// An engraved line: a dark hairline over a lighter one, like a groove cut into the surface.
 pub(crate) fn groove() -> [ConcreteLayer; 2] {
 	[

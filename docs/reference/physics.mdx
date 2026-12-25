@@ -215,6 +215,7 @@ The application shows them by registering the debug mesh render pass.
 | Contact | A 2 cm ball at the point and a 20 cm line along the normal | Red |
 | Distance constraint | A line between the anchors, with a 3 cm ball at each | Magenta |
 | Other constraints | A line from each body's center of mass to its anchor, a 3 cm ball at each anchor, and a 30 cm line along the axis. A ball without limits has no axis line. | Magenta |
+| Ray query | A segment from the origin to the hit point (or a capsule when the query has a radius), plus a 2.5 cm ball and 20 cm normal line at the hit. Missed rays draw to their length, capped at 100 m when infinite. | Orange for hits, muted gray-blue for misses |
 
 | Rule | Behavior |
 | --- | --- |
@@ -259,10 +260,11 @@ Changeable while the application runs when [`Physics::with_configuration`](/docs
 
 | Name | Accepts | Default | Effect |
 | --- | --- | --- | --- |
-| `physics.debug` | Strict boolean | `false` | Draws colliders, contacts, and constraints together. See [Debug drawing](#debug-drawing). |
+| `physics.debug` | Strict boolean | `false` | Draws colliders, contacts, constraints, and ray queries together. See [Debug drawing](#debug-drawing). |
 | `physics.debug.colliders` | Strict boolean | `false` | Draws body collider outlines on their own. |
 | `physics.debug.contacts` | Strict boolean | `false` | Draws active contact points and normals on their own. |
 | `physics.debug.joints` | Strict boolean | `false` | Draws constraint anchors and axes on their own. |
+| `physics.debug.rays` | Strict boolean | `false` | Draws answered ray queries and swept-ball casts on their own. |
 
 ## Rust API
 

@@ -37,8 +37,8 @@ use crate::{
 ///   uses more lanes than the processor's fastest cores have hardware threads; see
 ///   [`StepLanes::for_machine`](crate::simulation::physics::StepLanes::for_machine). Set it per machine, such as with the
 ///   `BE_PHYSICS__STEP_LANES` environment variable, when measurements there show better counts.
-/// - `debug`, `debug.colliders`, `debug.contacts`, `debug.joints`: When `true`, draws colliders, contacts, and
-///   constraints in the world as debug meshes, which the application shows by registering
+/// - `debug`, `debug.colliders`, `debug.contacts`, `debug.joints`, `debug.rays`: When `true`, draws colliders,
+///   contacts, constraints, and ray queries in the world as debug meshes, which the application shows by registering
 ///   `GraphicsApplication::setup_debug_mesh_render_pass` first. Connect [`Self::with_configuration`] with
 ///   `app.configure(Physics::DEBUG_CONFIGURATION)` to toggle them live from the editor palette (`Cmd+.` / `Cmd+K`),
 ///   console, or HTTP inspector. See [Debug drawing](/docs/reference/physics#debug-drawing) for what each shape and
@@ -89,6 +89,8 @@ impl Physics {
 		}
 		#[cfg(feature = "headed")]
 		let debug_settings = PhysicsDebugSettings::from_parameters(&parameters);
+		#[cfg(feature = "headed")]
+		world.set_record_ray_queries(debug_settings.show_rays());
 		Self {
 			world,
 			transforms,
@@ -106,8 +108,9 @@ impl Physics {
 	}
 
 	/// Connects a runtime [`ConfigurationPort`] (typically `app.configure(Physics::DEBUG_CONFIGURATION)`) so
-	/// `physics.debug`, `physics.debug.colliders`, `physics.debug.contacts`, and `physics.debug.joints` appear in the
-	/// editor palette, console, and HTTP inspector and take effect live on the next step.
+	/// `physics.debug`, `physics.debug.colliders`, `physics.debug.contacts`, `physics.debug.joints`, and
+	/// `physics.debug.rays` appear in the editor palette, console, and HTTP inspector and take effect live on the next
+	/// step.
 	#[cfg(feature = "headed")]
 	pub fn with_configuration(mut self, port: ConfigurationPort) -> Self {
 		port.declare(
@@ -126,6 +129,7 @@ impl Physics {
 		if let Some(port) = &self.configuration {
 			port.drain(&mut self.debug_settings, PhysicsDebugSettings::SETTINGS);
 		}
+		self.world.set_record_ray_queries(self.debug_settings.show_rays());
 	}
 
 	/// Advances the simulation by `time`, running the step as one execution of `alley`.
@@ -134,6 +138,8 @@ impl Physics {
 	/// dispatch of `alley` may be running, so call it outside lane executions such as
 	/// `GraphicsApplication::run_lanes`.
 	pub fn step(&mut self, time: Time, alley: &mut Alley) {
+		#[cfg(feature = "headed")]
+		self.drain_configuration();
 		while let Some(driven) = self.driven.read() {
 			self.world.set_driven(driven.handle(), driven.data().driver().is_some());
 		}
@@ -143,10 +149,9 @@ impl Physics {
 		while self.authored.read().is_some() {}
 		#[cfg(feature = "headed")]
 		{
-			self.drain_configuration();
 			if self.debug_settings.any() {
 				let drawing = self.drawing.get_or_insert_with(|| Drawing::new(&self.scope));
-				drawing.update(&self.world, self.debug_settings);
+				drawing.update(&self.world, self.debug_settings, time.delta() > crate::simulation::time::MediaTime::ZERO);
 			} else if let Some(mut drawing) = self.drawing.take() {
 				drawing.clear();
 			}

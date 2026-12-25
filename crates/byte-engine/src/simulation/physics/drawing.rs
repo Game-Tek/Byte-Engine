@@ -6,7 +6,7 @@ pub(crate) const PHYSICS_DEBUG_CONFIGURATION: &str = "physics.debug";
 /// Runtime toggles selecting which physics simulation elements emit debug wireframes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PhysicsDebugSettings {
-	/// Master toggle (`physics.debug`): enables colliders, contacts, and constraints together.
+	/// Master toggle (`physics.debug`): enables colliders, contacts, constraints, and ray queries together.
 	pub(crate) all: bool,
 	/// Draw body collider wireframes (`physics.debug.colliders`).
 	pub(crate) colliders: bool,
@@ -14,6 +14,8 @@ pub(crate) struct PhysicsDebugSettings {
 	pub(crate) contacts: bool,
 	/// Draw constraint anchors and axes (`physics.debug.joints`).
 	pub(crate) joints: bool,
+	/// Draw answered ray queries and swept-ball casts (`physics.debug.rays`).
+	pub(crate) rays: bool,
 }
 
 impl PhysicsDebugSettings {
@@ -55,6 +57,15 @@ impl PhysicsDebugSettings {
 			},
 			value: |s| Read::Bool(s.joints),
 		},
+		Setting {
+			name: ".rays",
+			accepts: Accepts::Bool,
+			apply: |mut s, v| {
+				s.rays = v.bool();
+				Ok(s)
+			},
+			value: |s| Read::Bool(s.rays),
+		},
 	];
 
 	/// Reads initial flags from the `physics` parameter subtree.
@@ -65,6 +76,7 @@ impl PhysicsDebugSettings {
 			colliders: flag("debug.colliders"),
 			contacts: flag("debug.contacts"),
 			joints: flag("debug.joints"),
+			rays: flag("debug.rays"),
 		}
 	}
 
@@ -80,13 +92,17 @@ impl PhysicsDebugSettings {
 		self.all || self.joints
 	}
 
+	pub(crate) const fn show_rays(self) -> bool {
+		self.all || self.rays
+	}
+
 	pub(crate) const fn any(self) -> bool {
-		self.all || self.colliders || self.contacts || self.joints
+		self.all || self.colliders || self.contacts || self.joints || self.rays
 	}
 }
 
-/// The `Drawing` struct shows a world's colliders, contacts, and constraints, so a wrong shape or a misplaced joint can
-/// be seen instead of guessed from how bodies move.
+/// The `Drawing` struct shows a world's colliders, contacts, constraints, and ray queries, so a wrong shape, misplaced
+/// joint, or missed ray can be seen instead of guessed from how bodies move.
 ///
 /// Call [`Self::update`] after each step, and [`Self::clear`] when debug drawing is turned off.
 pub(crate) struct Drawing {
@@ -95,7 +111,8 @@ pub(crate) struct Drawing {
 	colliders: HashMap<StableVecHandle, DrawnCollider>,
 	contacts: Vec<Handle>,
 	joints: Vec<Handle>,
-	/// Working storage for the meshes of one collider, or of every contact or constraint.
+	rays: Vec<Handle>,
+	/// Working storage for the meshes of one collider, or of every contact, constraint, or ray query.
 	meshes: Vec<DebugMesh>,
 	/// Working storage for [`hull_edges`].
 	edges: Vec<HullEdge>,
@@ -116,18 +133,23 @@ impl Drawing {
 			colliders: HashMap::default(),
 			contacts: Vec::new(),
 			joints: Vec::new(),
+			rays: Vec::new(),
 			meshes: Vec::new(),
 			edges: Vec::new(),
 		}
 	}
 
 	/// Shows `world` as its last step left it according to `settings`, removing meshes for disabled categories.
-	pub(crate) fn update(&mut self, world: &World, settings: PhysicsDebugSettings) {
+	///
+	/// When `stepped` is `false` (world time paused) and no new ray queries arrived on this tick, previously drawn
+	/// rays remain visible so the paused frame stays inspectable.
+	pub(crate) fn update(&mut self, world: &World, settings: PhysicsDebugSettings, stepped: bool) {
 		let Self {
 			debug,
 			colliders,
 			contacts,
 			joints,
+			rays,
 			meshes,
 			edges,
 		} = self;
@@ -184,6 +206,18 @@ impl Drawing {
 		} else if !joints.is_empty() {
 			debug.show(joints, std::iter::empty());
 		}
+
+		if settings.show_rays() {
+			let answered = world.answered_ray_queries();
+			if stepped || !answered.is_empty() {
+				for &(query, hit) in answered {
+					draw_ray_query(query, hit, meshes);
+				}
+				debug.show(rays, meshes.drain(..));
+			}
+		} else if !rays.is_empty() {
+			debug.show(rays, std::iter::empty());
+		}
 	}
 
 	/// Deletes every active physics debug mesh so turning drawing off leaves nothing behind.
@@ -196,6 +230,9 @@ impl Drawing {
 		}
 		if !self.joints.is_empty() {
 			self.debug.show(&mut self.joints, std::iter::empty());
+		}
+		if !self.rays.is_empty() {
+			self.debug.show(&mut self.rays, std::iter::empty());
 		}
 	}
 }
@@ -318,6 +355,63 @@ fn draw_constraint(constraint: &Constraint, bodies: [&PhysicsBody; 2], meshes: &
 	}
 }
 
+/// Adds the meshes that show one answered ray or swept-ball query.
+fn draw_ray_query(query: RayQuery, hit: Option<RayHit>, meshes: &mut Vec<DebugMesh>) {
+	let ray = query.ray();
+	let origin = ray.origin();
+	let max_distance = query.max_distance();
+	let radius = query.radius();
+	if !math::is_finite(origin)
+		|| max_distance.is_nan()
+		|| max_distance < 0.0
+		|| !radius.is_finite()
+		|| radius < 0.0
+	{
+		return;
+	}
+	match hit {
+		Some(hit) => {
+			let end = hit.point();
+			if !math::is_finite(end) {
+				return;
+			}
+			if radius > 0.0 {
+				meshes.push(mesh(
+					DebugShape::Capsule {
+						start: origin,
+						end,
+						radius,
+					},
+					RAY_HIT_COLOR,
+				));
+			} else if origin != end {
+				meshes.push(line(origin, end, RAY_HIT_COLOR));
+			}
+			meshes.push(ball(end, RAY_HIT_RADIUS, RAY_HIT_MARKER_COLOR));
+			meshes.push(line(end, end + hit.normal() * NORMAL_LENGTH, RAY_HIT_MARKER_COLOR));
+		}
+		None => {
+			let length = max_distance.min(INFINITE_RAY_LENGTH);
+			let end = ray.point_at(length);
+			if !math::is_finite(end) {
+				return;
+			}
+			if radius > 0.0 {
+				meshes.push(mesh(
+					DebugShape::Capsule {
+						start: origin,
+						end,
+						radius,
+					},
+					RAY_MISS_COLOR,
+				));
+			} else if origin != end {
+				meshes.push(line(origin, end, RAY_MISS_COLOR));
+			}
+		}
+	}
+}
+
 /// Returns a debug mesh of `shape` that shows through the scene, because colliders and joints sit inside the meshes
 /// they move.
 fn mesh(shape: DebugShape, color: RGBA) -> DebugMesh {
@@ -344,12 +438,18 @@ fn body_color(body_type: BodyTypes) -> RGBA {
 
 const CONTACT_COLOR: RGBA = RGBA::new(1.0, 0.1, 0.05, 1.0);
 const JOINT_COLOR: RGBA = RGBA::new(1.0, 0.1, 0.9, 1.0);
+const RAY_HIT_COLOR: RGBA = RGBA::new(1.0, 0.55, 0.1, 1.0);
+const RAY_HIT_MARKER_COLOR: RGBA = RGBA::new(1.0, 0.3, 0.05, 1.0);
+const RAY_MISS_COLOR: RGBA = RGBA::new(0.65, 0.7, 0.85, 0.7);
 
 /// Sizes in meters, which docs/reference/physics.mdx specifies.
 const CONTACT_RADIUS: f32 = 0.02;
+const RAY_HIT_RADIUS: f32 = 0.025;
 const NORMAL_LENGTH: f32 = 0.2;
 const ANCHOR_RADIUS: f32 = 0.03;
 const AXIS_LENGTH: f32 = 0.3;
+/// Cap applied when drawing missed rays whose `max_distance` is infinite.
+const INFINITE_RAY_LENGTH: f32 = 100.0;
 
 /// The cosine of the angle between two triangles of a hull, about 0.8 degrees, under which they are one flat side.
 const FLAT: f32 = 0.9999;
@@ -668,6 +768,7 @@ mod tests {
 				("physics.debug.colliders".into(), ConfigurationValue::Bool(false)),
 				("physics.debug.contacts".into(), ConfigurationValue::Bool(false)),
 				("physics.debug.joints".into(), ConfigurationValue::Bool(false)),
+				("physics.debug.rays".into(), ConfigurationValue::Bool(false)),
 			]
 		);
 
@@ -727,6 +828,83 @@ mod tests {
 		drawn.step();
 		assert_eq!(drawn.balls(0.5).len(), 1, "colliders re-appear cleanly on re-enable");
 	}
+
+	#[test]
+	fn debug_drawing_shows_hit_miss_and_swept_ray_queries_and_preserves_them_while_paused() {
+		use crate::configuration::{Configuration, ConfigurationValue};
+		use crate::simulation::physics::RayQuery;
+
+		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
+		let world = bus.new_scope("world");
+		let configuration = Configuration::new();
+		let port = configuration.register(Physics::DEBUG_CONFIGURATION);
+		let physics = Physics::new(&world, &[][..] as &[Parameter]).with_configuration(port);
+		let mut drawn = DrawnWorld {
+			created: world.factory().listener(),
+			deleted: world.channel().listener(),
+			bus,
+			world,
+			physics,
+			alley: Alley::with_parallelism(1),
+			shown: BTreeMap::new(),
+		};
+
+		drawn.body(
+			Body::new(BodyTypes::Static, Shapes::cube(Vector::new(10.0, 0.5, 10.0))),
+			Transform::from_position(Point::new(0.0, -0.5, 0.0)),
+		);
+		configuration.update("physics.debug.rays", ConfigurationValue::Bool(true));
+		drawn.step();
+		assert!(drawn.shown.is_empty(), "no rays queried on this step");
+
+		// Submit a hitting point ray, an infinite missed ray, a swept-ball ray, and an invalid NaN ray.
+		drawn.world.create(
+			RayQuery::segment(Point::new(0.0, 4.0, 0.0), Point::new(0.0, -4.0, 0.0)).expect("segment"),
+		);
+		drawn.world.create(RayQuery::new(
+			math::Ray::new(Point::new(0.0, 2.0, 0.0), math::UnitVector::y_axis()),
+			f32::INFINITY,
+		));
+		drawn.world.create(
+			RayQuery::segment(Point::new(2.0, 4.0, 0.0), Point::new(2.0, -4.0, 0.0))
+				.expect("segment")
+				.with_radius(0.25),
+		);
+		drawn.world.create(RayQuery::new(
+			math::Ray::new(Point::new(f32::NAN, 0.0, 0.0), math::UnitVector::y_axis()),
+			5.0,
+		));
+		drawn.step();
+
+		// 2 hits (point ray + swept sphere) => 2 hit marker balls at radius 0.025.
+		assert_eq!(drawn.balls(RAY_HIT_RADIUS).len(), 2);
+		// Swept sphere produces 1 capsule of radius 0.25 ending at y = 0.25.
+		let capsules: Vec<_> = drawn
+			.shown
+			.values()
+			.filter(|shape| matches!(shape, DebugShape::Capsule { radius, .. } if (*radius - 0.25).abs() < 1e-4))
+			.collect();
+		assert_eq!(capsules.len(), 1);
+		// Segments: hit ray (1) + 2 normals (2) + infinite miss capped to 100 m (1) = 4.
+		assert_eq!(drawn.lines().len(), 4);
+
+		// A paused tick (delta == ZERO) with no new ray queries preserves the frozen frame's rays.
+		drawn.bus.begin_tick();
+		drawn
+			.physics
+			.step(Time::new(MediaTime::ZERO, MediaTime::ZERO), &mut drawn.alley);
+		while let Some(message) = drawn.created.read() {
+			drawn.shown.insert(message.handle().id(), message.data().shape());
+		}
+		while let Some(message) = drawn.deleted.read() {
+			drawn.shown.remove(&message.handle().id());
+		}
+		assert_eq!(drawn.balls(RAY_HIT_RADIUS).len(), 2, "rays remain inspectable while paused");
+
+		// Next simulated step with no new rays clears them; disabling clears immediately.
+		drawn.step();
+		assert!(drawn.shown.is_empty());
+	}
 }
 
 use math::{Orientation, Point, Vector};
@@ -738,7 +916,7 @@ use crate::{
 	core::{handle::Handle, messaging::message_bus::MessageScope},
 	rendering::debug::{DebugDepthMode, DebugDrawing, DebugMesh, DebugShape},
 	simulation::physics::{
-		BodyTypes, Constraint, ConvexHull, LocalSpace, PhysicsBody, Shapes, collider::capsule_reach, constraint::Kind,
-		dynabit::World,
+		BodyTypes, Constraint, ConvexHull, LocalSpace, PhysicsBody, RayHit, RayQuery, Shapes, collider::capsule_reach,
+		constraint::Kind, dynabit::World,
 	},
 };

@@ -104,6 +104,12 @@ pub struct World {
 	scratch: ContactScratch,
 	/// Handles marked driven before their body exists (applied on creation; existing bodies store state in [`PhysicsBody::driven`]).
 	driven_without_body: Vec<Handle>,
+	/// Whether [`Self::answer_ray_queries`] records answered queries for physics debug drawing.
+	#[cfg(feature = "headed")]
+	record_ray_queries: bool,
+	/// Ray queries answered in the most recent update when [`Self::record_ray_queries`] is enabled.
+	#[cfg(feature = "headed")]
+	answered_ray_queries: Vec<(RayQuery, Option<RayHit>)>,
 }
 
 impl World {
@@ -150,6 +156,10 @@ impl World {
 			obstacles: Vec::new(),
 			scratch: ContactScratch::default(),
 			driven_without_body: Vec::new(),
+			#[cfg(feature = "headed")]
+			record_ray_queries: false,
+			#[cfg(feature = "headed")]
+			answered_ray_queries: Vec::new(),
 		}
 	}
 
@@ -246,6 +256,21 @@ impl World {
 			let [first, second] = constraint.bodies();
 			Some((constraint, [body(first)?, body(second)?]))
 		})
+	}
+
+	/// Enables or disables recording answered ray queries for physics debug drawing.
+	#[cfg(feature = "headed")]
+	pub(crate) fn set_record_ray_queries(&mut self, record: bool) {
+		self.record_ray_queries = record;
+		if !record {
+			self.answered_ray_queries.clear();
+		}
+	}
+
+	/// Returns the ray queries answered on the latest update when recording is enabled.
+	#[cfg(feature = "headed")]
+	pub(crate) fn answered_ray_queries(&self) -> &[(RayQuery, Option<RayHit>)] {
+		&self.answered_ray_queries
 	}
 
 	/// Wakes the body in `slot` and the island it sleeps with, between two steps.
@@ -408,9 +433,15 @@ impl World {
 
 	/// Answers every ray query created since the last call, against the bodies where they are now.
 	fn answer_ray_queries(&mut self) {
+		#[cfg(feature = "headed")]
+		self.answered_ray_queries.clear();
 		let bodies = self.bodies.get_mut();
 		while let Some(message) = self.ray_queries.read() {
 			let hit = first_hit(bodies, message.data());
+			#[cfg(feature = "headed")]
+			if self.record_ray_queries {
+				self.answered_ray_queries.push((*message.data(), hit));
+			}
 			self.ray_responses.create(RayQueryResponse::new(message.handle(), hit));
 		}
 	}

@@ -1,48 +1,64 @@
-//! The picture behind the editor's main screen: the game's running frame as text, which clears away to show the frame
-//! itself as the main screen closes. See "Main screen" in the [editor's design](/docs/develop/editor#main-screen).
+//! The picture behind the editor's main screen: the game's running frame drawn as ASCII text on the GPU, which clears
+//! away to reveal the frame as the main screen closes. See "Main screen" in the
+//! [editor's design](/docs/develop/editor#main-screen).
 //!
-//! [`FrameColors`] reads the frame's color back once per character, and [`Picture`] writes the characters, which the
-//! shell shows as ordinary text elements, one per color; see `crate::editor::shell::home`.
+//! [`Ascii`] owns the packed Slug outlines of the ramp's nine visible characters and registers [`AsciiPass`], which
+//! averages `main` into per-cell colors (`frame_colors.besl`), picks each cell's character and palette color
+//! (`ascii_cells.besl`), and blends the dark sheet and glyph outlines directly onto `main` (`ascii_draw.besl`) with
+//! zero CPU readback and zero UI text elements. [`Picture`] tracks the grid and transition progress on [`super::Shell`].
 
 use ghi::{
 	context::ContextCreate as _,
-	submission::{command_buffer::TransferRecording as _, frame::Frame as _},
+	submission::{
+		command_buffer::{
+			BoundPipelineLayoutMode as _, BoundScreenPipelineMode as _, CommandBufferRecording as _,
+			CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
+		},
+		frame::Frame as _,
+	},
 };
 use utils::{Extent, RGBA};
 
 use crate::core::handle::Handle;
-use crate::editor::kit::theme::{ACCENT, hex};
+use crate::editor::kit::theme::{ACCENT, VALUE_FONT, hex};
 use crate::rendering::render_pass::{
 	RenderFeature, RenderPass, RenderPassBuilder, RenderPassReturn, allocate_render_command, simple_compute,
 };
-use crate::rendering::{RenderFeatureId, Renderer, Sink, SinkScope};
+use crate::rendering::scene::adoption::PublishedSets;
+use crate::rendering::{PipelineManagerClient, PipelineRef, RenderFeatureId, Renderer, Sink, SinkScope};
 use crate::ui::Size;
+use crate::ui::font::TextSystem;
+use crate::ui::render_pass::{BAND_OVERLAP, SlugCurves};
 
-/// The most characters the picture is wide and tall. A larger window gets larger characters, so its text costs no more.
+/// The most characters the picture is wide and tall. A larger window gets larger characters, so its work is bounded.
 const MAX_COLUMNS: u32 = 320;
 const MAX_ROWS: u32 = 192;
 const MAX_CELLS: usize = (MAX_COLUMNS * MAX_ROWS) as usize;
-/// The smallest font size the picture is written at, in layout units.
+/// The smallest font size the picture is drawn at, in layout units.
 const MIN_FONT_SIZE: f32 = 6.0;
-
-/// A font size to measure a character at, large enough that no minimum applies.
-pub(crate) const EM: f32 = 100.0;
 
 /// How long the whole window takes to turn into text, or back, in seconds.
 const CHANGE: f32 = 0.9;
-/// How long one writing of the characters shows, in seconds.
-const STEP: f32 = 1.0 / 30.0;
-/// How much of [`CHANGE`] one character takes to come or go.
-const CELL_CHANGE: f32 = 0.35;
-/// How far around the pointer the characters scramble, in rows.
-const SCRAMBLE_REACH: f32 = 14.0;
 
-/// The characters from the emptiest to the densest.
-const RAMP: &[u8; 10] = b" .:-=+xo#@";
+/// The nine visible characters from the emptiest to the densest (index 0 is space).
+const VISIBLE_RAMP: &[u8; 9] = b".:-=+xo#@";
+/// Alpha of the dark sheet behind the text (`#090A0C`), matching the original main screen backdrop.
+const SHEET_ALPHA: f32 = 0.97;
 
-/// The colors the text is written in, each by one text element: greys by brightness, then a pale and a vivid color of
-/// each of six hues from red on, and last the logo's green.
-pub(crate) const COLORS: [RGBA; 16] = [
+/// Curve and band buffer capacities for packing the nine visible ramp glyphs (32 KiB total, L1-cache resident).
+const ASCII_CURVE_CAPACITY: usize = 1024;
+const ASCII_BAND_CAPACITY: usize = 4096;
+/// Sentinel stored in [`GlyphEntry::location`] when a font outline is unavailable.
+const MISSING_GLYPH: u32 = u32::MAX;
+
+/// Fallback character metrics used when no font is available (matches `ui::font` fallback factors).
+const FALLBACK_WIDTH_EM: f32 = 0.6;
+const FALLBACK_LINE_HEIGHT_EM: f32 = 1.2;
+const FALLBACK_ASCENT_EM: f32 = 0.8;
+
+/// The colors the text is drawn in: greys by brightness, then a pale and a vivid color of each of six hues from red on,
+/// and last the logo's green.
+const COLORS: [RGBA; 16] = [
 	hex(0x5C6068, 1.0),
 	hex(0x9A9EA8, 1.0),
 	hex(0xF2F4F8, 1.0),
@@ -60,9 +76,9 @@ pub(crate) const COLORS: [RGBA; 16] = [
 	hex(0xD98CFF, 1.0),
 	ACCENT,
 ];
-const LOGO_COLOR: usize = COLORS.len() - 1;
 
-/// The logo, BΞ, whose every dot is [`LOGO_DOT`] characters wide and tall, which is about square. Built from characters, it's bold in any font.
+/// The logo, BΞ, whose every dot is [`LOGO_DOT`] characters wide and tall, which is about square. Built from characters,
+/// it's bold in any font.
 const LOGO: [&[u8]; 10] = [
 	b"#######...########",
 	b"########..########",
@@ -79,6 +95,32 @@ const LOGO_DOT: [u32; 2] = [4, 2];
 const LOGO_COLUMNS: u32 = LOGO[0].len() as u32 * LOGO_DOT[0];
 const LOGO_ROWS: u32 = LOGO.len() as u32 * LOGO_DOT[1];
 
+/// Packs [`LOGO`] into ten 18-bit row masks grouped into three `vec4u` words for [`AsciiParameters`].
+const fn logo_masks() -> [[u32; 4]; 3] {
+	let mut rows = [0u32; 12];
+	let mut y = 0;
+	while y < LOGO.len() {
+		let line = LOGO[y];
+		let mut bits = 0u32;
+		let mut x = 0;
+		while x < line.len() {
+			if line[x] == b'#' {
+				bits |= 1u32 << x;
+			}
+			x += 1;
+		}
+		rows[y] = bits;
+		y += 1;
+	}
+	[
+		[rows[0], rows[1], rows[2], rows[3]],
+		[rows[4], rows[5], rows[6], rows[7]],
+		[rows[8], rows[9], rows[10], rows[11]],
+	]
+}
+
+const LOGO_MASKS: [[u32; 4]; 3] = logo_masks();
+
 /// The `Block` struct is the part of the grid the picture leaves dark, in the window's middle: the logo at its top, and
 /// the main screen's actions at its foot.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -94,20 +136,16 @@ impl Block {
 	const COLUMNS: u32 = LOGO_COLUMNS + 2 * LOGO_DOT[0];
 	/// The logo with one dot free over it and two under it.
 	const HEAD: u32 = LOGO_ROWS + 3 * LOGO_DOT[1];
-
-	fn contains(&self, column: u32, row: u32) -> bool {
-		(self.left..self.left + Self::COLUMNS).contains(&column) && (self.top..self.top + self.rows).contains(&row)
-	}
 }
 
 /// The `Grid` struct places the picture's characters in the window.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Grid {
-	pub(crate) columns: u32,
-	pub(crate) rows: u32,
+	columns: u32,
+	rows: u32,
 	/// A character's width and height as parts of the window's.
 	cell: [f32; 2],
-	pub(crate) font_size: f32,
+	font_size: f32,
 	block: Block,
 	/// How far the middle of the main screen's actions is under the window's, in layout units.
 	pub(crate) actions: f32,
@@ -146,453 +184,577 @@ impl Grid {
 		}
 	}
 
+	#[cfg(test)]
 	fn len(&self) -> usize {
 		(self.columns * self.rows) as usize
 	}
 }
 
-/// The `Picture` struct is the text the main screen shows. The editor moves it on each frame with [`Self::advance`], and
-/// the shell draws [`Self::texts`] whenever [`Self::revision`] changes.
+/// The `Picture` struct tracks the main screen background's layout and enter/exit animation state on [`super::Shell`].
+///
+/// The editor advances it each frame with [`Self::advance`], hands its state to [`Ascii::ask`], and the menu reads
+/// [`Grid::actions`] from [`Self::grid`] to stay centered under the logo.
 #[derive(Default)]
 pub(crate) struct Picture {
 	pub(crate) grid: Grid,
-	/// What each of [`COLORS`] writes: every row of the grid, with spaces where another color writes.
-	pub(crate) texts: [String; COLORS.len()],
-	/// Changes with every writing of [`Self::texts`].
-	pub(crate) revision: u64,
 	/// How much of the window is text, from 0 to 1.
 	pub(crate) shown: f32,
-	/// How long text has been showing, and when it was last written, in seconds.
-	time: f32,
-	written: f32,
+	/// How long text has been showing, in seconds.
+	pub(crate) time: f32,
 }
 
-/// The `Moment` struct is what one [`Picture::advance`] goes by.
-pub(crate) struct Moment<'a> {
-	/// The seconds since the last one.
+/// The `Moment` struct is what one [`Picture::advance`] step consumes.
+pub(crate) struct Moment {
+	/// The seconds since the previous tick.
 	pub(crate) dt: f32,
 	/// Whether the main screen is open.
 	pub(crate) open: bool,
-	/// Whether characters may move, which reduced motion turns off.
-	pub(crate) moves: bool,
+	/// Whether the GPU pipelines are compiled and ready to draw.
+	pub(crate) ready: bool,
 	pub(crate) grid: Grid,
-	/// The pointer as parts of the window's width and height, from its top-left corner.
-	pub(crate) pointer: [f32; 2],
-	/// The frame's color in each cell, row by row, or nothing before the first frame was read.
-	pub(crate) colors: &'a [[u8; 4]],
 }
 
 impl Picture {
-	/// Moves the text on by `moment`, and writes it anew when it's due.
-	pub(crate) fn advance(&mut self, moment: &Moment<'_>) {
+	/// Advances the transition and clock by `moment`, resetting when fully cleared.
+	pub(crate) fn advance(&mut self, moment: &Moment) {
 		if !moment.open && self.shown == 0.0 {
 			return;
 		}
-		// The text arrives with the first frame that was read, and a long frame moves it no further than a short one.
-		let arriving = moment.open && moment.colors.len() == moment.grid.len();
+		// Wait until the GPU pipelines are ready before fading in, and clamp long frames.
 		let step = moment.dt.min(0.1) / CHANGE;
-		let was = self.shown;
-		self.shown = (was
-			+ if arriving {
-				step
-			} else if moment.open {
-				0.0
-			} else {
-				-step
-			})
-		.clamp(0.0, 1.0);
-		self.time += moment.dt;
-		let ends = self.shown != was && (self.shown == 0.0 || self.shown == 1.0);
-		if ends || self.time - self.written >= STEP || self.grid != moment.grid {
-			self.written = self.time;
-			self.write(moment);
-		}
-		if self.shown == 0.0 {
-			(self.time, self.written) = (0.0, 0.0);
-		}
-	}
-
-	/// Writes every cell's character into the text of its color.
-	fn write(&mut self, moment: &Moment<'_>) {
-		self.grid = moment.grid;
-		self.revision = self.revision.wrapping_add(1);
-		self.texts.iter_mut().for_each(String::clear);
-		if moment.colors.len() != self.grid.len() {
-			return;
-		}
-		for row in 0..self.grid.rows {
-			// How far each color has written into the row. Spaces fill up to its next character, and none follow the last.
-			let mut ends = [0; COLORS.len()];
-			for column in 0..self.grid.columns {
-				let Some((color, character)) = self.character(moment, column, row) else {
-					continue;
-				};
-				let text = &mut self.texts[color];
-				text.extend(std::iter::repeat_n(' ', (column - ends[color]) as usize));
-				text.push(character as char);
-				ends[color] = column + 1;
-			}
-			self.texts.iter_mut().for_each(|text| text.push('\n'));
-		}
-	}
-
-	/// Returns the color and character of one cell, or `None` where it's empty.
-	fn character(&self, moment: &Moment<'_>, column: u32, row: u32) -> Option<(usize, u8)> {
-		let Grid {
-			columns, cell, block, ..
-		} = self.grid;
-		let id = row * MAX_COLUMNS + column;
-		let place = [(column as f32 + 0.5) * cell[0], (row as f32 + 0.5) * cell[1]];
-		if moment.moves {
-			// The cells clear one after another, from the window's middle out, each a little off its turn so the front
-			// frays. A cell on its turn flickers out.
-			let away = (place[0] - 0.5).hypot(place[1] - 0.5) * std::f32::consts::SQRT_2;
-			let turn = (away * 0.85 + draw(id) * 0.15).min(1.0);
-			let gone = ((1.0 - self.shown) * (1.0 + CELL_CHANGE) - turn) / CELL_CHANGE;
-			if gone > 0.0 && draw(id + (self.time * 30.0) as u32 * 7919) < gone {
-				return None;
-			}
-		}
-
-		if block.contains(column, row) {
-			let line = LOGO.get(((row - block.top).checked_sub(LOGO_DOT[1])? / LOGO_DOT[1]) as usize)?;
-			let dot = *line.get(((column - block.left).checked_sub(LOGO_DOT[0])? / LOGO_DOT[0]) as usize)?;
-			// Now and then one of the logo's characters twinkles.
-			let twinkles = moment.moves && draw(id + (self.time * 4.0) as u32 * 104_729) < 0.06;
-			return (dot == b'#').then_some((LOGO_COLOR, if twinkles { b'@' } else { b'#' }));
-		}
-
-		let color = unpack(moment.colors[(row * columns + column) as usize]);
-		let mut level = density(color, surroundings(moment.colors, self.grid, column, row));
-		if moment.moves {
-			// Two slow waves lift and lower the text, so characters drift through a flat sky.
-			let (x, y, time) = (column as f32, row as f32, self.time);
-			level += 0.07 * (x * 0.105 + y * 0.065 + time * 0.9).sin() + 0.05 * (x * 0.045 - y * 0.155 - time * 0.6).sin();
-			// Distances in rows, so the pointer's reach is round.
-			let across = (place[0] - moment.pointer[0]) / cell[0] * 0.5;
-			let near = 1.0 - across.hypot((place[1] - moment.pointer[1]) / cell[1]) / SCRAMBLE_REACH;
-			let scramble = id + (time * 14.0) as u32 * 7919;
-			if draw(scramble) < near * 0.7 {
-				level = draw(scramble + 104_729);
-			}
-		}
-		let character = RAMP[((level * RAMP.len() as f32).max(0.0) as usize).min(RAMP.len() - 1)];
-		(character != b' ').then(|| (nearest(color, level), character))
-	}
-}
-
-/// Returns a draw from 0 to 1 for `value` (the PCG output permutation, from "Hash Functions for GPU Rendering", Jarzynski
-/// and Olano, 2020).
-fn draw(value: u32) -> f32 {
-	let state = value.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
-	let word = ((state >> ((state >> 28) + 4)) ^ state).wrapping_mul(277_803_737);
-	(((word >> 22) ^ word) & 0xFFFF) as f32 / 65535.0
-}
-
-fn unpack(color: [u8; 4]) -> [f32; 3] {
-	[color[0], color[1], color[2]].map(|channel| f32::from(channel) / 255.0)
-}
-
-/// Returns the mean color on two rings around a cell, up to eight rows away.
-fn surroundings(colors: &[[u8; 4]], grid: Grid, column: u32, row: u32) -> [f32; 3] {
-	const RING: [[i32; 2]; 8] = [[8, 0], [12, 6], [0, 4], [-12, 6], [-8, 0], [-12, -6], [0, -4], [12, -6]];
-	let mut sum = [0.0; 3];
-	for [x, y] in RING {
-		let x = column.saturating_add_signed(x).min(grid.columns - 1);
-		let y = row.saturating_add_signed(y).min(grid.rows - 1);
-		let color = unpack(colors[(y * grid.columns + x) as usize]);
-		sum = std::array::from_fn(|channel| sum[channel] + color[channel] / RING.len() as f32);
-	}
-	sum
-}
-
-/// Returns the difference between a color's largest and smallest channel.
-fn colorfulness([red, green, blue]: [f32; 3]) -> f32 {
-	red.max(green).max(blue) - red.min(green).min(blue)
-}
-
-/// Returns how dense a character a cell gets, from 0 to about 1. A flat sky or floor stays sparse however bright it is,
-/// and shapes, edges, and strong colors fill in.
-fn density(color: [f32; 3], around: [f32; 3]) -> f32 {
-	let luma = 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2];
-	let contrast = (0..3)
-		.map(|channel| (color[channel] - around[channel]).powi(2))
-		.sum::<f32>()
-		.sqrt();
-	let colorful = colorfulness(color);
-	0.24 * luma + 2.4 * contrast + 0.9 * colorful * colorful + 0.3 * colorful
-}
-
-/// Returns which of [`COLORS`] stands for `color`, for a character as dense as `level`.
-fn nearest(color: [f32; 3], level: f32) -> usize {
-	let [red, green, blue] = color;
-	let most = red.max(green).max(blue);
-	let chroma = colorfulness(color);
-	let saturation = chroma / most.max(1e-3);
-	if saturation < 0.08 {
-		return ((level * 4.0).max(0.0) as usize).min(2);
-	}
-	// The hue in sixths of the circle, from red.
-	let hue = if most == red {
-		((green - blue) / chroma).rem_euclid(6.0)
-	} else if most == green {
-		(blue - red) / chroma + 2.0
-	} else {
-		(red - green) / chroma + 4.0
-	};
-	3 + (hue.round() as usize % 6) * 2 + usize::from(saturation > 0.3)
-}
-
-/// The shader's parameters; see `CellParameters` in `frame_colors.besl`.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Parameters {
-	cell: [f32; 2],
-	columns: u32,
-	rows: u32,
-}
-
-/// What the shader writes and the CPU reads back; see `CellColors` in `frame_colors.besl`.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Cells {
-	columns: u32,
-	rows: u32,
-	colors: [[u8; 4]; MAX_CELLS],
-}
-
-/// The `FrameColors` struct is the render feature that reads the color of the game's frame under each character of the
-/// main screen. Register it with [`register`], [`ask`](Self::ask) each frame, and read [`Self::colors`].
-#[derive(Default)]
-pub(crate) struct FrameColors {
-	/// The camera and grid to read, while the main screen shows.
-	asked: Option<(Handle, Grid)>,
-	/// The columns and rows of `colors`.
-	size: [u32; 2],
-	colors: Vec<[u8; 4]>,
-}
-
-/// Registers the feature on `renderer`, after the game's passes and before the editor draws.
-pub(crate) fn register(renderer: &mut Renderer) -> RenderFeatureId<FrameColors> {
-	renderer.add_render_pass(FrameColors::default(), SinkScope::Windows)
-}
-
-impl FrameColors {
-	/// Reads `asked`, a camera and the grid over its window, from the next frame on, or stops with `None`.
-	pub(crate) fn ask(&mut self, asked: Option<(Handle, Grid)>) {
-		self.asked = asked;
-		if self.asked.is_none() {
-			self.colors.clear();
-		}
-	}
-
-	/// The newest colors read, row by row, or nothing until some were read for `grid`.
-	pub(crate) fn colors(&self, grid: Grid) -> &[[u8; 4]] {
-		if self.size == [grid.columns, grid.rows] {
-			&self.colors
+		let delta = if !moment.open {
+			-step
+		} else if moment.ready {
+			step
 		} else {
-			&[]
+			0.0
+		};
+		self.shown = (self.shown + delta).clamp(0.0, 1.0);
+		self.grid = moment.grid;
+		self.time = if self.shown == 0.0 { 0.0 } else { self.time + moment.dt };
+	}
+}
+
+/// The `Request` struct carries one frame's main-screen ASCII state from the editor to [`AsciiPass`].
+#[derive(Clone, Copy)]
+pub(crate) struct Request {
+	pub(crate) camera: Handle,
+	pub(crate) viewport: Size,
+	pub(crate) grid: Grid,
+	pub(crate) shown: f32,
+	pub(crate) time: f32,
+	pub(crate) pointer: [f32; 2],
+	pub(crate) moves: bool,
+}
+
+/// Constant parameters shared by `frame_colors.besl`, `ascii_cells.besl`, and `ascii_draw.besl`; mirrors
+/// `AsciiParameters` in `ascii_layout.besl`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct AsciiParameters {
+	cell_pointer: [f32; 4],
+	grid: [u32; 4],
+	flags: [u32; 4],
+	timing_font: [f32; 4],
+	metrics: [f32; 4],
+	logo0: [u32; 4],
+	logo1: [u32; 4],
+	logo2: [u32; 4],
+}
+
+/// Device-only averaged frame colors per cell; mirrors `CellColors` in `ascii_layout.besl`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CellColors {
+	colors: [u32; MAX_CELLS],
+}
+
+/// Device-only packed `(glyph_index | color_index << 8)` per cell; mirrors `PackedCells` in `ascii_layout.besl`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PackedCells {
+	cells: [u32; MAX_CELLS],
+}
+
+/// Em-space bounding box and band-buffer location of one packed ramp glyph; mirrors `GlyphEntry` in `ascii_layout.besl`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GlyphEntry {
+	bounds: [f32; 4],
+	location: u32,
+	pad: [u32; 3],
+}
+
+/// Packed Slug outlines for [`VISIBLE_RAMP`] and the 16 palette colors; mirrors `AsciiGlyphs` in `ascii_layout.besl`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct AsciiGlyphs {
+	entries: [GlyphEntry; VISIBLE_RAMP.len()],
+	colors: [[f32; 4]; COLORS.len()],
+	curves: [[f32; 4]; ASCII_CURVE_CAPACITY],
+	bands: [u32; ASCII_BAND_CAPACITY],
+}
+
+const _: () = assert!(size_of::<AsciiParameters>() == 128);
+const _: () = assert!(size_of::<GlyphEntry>() == 32);
+const _: () = assert!(size_of::<AsciiGlyphs>() == 33_312);
+
+/// The `PackedFont` struct holds the packed GPU glyph outlines and em metrics of the active value font.
+struct PackedFont {
+	glyphs: Box<AsciiGlyphs>,
+	count: u32,
+	em: Size,
+	ascent_em: f32,
+}
+
+impl PackedFont {
+	/// Packs the nine visible ASCII characters from `VALUE_FONT` (or the default system font) into GPU Slug buffers.
+	fn pack(fonts: crate::ui::Fonts<'_>) -> Self {
+		let mut system = TextSystem::with_fonts(fonts);
+		let face = system.face(Some(VALUE_FONT));
+		let mut glyphs: Box<AsciiGlyphs> = bytemuck::zeroed_box();
+		for (dst, color) in glyphs.colors.iter_mut().zip(COLORS) {
+			*dst = color.into();
+		}
+		for entry in &mut glyphs.entries {
+			entry.location = MISSING_GLYPH;
+		}
+
+		let (em, ascent_em) = match (
+			system.outline(face, '#').map(|(_, o)| o.advance),
+			system.line_metrics(face, 1.0),
+		) {
+			(Some(advance), Some(line)) => (Size::new(advance, line.line_height), line.ascent.max(FALLBACK_ASCENT_EM)),
+			_ => (Size::new(FALLBACK_WIDTH_EM, FALLBACK_LINE_HEIGHT_EM), FALLBACK_ASCENT_EM),
+		};
+
+		let mut slug = SlugCurves::<()>::new(ASCII_CURVE_CAPACITY, ASCII_BAND_CAPACITY);
+		let mut count = 0u32;
+		for (index, &byte) in VISIBLE_RAMP.iter().enumerate() {
+			if let Some((_, outline)) = system.outline(face, byte as char)
+				&& let Some(packed) = slug.pack(&outline.curves, outline.bounds, BAND_OVERLAP)
+			{
+				glyphs.entries[index] = GlyphEntry {
+					bounds: packed.bounds,
+					location: packed.location,
+					pad: [0; 3],
+				};
+				count += 1;
+			}
+		}
+		glyphs.curves[..slug.curves().len()].copy_from_slice(slug.curves());
+		glyphs.bands[..slug.bands().len()].copy_from_slice(slug.bands());
+
+		Self {
+			glyphs,
+			count,
+			em,
+			ascent_em,
 		}
 	}
 }
 
-impl RenderFeature for FrameColors {
-	type Pass = FrameColorsPass;
+/// The `Ascii` struct is the render feature that draws the editor main screen's animated ASCII picture on the GPU.
+/// Register it with [`register`], update fonts with [`Self::set_fonts`], and request frames with [`Self::ask`].
+pub(crate) struct Ascii {
+	asked: Option<Request>,
+	ready: bool,
+	font: PackedFont,
+	glyph_revision: u64,
+}
+
+impl Ascii {
+	fn new() -> Self {
+		Self {
+			asked: None,
+			ready: false,
+			font: PackedFont::pack(&[]),
+			glyph_revision: 1,
+		}
+	}
+
+	/// Re-packs the nine ASCII ramp glyphs when the editor's fonts finish loading.
+	pub(crate) fn set_fonts(&mut self, fonts: crate::ui::Fonts<'_>) {
+		self.font = PackedFont::pack(fonts);
+		self.glyph_revision = self.glyph_revision.wrapping_add(1);
+	}
+
+	/// Character advance and line height in multiples of the font size for the currently packed value font.
+	pub(crate) fn em(&self) -> Size {
+		self.font.em
+	}
+
+	/// Whether all three GPU pipelines are compiled and ready to draw.
+	pub(crate) fn ready(&self) -> bool {
+		self.ready
+	}
+
+	/// Draws `asked` on the next frame, or stops drawing with `None`.
+	pub(crate) fn ask(&mut self, asked: Option<Request>) {
+		self.asked = asked;
+	}
+}
+
+/// Registers the feature on `renderer`, after the gizmo and before the editor's UI overlay.
+pub(crate) fn register(renderer: &mut Renderer) -> RenderFeatureId<Ascii> {
+	renderer.add_render_pass(Ascii::new(), SinkScope::Windows)
+}
+
+impl RenderFeature for Ascii {
+	type Pass = AsciiPass;
 
 	fn name(&self) -> &'static str {
-		"editor-frame-colors"
+		"editor-ascii"
 	}
 
-	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> FrameColorsPass {
-		FrameColorsPass::new(builder)
+	fn draws_over(&self) -> bool {
+		true
 	}
 
-	/// The text follows the running game, so it needs every frame while it shows.
+	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> AsciiPass {
+		AsciiPass::new(builder)
+	}
+
+	/// The ASCII picture follows the live game frame, so it needs every frame while visible.
 	fn needs_frame(&mut self) -> bool {
 		self.asked.is_some()
 	}
 }
 
-/// The `FrameColorsPass` struct averages one window's frame over each character. It reads `main` and leaves it as it is.
-pub(crate) struct FrameColorsPass {
-	pass: simple_compute::Pass,
-	parameters: ghi::BufferHandle<Parameters>,
-	cells: ghi::BufferHandle<Cells>,
-	/// The copy of `cells` each frame takes, which the CPU reads once the frame completed.
-	readback: ghi::BufferHandle<Cells>,
+/// Target-bound resources created together when the sink supplies a `main` attachment to overlay.
+struct OverlayTarget {
+	main: ghi::ImageOrSwapchain,
+	colors_pass: simple_compute::Pass,
+	draw_pipeline: PipelineRef,
 }
 
-impl FrameColorsPass {
-	const PIPELINE: &'static str = "byte_engine/editor/frame_colors.pipeline";
+/// The `AsciiPass` struct runs the three GPU stages for one window sink: averaging `main` into per-cell colors,
+/// selecting each cell's glyph and palette color, and blending the dark sheet and Slug glyphs onto `main`.
+pub(crate) struct AsciiPass {
+	target: Option<OverlayTarget>,
+	cells_pass: simple_compute::Pass,
+	pipeline_manager: PipelineManagerClient,
+	draw_sets: PublishedSets,
+	draw_resources: [simple_compute::Resource; 3],
+	parameters: ghi::BufferHandle<AsciiParameters>,
+	glyphs: ghi::BufferHandle<AsciiGlyphs>,
+	uploaded_revision: [u64; ghi::MAX_FRAMES_IN_FLIGHT],
+}
+
+impl AsciiPass {
+	const COLORS_PIPELINE: &'static str = "byte_engine/editor/frame_colors.pipeline";
+	const CELLS_PIPELINE: &'static str = "byte_engine/editor/ascii_cells.pipeline";
+	const DRAW_PIPELINE: &'static str = "byte_engine/editor/ascii_draw.pipeline";
+
+	const OVER_FORMATS: [ghi::Formats; 5] = [
+		ghi::Formats::RGBA16F,
+		ghi::Formats::BGRAu8,
+		ghi::Formats::RGBA8UNORM,
+		ghi::Formats::BGRAsRGB,
+		ghi::Formats::RGBA8sRGB,
+	];
 
 	fn new(builder: &mut RenderPassBuilder) -> Self {
-		let source = builder.read_from("main");
-		let parameters = builder.create_parameters("Editor Frame Colors Parameters");
-		let pipeline = builder.compute_pipeline("Editor Frame Colors", Self::PIPELINE);
+		let over = builder.draw_over_main(&Self::OVER_FORMATS);
+		let parameters = builder.create_parameters("Editor ASCII Parameters");
+		let colors_pipeline = builder.compute_pipeline("Editor Frame Colors", Self::COLORS_PIPELINE);
+		let cells_pipeline = builder.compute_pipeline("Editor ASCII Cells", Self::CELLS_PIPELINE);
+		let pipeline_manager = builder.pipeline_manager().clone();
+
 		let context = builder.context();
-		let cells = context.build_buffer(
-			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferSource).name("Editor Frame Colors"),
-		);
-		let readback = context.build_buffer(
-			ghi::resources::buffer::Builder::new(ghi::Uses::TransferDestination)
-				.name("Editor Frame Colors Readback")
-				.host_access(ghi::HostAccess::Read)
+		let cell_colors: ghi::BufferHandle<CellColors> =
+			context.build_buffer(ghi::resources::buffer::Builder::new(ghi::Uses::Storage).name("Editor ASCII Cell Colors"));
+		let packed_cells: ghi::BufferHandle<PackedCells> =
+			context.build_buffer(ghi::resources::buffer::Builder::new(ghi::Uses::Storage).name("Editor ASCII Packed Cells"));
+		let glyphs: ghi::BufferHandle<AsciiGlyphs> = context.build_buffer(
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
+				.name("Editor ASCII Glyphs")
+				.host_access(ghi::HostAccess::Write)
 				.copies(ghi::Copies::PerFrame),
 		);
-		let sampler = context.build_sampler(ghi::resources::sampler::Builder::new());
-		let pass = pipeline.bind(
-			"Editor Frame Colors Descriptor Set",
+
+		let target = over.map(|target| {
+			let main: ghi::ImageOrSwapchain = target.into();
+			let draw_pipeline = pipeline_manager.request_pipeline_for_target(Self::DRAW_PIPELINE, target.format());
+			let colors_pass = colors_pipeline.bind(
+				"Editor Frame Colors Descriptor Set",
+				&[
+					simple_compute::Resource::image("source", main),
+					simple_compute::Resource::buffer("parameters", parameters),
+					simple_compute::Resource::buffer("cell_colors", cell_colors),
+				],
+			);
+			OverlayTarget {
+				main,
+				colors_pass,
+				draw_pipeline,
+			}
+		});
+		let cells_pass = cells_pipeline.bind(
+			"Editor ASCII Cells Descriptor Set",
 			&[
-				simple_compute::Resource::combined_image_sampler("source", source, sampler, ghi::Layouts::Read),
 				simple_compute::Resource::buffer("parameters", parameters),
-				simple_compute::Resource::buffer("cells", cells),
+				simple_compute::Resource::buffer("cell_colors", cell_colors),
+				simple_compute::Resource::buffer("packed_cells", packed_cells),
 			],
 		);
+		let draw_resources = [
+			simple_compute::Resource::buffer("parameters", parameters),
+			simple_compute::Resource::buffer("packed_cells", packed_cells),
+			simple_compute::Resource::buffer("glyphs", glyphs),
+		];
+
 		Self {
-			pass,
+			target,
+			cells_pass,
+			pipeline_manager,
+			draw_sets: PublishedSets::default(),
+			draw_resources,
 			parameters,
-			cells,
-			readback,
+			glyphs,
+			uploaded_revision: [0; ghi::MAX_FRAMES_IN_FLIGHT],
 		}
 	}
 }
 
-impl RenderPass<FrameColors> for FrameColorsPass {
+/// Builds the 128-byte uniform payload shared by the three ASCII shaders for one frame.
+fn build_parameters(request: &Request, extent: Extent, font: &PackedFont) -> AsciiParameters {
+	let sx = extent.width() as f32 / request.viewport.x().max(1.0);
+	let sy = extent.height() as f32 / request.viewport.y().max(1.0);
+	let font_px = (request.grid.font_size * sx.min(sy)).max(1.0);
+	AsciiParameters {
+		cell_pointer: [
+			request.grid.cell[0],
+			request.grid.cell[1],
+			request.pointer[0],
+			request.pointer[1],
+		],
+		grid: [
+			request.grid.columns,
+			request.grid.rows,
+			request.grid.block.left,
+			request.grid.block.top,
+		],
+		flags: [request.grid.block.rows, u32::from(request.moves), font.count, 0],
+		timing_font: [request.shown, request.time, font_px, font.ascent_em * font_px],
+		metrics: [font.em.x() * font_px, font.em.y() * font_px, SHEET_ALPHA, 0.0],
+		logo0: LOGO_MASKS[0],
+		logo1: LOGO_MASKS[1],
+		logo2: LOGO_MASKS[2],
+	}
+}
+
+impl RenderPass<Ascii> for AsciiPass {
 	fn prepare<'a>(
 		&mut self,
-		feature: &mut FrameColors,
+		feature: &mut Ascii,
 		frame: &mut ghi::implementation::Frame,
 		sink: &Sink,
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<RenderPassReturn<'a>> {
-		let (camera, grid) = feature.asked?;
-		if sink.camera() != Some(camera) {
+		let request = feature.asked?;
+		if sink.camera() != Some(request.camera) {
 			return None;
 		}
-		// The copy names the grid it was made for, since the window may have changed size since.
-		if let Some(cells) = frame.read(self.readback)
-			&& [cells.columns, cells.rows] == [grid.columns, grid.rows]
-		{
-			feature.size = [cells.columns, cells.rows];
-			feature.colors.clear();
-			feature.colors.extend_from_slice(&cells.colors[..grid.len()]);
+		let target = self.target.as_mut()?;
+		let colors_pass = target.colors_pass.ready(frame)?;
+		let cells_pass = self.cells_pass.ready(frame)?;
+		let draw_sets = self.draw_sets.get(
+			frame,
+			&self.pipeline_manager,
+			target.draw_pipeline,
+			"Editor ASCII Draw Descriptor Set",
+			&self.draw_resources,
+		)?;
+		let draw_pipeline = self.pipeline_manager.pipeline(target.draw_pipeline)?;
+		let main = target.main;
+		feature.ready = true;
+		if request.shown <= 0.0 {
+			return None;
 		}
-		let pass = self.pass.ready(frame)?;
-		*frame.map(self.parameters) = Parameters {
-			cell: grid.cell,
-			columns: grid.columns,
-			rows: grid.rows,
-		};
-		let copy = ghi::BufferCopyDescriptor::new(self.cells.into(), 0, self.readback.into(), 0, size_of::<Cells>());
+
+		// Upload packed Slug glyph outlines only when the font changed for this frame-in-flight copy.
+		let sequence = frame.key().sequence_index() as usize;
+		if self.uploaded_revision[sequence] != feature.glyph_revision {
+			bytemuck::bytes_of_mut(frame.map(self.glyphs)).copy_from_slice(bytemuck::bytes_of(&*feature.font.glyphs));
+			self.uploaded_revision[sequence] = feature.glyph_revision;
+		}
+
+		let extent = sink.extent();
+		*frame.map(self.parameters) = build_parameters(&request, extent, &feature.font);
+		let grid_extent = Extent::new(request.grid.columns, request.grid.rows, 1);
+
 		Some(allocate_render_command(frame_allocator, move |command_buffer| {
-			pass.record(command_buffer, Extent::new(grid.columns, grid.rows, 1));
-			command_buffer.copy_buffers(&[copy]);
+			command_buffer.region(
+				|label| label.write_str("Editor ASCII"),
+				|command_buffer| {
+					colors_pass.record(command_buffer, grid_extent);
+					cells_pass.record(command_buffer, grid_extent);
+					let attachments = [ghi::AttachmentInformation::color(
+						main,
+						ghi::Layouts::RenderTarget,
+						ghi::LoadOp::Load,
+						ghi::StoreOp::Store,
+					)];
+					let render_pass = command_buffer.start_render_pass(extent, &attachments);
+					let draw = render_pass.bind_screen_pipeline(draw_pipeline);
+					draw.bind_descriptor_sets(&draw_sets.handles());
+					draw.draw_screen();
+					render_pass.end_render_pass();
+				},
+			);
 		}))
 	}
 }
 
 #[cfg(test)]
 mod tests {
-	use besl::vm::Texture;
+	use besl::vm::{Buffer, ExecutableProgram, Lane, Texture, Value};
 
 	use super::*;
-	use crate::rendering::shaders::shader_vm_test::{compile_source, run_at, write_pod};
+	use crate::rendering::shaders::shader_vm_test::{compile_source, config, run_at, write_pod};
 
 	/// A window the logo doesn't fit, so only the picture is written.
 	fn small() -> Grid {
 		Grid::cover(Size::new(240, 160), Size::new(0.6, 1.3), 92.0)
 	}
 
-	/// The picture of a flat frame of `color`, all text, with nothing moving.
-	fn written(grid: Grid, color: [u8; 4]) -> Picture {
-		let mut picture = Picture::default();
-		let colors = vec![color; grid.len()];
-		for _ in 0..20 {
-			picture.advance(&moment(grid, &colors, true));
-		}
-		picture
+	fn rgba_to_u32([r, g, b, a]: [u8; 4]) -> u32 {
+		u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16) | (u32::from(a) << 24)
 	}
 
-	fn moment(grid: Grid, colors: &[[u8; 4]], open: bool) -> Moment<'_> {
-		Moment {
-			dt: 0.1,
-			open,
-			moves: false,
+	fn test_font() -> PackedFont {
+		PackedFont {
+			glyphs: bytemuck::zeroed_box(),
+			count: 9,
+			em: Size::new(0.6, 1.3),
+			ascent_em: 0.8,
+		}
+	}
+
+	fn test_request(viewport: Size, grid: Grid, shown: f32, time: f32, moves: bool) -> Request {
+		Request {
+			camera: Handle::new(),
+			viewport,
 			grid,
+			shown,
+			time,
 			pointer: [-10.0; 2],
-			colors,
+			moves,
 		}
 	}
 
-	/// The colors that write any character, and those characters without spaces.
-	fn marks(picture: &Picture) -> Vec<(usize, String)> {
-		let marks = picture.texts.iter().map(|text| text.split_whitespace().collect::<String>());
-		marks.enumerate().filter(|(_, text)| !text.is_empty()).collect()
+	/// Reusable VM harness for running `ascii_cells.besl` over one or more cells.
+	struct CellsVm {
+		program: ExecutableProgram,
+		parameters: Buffer,
+		cell_colors: Buffer,
+		packed_cells: Buffer,
+		columns: u32,
+	}
+
+	impl CellsVm {
+		fn new(viewport: Size, grid: Grid, color: [u8; 4], shown: f32, time: f32, moves: bool) -> Self {
+			let program = compile_source(include_str!("../../assets/editor/ascii_cells.besl"));
+			let mut parameters = program.buffer("parameters");
+			let extent = Extent::rectangle(viewport.x() as u32, viewport.y() as u32);
+			write_pod(
+				&mut parameters,
+				&build_parameters(&test_request(viewport, grid, shown, time, moves), extent, &test_font()),
+			);
+			let mut colors_data: Box<CellColors> = bytemuck::zeroed_box();
+			colors_data.colors[..grid.len()].fill(rgba_to_u32(color));
+			let mut cell_colors = program.buffer("cell_colors");
+			write_pod(&mut cell_colors, &*colors_data);
+			let packed_cells = program.buffer("packed_cells");
+			Self {
+				program,
+				parameters,
+				cell_colors,
+				packed_cells,
+				columns: grid.columns,
+			}
+		}
+
+		fn cell(&mut self, col: u32, row: u32) -> u32 {
+			let mut descriptors = self.program.bindings();
+			descriptors.bind_buffer("parameters", &mut self.parameters);
+			descriptors.bind_buffer("cell_colors", &mut self.cell_colors);
+			descriptors.bind_buffer("packed_cells", &mut self.packed_cells);
+			run_at(&self.program, &mut descriptors, [col, row]);
+			let words: &[u32] = bytemuck::cast_slice(self.packed_cells.bytes());
+			words[(row * self.columns + col) as usize]
+		}
 	}
 
 	#[test]
 	fn a_cell_writes_one_character_in_the_color_nearest_its_own() {
-		assert!(marks(&written(small(), [0, 0, 0, 255])).is_empty(), "black is empty");
-
-		let grey = marks(&written(small(), [200, 200, 200, 255]));
-		let red = marks(&written(small(), [255, 30, 30, 255]));
-		assert_eq!((grey.len(), red.len()), (1, 1), "a flat frame takes one color");
-		assert_eq!(COLORS[red[0].0], COLORS[4]);
-		let dense = |text: &str| RAMP.iter().position(|mark| text.as_bytes()[0] == *mark);
-		assert!(dense(&grey[0].1) < dense(&red[0].1), "strong colors are denser");
-		assert_eq!(red[0].1.len(), small().len(), "every cell is written once");
-	}
-
-	#[test]
-	fn colors_line_up_on_the_same_rows_and_columns() {
 		let grid = small();
-		let mut colors = vec![[0, 0, 0, 255]; grid.len()];
-		let cell = grid.columns * 3 + 7;
-		colors[cell as usize] = [255, 30, 30, 255];
-		let mut picture = Picture::default();
-		(0..20).for_each(|_| picture.advance(&moment(grid, &colors, true)));
-		let line = picture.texts[4].lines().nth(3).expect("the fourth row");
-		assert_eq!(line.len(), 8, "seven spaces and the character: {line:?}");
+		let viewport = Size::new(240, 160);
+		let mut black = CellsVm::new(viewport, grid, [0, 0, 0, 255], 1.0, 0.0, false);
+		let mut grey = CellsVm::new(viewport, grid, [200, 200, 200, 255], 1.0, 0.0, false);
+		let mut red = CellsVm::new(viewport, grid, [255, 30, 30, 255], 1.0, 0.0, false);
+
+		let first_grey = grey.cell(0, 0);
+		let first_red = red.cell(0, 0);
+		for row in 0..grid.rows {
+			for col in 0..grid.columns {
+				assert_eq!(black.cell(col, row) & 255, 0, "black is empty");
+				assert_eq!(grey.cell(col, row), first_grey, "a flat grey frame is uniform");
+				assert_eq!(red.cell(col, row), first_red, "a flat red frame is uniform");
+			}
+		}
+		assert_eq!((first_red >> 8) as usize, 4, "vivid red picks COLORS[4]");
+		assert!(
+			(first_grey & 255) > 0 && (first_grey & 255) < (first_red & 255),
+			"strong colors are denser"
+		);
 	}
 
 	#[test]
 	fn the_block_in_the_middle_holds_the_logo_over_the_actions() {
 		const ACTIONS: f32 = 92.0;
+		let expected_logo = LOGO.concat().iter().filter(|&&dot| dot == b'#').count() * 8;
 		for [width, height] in [[600, 400], [800, 450], [1600, 900], [2560, 1440], [500, 1200]] {
 			let viewport = Size::new(width, height);
 			let grid = Grid::cover(viewport, Size::new(0.6, 1.3), ACTIONS);
-			// A red frame writes every cell outside the block.
-			let picture = written(grid, [255, 30, 30, 255]);
-			let rows = |color: usize, mark| {
-				let lines = (0..).zip(picture.texts[color].lines());
-				lines.filter(move |(_, line)| line.contains(mark)).map(|(row, _)| row as f32)
-			};
-			let row = grid.cell[1] * viewport.y();
-			let foot = (rows(LOGO_COLOR, '#').last().expect("the logo fits") + 1.0) * row;
+			let row_height = grid.cell[1] * viewport.y();
+			let mut vm = CellsVm::new(viewport, grid, [255, 30, 30, 255], 1.0, 0.0, false);
+
+			let (mut last_logo_row, mut logo_cells, mut blank_in_block) = (None, 0usize, 0usize);
+			for row in grid.block.top..grid.block.top + grid.block.rows {
+				for col in grid.block.left..grid.block.left + Block::COLUMNS {
+					let packed = vm.cell(col, row);
+					if packed == 0 {
+						blank_in_block += 1;
+					} else {
+						assert_eq!(packed, 8 | (15 << 8), "logo cells write '#' in LOGO_COLOR");
+						logo_cells += 1;
+						last_logo_row = Some(row as f32);
+					}
+				}
+			}
+			assert_eq!(logo_cells, expected_logo, "all logo dots written in {viewport:?}");
+			assert_eq!(
+				blank_in_block,
+				(Block::COLUMNS * grid.block.rows) as usize - expected_logo,
+				"rest of the block stays dark in {viewport:?}"
+			);
+
+			let foot = (last_logo_row.expect("the logo fits") + 1.0) * row_height;
 			let middle = viewport.y() * 0.5 + grid.actions;
 			assert!(
 				middle - ACTIONS * 0.5 > foot,
 				"the actions start under the logo in {viewport:?}"
 			);
-
-			let cells = grid.len()
-				- picture
-					.texts
-					.iter()
-					.flat_map(|text| text.split_whitespace())
-					.map(str::len)
-					.sum::<usize>();
-			let blank =
-				(Block::COLUMNS * grid.block.rows) as usize - LOGO.concat().iter().filter(|dot| **dot == b'#').count() * 8;
-			assert_eq!(cells, blank, "the picture fills everything but the block in {viewport:?}");
-			let end = (grid.block.top + grid.block.rows) as f32 * row;
+			let end = (grid.block.top + grid.block.rows) as f32 * row_height;
 			assert!(middle + ACTIONS * 0.5 < end, "the actions end in the block in {viewport:?}");
 			assert!(
-				(grid.block.top as f32 * row - (viewport.y() - end)).abs() <= row * 1.01,
+				(grid.block.top as f32 * row_height - (viewport.y() - end)).abs() <= row_height * 1.01,
 				"centered in {viewport:?}"
 			);
 		}
-		assert!(!written(small(), [0, 0, 0, 255]).texts[LOGO_COLOR].contains('#'));
+		assert_eq!(small().block.rows, 0, "small window omits the logo block");
 	}
 
 	#[test]
@@ -610,32 +772,45 @@ mod tests {
 	#[test]
 	fn the_text_waits_for_a_frame_and_rests_once_it_cleared() {
 		let grid = small();
-		let colors = vec![[255; 4]; grid.len()];
 		let mut picture = Picture::default();
-		picture.advance(&moment(grid, &[], true));
-		assert_eq!(picture.shown, 0.0, "nothing shows before a frame was read");
-		(0..20).for_each(|_| picture.advance(&moment(grid, &colors, true)));
+		let step = |picture: &mut Picture, open, ready| {
+			picture.advance(&Moment {
+				dt: 0.1,
+				open,
+				ready,
+				grid,
+			});
+		};
+		step(&mut picture, true, false);
+		assert_eq!(picture.shown, 0.0, "nothing shows before pipelines are ready");
+		(0..20).for_each(|_| step(&mut picture, true, true));
 		assert_eq!(picture.shown, 1.0);
-		(0..20).for_each(|_| picture.advance(&moment(grid, &colors, false)));
-		assert_eq!(picture.shown, 0.0);
-		let revision = picture.revision;
-		picture.advance(&moment(grid, &colors, false));
-		assert_eq!(picture.revision, revision, "a closed main screen writes nothing");
+		(0..20).for_each(|_| step(&mut picture, false, true));
+		assert_eq!((picture.shown, picture.time), (0.0, 0.0));
+		step(&mut picture, false, true);
+		assert_eq!((picture.shown, picture.time), (0.0, 0.0), "a closed main screen stays idle");
 	}
 
 	#[test]
 	fn the_shader_averages_the_frame_over_each_cell() {
 		let program = compile_source(include_str!("../../assets/editor/frame_colors.besl"));
 		let mut parameters = program.buffer("parameters");
+		let grid = Grid {
+			columns: 2,
+			rows: 1,
+			cell: [0.5, 1.0],
+			font_size: 10.0,
+			block: Block::default(),
+			actions: 0.0,
+		};
 		write_pod(
 			&mut parameters,
-			&Parameters {
-				cell: [0.5, 1.0],
-				columns: 2,
-				rows: 1,
-			},
+			&build_parameters(
+				&test_request(Size::new(16, 8), grid, 1.0, 0.0, false),
+				Extent::rectangle(16, 8),
+				&test_font(),
+			),
 		);
-		// The left half is red and the right half blue.
 		let texels: Vec<[f32; 4]> = (0..16 * 8)
 			.map(|texel| {
 				if texel % 16 < 8 {
@@ -646,15 +821,98 @@ mod tests {
 			})
 			.collect();
 		let mut source = Texture::from_texels(16, 8, &texels);
-		let mut cells = program.buffer("cells");
+		let mut cell_colors = program.buffer("cell_colors");
 		for column in 0..2 {
 			let mut descriptors = program.bindings();
 			descriptors.bind_texture("source", &mut source);
 			descriptors.bind_buffer("parameters", &mut parameters);
-			descriptors.bind_buffer("cells", &mut cells);
+			descriptors.bind_buffer("cell_colors", &mut cell_colors);
 			run_at(&program, &mut descriptors, [column, 0]);
 		}
-		// The colors follow the grid's columns and rows.
-		assert_eq!(cells.bytes()[8..16], [255, 0, 0, 255, 0, 0, 255, 255]);
+		assert_eq!(cell_colors.bytes()[0..8], [255, 0, 0, 255, 0, 0, 255, 255]);
+	}
+
+	#[test]
+	fn draw_shader_blends_sheet_and_packed_slug_glyphs() {
+		let font = PackedFont::pack(&[]);
+		let program = compile_source(include_str!("../../assets/editor/ascii_draw.besl"));
+		let viewport = Size::new(240, 160);
+		let extent = Extent::rectangle(240, 160);
+		let grid = Grid::cover(viewport, font.em, 92.0);
+		let params = build_parameters(&test_request(viewport, grid, 1.0, 0.0, false), extent, &font);
+		let mut parameters = program.buffer("parameters");
+		write_pod(&mut parameters, &params);
+
+		let mut packed_data: Box<PackedCells> = bytemuck::zeroed_box();
+		// Put '#' (index 8) in LOGO_COLOR (15) at cell (1, 1); leave (0, 0) empty.
+		packed_data.cells[(grid.columns + 1) as usize] = 8 | (15 << 8);
+		let mut packed_cells = program.buffer("packed_cells");
+		write_pod(&mut packed_cells, &*packed_data);
+
+		let mut glyphs = program.buffer("glyphs");
+		write_pod(&mut glyphs, &*font.glyphs);
+
+		let eval_pixel = |px: u32, py: u32, p: &mut Buffer, c: &mut Buffer, g: &mut Buffer| {
+			let mut descriptors = program.bindings();
+			descriptors.bind_buffer("parameters", p);
+			descriptors.bind_buffer("packed_cells", c);
+			descriptors.bind_buffer("glyphs", g);
+			let lane = Lane {
+				thread_id: [px, py],
+				..Lane::default()
+			};
+			program
+				.run_lane(&mut descriptors, &config(), lane)
+				.expect("ascii_draw shader executes cleanly");
+			let Value::Vec4F(color) = descriptors.output(0).expect("color_attachment output") else {
+				panic!("expected Vec4F color_attachment output");
+			};
+			color
+		};
+
+		let empty = eval_pixel(1, 1, &mut parameters, &mut packed_cells, &mut glyphs);
+		assert!((empty[3] - SHEET_ALPHA).abs() < 1e-4, "sheet alpha: {empty:?}");
+		assert!((empty[0] - (9.0 / 255.0) * SHEET_ALPHA).abs() < 1e-4);
+
+		if font.count > 0 {
+			let (x0, x1) = (params.metrics[0].floor() as u32, (params.metrics[0] * 2.0).ceil() as u32);
+			let (y0, y1) = (params.metrics[1].floor() as u32, (params.metrics[1] * 2.0).ceil() as u32);
+			let mut max_green = 0.0f32;
+			for py in y0..y1 {
+				for px in x0..x1 {
+					max_green = max_green.max(eval_pixel(px, py, &mut parameters, &mut packed_cells, &mut glyphs)[1]);
+				}
+			}
+			assert!(
+				max_green > 0.3,
+				"expected '#' in cell (1, 1) to paint Byte Engine green, got max_green={max_green}"
+			);
+		}
+
+		write_pod(
+			&mut parameters,
+			&build_parameters(&test_request(viewport, grid, 0.5, 0.0, false), extent, &font),
+		);
+		let faded = eval_pixel(1, 1, &mut parameters, &mut packed_cells, &mut glyphs);
+		assert!((faded[3] - SHEET_ALPHA * 0.5).abs() < 1e-4, "faded sheet alpha: {faded:?}");
+	}
+
+	#[test]
+	fn reduced_motion_keeps_cells_steady_while_full_motion_clears_from_center() {
+		let grid = small();
+		let viewport = Size::new(240, 160);
+		let center = [grid.columns / 2, grid.rows / 2];
+		let mut steady = CellsVm::new(viewport, grid, [255, 30, 30, 255], 0.1, 0.5, false);
+		let mut clearing = CellsVm::new(viewport, grid, [255, 30, 30, 255], 0.1, 0.5, true);
+		assert_ne!(
+			steady.cell(center[0], center[1]),
+			0,
+			"reduced motion keeps characters while fading"
+		);
+		assert_eq!(
+			clearing.cell(center[0], center[1]),
+			0,
+			"full motion clears center cells early"
+		);
 	}
 }

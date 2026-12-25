@@ -1,0 +1,57 @@
+// Shared GPU structures for the editor's main screen ASCII background: `frame_colors.besl`,
+// `ascii_cells.besl`, and `ascii_draw.besl`. Mirrors `src/editor/ascii.rs`.
+
+// Every member is 16-byte aligned (`vec4f`/`vec4u`) so constant-buffer layout agrees across backends.
+AsciiParameters: struct {
+	// xy: cell width and height as parts of the frame.
+	// zw: pointer position as parts of the window from top-left.
+	cell_pointer: vec4f,
+	// x: columns, y: rows, z: block.left, w: block.top.
+	grid: vec4u,
+	// x: block.rows, y: moves (1 for full motion, 0 for reduced), z: glyph_count (9 when packed), w: unused.
+	flags: vec4u,
+	// x: shown [0, 1], y: time in seconds, z: font_pixels, w: ascent_pixels.
+	timing_font: vec4f,
+	// x: cell_width_pixels, y: cell_height_pixels, z: sheet_alpha, w: unused.
+	metrics: vec4f,
+	// The 10 rows of the 18-column BΞ logo as bitmasks (bit `dot_x` set where `#`):
+	// logo0 holds rows 0..3, logo1 holds rows 4..7, logo2.xy holds rows 8..9.
+	logo0: vec4u,
+	logo1: vec4u,
+	logo2: vec4u,
+}
+
+// Per-cell RGBA8 colors averaged from the frame by `frame_colors.besl` and read by `ascii_cells.besl`.
+CellColors: struct {
+	// Row by row, up to MAX_COLUMNS * MAX_ROWS = 320 * 192 = 61440.
+	colors: u32[61440],
+}
+
+// Per-cell packed character (`glyph_index | (color_index << 8)`), written by `ascii_cells.besl`
+// and read by `ascii_draw.besl`. `glyph_index` is 0 for space and 1..=9 for `.:-=+xo#@`.
+PackedCells: struct {
+	cells: u32[61440],
+}
+
+// Metadata for one packed Slug glyph outline in `AsciiGlyphs`.
+GlyphEntry: struct {
+	// Em-space bounds as (min_x, min_y, max_x, max_y), with y pointing up.
+	bounds: vec4f,
+	// Start index of this glyph's band data in `AsciiGlyphs.bands`, or 0xFFFFFFFF when unavailable.
+	location: u32,
+	pad0: u32,
+	pad1: u32,
+	pad2: u32,
+}
+
+// Static glyph outlines and color palette uploaded once whenever the editor's value font loads.
+AsciiGlyphs: struct {
+	// Entries 0..8 correspond to glyph indices 1..=9 (`.:-=+xo#@`).
+	entries: GlyphEntry[9],
+	// The 16 colors from `ascii::COLORS`, matching `color_index` 0..15.
+	colors: vec4f[16],
+	// Packed Slug quadratic Bézier control points and band scale/offset records.
+	curves: vec4f[1024],
+	// Packed Slug band headers and curve index lists.
+	bands: u32[4096],
+}

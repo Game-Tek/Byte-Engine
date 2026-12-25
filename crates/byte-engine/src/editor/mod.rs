@@ -216,8 +216,8 @@ pub(crate) struct EditorState {
 	/// Gizmo draw state and last-drawn view, published once per frame via `gizmo_feature`.
 	gizmo: interaction::gizmo::State,
 	gizmo_feature: crate::rendering::RenderFeatureId<interaction::gizmo::Gizmo>,
-	/// Reads the colors of the game's frame that the main screen writes its text in.
-	frame_colors: crate::rendering::RenderFeatureId<ascii::FrameColors>,
+	/// Draws the main screen's animated ASCII picture on the GPU over `main`.
+	ascii: crate::rendering::RenderFeatureId<ascii::Ascii>,
 	/// When the main screen's text last moved on, while any shows.
 	pictured: Option<Instant>,
 	/// Whether the main screen has shown, which it does by itself only the first time the editor opens.
@@ -321,9 +321,9 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static 
 	views::icons::warn_unknown(icons);
 	let default_icons = views::icons::defaults();
 	let renders = crate::core::standalone::factory();
-	// The main screen reads the game's finished frame, before the gizmo draws over it and the editor's panels over that.
-	let frame_colors = ascii::register(app.renderer_mut());
+	// The gizmo draws over the game's frame, the main screen's ASCII pass overlays that, and the editor's panels draw last.
 	let gizmo_feature = interaction::gizmo::register(app.renderer_mut());
+	let ascii = ascii::register(app.renderer_mut());
 	let overlay = app.setup_ui_render_pass(None, "editor", &renders, &[]);
 	// A closed editor costs nothing: its pass forwards the frame unchanged.
 	app.inspector()
@@ -364,7 +364,7 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static 
 			hits: app.world().factory::<ScreenSceneHit>().listener(),
 			gizmo: interaction::gizmo::State::default(),
 			gizmo_feature,
-			frame_colors,
+			ascii,
 			pictured: None,
 			greeted: false,
 			drag: None,
@@ -553,6 +553,9 @@ impl Editor {
 			self.ui.published = None;
 			app.renderer_mut()
 				.render_feature_mut(self.state.overlay)
+				.set_fonts(&self.state.fonts);
+			app.renderer_mut()
+				.render_feature_mut(self.state.ascii)
 				.set_fonts(&self.state.fonts);
 			for resource in &mut self.resources {
 				resource.ui.engine.set_fonts(&self.state.fonts);
@@ -1788,33 +1791,33 @@ impl EditorState {
 		});
 	}
 
-	/// Moves the main screen's text on by one frame, in the colors last read from the game's.
+	/// Advances the main screen's ASCII picture and sends its frame parameters to the GPU pass.
 	fn write_picture(&mut self, engine: &mut Engine<Shell>, app: &mut GraphicsApplication) {
 		let now = Instant::now();
 		let dt = (self.pictured.replace(now)).map_or(0.0, |last| now.duration_since(last).as_secs_f32());
 		let moves = app.motion() == MotionPreference::Full;
 		let open = engine.ctx().layers.home();
-		let feature = app.renderer_mut().render_feature_mut(self.frame_colors);
+		let feature = app.renderer_mut().render_feature_mut(self.ascii);
 		if !open && engine.ctx().picture.shown == 0.0 {
 			self.pictured = None;
 			return feature.ask(None);
 		}
-		// The characters take the size the editor's font gives them. A second line adds only the line height.
-		let font = Some(kit::theme::VALUE_FONT);
-		let [line, two] = ["#", "#\n#"].map(|text| engine.measure_text(text, font, ascii::EM));
-		let em = Size::new(line.x() / ascii::EM, (two.y() - line.y()) / ascii::EM);
+		let em = feature.em();
+		let ready = feature.ready();
 		let shell = engine.ctx_mut();
 		let grid = ascii::Grid::cover(shell.viewport, em, shell::home::HEIGHT);
-		feature.ask(shell.camera().map(|camera| (camera, grid)));
-		shell.picture.advance(&ascii::Moment {
-			dt,
-			open,
-			moves,
+		shell.picture.advance(&ascii::Moment { dt, open, ready, grid });
+		let request = shell.camera().map(|camera| ascii::Request {
+			camera,
+			viewport: shell.viewport,
 			grid,
+			shown: shell.picture.shown,
+			time: shell.picture.time,
 			// Normalized coordinates point up, and the rows run down.
 			pointer: [(self.pointer.x + 1.0) * 0.5, (1.0 - self.pointer.y) * 0.5],
-			colors: feature.colors(grid),
+			moves,
 		});
+		feature.ask(request);
 	}
 
 	/// Stands the gizmo at the selection while the editor is open on the scene, in the game camera's view, and hides it

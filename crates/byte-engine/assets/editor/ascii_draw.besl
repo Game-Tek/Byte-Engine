@@ -1,0 +1,226 @@
+// Draws the editor's main screen ASCII background directly over `main` as a single premultiplied
+// screen pass, evaluating Slug vector glyph outlines for the 9 visible ramp characters.
+
+use ::byte_engine::editor::ascii_layout::*;
+
+AsciiDraw: layer {
+	parameters: descriptor<{ type: AsciiParameters, binding: 0, access: read, memory: constant }>;
+	packed_cells: descriptor<{ type: PackedCells, binding: 1, access: read, memory: device }>;
+	glyphs: descriptor<{ type: AsciiGlyphs, binding: 2, access: read, memory: device }>;
+}
+
+// Slug root eligibility code and quadratic crossing solver (Eric Lengyel, MIT License; mirrors `ui/shading.besl`).
+ascii_root_code: fn (y1: f32, y2: f32, y3: f32) -> u32 {
+	let first: u32 = when y1 < 0.0 { true => { 1 } false => { 0 } };
+	let second: u32 = when y2 < 0.0 { true => { 2 } false => { 0 } };
+	let third: u32 = when y3 < 0.0 { true => { 4 } false => { 0 } };
+	return (11892 >> (first | second | third)) & 257;
+}
+
+ascii_crossings: fn (a1: f32, a2: f32, a3: f32, b1: f32, b2: f32, b3: f32) -> vec2f {
+	let a_across: f32 = b1 - b2 * 2.0 + b3;
+	let b_across: f32 = b1 - b2;
+	let a_along: f32 = a1 - a2 * 2.0 + a3;
+	let b_along: f32 = a1 - a2;
+	let d: f32 = sqrt(max(b_across * b_across - a_across * b1, 0.0));
+	let t1: f32 = 0.0;
+	let t2: f32 = 0.0;
+	when abs(a_across) < 0.0000152587890625 {
+		true => {
+			t1 = b1 * 0.5 / b_across;
+			t2 = t1;
+		}
+		false => {
+			let inverse: f32 = 1.0 / a_across;
+			t1 = (b_across - d) * inverse;
+			t2 = (b_across + d) * inverse;
+		}
+	}
+	return vec2f((a_along * t1 - b_along * 2.0) * t1 + a1, (a_along * t2 - b_along * 2.0) * t2 + a1);
+}
+
+ascii_horizontal_coverage: fn (pass: AsciiDraw, header: u32, glyph: u32, coord: vec2f, pixels_per_em: f32) -> vec2f {
+	let count: u32 = pass.glyphs.bands[header];
+	let list: u32 = glyph + pass.glyphs.bands[header + 1];
+	let coverage: f32 = 0.0;
+	let weight: f32 = 0.0;
+
+	for (let i: u32 = 0; i < count; i = i + 1) {
+		let curve: u32 = pass.glyphs.bands[list + i];
+		let p12: vec4f = pass.glyphs.curves[curve];
+		let p3: vec4f = pass.glyphs.curves[curve + 1];
+		let x1: f32 = p12.x - coord.x;
+		let y1: f32 = p12.y - coord.y;
+		let x2: f32 = p12.z - coord.x;
+		let y2: f32 = p12.w - coord.y;
+		let x3: f32 = p3.x - coord.x;
+		let y3: f32 = p3.y - coord.y;
+
+		when max(max(x1, x2), x3) * pixels_per_em < 0.0 - 0.5 {
+			true => {
+				break;
+			}
+			false => {}
+		}
+
+		let code: u32 = ascii_root_code(y1, y2, y3);
+		when code != 0 {
+			true => {
+				let r: vec2f = ascii_crossings(x1, x2, x3, y1, y2, y3) * pixels_per_em;
+				when (code & 1) != 0 {
+					true => {
+						coverage = coverage + clamp(r.x + 0.5, 0.0, 1.0);
+						weight = max(weight, clamp(1.0 - abs(r.x) * 2.0, 0.0, 1.0));
+					}
+					false => {}
+				}
+				when code > 1 {
+					true => {
+						coverage = coverage - clamp(r.y + 0.5, 0.0, 1.0);
+						weight = max(weight, clamp(1.0 - abs(r.y) * 2.0, 0.0, 1.0));
+					}
+					false => {}
+				}
+			}
+			false => {}
+		}
+	}
+
+	return vec2f(coverage, weight);
+}
+
+ascii_vertical_coverage: fn (pass: AsciiDraw, header: u32, glyph: u32, coord: vec2f, pixels_per_em: f32) -> vec2f {
+	let count: u32 = pass.glyphs.bands[header];
+	let list: u32 = glyph + pass.glyphs.bands[header + 1];
+	let coverage: f32 = 0.0;
+	let weight: f32 = 0.0;
+
+	for (let i: u32 = 0; i < count; i = i + 1) {
+		let curve: u32 = pass.glyphs.bands[list + i];
+		let p12: vec4f = pass.glyphs.curves[curve];
+		let p3: vec4f = pass.glyphs.curves[curve + 1];
+		let x1: f32 = p12.x - coord.x;
+		let y1: f32 = p12.y - coord.y;
+		let x2: f32 = p12.z - coord.x;
+		let y2: f32 = p12.w - coord.y;
+		let x3: f32 = p3.x - coord.x;
+		let y3: f32 = p3.y - coord.y;
+
+		when max(max(y1, y2), y3) * pixels_per_em < 0.0 - 0.5 {
+			true => {
+				break;
+			}
+			false => {}
+		}
+
+		let code: u32 = ascii_root_code(x1, x2, x3);
+		when code != 0 {
+			true => {
+				let r: vec2f = ascii_crossings(y1, y2, y3, x1, x2, x3) * pixels_per_em;
+				when (code & 1) != 0 {
+					true => {
+						coverage = coverage - clamp(r.x + 0.5, 0.0, 1.0);
+						weight = max(weight, clamp(1.0 - abs(r.x) * 2.0, 0.0, 1.0));
+					}
+					false => {}
+				}
+				when code > 1 {
+					true => {
+						coverage = coverage + clamp(r.y + 0.5, 0.0, 1.0);
+						weight = max(weight, clamp(1.0 - abs(r.y) * 2.0, 0.0, 1.0));
+					}
+					false => {}
+				}
+			}
+			false => {}
+		}
+	}
+
+	return vec2f(coverage, weight);
+}
+
+ascii_glyph_coverage: fn (pass: AsciiDraw, glyph: u32, coord: vec2f, pixels_per_em: f32) -> f32 {
+	let banding: vec4f = pass.glyphs.curves[pass.glyphs.bands[glyph]];
+	let last_bands: u32 = pass.glyphs.bands[glyph + 1];
+	let last_horizontal_band: u32 = last_bands & 65535;
+	let last_vertical_band: u32 = last_bands >> 16;
+
+	let horizontal_band: u32 = u32(clamp(coord.y * banding.y + banding.w, 0.0, f32(last_horizontal_band)));
+	let vertical_band: u32 = u32(clamp(coord.x * banding.x + banding.z, 0.0, f32(last_vertical_band)));
+
+	let horizontal: vec2f = ascii_horizontal_coverage(pass, glyph + 2 + horizontal_band * 2, glyph, coord, pixels_per_em);
+	let vertical: vec2f = ascii_vertical_coverage(
+		pass,
+		glyph + 2 + (last_horizontal_band + 1 + vertical_band) * 2,
+		glyph,
+		coord,
+		pixels_per_em
+	);
+
+	let weighted: f32 = abs(horizontal.x * horizontal.y + vertical.x * vertical.y)
+		/ max(horizontal.y + vertical.y, 0.0000152587890625);
+	return clamp(max(weighted, min(abs(horizontal.x), abs(vertical.x))), 0.0, 1.0);
+}
+
+main: fn (input: StageInput, pass: AsciiDraw) -> output { color_attachment: vec4f } {
+	let shown: f32 = pass.parameters.timing_font.x;
+	let s: f32 = pass.parameters.metrics.z * shown;
+	let sheet_rgb: vec3f = vec3f(9.0 / 255.0, 10.0 / 255.0, 12.0 / 255.0);
+
+	let cell_w: f32 = pass.parameters.metrics.x;
+	let cell_h: f32 = pass.parameters.metrics.y;
+	let font_px: f32 = pass.parameters.timing_font.z;
+	let ascent_px: f32 = pass.parameters.timing_font.w;
+	let columns: u32 = pass.parameters.grid.x;
+	let rows: u32 = pass.parameters.grid.y;
+
+	let pixel: vec2f = vec2f(f32(input.pixel.x) + 0.5, f32(input.pixel.y) + 0.5);
+	let col: u32 = u32(pixel.x / cell_w);
+	let row: u32 = u32(pixel.y / cell_h);
+
+	let g: f32 = 0.0;
+	let glyph_rgb: vec3f = vec3f(0.0, 0.0, 0.0);
+
+	when col < columns && row < rows && pass.parameters.flags.z > 0 {
+		true => {
+			let packed: u32 = pass.packed_cells.cells[row * columns + col];
+			let glyph_index: u32 = packed & 255;
+			when glyph_index > 0 {
+				true => {
+					let entry: GlyphEntry = pass.glyphs.entries[glyph_index - 1];
+					when entry.location != 4294967295 {
+						true => {
+							let pen_x: f32 = f32(col) * cell_w;
+							let pen_y: f32 = floor(f32(row) * cell_h + ascent_px + 0.5);
+							let coord: vec2f = vec2f((pixel.x - pen_x) / font_px, (pen_y - pixel.y) / font_px);
+							// Em-space bounding box early-out (0.5 px dilation margin) skips most pixels in a cell.
+							let pad: f32 = 0.5 / font_px;
+							when coord.x >= entry.bounds.x - pad
+								&& coord.x <= entry.bounds.z + pad
+								&& coord.y >= entry.bounds.y - pad
+								&& coord.y <= entry.bounds.w + pad
+							{
+								true => {
+									let cov: f32 = ascii_glyph_coverage(pass, entry.location, coord, font_px);
+									g = cov * shown;
+									let color_index: u32 = min(packed >> 8, 15);
+									let c: vec4f = pass.glyphs.colors[color_index];
+									glyph_rgb = vec3f(c.x, c.y, c.z);
+								}
+								false => {}
+							}
+						}
+						false => {}
+					}
+				}
+				false => {}
+			}
+		}
+		false => {}
+	}
+
+	// Premultiplied closed-form composite of dark sheet + glyph over `main`.
+	let alpha: f32 = clamp(s + g - s * g, 0.0, 1.0);
+	let rgb: vec3f = sheet_rgb * (s * (1.0 - g)) + glyph_rgb * g;
+	return { color_attachment: vec4f(rgb.x, rgb.y, rgb.z, alpha) };
+}

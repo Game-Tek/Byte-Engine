@@ -68,33 +68,40 @@ it again. While it's in the stack, `Layers::editing` is false, which keeps the
 drawers, the toolbar, the gizmo, picking, and undo away. A palette entry that
 acts in the scene, as `Kind::shows_scene` says, closes it first.
 
-The picture is ordinary UI text in the editor's value font. `ascii::Picture`
-writes it, and `home::picture` in `editor/shell/home.rs` shows it: one text
-element for each color in `ascii::COLORS`, all starting at the window's corner.
-Each element holds every row of the window, with spaces where another color
-writes, so the characters interlock into one picture. The logo is part of the
-same text, built from characters in Byte Engine's green. The
-picture leaves a dark block in the middle of the window, `ascii::Block`, with the
-logo at its top and room for the buttons of `home::menu` at its foot.
+The picture draws on the GPU in the `editor-ascii` render pass (`editor/ascii.rs`),
+which overlays `main` after the gizmo and before the editor's UI pass. When the
+editor's value font loads, `ascii::Ascii` packs the outlines of the nine visible
+ramp characters once into a GPU buffer using the UI text renderer's Slug curve
+packer (`ui/render_pass/slug.rs`). On each frame while the picture is visible,
+`ascii::Picture` advances its transition state and the pass runs three GPU
+stages with no CPU readback and no UI text elements:
 
-The colors come from the game. The `editor-frame-colors` render pass averages
-the finished frame over each character and copies the averages to a buffer the
-CPU reads once the frame completes, so the text runs a few frames behind the
-game. The pass draws nothing and leaves `main` as it is.
+- `frame_colors.besl` averages the finished `main` frame over each character
+  cell into a device-only buffer.
+- `ascii_cells.besl` picks each cell's character and palette color from
+  `ascii::COLORS`, writes the BΞ logo into the dark middle `ascii::Block`, and
+  applies the waves, pointer scramble, and radial clear-out transition.
+- `ascii_draw.besl` blends the dark backdrop sheet and the packed Slug glyph
+  outlines onto `main` in one premultiplied screen draw.
+
+`home::menu` in `editor/shell/home.rs` draws only the menu's buttons over the
+dark block, positioned by `ascii::Grid::actions`. Because the ASCII background
+draws into `main` before the editor's UI pass, glass overlays such as the
+command palette blur it directly and drawers cover it as they arrive.
 
 A change must keep these rules:
 
 | Rule | Why |
 | --- | --- |
-| Nothing is read or written while no text shows. | A closed editor, or one on the scene, must cost nothing. |
-| The grid stays within `MAX_COLUMNS` by `MAX_ROWS`. | The text is laid out again up to 30 times a second. A larger window gets larger characters instead of more. |
-| The sheet behind the text isn't quite opaque. | The renderer skips the frame under an opaque element, which would leave the text without colors. |
+| Nothing is read or drawn while `shown` is zero. | A closed editor, or one on the scene, must cost nothing. |
+| The grid stays within `MAX_COLUMNS` by `MAX_ROWS`. | The cell buffers hold a fixed upper bound. A larger window gets larger characters instead of more. |
+| Keep the ASCII pass as an overlay (`draws_over`) after the gizmo. | The gizmo stays terminal and writes directly to the window with no extra copy when the main screen is closed. |
 | A character's density follows contrast and color more than brightness. | A bright sky would otherwise fill the window and hide the scene's shapes. |
 | Under reduced motion, the text only fades and its characters don't drift. | The change and the drift cover the whole window. |
-| The text is decorative. | A screen reader would otherwise read thousands of filler characters. |
+| Keep the picture out of the UI accessibility tree. | A screen reader would otherwise read thousands of filler characters. |
 
-The tests in `editor/ascii.rs` guard the first two rules, how characters and
-colors are picked, and that the colors line up.
+The tests in `editor/ascii.rs` guard the grid bounds, the idle state, the
+reduced-motion rule, and all three BESL shaders in the VM.
 
 ## Assets
 

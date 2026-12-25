@@ -1,51 +1,38 @@
-// Averages the game's frame over each character of the editor's main screen. The CPU reads the colors back and picks the
-// characters. The structs and the array's length mirror `src/editor/ascii.rs`.
+// Averages the game's frame over each character cell of the editor's main screen into GPU storage.
+// `ascii_cells.besl` reads these colors on the same frame with no CPU readback.
 
-CellParameters: struct {
-	// A character's width and height as parts of the frame's.
-	cell: vec2f,
-	columns: u32,
-	rows: u32,
+use ::byte_engine::editor::ascii_layout::*;
+
+frame_colors_sampler: sampler<{ filter: linear, mip_filter: nearest, address: clamp }>;
+
+FrameColors: layer {
+	source: descriptor<{ type: Texture2D, binding: 0, access: read, sampler: frame_colors_sampler }>;
+	parameters: descriptor<{ type: AsciiParameters, binding: 1, access: read, memory: constant }>;
+	cell_colors: descriptor<{ type: CellColors, binding: 2, access: read_write, memory: device }>;
 }
 
-CellColors: struct {
-	columns: u32,
-	rows: u32,
-	// Row by row, with red in the lowest byte, then green, blue, and an opaque alpha.
-	colors: u32[61440],
-}
-
-source: descriptor<{ type: Texture2D, binding: 0, access: read }>;
-parameters: descriptor<{ type: CellParameters, binding: 1, access: read, memory: constant }>;
-cells: descriptor<{ type: CellColors, binding: 2, access: read_write, memory: device }>;
-
-main: fn (input: StageInput) -> void {
+main: fn (input: StageInput, pass: FrameColors) -> void {
 	let cell: vec2u = input.thread_id;
-	let columns: u32 = parameters.columns;
-	when cell.x >= columns || cell.y >= parameters.rows {
+	let columns: u32 = pass.parameters.grid.x;
+	let rows: u32 = pass.parameters.grid.y;
+	when cell.x >= columns || cell.y >= rows {
 		true => {
 			return;
 		}
 		false => {}
 	}
-	when cell.x == 0 && cell.y == 0 {
-		true => {
-			cells.columns = columns;
-			cells.rows = parameters.rows;
-		}
-		false => {}
-	}
 
 	// 12 taps spread over the cell, each filtering 2x2 pixels.
+	let cell_size: vec2f = vec2f(pass.parameters.cell_pointer.x, pass.parameters.cell_pointer.y);
 	let first: vec2f = vec2f(f32(cell.x), f32(cell.y));
 	let sum: vec3f = vec3f(0.0, 0.0, 0.0);
 	for (let tap: u32 = 0; tap < 12; tap = tap + 1) {
 		let place: vec2f = vec2f((f32(tap % 3) + 0.5) / 3.0, (f32(tap / 3) + 0.5) / 4.0);
-		let color: vec4f = texture_lod(source, (first + place) * parameters.cell);
+		let color: vec4f = texture_lod(pass.source, (first + place) * cell_size);
 		sum = sum + vec3f(color.x, color.y, color.z);
 	}
 	let red: u32 = u32(clamp(sum.x / 12.0, 0.0, 1.0) * 255.0 + 0.5);
 	let green: u32 = u32(clamp(sum.y / 12.0, 0.0, 1.0) * 255.0 + 0.5);
 	let blue: u32 = u32(clamp(sum.z / 12.0, 0.0, 1.0) * 255.0 + 0.5);
-	cells.colors[cell.y * columns + cell.x] = red | (green << 8) | (blue << 16) | (255 << 24);
+	pass.cell_colors.colors[cell.y * columns + cell.x] = red | (green << 8) | (blue << 16) | (255 << 24);
 }

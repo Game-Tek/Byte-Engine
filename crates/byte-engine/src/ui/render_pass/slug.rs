@@ -23,17 +23,17 @@ pub(super) const UI_SLUG_BAND_CAPACITY: usize = 1 << 18;
 const MAX_BANDS: usize = 16;
 /// Overlap between neighboring bands, so a sample on a band's edge finds its curves in either band. Glyphs use it in em
 /// units and paths as a fraction of their extent.
-pub(super) const BAND_OVERLAP: f32 = 1.0 / 1024.0;
+pub(crate) const BAND_OVERLAP: f32 = 1.0 / 1024.0;
 /// The shader's coverage reaches half a pixel past the outline, so every quad grows by this much.
 const DILATION_PIXELS: f32 = 0.5;
 
 /// The `PackedOutline` struct tells a quad where one glyph's or path's band data is, which [`slug_quad`] places.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct PackedOutline {
+pub(crate) struct PackedOutline {
 	/// Index of the outline's band data in the band buffer. See [`SlugCurves::pack`] for its layout.
-	pub(super) location: u32,
+	pub(crate) location: u32,
 	/// The outline's bounds as `[min_x, min_y, max_x, max_y]`, with y pointing up.
-	pub(super) bounds: [f32; 4],
+	pub(crate) bounds: [f32; 4],
 }
 
 /// Band values before an outline's first band header: where its band scale and offset are, and its last bands.
@@ -53,7 +53,7 @@ struct CurveSpan {
 /// the tail each frame's buffer copy lacks. When a buffer is full, [`Self::reset`] empties both and advances
 /// [`Self::generation`], which invalidates geometry that referenced the old locations. Place packed outlines with
 /// [`slug_quad`].
-pub(super) struct SlugCurves<K> {
+pub(crate) struct SlugCurves<K> {
 	curves: Vec<[f32; 4]>,
 	bands: Vec<u32>,
 	/// Packed outlines by key.
@@ -72,7 +72,7 @@ pub(super) type UiGlyphCurves = SlugCurves<Vec<Vec<Option<PackedOutline>>>>;
 
 impl<K: Default> SlugCurves<K> {
 	/// Creates an empty packing limited to `curve_capacity` curve elements and `band_capacity` band values.
-	pub(super) fn new(curve_capacity: usize, band_capacity: usize) -> Self {
+	pub(crate) fn new(curve_capacity: usize, band_capacity: usize) -> Self {
 		Self {
 			curves: Vec::new(),
 			bands: Vec::new(),
@@ -89,13 +89,11 @@ impl<K: Default> SlugCurves<K> {
 		self.generation
 	}
 
-	#[cfg(test)]
-	pub(super) fn curves(&self) -> &[[f32; 4]] {
+	pub(crate) fn curves(&self) -> &[[f32; 4]] {
 		&self.curves
 	}
 
-	#[cfg(test)]
-	pub(super) fn bands(&self) -> &[u32] {
+	pub(crate) fn bands(&self) -> &[u32] {
 		&self.bands
 	}
 
@@ -116,7 +114,7 @@ impl<K: Default> SlugCurves<K> {
 	/// primitive needs only the location. A (curve count, list offset) pair for every horizontal band follows, then for
 	/// every vertical band. The lists of curve locations come last, and offsets are relative to the band data's start.
 	/// Returns `None` when the outline does not fit in the remaining buffer space.
-	pub(super) fn pack(&mut self, outline: &[[[f32; 2]; 3]], bounds: [f32; 4], overlap: f32) -> Option<PackedOutline> {
+	pub(crate) fn pack(&mut self, outline: &[[[f32; 2]; 3]], bounds: [f32; 4], overlap: f32) -> Option<PackedOutline> {
 		let Self {
 			curves,
 			bands,
@@ -355,7 +353,9 @@ pub(super) fn build_ui_slug_geometry<'a>(
 		let clip = Some(pixel_clip(text.place.clip, sx, sy, viewport_clip)).filter(|clip| {
 			should_rasterize_text(text)
 				&& !clip.is_empty()
-				&& text.place.damaged(&draw_list.clip_masks, damage, sx, sy, UI_DAMAGE_MARGIN_PIXELS)
+				&& text
+					.place
+					.damaged(&draw_list.clip_masks, damage, sx, sy, UI_DAMAGE_MARGIN_PIXELS)
 		});
 		if clip.is_some() {
 			glyph_capacity = glyph_capacity.saturating_add(text.text.len());

@@ -123,7 +123,7 @@ pub struct Shell {
 	pub(crate) drawer_gone: bool,
 	/// Whether the main screen's menu has faded, which a closed editor draws until.
 	pub(crate) home_gone: bool,
-	/// The text behind the main screen's menu.
+	/// Layout and transition state for the main screen's GPU ASCII background.
 	pub(crate) picture: crate::editor::ascii::Picture,
 	/// The icons the editor draws, by purpose; see [`crate::editor::views::icons`].
 	pub(crate) icons: Box<[(&'static str, Vector)]>,
@@ -314,7 +314,6 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 		})
 		.await;
 	root.element("toolbar").component(async |ctx| toolbar(ctx).await).await;
-	root.element("picture").component(async |ctx| home::picture(ctx).await).await;
 	root.element("home").component(async |ctx| home::home(ctx).await).await;
 
 	// The gym's panel goes under the palette, which finds the gym's waypoints over it.

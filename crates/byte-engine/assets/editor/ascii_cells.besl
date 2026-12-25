@@ -1,0 +1,228 @@
+// Chooses one ASCII character and palette color per grid cell from the cell colors averaged by
+// `frame_colors.besl`. Writes `glyph_index | (color_index << 8)` into `packed_cells`, where
+// `glyph_index` is 0 for empty and 1..=9 for `.:-=+xo#@`.
+
+use ::byte_engine::editor::ascii_layout::*;
+
+AsciiCells: layer {
+	parameters: descriptor<{ type: AsciiParameters, binding: 0, access: read, memory: constant }>;
+	cell_colors: descriptor<{ type: CellColors, binding: 1, access: read, memory: device }>;
+	packed_cells: descriptor<{ type: PackedCells, binding: 2, access: read_write, memory: device }>;
+}
+
+MAX_COLUMNS: const u32 = 320;
+CELL_CHANGE: const f32 = 0.35;
+SCRAMBLE_REACH: const f32 = 14.0;
+LOGO_COLOR: const u32 = 15;
+LOGO_DOT_X: const u32 = 4;
+LOGO_DOT_Y: const u32 = 2;
+LOGO_WIDTH: const u32 = 18;
+LOGO_HEIGHT: const u32 = 10;
+BLOCK_COLUMNS: const u32 = 80;
+GLYPH_HASH: const u32 = 8;
+GLYPH_AT: const u32 = 9;
+
+// PCG output permutation hash returning a draw in [0, 1] (Jarzynski and Olano, 2020).
+draw_hash: fn (value: u32) -> f32 {
+	let state: u32 = value * 747796405 + 2891336453;
+	let word: u32 = ((state >> ((state >> 28) + 4)) ^ state) * 277803737;
+	return f32(((word >> 22) ^ word) & 65535) / 65535.0;
+}
+
+unpack_color: fn (packed: u32) -> vec3f {
+	return vec3f(
+		f32(packed & 255) / 255.0,
+		f32((packed >> 8) & 255) / 255.0,
+		f32((packed >> 16) & 255) / 255.0
+	);
+}
+
+sample_cell: fn (pass: AsciiCells, col: u32, row: u32, dx: f32, dy: f32, columns: u32, rows: u32) -> vec3f {
+	let cx: u32 = u32(clamp(f32(col) + dx, 0.0, f32(columns - 1)));
+	let cy: u32 = u32(clamp(f32(row) + dy, 0.0, f32(rows - 1)));
+	return unpack_color(pass.cell_colors.colors[cy * columns + cx]);
+}
+
+// Returns the mean color on two rings around a cell, up to eight rows away.
+surroundings: fn (pass: AsciiCells, col: u32, row: u32, columns: u32, rows: u32) -> vec3f {
+	let sum: vec3f = sample_cell(pass, col, row, 8.0, 0.0, columns, rows)
+		+ sample_cell(pass, col, row, 12.0, 6.0, columns, rows)
+		+ sample_cell(pass, col, row, 0.0, 4.0, columns, rows)
+		+ sample_cell(pass, col, row, 0.0 - 12.0, 6.0, columns, rows)
+		+ sample_cell(pass, col, row, 0.0 - 8.0, 0.0, columns, rows)
+		+ sample_cell(pass, col, row, 0.0 - 12.0, 0.0 - 6.0, columns, rows)
+		+ sample_cell(pass, col, row, 0.0, 0.0 - 4.0, columns, rows)
+		+ sample_cell(pass, col, row, 12.0, 0.0 - 6.0, columns, rows);
+	return sum * 0.125;
+}
+
+colorfulness: fn (color: vec3f) -> f32 {
+	return max(max(color.x, color.y), color.z) - min(min(color.x, color.y), color.z);
+}
+
+// Returns how dense a character a cell gets, from 0 to about 1.
+density: fn (color: vec3f, around: vec3f) -> f32 {
+	let luma: f32 = 0.2126 * color.x + 0.7152 * color.y + 0.0722 * color.z;
+	let contrast: f32 = length(color - around);
+	let colorful: f32 = colorfulness(color);
+	return 0.24 * luma + 2.4 * contrast + 0.9 * colorful * colorful + 0.3 * colorful;
+}
+
+// Returns which of the 16 palette colors stands for `color` at density `level`.
+nearest_color: fn (color: vec3f, level: f32) -> u32 {
+	let most: f32 = max(max(color.x, color.y), color.z);
+	let chroma: f32 = colorfulness(color);
+	let saturation: f32 = chroma / max(most, 0.001);
+	when saturation < 0.08 {
+		true => {
+			return min(u32(max(level * 4.0, 0.0)), 2);
+		}
+		false => {}
+	}
+	let hue: f32 = 0.0;
+	when most == color.x {
+		true => {
+			let raw: f32 = (color.y - color.z) / chroma;
+			hue = when raw < 0.0 { true => { raw + 6.0 } false => { raw } };
+		}
+		false => {
+			when most == color.y {
+				true => {
+					hue = (color.z - color.x) / chroma + 2.0;
+				}
+				false => {
+					hue = (color.x - color.y) / chroma + 4.0;
+				}
+			}
+		}
+	}
+	let sector: u32 = u32(floor(hue + 0.5)) % 6;
+	let vivid: u32 = when saturation > 0.3 { true => { 1 } false => { 0 } };
+	return 3 + sector * 2 + vivid;
+}
+
+// Reads row `dot_y` (0..9) of the 18-column logo bitmask packed in `parameters.logo0..2`.
+logo_row_bits: fn (pass: AsciiCells, dot_y: u32) -> u32 {
+	when dot_y == 0 { true => { return pass.parameters.logo0.x; } false => {} }
+	when dot_y == 1 { true => { return pass.parameters.logo0.y; } false => {} }
+	when dot_y == 2 { true => { return pass.parameters.logo0.z; } false => {} }
+	when dot_y == 3 { true => { return pass.parameters.logo0.w; } false => {} }
+	when dot_y == 4 { true => { return pass.parameters.logo1.x; } false => {} }
+	when dot_y == 5 { true => { return pass.parameters.logo1.y; } false => {} }
+	when dot_y == 6 { true => { return pass.parameters.logo1.z; } false => {} }
+	when dot_y == 7 { true => { return pass.parameters.logo1.w; } false => {} }
+	when dot_y == 8 { true => { return pass.parameters.logo2.x; } false => {} }
+	return pass.parameters.logo2.y;
+}
+
+main: fn (input: StageInput, pass: AsciiCells) -> void {
+	let col: u32 = input.thread_id.x;
+	let row: u32 = input.thread_id.y;
+	let columns: u32 = pass.parameters.grid.x;
+	let rows: u32 = pass.parameters.grid.y;
+	when col >= columns || row >= rows {
+		true => {
+			return;
+		}
+		false => {}
+	}
+
+	let index: u32 = row * columns + col;
+	let id: u32 = row * MAX_COLUMNS + col;
+	let cell: vec2f = vec2f(pass.parameters.cell_pointer.x, pass.parameters.cell_pointer.y);
+	let pointer: vec2f = vec2f(pass.parameters.cell_pointer.z, pass.parameters.cell_pointer.w);
+	let place: vec2f = vec2f((f32(col) + 0.5) * cell.x, (f32(row) + 0.5) * cell.y);
+	let moves: bool = pass.parameters.flags.y != 0;
+	let shown: f32 = pass.parameters.timing_font.x;
+	let time: f32 = pass.parameters.timing_font.y;
+
+	// Radial flicker-out transition when entering or leaving the main screen.
+	when moves {
+		true => {
+			let away: f32 = length(place - vec2f(0.5, 0.5)) * 1.41421356;
+			let turn: f32 = min(away * 0.85 + draw_hash(id) * 0.15, 1.0);
+			let gone: f32 = ((1.0 - shown) * (1.0 + CELL_CHANGE) - turn) / CELL_CHANGE;
+			when gone > 0.0 && draw_hash(id + u32(time * 30.0) * 7919) < gone {
+				true => {
+					pass.packed_cells.cells[index] = 0;
+					return;
+				}
+				false => {}
+			}
+		}
+		false => {}
+	}
+
+	// Dark center block holding the BΞ logo above the menu actions.
+	let block_left: u32 = pass.parameters.grid.z;
+	let block_top: u32 = pass.parameters.grid.w;
+	let block_rows: u32 = pass.parameters.flags.x;
+	when col >= block_left && col < block_left + BLOCK_COLUMNS && row >= block_top && row < block_top + block_rows {
+		true => {
+			let rel_x: u32 = col - block_left;
+			let rel_y: u32 = row - block_top;
+			when rel_x >= LOGO_DOT_X && rel_y >= LOGO_DOT_Y {
+				true => {
+					let dot_x: u32 = (rel_x - LOGO_DOT_X) / LOGO_DOT_X;
+					let dot_y: u32 = (rel_y - LOGO_DOT_Y) / LOGO_DOT_Y;
+					when dot_x < LOGO_WIDTH && dot_y < LOGO_HEIGHT {
+						true => {
+							let lit: bool = ((logo_row_bits(pass, dot_y) >> dot_x) & 1) != 0;
+							when lit {
+								true => {
+									let twinkles: bool = moves && draw_hash(id + u32(time * 4.0) * 104729) < 0.06;
+									let glyph: u32 = when twinkles { true => { GLYPH_AT } false => { GLYPH_HASH } };
+									pass.packed_cells.cells[index] = glyph | (LOGO_COLOR << 8);
+									return;
+								}
+								false => {}
+							}
+						}
+						false => {}
+					}
+				}
+				false => {}
+			}
+			pass.packed_cells.cells[index] = 0;
+			return;
+		}
+		false => {}
+	}
+
+	let color: vec3f = unpack_color(pass.cell_colors.colors[index]);
+	let around: vec3f = surroundings(pass, col, row, columns, rows);
+	let level: f32 = density(color, around);
+	when moves {
+		true => {
+			// Two slow waves lift and lower the text, so characters drift through a flat sky.
+			let x: f32 = f32(col);
+			let y: f32 = f32(row);
+			level = level
+				+ 0.07 * sin(x * 0.105 + y * 0.065 + time * 0.9)
+				+ 0.05 * sin(x * 0.045 - y * 0.155 - time * 0.6);
+			// Distances in rows, so the pointer's reach is round.
+			let across: f32 = (place.x - pointer.x) / cell.x * 0.5;
+			let down: f32 = (place.y - pointer.y) / cell.y;
+			let near: f32 = 1.0 - length(vec2f(across, down)) / SCRAMBLE_REACH;
+			let scramble: u32 = id + u32(time * 14.0) * 7919;
+			when draw_hash(scramble) < near * 0.7 {
+				true => {
+					level = draw_hash(scramble + 104729);
+				}
+				false => {}
+			}
+		}
+		false => {}
+	}
+
+	let glyph_index: u32 = min(u32(max(level * 10.0, 0.0)), 9);
+	when glyph_index == 0 {
+		true => {
+			pass.packed_cells.cells[index] = 0;
+			return;
+		}
+		false => {}
+	}
+	let color_index: u32 = nearest_color(color, level);
+	pass.packed_cells.cells[index] = glyph_index | (color_index << 8);
+}

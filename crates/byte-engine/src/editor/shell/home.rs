@@ -1,17 +1,15 @@
-//! The main screen's menu: what to start with, over the game's frame drawn as text; see [`crate::editor::ascii`].
+//! The main screen's menu: what to start with, over the game's frame drawn as ASCII on the GPU; see
+//! [`crate::editor::ascii`].
 
 use super::{Shell, ShellAction};
-use crate::editor::ascii;
 use crate::editor::interaction::bindings::Key;
-use crate::editor::kit::theme::{ROW_HEIGHT, TEXT, TextRole, VALUE_FONT, hex, solid};
+use crate::editor::kit::theme::{ROW_HEIGHT, TEXT, TextRole};
 use crate::editor::kit::{self, Button, Face, Look};
 use crate::editor::views::drawer;
 use crate::editor::views::layers::Layer;
 use crate::editor::views::palette::{Create, Scope};
-use crate::ui::flow::{FlowInput, FlowOutput};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::{Anchor, Position, Sizing, Transform, flow};
-use crate::utils::RGBA;
 use crate::utils::r#async::select;
 
 /// The width of the menu's buttons, and the part of it their names take, with their keys after it.
@@ -22,15 +20,10 @@ const GAP: f32 = 4.0;
 pub(crate) const HEIGHT: f32 = ROW_HEIGHT * 3.0 + GAP * 2.0;
 /// The room between a button's edge and its name.
 const ITEM_PADDING: f32 = 8.0;
-/// The sheet behind the text. It isn't quite opaque, because the renderer skips the game's frame under an opaque one, and
-/// the text needs the frame's colors.
-const SHEET: RGBA = hex(0x090A0C, 0.97);
 /// How far below its place the menu starts as it arrives.
 const RISE: f32 = 16.0;
-/// The depths of the text and of the menu over it. They're the lowest, so the drawers cover the text as they arrive, and
-/// toasts, which stack downward from depth 0, cover both.
-const PICTURE_DEPTH: i32 = i32::MIN;
-const MENU_DEPTH: i32 = PICTURE_DEPTH + 1;
+/// The depth of the menu: lowest among UI layers so drawers cover it as they arrive and toasts cover both.
+const MENU_DEPTH: i32 = i32::MIN + 1;
 
 /// Shows the menu while the main screen is the top layer, for as long as the shell runs.
 pub(super) async fn home(ctx: &mut EvaluationContext<Shell>) {
@@ -41,44 +34,6 @@ pub(super) async fn home(ctx: &mut EvaluationContext<Shell>) {
 		let mut menu = menu(ctx).await;
 		menu.remove().await;
 		ctx.with(|shell: &mut Shell| shell.home_gone = true).await;
-	}
-}
-
-/// Shows the game's frame as text while there is any, over a dark sheet, for as long as the shell runs.
-pub(super) async fn picture(ctx: &mut EvaluationContext<Shell>) {
-	// Every color's text starts at the window's corner, so the characters interlock.
-	let mut sheet = ctx
-		.element("sheet")
-		.container(|c| {
-			c.clip(true)
-				.depth(PICTURE_DEPTH)
-				.style([solid(SHEET)])
-				.opacity(0.0)
-				.flow(|input: FlowInput| FlowOutput::new(input.cursor(), input.cursor()))
-		})
-		.await;
-	let mut texts = Vec::with_capacity(ascii::COLORS.len());
-	for (index, color) in ascii::COLORS.into_iter().enumerate() {
-		let text = sheet
-			.element(("color", index))
-			.text("", |t| t.font(VALUE_FONT).style([solid(color)]).decorative(true));
-		texts.push(text.await);
-	}
-	let mut written = ctx.proactive(|shell: &Shell| shell.picture.revision);
-	loop {
-		written.next().await;
-		// The strings are lent out for the copies into the elements and given back, so they keep their storage.
-		let (copies, font_size, shown) = ctx
-			.with(|shell: &mut Shell| {
-				let picture = &mut shell.picture;
-				(std::mem::take(&mut picture.texts), picture.grid.font_size, picture.shown)
-			})
-			.await;
-		sheet.update_container(|c| c.opacity(shown)).await;
-		for (text, copy) in texts.iter_mut().zip(&copies) {
-			text.update_text(|t| t.content(copy).font_size(font_size)).await;
-		}
-		ctx.with(move |shell: &mut Shell| shell.picture.texts = copies).await;
 	}
 }
 

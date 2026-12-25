@@ -1,0 +1,1 @@
+{"name":"Editor ASCII Draw","kind":{"type":"screen","shader":"byte_engine/editor/ascii_draw.besl","attachments":[{"format":"rgba16_float","blend":"premultiplied"}]}}

@@ -46,6 +46,8 @@ mod slug;
 mod snapshot;
 mod uploads;
 
+pub(crate) use slug::{BAND_OVERLAP, PackedOutline, SlugCurves};
+
 #[cfg(all(test, feature = "ui-render-bench"))]
 mod benchmarks;
 

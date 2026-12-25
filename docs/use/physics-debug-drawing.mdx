@@ -17,13 +17,15 @@ collider, contact, and joint over the scene.
    app.setup_debug_mesh_render_pass();
    ```
 
-2. Create the physics system with its parameters, so `physics.debug` reaches it:
+2. Create the physics system with its parameters and runtime configuration port, so `physics.debug` reaches it both at
+   startup and live from the editor palette or console:
 
    ```rust
-   let mut physics = Physics::new(app.world(), app.parameters().scope("physics"));
+   let mut physics = Physics::new(app.world(), app.parameters().scope("physics"))
+       .with_configuration(app.configure(Physics::DEBUG_CONFIGURATION));
    ```
 
-3. Run your application with the drawing on:
+3. Run your application with the drawing on, or toggle it live at any time:
 
    ```bash
    cargo run -- --physics.debug=true
@@ -46,18 +48,21 @@ shape.
   line through them is the axis the joint turns or counts its limits from.
 - **A contact is missing.** Sleeping bodies have none. Push the body to wake it.
 
-## Hide the drawing while you play
+## Toggle the drawing while you play
 
-The drawing is part of the `debug-meshes` render pass. To hide it without
-restarting, set this parameter from the [console](/docs/use/console), which hides
-every other debug mesh too:
+Press Cmd+. (or Cmd+K) in the editor and search for `physics.debug` to toggle
+every physics overlay on or off without restarting, or toggle
+`physics.debug.colliders`, `physics.debug.contacts`, or `physics.debug.joints`
+on their own. The same settings work from the [console](/docs/use/console) and
+HTTP inspector:
 
 ```
-render.pass.debug-meshes = bypassed
+physics.debug = true
 ```
 
-Set it to `enabled` to show the meshes again. Each edge of a hull is drawn on
-its own, so a level with thousands of hulls runs slower while the drawing is on.
+Set `physics.debug = false` to clear the physics meshes immediately without
+hiding scene helpers or other debug meshes. Each edge of a hull is drawn on its
+own, so a level with thousands of hulls runs slower while the drawing is on.
 
 ## Rust API
 

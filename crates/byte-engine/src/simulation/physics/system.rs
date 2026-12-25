@@ -5,7 +5,10 @@ use std::ops::{Deref, DerefMut};
 use resource_management::parameters::Parameters;
 
 #[cfg(feature = "headed")]
-use crate::simulation::physics::drawing::Drawing;
+use crate::{
+	configuration::ConfigurationPort,
+	simulation::physics::drawing::{Drawing, PHYSICS_DEBUG_CONFIGURATION, PhysicsDebugSettings},
+};
 use crate::{
 	core::{
 		execution::alley::Alley,
@@ -34,9 +37,12 @@ use crate::{
 ///   uses more lanes than the processor's fastest cores have hardware threads; see
 ///   [`StepLanes::for_machine`](crate::simulation::physics::StepLanes::for_machine). Set it per machine, such as with the
 ///   `BE_PHYSICS__STEP_LANES` environment variable, when measurements there show better counts.
-/// - `debug`: When `true`, draws every collider, contact, and constraint in the world as debug meshes, which the
-///   application shows by registering `GraphicsApplication::setup_debug_mesh_render_pass` first. See
-///   [Debug drawing](/docs/reference/physics#debug-drawing) for what each shape and color means.
+/// - `debug`, `debug.colliders`, `debug.contacts`, `debug.joints`: When `true`, draws colliders, contacts, and
+///   constraints in the world as debug meshes, which the application shows by registering
+///   `GraphicsApplication::setup_debug_mesh_render_pass` first. Connect [`Self::with_configuration`] with
+///   `app.configure(Physics::DEBUG_CONFIGURATION)` to toggle them live from the editor palette (`Cmd+.` / `Cmd+K`),
+///   console, or HTTP inspector. See [Debug drawing](/docs/reference/physics#debug-drawing) for what each shape and
+///   color means.
 pub struct Physics {
 	world: dynabit::World,
 	transforms: DefaultChannel<TransformationUpdate>,
@@ -45,12 +51,25 @@ pub struct Physics {
 	authored: DefaultListener<TransformationUpdate>,
 	/// Reads which entities an outside driver places, for [`dynabit::World::set_driven`].
 	driven: DefaultListener<crate::core::factory::CreateMessage<crate::simulation::space::Driven>>,
-	/// Shows what each step simulated, when the `debug` parameter asks for it. Only a headed build renders debug meshes.
+	/// World scope kept to construct [`Drawing`] lazily when runtime debug settings turn on.
+	#[cfg(feature = "headed")]
+	scope: MessageScope,
+	/// Active physics debug drawing toggles, updated from startup parameters and [`Self::configuration`].
+	#[cfg(feature = "headed")]
+	debug_settings: PhysicsDebugSettings,
+	/// Runtime configuration port for `physics.debug*`, when attached via [`Self::with_configuration`].
+	#[cfg(feature = "headed")]
+	configuration: Option<ConfigurationPort>,
+	/// Shows what each step simulated while [`Self::debug_settings`] enables any category.
 	#[cfg(feature = "headed")]
 	drawing: Option<Drawing>,
 }
 
 impl Physics {
+	/// Configuration prefix to pass to `GraphicsApplication::configure` for [`Self::with_configuration`].
+	#[cfg(feature = "headed")]
+	pub const DEBUG_CONFIGURATION: &'static str = PHYSICS_DEBUG_CONFIGURATION;
+
 	/// Creates a simulation of the bodies, constraints, and ray queries published in `scope` from now on, set up
 	/// from `parameters`, the physics subtree of the application's.
 	pub fn new(scope: &MessageScope, parameters: impl Parameters) -> Self {
@@ -68,16 +87,44 @@ impl Physics {
 		if let Some(step_lanes) = parameters.get_parameter("step-lanes") {
 			world.set_step_lanes(step_lanes.parse().unwrap_or_else(|error| panic!("{error}")));
 		}
+		#[cfg(feature = "headed")]
+		let debug_settings = PhysicsDebugSettings::from_parameters(&parameters);
 		Self {
 			world,
 			transforms,
 			authored,
 			driven: scope.factory().listener(),
 			#[cfg(feature = "headed")]
-			drawing: parameters
-				.get_parameter("debug")
-				.is_some_and(|parameter| parameter.as_bool_simple())
-				.then(|| Drawing::new(scope)),
+			scope: scope.clone(),
+			#[cfg(feature = "headed")]
+			debug_settings,
+			#[cfg(feature = "headed")]
+			configuration: None,
+			#[cfg(feature = "headed")]
+			drawing: debug_settings.any().then(|| Drawing::new(scope)),
+		}
+	}
+
+	/// Connects a runtime [`ConfigurationPort`] (typically `app.configure(Physics::DEBUG_CONFIGURATION)`) so
+	/// `physics.debug`, `physics.debug.colliders`, `physics.debug.contacts`, and `physics.debug.joints` appear in the
+	/// editor palette, console, and HTTP inspector and take effect live on the next step.
+	#[cfg(feature = "headed")]
+	pub fn with_configuration(mut self, port: ConfigurationPort) -> Self {
+		port.declare(
+			PhysicsDebugSettings::SETTINGS
+				.iter()
+				.map(|setting| setting.parameter(self.debug_settings)),
+		);
+		self.configuration = Some(port);
+		self.drain_configuration();
+		self
+	}
+
+	/// Drains queued runtime configuration updates for `physics.debug*` into [`Self::debug_settings`].
+	#[cfg(feature = "headed")]
+	fn drain_configuration(&mut self) {
+		if let Some(port) = &self.configuration {
+			port.drain(&mut self.debug_settings, PhysicsDebugSettings::SETTINGS);
 		}
 	}
 
@@ -95,8 +142,14 @@ impl Physics {
 		// authored transforms.
 		while self.authored.read().is_some() {}
 		#[cfg(feature = "headed")]
-		if let Some(drawing) = &mut self.drawing {
-			drawing.update(&self.world);
+		{
+			self.drain_configuration();
+			if self.debug_settings.any() {
+				let drawing = self.drawing.get_or_insert_with(|| Drawing::new(&self.scope));
+				drawing.update(&self.world, self.debug_settings);
+			} else if let Some(mut drawing) = self.drawing.take() {
+				drawing.clear();
+			}
 		}
 	}
 

@@ -1614,8 +1614,11 @@ impl GraphicsApplication {
 		self.text_scale
 	}
 
-	/// Registers a configuration port under `prefix` before queuing matching startup parameters so none are missed.
-	pub(crate) fn configure(&self, prefix: &str) -> crate::configuration::ConfigurationPort {
+	/// Registers a runtime configuration port under `prefix` and queues any matching startup parameters so none are missed.
+	///
+	/// Pass the returned port to application-owned systems that accept runtime settings, such as
+	/// [`Physics::with_configuration`](crate::simulation::physics::Physics::with_configuration).
+	pub fn configure(&self, prefix: &str) -> crate::configuration::ConfigurationPort {
 		let port = self.configuration.register(prefix);
 		queue_startup_parameters(self.application.parameters(), &self.configuration, prefix);
 		port

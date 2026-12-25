@@ -1,9 +1,94 @@
-//! Debug drawing of what a physics step simulated, for the `physics.debug` parameter.
+//! Debug drawing of what a physics step simulated, for the `physics.debug` runtime settings.
+
+/// Configuration prefix registered by [`crate::simulation::physics::Physics::with_configuration`].
+pub(crate) const PHYSICS_DEBUG_CONFIGURATION: &str = "physics.debug";
+
+/// Runtime toggles selecting which physics simulation elements emit debug wireframes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PhysicsDebugSettings {
+	/// Master toggle (`physics.debug`): enables colliders, contacts, and constraints together.
+	pub(crate) all: bool,
+	/// Draw body collider wireframes (`physics.debug.colliders`).
+	pub(crate) colliders: bool,
+	/// Draw active contact points and normals (`physics.debug.contacts`).
+	pub(crate) contacts: bool,
+	/// Draw constraint anchors and axes (`physics.debug.joints`).
+	pub(crate) joints: bool,
+}
+
+impl PhysicsDebugSettings {
+	/// Declarative runtime settings exposed under [`PHYSICS_DEBUG_CONFIGURATION`].
+	pub(crate) const SETTINGS: &'static [Setting<Self>] = &[
+		Setting {
+			name: "",
+			accepts: Accepts::Bool,
+			apply: |mut s, v| {
+				s.all = v.bool();
+				Ok(s)
+			},
+			value: |s| Read::Bool(s.all),
+		},
+		Setting {
+			name: ".colliders",
+			accepts: Accepts::Bool,
+			apply: |mut s, v| {
+				s.colliders = v.bool();
+				Ok(s)
+			},
+			value: |s| Read::Bool(s.colliders),
+		},
+		Setting {
+			name: ".contacts",
+			accepts: Accepts::Bool,
+			apply: |mut s, v| {
+				s.contacts = v.bool();
+				Ok(s)
+			},
+			value: |s| Read::Bool(s.contacts),
+		},
+		Setting {
+			name: ".joints",
+			accepts: Accepts::Bool,
+			apply: |mut s, v| {
+				s.joints = v.bool();
+				Ok(s)
+			},
+			value: |s| Read::Bool(s.joints),
+		},
+	];
+
+	/// Reads initial flags from the `physics` parameter subtree.
+	pub(crate) fn from_parameters(parameters: &impl Parameters) -> Self {
+		let flag = |name| parameters.get_parameter(name).is_some_and(|p| p.as_bool_simple());
+		Self {
+			all: flag("debug"),
+			colliders: flag("debug.colliders"),
+			contacts: flag("debug.contacts"),
+			joints: flag("debug.joints"),
+		}
+	}
+
+	pub(crate) const fn show_colliders(self) -> bool {
+		self.all || self.colliders
+	}
+
+	pub(crate) const fn show_contacts(self) -> bool {
+		self.all || self.contacts
+	}
+
+	pub(crate) const fn show_joints(self) -> bool {
+		self.all || self.joints
+	}
+
+	pub(crate) const fn any(self) -> bool {
+		self.all || self.colliders || self.contacts || self.joints
+	}
+}
 
 /// The `Drawing` struct shows a world's colliders, contacts, and constraints, so a wrong shape or a misplaced joint can
 /// be seen instead of guessed from how bodies move.
 ///
-/// Call [`Self::update`] after each step.
+/// Call [`Self::update`] after each step, and [`Self::clear`] when debug drawing is turned off.
 pub(crate) struct Drawing {
 	debug: DebugDrawing,
 	/// What is drawn for each body, by its slot and generation, so a body that replaces another is drawn anew.
@@ -36,8 +121,8 @@ impl Drawing {
 		}
 	}
 
-	/// Shows `world` as its last step left it, in place of what the last call showed.
-	pub(crate) fn update(&mut self, world: &World) {
+	/// Shows `world` as its last step left it according to `settings`, removing meshes for disabled categories.
+	pub(crate) fn update(&mut self, world: &World, settings: PhysicsDebugSettings) {
 		let Self {
 			debug,
 			colliders,
@@ -47,44 +132,71 @@ impl Drawing {
 			edges,
 		} = self;
 
-		let bodies = world.bodies();
-		colliders.retain(|slot, collider| {
-			let exists = bodies.contains_handle(*slot);
-			if !exists {
+		if settings.show_colliders() {
+			let bodies = world.bodies();
+			colliders.retain(|slot, collider| {
+				let exists = bodies.contains_handle(*slot);
+				if !exists {
+					debug.show(&mut collider.handles, std::iter::empty());
+				}
+				exists
+			});
+			for (slot, body) in bodies.handled_iter() {
+				// The shape of a body that doesn't rotate collides upright, whatever the body's orientation.
+				let orientation = if body.turns_shape() {
+					body.orientation
+				} else {
+					Orientation::identity()
+				};
+				let place = (body.position, orientation);
+				let drawn = colliders.entry(slot).or_default();
+				if drawn.place.replace(place) == Some(place) {
+					continue;
+				}
+				let color = body_color(body.body_type);
+				for part in body.collision_shape.parts() {
+					draw_shape(part, place, color, edges, meshes);
+				}
+				debug.show(&mut drawn.handles, meshes.drain(..));
+			}
+		} else if !colliders.is_empty() {
+			for (_, mut collider) in colliders.drain() {
 				debug.show(&mut collider.handles, std::iter::empty());
 			}
-			exists
-		});
-		for (slot, body) in bodies.handled_iter() {
-			// The shape of a body that doesn't rotate collides upright, whatever the body's orientation.
-			let orientation = if body.turns_shape() {
-				body.orientation
-			} else {
-				Orientation::identity()
-			};
-			let place = (body.position, orientation);
-			let drawn = colliders.entry(slot).or_default();
-			if drawn.place.replace(place) == Some(place) {
-				continue;
-			}
-			let color = body_color(body.body_type);
-			for part in body.collision_shape.parts() {
-				draw_shape(part, place, color, edges, meshes);
-			}
-			debug.show(&mut drawn.handles, meshes.drain(..));
 		}
 
-		for contact in world.contacts() {
-			let point = contact.a.point;
-			meshes.push(ball(point, CONTACT_RADIUS, CONTACT_COLOR));
-			meshes.push(line(point, point + contact.normal * NORMAL_LENGTH, CONTACT_COLOR));
+		if settings.show_contacts() {
+			for contact in world.contacts() {
+				let point = contact.a.point;
+				meshes.push(ball(point, CONTACT_RADIUS, CONTACT_COLOR));
+				meshes.push(line(point, point + contact.normal * NORMAL_LENGTH, CONTACT_COLOR));
+			}
+			debug.show(contacts, meshes.drain(..));
+		} else if !contacts.is_empty() {
+			debug.show(contacts, std::iter::empty());
 		}
-		debug.show(contacts, meshes.drain(..));
 
-		for (constraint, bodies) in world.joined_bodies() {
-			draw_constraint(constraint, bodies, meshes);
+		if settings.show_joints() {
+			for (constraint, bodies) in world.joined_bodies() {
+				draw_constraint(constraint, bodies, meshes);
+			}
+			debug.show(joints, meshes.drain(..));
+		} else if !joints.is_empty() {
+			debug.show(joints, std::iter::empty());
 		}
-		debug.show(joints, meshes.drain(..));
+	}
+
+	/// Deletes every active physics debug mesh so turning drawing off leaves nothing behind.
+	pub(crate) fn clear(&mut self) {
+		for (_, mut collider) in self.colliders.drain() {
+			self.debug.show(&mut collider.handles, std::iter::empty());
+		}
+		if !self.contacts.is_empty() {
+			self.debug.show(&mut self.contacts, std::iter::empty());
+		}
+		if !self.joints.is_empty() {
+			self.debug.show(&mut self.joints, std::iter::empty());
+		}
 	}
 }
 
@@ -532,12 +644,97 @@ mod tests {
 		drawn.step();
 		assert!(drawn.balls(0.03).is_empty(), "a joint needs both bodies");
 	}
+
+	#[test]
+	fn debug_drawing_toggles_live_via_runtime_configuration_and_clears_disabled_categories() {
+		use crate::configuration::{Configuration, ConfigurationUpdateState, ConfigurationValue};
+
+		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
+		let world = bus.new_scope("world");
+		let configuration = Configuration::new();
+		let port = configuration.register(Physics::DEBUG_CONFIGURATION);
+		let physics = Physics::new(&world, &[][..] as &[Parameter]).with_configuration(port);
+
+		// All four settings are declared immediately with default `false` so the editor palette lists them.
+		let params: Vec<(String, ConfigurationValue)> = configuration
+			.parameters()
+			.into_iter()
+			.map(|p| (p.name, p.value))
+			.collect();
+		assert_eq!(
+			params,
+			vec![
+				("physics.debug".into(), ConfigurationValue::Bool(false)),
+				("physics.debug.colliders".into(), ConfigurationValue::Bool(false)),
+				("physics.debug.contacts".into(), ConfigurationValue::Bool(false)),
+				("physics.debug.joints".into(), ConfigurationValue::Bool(false)),
+			]
+		);
+
+		let mut drawn = DrawnWorld {
+			created: world.factory().listener(),
+			deleted: world.channel().listener(),
+			bus,
+			world,
+			physics,
+			alley: Alley::with_parallelism(1),
+			shown: BTreeMap::new(),
+		};
+
+		let floor = drawn.body(
+			Body::new(BodyTypes::Static, Shapes::cube(Vector::new(10.0, 0.5, 10.0))),
+			Transform::from_position(Point::new(0.0, -0.5, 0.0)),
+		);
+		let ball = drawn.body(
+			Body::new(BodyTypes::Dynamic, Shapes::sphere(0.5)),
+			Transform::from_position(Point::new(0.0, 0.45, 0.0)),
+		);
+		drawn
+			.world
+			.create(Constraint::distance(floor, ball, 1.0).with_anchors(Point::origin(), Point::origin()));
+
+		// Off by default: stepping emits zero debug meshes.
+		drawn.step();
+		assert!(drawn.shown.is_empty());
+
+		// Enable only contacts: contact ball + normal draw, no colliders or joints.
+		let id = configuration.update("physics.debug.contacts", ConfigurationValue::Bool(true));
+		drawn.step();
+		assert!(matches!(
+			configuration.event(id).unwrap().state(),
+			ConfigurationUpdateState::Set {
+				value: ConfigurationValue::Bool(true)
+			}
+		));
+		assert!(!drawn.balls(0.02).is_empty(), "contacts draw when contacts toggle is on");
+		assert!(drawn.balls(0.5).is_empty(), "colliders stay hidden");
+		assert!(drawn.balls(0.03).is_empty(), "joints stay hidden");
+
+		// Master toggle enables colliders and joints as well.
+		configuration.update("physics.debug.contacts", ConfigurationValue::Bool(false));
+		configuration.update("physics.debug", ConfigurationValue::Bool(true));
+		drawn.step();
+		assert_eq!(drawn.balls(0.5).len(), 1, "sphere collider draws");
+		assert_eq!(drawn.balls(0.03).len(), 2, "joint anchors draw");
+
+		// Turning master toggle back off removes every physics debug mesh cleanly.
+		configuration.update("physics.debug", ConfigurationValue::Bool(false));
+		drawn.step();
+		assert!(drawn.shown.is_empty(), "all physics debug meshes clear when disabled");
+
+		// Re-enabling draws static and stationary colliders again even though they didn't move.
+		configuration.update("physics.debug.colliders", ConfigurationValue::Bool(true));
+		drawn.step();
+		assert_eq!(drawn.balls(0.5).len(), 1, "colliders re-appear cleanly on re-enable");
+	}
 }
 
 use math::{Orientation, Point, Vector};
+use resource_management::parameters::Parameters;
 use utils::{RGBA, StableVecHandle, hash::HashMap};
 
 use crate::{
+	configuration::{Accepts, Read, Setting},
 	core::{handle::Handle, messaging::message_bus::MessageScope},
 	rendering::debug::{DebugDepthMode, DebugDrawing, DebugMesh, DebugShape},
 	simulation::physics::{

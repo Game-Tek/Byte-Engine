@@ -13,6 +13,8 @@ pub mod collider;
 pub mod constraint;
 mod contact_patch;
 pub mod convex_hull;
+#[cfg(feature = "headed")]
+mod drawing;
 pub mod dynabit;
 mod epa;
 pub mod gjk;

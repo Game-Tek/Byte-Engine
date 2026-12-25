@@ -4,6 +4,8 @@ use std::ops::{Deref, DerefMut};
 
 use resource_management::parameters::Parameters;
 
+#[cfg(feature = "headed")]
+use crate::simulation::physics::drawing::Drawing;
 use crate::{
 	core::{
 		execution::alley::Alley,
@@ -32,6 +34,9 @@ use crate::{
 ///   uses more lanes than the processor's fastest cores have hardware threads; see
 ///   [`StepLanes::for_machine`](crate::simulation::physics::StepLanes::for_machine). Set it per machine, such as with the
 ///   `BE_PHYSICS__STEP_LANES` environment variable, when measurements there show better counts.
+/// - `debug`: When `true`, draws every collider, contact, and constraint in the world as debug meshes, which the
+///   application shows by registering `GraphicsApplication::setup_debug_mesh_render_pass` first. See
+///   [Debug drawing](/docs/reference/physics#debug-drawing) for what each shape and color means.
 pub struct Physics {
 	world: dynabit::World,
 	transforms: DefaultChannel<TransformationUpdate>,
@@ -40,6 +45,9 @@ pub struct Physics {
 	authored: DefaultListener<TransformationUpdate>,
 	/// Reads which entities an outside driver places, for [`dynabit::World::set_driven`].
 	driven: DefaultListener<crate::core::factory::CreateMessage<crate::simulation::space::Driven>>,
+	/// Shows what each step simulated, when the `debug` parameter asks for it. Only a headed build renders debug meshes.
+	#[cfg(feature = "headed")]
+	drawing: Option<Drawing>,
 }
 
 impl Physics {
@@ -65,6 +73,11 @@ impl Physics {
 			transforms,
 			authored,
 			driven: scope.factory().listener(),
+			#[cfg(feature = "headed")]
+			drawing: parameters
+				.get_parameter("debug")
+				.is_some_and(|parameter| parameter.as_bool_simple())
+				.then(|| Drawing::new(scope)),
 		}
 	}
 
@@ -81,6 +94,10 @@ impl Physics {
 		// Physics results return on the shared transform route; drop them so the next step collects only
 		// authored transforms.
 		while self.authored.read().is_some() {}
+		#[cfg(feature = "headed")]
+		if let Some(drawing) = &mut self.drawing {
+			drawing.update(&self.world);
+		}
 	}
 
 	/// Removes the bodies and constraints of every deletion published since the last call.

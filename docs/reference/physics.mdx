@@ -203,6 +203,25 @@ Contacts are found and solved in the same order whatever the lane count, so
 the resulting poses don't depend on it. The order in which transforms are
 published does.
 
+## Debug drawing
+
+With `physics.debug = true`, each step draws what it simulated in the world as
+[debug meshes](/docs/reference/rendering#passes), over everything else in the scene.
+The application shows them by registering the debug mesh render pass.
+
+| Drawn | Shape | Color |
+| --- | --- | --- |
+| Collider | The body's shape in outline. A cone is its base circle and four lines from the apex. A hull, or each piece of a hull set, is its edges, without the rounding margin and without the lines inside a flat side. | Gray-blue for a static body, cyan for a kinematic one, yellow for a dynamic one, bright green for a sensor |
+| Contact | A 2 cm ball at the point and a 20 cm line along the normal | Red |
+| Distance constraint | A line between the anchors, with a 3 cm ball at each | Magenta |
+| Other constraints | A line from each body's center of mass to its anchor, a 3 cm ball at each anchor, and a 30 cm line along the axis. A ball without limits has no axis line. | Magenta |
+
+| Rule | Behavior |
+| --- | --- |
+| Place | Shapes stand where the last step left the bodies. A mesh is [shown between steps](/docs/reference/rendering#shown-transforms), so its collider can lead it by up to one step. |
+| Contacts | The ones the latest step solved, where the bodies touched before they moved, including those a fast body reaches later in the step. Sleeping bodies have none. |
+| Constraints | Drawn while both bodies exist. Limits aren't drawn. |
+
 ## Units and conventions
 
 | Quantity | Unit |
@@ -231,6 +250,7 @@ Set as described in [Startup parameters](/docs/reference/parameters).
 | Name | Accepts | Default | Effect |
 | --- | --- | --- | --- |
 | `physics.step-lanes` | `bodies:lanes` pairs separated by commas, each lane count at least 1 | 2 lanes from 512 bodies and up to 4 from 4,000, never more than the fastest cores' threads | How many lanes a physics step runs on, by body count. `0:1` keeps every step on the calling thread. See [Physics](/docs/reference/physics). |
+| `physics.debug` | `true` or `false` | `false` | Draws colliders, contacts, and constraints. See [Debug drawing](#debug-drawing). |
 
 ## Rust API
 

@@ -1,0 +1,65 @@
+---
+title: See colliders, contacts, and joints
+description: Draw the shapes, touching points, and joints that physics simulates over your scene to find out why a body moves the way it does.
+icon: Boxes
+---
+
+When a body floats above the floor, gets stuck, or a joint bends the wrong way,
+look at what physics simulates instead of the meshes. Physics can draw every
+collider, contact, and joint over the scene.
+
+## Turn the drawing on
+
+1. Register the debug mesh render pass after tone mapping, before you create
+   the first window:
+
+   ```rust
+   app.setup_debug_mesh_render_pass();
+   ```
+
+2. Create the physics system with its parameters, so `physics.debug` reaches it:
+
+   ```rust
+   let mut physics = Physics::new(app.world(), app.parameters().scope("physics"));
+   ```
+
+3. Run your application with the drawing on:
+
+   ```bash
+   cargo run -- --physics.debug=true
+   ```
+
+Colliders draw in gray-blue for static bodies, cyan for kinematic ones, yellow
+for dynamic ones, and bright green for sensors. Contacts are red, and joints are
+magenta. [Debug drawing](/docs/reference/physics#debug-drawing) lists every
+shape.
+
+## Find the problem
+
+- **A body floats or sinks.** Compare its collider with its mesh. A
+  transform's scale doesn't change the collider, so a scaled mesh needs a shape
+  of its own size.
+- **A body gets stuck.** Look for a red contact line that points against its
+  movement. The line starts where the bodies touch.
+- **A limb pulls away or folds oddly.** The two balls of a joint belong at the
+  same place. When they're apart, check the anchors you gave the constraint. The
+  line through them is the axis the joint turns or counts its limits from.
+- **A contact is missing.** Sleeping bodies have none. Push the body to wake it.
+
+## Hide the drawing while you play
+
+The drawing is part of the `debug-meshes` render pass. To hide it without
+restarting, set this parameter from the [console](/docs/use/console), which hides
+every other debug mesh too:
+
+```
+render.pass.debug-meshes = bypassed
+```
+
+Set it to `enabled` to show the meshes again. Each edge of a hull is drawn on
+its own, so a level with thousands of hulls runs slower while the drawing is on.
+
+## Rust API
+
+- [`Physics`](/docs/api/latest/byte_engine/simulation/physics/Physics)
+- [`GraphicsApplication::setup_debug_mesh_render_pass`](/docs/api/latest/byte_engine/application/graphics/GraphicsApplication#method.setup_debug_mesh_render_pass)

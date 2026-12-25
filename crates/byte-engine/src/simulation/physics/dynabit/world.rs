@@ -226,6 +226,28 @@ impl World {
 		true
 	}
 
+	/// Returns the bodies where the last step left them.
+	#[cfg(feature = "headed")]
+	pub(crate) fn bodies(&self) -> &StableVec<PhysicsBody> {
+		self.bodies.all()
+	}
+
+	/// Returns the contacts that the last step solved.
+	#[cfg(feature = "headed")]
+	pub(crate) fn contacts(&self) -> impl Iterator<Item = &Contact> + '_ {
+		self.contacts.iter()
+	}
+
+	/// Returns every constraint whose bodies both exist, with those bodies.
+	#[cfg(feature = "headed")]
+	pub(crate) fn joined_bodies(&self) -> impl Iterator<Item = (&Constraint, [&PhysicsBody; 2])> + '_ {
+		let body = |handle| self.bodies.all().get(*self.handles_to_bodies.get(&handle)?);
+		self.constraints.iter().filter_map(move |constraint| {
+			let [first, second] = constraint.bodies();
+			Some((constraint, [body(first)?, body(second)?]))
+		})
+	}
+
 	/// Wakes the body in `slot` and the island it sleeps with, between two steps.
 	fn wake(&mut self, slot: usize) {
 		self.sleep.wake(self.bodies.get_mut(), slot, 0, |_, _| ());
@@ -293,6 +315,9 @@ impl World {
 		let bodies = self.bodies.get_mut();
 		// Skip the entire step if no dynamic body is awake.
 		if !bodies.iter().any(|body| body.active_since() == 0) {
+			// Nothing touches in a step that doesn't run, so the last one's contacts don't outlive it.
+			self.contacts.clear_from(0);
+			self.contacts.seal();
 			return;
 		}
 		let (count, slots) = (bodies.len(), bodies.slots_len());

@@ -36,7 +36,8 @@ impl DebugSceneManager {
 	/// Returns the reusable GPU mesh selected by one expanded shape instance.
 	pub(crate) fn mesh(&self, kind: MeshKind) -> DebugMeshBuffers {
 		match kind {
-			MeshKind::Sphere => self.meshes.sphere,
+			MeshKind::Cap => self.meshes.cap,
+			MeshKind::Sides => self.meshes.sides,
 			MeshKind::Box => self.meshes.r#box,
 			MeshKind::Cylinder => self.meshes.cylinder,
 			MeshKind::Ring => self.meshes.ring,
@@ -122,20 +123,32 @@ pub(crate) struct DebugMeshBuffers {
 
 /// The `DebugMeshes` struct owns the canonical GPU meshes reused by every debug shape.
 struct DebugMeshes {
-	sphere: DebugMeshBuffers,
+	cap: DebugMeshBuffers,
+	sides: DebugMeshBuffers,
 	r#box: DebugMeshBuffers,
 	cylinder: DebugMeshBuffers,
 	ring: DebugMeshBuffers,
 }
 
 impl DebugMeshes {
-	/// Uploads the canonical unit sphere, box, +Z cylinder, and XY ring used by shape transforms.
+	/// Uploads the canonical unit cap, capsule sides, box, +Z cylinder, and XY ring used by shape transforms.
 	fn new(context: &mut ghi::implementation::Context) -> Self {
 		Self {
-			sphere: upload_generated_mesh(context, &SphereMeshGenerator::new()),
+			cap: upload_lines(
+				context,
+				&[
+					arc(TAU, |sin, cos| [cos, sin, 0.0]),
+					arc(PI, |sin, cos| [cos, 0.0, sin]),
+					arc(PI, |sin, cos| [0.0, cos, sin]),
+				],
+			),
+			sides: upload_lines(
+				context,
+				&[[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]].map(|[x, y]| vec![[x, y, -1.0], [x, y, 1.0]]),
+			),
 			r#box: upload_generated_mesh(context, &BoxMeshGenerator::new()),
 			cylinder: upload_cylinder(context),
-			ring: upload_ring(context),
+			ring: upload_lines(context, &[arc(TAU, |sin, cos| [cos, sin, 0.0])]),
 		}
 	}
 }
@@ -143,7 +156,10 @@ impl DebugMeshes {
 /// The `MeshKind` enum identifies one canonical mesh owned by the debug scene.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MeshKind {
-	Sphere,
+	/// The outline of the unit half sphere toward +Z: its rim, and two half circles that cross at its top.
+	Cap,
+	/// The four lines along the Z axis that join the outlines of two caps.
+	Sides,
 	Box,
 	Cylinder,
 	Ring,
@@ -209,28 +225,30 @@ fn upload_cylinder(context: &mut ghi::implementation::Context) -> DebugMeshBuffe
 	upload_mesh(context, &positions, &indices)
 }
 
-/// Builds a unit circle in the XY plane as a thin band of triangles, so it draws as one ring whether the pipeline
-/// rasterizes edges or faces.
-fn upload_ring(context: &mut ghi::implementation::Context) -> DebugMeshBuffers {
-	const SEGMENTS: usize = 24;
-	const INNER_RADIUS: f32 = 0.98;
-	let mut positions = Vec::with_capacity(SEGMENTS * 2);
-	for segment in 0..SEGMENTS {
-		let angle = std::f32::consts::TAU * segment as f32 / SEGMENTS as f32;
-		let (sin, cos) = angle.sin_cos();
-		positions.push([cos, sin, 0.0]);
-		positions.push([cos * INNER_RADIUS, sin * INNER_RADIUS, 0.0]);
-	}
+/// Returns points along the unit circle from angle zero to `angle`. `point` places the sine and the cosine of an angle.
+fn arc(angle: f32, point: impl Fn(f32, f32) -> [f32; 3]) -> Vec<[f32; 3]> {
+	const SEGMENTS_PER_TURN: f32 = 48.0;
+	let segments = (SEGMENTS_PER_TURN * angle / TAU) as u16;
+	(0..=segments)
+		.map(|segment| {
+			let (sin, cos) = (angle * f32::from(segment) / f32::from(segments)).sin_cos();
+			point(sin, cos)
+		})
+		.collect()
+}
 
-	let mut indices = Vec::with_capacity(SEGMENTS * 6);
-	for segment in 0..SEGMENTS {
-		let outer = (segment * 2) as u16;
-		let inner = outer + 1;
-		let next_outer = (((segment + 1) % SEGMENTS) * 2) as u16;
-		let next_inner = next_outer + 1;
-		indices.extend_from_slice(&[outer, next_outer, inner, inner, next_outer, next_inner]);
+/// Uploads lines through the points of each of `lines`. The debug pipelines rasterize the edges of triangles, so each
+/// line is a band toward the origin, too thin to tell from a line.
+fn upload_lines(context: &mut ghi::implementation::Context, lines: &[Vec<[f32; 3]>]) -> DebugMeshBuffers {
+	const INNER_SCALE: f32 = 0.998;
+	let (mut positions, mut indices) = (Vec::new(), Vec::new());
+	for line in lines {
+		let first = positions.len() as u16;
+		positions.extend(line.iter().flat_map(|&point| [point, point.map(|axis| axis * INNER_SCALE)]));
+		for segment in 1..line.len() as u16 {
+			indices.extend([0, 2, 1, 1, 2, 3].map(|corner| first + (segment - 1) * 2 + corner));
+		}
 	}
-
 	upload_mesh(context, &positions, &indices)
 }
 
@@ -428,6 +446,8 @@ mod tests {
 	}
 }
 
+use std::f32::consts::{PI, TAU};
+
 use ghi::context::ContextCreate as _;
 use utils::hash::HashMap;
 
@@ -440,6 +460,6 @@ use crate::{
 	},
 	rendering::{
 		debug::{DebugMesh, DebugShape},
-		mesh::generator::{BoxMeshGenerator, SphereMeshGenerator},
+		mesh::generator::BoxMeshGenerator,
 	},
 };

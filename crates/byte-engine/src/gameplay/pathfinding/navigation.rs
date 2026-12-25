@@ -171,8 +171,7 @@ pub struct Navigation {
 /// Only a headed build renders debug meshes, so only it draws.
 #[cfg(feature = "headed")]
 struct Drawing {
-	meshes: Factory<DebugMesh>,
-	deletions: DefaultChannel<DeleteMessage>,
+	debug: DebugDrawing,
 	boundary: Vec<Handle>,
 	radii: BTreeMap<u32, Vec<Handle>>,
 	paths: BTreeMap<u32, Vec<Handle>>,
@@ -180,22 +179,6 @@ struct Drawing {
 
 #[cfg(feature = "headed")]
 impl Drawing {
-	/// Shows `meshes` under `handles`, reusing them, creating the handles it lacks, and deleting the ones it no
-	/// longer needs.
-	fn show(&mut self, handles: &mut Vec<Handle>, meshes: impl Iterator<Item = DebugMesh>) {
-		let mut count = 0;
-		for (index, mesh) in meshes.enumerate() {
-			match handles.get(index) {
-				Some(&handle) => self.meshes.derive(handle, mesh),
-				None => handles.push(self.meshes.create(mesh)),
-			}
-			count = index + 1;
-		}
-		for handle in handles.drain(count..) {
-			self.deletions.send(DeleteMessage::new(handle));
-		}
-	}
-
 	/// Shows `meshes` under the handles kept for `id` in `kept`, the agent's radius or its path.
 	fn show_for(
 		&mut self,
@@ -204,7 +187,7 @@ impl Drawing {
 		meshes: impl Iterator<Item = DebugMesh>,
 	) {
 		let mut handles = kept(self).remove(&id).unwrap_or_default();
-		self.show(&mut handles, meshes);
+		self.debug.show(&mut handles, meshes);
 		if !handles.is_empty() {
 			kept(self).insert(id, handles);
 		}
@@ -248,8 +231,7 @@ impl Navigation {
 			polygon_path: Vec::new(),
 			#[cfg(feature = "headed")]
 			drawing: debug.then(|| Drawing {
-				meshes: world.factory(),
-				deletions: world.channel(),
+				debug: DebugDrawing::new(world),
 				boundary: Vec::new(),
 				radii: BTreeMap::new(),
 				paths: BTreeMap::new(),
@@ -352,10 +334,8 @@ impl Navigation {
 			self.mesh = self.build()?;
 			#[cfg(feature = "headed")]
 			if let Some(drawing) = &mut self.drawing {
-				let mut lines = std::mem::take(&mut drawing.boundary);
 				let edges = self.mesh.boundary().map(|(from, to)| line(from, to, BOUNDARY_COLOR));
-				drawing.show(&mut lines, edges);
-				drawing.boundary = lines;
+				drawing.debug.show(&mut drawing.boundary, edges);
 			}
 		}
 		Ok(())
@@ -1069,13 +1049,7 @@ use math::{Point, Vector};
 use resource_management::parameters::Parameters;
 #[cfg(feature = "headed")]
 use {
-	crate::{
-		core::{
-			factory::Factory,
-			messaging::channel::{Channel as _, DefaultChannel},
-		},
-		rendering::debug::{DebugMesh, DebugShape},
-	},
+	crate::rendering::debug::{DebugDrawing, DebugMesh, DebugShape},
 	math::UnitVector,
 	utils::RGBA,
 };

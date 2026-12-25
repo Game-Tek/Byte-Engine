@@ -162,6 +162,12 @@ impl Contacts {
 		&self.parts[part].contacts[index - self.starts[part]]
 	}
 
+	/// Returns every contact in order.
+	#[cfg(feature = "headed")]
+	pub(crate) fn iter(&self) -> impl Iterator<Item = &Contact> + '_ {
+		self.parts.iter().flat_map(|part| &part.contacts)
+	}
+
 	/// Returns, for each contact in order, the slots of its two bodies, with [`PairBatches::FIXED`] added to the
 	/// slot of a body that contacts never change. The contacts come as the runs the parts hold, one after the other.
 	pub(crate) fn bodies(&self) -> impl Iterator<Item = &[[u32; 2]]> {

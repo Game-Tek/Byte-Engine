@@ -12,6 +12,41 @@ mod scene_manager;
 pub use render_pass::DebugMeshRenderPass;
 pub use scene_manager::DebugSceneManager;
 
+/// The `DebugDrawing` struct lets a system redraw a changing set of debug meshes every update without piling them up.
+///
+/// The system keeps one list of handles for each thing it draws, and passes it to [`Self::show`] whenever that thing
+/// changes.
+pub(crate) struct DebugDrawing {
+	meshes: Factory<DebugMesh>,
+	deletions: DefaultChannel<DeleteMessage>,
+}
+
+impl DebugDrawing {
+	/// Creates a drawing whose meshes appear in `world`.
+	pub(crate) fn new(world: &MessageScope) -> Self {
+		Self {
+			meshes: world.factory(),
+			deletions: world.channel(),
+		}
+	}
+
+	/// Shows `meshes` under `handles`, reusing them, creating the handles it lacks, and deleting the ones it no
+	/// longer needs. Meshes without a size, such as a line between two equal points, are left out.
+	pub(crate) fn show(&self, handles: &mut Vec<Handle>, meshes: impl Iterator<Item = DebugMesh>) {
+		let mut count = 0;
+		for mesh in meshes.filter(|mesh| scene_manager::valid_debug_mesh(*mesh)) {
+			match handles.get(count) {
+				Some(&handle) => self.meshes.derive(handle, mesh),
+				None => handles.push(self.meshes.create(mesh)),
+			}
+			count += 1;
+		}
+		for handle in handles.drain(count..) {
+			self.deletions.send(DeleteMessage::new(handle));
+		}
+	}
+}
+
 /// The `DebugShape` enum describes world-space geometry expanded by the debug scene manager.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DebugShape {
@@ -87,3 +122,13 @@ impl DebugMesh {
 
 use math::{Orientation, Point, UnitVector, Vector};
 use utils::RGBA;
+
+use crate::core::{
+	factory::Factory,
+	handle::Handle,
+	messaging::{
+		channel::{Channel as _, DefaultChannel},
+		message::DeleteMessage,
+		message_bus::MessageScope,
+	},
+};

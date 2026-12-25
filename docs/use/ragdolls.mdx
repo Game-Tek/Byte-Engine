@@ -260,6 +260,9 @@ To let go of the ragdoll and return to the animation, delete the bodies.
 
 ## Tune the fall
 
+To check where the limbs' shapes and joints are,
+[draw them over the character](/docs/use/physics-debug-drawing).
+
 - **Push the limb that was hit.** Add the push divided by the limb's mass to
   that body's velocity in `create_limb`. Cap the speed it adds, or a light
   forearm flies off.

@@ -10,6 +10,7 @@ pub mod availability_graph;
 pub mod bit_array;
 pub mod byte_size;
 pub mod copy_fn;
+pub mod file;
 pub mod glob;
 pub mod hex;
 pub mod range_allocator;

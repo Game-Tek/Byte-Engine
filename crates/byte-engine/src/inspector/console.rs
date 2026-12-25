@@ -1330,16 +1330,16 @@ mod tests {
 	fn parameters() -> Vec<Parameter> {
 		[
 			("render.gi.enabled", Accepts::Bool, ConfigurationValue::Bool(true)),
-			("render.gi.technique", Accepts::Choice(&["ssgi", "surfels"]), "ssgi".into()),
+			("render.gi.technique", Accepts::Choice { words: &["ssgi", "surfels"] }, "ssgi".into()),
 			(
 				"render.lod.bias",
 				Accepts::Number { min: 0.0 },
 				ConfigurationValue::Float(1.0),
 			),
-			("render.lod.force", Accepts::WholeOr("off"), "off".into()),
+			("render.lod.force", Accepts::WholeOr { word: "off" }, "off".into()),
 			(
 				"render.pass.atmosphere sky",
-				Accepts::Choice(&["enabled", "bypassed"]),
+				Accepts::Choice { words: &["enabled", "bypassed"] },
 				"enabled".into(),
 			),
 		]

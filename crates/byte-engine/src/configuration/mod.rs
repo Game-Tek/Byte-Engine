@@ -119,6 +119,7 @@ impl From<String> for ConfigurationValue {
 }
 
 /// Value schema for a runtime setting, shared by validation, error messages, and completion (via [`ConfigurationPort::declare`] / [`Parameter::accepts`]).
+/// Every variant with data names its fields, because the inspector serves them beside the variant's `type`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Accepts {
@@ -139,9 +140,15 @@ pub enum Accepts {
 		step: u32,
 	},
 	/// One of these words, matched in any letter case.
-	Choice(&'static [&'static str]),
+	Choice {
+		/// The words accepted.
+		words: &'static [&'static str],
+	},
 	/// Any whole number, or this word.
-	WholeOr(&'static str),
+	WholeOr {
+		/// The word accepted besides whole numbers, in any letter case.
+		word: &'static str,
+	},
 	/// A number as [`Self::Number`] takes it, or this word.
 	NumberOr {
 		/// The smallest number accepted.
@@ -208,8 +215,8 @@ impl Accepts {
 	pub fn words(&self) -> &[&'static str] {
 		match self {
 			Self::Bool => &["true", "false"],
-			Self::Choice(words) => words,
-			Self::WholeOr(word) | Self::NumberOr { word, .. } => std::slice::from_ref(word),
+			Self::Choice { words } => words,
+			Self::WholeOr { word } | Self::NumberOr { word, .. } => std::slice::from_ref(word),
 			Self::Number { .. } | Self::Whole { .. } => &[],
 		}
 	}
@@ -231,15 +238,15 @@ impl Accepts {
 				.to_u32()
 				.filter(|number| (min..=max).contains(number) && (number - min) % step.max(1) == 0)
 				.map(Read::Whole),
-			Self::Choice(words) => {
+			Self::Choice { words } => {
 				let text = value.as_text()?;
 				words
 					.iter()
 					.position(|word| text.eq_ignore_ascii_case(word))
 					.map(Read::Choice)
 			}
-			Self::WholeOr(word) if value.as_text().is_some_and(|text| text.eq_ignore_ascii_case(word)) => Some(Read::Word),
-			Self::WholeOr(_) => value.to_u32().map(Read::Whole),
+			Self::WholeOr { word } if value.as_text().is_some_and(|text| text.eq_ignore_ascii_case(word)) => Some(Read::Word),
+			Self::WholeOr { .. } => value.to_u32().map(Read::Whole),
 			Self::NumberOr { word, .. } if value.as_text().is_some_and(|text| text.eq_ignore_ascii_case(word)) => {
 				Some(Read::Word)
 			}
@@ -253,8 +260,8 @@ impl Accepts {
 			(Read::Bool(value), _) => ConfigurationValue::Bool(value),
 			(Read::Number(value), _) => ConfigurationValue::Float(value),
 			(Read::Whole(value), _) => ConfigurationValue::Integer(i64::from(value)),
-			(Read::Choice(index), Self::Choice(words)) => ConfigurationValue::from(words[index]),
-			(Read::Word, Self::WholeOr(word) | Self::NumberOr { word, .. }) => ConfigurationValue::from(word),
+			(Read::Choice(index), Self::Choice { words }) => ConfigurationValue::from(words[index]),
+			(Read::Word, Self::WholeOr { word } | Self::NumberOr { word, .. }) => ConfigurationValue::from(word),
 			(Read::Choice(_) | Read::Word, _) => panic!("{MISMATCH}"),
 		}
 	}
@@ -272,8 +279,8 @@ impl Accepts {
 			Self::Whole { min, max, step: 1 } => format!("a whole number from {min} through {max}"),
 			Self::Whole { min, max, step: 2 } if min % 2 == 0 => format!("an even whole number from {min} through {max}"),
 			Self::Whole { min, max, step } => format!("a whole number from {min} through {max}, in steps of {step}"),
-			Self::Choice(words) => list_words(words, "or"),
-			Self::WholeOr(word) => format!("a whole number or `{word}`"),
+			Self::Choice { words } => list_words(words, "or"),
+			Self::WholeOr { word } => format!("a whole number or `{word}`"),
 			Self::NumberOr { min, word } => format!("a number of {min} or more, or `{word}`"),
 		}
 	}
@@ -938,11 +945,11 @@ mod tests {
 		let lod = configuration.register("render.lod.");
 		let enabled = || ConfigurationValue::from("enabled");
 		lod.declare([
-			("force", Accepts::WholeOr("off"), ConfigurationValue::from("off")),
+			("force", Accepts::WholeOr { word: "off" }, ConfigurationValue::from("off")),
 			("bias", Accepts::Number { min: 0.0 }, ConfigurationValue::Float(1.0)),
 		]);
-		pass.declare([("ui", Accepts::Choice(&["enabled", "bypassed"]), enabled())]);
-		pass.declare([("bloom", Accepts::Choice(&["enabled", "bypassed"]), enabled())]);
+		pass.declare([("ui", Accepts::Choice { words: &["enabled", "bypassed"] }, enabled())]);
+		pass.declare([("bloom", Accepts::Choice { words: &["enabled", "bypassed"] }, enabled())]);
 
 		let names: Vec<String> = configuration
 			.parameters()
@@ -990,11 +997,11 @@ mod tests {
 		assert_eq!(whole.read(&ConfigurationValue::Integer(5)), None);
 		assert_eq!(whole.read(&ConfigurationValue::Integer(34)), None);
 
-		let choice = Accepts::Choice(&["ssgi", "surfels"]);
+		let choice = Accepts::Choice { words: &["ssgi", "surfels"] };
 		let read = choice.read(&ConfigurationValue::from("SURFELS")).unwrap();
 		assert_eq!(choice.value(read), ConfigurationValue::from("surfels"));
 
-		let level = Accepts::WholeOr("off");
+		let level = Accepts::WholeOr { word: "off" };
 		assert_eq!(level.read(&ConfigurationValue::from("off")), Some(Read::Word));
 		assert_eq!(level.read(&ConfigurationValue::Integer(3)), Some(Read::Whole(3)));
 		assert_eq!(Accepts::Number { min: 1.0 }.read(&ConfigurationValue::Float(0.5)), None);

@@ -41,7 +41,7 @@ const MAX_TEXT_SCALE: f32 = 16.0;
 pub(crate) const SETTINGS: &[Setting<Choices>] = &[
 	Setting {
 		name: "motion",
-		accepts: Accepts::Choice(&["system", "full", "reduced"]),
+		accepts: Accepts::Choice { words: &["system", "full", "reduced"] },
 		value: |choices| {
 			Read::Choice(match choices.motion {
 				None => 0,

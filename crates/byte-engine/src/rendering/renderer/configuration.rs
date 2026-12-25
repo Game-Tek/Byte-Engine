@@ -27,7 +27,7 @@ pub(super) fn declare_render_passes(
 	configuration.declare(registrations.map(|(name, state)| {
 		(
 			name,
-			Accepts::Choice(&["enabled", "bypassed"]),
+			Accepts::Choice { words: &["enabled", "bypassed"] },
 			state.as_parameter_value().into(),
 		)
 	}));

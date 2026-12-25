@@ -462,7 +462,8 @@ impl StorageBackend for FileStorageBackend {
 			let written = path.clone();
 			match crate::r#async::offload(move || {
 				ensure_write_stays_within_root(&root, &written)?;
-				write_atomically(&written, &contents)
+				// The asset watcher's bake may read the source at any time, so it must never see part of one.
+				utils::file::write_atomically(&written, &contents)
 			})
 			.await
 			{
@@ -563,23 +564,6 @@ fn ensure_write_stays_within_root(root: &Path, target: &Path) -> std::io::Result
 		));
 	}
 	Ok(())
-}
-
-/// Replaces the file at `path` with `contents`, creating its directories when missing.
-///
-/// The contents go to a sibling file first, which then takes the file's place, so a reader, such as the asset
-/// watcher's bake, never sees a partly written file.
-fn write_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-	if let Some(parent) = path.parent() {
-		std::fs::create_dir_all(parent)?;
-	}
-	let mut staging = path.as_os_str().to_owned();
-	staging.push(".writing");
-	let staging = PathBuf::from(staging);
-	std::fs::write(&staging, contents)?;
-	std::fs::rename(&staging, path).inspect_err(|_| {
-		let _ = std::fs::remove_file(&staging);
-	})
 }
 
 /// Adds to `roots` the target of every directory link at or below `directory`, and of the links below those targets.

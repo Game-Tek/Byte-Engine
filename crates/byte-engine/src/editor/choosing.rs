@@ -115,6 +115,7 @@ impl EditorState {
 	/// Toasts each setting the palette changed that its system refused, with the system's reason, and forgets those
 	/// it answered.
 	pub(super) fn report_settings(&mut self) {
+		let mut changed = false;
 		self.settings.retain(|(id, name)| {
 			match self.inspector.configuration_event(*id).map(|event| event.state().clone()) {
 				Some(ConfigurationUpdateState::Pending) => true,
@@ -124,9 +125,17 @@ impl EditorState {
 					log::warn!("{lead}{cause}");
 					false
 				}
-				Some(ConfigurationUpdateState::Set { .. }) | None => false,
+				Some(ConfigurationUpdateState::Set { value }) => {
+					self.persistent.configuration.insert(name.clone(), value);
+					changed = true;
+					false
+				}
+				None => false,
 			}
 		});
+		if changed {
+			self.save_persistent();
+		}
 	}
 
 	/// Acts on the palette's `entry`: adds a node of its kind to the open graph, opens a material graph on the canvas

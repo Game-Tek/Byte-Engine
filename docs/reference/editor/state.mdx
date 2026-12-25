@@ -1,0 +1,49 @@
+---
+title: Persistent state
+description: Look up where the editor keeps the settings and state it remembers between runs, what the file holds, and which values win at startup.
+icon: Save
+---
+
+The editor remembers what you set in it from one run to the next, in one JSON
+file per application. To use the editor, follow
+[Edit a level in the running game](/docs/use/editor).
+
+## Location
+
+The file is `.byte-editor/state.json` in the application directory: the Cargo
+package directory in a debug build, otherwise the directory of the executable.
+The editor creates it the first time it has something to remember.
+
+## Members
+
+The file is a JSON object. Every member is optional, and unknown members are
+ignored.
+
+| Member | Value | Without it |
+| --- | --- | --- |
+| `configuration` | An object that maps the full name of a [runtime setting](/docs/reference/parameters#runtime-settings), such as `render.lod.bias`, to a Boolean, a number, or a string. Names are flat: nested objects aren't accepted. | No setting is changed at startup. |
+| `camera` | The view of the editor's camera, as an object with `position`, `scale`, and `orientation`, in the form a [level](/docs/reference/assets/levels) gives a transform. | The editor opens on the game's camera. |
+
+## What is saved
+
+| Event | Effect on the file |
+| --- | --- |
+| A system accepts a setting picked or typed in the palette | `configuration` holds the value the system reports, under the setting's name. |
+| A system refuses the setting | None. |
+| The console, the inspector, or a [startup source](/docs/reference/parameters#sources) sets a setting | None. |
+| The editor closes, or the application closes while the editor is open | `camera` holds the editor camera's view. If the editor's camera never took over from the game's, `camera` keeps its value. |
+
+## What is restored
+
+| Member | When | Effect |
+| --- | --- | --- |
+| `configuration` | The application starts | Each entry is a [startup parameter](/docs/reference/parameters#sources) that replaces the value `config.json` gives, and that environment variables and process arguments replace. An `unattended` run ignores the entries. A name no system reads has no effect and stays in the file. |
+| `camera` | The editor opens | The editor's camera takes over from the game's at this view, once the scene has a camera. |
+
+An entry stays in `configuration` until it's removed from the file.
+
+## Invalid files
+
+A file that can't be read, isn't valid JSON, or holds a member of the wrong form
+counts as empty as a whole. The editor logs one warning, and replaces the file
+the next time it saves.

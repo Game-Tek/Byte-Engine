@@ -17,6 +17,7 @@ mod gym;
 mod host;
 mod interaction;
 mod kit;
+pub(crate) mod persistence;
 mod preparing;
 mod saving;
 mod scene;
@@ -24,6 +25,7 @@ mod shell;
 mod thumbnails;
 pub mod views;
 
+use std::path::PathBuf;
 use std::sync::{
 	Arc,
 	mpsc::{Sender, TryRecvError},
@@ -45,6 +47,7 @@ use crate::core::EntityHandle;
 use crate::core::handle::Handle;
 use crate::editor::host::{HostEvent, OpenedPreview, OverlayClient, OverlayCommand, OverlayHost, PreviewSubject};
 use crate::editor::interaction::history::{Action, Operation};
+use crate::editor::persistence::PersistentState;
 use crate::editor::views::layers::Layer;
 use crate::editor::views::preview::Framing;
 use crate::gameplay::level::level_entity_handle_from_root;
@@ -122,7 +125,7 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static 
 	let thread = std::thread::Builder::new()
 		.name("Byte Editor".to_owned())
 		.spawn(move || {
-			let mut runtime = EditorRuntime::new(viewport, inspector, client, waker);
+			let mut runtime = EditorRuntime::new(viewport, inspector, client, waker, PersistentState::path());
 			runtime.run();
 		})
 		.expect(
@@ -322,6 +325,9 @@ pub(crate) struct EditorState {
 	preparing: preparing::Preparing,
 	/// Pending configuration updates tracked until their systems answer.
 	settings: Vec<(ConfigurationEventId, String)>,
+	/// What the editor remembers between runs, saved to `persistent_path` as it changes.
+	persistent: PersistentState,
+	persistent_path: PathBuf,
 	/// Editor fly camera state while taking over the main window's view.
 	flight: Option<(interaction::fly::Fly, Handle)>,
 	/// How fast the editor's camera flies, as a factor of its starting speed.
@@ -360,7 +366,12 @@ impl EditorRuntime {
 		inspector: EntityHandle<DefaultInspector>,
 		host: OverlayClient,
 		waker: crate::core::execution::waker::LoopWaker,
+		persistent_path: PathBuf,
 	) -> Self {
+		let persistent = PersistentState::read(&persistent_path).unwrap_or_else(|error| {
+			log::warn!("{error}");
+			PersistentState::default()
+		});
 		let default_icons = views::icons::defaults();
 		let mut engine = Engine::with_context(Shell::new(viewport, default_icons.clone()));
 		engine.set_waker(waker.clone().into());
@@ -406,6 +417,8 @@ impl EditorRuntime {
 				thumbnail_arrived: Vec::new(),
 				preparing: preparing::Preparing::default(),
 				settings: Vec::new(),
+				persistent,
+				persistent_path,
 				flight: None,
 				speed: 1.0,
 				fov: None,
@@ -440,6 +453,9 @@ impl EditorRuntime {
 			let deadline = self.next_wakeup();
 			self.state.host.wait(seen, deadline);
 		}
+		// The application may close while the editor is open, or right after a setting changed.
+		self.state.report_settings();
+		self.state.remember_view();
 	}
 
 	/// Computes the next wakeup deadline so idle editors sleep with ~0% CPU while active animations/flights stay smooth.
@@ -1359,7 +1375,10 @@ impl EditorState {
 			return;
 		}
 		let steered = thrust != [0.0; 3] || turned != [0.0; 2];
-		if steered {
+		// An open editor goes back to the view it was left at. The scene may have no camera to take over from yet, so
+		// this asks until it does.
+		let returning = self.host.is_open() && self.persistent.camera.is_some();
+		if steered || returning {
 			self.take_over(engine);
 		}
 		let Some((fly, _)) = &mut self.flight else {
@@ -1402,7 +1421,8 @@ impl EditorState {
 		Some(settings)
 	}
 
-	/// Switches the main window to the engine-managed debug camera at the game camera's pose.
+	/// Switches the main window to the engine-managed debug camera, at the view the editor was left at, or else at the
+	/// game camera's pose so the view doesn't jump.
 	fn take_over(&mut self, engine: &mut Engine<Shell>) {
 		if self.flight.is_some() {
 			return;
@@ -1417,7 +1437,7 @@ impl EditorState {
 		if let Some(fov) = self.fov {
 			settings.set_fov(fov);
 		}
-		let fly = interaction::fly::Fly::from_transform(&view);
+		let fly = interaction::fly::Fly::from_transform(self.persistent.camera.as_ref().unwrap_or(&view));
 		self.inspector.set_debug_camera(DebugCameraCommand::Set {
 			camera: Some(settings),
 			transform: fly.transform(),
@@ -1448,8 +1468,24 @@ impl EditorState {
 		});
 	}
 
+	/// Saves where the editor's camera is, for the next time the editor opens. Without a flight, the last view stays.
+	fn remember_view(&mut self) {
+		if let Some((fly, _)) = &self.flight {
+			self.persistent.camera = Some(fly.transform());
+			self.save_persistent();
+		}
+	}
+
+	/// Writes what the editor remembers to its file.
+	fn save_persistent(&self) {
+		if let Err(error) = self.persistent.write(&self.persistent_path) {
+			log::warn!("{error}");
+		}
+	}
+
 	/// Releases the debug camera so the main window returns to the game's camera.
 	fn land(&mut self, engine: &mut Engine<Shell>) {
+		self.remember_view();
 		if self.flight.take().is_some() {
 			self.inspector.set_debug_camera(DebugCameraCommand::Release);
 		}
@@ -2793,6 +2829,7 @@ mod tests {
 			inspector.clone(),
 			client,
 			crate::core::execution::waker::LoopWaker::default(),
+			persistence::test_path(),
 		);
 
 		// Simulate F5 toggle from input layer.
@@ -2874,6 +2911,7 @@ mod tests {
 			inspector.clone(),
 			client,
 			crate::core::execution::waker::LoopWaker::default(),
+			persistence::test_path(),
 		);
 		// Skip the initial home screen so we land directly on Layer::Scene.
 		runtime.state.greeted = true;
@@ -2989,6 +3027,7 @@ mod tests {
 			inspector.clone(),
 			client,
 			crate::core::execution::waker::LoopWaker::default(),
+			persistence::test_path(),
 		);
 		runtime.state.greeted = true;
 
@@ -3077,6 +3116,7 @@ mod tests {
 			inspector.clone(),
 			client,
 			crate::core::execution::waker::LoopWaker::default(),
+			persistence::test_path(),
 		);
 		runtime.state.greeted = true;
 
@@ -3127,5 +3167,124 @@ mod tests {
 		runtime.step();
 		assert!(!inspector.time().paused);
 		assert!(!runtime.ui.engine.ctx().paused);
+	}
+
+	/// Starts an editor over `inspector` that keeps its state at `path`, skipping the main screen, and returns it with
+	/// what opens and closes it.
+	fn editor_at(
+		inspector: &EntityHandle<DefaultInspector>,
+		path: &std::path::Path,
+	) -> (EditorRuntime, Sender<HostEvent>, impl Fn(&mut EditorRuntime) + use<>) {
+		let (client, events, actions, commands) = OverlayClient::mock(inspector.event_signal());
+		let toggle = client.actions.toggle;
+		let mut runtime = EditorRuntime::new(
+			Size::new(1280, 720),
+			inspector.clone(),
+			client,
+			crate::core::execution::waker::LoopWaker::default(),
+			path.to_owned(),
+		);
+		runtime.state.greeted = true;
+		let press = move |runtime: &mut EditorRuntime| {
+			actions
+				.send(ResolvedAction {
+					action: toggle,
+					handle: None,
+					value: Value::Bool(true),
+					phase: ActionPhase::Started,
+					window: None,
+				})
+				.expect("toggle");
+			runtime.step();
+			commands.try_iter().for_each(drop);
+		};
+		(runtime, events, press)
+	}
+
+	#[test]
+	fn the_editor_opens_where_its_camera_was_left_in_this_run_and_the_next() {
+		let bus = MessageBus::default();
+		bus.observe().expect("observe bus");
+		let world = bus.new_scope("editor-view-test");
+		let inspector = EntityHandle::from(DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		));
+		world.create(Name::new("main camera")).with(Transform::identity()).with(Camera::new());
+		let shown = || match inspector.viewport_service().take_debug_camera() {
+			Some(DebugCameraCommand::Set { transform, .. }) => Some(transform.get_position()),
+			_ => None,
+		};
+		let path = persistence::test_path();
+
+		let (mut runtime, events, toggle) = editor_at(&inspector, &path);
+		toggle(&mut runtime);
+		assert_eq!(shown(), None, "with nothing saved, it opens on the game's camera");
+		let left = Point::new(4.0, 5.0, 6.0);
+		let there = Transform::from_position(left);
+		runtime.state.move_camera(&mut runtime.ui.engine, |fly| {
+			*fly = interaction::fly::Fly::from_transform(&there);
+			fly.transform()
+		});
+		toggle(&mut runtime);
+		assert_eq!(shown(), None, "closing goes back to the game's camera");
+		toggle(&mut runtime);
+		assert_eq!(shown(), Some(left));
+
+		// The application closes with the editor open and its camera somewhere else.
+		let left = Point::new(-1.0, 2.0, 0.5);
+		let there = Transform::from_position(left);
+		runtime.state.move_camera(&mut runtime.ui.engine, |fly| {
+			*fly = interaction::fly::Fly::from_transform(&there);
+			fly.transform()
+		});
+		events.send(HostEvent::Close).expect("close");
+		runtime.run();
+		shown();
+
+		let (mut runtime, _events, toggle) = editor_at(&inspector, &path);
+		toggle(&mut runtime);
+		assert_eq!(shown(), Some(left));
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+	}
+
+	#[test]
+	fn the_editor_saves_the_settings_systems_accept_and_no_others() {
+		let bus = MessageBus::default();
+		bus.observe().expect("observe bus");
+		let configuration = Configuration::new();
+		let port = configuration.register("render.lod.");
+		let inspector = EntityHandle::from(DefaultInspector::new(
+			crate::core::standalone::channel(),
+			configuration,
+			bus.new_scope("editor-settings-test"),
+			Arc::new(Metrics::new()),
+		));
+		let path = persistence::test_path();
+		let (mut runtime, _events, _toggle) = editor_at(&inspector, &path);
+
+		// As the palette sends them.
+		for name in ["render.lod.bias", "render.lod.force"] {
+			let event = inspector.update_configuration(name, ConfigurationValue::Integer(9));
+			runtime.state.settings.push((event.id(), name.to_owned()));
+		}
+		// Set by something else, such as the console.
+		inspector.update_configuration("render.lod.other", ConfigurationValue::Integer(9));
+		runtime.step();
+		assert_eq!(PersistentState::read(&path), Ok(PersistentState::default()), "no system answered yet");
+
+		// The system takes the first at a value of its own.
+		port.set(port.read().unwrap().id(), ConfigurationValue::Float(1.5));
+		port.not_set(port.read().unwrap().id(), "It was refused.");
+		port.set(port.read().unwrap().id(), ConfigurationValue::Integer(9));
+		runtime.step();
+		let saved = PersistentState::read(&path).unwrap().configuration;
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+		assert_eq!(
+			saved.into_iter().collect::<Vec<_>>(),
+			[("render.lod.bias".to_owned(), ConfigurationValue::Float(1.5))]
+		);
 	}
 }

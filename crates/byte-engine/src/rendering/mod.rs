@@ -199,7 +199,7 @@ impl<S> crate::configuration::Setting<S> {
 		value: fn(S) -> crate::configuration::Read,
 		apply: fn(S, crate::configuration::Read) -> Result<S, String>,
 	) -> Self {
-		Self::new(name, crate::configuration::Accepts::Choice(words), value, apply)
+		Self::new(name, crate::configuration::Accepts::Choice { words }, value, apply)
 	}
 }
 

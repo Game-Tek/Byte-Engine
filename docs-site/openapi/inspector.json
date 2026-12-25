@@ -802,9 +802,7 @@
 							"application/json": {
 								"schema": {
 									"type": "array",
-									"items": {
-										"type": "object"
-									}
+									"items": { "$ref": "#/components/schemas/ConfigurationParameter" }
 								}
 							}
 						}
@@ -2485,6 +2483,153 @@
 						"$ref": "#/components/schemas/ConfigurationState"
 					}
 				}
+			},
+			"ConfigurationParameter": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": [
+					"name",
+					"accepts",
+					"value"
+				],
+				"properties": {
+					"name": {
+						"type": "string",
+						"description": "The full parameter name, such as `render.lod.force`."
+					},
+					"accepts": {
+						"$ref": "#/components/schemas/ConfigurationAccepts"
+					},
+					"value": {
+						"$ref": "#/components/schemas/ConfigurationValue"
+					}
+				}
+			},
+			"ConfigurationAccepts": {
+				"description": "The values a parameter takes, told apart by `type`.",
+				"oneOf": [
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"description": "`true` or `false`.",
+						"required": [
+							"type"
+						],
+						"properties": {
+							"type": {
+								"const": "bool"
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"description": "A finite number.",
+						"required": [
+							"type",
+							"min"
+						],
+						"properties": {
+							"type": {
+								"const": "number"
+							},
+							"min": {
+								"type": "number",
+								"description": "The smallest value accepted."
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"description": "A whole number a multiple of `step` away from `min`.",
+						"required": [
+							"type",
+							"min",
+							"max",
+							"step"
+						],
+						"properties": {
+							"type": {
+								"const": "whole"
+							},
+							"min": {
+								"type": "integer",
+								"description": "The smallest value accepted."
+							},
+							"max": {
+								"type": "integer",
+								"description": "The largest value accepted."
+							},
+							"step": {
+								"type": "integer",
+								"description": "The distance between accepted values."
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"description": "One of a few words.",
+						"required": [
+							"type",
+							"words"
+						],
+						"properties": {
+							"type": {
+								"const": "choice"
+							},
+							"words": {
+								"type": "array",
+								"items": {
+									"type": "string"
+								},
+								"description": "The words accepted, in any letter case."
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"description": "A whole number, or one word.",
+						"required": [
+							"type",
+							"word"
+						],
+						"properties": {
+							"type": {
+								"const": "whole-or"
+							},
+							"word": {
+								"type": "string",
+								"description": "The word accepted besides whole numbers, in any letter case."
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"description": "A finite number, or one word.",
+						"required": [
+							"type",
+							"min",
+							"word"
+						],
+						"properties": {
+							"type": {
+								"const": "number-or"
+							},
+							"min": {
+								"type": "number",
+								"description": "The smallest number accepted."
+							},
+							"word": {
+								"type": "string",
+								"description": "The word accepted besides numbers, in any letter case."
+							}
+						}
+					}
+				]
 			},
 			"ConfigurationRequest": {
 				"type": "object",

@@ -48,8 +48,9 @@ pub struct BaseApplication {
 impl BaseApplication {
 	/// Creates the process configuration with the specified name and configuration parameters.
 	///
-	/// Parameters may be overridden by the project's `config.json`, then by `RUST_LOG` and `BE_*` environment
-	/// variables, and then by `--name=value` command-line arguments, as [`layer_parameters`] describes. See
+	/// Parameters may be overridden by the project's `config.json`, then by the settings the user saved in the
+	/// [editor](/docs/reference/editor/state), then by `RUST_LOG` and `BE_*` environment variables, and then by
+	/// `--name=value` command-line arguments, as [`layer_parameters`] describes. See
 	/// [`parameters_from_json`](resource_management::parameters::parameters_from_json) for the file's format.
 	/// Applications are singletons: this also installs the process logger and the `tracing` subscriber that feeds span
 	/// times into [`Self::metrics`].
@@ -65,8 +66,23 @@ impl BaseApplication {
 		// A file that exists but cannot be read or parsed stops startup, so a typo does not silently drop settings.
 		let configuration = read_configuration_file(&resolve_application_path(None, CONFIGURATION_FILE_NAME))
 			.unwrap_or_else(|error| panic!("{error}"));
-		// BELD layers the same sources except the arguments, because its own arguments are commands.
-		let parameters = layer_parameters(parameters, configuration, std::env::vars(), std::env::args());
+		// An unreadable editor file only loses preferences, so it doesn't stop startup. The editor warns about it, since
+		// the logger isn't installed yet.
+		#[cfg(feature = "headed")]
+		let saved = PersistentState::read(&PersistentState::path())
+			.unwrap_or_default()
+			.parameters();
+		#[cfg(not(feature = "headed"))]
+		let saved = Vec::new();
+		// BELD layers `config.json` and the environment the same way. Its own arguments are commands, and the editor's
+		// settings don't change a bake.
+		let parameters = layer_saved_parameters(
+			parameters,
+			configuration,
+			&saved,
+			std::env::vars().collect(),
+			std::env::args().collect(),
+		);
 		// Every system that writes a cache reads one absolute path, resolved here once.
 		let cache = cache_directory(name, parameters.get_parameter("cache.path"));
 		let parameters = resolve_cache_parameters(parameters, &cache);
@@ -101,6 +117,12 @@ impl BaseApplication {
 		};
 
 		info!("Byte-Engine");
+		if !saved.is_empty() && application.get_parameter("unattended").is_none() {
+			info!(
+				"Settings saved in the editor replace `config.json`: {}.",
+				saved.iter().map(Parameter::name).collect::<Vec<_>>().join(", ")
+			);
+		}
 		info!(
 			"Initializing \x1b[4m{}\x1b[24m application with parameters: {}.",
 			name,
@@ -288,6 +310,25 @@ impl log::Log for EngineLogger {
 	}
 }
 
+/// Layers the settings `saved` in the editor between `configuration` and the environment, as [`layer_parameters`] does
+/// the other sources. An `unattended` run leaves them out, so a benchmark or screenshot doesn't depend on what someone
+/// last looked at in the editor.
+fn layer_saved_parameters(
+	defaults: &[Parameter],
+	mut configuration: Vec<Parameter>,
+	saved: &[Parameter],
+	environment: Vec<(String, String)>,
+	arguments: Vec<String>,
+) -> Vec<Parameter> {
+	let parameters = layer_parameters(defaults, configuration.clone(), environment.clone(), arguments.clone());
+	if saved.is_empty() || parameters.get_parameter("unattended").is_some() {
+		return parameters;
+	}
+	// Of two entries with one name, the later wins.
+	configuration.extend_from_slice(saved);
+	layer_parameters(defaults, configuration, environment, arguments)
+}
+
 use log::{info, trace};
 use resource_management::parameters::CONFIGURATION_FILE_NAME;
 use resource_management::parameters::Parameters;
@@ -296,10 +337,28 @@ use resource_management::parameters::read_configuration_file;
 
 use super::Parameter;
 use crate::configuration::{cache_directory, resolve_application_path, resolve_cache_parameters};
+#[cfg(feature = "headed")]
+use crate::editor::persistence::PersistentState;
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn saved_settings_replace_configuration_but_not_the_environment_or_arguments() {
+		let one = |name: &str| vec![Parameter::new(name, "configuration")];
+		let saved = [Parameter::new("physics.debug", "saved")];
+		let environment = || vec![("BE_PHYSICS__DEBUG".to_owned(), "environment".to_owned())];
+		let value = |environment, arguments: &[&str]| {
+			let arguments = arguments.iter().map(|argument| (*argument).to_owned()).collect();
+			let layered = layer_saved_parameters(&[], one("physics.debug"), &saved, environment, arguments);
+			layered.get_parameter("physics.debug").unwrap().value().to_owned()
+		};
+		assert_eq!(value(Vec::new(), &[]), "saved");
+		assert_eq!(value(environment(), &[]), "environment");
+		assert_eq!(value(environment(), &["--physics.debug=argument"]), "argument");
+		assert_eq!(value(Vec::new(), &["--unattended=30"]), "configuration");
+	}
 
 	#[test]
 	fn trace_parameter_respects_explicit_false_and_bare_flag() {

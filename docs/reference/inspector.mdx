@@ -247,6 +247,18 @@ it targets is installed, set with the value in effect, or not set with the
 reason. `GET /configuration/parameters` lists every declared runtime parameter
 with its full name, accepted value shape, and current value.
 
+The accepted value shape is an object whose `type` says which values the
+parameter takes:
+
+| `type` | Accepts | Other fields |
+| --- | --- | --- |
+| `bool` | `true` or `false` | None |
+| `number` | A finite number | `min`, the smallest |
+| `whole` | A whole number a multiple of `step` away from `min` | `min`, `max`, and `step` |
+| `choice` | One of a few words, in any letter case | `words`, the list |
+| `whole-or` | A whole number, or one word | `word` |
+| `number-or` | A finite number, or one word | `min` and `word` |
+
 An update request names one parameter and the value to give it. It answers
 with the update's event, and the owning system applies it on a later tick.
 

@@ -618,7 +618,7 @@ impl Setting {
 		self.revision += 1;
 		let words = match self.accepts {
 			// Only a setting whose every value is a word has a closed set; one that also takes numbers is typed.
-			Accepts::Bool | Accepts::Choice(_) => self.accepts.words(),
+			Accepts::Bool | Accepts::Choice { .. } => self.accepts.words(),
 			_ => {
 				self.rows = vec![Entry {
 					detail: format!("takes {}", self.accepts.describe()),
@@ -814,7 +814,7 @@ mod tests {
 	fn a_closed_set_lists_its_values_from_the_current_one_and_typing_narrows_them() {
 		let entry = Entry::setting(Parameter {
 			name: "render.gi.technique".to_string(),
-			accepts: Accepts::Choice(&["ssgi", "surfels", "probes"]),
+			accepts: Accepts::Choice { words: &["ssgi", "surfels", "probes"] },
 			value: "probes".into(),
 		});
 		let mut setting = Setting::new(&entry).unwrap();

@@ -14,17 +14,18 @@ and [Find resources nothing uses](/docs/use/resources/beld#find-resources-nothin
 
 ## Sources
 
-Four sources are read in this order, and a later source replaces an earlier
+Five sources are read in this order, and a later source replaces an earlier
 value with the same name:
 
 | Order | Source | Rule |
 | --- | --- | --- |
 | 1 | The parameters the application passes in code | Used as given. |
 | 2 | The project's `config.json` | Found under the Cargo package directory in a debug build, otherwise beside the executable, never in the working directory. Nested objects flatten into dotted names, so a nested `render`, `gtao`, `enabled` and a single `render.gtao.enabled` key set the same parameter. Strings pass through; booleans and numbers become their text. An array sets one name per element, the array's name followed by `.` and the element's index from 0, so `"roots": ["a", "b"]` sets `roots.0` and `roots.1`; an element is read like any other value. A reader of an array takes elements from index 0 and stops at the first index without a value. Null and a top-level value that isn't an object are errors, and a file that exists but can't be read or parsed stops startup. A missing file sets nothing. |
-| 3 | `RUST_LOG`, then environment variables starting with `BE_` | `RUST_LOG` sets `log.level`. A `BE_` name drops `BE_`, replaces `__` with `.`, replaces `_` with `-`, and lowercases, so `BE_PHYSICS__STEP_LANES` sets `physics.step-lanes`, and `BE_LOG__LEVEL` replaces `RUST_LOG`. The value is used as is. A name containing a literal underscore can't be set this way. |
-| 4 | Process arguments starting with `--` | The text after the dashes splits on `=`: the name is the first part and the value is the second part only, so `--a=b=c` sets `a` to `b`. Without `=` the value is empty. Every such argument becomes a parameter, and unknown names are accepted. |
+| 3 | The settings saved in the editor | The `configuration` entries of the editor's [persistent state](/docs/reference/editor/state). An `unattended` run ignores them, and so does a file that isn't valid. |
+| 4 | `RUST_LOG`, then environment variables starting with `BE_` | `RUST_LOG` sets `log.level`. A `BE_` name drops `BE_`, replaces `__` with `.`, replaces `_` with `-`, and lowercases, so `BE_PHYSICS__STEP_LANES` sets `physics.step-lanes`, and `BE_LOG__LEVEL` replaces `RUST_LOG`. The value is used as is. A name containing a literal underscore can't be set this way. |
+| 5 | Process arguments starting with `--` | The text after the dashes splits on `=`: the name is the first part and the value is the second part only, so `--a=b=c` sets `a` to `b`. Without `=` the value is empty. Every such argument becomes a parameter, and unknown names are accepted. |
 
-BELD resolves sources 1 to 3. Source 1 is the parameters its application
+BELD resolves sources 1, 2, and 4. Source 1 is the parameters its application
 passes it, and source 2 is the file its
 `--config` option names, `config.json` in its
 [package directory](/docs/api/beld#global-options) by default.

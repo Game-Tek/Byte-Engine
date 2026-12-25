@@ -264,7 +264,7 @@ impl LodSettings {
 		field_setting!("bias", f32 >= 0.0, bias),
 		Setting::new(
 			"force",
-			Accepts::WholeOr("off"),
+			Accepts::WholeOr { word: "off" },
 			// `off` reads as the word, and draws by distance again.
 			|s| s.force.map_or(Read::Word, Read::Whole),
 			|s, r| match r {

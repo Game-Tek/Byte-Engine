@@ -185,22 +185,19 @@ impl Bindings {
 
 	/// Replaces a bindings file with these player bindings.
 	///
-	/// The JSON goes to a file beside `path` first and then takes its place,
-	/// so an interrupted write never leaves part of the JSON behind.
+	/// Missing directories are created, and an interrupted write keeps the
+	/// previous file; see [`utils::file::write_atomically`].
 	///
 	/// # Errors
 	///
 	/// Returns a message when the file can't be written.
 	pub fn write(&self, path: &Path) -> Result<(), String> {
-		let staging = path.with_extension("json.partial");
-		std::fs::write(&staging, self.to_json())
-			.and_then(|()| std::fs::rename(&staging, path))
-			.map_err(|error| {
-				format!(
-					"Input bindings file '{}' couldn't be written: {error}. The most likely cause is a directory without write permission. Set `input.bindings` to a path the application can write.",
-					path.display()
-				)
-			})
+		utils::file::write_atomically(path, self.to_json().as_bytes()).map_err(|error| {
+			format!(
+				"Input bindings file '{}' couldn't be written: {error}. The most likely cause is a directory without write permission. Set `input.bindings` to a path the application can write.",
+				path.display()
+			)
+		})
 	}
 
 	/// Returns where the application keeps its bindings file: the `input.bindings`

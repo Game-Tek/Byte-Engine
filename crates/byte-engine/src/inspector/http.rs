@@ -2596,6 +2596,40 @@ mod tests {
 	}
 
 	#[test]
+	fn http_lists_a_parameter_of_every_kind_with_what_it_accepts() {
+		use crate::configuration::Accepts;
+
+		let configuration = Configuration::new();
+		let off = || ConfigurationValue::from("off");
+		configuration.register("test.").declare([
+			("bool", Accepts::Bool, ConfigurationValue::Bool(true)),
+			("choice", Accepts::Choice { words: &["off", "on"] }, off()),
+			("number", Accepts::Number { min: -4.0 }, ConfigurationValue::Float(0.5)),
+			("number-or", Accepts::NumberOr { min: 0.0, word: "off" }, off()),
+			(
+				"whole",
+				Accepts::Whole { min: 2, max: 8, step: 2 },
+				ConfigurationValue::Integer(4),
+			),
+			("whole-or", Accepts::WholeOr { word: "off" }, off()),
+		]);
+		let (inspector, _events, _transforms) = test_inspector(configuration);
+		let server = TestServer::new(inspector);
+
+		assert_eq!(
+			server.get_json("/configuration/parameters"),
+			serde_json::json!([
+				{ "name": "test.bool", "accepts": { "type": "bool" }, "value": true },
+				{ "name": "test.choice", "accepts": { "type": "choice", "words": ["off", "on"] }, "value": "off" },
+				{ "name": "test.number", "accepts": { "type": "number", "min": -4.0 }, "value": 0.5 },
+				{ "name": "test.number-or", "accepts": { "type": "number-or", "min": 0.0, "word": "off" }, "value": "off" },
+				{ "name": "test.whole", "accepts": { "type": "whole", "min": 2, "max": 8, "step": 2 }, "value": 4 },
+				{ "name": "test.whole-or", "accepts": { "type": "whole-or", "word": "off" }, "value": "off" },
+			])
+		);
+	}
+
+	#[test]
 	fn http_exposes_parameters_streams_viewport_and_spatial_queries() {
 		use crate::configuration::Accepts;
 		use crate::inspector::{DebugCameraCommand, RayHitInfo, ViewportSnapshot};

@@ -204,6 +204,40 @@ A change must keep these rules:
 The tests in `editor/saving.rs` and in
 `implementations/models/level/edit.rs` guard them.
 
+## Persistent state
+
+The editor remembers settings and its camera's view between runs.
+[Persistent state](/docs/reference/editor/state) defines the file, and
+`editor/persistence.rs` reads and writes it.
+
+- **Settings are startup parameters.** `BaseApplication::new` layers the saved
+  settings over `config.json`, so each system gets them when it starts, in
+  whatever order systems start. Sending them as updates after startup would miss
+  systems created later and replace what the command line asks for.
+- **Two readers, one owner.** The application reads the file once, before the
+  logger exists, for its parameters. The editor thread then reads it for
+  itself, warns when it isn't valid, and is the only one to write it.
+- **When it writes.** A setting is saved when its system accepts it, in
+  `EditorState::report_settings`. The view is saved when the editor closes, in
+  `EditorState::land`, and when its thread ends. Writes happen on the editor
+  thread, so they never hold up a frame.
+
+To remember something new, add a member to `PersistentState`, fill it where the
+editor starts using it, and call `save_persistent` when the user changes it.
+Then add the member to the reference page.
+
+A change must keep these rules:
+
+| Rule | Why |
+| --- | --- |
+| Give every member a default. | Files written before the member existed must still read. |
+| Save only what the user set in the editor. | A value from an argument or the console would outlive the run it was meant for. |
+| Save a setting only once its system accepts it, with the value the system reports. | A refused value would be refused again on every start. |
+| Never save what a level holds. | Levels are shared through their files, and this file belongs to one person. |
+
+The tests in `editor/persistence.rs`, `editor/mod.rs`, and
+`application/application.rs` guard them.
+
 ## Gyms
 
 A gym is any `.level` source that the designer browses to pick an asset to

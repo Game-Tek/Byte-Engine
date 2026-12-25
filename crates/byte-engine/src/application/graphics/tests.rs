@@ -263,3 +263,57 @@ fn rate_parameters_and_step_guards_reject_extreme_or_non_positive_values() {
 	assert!(!rates_are_tied(MediaTime::MAX, MediaTime::from_ticks(1)));
 	assert!(!rates_are_tied(MediaTime::ZERO, MediaTime::from_millis(16)));
 }
+
+#[test]
+fn sequence_camera_cuts_do_not_override_active_debug_camera_and_restore_latest_shot_on_release() {
+	use crate::core::handle::Handle;
+
+	let main_window = Handle::new();
+	let secondary_window = Handle::new();
+	let gameplay_camera = Handle::new();
+	let shot_1_camera = Handle::new();
+	let shot_2_camera = Handle::new();
+	let shot_3_camera = Handle::new();
+	let other_window_camera = Handle::new();
+	let debug_camera = Handle::new();
+
+	let mut state = MainWindowCamera::default();
+	state.register_window(main_window, Some(gameplay_camera));
+	assert_eq!(state.game_camera, Some(gameplay_camera));
+
+	// Before the editor takes over, shot 1 switches the main window normally and updates `game_camera`.
+	assert_eq!(
+		state.route_window_camera(main_window, shot_1_camera),
+		Some((main_window, shot_1_camera))
+	);
+	assert_eq!(state.game_camera, Some(shot_1_camera));
+
+	// Editor activates the debug camera override on the main window.
+	assert_eq!(state.activate_debug_camera(debug_camera), Some((main_window, debug_camera)));
+	assert_eq!(state.active_camera(None), Some(debug_camera));
+	// Subsequent updates while already active do not re-emit a camera switch.
+	assert_eq!(state.activate_debug_camera(debug_camera), None);
+
+	// Sequence cuts to shot 2 while the editor camera is active: must NOT snap the main window,
+	// while still tracking shot 2 as the game's latest camera.
+	assert_eq!(state.route_window_camera(main_window, shot_2_camera), None);
+	assert_eq!(state.game_camera, Some(shot_2_camera));
+	assert_eq!(state.active_camera(None), Some(debug_camera));
+
+	// Other windows are unaffected by the main window's debug camera override.
+	assert_eq!(
+		state.route_window_camera(secondary_window, other_window_camera),
+		Some((secondary_window, other_window_camera))
+	);
+
+	// Releasing the debug camera restores the sequence's latest shot camera (`shot_2_camera`), not the stale initial one.
+	assert_eq!(state.release_debug_camera(), Some((main_window, shot_2_camera)));
+	assert_eq!(state.active_camera(None), Some(shot_2_camera));
+
+	// Once released, further sequence cuts switch the main window normally again.
+	assert_eq!(
+		state.route_window_camera(main_window, shot_3_camera),
+		Some((main_window, shot_3_camera))
+	);
+	assert_eq!(state.game_camera, Some(shot_3_camera));
+}

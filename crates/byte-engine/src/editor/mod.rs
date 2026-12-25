@@ -1401,15 +1401,14 @@ impl EditorState {
 		let Some((fly, game)) = &self.flight else {
 			return;
 		};
-		let Some(mut settings) = engine
-			.ctx()
+		let shell = engine.ctx();
+		let mut settings = shell
 			.scene
 			.iter()
 			.find(|entity| entity.handle == *game)
 			.and_then(|e| e.camera.clone())
-		else {
-			return;
-		};
+			.or_else(|| shell.game_view().and_then(|e| e.camera.clone()))
+			.unwrap_or_else(Camera::new);
 		let fov = interaction::fly::widen(self.fov.unwrap_or(settings.vertical_fov()), delta);
 		self.fov = Some(fov);
 		settings.set_fov(fov);

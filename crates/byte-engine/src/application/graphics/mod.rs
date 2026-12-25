@@ -156,6 +156,77 @@ impl FrameClock {
 	}
 }
 
+/// Tracks the main camera-bearing window, the latest camera assigned to it by the game or a sequence,
+/// and whether an engine-managed debug camera override is currently shown instead.
+#[derive(Default)]
+struct MainWindowCamera {
+	window: Option<crate::core::handle::Handle>,
+	/// Latest camera assigned to [`Self::window`] by window creation or a game/sequence `SetWindowCamera`.
+	game_camera: Option<crate::core::handle::Handle>,
+	/// Engine-managed debug camera handle created lazily on first [`crate::inspector::DebugCameraCommand::Set`].
+	debug_camera: Option<crate::core::handle::Handle>,
+	/// Whether [`Self::debug_camera`] is currently overriding [`Self::game_camera`] on [`Self::window`].
+	debug_active: bool,
+}
+
+impl MainWindowCamera {
+	/// Records the first camera-bearing window opened by the application.
+	fn register_window(&mut self, window: crate::core::handle::Handle, camera: Option<crate::core::handle::Handle>) {
+		if self.window.is_none() && camera.is_some() {
+			self.window = Some(window);
+			self.game_camera = camera;
+		}
+	}
+
+	/// Routes a game/sequence `SetWindowCamera` message, always remembering the latest game camera for the main
+	/// window while suppressing renderer switches on that window whenever the debug camera override is active.
+	fn route_window_camera(
+		&mut self,
+		window: crate::core::handle::Handle,
+		camera: crate::core::handle::Handle,
+	) -> Option<(crate::core::handle::Handle, crate::core::handle::Handle)> {
+		if self.window == Some(window) {
+			self.game_camera = Some(camera);
+			if self.debug_active {
+				return None;
+			}
+		}
+		Some((window, camera))
+	}
+
+	/// Activates the engine-managed debug camera on the main window, returning the renderer camera switch when
+	/// transitioning from inactive to active.
+	fn activate_debug_camera(
+		&mut self,
+		debug_camera: crate::core::handle::Handle,
+	) -> Option<(crate::core::handle::Handle, crate::core::handle::Handle)> {
+		self.debug_camera = Some(debug_camera);
+		if !self.debug_active {
+			self.debug_active = true;
+			return self.window.map(|window| (window, debug_camera));
+		}
+		None
+	}
+
+	/// Releases the debug camera override and returns the renderer switch back to the latest tracked game camera.
+	fn release_debug_camera(&mut self) -> Option<(crate::core::handle::Handle, crate::core::handle::Handle)> {
+		if self.debug_active {
+			self.debug_active = false;
+			return self.window.zip(self.game_camera);
+		}
+		None
+	}
+
+	/// Resolves the active camera handle reported to inspector viewport clients.
+	fn active_camera(&self, reported: Option<crate::core::handle::Handle>) -> Option<crate::core::handle::Handle> {
+		reported.or(if self.debug_active {
+			self.debug_camera
+		} else {
+			self.game_camera
+		})
+	}
+}
+
 /// Runtime inspector, HTTP server, screenshot broker, spatial query bridge, viewport camera override, and event signal.
 struct InspectorState {
 	/// Shared via `EntityHandle` because console and HTTP `'static` handler threads outlive [`GraphicsApplication::new`]'s by-value return.
@@ -166,12 +237,8 @@ struct InspectorState {
 	screenshots: std::sync::Arc<crate::inspector::screenshot::ScreenshotBroker>,
 	/// Wakes inspector event waiters after each tick and on close; `Arc`-shared for `'static` handler threads.
 	events: std::sync::Arc<crate::inspector::EventSignal>,
-	/// First camera-bearing window opened by the game and its original camera handle.
-	main_window: Option<(crate::core::handle::Handle, Option<crate::core::handle::Handle>)>,
-	/// Engine-managed debug camera handle created lazily on first [`crate::inspector::DebugCameraCommand::Set`].
-	debug_camera: Option<crate::core::handle::Handle>,
-	/// Whether [`Self::debug_camera`] is currently attached to [`Self::main_window`].
-	debug_camera_active: bool,
+	/// Main window camera ownership and debug camera override arbitration.
+	camera: MainWindowCamera,
 	/// World screen scene hit listener answering queued inspector pick requests.
 	screen_hits: DefaultListener<CreateMessage<rendering::ScreenSceneHit>>,
 	/// World physics raycast response listener answering queued inspector raycast requests.
@@ -372,9 +439,7 @@ impl GraphicsApplication {
 							_http: http,
 							screenshots,
 							events,
-							main_window: None,
-							debug_camera: None,
-							debug_camera_active: false,
+							camera: MainWindowCamera::default(),
 							screen_hits,
 							ray_responses,
 							pending_picks: Vec::new(),
@@ -883,9 +948,7 @@ impl GraphicsApplication {
 		while let Some(message) = self.targets.window_factory.1.read() {
 			let handle = message.handle();
 			let data = message.into_data();
-			if self.inspector.main_window.is_none() && data.camera().is_some() {
-				self.inspector.main_window = Some((handle, data.camera().copied()));
-			}
+			self.inspector.camera.register_window(handle, data.camera().copied());
 			self.renderer.create_window(handle, data);
 		}
 		while let Some(change) = self.targets.window_features.read() {
@@ -943,7 +1006,13 @@ impl GraphicsApplication {
 			}
 		}
 		while let Some(change) = self.targets.window_cameras.read() {
-			self.renderer.set_window_camera(change.window(), change.camera());
+			if let Some((window, camera)) = self
+				.inspector
+				.camera
+				.route_window_camera(change.window(), change.camera())
+			{
+				self.renderer.set_window_camera(window, camera);
+			}
 		}
 	}
 
@@ -1248,47 +1317,34 @@ impl GraphicsApplication {
 
 	/// Applies the latest debug camera override command from the inspector viewport service.
 	fn apply_inspector_debug_camera(&mut self) {
-		let Some(command) = self.inspector.inspector.viewport_service().take_debug_camera() else {
+		if self.inspector.camera.window.is_none() {
 			return;
-		};
-		let Some((window, game_camera)) = self.inspector.main_window else {
+		}
+		let Some(command) = self.inspector.inspector.viewport_service().take_debug_camera() else {
 			return;
 		};
 		let world = self.scenes[SceneId::WORLD.index()].scope.clone();
 		match command {
 			crate::inspector::DebugCameraCommand::Set { camera, transform } => {
-				let settings = camera.unwrap_or_else(Camera::new);
-				let handle = match self.inspector.debug_camera {
+				let handle = match self.inspector.camera.debug_camera {
 					Some(handle) => {
-						world.factory::<Camera>().derive(handle, settings);
+						if let Some(settings) = camera {
+							world.factory::<Camera>().derive(handle, settings);
+						}
 						handle
 					}
-					None => {
-						let handle = world.create(settings).handle();
-						self.inspector.debug_camera = Some(handle);
-						handle
-					}
+					None => world.create(camera.unwrap_or_else(Camera::new)).handle(),
 				};
 				world
 					.channel::<TransformationUpdate>()
 					.send(TransformationUpdate::new(handle, transform));
-				if !self.inspector.debug_camera_active {
-					self.inspector.debug_camera_active = true;
-					self.application
-						.messages()
-						.channel::<rendering::SetWindowCamera>()
-						.send(rendering::SetWindowCamera::new(window, handle));
+				if let Some((window, camera)) = self.inspector.camera.activate_debug_camera(handle) {
+					self.renderer.set_window_camera(window, camera);
 				}
 			}
 			crate::inspector::DebugCameraCommand::Release => {
-				if self.inspector.debug_camera_active {
-					self.inspector.debug_camera_active = false;
-					if let Some(game_camera) = game_camera {
-						self.application
-							.messages()
-							.channel::<rendering::SetWindowCamera>()
-							.send(rendering::SetWindowCamera::new(window, game_camera));
-					}
+				if let Some((window, game_camera)) = self.inspector.camera.release_debug_camera() {
+					self.renderer.set_window_camera(window, game_camera);
 				}
 			}
 		}
@@ -1296,10 +1352,8 @@ impl GraphicsApplication {
 
 	/// Publishes the main window's latest camera, view, and pixel extent to the inspector viewport service.
 	fn publish_inspector_viewport(&self) {
-		let (window, game_camera) = match self.inspector.main_window {
-			Some((window, game_camera)) => (Some(window), game_camera),
-			None => (None, None),
-		};
+		let window = self.inspector.camera.window;
+		let game_camera = self.inspector.camera.game_camera;
 		let (active_camera, view, extent) = window
 			.and_then(|window| self.renderer.window_view(window))
 			.map_or((None, None, None), |(camera, view, extent)| {
@@ -1309,12 +1363,8 @@ impl GraphicsApplication {
 			crate::inspector::ViewportSnapshot {
 				window,
 				game_camera,
-				active_camera: active_camera.or(if self.inspector.debug_camera_active {
-					self.inspector.debug_camera
-				} else {
-					game_camera
-				}),
-				debug_camera_active: self.inspector.debug_camera_active,
+				active_camera: self.inspector.camera.active_camera(active_camera),
+				debug_camera_active: self.inspector.camera.debug_active,
 				extent,
 				view,
 			},

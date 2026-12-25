@@ -24,7 +24,7 @@ The editor picks what you click with a screen scene query, so it needs the visib
    ```rust
    use byte_engine::ui::Size;
 
-   let mut editor = byte_engine::editor::install(&mut app, Size::new(1920, 1080), &[], &[]);
+   let _editor = byte_engine::editor::install(&mut app, Size::new(1920, 1080), &[], &[]);
    ```
 
    To draw the editor in your own fonts, pass their asset IDs. The first font draws names and labels, and the second,
@@ -32,7 +32,7 @@ The editor picks what you click with a screen scene query, so it needs the visib
    loads them asynchronously on the loading thread, and the windows it opens use the same fonts:
 
    ```rust
-   let mut editor = byte_engine::editor::install(
+   let _editor = byte_engine::editor::install(
        &mut app,
        Size::new(1920, 1080),
        &["Geist-Regular.ttf", "GeistMono-Regular.ttf"],
@@ -61,17 +61,9 @@ The editor picks what you click with a screen scene query, so it needs the visib
    );
    ```
 
-3. Call `frame` once in every tick, after your game's own tick:
-
-   ```rust
-   while app
-   	.tick_with(|app, time| {
-   		game.tick(app, time);
-   		editor.frame(app);
-   	})
-   	.is_some()
-   {}
-   ```
+3. Keep the returned `Editor` alive for as long as the application runs. You don't need to step it inside your game
+   loop: the editor runs on a thread of its own as a client of the engine's debug inspector, so engine ticks and editor
+   work don't block each other. Dropping `Editor` closes its thread cleanly.
 
 The editor starts closed, and a closed editor costs almost nothing: its render pass forwards the frame unchanged.
 Its previews draw in a scene of their own, with a visibility pipeline of their own, which holds its GPU memory even
@@ -197,8 +189,8 @@ says Cmd+K.
    files were saved, and how many entities have changes you need to write yourself, such as a camera that your game's
    code creates. To see what else a save leaves out, see [Saving](/docs/reference/editor/history-management#saving).
 
-   Install the editor before your game spawns its levels, so the editor knows which files they came from. Saving writes
-   source assets, so it works in development builds only.
+   The inspector tracks which files spawned levels came from as soon as the application starts, so saving works even
+   for levels spawned before the editor opens. Saving writes source assets, so it works in development builds only.
 
 7. To change a runtime setting, such as `render.lod.bias`, press Cmd+. and type part of its name. Each row shows the
    setting's value. Press Enter on one to put its value in the search field, type a new value, and press Enter again

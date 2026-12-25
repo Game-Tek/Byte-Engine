@@ -67,14 +67,17 @@ impl DebugMeshRenderPass {
 		let cap = scene.mesh(MeshKind::Cap);
 		let sides = scene.mesh(MeshKind::Sides);
 		let r#box = scene.mesh(MeshKind::Box);
-		let cylinder = scene.mesh(MeshKind::Cylinder);
+		let line = scene.mesh(MeshKind::Line);
 		let ring = scene.mesh(MeshKind::Ring);
 
 		// Debug meshes draw after temporal antialiasing, so they take the view without jitter and stay still.
 		let view_projection = sink.view().view_projection();
 		let mut depth_draws = bumpalo::collections::Vec::new_in(frame_allocator);
 		let mut overlay_draws = bumpalo::collections::Vec::new_in(frame_allocator);
-		for debug_mesh in scene.debug_meshes(frame.key()) {
+		let mut push_mesh = |debug_mesh: super::DebugMesh| {
+			if !super::scene_manager::valid_debug_mesh(debug_mesh) {
+				return;
+			}
 			let target = match debug_mesh.selected_depth_mode() {
 				DebugDepthMode::Scene => &mut depth_draws,
 				DebugDepthMode::Ignore => &mut overlay_draws,
@@ -85,7 +88,7 @@ impl DebugMeshRenderPass {
 					MeshKind::Cap => cap,
 					MeshKind::Sides => sides,
 					MeshKind::Box => r#box,
-					MeshKind::Cylinder => cylinder,
+					MeshKind::Line => line,
 					MeshKind::Ring => ring,
 				};
 				target.push(PreparedDraw {
@@ -96,7 +99,12 @@ impl DebugMeshRenderPass {
 					},
 				});
 			});
+		};
+
+		for debug_mesh in scene.debug_meshes(frame.key()) {
+			push_mesh(debug_mesh);
 		}
+		scene.visit_primitive_meshes(sink, push_mesh);
 
 		(depth_draws.into_bump_slice(), overlay_draws.into_bump_slice())
 	}
@@ -211,6 +219,14 @@ impl RenderFeature for DebugSceneManager {
 	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> DebugMeshRenderPass {
 		DebugMeshRenderPass::new(builder)
 	}
+
+	fn update_with_transforms(&mut self, transforms: &crate::rendering::ShownTransforms) {
+		self.update_primitives(transforms);
+	}
+
+	fn needs_frame(&mut self) -> bool {
+		self.poll_primitives_configuration()
+	}
 }
 
 /// Visits the one to three unit meshes that form a semantic debug shape.
@@ -219,8 +235,8 @@ fn for_each_shape_instance(shape: DebugShape, mut visit: impl FnMut(MeshKind, Ma
 	let cap = |center: Point, rotation: Matrix, radius: f32, reach: f32| {
 		model_matrix(center, rotation, Vec3f::new(radius, radius, reach))
 	};
-	// The +Z unit cylinder spans `axis` from `start` once it is centered and stretched along the axis.
-	let cylinder = |start: Point, axis: Vector, direction: UnitVector, length: f32, radius: f32| {
+	// A +Z unit mesh spans `axis` from `start` once it is centered and stretched along the axis.
+	let span = |start: Point, axis: Vector, direction: UnitVector, length: f32, radius: f32| {
 		model_matrix(
 			start + axis * 0.5,
 			orientation_from_direction(direction).into_matrix(),
@@ -253,7 +269,7 @@ fn for_each_shape_instance(shape: DebugShape, mut visit: impl FnMut(MeshKind, Ma
 			visit(MeshKind::Cap, cap(start, rotation, radius, -radius));
 			visit(MeshKind::Cap, cap(end, rotation, radius, radius));
 			if length > 0.0 {
-				visit(MeshKind::Sides, cylinder(start, axis, direction, length, radius));
+				visit(MeshKind::Sides, span(start, axis, direction, length, radius));
 			}
 		}
 		DebugShape::Segment { start, end } => {
@@ -261,7 +277,7 @@ fn for_each_shape_instance(shape: DebugShape, mut visit: impl FnMut(MeshKind, Ma
 			let (direction, length) = axis.normalize_with_length().expect(
 				"Debug segment direction is invalid. The most likely cause is that shape expansion ran before message validation.",
 			);
-			visit(MeshKind::Cylinder, cylinder(start, axis, direction, length, SEGMENT_RADIUS));
+			visit(MeshKind::Line, span(start, axis, direction, length, 1.0));
 		}
 		// The XY unit ring faces +Z, so facing it along the normal lays it in the circle's plane.
 		DebugShape::Circle { center, radius, normal } => visit(
@@ -279,8 +295,6 @@ fn for_each_shape_instance(shape: DebugShape, mut visit: impl FnMut(MeshKind, Ma
 fn model_matrix(center: Point, rotation: Matrix, scale: Vec3f) -> Matrix {
 	Matrix::from_translation(center.into_maths()) * rotation * Matrix::from_scale(scale)
 }
-
-const SEGMENT_RADIUS: f32 = 0.005;
 
 /// The `DebugPushConstants` struct packs one transformed mesh and straight-alpha color for BESL.
 #[repr(C)]
@@ -393,7 +407,7 @@ mod tests {
 			start: segment_start,
 			end: segment_end,
 		});
-		assert_eq!(segment[0].0, MeshKind::Cylinder);
+		assert_eq!(segment[0].0, MeshKind::Line);
 		assert_transformed_point(segment[0].1, [0.0, 0.0, -1.0], segment_start);
 		assert_transformed_point(segment[0].1, [0.0, 0.0, 1.0], segment_end);
 	}

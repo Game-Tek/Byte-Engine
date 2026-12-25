@@ -18,7 +18,7 @@ mod texture_view;
 mod toasts;
 mod variant_view;
 
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use panels::{Button, Label, Panel};
@@ -1042,7 +1042,7 @@ impl Fields {
 					.iter()
 					.enumerate()
 					.filter(|(index, _)| shown & 1 << index != 0)
-					.map(|(_, panel)| (panel.title, Rc::clone(&panel.mount)))
+					.map(|(_, panel)| (panel.title, Arc::clone(&panel.mount)))
 					.collect::<Vec<_>>();
 				Some((entity.label().to_string(), Part::of(entity), entity.handle, shown, panels))
 			})
@@ -1653,7 +1653,7 @@ mod tests {
 		let size = Size::new(800, 600);
 		let allocator = bumpalo::Bump::new();
 		let mut shell = super::Shell::new(size, super::icons::defaults());
-		let mut factory = crate::core::standalone::factory::<u8>();
+		let factory = crate::core::standalone::factory::<u8>();
 		let [first, second] = [0, 1].map(|index| factory.create(index));
 		for (handle, name) in [(first, "crate"), (second, "lamp")] {
 			shell.scene.push(SceneEntity {
@@ -1794,7 +1794,7 @@ mod tests {
 
 	#[test]
 	fn an_entity_shows_the_panels_of_the_components_it_has() {
-		use std::rc::Rc;
+		use std::sync::Arc;
 
 		use super::panels::Registration;
 		use crate::editor::scene::SceneEntity;
@@ -1803,7 +1803,7 @@ mod tests {
 		let registration = |component: &'static str| Registration {
 			component,
 			title: component,
-			mount: Rc::new(|_, _| Box::pin(async {})),
+			mount: Arc::new(|_, _| Box::pin(async {})),
 		};
 		let mut shell = super::Shell::new(crate::ui::Size::new(800, 600), super::icons::defaults());
 		shell.panels = vec![

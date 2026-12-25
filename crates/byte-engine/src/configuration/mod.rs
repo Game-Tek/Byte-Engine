@@ -119,7 +119,8 @@ impl From<String> for ConfigurationValue {
 }
 
 /// Value schema for a runtime setting, shared by validation, error messages, and completion (via [`ConfigurationPort::declare`] / [`Parameter::accepts`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Accepts {
 	/// `true` or `false`.
 	Bool,
@@ -393,7 +394,7 @@ impl ConfigurationUpdate {
 }
 
 /// Declared runtime parameter listed for adapters (console completion, editor palette) before [`Configuration::update`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Parameter {
 	/// The full name, such as `render.lod.bias`; inside a route, the name after its prefix.
 	pub name: String,

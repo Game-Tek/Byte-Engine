@@ -1,5 +1,5 @@
 //! Choosing what the palette offers: picking and remembering entries, settings, and opening the variants, meshes, and
-//! textures they name.
+//! textures they name — all driven non-blockingly through [`DefaultInspector`].
 
 use resource_management::resources::geometry::mesh::Mesh;
 
@@ -8,12 +8,7 @@ use super::*;
 impl EditorState {
 	/// Answers Enter, or a click, on the palette's `entry`: opens a setting's value over the palette to type a new one,
 	/// or closes the palette and [`Self::choose`]s the entry.
-	pub(super) fn pick_entry(
-		&mut self,
-		engine: &mut Engine<Shell>,
-		app: &mut GraphicsApplication,
-		entry: &views::palette::Entry,
-	) {
+	pub(super) fn pick_entry(&mut self, engine: &mut Engine<Shell>, entry: &views::palette::Entry) {
 		self.remember(entry);
 		let layers = &mut engine.ctx_mut().layers;
 		if let Some(setting) = views::palette::Setting::new(entry) {
@@ -34,24 +29,32 @@ impl EditorState {
 			return;
 		}
 		if let Some(views::palette::Scope::Folders(what)) = &palette {
-			// A new material opens its graph on the canvas, to build its surface, and a new variant opens to change its
-			// parameters.
-			if let Some(next) = create::create(app, &entry.label, what) {
-				self.choose(engine, app, &next, false);
+			// Creating a new asset runs on the dedicated editor thread via the inspector's async asset worker.
+			if let Some(next) = create::create(&self.inspector, &entry.label, what) {
+				self.choose(engine, &next, false);
 			}
 			return;
 		}
-		self.choose(engine, app, entry, false);
+		self.choose(engine, entry, false);
 	}
 
-	/// Opens the palette on `scope` over what's open, which offers new variants of the open graph's materials.
-	pub(super) fn open_palette(&mut self, engine: &mut Engine<Shell>, app: &GraphicsApplication, scope: views::palette::Scope) {
-		// The editor lists the waypoints itself, from the scene or the gym; the inspector lists everything else.
-		let entries = match scope {
+	/// Opens the palette on `scope` immediately with local entries, and populates asset-backed entries asynchronously
+	/// via [`DefaultInspector`] so the editor thread never blocks on directory walks or `.bema` parsing.
+	pub(super) fn open_palette(
+		&mut self,
+		engine: &mut Engine<Shell>,
+		window: Option<Handle>,
+		scope: views::palette::Scope,
+	) {
+		let layers = &engine.ctx().layers;
+		let graph = layers.graph().map(|graph| graph.id.clone());
+		let include_main_screen =
+			scope == views::palette::Scope::All && matches!(layers.top(), Some(Layer::Scene));
+
+		let immediate = match &scope {
 			views::palette::Scope::Waypoints => (self.waypoints(engine).into_iter().enumerate())
 				.map(|(index, (name, _))| views::palette::Entry::new(name, views::palette::Kind::Waypoint(index)))
 				.collect(),
-			// An entity without a name goes by its type, as its row in the scene list does.
 			views::palette::Scope::Entities => (engine.ctx().scene.iter())
 				.map(|entity| views::palette::Entry {
 					detail: entity.kind.clone(),
@@ -61,27 +64,29 @@ impl EditorState {
 					)
 				})
 				.collect(),
+			views::palette::Scope::Configure => self
+				.inspector
+				.configuration_parameters()
+				.into_iter()
+				.map(views::palette::Entry::setting)
+				.collect(),
 			_ => {
-				let layers = &engine.ctx().layers;
-				let mut entries = palette_entries(app, &scope, layers.graph().map(|graph| graph.id.as_str()));
-				// Only the window that shows the scene has a main screen to go back to.
-				if scope == views::palette::Scope::All && matches!(layers.top(), Some(Layer::Scene)) {
-					entries.push(views::palette::Entry::new("Main screen", views::palette::Kind::MainScreen));
-				}
-				entries
+				let load = start_palette_load(&self.inspector, window, scope.clone(), graph, include_main_screen);
+				self.preparing.load_palette(load);
+				immediate_palette_entries(&self.inspector, &scope, include_main_screen)
 			}
 		};
+
 		// A thumbnail read before may be stale, since its source can change while the editor runs.
 		self.thumbnails.refresh();
 		engine
 			.ctx_mut()
 			.layers
-			.push(Layer::Palette(views::palette::State::new(scope, entries, &self.recent)));
+			.push(Layer::Palette(views::palette::State::new(scope, immediate, &self.recent)));
 	}
 
 	/// Puts `entry` first among what the palette was used for.
 	pub(super) fn remember(&mut self, entry: &views::palette::Entry) {
-		// Every scope shares the list, so it keeps enough that one scope's use doesn't push out another's.
 		const KEPT: usize = 32;
 		self.recent
 			.retain(|(label, kind)| !(*label == entry.label && *kind == entry.kind));
@@ -90,45 +95,37 @@ impl EditorState {
 	}
 
 	/// Sets the setting being typed to the picked or typed value, and closes it with the palette that found it.
-	pub(super) fn set_setting(&mut self, engine: &mut Engine<Shell>, app: &GraphicsApplication) {
+	pub(super) fn set_setting(&mut self, engine: &mut Engine<Shell>) {
 		let layers = &mut engine.ctx_mut().layers;
 		let Some(setting) = layers.setting_mut() else {
 			return;
 		};
 		let (name, value) = setting.take_choice();
 		layers.close(|layer| matches!(layer, Layer::Palette(_)));
-		let event = app.inspector().update_configuration(&name, value);
+		let event = self.inspector.update_configuration(&name, value);
 		self.settings.push((event.id(), name));
 	}
 
 	/// Toasts each setting the palette changed that its system refused, with the system's reason, and forgets those
 	/// it answered.
-	pub(super) fn report_settings(&mut self, app: &GraphicsApplication) {
-		self.settings.retain(
-			|(id, name)| match app.inspector().configuration_event(*id).map(|event| event.state().clone()) {
+	pub(super) fn report_settings(&mut self) {
+		self.settings.retain(|(id, name)| {
+			match self.inspector.configuration_event(*id).map(|event| event.state().clone()) {
 				Some(ConfigurationUpdateState::Pending) => true,
 				Some(ConfigurationUpdateState::NotSet { reason }) => {
-					// The toast names the setting, as some systems' reasons don't; a reason that does opens with the same
-					// sentence, which would show twice.
 					let lead = format!("`{name}` was not set. ");
 					let cause = reason.strip_prefix(lead.as_str()).unwrap_or(&reason);
 					log::warn!("{lead}{cause}");
 					false
 				}
 				Some(ConfigurationUpdateState::Set { .. }) | None => false,
-			},
-		);
+			}
+		});
 	}
 
 	/// Acts on the palette's `entry`: adds a node of its kind to the open graph, opens a material graph on the canvas
 	/// or a texture in the preview panel, or carries what it places, `held` when dragged out of the palette.
-	pub(super) fn choose(
-		&mut self,
-		engine: &mut Engine<Shell>,
-		app: &mut GraphicsApplication,
-		entry: &views::palette::Entry,
-		held: bool,
-	) {
+	pub(super) fn choose(&mut self, engine: &mut Engine<Shell>, entry: &views::palette::Entry, held: bool) {
 		let id = entry.label.as_str();
 		if entry.kind.shows_scene() {
 			engine.ctx_mut().layers.close(|layer| matches!(layer, Layer::Home));
@@ -140,23 +137,11 @@ impl EditorState {
 				{
 					graph.add(kind);
 				}
-				return;
 			}
-			views::palette::Kind::Graph => {}
-			views::palette::Kind::Texture => {
-				self.open_texture(app, id);
-				return;
-			}
-			views::palette::Kind::Variant => {
-				self.open_variant(app, id);
-				return;
-			}
-			views::palette::Kind::MeshPreview => {
-				self.open_mesh(app, id);
-				return;
-			}
-			// A command's palette gives way to one on what it asks for next: the folder what it creates goes in, or
-			// the material a variant specializes.
+			views::palette::Kind::Graph => self.preparing.open_graph(&self.inspector, id),
+			views::palette::Kind::Texture => self.preparing.open_texture(&self.inspector, id),
+			views::palette::Kind::Variant => self.preparing.open_variant(&self.inspector, id),
+			views::palette::Kind::MeshPreview => self.open_mesh(id),
 			views::palette::Kind::NewLevel
 			| views::palette::Kind::NewMaterial
 			| views::palette::Kind::NewVariant
@@ -167,50 +152,25 @@ impl EditorState {
 					views::palette::Kind::NewVariant => views::palette::Scope::Materials,
 					_ => views::palette::Scope::Folders(views::palette::Create::Variant(id.to_owned())),
 				};
-				return self.open_palette(engine, app, scope);
+				self.open_palette(engine, self.active_window, scope);
 			}
-			views::palette::Kind::MainScreen => return engine.ctx_mut().layers.push(Layer::Home),
-			views::palette::Kind::BrowseGym => return self.open_palette(engine, app, views::palette::Scope::Gyms),
-			views::palette::Kind::Gym => return self.open_gym(engine, app, id),
-			views::palette::Kind::Waypoint(index) => return self.go_to(engine, app, index),
-			views::palette::Kind::SaveWaypoint => return self.save_view(engine, app, false),
-			views::palette::Kind::SaveCamera => return self.save_view(engine, app, true),
-			views::palette::Kind::Entity(entity) => return self.look_at(engine, app, entity),
-			// Only the folders palette lists folders, which picking an entry answers.
-			views::palette::Kind::Folder => return,
-			_ => {
-				self.spawn_carry(engine, app, entry, held);
-				return;
+			views::palette::Kind::MainScreen => engine.ctx_mut().layers.push(Layer::Home),
+			views::palette::Kind::BrowseGym => {
+				self.open_palette(engine, self.active_window, views::palette::Scope::Gyms);
 			}
-		}
-		let opened = app.inspector().read_source_asset(id).and_then(|bytes| {
-			let text = String::from_utf8(bytes).map_err(|_| {
-				format!(
-					"'{id}' isn't text. The most likely cause is a binary file named as a graph. Open a `.bemx` file saved as UTF-8 text."
-				)
-			})?;
-			views::graph::Graph::open(id, &text)
-		});
-		match opened {
-			Ok(graph) => self.queue_resource(id, Layer::Graph(graph), None),
-			Err(error) => log::warn!("The editor couldn't open the material graph. {error}"),
-		}
-	}
-
-	/// Opens the material variant `id` in a window of its own, with its parent's parameters and the values it gives
-	/// them.
-	pub(super) fn open_variant(&mut self, app: &mut GraphicsApplication, id: &str) {
-		let opened = create::read_material(app, id)
-			.and_then(|source| views::variant::Variant::open(id, source, |parent| create::read_material(app, parent)));
-		match opened {
-			Ok(variant) => self.queue_resource(id, Layer::Variant(variant), Some(PendingPreview::Material)),
-			Err(error) => log::warn!("The editor couldn't open the variant. {error}"),
+			views::palette::Kind::Gym => self.open_gym(engine, id),
+			views::palette::Kind::Waypoint(index) => self.go_to(engine, index),
+			views::palette::Kind::SaveWaypoint => self.save_view(engine, false),
+			views::palette::Kind::SaveCamera => self.save_view(engine, true),
+			views::palette::Kind::Entity(entity) => self.look_at(engine, entity),
+			views::palette::Kind::Folder => {}
+			_ => self.spawn_carry(engine, entry, held),
 		}
 	}
 
 	/// Opens the mesh `id` in a window of its own once it's read, which bakes it first when it's missing or stale.
-	pub(super) fn open_mesh(&mut self, app: &GraphicsApplication, id: &str) {
-		self.preparing.open_mesh(app.inspector(), id);
+	pub(super) fn open_mesh(&mut self, id: &str) {
+		self.preparing.open_mesh(&self.inspector, id);
 	}
 
 	/// Shows the read mesh `id` in a window of its own, on the stage, framed by the box that holds it.
@@ -228,66 +188,5 @@ impl EditorState {
 			}
 			Err(error) => toast_failure(engine, &format!("The editor couldn't preview '{id}'. {error}")),
 		}
-	}
-
-	/// Opens the texture source image `id` in the preview panel, in place of any texture it showed.
-	///
-	/// The image decodes on this thread, which holds the frame for as long as a large image takes to decode; it's
-	/// what a click asked for, once.
-	pub(super) fn open_texture(&mut self, app: &mut GraphicsApplication, id: &str) {
-		// The panel never shows a texture larger than this, so a larger one is scaled down before it's uploaded.
-		const LONGEST: u32 = 1024;
-		let preview = app
-			.inspector()
-			.read_source_asset(id)
-			.and_then(|bytes| resource_management::processing::processors::preview_rgba8(&bytes, LONGEST));
-		match preview {
-			Ok(preview) => {
-				// The panel shows the picture even when the settings can't be read, as from a malformed sidecar.
-				let settings = app
-					.inspector()
-					.image_settings(id)
-					.inspect_err(|error| log::warn!("The editor couldn't show the settings of '{id}'. {error}"))
-					.ok();
-				let texture = views::layers::Texture {
-					id: id.to_owned(),
-					preview,
-					settings,
-				};
-				self.queue_resource(id, Layer::Texture(texture), None);
-			}
-			Err(error) => log::warn!("The editor couldn't preview '{id}'. {error}"),
-		}
-	}
-}
-
-/// Writes the setting the texture's properties panel changed to the texture's sidecar, and reads back what the
-/// texture now bakes with, for the panel to show.
-pub(super) fn edit_texture(
-	engine: &mut Engine<Shell>,
-	app: &GraphicsApplication,
-	setting: resource_management::asset::ImageSetting,
-) {
-	let Some(texture) = engine.ctx_mut().layers.texture_mut() else {
-		return;
-	};
-	let inspector = app.inspector();
-	match inspector
-		.set_image_setting(&texture.id, setting)
-		.and_then(|()| inspector.image_settings(&texture.id))
-	{
-		Ok(settings) => texture.settings = Some(settings),
-		Err(error) => log::warn!("The editor couldn't change the settings of '{}'. {error}", texture.id),
-	}
-}
-
-/// Writes the parameter the variant window changed to the variant's file, which the game then bakes again.
-pub(super) fn edit_variant(engine: &mut Engine<Shell>, app: &GraphicsApplication, name: &str, value: serde_json::Value) {
-	let Some(variant) = engine.ctx_mut().layers.variant_mut() else {
-		return;
-	};
-	let source = variant.set(name, value);
-	if let Err(error) = app.inspector().write_source_asset(&variant.id, &source) {
-		log::warn!("The editor couldn't save '{}'. {error}", variant.id);
 	}
 }

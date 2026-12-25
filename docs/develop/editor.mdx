@@ -4,8 +4,30 @@ description: Understand how the editor's panels are put together from its kit, a
 icon: PencilRuler
 ---
 
-Read this page before you change the editor's panels or how it browses a gym.
+Read this page before you change the editor's architecture, panels, or how it browses a gym.
 To use the editor from an application, follow [Add the editor](/docs/use/editor).
+
+## Architecture
+
+The editor is a decoupled slim client that runs on a dedicated thread (`Byte Editor`), separated from the game loop by
+two narrow boundaries:
+
+- **Engine debug services (`DefaultInspector`).** Every read and mutation of engine state—entity snapshots,
+  incremental entity and log events, non-blocking message queuing (`TransformationUpdate`, `NameUpdate`, camera/light
+  updates, deletion), runtime configuration parameters and updates, screen picking and physics raycasting, viewport and
+  debug camera control, level/prefab spawning, level origins, and prioritized asynchronous asset/thumbnail/source I/O—goes through `DefaultInspector`. The HTTP inspector exposes the same services, so external tools and local webpages
+  can inspect and command the engine over the same contract.
+- **Overlay presentation (`editor/host.rs`).** `OverlayHost` is the only editor module that touches
+  `GraphicsApplication`, `Renderer`, input sinks, or the preview `Stage`. It runs inside a lightweight per-tick host
+  hook registered by `editor::install`, forwarding pointer/keyboard/action events and preview pick results to
+  `OverlayClient`, and applying rendered UI snapshots, gizmo updates, ASCII transitions, window requests, and preview
+  stage commands produced by the editor thread.
+
+Because the editor thread never calls synchronous engine `MessageBus` sends, asset `block_on` calls, or world queries
+directly:
+
+- Slow engine ticks, GPU stalls, or backpressured message channels never block editor UI interaction.
+- Slow editor UI layout, file saves, asset scans, or thumbnail decodes never stall the game loop.
 
 ## Kit
 
@@ -106,24 +128,27 @@ reduced-motion rule, and all three BESL shaders in the VM.
 ## Assets
 
 The designer works with assets and never bakes one on purpose. The palette
-lists them with `DefaultInspector::assets`, which merges the source files with
-the resource store; the [assets reference](/docs/reference/inspector#assets)
-defines the list. Using an asset requests it, which bakes it when it's missing
-or stale.
+lists them with `DefaultInspector::assets_async`, which merges the source files with
+the resource store on the inspector's persistent prioritized `AssetWorker`; the
+[assets reference](/docs/reference/inspector#assets) defines the list. Using an
+asset requests it asynchronously, which bakes it when it's missing or stale.
 
-A pick reads its asset on a thread of its own (`editor/preparing.rs`), and
-`Editor::adopt_prepared` acts on it in a later frame. A placed mesh spawns at
-once, and the renderer draws it when its bake ends. A model file's format
-doesn't say whether it holds a mesh, so an unbaked one also reads its class,
-and one that holds no mesh is removed again.
+A pick or palette open submits an `AsyncRequest` (`editor/preparing.rs`) on the
+interactive lane, while thumbnails run on the background lane and cancel
+automatically when dropped (such as when the palette closes). `EditorState::adopt_prepared`
+acts on completed results on the editor thread without ever blocking the UI or
+game loop. A placed mesh spawns at once via `DefaultInspector::request_level`,
+and the renderer draws it when its bake ends. A model file's format doesn't say
+whether it holds a mesh, so an unbaked one also reads its class, and one that
+holds no mesh is removed again.
 
 A change must keep these rules:
 
 | Rule | Why |
 | --- | --- |
-| List what can be used through `assets`, in one call for all its classes. | Each call walks the asset directory on the frame's thread. |
+| List what can be used through `assets_async`, in one call for all its classes. | Keeps palette opening instant and avoids blocking the editor or game thread. |
 | Never ask for the thumbnail of an unbaked asset. | A thumbnail bakes its source, so browsing would start bakes. |
-| Never read a picked asset on the frame's thread. | Its bake can take seconds. |
+| Never block on asset I/O from the editor or game thread. | Baking can take seconds; submit through `DefaultInspector`'s async worker and poll in `preparing.rs`. |
 
 `assets_lists_each_source_and_stored_resource_once_and_says_whether_it_is_baked`
 in `crates/resource-management/src/asset/manager/tests.rs` guards the list.
@@ -132,13 +157,15 @@ in `crates/resource-management/src/asset/manager/tests.rs` guards the list.
 
 The editor saves into the `.level` source, never into the baked resource, which
 only caches it. `editor/saving.rs` keeps the sum of every operation that
-`Editor::apply` applied since the last save, and
+`EditorState::apply` applied since the last save, and
 [Saving](/docs/reference/editor/history-management#saving) defines what a save
 writes.
 
 - **Finding the file.** `Spawner::spawn` publishes a `LevelOrigin` on each
-  spawn's root. It turns a handle into a spawn index, and
-  `LevelText::spawn_order` turns a spawn index into a position in the file.
+  spawn's root, which `DefaultInspector` watches under the `level_origin`
+  property. `Saving::sync_origins` reads `DefaultInspector::level_origins()`,
+  turning a handle into a spawn index, and `LevelText::spawn_order` turns a
+  spawn index into a position in the file.
 - **Changing the text.** `LevelText` replaces only the bytes of the changed
   payloads. A small scanner finds them in one pass: the `json5` parser reports
   no positions, and `sonic-rs` and `serde_json` reject the comments and unquoted
@@ -147,14 +174,15 @@ writes.
   `EditedLevel` therefore counts places as if nothing was ever removed, and
   turns a place into a position only to change the text.
 - **Coming back.** The game forgets a deleted entity, so undoing a deletion
-  spawns it from its source under a new handle. `Editor::restore` then points
-  the history, the unsaved changes, and the operations still to apply at that
-  handle. When no save read the file since the deletion, the undo reads it on
-  the frame's thread, about a quarter of a second for a 27 MB level in an unoptimized build.
-- **Off the frame.** A save reads, changes, and writes on a thread of its own.
-  In an unoptimized build, changing 1,000 of the 62,660 entities of a 27 MB
-  level takes about a quarter of a second, nearly all of it the scan. Replacing
-  the file takes about 10 ms of that.
+  spawns it from its source under a new handle. When no save read the file since
+  the deletion, the editor reads the source asynchronously through
+  `DefaultInspector::read_source_asset_async` and requests the spawn through
+  `DefaultInspector::request_level`, then `EditorState::restore` points the
+  history, the unsaved changes, and the operations still to apply at the new
+  handle.
+- **Off the frame.** A save reads, changes, and writes asynchronously through
+  `DefaultInspector`'s asset worker so neither the game loop nor the editor UI
+  blocks.
 - **No bake first.** A save doesn't check the level, which would cost over a
   second. The bake that follows the write reports what's wrong with it.
 - **No loop.** The write makes the asset watcher bake the level again. Baking
@@ -166,9 +194,9 @@ A change must keep these rules:
 | Rule | Why |
 | --- | --- |
 | Save the editor's operations, never the scene's state. | Physics and gameplay move entities too, and a level is what the designer made. |
-| Record an operation only in `Editor::apply`. | Edits, undos, and redos all go through it, so the sum stays right without watching the history. |
+| Record an operation only in `EditorState::apply`. | Edits, undos, and redos all go through it, so the sum stays right without watching the history. |
 | Add entities after the last one. | Places of the entities already in the scene stay right. |
-| Let the save's thread own the `SavedScene`, and wait for it before touching one. | Each entity's place has one owner, and a deletion can't race the save that moves it. |
+| Keep `SavedScene` owned on the editor thread across async source reads/writes. | Each entity's place has one owner, and a deletion can't race the save that moves it. |
 | Tell the user about a change no file can take. | They would lose it without knowing. |
 
 The tests in `editor/saving.rs` and in
@@ -177,23 +205,25 @@ The tests in `editor/saving.rs` and in
 ## Gyms
 
 A gym is any `.level` source that the designer browses to pick an asset to
-place. The **Browse gym** command lists the `.level` sources, and picking one
-pushes a `Layer::Gym` (`editor/gym.rs`) in the palette's place.
+place. The **Browse gym** command lists the `.level` sources asynchronously, and
+picking one pushes a `Layer::Gym` (`editor/gym.rs`) in the palette's place.
 
-- **Stage, not world.** The editor spawns the gym onto its preview stage
-  (`editor/views/preview.rs`) through `DefaultInspector::spawn_level_in`, with the
-  stage's message scope, so no game system follows its components. The gym
-  owns one stage slot, whose camera the editor's `Fly` moves. Closing the gym
-  deletes the spawn's root, which deletes everything the spawn added, and frees
-  the slot.
-- **Picking.** A click in the panel's picture sends a `ScreenSceneQuery` to the slot's
-  camera, at the click's pixel in the slot's render image. The query and its
-  answer go on the stage's scope (`Stage::ask` and `Stage::answered`), because
-  only the stage's own pipeline draws that camera: the world's pipeline answers
-  a query about it with no entity. The entity it finds
-  is traced back to the gym entity that placed it: `Loaded::placer` turns the
-  handle's offset from the root into a spawn index, which is the entity itself
-  or the instance whose prefab spawned it, at any depth. This follows the
+- **Stage, not world.** The editor thread loads the gym source asynchronously
+  and sends `OverlayCommand::OpenGym` to `OverlayHost`, which spawns the gym
+  onto its preview stage (`editor/views/preview.rs`) through
+  `DefaultInspector::spawn_level_in`, with the stage's message scope, so no game
+  system follows its components. The gym owns one stage slot, whose camera the
+  editor's `Fly` steers via `OverlayCommand::UpdatePreviewCamera`. Closing the
+  gym sends `OverlayCommand::ClosePreview`, deleting the spawn's root and
+  freeing the slot.
+- **Picking.** A click in the panel's picture sends `OverlayCommand::PickPreview`
+  to `OverlayHost`, which sends a `ScreenSceneQuery` on the stage's scope
+  (`Stage::ask` and `Stage::answered`) and returns `HostEvent::PreviewPicked` to
+  the editor thread, because only the stage's own pipeline draws that camera:
+  the world's pipeline answers a query about it with no entity. The entity it
+  finds is traced back to the gym entity that placed it: `Loaded::placer` turns
+  the handle's offset from the root into a spawn index, which is the entity
+  itself or the instance whose prefab spawned it, at any depth. This follows the
   handle order in [spawning](/docs/reference/assets/levels#spawning). `bake_level`
   then returns each spawn index's position in the file, so the editor reads
   that entity's source.

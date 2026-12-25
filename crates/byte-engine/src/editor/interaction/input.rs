@@ -6,11 +6,14 @@
 
 #![expect(
 	clippy::disallowed_types,
-	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
+	reason = "The input layer closure is `'static` and shares the capture flag with the dedicated editor thread"
 )]
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{
+	Arc,
+	atomic::{AtomicBool, Ordering},
+	mpsc::Sender,
+};
 
 use crate::application::graphics::GraphicsApplication;
 use crate::configuration::constants::{forward, right, up};
@@ -20,7 +23,8 @@ use crate::input::{
 	Types,
 };
 
-/// The `Actions` struct names the editor's actions, so [`crate::editor::Editor::frame`] can tell the resolved ones apart.
+/// The `Actions` struct names the editor's actions, so the editor thread can tell the resolved ones apart.
+#[derive(Clone)]
 pub(crate) struct Actions {
 	pub(crate) pointer: ActionHandle,
 	pub(crate) scroll: ActionHandle,
@@ -48,39 +52,40 @@ impl Actions {
 	}
 }
 
-/// The `Layer` struct is the state the editor's input layer shares with the editor, which reads what the layer
-/// resolved and decides whether it's open.
-#[derive(Default)]
-pub(crate) struct Layer {
-	/// Whether the layer captures the game's input.
-	pub(crate) open: bool,
-	/// The actions the layer resolved since the editor last read them, in arrival order.
-	pub(crate) resolved: Vec<ResolvedAction>,
-}
-
-/// Adds the editor's input layer to `app` and returns its actions and the state it shares.
-pub(crate) fn install(app: &mut GraphicsApplication) -> (Actions, Rc<RefCell<Layer>>) {
+/// Adds the editor's input layer to `app`, forwarding resolved actions non-blockingly via `on_action` and reading
+/// `capturing` atomically to decide whether to capture the game's input.
+pub(crate) fn install(
+	app: &mut GraphicsApplication,
+	capturing: Arc<AtomicBool>,
+	actions_tx: Sender<ResolvedAction>,
+	wake: impl Fn() + Send + 'static,
+) -> Actions {
 	// The editor's actions are its own, so nothing else listens for them.
 	let channel = app.messages().channel();
 	let (collector, _) = app.actions_mut();
 	let mut sink = InputSink::new(collector.add_sink(), channel);
 	let actions = declare(&mut sink, collector);
+	let toggle = actions.toggle;
 
-	let layer = Rc::new(RefCell::new(Layer::default()));
-	let shared = Rc::clone(&layer);
 	app.add_input_layer(move |collector| {
-		let mut layer = shared.borrow_mut();
-		let Layer { open, resolved } = &mut *layer;
+		let open = capturing.load(Ordering::Acquire);
+		let mut sent = false;
 		sink.pull(collector, |action| {
-			resolved.push(*action);
-			Capture::when(*open)
+			if open || action.action == toggle {
+				let _ = actions_tx.send(*action);
+				sent = true;
+			}
+			Capture::when(open)
 		});
 		// While open, the game sees nothing, not even keys the editor has no action for.
-		if *open {
+		if open {
 			sink.capture_pending(collector);
 		}
+		if sent {
+			wake();
+		}
 	});
-	(actions, layer)
+	actions
 }
 
 /// The keys that fly the editor's camera, and the way each pushes it.
@@ -92,6 +97,12 @@ const FLY_KEYS: [(&str, fn() -> Axis3); 6] = [
 	("Keyboard.Space", || up().into()),
 	("Keyboard.LeftShift", || (-up()).into()),
 ];
+
+/// Creates the editor's actions on `sink` for unit tests without a running application.
+#[cfg(test)]
+pub(crate) fn declare_for_test(sink: &mut InputSink, collector: &InputCollector) -> Actions {
+	declare(sink, collector)
+}
 
 /// Creates the editor's actions on `sink`.
 fn declare(sink: &mut InputSink, collector: &InputCollector) -> Actions {

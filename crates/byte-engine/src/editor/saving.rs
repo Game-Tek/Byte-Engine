@@ -20,9 +20,8 @@ use crate::gameplay::level::LevelOrigin;
 const TOLERANCE: f64 = 1e-4;
 
 /// The `Saving` struct keeps what the editor changed since the last save, and the levels it can save it into.
+#[derive(Default)]
 pub(super) struct Saving {
-	origins: DefaultListener<CreateMessage<LevelOrigin>>,
-	deletions: DefaultListener<DeleteMessage>,
 	/// Empty while a save is under way, whose thread has it.
 	scene: SavedScene,
 	/// The sum of the operations applied since the last save, one per component.
@@ -125,42 +124,35 @@ enum Found {
 const CHANGED_OUTSIDE: &str = "The most likely cause is that the file changed outside the editor, or that its bake merges it or cuts it into cells, so its entities aren't the scene's. Undo the outside change, or restart the application to load it.";
 
 impl Saving {
-	/// Follows the levels that spawn into `app`'s world from now on.
-	pub(super) fn new(app: &GraphicsApplication) -> Self {
-		Self::following(
-			app.world().factory::<LevelOrigin>().listener(),
-			app.world().channel::<DeleteMessage>().listener(),
-		)
-	}
-
-	fn following(origins: DefaultListener<CreateMessage<LevelOrigin>>, deletions: DefaultListener<DeleteMessage>) -> Self {
-		Self {
-			origins,
-			deletions,
-			scene: SavedScene::default(),
-			unsaved: Vec::new(),
-			unsavable: Vec::new(),
-			writing: None,
-			outcome: None,
-		}
-	}
-
-	/// Takes in the levels that spawned and went since the last call, unless a save is under way.
-	pub(super) fn follow(&mut self) {
+	/// Reconciles live level origins reported by `DefaultInspector::level_origins`, adding newly spawned `.level`
+	/// files and marking deleted spawns as no longer live. Works even when attached mid-run.
+	pub(super) fn sync_origins(&mut self, live_origins: &[(Handle, LevelOrigin)]) {
 		if self.writing.is_some() {
 			return;
 		}
-		while let Some(origin) = self.origins.read() {
+		for (root, origin) in live_origins {
 			// Levels made in memory, such as those the editor places meshes with, have no file. Neither has a level's cell.
-			if origin.data().id.ends_with(".level") {
-				self.scene.add_spawn(origin.handle(), origin.data().clone());
+			if !origin.id.ends_with(".level") {
+				continue;
+			}
+			let already_tracked = self
+				.scene
+				.levels
+				.iter()
+				.flat_map(|level| &level.spawns)
+				.any(|spawn| spawn.root == *root);
+			if !already_tracked {
+				self.scene.add_spawn(*root, origin.clone());
 			}
 		}
-		while let Some(deletion) = self.deletions.read() {
-			for spawn in self.scene.levels.iter_mut().flat_map(|level| &mut level.spawns) {
-				spawn.live &= spawn.root != *deletion.handle();
-			}
+		for spawn in self.scene.levels.iter_mut().flat_map(|level| &mut level.spawns) {
+			spawn.live = live_origins.iter().any(|(root, _)| *root == spawn.root);
 		}
+	}
+
+	/// Returns whether a background save is currently running.
+	pub(super) fn is_saving(&self) -> bool {
+		self.writing.is_some()
 	}
 
 	/// Adds `operation`, which the editor applied, to what's unsaved. Entities come and go through [`Self::place`],
@@ -717,7 +709,7 @@ fn write_fields(fields: &mut Map<String, Value>, from: &Transform, to: &Transfor
 
 impl EditorState {
 	/// Starts saving what the editor changed into the levels it belongs to, on a thread of its own.
-	pub(super) fn save_levels(&mut self, engine: &mut Engine<Shell>, app: &GraphicsApplication) {
+	pub(super) fn save_levels(&mut self, engine: &mut Engine<Shell>) {
 		// A save under way holds changes this one would have to build on.
 		if self.saving.writing.is_some() {
 			engine
@@ -726,7 +718,7 @@ impl EditorState {
 				.post(log::Level::Info, "Still saving. Save again once it's done.");
 			return;
 		}
-		let inspector = app.inspector().clone();
+		let inspector = self.inspector.clone();
 		let scene = std::mem::take(&mut self.saving.scene);
 		let operations = std::mem::take(&mut self.saving.unsaved);
 		let unsavable = std::mem::take(&mut self.saving.unsavable);
@@ -748,8 +740,8 @@ impl EditorState {
 	}
 }
 
-impl Editor {
-	/// Takes in a save that finished since the last frame, and says in toasts which levels it wrote, which failed, and
+impl EditorRuntime {
+	/// Takes in a save that finished since the last tick, and says in toasts which levels it wrote, which failed, and
 	/// how many entities have changes no file can take.
 	pub(super) fn finish_save(&mut self) {
 		if self.state.saving.writing.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -797,7 +789,6 @@ mod tests {
 	use serde_json::json;
 
 	use super::*;
-	use crate::core::messaging::message_bus::MessageScope;
 
 	/// The scene holds this level, with `post` spawned first though the file holds it last.
 	const LEVEL: &str = "{\n\tentities: [\n\t\t{ parent: \"post\", components: { transform: { position: [1, 0, 0] } } }, // sign\n\t\t{ id: \"post\" },\n\t],\n}\n";
@@ -814,11 +805,7 @@ mod tests {
 
 	impl Rig {
 		fn new(file: &str, transform: Transform) -> Self {
-			let world = MessageScope::standalone("world");
-			let mut saving = Saving::following(
-				world.factory::<LevelOrigin>().listener(),
-				world.channel::<DeleteMessage>().listener(),
-			);
+			let mut saving = Saving::default();
 			let entities = LevelText::new(file).unwrap().entity_count() as u32;
 			let root = Handle::run(entities + 1);
 			let origin = LevelOrigin {
@@ -826,8 +813,7 @@ mod tests {
 				entities,
 				transform,
 			};
-			world.factory::<LevelOrigin>().derive(root, origin);
-			saving.follow();
+			saving.sync_origins(&[(root, origin)]);
 			Self {
 				saving,
 				file: RefCell::new(file.to_owned()),

@@ -6,6 +6,7 @@
 pub struct DebugSceneManager {
 	frame: Option<ghi::FrameKey>,
 	debug_meshes: DebugMeshStore,
+	primitives: Option<super::primitives::PrimitiveDebugStore>,
 	meshes: DebugMeshes,
 }
 
@@ -19,7 +20,39 @@ impl DebugSceneManager {
 		Self {
 			frame: None,
 			debug_meshes: DebugMeshStore::new(listener, delete_listener),
+			primitives: None,
 			meshes: DebugMeshes::new(context),
+		}
+	}
+
+	/// Attaches world renderer-primitive debug tracking controlled by `port` (`render.debug.primitives.*`).
+	pub(crate) fn with_primitives(
+		mut self,
+		world: &crate::core::messaging::message_bus::MessageScope,
+		port: crate::configuration::ConfigurationPort,
+	) -> Self {
+		self.primitives = Some(super::primitives::PrimitiveDebugStore::new(world, port));
+		self
+	}
+
+	/// Polls primitive debug configuration updates for render-on-demand wakeup.
+	pub(crate) fn poll_primitives_configuration(&mut self) -> bool {
+		self.primitives
+			.as_mut()
+			.is_some_and(super::primitives::PrimitiveDebugStore::poll_configuration)
+	}
+
+	/// Adopts renderer primitive creations, updates, deletions, and resolved transforms for the current frame.
+	pub(crate) fn update_primitives(&mut self, transforms: &crate::rendering::ShownTransforms) {
+		if let Some(primitives) = &mut self.primitives {
+			primitives.update(transforms);
+		}
+	}
+
+	/// Visits all enabled renderer-primitive debug meshes visible to `sink`.
+	pub(crate) fn visit_primitive_meshes(&self, sink: &crate::rendering::Sink, visit: impl FnMut(DebugMesh)) {
+		if let Some(primitives) = &self.primitives {
+			primitives.emit(sink, visit);
 		}
 	}
 
@@ -39,7 +72,7 @@ impl DebugSceneManager {
 			MeshKind::Cap => self.meshes.cap,
 			MeshKind::Sides => self.meshes.sides,
 			MeshKind::Box => self.meshes.r#box,
-			MeshKind::Cylinder => self.meshes.cylinder,
+			MeshKind::Line => self.meshes.line,
 			MeshKind::Ring => self.meshes.ring,
 		}
 	}
@@ -121,17 +154,17 @@ pub(crate) struct DebugMeshBuffers {
 	pub(crate) index_count: u32,
 }
 
-/// The `DebugMeshes` struct owns the canonical GPU meshes reused by every debug shape.
+/// The `DebugMeshes` struct owns the canonical line-list GPU meshes reused by every debug shape.
 struct DebugMeshes {
 	cap: DebugMeshBuffers,
 	sides: DebugMeshBuffers,
 	r#box: DebugMeshBuffers,
-	cylinder: DebugMeshBuffers,
+	line: DebugMeshBuffers,
 	ring: DebugMeshBuffers,
 }
 
 impl DebugMeshes {
-	/// Uploads the canonical unit cap, capsule sides, box, +Z cylinder, and XY ring used by shape transforms.
+	/// Uploads the canonical unit line-list cap, capsule sides, 12-edge box, +Z segment, and XY ring.
 	fn new(context: &mut ghi::implementation::Context) -> Self {
 		Self {
 			cap: upload_lines(
@@ -146,83 +179,46 @@ impl DebugMeshes {
 				context,
 				&[[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]].map(|[x, y]| vec![[x, y, -1.0], [x, y, 1.0]]),
 			),
-			r#box: upload_generated_mesh(context, &BoxMeshGenerator::new()),
-			cylinder: upload_cylinder(context),
+			r#box: upload_box(context),
+			line: upload_mesh(context, &[[0.0, 0.0, -1.0], [0.0, 0.0, 1.0]], &[0, 1]),
 			ring: upload_lines(context, &[arc(TAU, |sin, cos| [cos, sin, 0.0])]),
 		}
 	}
 }
 
-/// The `MeshKind` enum identifies one canonical mesh owned by the debug scene.
+/// The `MeshKind` enum identifies one canonical line-list mesh owned by the debug scene.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MeshKind {
 	/// The outline of the unit half sphere toward +Z: its rim, and two half circles that cross at its top.
 	Cap,
 	/// The four lines along the Z axis that join the outlines of two caps.
 	Sides,
+	/// The 12 outer edges of the unit cube `[-1, 1]^3`, without face diagonals.
 	Box,
-	Cylinder,
+	/// One unit segment from `-1` to `+1` on the local Z axis.
+	Line,
+	/// One unit circle in the XY plane.
 	Ring,
 }
 
-/// Converts one existing mesh generator into the position-only u16 layout used by debug pipelines.
-fn upload_generated_mesh(
-	context: &mut ghi::implementation::Context,
-	generator: &dyn crate::rendering::mesh::generator::MeshGenerator,
-) -> DebugMeshBuffers {
-	let positions = generator.positions().iter().map(|&(x, y, z)| [x, y, z]).collect::<Vec<_>>();
-	let indices = generator
-		.indices()
-		.iter()
-		.map(|&index| {
-			u16::try_from(index).expect(
-				"Debug mesh index is too large. The most likely cause is that a unit debug mesh exceeded the GHI u16 mesh-index contract.",
-			)
-		})
-		.collect::<Vec<_>>();
-
-	upload_mesh(context, &positions, &indices)
-}
-
-/// Builds a closed unit cylinder extending from -1 to +1 on the local Z axis.
-fn upload_cylinder(context: &mut ghi::implementation::Context) -> DebugMeshBuffers {
-	const SEGMENTS: usize = 12;
-	let mut positions = Vec::with_capacity(SEGMENTS * 2 + 2);
-	for segment in 0..SEGMENTS {
-		let angle = std::f32::consts::TAU * segment as f32 / SEGMENTS as f32;
-		let (sin, cos) = angle.sin_cos();
-		positions.push([cos, sin, -1.0]);
-		positions.push([cos, sin, 1.0]);
-	}
-	let bottom_center = positions.len() as u16;
-	positions.push([0.0, 0.0, -1.0]);
-	let top_center = positions.len() as u16;
-	positions.push([0.0, 0.0, 1.0]);
-
-	let mut indices = Vec::with_capacity(SEGMENTS * 12);
-	for segment in 0..SEGMENTS {
-		let next = (segment + 1) % SEGMENTS;
-		let bottom = (segment * 2) as u16;
-		let top = bottom + 1;
-		let next_bottom = (next * 2) as u16;
-		let next_top = next_bottom + 1;
-		indices.extend_from_slice(&[
-			bottom,
-			next_bottom,
-			top,
-			top,
-			next_bottom,
-			next_top,
-			bottom_center,
-			next_bottom,
-			bottom,
-			top_center,
-			top,
-			next_top,
-		]);
-	}
-
-	upload_mesh(context, &positions, &indices)
+/// Builds the 12 clean outer edges of the unit cube `[-1, 1]^3` as a line list.
+fn upload_box(context: &mut ghi::implementation::Context) -> DebugMeshBuffers {
+	const CORNERS: [[f32; 3]; 8] = [
+		[-1.0, -1.0, -1.0],
+		[1.0, -1.0, -1.0],
+		[-1.0, 1.0, -1.0],
+		[1.0, 1.0, -1.0],
+		[-1.0, -1.0, 1.0],
+		[1.0, -1.0, 1.0],
+		[-1.0, 1.0, 1.0],
+		[1.0, 1.0, 1.0],
+	];
+	const EDGES: [u16; 24] = [
+		0, 1, 1, 3, 3, 2, 2, 0, // -Z face
+		4, 5, 5, 7, 7, 6, 6, 4, // +Z face
+		0, 4, 1, 5, 2, 6, 3, 7, // Z rails
+	];
+	upload_mesh(context, &CORNERS, &EDGES)
 }
 
 /// Returns points along the unit circle from angle zero to `angle`. `point` places the sine and the cosine of an angle.
@@ -237,16 +233,15 @@ fn arc(angle: f32, point: impl Fn(f32, f32) -> [f32; 3]) -> Vec<[f32; 3]> {
 		.collect()
 }
 
-/// Uploads lines through the points of each of `lines`. The debug pipelines rasterize the edges of triangles, so each
-/// line is a band toward the origin, too thin to tell from a line.
+/// Uploads polylines as a pure hardware `LineList` index buffer.
 fn upload_lines(context: &mut ghi::implementation::Context, lines: &[Vec<[f32; 3]>]) -> DebugMeshBuffers {
-	const INNER_SCALE: f32 = 0.998;
 	let (mut positions, mut indices) = (Vec::new(), Vec::new());
 	for line in lines {
 		let first = positions.len() as u16;
-		positions.extend(line.iter().flat_map(|&point| [point, point.map(|axis| axis * INNER_SCALE)]));
+		positions.extend_from_slice(line);
 		for segment in 1..line.len() as u16 {
-			indices.extend([0, 2, 1, 1, 2, 3].map(|corner| first + (segment - 1) * 2 + corner));
+			indices.push(first + segment - 1);
+			indices.push(first + segment);
 		}
 	}
 	upload_mesh(context, &positions, &indices)
@@ -458,8 +453,5 @@ use crate::{
 		messaging::listener::{DefaultListener, Listener as _},
 		messaging::message::DeleteMessage,
 	},
-	rendering::{
-		debug::{DebugMesh, DebugShape},
-		mesh::generator::BoxMeshGenerator,
-	},
+	rendering::debug::{DebugMesh, DebugShape},
 };

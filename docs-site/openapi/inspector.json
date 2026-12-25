@@ -2,8 +2,8 @@
 	"openapi": "3.2.0",
 	"info": {
 		"title": "Byte Engine HTTP Inspector API",
-		"version": "0.3.0",
-		"description": "Inspect and control a running headed Byte Engine application through its loopback HTTP server. The inspector listens on port 6680 and does not provide authentication. Keep it bound to the loopback interface."
+		"version": "0.4.0",
+		"description": "Inspect and control a running headed Byte Engine application through its loopback HTTP server. The inspector listens on port 6680, enables loopback-only CORS for local debug webpages, and does not provide authentication. Keep it bound to the loopback interface."
 	},
 	"servers": [
 		{
@@ -331,6 +331,179 @@
 				}
 			}
 		},
+		"/assets/folders": {
+			"get": {
+				"operationId": "listAssetFolders",
+				"summary": "List source asset folders",
+				"description": "Returns every folder under the asset directory that holds a source asset, starting with `/`. Development builds only.",
+				"tags": ["Inspection"],
+				"responses": {
+					"200": {
+						"description": "Sorted folder paths ending with `/`.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "array",
+									"items": {
+										"type": "string"
+									}
+								},
+								"example": ["/", "levels/", "materials/"]
+							}
+						}
+					},
+					"503": {
+						"description": "Source assets are unavailable in this build or could not be listed.",
+						"content": {
+							"text/plain": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorMessage"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/assets/mesh": {
+			"get": {
+				"operationId": "inspectMeshAsset",
+				"summary": "Inspect mesh metadata",
+				"description": "Returns stored metadata for one mesh asset (primitives, material list, bounds, detail level counts, and skeleton presence) without geometry buffers. Bakes the mesh first when missing or stale in development builds.",
+				"tags": ["Inspection"],
+				"parameters": [
+					{
+						"name": "id",
+						"in": "query",
+						"required": true,
+						"description": "Mesh asset ID.",
+						"schema": {
+							"type": "string",
+							"minLength": 1
+						},
+						"example": "crate.glb"
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "Mesh metadata summary.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"404": {
+						"description": "No mesh exists under the given ID or it failed to bake.",
+						"content": {
+							"text/plain": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorMessage"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/assets/thumbnail": {
+			"get": {
+				"operationId": "getAssetThumbnail",
+				"summary": "Get an asset thumbnail",
+				"description": "Returns a 128x128 PNG thumbnail for a mesh, material, variant, or image asset. Development builds only.",
+				"tags": ["Inspection"],
+				"parameters": [
+					{
+						"name": "id",
+						"in": "query",
+						"required": true,
+						"description": "Asset ID.",
+						"schema": {
+							"type": "string",
+							"minLength": 1
+						},
+						"example": "crate.glb"
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "128x128 PNG thumbnail.",
+						"content": {
+							"image/png": {
+								"schema": {
+									"type": "string",
+									"format": "binary"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"404": {
+						"description": "Asset has no thumbnail or could not be decoded.",
+						"content": {
+							"text/plain": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorMessage"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/assets/image-settings": {
+			"get": {
+				"operationId": "getImageSettings",
+				"summary": "Read resolved image settings",
+				"description": "Returns the effective baking settings (semantic, color space, mips, compression, coverage, CPU readability, and sidecar status) for a standalone image source asset. Development builds only.",
+				"tags": ["Inspection"],
+				"parameters": [
+					{
+						"name": "id",
+						"in": "query",
+						"required": true,
+						"description": "Image source asset ID.",
+						"schema": {
+							"type": "string",
+							"minLength": 1
+						},
+						"example": "textures/rock_albedo.jpg"
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "Resolved image settings.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"404": {
+						"description": "Image source asset was not found or settings could not be resolved.",
+						"content": {
+							"text/plain": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorMessage"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
 		"/resources": {
 			"get": {
 				"operationId": "listResources",
@@ -422,6 +595,9 @@
 						"application/json": {
 							"schema": {
 								"oneOf": [
+									{
+										"$ref": "#/components/schemas/NameUpdateMessage"
+									},
 									{
 										"$ref": "#/components/schemas/TransformationUpdateMessage"
 									},
@@ -602,6 +778,213 @@
 					},
 					"400": {
 						"description": "The body is not an object with exactly `parameter` and `value`.",
+						"content": {
+							"text/plain": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorMessage"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/configuration/parameters": {
+			"get": {
+				"operationId": "listConfigurationParameters",
+				"summary": "List declared configuration parameters",
+				"description": "Returns every runtime configuration parameter declared by engine systems, with its full name, accepted value rules, and current effective value.",
+				"tags": ["Inspection"],
+				"responses": {
+					"200": {
+						"description": "Declared runtime parameters.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "array",
+									"items": {
+										"type": "object"
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/streams": {
+			"get": {
+				"operationId": "listDebugStreams",
+				"summary": "Read retained debug data streams",
+				"description": "Returns the latest retained JSON snapshot for every registered debug data stream, keyed by stream name.",
+				"tags": ["Inspection"],
+				"responses": {
+					"200": {
+						"description": "Map of stream name to latest retained JSON value.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"additionalProperties": true
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/viewport": {
+			"get": {
+				"operationId": "getViewport",
+				"summary": "Read main viewport state",
+				"description": "Returns the main window handle, game camera handle, active camera handle, whether a debug camera override is active, pixel extent, and the latest rendered view matrices.",
+				"tags": ["Inspection"],
+				"responses": {
+					"200": {
+						"description": "Current viewport snapshot.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ViewportSnapshot"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/viewport/camera": {
+			"post": {
+				"operationId": "setDebugCamera",
+				"summary": "Set or release the debug camera",
+				"description": "Attaches or updates an engine-managed debug camera override on the main window without moving the game's camera. Send `{\"transform\": ...}` (with optional `camera` settings) to set it, or `{\"release\": true}` to restore the game camera.",
+				"tags": ["Control"],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/ViewportCameraRequest"
+							}
+						}
+					}
+				},
+				"responses": {
+					"204": {
+						"description": "The debug camera command was queued for the next tick."
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					}
+				}
+			},
+			"delete": {
+				"operationId": "releaseDebugCamera",
+				"summary": "Release the debug camera",
+				"description": "Releases the engine-managed debug camera override and hands the main window back to the game camera.",
+				"tags": ["Control"],
+				"responses": {
+					"204": {
+						"description": "The release command was queued for the next tick."
+					}
+				}
+			}
+		},
+		"/queries/pick": {
+			"post": {
+				"operationId": "screenPick",
+				"summary": "Pick an entity at a screen pixel",
+				"description": "Submits a GPU screen scene query for the given pixel coordinates (and optional camera handle) and returns the picked entity handle, or `null` when nothing was hit.",
+				"tags": ["Inspection"],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/PickRequest"
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "Screen pick result.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/PickResponse"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"429": {
+						"description": "The spatial query queue is full.",
+						"content": {
+							"text/plain": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorMessage"
+								}
+							}
+						}
+					},
+					"504": {
+						"description": "No graphics frame answered the pick within 5 seconds.",
+						"content": {
+							"text/plain": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorMessage"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/queries/raycast": {
+			"post": {
+				"operationId": "physicsRaycast",
+				"summary": "Cast a ray against the physics world",
+				"description": "Submits a physics raycast from `origin` along `direction` up to `max_distance` and returns the nearest hit, or `null` when nothing was hit.",
+				"tags": ["Inspection"],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/RaycastRequest"
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "Raycast result.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/RaycastResponse"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"429": {
+						"description": "The spatial query queue is full.",
+						"content": {
+							"text/plain": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorMessage"
+								}
+							}
+						}
+					},
+					"504": {
+						"description": "No application tick answered the raycast within 5 seconds.",
 						"content": {
 							"text/plain": {
 								"schema": {
@@ -1169,7 +1552,7 @@
 						"name": "events",
 						"in": "query",
 						"required": false,
-						"description": "A comma-separated list of the events to send: `tick`, `gpu`, and `configuration`. Defaults to all of them. `lagged` and `closing` are always sent.",
+						"description": "A comma-separated list of the events to send: `tick`, `gpu`, `configuration`, `entity`, and `log`. Defaults to `tick,gpu,configuration`. `lagged` and `closing` are always sent.",
 						"schema": {
 							"type": "string"
 						}
@@ -1402,6 +1785,23 @@
 										"description": "The type of value the action takes, as the `type` tag of an `InputValue`."
 									}
 								}
+							},
+							"mesh": {
+								"type": "object",
+								"description": "Latest mesh reference published for the entity."
+							},
+							"level_origin": {
+								"type": "object",
+								"description": "Source `.level` ID and spawn count for a spawned level root.",
+								"properties": {
+									"id": {
+										"type": "string"
+									},
+									"count": {
+										"type": "integer",
+										"minimum": 0
+									}
+								}
 							}
 						}
 					}
@@ -1503,6 +1903,28 @@
 						"type": "integer",
 						"minimum": 1,
 						"description": "Number of consecutive publications in this range."
+					}
+				}
+			},
+			"NameUpdateMessage": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["type", "target", "payload"],
+				"properties": {
+					"type": {
+						"const": "NameUpdate",
+						"description": "Stable inspector protocol message name."
+					},
+					"target": {
+						"type": "integer",
+						"minimum": 1,
+						"maximum": 4294967295,
+						"description": "Entity handle returned by `GET /entities`."
+					},
+					"payload": {
+						"type": "string",
+						"minLength": 1,
+						"description": "Non-empty entity name."
 					}
 				}
 			},
@@ -2606,6 +3028,76 @@
 						],
 						"properties": {
 							"event": {
+								"const": "entity"
+							},
+							"data": {
+								"type": "object",
+								"required": ["updated", "removed", "lagged"],
+								"properties": {
+									"updated": {
+										"type": "array",
+										"items": {
+											"$ref": "#/components/schemas/Entity"
+										}
+									},
+									"removed": {
+										"type": "array",
+										"items": {
+											"type": "integer",
+											"minimum": 1
+										}
+									},
+									"lagged": {
+										"type": "boolean"
+									}
+								}
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"required": [
+							"event",
+							"data"
+						],
+						"properties": {
+							"event": {
+								"const": "log"
+							},
+							"data": {
+								"type": "object",
+								"required": ["sequence", "level", "target", "message", "raw"],
+								"properties": {
+									"sequence": {
+										"type": "integer",
+										"minimum": 1
+									},
+									"level": {
+										"type": "string"
+									},
+									"target": {
+										"type": "string"
+									},
+									"message": {
+										"type": "string"
+									},
+									"raw": {
+										"type": "string"
+									}
+								}
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"required": [
+							"event",
+							"data"
+						],
+						"properties": {
+							"event": {
 								"const": "lagged"
 							},
 							"data": {
@@ -2643,6 +3135,113 @@
 						}
 					}
 				]
+			},
+			"ViewportSnapshot": {
+				"type": "object",
+				"properties": {
+					"window": {
+						"type": ["integer", "null"]
+					},
+					"game_camera": {
+						"type": ["integer", "null"]
+					},
+					"active_camera": {
+						"type": ["integer", "null"]
+					},
+					"debug_camera_active": {
+						"type": "boolean"
+					},
+					"extent": {
+						"type": ["array", "null"],
+						"items": { "type": "integer", "minimum": 0 },
+						"minItems": 2,
+						"maxItems": 2
+					},
+					"view": {
+						"type": ["object", "null"]
+					}
+				}
+			},
+			"ViewportCameraRequest": {
+				"type": "object",
+				"additionalProperties": false,
+				"properties": {
+					"transform": {
+						"$ref": "#/components/schemas/TransformPayload"
+					},
+					"camera": {
+						"$ref": "#/components/schemas/CameraPayload"
+					},
+					"release": {
+						"type": "boolean",
+						"default": false
+					}
+				}
+			},
+			"PickRequest": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["x", "y"],
+				"properties": {
+					"x": { "type": "integer", "minimum": 0 },
+					"y": { "type": "integer", "minimum": 0 },
+					"camera": { "type": "integer", "minimum": 1 }
+				}
+			},
+			"PickResponse": {
+				"type": "object",
+				"required": ["entity"],
+				"properties": {
+					"entity": { "type": ["integer", "null"] }
+				}
+			},
+			"RaycastRequest": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["origin", "direction"],
+				"properties": {
+					"origin": {
+						"type": "array",
+						"items": { "type": "number" },
+						"minItems": 3,
+						"maxItems": 3
+					},
+					"direction": {
+						"type": "array",
+						"items": { "type": "number" },
+						"minItems": 3,
+						"maxItems": 3
+					},
+					"max_distance": {
+						"type": "number",
+						"default": 1000.0
+					}
+				}
+			},
+			"RaycastResponse": {
+				"type": "object",
+				"required": ["hit"],
+				"properties": {
+					"hit": {
+						"type": ["object", "null"],
+						"properties": {
+							"entity": { "type": "integer", "minimum": 1 },
+							"point": {
+								"type": "array",
+								"items": { "type": "number" },
+								"minItems": 3,
+								"maxItems": 3
+							},
+							"normal": {
+								"type": "array",
+								"items": { "type": "number" },
+								"minItems": 3,
+								"maxItems": 3
+							},
+							"distance": { "type": "number" }
+						}
+					}
+				}
 			}
 		}
 	}

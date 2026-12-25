@@ -20,7 +20,7 @@ pub mod waypoint;
 
 pub use anchor::{Anchor, AnchorSystem};
 pub use level::{EntityRef, Level, Loaded, Placement, Prefab, ResourceRef, Spawner};
-pub use name::Name;
+pub use name::{Name, NameUpdate};
 pub use scene::{Scene, SceneGraph, SceneNode};
 pub use segment::{Segment, SegmentLoadWorker, SegmentSystem};
 pub use tasks::{Interval, Loop, Runtime, Tasks};

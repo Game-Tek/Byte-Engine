@@ -1,80 +1,222 @@
-//! Prepares the assets the palette's picks need, off the frame.
+//! Tracks non-blocking inspector requests (asset reads, bakes, level/prefab spawns, palette listings, texture
+//! decodes, and saves) for the dedicated editor thread.
 //!
-//! Reading an asset can bake it, and baking can take as long as its source does, so each pick reads its asset on a
-//! thread of its own while the editor keeps drawing. The editor starts a pick with [`Preparing`], and each frame
-//! [`Editor::adopt_prepared`] does what the picks that finished wait for.
+//! Nothing here spawns OS threads or blocks: every operation submits an [`AsyncRequest`] on [`DefaultInspector`]'s
+//! persistent prioritized asset worker or a [`LevelResponse`] on its tick-drained level queue, and [`EditorRuntime::adopt_prepared`]
+//! polls completions with `try_recv()` each iteration.
 
-use std::thread::JoinHandle;
+use std::sync::mpsc::TryRecvError;
 
+use resource_management::asset::{Asset, ImageSetting, ResolvedImageSettings};
 use resource_management::resources::geometry::mesh::Mesh;
 
+use super::host::{OverlayCommand, PreviewSubject};
 use super::*;
-use crate::core::EntityHandle;
 use crate::gameplay::level::Loaded;
-use crate::inspector::DefaultInspector;
+use crate::inspector::{AsyncRequest, DefaultInspector, LevelResponse, MaterialHeader};
 
-/// What a thread reads for a pick, or why it couldn't.
-type Reading<T> = JoinHandle<Result<T, String>>;
-
-/// The `Pick` enum is what the editor does with a picked asset once it's read.
-enum Pick {
-	/// Opens the mesh in a window of its own.
-	OpenMesh(Reading<Mesh>),
-	/// Keeps the level at `root`, whose one entity draws the asset, or removes it when the asset turns out not to be a
-	/// mesh. The thread reads the asset's class.
-	PlaceMesh { reading: Reading<String>, root: Handle },
-	/// Spawns the prefab at `at`, once it's placed; until then the pointer carries it.
-	PlacePrefab { reading: Reading<Loaded>, at: Option<Point> },
+/// One in-flight palette listing request for a specific window (None = main window, Some = resource window).
+pub(super) struct PaletteLoad {
+	pub(super) window: Option<Handle>,
+	pub(super) scope: views::palette::Scope,
+	pub(super) graph: Option<String>,
+	pub(super) include_main_screen: bool,
+	pub(super) assets: Option<AsyncRequest<Vec<Asset>>>,
+	pub(super) assets_done: Option<Result<Vec<Asset>, String>>,
+	pub(super) headers: Option<AsyncRequest<Vec<MaterialHeader>>>,
+	pub(super) headers_done: Option<Result<Vec<MaterialHeader>, String>>,
+	pub(super) graphs: Option<AsyncRequest<Vec<String>>>,
+	pub(super) graphs_done: Option<Result<Vec<String>, String>>,
+	pub(super) levels: Option<AsyncRequest<Vec<String>>>,
+	pub(super) levels_done: Option<Result<Vec<String>, String>>,
+	pub(super) folders: Option<AsyncRequest<Vec<String>>>,
+	pub(super) folders_done: Option<Result<Vec<String>, String>>,
 }
 
-impl Pick {
-	fn finished(&self) -> bool {
-		match self {
-			Self::OpenMesh(reading) => reading.is_finished(),
-			Self::PlaceMesh { reading, .. } => reading.is_finished(),
-			Self::PlacePrefab { reading, .. } => reading.is_finished(),
+impl PaletteLoad {
+	fn poll(&mut self) -> bool {
+		poll_opt(&mut self.assets, &mut self.assets_done);
+		poll_opt(&mut self.headers, &mut self.headers_done);
+		poll_opt(&mut self.graphs, &mut self.graphs_done);
+		poll_opt(&mut self.levels, &mut self.levels_done);
+		poll_opt(&mut self.folders, &mut self.folders_done);
+		self.assets.is_none()
+			&& self.headers.is_none()
+			&& self.graphs.is_none()
+			&& self.levels.is_none()
+			&& self.folders.is_none()
+	}
+}
+
+fn poll_opt<T>(req: &mut Option<AsyncRequest<T>>, done: &mut Option<Result<T, String>>) {
+	let Some(pending) = req.as_ref() else {
+		return;
+	};
+	match pending.try_recv() {
+		Ok(result) => {
+			*done = Some(result);
+			*req = None;
+		}
+		Err(TryRecvError::Empty) => {}
+		Err(TryRecvError::Disconnected) => {
+			*done = Some(Err("The inspector asset worker closed before answering.".to_owned()));
+			*req = None;
 		}
 	}
 }
 
-/// The `Preparing` struct lets the editor act on a picked asset without holding the frame until it's read or baked: it
-/// owns the picks still being read, and the threads that read them.
+/// One in-flight background editor operation driven through [`DefaultInspector`].
+enum Job {
+	/// Opens the mesh in a dedicated resource window.
+	OpenMesh { id: String, req: AsyncRequest<Mesh> },
+	/// Verifies whether an unbaked placed asset actually holds a `Mesh` resource.
+	PlaceMesh {
+		id: String,
+		req: AsyncRequest<String>,
+		root: Handle,
+	},
+	/// Loads a carried prefab off-thread until placed.
+	PlacePrefab {
+		id: String,
+		req: AsyncRequest<Loaded>,
+		loaded: Option<Result<Loaded, String>>,
+		at: Option<Point>,
+	},
+	/// Waits for a tick-queued prefab spawn to complete.
+	SpawnPrefab { id: String, at: Point, response: LevelResponse },
+	/// Waits for a tick-queued carried mesh/light spawn to complete.
+	SpawnCarried {
+		name: String,
+		light: Option<&'static interaction::carry::Light>,
+		source: serde_json::Value,
+		position: Point,
+		held: bool,
+		asset_id: Option<String>,
+		baked: bool,
+		response: LevelResponse,
+	},
+	/// Waits for a tick-queued waypoint/camera spawn to complete.
+	SpawnView {
+		name: String,
+		source: serde_json::Value,
+		response: LevelResponse,
+	},
+	/// Waits for an undo-restore spawn to complete.
+	RestoreEntity { old_handle: Handle, response: LevelResponse },
+	/// Reads a mesh's bounds to frame an entity on Cmd+F without blocking.
+	FrameEntity { entity: Handle, req: AsyncRequest<Mesh> },
+	/// Reads a `.bemx` graph file to open its window.
+	OpenGraph { id: String, req: AsyncRequest<Vec<u8>> },
+	/// Reads a `.bema` variant file, then its parent `.bema` file, to open its window.
+	OpenVariant { id: String, req: AsyncRequest<Vec<u8>> },
+	OpenVariantParent {
+		id: String,
+		variant: serde_json::Value,
+		req: AsyncRequest<Vec<u8>>,
+	},
+	/// Reads a texture image and its resolved settings to open its window.
+	OpenTexture {
+		id: String,
+		bytes: Option<AsyncRequest<Vec<u8>>>,
+		bytes_done: Option<Result<Vec<u8>, String>>,
+		settings: Option<AsyncRequest<ResolvedImageSettings>>,
+		settings_done: Option<Result<ResolvedImageSettings, String>>,
+	},
+	/// Reads a `.level` file to open as a gym on the preview stage.
+	OpenGym {
+		id: String,
+		extent: [u32; 2],
+		req: AsyncRequest<Vec<u8>>,
+	},
+	/// Writes a source asset asynchronously (graph save, variant edit) and reports failures.
+	WriteSource {
+		context: String,
+		window: Option<Handle>,
+		is_graph: bool,
+		req: AsyncRequest<()>,
+	},
+	/// Updates a texture sidecar setting and reads back resolved settings asynchronously.
+	EditTextureSetting {
+		window: Option<Handle>,
+		id: String,
+		write: Option<AsyncRequest<()>>,
+		read_back: Option<AsyncRequest<ResolvedImageSettings>>,
+	},
+	/// Loads palette entries asynchronously so opening the palette never blocks.
+	Palette(PaletteLoad),
+}
+
+impl Job {
+	fn awaited_id(&self) -> Option<&str> {
+		match self {
+			Self::OpenMesh { id, .. }
+			| Self::PlaceMesh { id, .. }
+			| Self::PlacePrefab { id, .. }
+			| Self::SpawnPrefab { id, .. }
+			| Self::OpenGraph { id, .. }
+			| Self::OpenVariant { id, .. }
+			| Self::OpenVariantParent { id, .. }
+			| Self::OpenTexture { id, .. }
+			| Self::OpenGym { id, .. } => Some(id.as_str()),
+			_ => None,
+		}
+	}
+}
+
+/// The `Preparing` struct owns all in-flight non-blocking inspector requests for the editor thread.
 #[derive(Default)]
 pub(super) struct Preparing {
-	/// Each pick with its asset's ID, oldest first.
-	picks: Vec<(String, Pick)>,
+	jobs: Vec<Job>,
 }
 
 impl Preparing {
-	/// Starts reading the mesh `id` to open it, unless it's already on its way.
-	pub(super) fn open_mesh(&mut self, inspector: &EntityHandle<DefaultInspector>, id: &str) {
-		if self.picks.iter().any(|(of, pick)| of == id && matches!(pick, Pick::OpenMesh(_))) {
+	/// Returns whether any async job is still in flight.
+	pub(super) fn has_pending(&self) -> bool {
+		!self.jobs.is_empty()
+	}
+
+	/// Starts reading mesh `id` to open it in a resource window, deduplicating in-flight requests.
+	pub(super) fn open_mesh(&mut self, inspector: &DefaultInspector, id: &str) {
+		if self
+			.jobs
+			.iter()
+			.any(|job| matches!(job, Job::OpenMesh { id: of, .. } if of == id))
+		{
 			return;
 		}
-		if let Some(reading) = read(inspector, id, |inspector, id| inspector.mesh(id)) {
-			self.picks.push((id.to_owned(), Pick::OpenMesh(reading)));
-		}
+		self.jobs.push(Job::OpenMesh {
+			id: id.to_owned(),
+			req: inspector.mesh_async(id),
+		});
 	}
 
-	/// Starts baking the asset `id`, which the level at `root` already draws, to learn whether it's a mesh.
-	pub(super) fn place_mesh(&mut self, inspector: &EntityHandle<DefaultInspector>, id: &str, root: Handle) {
-		if let Some(reading) = read(inspector, id, |inspector, id| inspector.class(id)) {
-			self.picks.push((id.to_owned(), Pick::PlaceMesh { reading, root }));
-		}
+	/// Starts baking unbaked asset `id` to verify its resource class is `Mesh`.
+	pub(super) fn place_mesh(&mut self, inspector: &DefaultInspector, id: &str, root: Handle) {
+		self.jobs.push(Job::PlaceMesh {
+			id: id.to_owned(),
+			req: inspector.class_async(id),
+			root,
+		});
 	}
 
-	/// Starts loading the prefab `id`, which the pointer carries. Next, say where it goes with [`Self::put_prefab`].
-	pub(super) fn place_prefab(&mut self, inspector: &EntityHandle<DefaultInspector>, id: &str) {
-		if let Some(reading) = read(inspector, id, |inspector, id| inspector.load_level(id)) {
-			self.picks.push((id.to_owned(), Pick::PlacePrefab { reading, at: None }));
-		}
+	/// Starts loading prefab `id` on the interactive lane while the pointer carries it.
+	pub(super) fn place_prefab(&mut self, inspector: &DefaultInspector, id: &str) {
+		self.jobs.push(Job::PlacePrefab {
+			id: id.to_owned(),
+			req: inspector.load_level_async(id),
+			loaded: None,
+			at: None,
+		});
 	}
 
-	/// Places the carried prefab `id` at `position`, where it spawns once it's loaded.
+	/// Records where a carried prefab `id` was placed so it spawns once loaded.
 	pub(super) fn put_prefab(&mut self, id: &str, position: Point) {
-		// The newest is the one being carried; an older one still loading was dropped before it was placed.
-		let carried = self.picks.iter_mut().rev().find_map(|(of, pick)| match pick {
-			Pick::PlacePrefab { at: at @ None, .. } if of == id => Some(at),
+		let carried = self.jobs.iter_mut().rev().find_map(|job| match job {
+			Job::PlacePrefab {
+				id: of,
+				at: at @ None,
+				..
+			} if of == id => Some(at),
 			_ => None,
 		});
 		if let Some(at) = carried {
@@ -82,114 +224,648 @@ impl Preparing {
 		}
 	}
 
+	/// Tracks a non-blocking carried mesh/light spawn request.
+	#[expect(clippy::too_many_arguments)]
+	pub(super) fn spawn_carried(
+		&mut self,
+		name: String,
+		light: Option<&'static interaction::carry::Light>,
+		source: serde_json::Value,
+		position: Point,
+		held: bool,
+		asset_id: Option<String>,
+		baked: bool,
+		response: LevelResponse,
+	) {
+		self.jobs.push(Job::SpawnCarried {
+			name,
+			light,
+			source,
+			position,
+			held,
+			asset_id,
+			baked,
+			response,
+		});
+	}
+
+	/// Tracks a non-blocking waypoint/camera spawn request.
+	pub(super) fn spawn_view(&mut self, name: String, source: serde_json::Value, response: LevelResponse) {
+		self.jobs.push(Job::SpawnView { name, source, response });
+	}
+
+	/// Tracks a non-blocking undo-restore level spawn request.
+	pub(super) fn restore_entity(&mut self, old_handle: Handle, response: LevelResponse) {
+		self.jobs.push(Job::RestoreEntity { old_handle, response });
+	}
+
+	/// Reads mesh bounds asynchronously to frame `entity` on Cmd+F.
+	pub(super) fn frame_entity(&mut self, inspector: &DefaultInspector, entity: Handle, mesh_id: &str) {
+		self.jobs.retain(|job| !matches!(job, Job::FrameEntity { .. }));
+		self.jobs.push(Job::FrameEntity {
+			entity,
+			req: inspector.mesh_async(mesh_id),
+		});
+	}
+
+	/// Reads a `.bemx` graph source asynchronously to open it.
+	pub(super) fn open_graph(&mut self, inspector: &DefaultInspector, id: &str) {
+		self.jobs.push(Job::OpenGraph {
+			id: id.to_owned(),
+			req: inspector.read_source_asset_async(id),
+		});
+	}
+
+	/// Reads a `.bema` variant source asynchronously to open it.
+	pub(super) fn open_variant(&mut self, inspector: &DefaultInspector, id: &str) {
+		self.jobs.push(Job::OpenVariant {
+			id: id.to_owned(),
+			req: inspector.read_source_asset_async(id),
+		});
+	}
+
+	/// Reads a texture source and its resolved image settings asynchronously to open it.
+	pub(super) fn open_texture(&mut self, inspector: &DefaultInspector, id: &str) {
+		self.jobs.push(Job::OpenTexture {
+			id: id.to_owned(),
+			bytes: Some(inspector.read_source_asset_async(id)),
+			bytes_done: None,
+			settings: Some(inspector.image_settings_async(id)),
+			settings_done: None,
+		});
+	}
+
+	/// Reads a `.level` file asynchronously to open as a gym.
+	pub(super) fn open_gym(&mut self, inspector: &DefaultInspector, id: &str, extent: [u32; 2]) {
+		self.jobs.push(Job::OpenGym {
+			id: id.to_owned(),
+			extent,
+			req: inspector.read_source_asset_async(id),
+		});
+	}
+
+	/// Queues an async source-asset write (e.g., saving a graph or editing a variant).
+	pub(super) fn write_source(
+		&mut self,
+		inspector: &DefaultInspector,
+		id: &str,
+		text: &str,
+		context: String,
+		window: Option<Handle>,
+		is_graph: bool,
+	) {
+		self.jobs.push(Job::WriteSource {
+			context,
+			window,
+			is_graph,
+			req: inspector.write_source_asset_async(id, text),
+		});
+	}
+
+	/// Queues an async texture sidecar setting update followed by reading back resolved settings.
+	pub(super) fn edit_texture_setting(
+		&mut self,
+		inspector: &DefaultInspector,
+		window: Option<Handle>,
+		id: &str,
+		setting: ImageSetting,
+	) {
+		self.jobs.push(Job::EditTextureSetting {
+			window,
+			id: id.to_owned(),
+			write: Some(inspector.set_image_setting_async(id, setting)),
+			read_back: None,
+		});
+	}
+
+	/// Queues an async palette load, replacing any previous in-flight load for the same window.
+	pub(super) fn load_palette(&mut self, load: PaletteLoad) {
+		let window = load.window;
+		self.jobs
+			.retain(|job| !matches!(job, Job::Palette(existing) if existing.window == window));
+		self.jobs.push(Job::Palette(load));
+	}
+
 	/// Returns the asset the user waits for: the one picked last that still reads.
 	fn awaited(&self) -> Option<&str> {
-		let (id, _) = self.picks.iter().rev().find(|(_, pick)| !pick.finished())?;
-		Some(id)
+		self.jobs.iter().rev().find_map(Job::awaited_id)
 	}
 }
 
-impl Drop for Preparing {
-	/// Waits for the threads still reading, which use the application's resource store.
-	fn drop(&mut self) {
-		for (_, pick) in self.picks.drain(..) {
-			// The editor is gone, so what they read, and why they couldn't, no longer matters.
-			match pick {
-				Pick::OpenMesh(reading) => drop(reading.join()),
-				Pick::PlaceMesh { reading, .. } => drop(reading.join()),
-				Pick::PlacePrefab { reading, .. } => drop(reading.join()),
-			}
-		}
-	}
-}
-
-/// Starts a thread that reads the asset `id` with `read`, or logs why it couldn't start.
-fn read<T: Send + 'static>(
-	inspector: &EntityHandle<DefaultInspector>,
-	id: &str,
-	read: impl FnOnce(&DefaultInspector, &str) -> Result<T, String> + Send + 'static,
-) -> Option<Reading<T>> {
-	let (inspector, asset) = (inspector.clone(), id.to_owned());
-	std::thread::Builder::new()
-		.name("Editor pick".to_owned())
-		.spawn(move || read(&inspector, &asset))
-		.inspect_err(|error| {
-			log::warn!(
-				"The editor couldn't start reading '{id}': {error}. The most likely cause is a system out of threads. Close other applications and pick it again."
-			)
-		})
-		.ok()
-}
-
-/// Returns what a finished thread read, or why it couldn't.
-fn result<T>(reading: Reading<T>) -> Result<T, String> {
-	reading.join().unwrap_or_else(|_| {
-		Err("Reading it failed. The most likely cause is a bug that the log reports as a panic. Pick it again, or report the bug.".to_owned())
-	})
-}
-
-impl Editor {
-	/// Does what each pick whose asset was read since the last frame waits for, and shows which one is still awaited.
-	pub(super) fn adopt_prepared(&mut self, app: &mut GraphicsApplication) {
+impl EditorRuntime {
+	/// Polls all in-flight non-blocking inspector requests without blocking and applies any completed results.
+	pub(super) fn adopt_prepared(&mut self) {
 		let mut index = 0;
-		while let Some((id, pick)) = self.state.preparing.picks.get(index) {
-			let carried = matches!(pick, Pick::PlacePrefab { at: None, .. })
-				&& matches!(
-					self.ui.engine.ctx().layers.top(),
-					Some(Layer::Carry(interaction::carry::Carry { load: interaction::carry::Load::Prefab(of), .. })) if of == id
-				);
-			// A prefab still carried stays until it's placed, or until the carry is dropped.
-			if !pick.finished() || carried {
+		while index < self.state.preparing.jobs.len() {
+			let done = match &mut self.state.preparing.jobs[index] {
+				Job::OpenMesh { .. }
+				| Job::PlaceMesh { .. }
+				| Job::FrameEntity { .. }
+				| Job::OpenGraph { .. }
+				| Job::OpenVariant { .. }
+				| Job::OpenVariantParent { .. }
+				| Job::OpenGym { .. } => false,
+				Job::PlacePrefab {
+					id,
+					req,
+					loaded,
+					at,
+				} => {
+					if loaded.is_none() {
+						match req.try_recv() {
+							Ok(result) => *loaded = Some(result),
+							Err(TryRecvError::Empty) => {}
+							Err(TryRecvError::Disconnected) => {
+								*loaded = Some(Err("The inspector asset worker closed before answering.".to_owned()))
+							}
+						}
+					}
+					let carried = at.is_none()
+						&& matches!(
+							self.ui.engine.ctx().layers.top(),
+							Some(Layer::Carry(interaction::carry::Carry { load: interaction::carry::Load::Prefab(of), .. })) if of == id
+						);
+					loaded.is_some() && !carried
+				}
+				Job::SpawnPrefab { response, .. }
+				| Job::SpawnCarried { response, .. }
+				| Job::SpawnView { response, .. }
+				| Job::RestoreEntity { response, .. } => match response.try_recv() {
+					Ok(res) => {
+						let job = self.state.preparing.jobs.remove(index);
+						self.finish_level_job(job, Ok(res));
+						continue;
+					}
+					Err(TryRecvError::Empty) => false,
+					Err(TryRecvError::Disconnected) => {
+						let job = self.state.preparing.jobs.remove(index);
+						self.finish_level_job(job, Err("The engine closed before spawning the level.".to_owned()));
+						continue;
+					}
+				},
+				Job::OpenTexture {
+					bytes,
+					bytes_done,
+					settings,
+					settings_done,
+					..
+				} => {
+					poll_opt(bytes, bytes_done);
+					poll_opt(settings, settings_done);
+					bytes.is_none() && settings.is_none()
+				}
+				Job::WriteSource { req, .. } => match req.try_recv() {
+					Ok(res) => {
+						let Job::WriteSource {
+							context,
+							window,
+							is_graph,
+							..
+						} = self.state.preparing.jobs.remove(index)
+						else {
+							unreachable!()
+						};
+						self.finish_write_source(context, window, is_graph, res);
+						continue;
+					}
+					Err(TryRecvError::Empty) => false,
+					Err(TryRecvError::Disconnected) => {
+						let Job::WriteSource {
+							context,
+							window,
+							is_graph,
+							..
+						} = self.state.preparing.jobs.remove(index)
+						else {
+							unreachable!()
+						};
+						self.finish_write_source(
+							context,
+							window,
+							is_graph,
+							Err("The inspector asset worker closed before writing.".to_owned()),
+						);
+						continue;
+					}
+				},
+				Job::EditTextureSetting {
+					id,
+					write,
+					read_back,
+					..
+				} => {
+					if let Some(pending_write) = write.as_ref() {
+						match pending_write.try_recv() {
+							Ok(Ok(())) => {
+								*write = None;
+								*read_back = Some(self.state.inspector.image_settings_async(id));
+								false
+							}
+							Ok(Err(error)) => {
+								let id = id.clone();
+								self.state.preparing.jobs.remove(index);
+								log::warn!("The editor couldn't change the settings of '{id}'. {error}");
+								continue;
+							}
+							Err(TryRecvError::Empty) => false,
+							Err(TryRecvError::Disconnected) => {
+								self.state.preparing.jobs.remove(index);
+								continue;
+							}
+						}
+					} else if let Some(pending_read) = read_back.as_ref() {
+						match pending_read.try_recv() {
+							Ok(result) => {
+								let Job::EditTextureSetting { window, id, .. } = self.state.preparing.jobs.remove(index) else {
+									unreachable!()
+								};
+								match result {
+									Ok(resolved) => {
+										if let Some(engine) = self.engine_for_window(window)
+											&& let Some(texture) = engine.ctx_mut().layers.texture_mut()
+										{
+											texture.settings = Some(resolved);
+										}
+									}
+									Err(error) => log::warn!("The editor couldn't read the settings of '{id}'. {error}"),
+								}
+								continue;
+							}
+							Err(TryRecvError::Empty) => false,
+							Err(TryRecvError::Disconnected) => {
+								self.state.preparing.jobs.remove(index);
+								continue;
+							}
+						}
+					} else {
+						true
+					}
+				}
+				Job::Palette(load) => load.poll(),
+			};
+
+			// Poll single-shot request variants directly so we consume their Result once ready.
+			let ready_single = match &self.state.preparing.jobs[index] {
+				Job::OpenMesh { req, .. } => match req.try_recv() {
+					Ok(res) => {
+						let Job::OpenMesh { id, .. } = self.state.preparing.jobs.remove(index) else {
+							unreachable!()
+						};
+						self.state.show_mesh(&mut self.ui.engine, &id, res);
+						true
+					}
+					Err(TryRecvError::Disconnected) => {
+						self.state.preparing.jobs.remove(index);
+						true
+					}
+					Err(TryRecvError::Empty) => false,
+				},
+				Job::PlaceMesh { req, .. } => match req.try_recv() {
+					Ok(res) => {
+						let Job::PlaceMesh { id, root, .. } = self.state.preparing.jobs.remove(index) else {
+							unreachable!()
+						};
+						let cause = match res {
+							Ok(class) if class == "Mesh" => continue,
+							Ok(class) => format!(
+								"It holds no mesh, but a resource of class `{class}`. The most likely cause is a model file exported with only an animation. Export it with its mesh, or set `default_resource = mesh` in its sidecar when it has one."
+							),
+							Err(error) => error,
+						};
+						toast_failure(&mut self.ui.engine, &format!("The editor couldn't place '{id}'. {cause}"));
+						self.remove_placed(root);
+						true
+					}
+					Err(TryRecvError::Disconnected) => {
+						self.state.preparing.jobs.remove(index);
+						true
+					}
+					Err(TryRecvError::Empty) => false,
+				},
+				Job::FrameEntity { req, .. } => match req.try_recv() {
+					Ok(res) => {
+						let Job::FrameEntity { entity, .. } = self.state.preparing.jobs.remove(index) else {
+							unreachable!()
+						};
+						let bounds = res.ok().and_then(|mesh| mesh.bounding_box()).map(|bounds| {
+							let (center, half) = (bounds.center(), bounds.half_extents());
+							([center.x(), center.y(), center.z()], [half.x(), half.y(), half.z()])
+						});
+						self.state.finish_look_at(&mut self.ui.engine, entity, bounds);
+						true
+					}
+					Err(TryRecvError::Disconnected) => {
+						self.state.preparing.jobs.remove(index);
+						true
+					}
+					Err(TryRecvError::Empty) => false,
+				},
+				Job::OpenGraph { req, .. } => match req.try_recv() {
+					Ok(res) => {
+						let Job::OpenGraph { id, .. } = self.state.preparing.jobs.remove(index) else {
+							unreachable!()
+						};
+						let opened = res.and_then(|bytes| {
+							let text = String::from_utf8(bytes).map_err(|_| {
+								format!(
+									"'{id}' isn't text. The most likely cause is a binary file named as a graph. Open a `.bemx` file saved as UTF-8 text."
+								)
+							})?;
+							views::graph::Graph::open(&id, &text)
+						});
+						match opened {
+							Ok(graph) => self.state.queue_resource(&id, Layer::Graph(graph), None),
+							Err(error) => log::warn!("The editor couldn't open the material graph. {error}"),
+						}
+						true
+					}
+					Err(TryRecvError::Disconnected) => {
+						self.state.preparing.jobs.remove(index);
+						true
+					}
+					Err(TryRecvError::Empty) => false,
+				},
+				Job::OpenVariant { req, .. } => match req.try_recv() {
+					Ok(res) => {
+						let Job::OpenVariant { id, .. } = self.state.preparing.jobs.remove(index) else {
+							unreachable!()
+						};
+						let parsed = res.and_then(|bytes| create::parse_material(&id, &bytes));
+						match parsed {
+							Ok(variant) => {
+								let Some(parent_id) = variant.get("parent").and_then(serde_json::Value::as_str).map(str::to_owned) else {
+									log::warn!(
+										"The editor couldn't open the variant. '{id}' has no `parent`. The most likely cause is a root material opened as a variant. Open its graph instead."
+									);
+									continue;
+								};
+								let req = self.state.inspector.read_source_asset_async(&parent_id);
+								self.state.preparing.jobs.push(Job::OpenVariantParent { id, variant, req });
+							}
+							Err(error) => log::warn!("The editor couldn't open the variant. {error}"),
+						}
+						true
+					}
+					Err(TryRecvError::Disconnected) => {
+						self.state.preparing.jobs.remove(index);
+						true
+					}
+					Err(TryRecvError::Empty) => false,
+				},
+				Job::OpenVariantParent { req, .. } => match req.try_recv() {
+					Ok(res) => {
+						let Job::OpenVariantParent { id, variant, .. } = self.state.preparing.jobs.remove(index) else {
+							unreachable!()
+						};
+						let opened = views::variant::Variant::open(&id, variant, |parent| {
+							res.and_then(|bytes| create::parse_material(parent, &bytes))
+						});
+						match opened {
+							Ok(variant) => {
+								self.state
+									.queue_resource(&id, Layer::Variant(variant), Some(PendingPreview::Material));
+							}
+							Err(error) => log::warn!("The editor couldn't open the variant. {error}"),
+						}
+						true
+					}
+					Err(TryRecvError::Disconnected) => {
+						self.state.preparing.jobs.remove(index);
+						true
+					}
+					Err(TryRecvError::Empty) => false,
+				},
+				Job::OpenGym { req, .. } => match req.try_recv() {
+					Ok(res) => {
+						let Job::OpenGym { id, extent, .. } = self.state.preparing.jobs.remove(index) else {
+							unreachable!()
+						};
+						let parsed = res.and_then(|bytes| {
+							let text = String::from_utf8(bytes).map_err(|_| {
+								format!(
+									"'{id}' isn't text. The most likely cause is a binary file named as a level. Open a `.level` file saved as UTF-8 text."
+								)
+							})?;
+							let source = resource_management::asset::parse_json(&text).map_err(|error| {
+								format!(
+									"'{id}' isn't JSON5: {error}. The most likely cause is a syntax error in the file. Fix the file's JSON5."
+								)
+							})?;
+							Ok((text, source))
+						});
+						match parsed {
+							Ok((text, source)) => {
+								let token = self.state.next_preview_token();
+								self.state.pending_gym_opens.push((token, id, source));
+								self.state.host.send(OverlayCommand::OpenPreview {
+									token,
+									subject: PreviewSubject::Level(text),
+									extent,
+								});
+							}
+							Err(error) => log::warn!("The editor couldn't open the gym. {error}"),
+						}
+						true
+					}
+					Err(TryRecvError::Disconnected) => {
+						self.state.preparing.jobs.remove(index);
+						true
+					}
+					Err(TryRecvError::Empty) => false,
+				},
+				_ => false,
+			};
+			if ready_single {
+				continue;
+			}
+			if !done {
 				index += 1;
 				continue;
 			}
-			let (id, pick) = self.state.preparing.picks.remove(index);
-			match pick {
-				Pick::OpenMesh(reading) => self.state.show_mesh(&mut self.ui.engine, &id, result(reading)),
-				Pick::PlaceMesh { reading, root } => {
-					let cause = match result(reading) {
-						Ok(class) if class == "Mesh" => continue,
-						Ok(class) => format!(
-							"It holds no mesh, but a resource of class `{class}`. The most likely cause is a model file exported with only an animation. Export it with its mesh, or set `default_resource = mesh` in its sidecar when it has one."
-						),
-						Err(error) => error,
-					};
-					toast_failure(&mut self.ui.engine, &format!("The editor couldn't place '{id}'. {cause}"));
-					self.remove_placed(app, root);
-				}
-				Pick::PlacePrefab { reading, at: Some(at) } => {
-					let inspector = app.inspector().clone();
-					let spawned = result(reading)
-						.and_then(|loaded| inspector.spawn_loaded(&loaded, Transform::from_position(at), app.alley_mut()));
-					match spawned {
-						Ok(root) => {
-							let transform = saving::transform_payload(&Transform::from_position(at));
-							let source =
-								serde_json::json!({ "prefab": { "resource": id }, "components": { "transform": transform } });
-							self.state.adopt_placed(root, root, source);
-							self.ui.engine.ctx_mut().selected = Some(level_entity_handle_from_root(root, 0));
+
+			let job = self.state.preparing.jobs.remove(index);
+			match job {
+				Job::PlacePrefab {
+					id,
+					loaded: Some(loaded),
+					at: Some(at),
+					..
+				} => match loaded {
+					Ok(loaded) => match self.state.inspector.request_spawn_loaded(loaded, Transform::from_position(at)) {
+						Ok(response) => {
+							self.state.preparing.jobs.push(Job::SpawnPrefab { id, at, response });
 						}
-						Err(error) => toast_failure(
+						Err(_) => toast_failure(
 							&mut self.ui.engine,
-							&format!("The editor couldn't place prefab '{id}'. {error}"),
+							&format!("The editor couldn't place prefab '{id}'. The engine spawn queue is full."),
 						),
+					},
+					Err(error) => toast_failure(
+						&mut self.ui.engine,
+						&format!("The editor couldn't place prefab '{id}'. {error}"),
+					),
+				},
+				Job::PlacePrefab { .. } => {}
+				Job::OpenTexture {
+					id,
+					bytes_done,
+					settings_done,
+					..
+				} => {
+					const LONGEST: u32 = 1024;
+					let preview = bytes_done
+						.unwrap_or_else(|| Err("Texture bytes missing.".to_owned()))
+						.and_then(|bytes| resource_management::processing::processors::preview_rgba8(&bytes, LONGEST));
+					match preview {
+						Ok(preview) => {
+							let settings = settings_done.and_then(|res| {
+								res.inspect_err(|error| {
+									log::warn!("The editor couldn't show the settings of '{id}'. {error}")
+								})
+								.ok()
+							});
+							let texture = views::layers::Texture {
+								id: id.clone(),
+								preview,
+								settings,
+							};
+							self.state.queue_resource(&id, Layer::Texture(texture), None);
+						}
+						Err(error) => log::warn!("The editor couldn't preview '{id}'. {error}"),
 					}
 				}
-				// The carry was dropped before the prefab was placed.
-				Pick::PlacePrefab { at: None, .. } => {}
+				Job::Palette(load) => {
+					let entries = build_loaded_palette(&self.state.inspector, &load);
+					let engine = match load.window {
+						None => Some(&mut self.ui.engine),
+						Some(handle) => self
+							.resources
+							.iter_mut()
+							.find(|resource| resource.window == handle)
+							.map(|resource| &mut resource.ui.engine),
+					};
+					if let Some(engine) = engine
+						&& let Some(palette) = engine.ctx_mut().layers.palette_mut()
+						&& palette.scope == load.scope
+					{
+						palette.replace_entries(entries, &self.state.recent);
+					}
+				}
+				_ => {}
 			}
 		}
 
 		let awaited = self.state.preparing.awaited().map(views::palette::entity_name);
-		// The shell is written only on a change, so what follows it stays asleep.
 		if awaited != self.ui.engine.ctx().preparing.as_deref() {
 			let awaited = awaited.map(str::to_owned);
 			self.ui.engine.ctx_mut().preparing = awaited;
 		}
 	}
 
+	fn finish_level_job(&mut self, job: Job, result: Result<Result<Handle, String>, String>) {
+		let flattened = result.and_then(|inner| inner);
+		match job {
+			Job::SpawnPrefab { id, at, .. } => match flattened {
+				Ok(root) => {
+					let transform = saving::transform_payload(&Transform::from_position(at));
+					let source =
+						serde_json::json!({ "prefab": { "resource": id }, "components": { "transform": transform } });
+					self.state.adopt_placed(root, root, source);
+					self.ui.engine.ctx_mut().selected = Some(level_entity_handle_from_root(root, 0));
+				}
+				Err(error) => toast_failure(
+					&mut self.ui.engine,
+					&format!("The editor couldn't place prefab '{id}'. {error}"),
+				),
+			},
+			Job::SpawnCarried {
+				name,
+				light,
+				source,
+				position,
+				held,
+				asset_id,
+				baked,
+				..
+			} => match flattened {
+				Ok(root) => {
+					let carry = interaction::carry::Carry::spawned(root, source, position, light, held);
+					self.ui.engine.ctx_mut().layers.push(Layer::Carry(carry));
+					if !baked
+						&& let Some(asset_id) = asset_id
+					{
+						self.state.preparing.place_mesh(&self.state.inspector, &asset_id, root);
+					}
+				}
+				Err(error) => log::warn!("The editor couldn't place '{name}'. {error}"),
+			},
+			Job::SpawnView { name, source, .. } => match flattened {
+				Ok(root) => {
+					self.state
+						.adopt_placed(root, level_entity_handle_from_root(root, 0), source);
+					self.ui.engine.ctx_mut().toasts.post(
+						log::Level::Info,
+						&format!("Marked the view as {name}. Save the level to keep it."),
+					);
+				}
+				Err(error) => log::warn!("The editor couldn't mark the view. {error}"),
+			},
+			Job::RestoreEntity { old_handle, .. } => match flattened {
+				Ok(root) => {
+					let moves = self.state.saving.restored(old_handle, root);
+					// An application without a scene graph still shows what was below the entity, which spawned again too.
+					for (below, _) in moves.iter().skip(1) {
+						self.state.delete(*below);
+					}
+					self.state.history.readdress(&moves);
+					interaction::history::readdress(&mut self.state.applying, &moves);
+					self.ui.engine.ctx_mut().selected = Some(level_entity_handle_from_root(root, 0));
+					self.state.refresh_scene(&mut self.ui.engine);
+					// Continue any remaining operations queued behind this restore in step_history.
+					while !self.state.applying.is_empty() {
+						let op = self.state.applying.remove(0);
+						self.state.apply(&mut self.ui.engine, op);
+					}
+				}
+				Err(error) => toast_failure(
+					&mut self.ui.engine,
+					&format!("The editor couldn't bring the entity back. {error}"),
+				),
+			},
+			_ => {}
+		}
+	}
+
+	fn finish_write_source(
+		&mut self,
+		context: String,
+		window: Option<Handle>,
+		is_graph: bool,
+		result: Result<(), String>,
+	) {
+		match result {
+			Ok(()) => {
+				if is_graph
+					&& let Some(engine) = self.engine_for_window(window)
+					&& let Some(graph) = engine.ctx_mut().layers.graph_mut()
+				{
+					graph.saved();
+				}
+			}
+			Err(error) => {
+				log::warn!("{context} {error}");
+				if is_graph
+					&& let Some(engine) = self.engine_for_window(window)
+					&& let Some(graph) = engine.ctx_mut().layers.graph_mut()
+				{
+					graph.fail(error);
+				}
+			}
+		}
+	}
+
 	/// Removes the level at `root`, which a pick spawned, and lets go of it when the pointer still carries it.
-	fn remove_placed(&mut self, app: &GraphicsApplication, root: Handle) {
+	fn remove_placed(&mut self, root: Handle) {
 		self.state.saving.forget(root);
 		self.state.history.forget(level_entity_handle_from_root(root, 0));
 		let shell = self.ui.engine.ctx_mut();
@@ -202,8 +878,6 @@ impl Editor {
 		if shell.selected == Some(level_entity_handle_from_root(root, 0)) {
 			shell.selected = None;
 		}
-		if let Err(error) = app.inspector().post_message(DELETE_MESSAGE_TYPE, root, "null") {
-			log::warn!("The editor couldn't remove the mesh. {error} Check that the game registers inspector messages.");
-		}
+		self.state.delete(root);
 	}
 }

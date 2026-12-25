@@ -15,7 +15,10 @@ use oxhttp::{
 	ListeningServer, Server,
 	model::{
 		Body, HeaderValue, Method, Request, Response, StatusCode,
-		header::CONNECTION,
+		header::{
+			ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+			ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE, CONNECTION, VARY,
+		},
 	},
 };
 use resource_management::parameters::Parameters;
@@ -25,13 +28,17 @@ use crate::{
 	configuration::ConfigurationValue,
 	core::{EntityHandle, execution::waker::LoopWaker, handle::Handle},
 	inspector::{
-		DefaultInspector, EventCursor, EventFilter, EventWaitError, LevelSubmitError, MAX_EVENT_WAIT,
-		MAX_SCREENSHOT_CAPTURES, ScreenshotError, ScreenshotFormat, ScreenshotSelection, ScreenshotSubmitError,
+		DebugCameraCommand, DefaultInspector, EventCursor, EventFilter, EventWaitError, LevelSubmitError, MAX_EVENT_WAIT,
+		MAX_SCREENSHOT_CAPTURES, QuerySubmitError, ScreenshotError, ScreenshotFormat, ScreenshotSelection,
+		ScreenshotSubmitError,
 	},
-	rendering::renderer::ScreenshotCapture,
+	rendering::{Camera, renderer::ScreenshotCapture},
+	simulation::space::Transform,
 };
 
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Spatial query (screen pick / physics raycast) timeout.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Level spawn timeout (longer than screenshots because prefabs may load from the store first).
 const LEVEL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum body size accepted by JSON `POST` routes (`/messages`, `/configuration`, `/screenshots`).
@@ -93,11 +100,12 @@ impl HttpInspectorServer {
 		addresses: impl IntoIterator<Item = SocketAddr>,
 	) -> io::Result<Self> {
 		let mut server = Server::new(move |request| {
-			// Don't wake an idle loop for passive `/events` waits or every tick would self-trigger the next.
-			let reads_events = request.method() == Method::GET && request.uri().path() == "/events";
+			// Don't wake an idle loop for passive `/events` waits or CORS preflight requests.
+			let passive = request.method() == Method::OPTIONS
+				|| (request.method() == Method::GET && request.uri().path() == "/events");
 			let response = handle_request(&inspector, &waker, request);
 			// A request is input to the application, like a window event, so an idle loop runs after it.
-			if !reads_events
+			if !passive
 				&& !matches!(
 					response.status(),
 					StatusCode::FORBIDDEN | StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNSUPPORTED_MEDIA_TYPE
@@ -141,16 +149,31 @@ fn handle_request(inspector: &DefaultInspector, waker: &LoopWaker, request: &mut
 		abort_request_body(request);
 		return refusal;
 	}
-	match (request.method(), request.uri().path()) {
+	let loopback_origin = request
+		.headers()
+		.get("origin")
+		.and_then(|value| value.to_str().ok())
+		.filter(|origin| is_loopback_origin(origin))
+		.map(str::to_owned);
+	if request.method() == Method::OPTIONS {
+		let mut res = response(StatusCode::NO_CONTENT, Body::empty());
+		if let Some(origin) = loopback_origin {
+			apply_cors_headers(&mut res, &origin, true);
+		}
+		return res;
+	}
+	let mut res = match (request.method(), request.uri().path()) {
 		(&Method::GET, "/screenshots") => screenshot_response(inspector, waker, request.uri().query()),
 		(&Method::POST, "/screenshots") => screenshots_response(inspector, waker, request),
 		(&Method::GET, "/messages") => messages_response(inspector),
 		(&Method::GET, "/messages/types") => message_types_response(inspector),
 		(&Method::POST, "/messages") => message_response(inspector, request),
 		(&Method::GET, "/configuration") => json_response(&inspector.configuration_events()),
+		(&Method::GET, "/configuration/parameters") => json_response(&inspector.configuration_parameters()),
 		(&Method::POST, "/configuration") => configuration_response(inspector, request),
 		#[cfg(feature = "headed")]
 		(&Method::GET, "/debug-views") => json_response(&inspector.debug_views()),
+		(&Method::GET, "/streams") => streams_response(inspector),
 		(&Method::GET, "/metrics") => metrics_response(inspector, request.uri().query()),
 		(&Method::GET, "/metrics/frames") => metrics_frames_response(inspector, request.uri().query()),
 		(&Method::GET, "/entities") => entities_response(inspector, request.uri().query()),
@@ -158,12 +181,56 @@ fn handle_request(inspector: &DefaultInspector, waker: &LoopWaker, request: &mut
 		(&Method::GET, "/resources") => resources_response(inspector, request.uri().query()),
 		(&Method::GET, "/assets") => assets_response(inspector, request.uri().query()),
 		(&Method::GET, "/assets/source") => source_asset_response(inspector, request.uri().query()),
+		(&Method::GET, "/assets/folders") => source_folders_response(inspector),
+		(&Method::GET, "/assets/mesh") => mesh_response(inspector, request.uri().query()),
+		(&Method::GET, "/assets/thumbnail") => thumbnail_response(inspector, request.uri().query()),
+		(&Method::GET, "/assets/image-settings") => image_settings_response(inspector, request.uri().query()),
+		(&Method::POST, "/queries/pick") => pick_response(inspector, waker, request),
+		(&Method::POST, "/queries/raycast") => raycast_response(inspector, waker, request),
+		(&Method::GET, "/viewport") => json_response(&inspector.viewport()),
+		(&Method::POST, "/viewport/camera") => viewport_camera_response(inspector, request),
+		(&Method::DELETE, "/viewport/camera") => {
+			inspector.set_debug_camera(DebugCameraCommand::Release);
+			response(StatusCode::NO_CONTENT, Body::empty())
+		}
 		(&Method::GET, "/events") => events_response(inspector, request.uri().query()),
 		(&Method::DELETE, "/") => {
 			inspector.close_application();
 			response(StatusCode::OK, Body::empty())
 		}
 		_ => response(StatusCode::NOT_FOUND, Body::empty()),
+	};
+	if let Some(origin) = loopback_origin {
+		apply_cors_headers(&mut res, &origin, false);
+	}
+	res
+}
+
+/// Attaches loopback-only CORS headers so local debug webpages can call every inspector route via `fetch()`.
+fn apply_cors_headers(res: &mut Response<Body>, origin: &str, preflight: bool) {
+	if let Ok(value) = HeaderValue::try_from(origin) {
+		res.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, value);
+	}
+	res.headers_mut().insert(VARY, HeaderValue::from_static("Origin"));
+	res.headers_mut().insert(
+		ACCESS_CONTROL_EXPOSE_HEADERS,
+		HeaderValue::from_static(
+			"X-Byte-Engine-Frame, X-Byte-Engine-Sink, X-Byte-Engine-Format, X-Byte-Engine-Width, X-Byte-Engine-Height, X-Byte-Engine-Bytes-Per-Row",
+		),
+	);
+	if preflight {
+		// Note: `oxhttp` 0.3.3 has a typo in `encoder::is_forbidden_name` that filters
+		// `ACCESS_CONTROL_ALLOW_METHODS` (intending `ACCESS_CONTROL_REQUEST_METHOD`). Keep setting
+		// it here so future `oxhttp` releases emit it automatically; CORS-safelisted `GET`/`POST`
+		// requests with JSON `Content-Type` still pass browser preflight via `Allow-Headers`.
+		res.headers_mut().insert(
+			ACCESS_CONTROL_ALLOW_METHODS,
+			HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+		);
+		res.headers_mut()
+			.insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Content-Type"));
+		res.headers_mut()
+			.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
 	}
 }
 
@@ -392,6 +459,285 @@ fn source_asset_response(inspector: &DefaultInspector, query: Option<&str>) -> R
 	}
 }
 
+/// Lists retained debug data stream records keyed by stream name.
+fn streams_response(inspector: &DefaultInspector) -> Response<Body> {
+	let map: serde_json::Map<String, serde_json::Value> = inspector.streams().all().into_iter().collect();
+	json_response(&map)
+}
+
+/// Lists source folders under the asset directory.
+fn source_folders_response(inspector: &DefaultInspector) -> Response<Body> {
+	match inspector.source_folders() {
+		Ok(folders) => json_response(&folders),
+		Err(error) => response(StatusCode::SERVICE_UNAVAILABLE, error),
+	}
+}
+
+/// Describes one stored mesh's primitives, bounds, materials, and skeleton without geometry buffers.
+fn mesh_response(inspector: &DefaultInspector, query: Option<&str>) -> Response<Body> {
+	let id = match single_parameter("Mesh query", query, "id", "props/crate.glb") {
+		Ok(id) => id,
+		Err(refusal) => return response(StatusCode::BAD_REQUEST, refusal),
+	};
+	match inspector.mesh(&id) {
+		Ok(mesh) => {
+			let bounds = mesh.bounding_box().map(|aabb| {
+				let (center, half) = (aabb.center(), aabb.half_extents());
+				serde_json::json!({
+					"center": [center.x(), center.y(), center.z()],
+					"half_extents": [half.x(), half.y(), half.z()],
+				})
+			});
+			let primitives: Vec<_> = mesh
+				.primitives()
+				.map(|primitive| {
+					serde_json::json!({
+						"material": mesh.material(primitive).id().as_str(),
+						"vertices": primitive.vertex_count,
+						"detail_levels": primitive.lods.len(),
+						"skinned": primitive.skin.is_some(),
+					})
+				})
+				.collect();
+			let materials: Vec<&str> = mesh.materials.iter().map(|material| material.id().as_str()).collect();
+			json_response(&serde_json::json!({
+				"id": id,
+				"bounds": bounds,
+				"detail_levels": mesh.level_count(),
+				"materials": materials,
+				"has_skeleton": mesh.skeleton.is_some(),
+				"primitives": primitives,
+			}))
+		}
+		Err(error) => response(StatusCode::NOT_FOUND, error),
+	}
+}
+
+/// Returns the 128×128 sRGB PNG thumbnail of one stored asset so webpages can embed it directly.
+fn thumbnail_response(inspector: &DefaultInspector, query: Option<&str>) -> Response<Body> {
+	let id = match single_parameter("Thumbnail request", query, "id", "props/crate.glb") {
+		Ok(id) => id,
+		Err(refusal) => return response(StatusCode::BAD_REQUEST, refusal),
+	};
+	let pixels = match inspector.thumbnail(&id) {
+		Ok(pixels) => pixels,
+		Err(error) => return response(StatusCode::NOT_FOUND, error),
+	};
+	let mut encoded = Vec::new();
+	{
+		let mut encoder = png::Encoder::new(&mut encoded, 128, 128);
+		encoder.set_color(png::ColorType::Rgba);
+		encoder.set_depth(png::BitDepth::Eight);
+		let Ok(mut writer) = encoder.write_header() else {
+			return response(
+				StatusCode::INTERNAL_SERVER_ERROR,
+				"Thumbnail PNG header could not be written. The most likely cause is an internal encoder error.",
+			);
+		};
+		if let Err(error) = writer.write_image_data(&pixels) {
+			return response(
+				StatusCode::INTERNAL_SERVER_ERROR,
+				format!("Thumbnail PNG pixels could not be encoded: {error}"),
+			);
+		}
+	}
+	Response::builder()
+		.header("Content-Type", "image/png")
+		.body(Body::from(encoded))
+		.expect("Thumbnail PNG response is valid.")
+}
+
+/// Returns resolved bake settings for one standalone image source asset.
+fn image_settings_response(inspector: &DefaultInspector, query: Option<&str>) -> Response<Body> {
+	let id = match single_parameter("Image settings request", query, "id", "textures/rock_albedo.png") {
+		Ok(id) => id,
+		Err(refusal) => return response(StatusCode::BAD_REQUEST, refusal),
+	};
+	match inspector.image_settings(&id) {
+		Ok(resolved) => json_response(&serde_json::json!({
+			"id": id,
+			"semantic": format!("{:?}", resolved.semantic),
+			"sidecar": resolved.sidecar,
+			"mips": resolved.settings.mips,
+			"compression": resolved.settings.compression,
+			"coverage": resolved.settings.coverage,
+			"cpu_readable": resolved.settings.cpu_readable,
+		})),
+		Err(error) => response(StatusCode::NOT_FOUND, error),
+	}
+}
+
+/// Body of `POST /queries/pick`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PickBody {
+	camera: u32,
+	pixel: [u32; 2],
+}
+
+/// Performs one non-blocking screen scene pick and returns `{ "entity": <handle | null> }`.
+fn pick_response(inspector: &DefaultInspector, waker: &LoopWaker, request: &mut Request<Body>) -> Response<Body> {
+	if let Some(refusal) = check_json_content_type(request) {
+		abort_request_body(request);
+		return refusal;
+	}
+	let bytes = match read_bounded_body(request, MAX_JSON_BODY_BYTES) {
+		Ok(bytes) => bytes,
+		Err(error) => return *error,
+	};
+	let body: PickBody = match serde_json::from_slice(&bytes) {
+		Ok(body) => body,
+		Err(error) => {
+			return response(
+				StatusCode::BAD_REQUEST,
+				format!(
+					"Pick query is invalid. The most likely cause is a body other than `{{\"camera\": <handle>, \"pixel\": [x, y]}}`: {error}"
+				),
+			);
+		}
+	};
+	if body.camera == 0 {
+		return response(
+			StatusCode::BAD_REQUEST,
+			"Pick query camera handle is invalid. Zero is reserved for absent entities. Pass a camera handle from `GET /viewport` or `GET /entities`.",
+		);
+	}
+	let pending = match inspector.request_screen_pick(Handle::from_id(body.camera), body.pixel) {
+		Ok(pending) => pending,
+		Err(QuerySubmitError::QueueFull) => {
+			return response(
+				StatusCode::TOO_MANY_REQUESTS,
+				"Pick query queue is full. The most likely cause is too many concurrent pick requests. Retry once the application completes pending queries.",
+			);
+		}
+	};
+	waker.wake();
+	match pending.recv_timeout(QUERY_TIMEOUT) {
+		Ok(entity) => json_response(&serde_json::json!({ "entity": entity.map(Handle::id) })),
+		Err(_) => response(
+			StatusCode::GATEWAY_TIMEOUT,
+			"Pick query timed out. The most likely cause is that the application did not render a frame before the deadline. Retry once the application is rendering.",
+		),
+	}
+}
+
+/// Body of `POST /queries/raycast`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RaycastBody {
+	origin: [f32; 3],
+	direction: [f32; 3],
+	max_distance: Option<f32>,
+}
+
+/// Performs one physics raycast and returns `{ "hit": <RayHitInfo | null> }`.
+fn raycast_response(inspector: &DefaultInspector, waker: &LoopWaker, request: &mut Request<Body>) -> Response<Body> {
+	if let Some(refusal) = check_json_content_type(request) {
+		abort_request_body(request);
+		return refusal;
+	}
+	let bytes = match read_bounded_body(request, MAX_JSON_BODY_BYTES) {
+		Ok(bytes) => bytes,
+		Err(error) => return *error,
+	};
+	let body: RaycastBody = match serde_json::from_slice(&bytes) {
+		Ok(body) => body,
+		Err(error) => {
+			return response(
+				StatusCode::BAD_REQUEST,
+				format!(
+					"Raycast query is invalid. The most likely cause is a body other than `{{\"origin\": [x, y, z], \"direction\": [x, y, z], \"max_distance\": <number?>}}`: {error}"
+				),
+			);
+		}
+	};
+	let direction = match crate::math::Vector::new(body.direction[0], body.direction[1], body.direction[2]).normalized() {
+		Ok(direction) => direction,
+		Err(_) => {
+			return response(
+				StatusCode::BAD_REQUEST,
+				"Raycast direction is invalid. The most likely cause is a zero or non-finite direction vector. Send a non-zero finite direction.",
+			);
+		}
+	};
+	let ray = crate::math::Ray::new(
+		crate::math::Point::new(body.origin[0], body.origin[1], body.origin[2]),
+		direction,
+	);
+	let max_distance = body.max_distance.unwrap_or(f32::INFINITY);
+	let pending = match inspector.request_raycast(ray, max_distance) {
+		Ok(pending) => pending,
+		Err(QuerySubmitError::QueueFull) => {
+			return response(
+				StatusCode::TOO_MANY_REQUESTS,
+				"Raycast query queue is full. The most likely cause is too many concurrent raycast requests. Retry once the application completes pending queries.",
+			);
+		}
+	};
+	waker.wake();
+	match pending.recv_timeout(QUERY_TIMEOUT) {
+		Ok(hit) => json_response(&serde_json::json!({ "hit": hit })),
+		Err(_) => response(
+			StatusCode::GATEWAY_TIMEOUT,
+			"Raycast query timed out. The most likely cause is that physics did not step before the deadline. Retry once the application is ticking.",
+		),
+	}
+}
+
+/// Body of `POST /viewport/camera`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ViewportCameraBody {
+	transform: Option<Transform>,
+	camera: Option<Camera>,
+	#[serde(default)]
+	release: bool,
+}
+
+/// Attaches, updates, or releases the engine-managed debug camera on the main window.
+fn viewport_camera_response(inspector: &DefaultInspector, request: &mut Request<Body>) -> Response<Body> {
+	if let Some(refusal) = check_json_content_type(request) {
+		abort_request_body(request);
+		return refusal;
+	}
+	let bytes = match read_bounded_body(request, MAX_JSON_BODY_BYTES) {
+		Ok(bytes) => bytes,
+		Err(error) => return *error,
+	};
+	let body: ViewportCameraBody = match serde_json::from_slice(&bytes) {
+		Ok(body) => body,
+		Err(error) => {
+			return response(
+				StatusCode::BAD_REQUEST,
+				format!(
+					"Viewport camera request is invalid. The most likely cause is a malformed `transform`, `camera`, or `release` payload: {error}"
+				),
+			);
+		}
+	};
+	let command = if body.release {
+		if body.transform.is_some() || body.camera.is_some() {
+			return response(
+				StatusCode::BAD_REQUEST,
+				"Viewport camera request cannot combine `release: true` with `transform` or `camera`. Send either `{\"release\": true}` to restore the game camera or a `transform` to set the debug camera.",
+			);
+		}
+		DebugCameraCommand::Release
+	} else if let Some(transform) = body.transform {
+		DebugCameraCommand::Set {
+			camera: body.camera,
+			transform,
+		}
+	} else {
+		return response(
+			StatusCode::BAD_REQUEST,
+			"Viewport camera request is missing `transform`. Send `{\"transform\": ...}` to set the debug camera or `{\"release\": true}` to restore the game camera.",
+		);
+	};
+	inspector.set_debug_camera(command);
+	response(StatusCode::NO_CONTENT, Body::empty())
+}
+
 /// Extracts a single required query parameter `name`, or returns a formatted error with `example`.
 fn single_parameter(request: &str, query: Option<&str>, name: &str, example: &str) -> Result<String, String> {
 	match query.map(|query| parse_query(query, [&[name]])) {
@@ -494,7 +840,7 @@ fn metrics_frames_response(inspector: &DefaultInspector, query: Option<&str>) ->
 		.expect("Inspector NDJSON response is valid. The most likely cause is an invalid static header name.")
 }
 
-const EVENTS_QUERY_ERROR: &str = "Events query is invalid. The most likely cause is a field other than `after`, `wait`, or `events`, a cursor that no response returned, a `wait` that isn't a number of milliseconds up to 30000, or an event other than `tick`, `gpu`, or `configuration`. Pass the `cursor` of the previous response unchanged.";
+const EVENTS_QUERY_ERROR: &str = "Events query is invalid. The most likely cause is a field other than `after`, `wait`, or `events`, a cursor that no response returned, a `wait` that isn't a number of milliseconds up to 30000, or an event other than `tick`, `gpu`, `configuration`, `entity`, or `log`. Pass the `cursor` of the previous response unchanged.";
 
 /// Parses `after`, `wait` (<= [`MAX_EVENT_WAIT`]), and `events`, rejecting unknown or invalid fields.
 fn parse_events_query(query: Option<&str>) -> Result<(Option<EventCursor>, Duration, EventFilter), ()> {
@@ -2050,5 +2396,166 @@ mod tests {
 
 		server.send("POST", "/levels", r#"{"entities":[]}"#, 429);
 		drop(held);
+	}
+
+	#[test]
+	fn loopback_origin_gets_cors_headers_and_options_preflight_while_foreign_origin_is_forbidden() {
+		let (_, server) = default_server();
+
+		let preflight = server.request_with_headers(
+			"OPTIONS",
+			"/messages",
+			"localhost",
+			&[
+				("Origin", "http://localhost:3000"),
+				("Access-Control-Request-Method", "POST"),
+				("Access-Control-Request-Headers", "Content-Type"),
+			],
+			"",
+		);
+		assert!(preflight.starts_with(b"HTTP/1.1 204"), "{preflight:?}");
+		let (headers, _) = split_headers(&preflight);
+		let lower = headers.to_ascii_lowercase();
+		assert!(lower.contains("access-control-allow-origin: http://localhost:3000"), "{headers}");
+		assert!(lower.contains("vary: origin"), "{headers}");
+		assert!(lower.contains("access-control-allow-headers: content-type"), "{headers}");
+		assert!(lower.contains("access-control-max-age: 600"), "{headers}");
+
+		let get = server.request_with_headers(
+			"GET",
+			"/entities",
+			"127.0.0.1",
+			&[("Origin", "http://127.0.0.1:5173")],
+			"",
+		);
+		assert!(get.starts_with(b"HTTP/1.1 200"), "{get:?}");
+		let (headers, _) = split_headers(&get);
+		assert!(
+			headers
+				.to_ascii_lowercase()
+				.contains("access-control-allow-origin: http://127.0.0.1:5173"),
+			"{headers}"
+		);
+
+		let foreign = server.request_with_headers(
+			"OPTIONS",
+			"/messages",
+			"localhost",
+			&[("Origin", "https://evil.example")],
+			"",
+		);
+		assert!(foreign.starts_with(b"HTTP/1.1 403"), "{foreign:?}");
+		let (headers, _) = split_headers(&foreign);
+		assert!(!headers.to_ascii_lowercase().contains("access-control-allow-origin"), "{headers}");
+	}
+
+	#[test]
+	fn http_exposes_parameters_streams_viewport_and_spatial_queries() {
+		use crate::configuration::Accepts;
+		use crate::inspector::{DebugCameraCommand, RayHitInfo, ViewportSnapshot};
+		use crate::simulation::space::Transform;
+
+		let configuration = Configuration::new();
+		let port = configuration.register("render.test.");
+		port.declare([("bias", Accepts::Number { min: -4.0 }, ConfigurationValue::Float(0.5))]);
+		let (inspector, _events, _transforms) = test_inspector(configuration);
+		let server = TestServer::new(inspector.clone());
+
+		// Configuration parameter catalog.
+		let params = server.get_json("/configuration/parameters");
+		assert_eq!(params[0]["name"], "render.test.bias");
+		assert_eq!(params[0]["value"], 0.5);
+
+		// Debug data streams snapshot.
+		let streams = server.get_json("/streams");
+		assert!(streams.is_object());
+
+		// Viewport snapshot & debug camera override/release.
+		let camera_handle = Handle::new();
+		inspector.viewport_service().publish(ViewportSnapshot {
+			window: Some(Handle::new()),
+			game_camera: Some(camera_handle),
+			active_camera: Some(camera_handle),
+			debug_camera_active: false,
+			extent: Some([1280, 720]),
+			view: None,
+		});
+		let viewport = server.get_json("/viewport");
+		assert_eq!(viewport["active_camera"], camera_handle.id());
+		assert_eq!(viewport["extent"], serde_json::json!([1280, 720]));
+		assert_eq!(viewport["debug_camera_active"], false);
+
+		server.send(
+			"POST",
+			"/viewport/camera",
+			r#"{"transform":{"position":[1.0,2.0,3.0]}}"#,
+			204,
+		);
+		assert!(matches!(
+			inspector.viewport_service().take_debug_camera(),
+			Some(DebugCameraCommand::Set { transform, .. }) if transform == Transform::from_position(crate::math::Point::new(1.0, 2.0, 3.0))
+		));
+		server.send("DELETE", "/viewport/camera", "", 204);
+		assert!(matches!(
+			inspector.viewport_service().take_debug_camera(),
+			Some(DebugCameraCommand::Release)
+		));
+		server.send("POST", "/viewport/camera", r#"{"release":true}"#, 204);
+		assert!(matches!(
+			inspector.viewport_service().take_debug_camera(),
+			Some(DebugCameraCommand::Release)
+		));
+
+		// Screen pick query fulfilled by a background engine thread.
+		let picked = Handle::new();
+		let pick_inspector = inspector.clone();
+		let responder = std::thread::spawn(move || {
+			let deadline = std::time::Instant::now() + Duration::from_secs(2);
+			while std::time::Instant::now() < deadline {
+				let picks = pick_inspector.query_broker().drain_picks();
+				if let Some(req) = picks.into_iter().next() {
+					assert_eq!(req.pixel, [100, 200]);
+					req.complete(Some(picked));
+					return;
+				}
+				std::thread::sleep(Duration::from_millis(2));
+			}
+			panic!("pick request did not arrive");
+		});
+		let pick_json = server.post_json(
+			"/queries/pick",
+			&format!(r#"{{"camera":{},"pixel":[100,200]}}"#, camera_handle.id()),
+			200,
+		);
+		responder.join().expect("pick responder");
+		assert_eq!(pick_json["entity"], picked.id());
+
+		// Physics raycast query fulfilled by a background engine thread.
+		let ray_inspector = inspector;
+		let ray_responder = std::thread::spawn(move || {
+			let deadline = std::time::Instant::now() + Duration::from_secs(2);
+			while std::time::Instant::now() < deadline {
+				let rays = ray_inspector.query_broker().drain_raycasts();
+				if let Some(req) = rays.into_iter().next() {
+					req.complete(Some(RayHitInfo {
+						body: picked.id(),
+						distance: 4.5,
+						point: [0.0, 0.0, 4.5],
+						normal: [0.0, 0.0, -1.0],
+					}));
+					return;
+				}
+				std::thread::sleep(Duration::from_millis(2));
+			}
+			panic!("raycast request did not arrive");
+		});
+		let ray_json = server.post_json(
+			"/queries/raycast",
+			r#"{"origin":[0.0,0.0,0.0],"direction":[0.0,0.0,1.0],"max_distance":10.0}"#,
+			200,
+		);
+		ray_responder.join().expect("ray responder");
+		assert_eq!(ray_json["hit"]["body"], picked.id());
+		assert_eq!(ray_json["hit"]["distance"], 4.5);
 	}
 }

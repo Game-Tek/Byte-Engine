@@ -12,7 +12,6 @@ use serde_json::Value;
 
 use crate::core::handle::Handle;
 use crate::editor::interaction::fly::Fly;
-use crate::editor::views::preview::Stage;
 use crate::inspector::Spawned;
 use crate::math::{Point, Scale, Vector, orientation_from_direction};
 use crate::simulation::space::Transform;
@@ -45,8 +44,8 @@ pub(crate) struct Gym {
 	entities: Vec<Value>,
 	/// The camera's place and motion, which the fly keys and the right-button drag move.
 	pub(crate) fly: Fly,
-	/// The screen query asked for the entity under the last click, while it waits for its answer.
-	pub(crate) picking: Option<Handle>,
+	/// The screen query token asked for the entity under the last click, while it waits for its answer.
+	pub(crate) picking: Option<u64>,
 	/// What the designer picked, which Enter or the Place button carries into the scene.
 	pub(crate) picked: Option<Pick>,
 }
@@ -73,16 +72,15 @@ impl Gym {
 		Some(self.fly.step(thrust, speed, dt))
 	}
 
-	/// Asks `stage` which entity the gym's picture shows at `pixel`, from its top-left pixel, and waits for the answer;
-	/// see [`Self::answer_pick`].
-	pub(crate) fn ask_pick(&mut self, stage: &Stage, pixel: [u32; 2]) {
-		self.picking = Some(stage.ask(self.slot, pixel));
+	/// Records the pending pick token `query_token` while waiting for its answer; see [`Self::answer_pick`].
+	pub(crate) fn expect_pick(&mut self, query_token: u64) {
+		self.picking = Some(query_token);
 	}
 
-	/// Takes the answer to the screen query `query`: what `entity` places becomes the pick, or nothing on empty
+	/// Takes the answer to the screen query `query_token`: what `entity` places becomes the pick, or nothing on empty
 	/// space. Returns whether the gym was waiting for that query, so the caller redraws the pick.
-	pub(crate) fn answer_pick(&mut self, query: Handle, entity: Option<Handle>) -> bool {
-		if self.picking != Some(query) {
+	pub(crate) fn answer_pick(&mut self, query_token: u64, entity: Option<Handle>) -> bool {
+		if self.picking != Some(query_token) {
 			return false;
 		}
 		self.picking = None;

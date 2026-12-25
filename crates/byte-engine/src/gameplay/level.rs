@@ -66,7 +66,7 @@ pub fn level_entity_handle_from_root(root: Handle, entity: u32) -> Handle {
 ///
 /// [`Spawner::spawn`] publishes it on the spawn's root. Follow `world.factory::<LevelOrigin>().listener()` from before
 /// the spawn, and find an entity's spawn index with [`Self::entity`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LevelOrigin {
 	/// The ID of the level or prefab that was loaded.
 	pub id: String,

@@ -40,19 +40,28 @@ use crate::{
 pub mod console;
 #[cfg_attr(not(feature = "headed"), allow(dead_code))]
 mod content;
-pub use content::{LevelResponse, LevelSubmitError, Spawned};
+pub use content::{AsyncRequest, LevelResponse, LevelSubmitError, MaterialHeader, Spawned};
 mod events;
 #[cfg_attr(not(feature = "headed"), allow(unused_imports))]
-pub(crate) use events::{EventBatch, EventCursor, EventFilter, EventSignal, EventWaitError, MAX_EVENT_WAIT};
+pub use events::{Event, EventBatch, EventCursor, EventFilter, EventWaitError};
+#[cfg_attr(not(feature = "headed"), allow(unused_imports))]
+pub(crate) use events::{EventSignal, MAX_EVENT_WAIT};
 #[cfg(feature = "headed")]
 pub mod http;
 mod message;
 mod properties;
-use message::SerializableMessage;
+#[cfg_attr(not(feature = "headed"), allow(dead_code))]
+pub(crate) mod queries;
+pub use queries::{PickResponse, QuerySubmitError, RayHitInfo, RaycastResponse};
+#[cfg(feature = "headed")]
+mod viewport;
+#[cfg(feature = "headed")]
+pub use viewport::{DebugCameraCommand, ViewportSnapshot};
+use message::{PendingMessages, SerializableMessage};
 pub use message::{
 	CAMERA_UPDATE_MESSAGE_TYPE, CONE_LIGHT_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE, DESTROY_MESSAGE_TYPE,
-	DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE, POINT_LIGHT_UPDATE_MESSAGE_TYPE, RegisteredMessageType,
-	TRANSFORMATION_UPDATE_MESSAGE_TYPE, TRIGGER_ACTION_MESSAGE_TYPE,
+	DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE, NAME_UPDATE_MESSAGE_TYPE, POINT_LIGHT_UPDATE_MESSAGE_TYPE,
+	RegisteredMessageType, TRANSFORMATION_UPDATE_MESSAGE_TYPE, TRIGGER_ACTION_MESSAGE_TYPE,
 };
 use properties::Properties;
 #[cfg(feature = "headed")]
@@ -161,6 +170,8 @@ pub struct DefaultInspector {
 	configuration: Configuration,
 	/// The messages clients can post, by protocol name; the application adds its own after it shares the inspector.
 	serializable_messages: RwLock<HashMap<&'static str, SerializableMessage>>,
+	/// Bounded queue of validated messages awaiting tick-thread delivery without blocking callers on bus backpressure.
+	pending_messages: PendingMessages,
 	message_bus: MessageBus,
 	message_observer: MessageObserver,
 	/// Shared through `Arc` because the message bus's `watch` closures record into it, and those closures are `'static`.
@@ -169,6 +180,11 @@ pub struct DefaultInspector {
 	/// with the oxhttp handler and the console thread, which outlive any borrow the application could lend.
 	#[cfg(feature = "headed")]
 	screenshots: Arc<ScreenshotBroker>,
+	/// Bounded spatial query queues (screen picks and physics raycasts) drained by the graphics application.
+	queries: queries::QueryBroker,
+	/// Latest-wins viewport snapshot and debug camera override commands shared with the graphics application.
+	#[cfg(feature = "headed")]
+	viewport: viewport::ViewportService,
 	/// Shared through `Arc` with the renderer, which fills the catalog, for the same reason as [`Self::screenshots`].
 	#[cfg(feature = "headed")]
 	debug_views: Option<Arc<crate::rendering::DebugViewCatalog>>,
@@ -192,6 +208,8 @@ pub struct DefaultInspector {
 	/// The application's resource manager, once it gave it; see [`Self::set_resource_manager`]. A `OnceLock` because the
 	/// inspector is shared with its transports before the resource store finishes opening on another lane.
 	resource_manager: std::sync::OnceLock<crate::core::EntityHandle<resource_management::ResourceManager>>,
+	/// Persistent prioritized async worker executing store and source-asset requests off caller threads.
+	asset_worker: std::sync::OnceLock<content::AssetWorker>,
 }
 
 impl DefaultInspector {
@@ -222,11 +240,15 @@ impl DefaultInspector {
 			events,
 			configuration,
 			serializable_messages: RwLock::default(),
+			pending_messages: PendingMessages::new(),
 			message_bus,
 			message_observer,
 			properties,
 			#[cfg(feature = "headed")]
 			screenshots: Arc::new(ScreenshotBroker::new()),
+			queries: queries::QueryBroker::new(),
+			#[cfg(feature = "headed")]
+			viewport: viewport::ViewportService::default(),
 			#[cfg(feature = "headed")]
 			debug_views: None,
 			metrics,
@@ -236,6 +258,7 @@ impl DefaultInspector {
 			spawner: Mutex::new(None),
 			level_requests: content::LevelRequests::new(),
 			resource_manager: std::sync::OnceLock::new(),
+			asset_worker: std::sync::OnceLock::new(),
 		}
 	}
 
@@ -269,14 +292,61 @@ impl DefaultInspector {
 	/// Without `after` it returns at once with a cursor at the current tick and every retained configuration
 	/// update. Pass each batch's cursor to the next call. See the
 	/// [inspector reference](/docs/reference/inspector#events) for the events and their rules.
-	#[cfg_attr(not(feature = "headed"), allow(dead_code))]
-	pub(crate) fn wait_for_events(
+	pub fn wait_for_events(
 		&self,
 		after: Option<EventCursor>,
 		filter: EventFilter,
 		wait: std::time::Duration,
 	) -> Result<EventBatch, EventWaitError> {
-		events::wait_for_events(&self.metrics, &self.configuration, &self.event_signal, after, filter, wait)
+		events::wait_for_events(
+			&self.metrics,
+			&self.configuration,
+			&self.properties,
+			&self.message_observer,
+			&self.event_signal,
+			after,
+			filter,
+			wait,
+		)
+	}
+
+	/// Returns every live spawned level's root handle and [`crate::gameplay::level::LevelOrigin`], sorted by handle.
+	pub fn level_origins(&self) -> Vec<(Handle, crate::gameplay::level::LevelOrigin)> {
+		self.properties.entries("level_origin")
+	}
+
+	/// Queues a non-blocking screen scene pick at `pixel` for `camera`.
+	pub fn request_screen_pick(&self, camera: Handle, pixel: [u32; 2]) -> Result<PickResponse, QuerySubmitError> {
+		self.queries.request_pick(camera, pixel)
+	}
+
+	/// Queues a non-blocking physics raycast along `ray` up to `max_distance`.
+	pub fn request_raycast(&self, ray: math::Ray, max_distance: f32) -> Result<RaycastResponse, QuerySubmitError> {
+		self.queries.request_raycast(ray, max_distance)
+	}
+
+	/// Returns the spatial query broker consumed by the graphics application on each tick.
+	#[cfg_attr(not(feature = "headed"), allow(dead_code))]
+	pub(crate) fn query_broker(&self) -> &queries::QueryBroker {
+		&self.queries
+	}
+
+	/// Returns the latest published snapshot of the main application viewport.
+	#[cfg(feature = "headed")]
+	pub fn viewport(&self) -> ViewportSnapshot {
+		self.viewport.snapshot()
+	}
+
+	/// Queues a latest-wins debug camera command (take over or release the main window's camera).
+	#[cfg(feature = "headed")]
+	pub fn set_debug_camera(&self, command: DebugCameraCommand) {
+		self.viewport.set_debug_camera(command);
+	}
+
+	/// Returns the viewport service updated by the graphics application each frame.
+	#[cfg(feature = "headed")]
+	pub(crate) fn viewport_service(&self) -> &viewport::ViewportService {
+		&self.viewport
 	}
 
 	/// Returns the latest configuration event states for protocol adapters.
@@ -350,6 +420,7 @@ impl DefaultInspector {
 		// Inspector catalog item in todo.md.
 		let mut handles = self.properties.handles("transform");
 		handles.extend(self.properties.handles("action"));
+		handles.extend(self.properties.handles("level_origin"));
 		handles.sort_unstable_by_key(|handle| handle.id());
 		handles.dedup();
 		let mut entities: Vec<_> = handles
@@ -415,6 +486,11 @@ impl DefaultInspector {
 fn watch_properties(messages: &MessageScope, properties: &Arc<Properties>, observer: &MessageObserver) {
 	watch(properties, "name", &messages.channel::<CreateMessage<Name>>());
 	watch(properties, "transform", &messages.channel::<TransformationUpdate>());
+	watch(
+		properties,
+		"level_origin",
+		&messages.channel::<CreateMessage<crate::gameplay::level::LevelOrigin>>(),
+	);
 	// The value type an action takes, which a `TriggerAction` post must match.
 	let record = properties.add::<InspectedAction>("action");
 	messages.channel::<CreateMessage<Action>>().watch(move |creation| {
@@ -733,5 +809,188 @@ mod tests {
 		assert_eq!(mesh("crate"), serde_json::json!({ "resource": "props/crate.glb" }));
 		// Generated geometry has no ID to look up.
 		assert_eq!(mesh("block"), serde_json::json!({}));
+	}
+
+	#[test]
+	fn name_update_message_renames_entities_and_rejects_empty_names() {
+		let message_bus = MessageBus::default();
+		message_bus.observe().expect("attach test message observer");
+		let world = message_bus.new_scope("inspected-name-update-world");
+		let inspector = DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		);
+		inspector.register_message(
+			super::NAME_UPDATE_MESSAGE_TYPE,
+			world.channel::<crate::gameplay::NameUpdate>(),
+		);
+
+		let handle: Handle = world.create(Name::new("box")).with(Transform::identity()).handle();
+		assert_eq!(inspector.entities(None, Some("box")).len(), 1);
+
+		inspector
+			.post_message(super::NAME_UPDATE_MESSAGE_TYPE, handle, r#""crate""#)
+			.expect("rename entity via NameUpdate");
+		assert!(inspector.entities(None, Some("box")).is_empty());
+		assert_eq!(inspector.entities(None, Some("crate")).len(), 1);
+
+		assert!(
+			inspector
+				.post_message(super::NAME_UPDATE_MESSAGE_TYPE, handle, r#""""#)
+				.is_err(),
+			"empty name must be rejected"
+		);
+	}
+
+	#[test]
+	fn level_origins_are_watched_and_forgotten_on_delete() {
+		use crate::gameplay::level::LevelOrigin;
+
+		let message_bus = MessageBus::default();
+		message_bus.observe().expect("attach test message observer");
+		let world = message_bus.new_scope("inspected-level-origin-world");
+		let inspector = DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		);
+
+		let root = world.create(LevelOrigin {
+			id: "levels/arena.level".to_owned(),
+			entities: 3,
+			transform: Transform::identity(),
+		})
+		.handle();
+		assert_eq!(inspector.level_origins().len(), 1);
+		assert_eq!(inspector.level_origins()[0].0, root);
+		assert_eq!(inspector.level_origins()[0].1.id, "levels/arena.level");
+
+		let entities = inspector.entities(None, None);
+		let found = entities.iter().find(|e| e.handle() == root).expect("level root listed");
+		assert_eq!(found.property("level_origin").unwrap()["id"], "levels/arena.level");
+
+		world.channel::<DeleteMessage>().send(DeleteMessage::new(root));
+		assert!(inspector.level_origins().is_empty());
+	}
+
+	#[test]
+	fn queue_message_never_blocks_on_backpressure_and_delivers_on_tick() {
+		use std::sync::atomic::{AtomicBool, Ordering};
+
+		use crate::core::messaging::listener::Listener as _;
+		use crate::core::messaging::message_bus::{CHUNK_BYTES, MessageBusConfig};
+
+		let bus = MessageBus::new(MessageBusConfig {
+			capacity: 2 * CHUNK_BYTES,
+			ticks: false,
+			observed: true,
+		})
+		.expect("small pool bus");
+		let world = bus.new_scope("queue-message-nonblocking-world");
+		let channel = world.channel::<TransformationUpdate>();
+		let mut listener = channel.listener();
+
+		let inspector = DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world,
+			Arc::new(Metrics::new()),
+		);
+		inspector.register_message(super::TRANSFORMATION_UPDATE_MESSAGE_TYPE, channel.clone());
+		let target = Handle::new();
+
+		// Exhaust the chunk pool from a helper thread until a direct `channel.send()` blocks on backpressure.
+		let stop = Arc::new(AtomicBool::new(false));
+		let stop_sender = Arc::clone(&stop);
+		let sender_channel = channel;
+		let saturator = std::thread::spawn(move || {
+			while !stop_sender.load(Ordering::Acquire) {
+				sender_channel.send(TransformationUpdate::new(target, Transform::identity()));
+			}
+		});
+		while bus.pool().waits == 0 {
+			std::thread::yield_now();
+		}
+
+		// `queue_message` returns immediately even while the message bus chunk pool is actively backpressured.
+		inspector
+			.queue_message(
+				super::TRANSFORMATION_UPDATE_MESSAGE_TYPE,
+				target,
+				r#"{"position":[7.0,8.0,9.0]}"#,
+			)
+			.expect("queued without blocking");
+
+		// Release backpressure by draining the listener until the helper exits, then deliver queued messages.
+		stop.store(true, Ordering::Release);
+		while !saturator.is_finished() {
+			while listener.read().is_some() {}
+			std::thread::yield_now();
+		}
+		saturator.join().expect("saturator exited cleanly");
+		while listener.read().is_some() {}
+
+		inspector.deliver_queued_messages();
+
+		let delivered = listener.read().expect("queued transform delivered");
+		assert_eq!(delivered.data().get_position(), Point::new(7.0, 8.0, 9.0));
+	}
+
+	#[test]
+	fn incremental_entity_and_log_events_follow_changes_after_cursor() {
+		use super::{Event, EventFilter};
+
+		let message_bus = MessageBus::default();
+		message_bus.observe().expect("attach test message observer");
+		let world = message_bus.new_scope("incremental-events-world");
+		let inspector = DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		);
+		let filter = EventFilter {
+			tick: false,
+			gpu: false,
+			configuration: false,
+			entity: true,
+			log: true,
+		};
+
+		let start = inspector
+			.wait_for_events(None, filter, std::time::Duration::ZERO)
+			.expect("start cursor");
+		let cursor = start.cursor;
+
+		let handle = world.create(Name::new("hero")).with(Transform::identity()).handle();
+		crate::core::log_capture::push(
+			crate::core::log_capture::LineKind::Log(log::Level::Warn),
+			"12:00:00 WARN  test::events  Something warned.".to_string(),
+		);
+
+		let batch = inspector
+			.wait_for_events(Some(cursor), filter, std::time::Duration::ZERO)
+			.expect("delta batch");
+		assert!(batch.events.iter().any(|event| matches!(
+			event,
+			Event::Entity { updated, removed, lagged: false }
+				if updated.iter().any(|e| e.handle() == handle && e.name() == "hero") && removed.is_empty()
+		)));
+		assert!(batch.events.iter().any(|event| matches!(
+			event,
+			Event::Log(entry) if entry.level == "WARN" && entry.message == "Something warned."
+		)));
+
+		world.channel::<DeleteMessage>().send(DeleteMessage::new(handle));
+		let deleted = inspector
+			.wait_for_events(Some(batch.cursor), filter, std::time::Duration::ZERO)
+			.expect("delete batch");
+		assert!(deleted.events.iter().any(|event| matches!(
+			event,
+			Event::Entity { removed, .. } if removed.contains(&handle.id())
+		)));
 	}
 }

@@ -158,6 +158,19 @@ impl Renderer {
 		self.redraw_requested = true;
 	}
 
+	/// Returns the camera, view, and pixel extent the window created with `handle` last rendered with, if any.
+	pub(crate) fn window_view(&self, handle: Handle) -> Option<(Handle, View, Extent)> {
+		let sink_id = self.sink_of(handle)?;
+		match self.graph.sinks[sink_id].as_ref()?.mode {
+			SinkMode::Scene {
+				camera,
+				last_view: Some((view, extent)),
+				..
+			} => Some((camera, view, extent)),
+			_ => None,
+		}
+	}
+
 	/// Caps the presentation rate by setting the minimum time between presented frames on every window,
 	/// including windows created later. `None` removes the cap so frames present on every refresh.
 	pub fn set_present_interval(&mut self, interval: Option<std::time::Duration>) {

@@ -66,6 +66,9 @@ pub struct GraphicsApplication {
 
 	kill_after: Option<u64>,
 
+	/// Per-tick host hooks (such as an installed overlay host bridge), temporarily taken during dispatch.
+	tick_hooks: Vec<std::boxed::Box<dyn FnMut(&mut Self)>>,
+
 	/// The device every context comes from. Declared last so the renderer's and the loader's contexts drop first.
 	graphics_device: rendering::GraphicsDevice,
 }
@@ -153,7 +156,7 @@ impl FrameClock {
 	}
 }
 
-/// Runtime inspector, HTTP server, screenshot broker, and event signal.
+/// Runtime inspector, HTTP server, screenshot broker, spatial query bridge, viewport camera override, and event signal.
 struct InspectorState {
 	/// Shared via `EntityHandle` because console and HTTP `'static` handler threads outlive [`GraphicsApplication::new`]'s by-value return.
 	inspector: EntityHandle<DefaultInspector>,
@@ -163,6 +166,20 @@ struct InspectorState {
 	screenshots: std::sync::Arc<crate::inspector::screenshot::ScreenshotBroker>,
 	/// Wakes inspector event waiters after each tick and on close; `Arc`-shared for `'static` handler threads.
 	events: std::sync::Arc<crate::inspector::EventSignal>,
+	/// First camera-bearing window opened by the game and its original camera handle.
+	main_window: Option<(crate::core::handle::Handle, Option<crate::core::handle::Handle>)>,
+	/// Engine-managed debug camera handle created lazily on first [`crate::inspector::DebugCameraCommand::Set`].
+	debug_camera: Option<crate::core::handle::Handle>,
+	/// Whether [`Self::debug_camera`] is currently attached to [`Self::main_window`].
+	debug_camera_active: bool,
+	/// World screen scene hit listener answering queued inspector pick requests.
+	screen_hits: DefaultListener<CreateMessage<rendering::ScreenSceneHit>>,
+	/// World physics raycast response listener answering queued inspector raycast requests.
+	ray_responses: DefaultListener<CreateMessage<crate::simulation::physics::RayQueryResponse>>,
+	/// In-flight inspector screen pick requests keyed by their world `ScreenSceneQuery` handle.
+	pending_picks: Vec<(crate::core::handle::Handle, crate::inspector::queries::PickRequest)>,
+	/// In-flight inspector raycast requests keyed by their world `RayQuery` handle.
+	pending_raycasts: Vec<(crate::core::handle::Handle, crate::inspector::queries::RaycastRequest)>,
 }
 
 /// Message routes for windows, offscreen render images, and XR displays adopted before each frame.
@@ -324,6 +341,7 @@ impl GraphicsApplication {
 						// The renderer replaces a camera or a light created again under its handle, so an update is a
 						// creation.
 						let scope = &world_messages;
+						inspector.register_message(NAME_UPDATE_MESSAGE_TYPE, scope.channel::<crate::gameplay::NameUpdate>());
 						inspector.register_message(CAMERA_UPDATE_MESSAGE_TYPE, scope.channel::<rendering::CameraUpdate>());
 						inspector.register_message(
 							POINT_LIGHT_UPDATE_MESSAGE_TYPE,
@@ -336,6 +354,8 @@ impl GraphicsApplication {
 							scope.channel::<rendering::DirectionalLightUpdate>(),
 						);
 						inspector.register_actions(world_messages.channel());
+						let screen_hits = scope.factory::<rendering::ScreenSceneHit>().listener();
+						let ray_responses = scope.factory::<crate::simulation::physics::RayQueryResponse>().listener();
 						let inspector = EntityHandle::from(inspector);
 						let screenshots = inspector.screenshot_broker();
 						let events = inspector.event_signal();
@@ -352,6 +372,13 @@ impl GraphicsApplication {
 							_http: http,
 							screenshots,
 							events,
+							main_window: None,
+							debug_camera: None,
+							debug_camera_active: false,
+							screen_hits,
+							ray_responses,
+							pending_picks: Vec::new(),
+							pending_raycasts: Vec::new(),
 						};
 
 						let targets = TargetRoutes::new(&messages);
@@ -559,6 +586,8 @@ impl GraphicsApplication {
 			streams,
 
 			kill_after,
+
+			tick_hooks: Vec::new(),
 
 			graphics_device,
 		}
@@ -852,7 +881,12 @@ impl GraphicsApplication {
 	fn prepare_renderer_state(&mut self) {
 		let _span = debug_span!("GraphicsApplication::prepare_renderer_state").entered();
 		while let Some(message) = self.targets.window_factory.1.read() {
-			self.renderer.create_window(message.handle(), message.into_data());
+			let handle = message.handle();
+			let data = message.into_data();
+			if self.inspector.main_window.is_none() && data.camera().is_some() {
+				self.inspector.main_window = Some((handle, data.camera().copied()));
+			}
+			self.renderer.create_window(handle, data);
 		}
 		while let Some(change) = self.targets.window_features.read() {
 			self.renderer.set_window_features(change.window(), change.features());
@@ -1106,16 +1140,22 @@ impl GraphicsApplication {
 			self.input.actions.pull(&mut self.input.collector, |_| input::Capture::Passed)
 		});
 
-		// Levels the inspector's transports asked for spawn here, on this thread before the tick's code, so no system sees
-		// one half spawned.
+		// Deliver validated non-blocking inspector posts and queued levels before user tick code so no system sees
+		// half-spawned or out-of-order state.
+		self.inspector.inspector.deliver_queued_messages();
 		let alley = self.alley.as_mut().expect(
 			"Alley is not available to spawn requested levels. The most likely cause is that a tick ran from a lane of a run_lanes execution, which holds the lanes.",
 		);
 		self.inspector.inspector.spawn_requested_levels(alley);
+		self.service_inspector_queries();
+		self.apply_inspector_debug_camera();
 
 		self.streams.update();
 		let result = run(self, time);
 		self.streams.update();
+		self.run_tick_hooks();
+		self.service_inspector_queries();
+		self.apply_inspector_debug_camera();
 
 		// Drain transforms every tick so publishers never block even when rendering is idle.
 		self.renderer.update();
@@ -1126,6 +1166,7 @@ impl GraphicsApplication {
 		self.clock.rendering_active = changed || !self.clock.render_on_demand || self.clock.unattended.is_some();
 		let frame = (self.clock.rendering_active || self.renderer.presents_this_frame())
 			.then(|| self.render_frame(screenshot_requests, time));
+		self.publish_inspector_viewport();
 		// Step audio after transforms are adopted so playbacks match shown positions.
 		if let Some(router) = &mut self.audio_router {
 			router.step(self.renderer.shown_transforms());
@@ -1155,6 +1196,152 @@ impl GraphicsApplication {
 		} else {
 			(Some(result), clock)
 		}
+	}
+
+	/// Drains queued inspector spatial queries (screen picks and physics raycasts) and fulfills completed responses.
+	fn service_inspector_queries(&mut self) {
+		let world = self.scenes[SceneId::WORLD.index()].scope.clone();
+		for request in self.inspector.inspector.query_broker().drain_picks() {
+			let query = world
+				.create(rendering::ScreenSceneQuery::new(request.camera, request.pixel))
+				.handle();
+			self.inspector.pending_picks.push((query, request));
+		}
+		for request in self.inspector.inspector.query_broker().drain_raycasts() {
+			let query = world
+				.create(crate::simulation::physics::RayQuery::new(
+					request.ray,
+					request.max_distance,
+				))
+				.handle();
+			self.inspector.pending_raycasts.push((query, request));
+		}
+		while let Some(message) = self.inspector.screen_hits.read() {
+			let hit = message.data();
+			if let Some(index) = self
+				.inspector
+				.pending_picks
+				.iter()
+				.position(|(query, _)| *query == hit.query())
+			{
+				let (_, request) = self.inspector.pending_picks.swap_remove(index);
+				request.complete(hit.entity());
+			}
+		}
+		while let Some(message) = self.inspector.ray_responses.read() {
+			let response = message.data();
+			if let Some(index) = self
+				.inspector
+				.pending_raycasts
+				.iter()
+				.position(|(query, _)| *query == response.query())
+			{
+				let (_, request) = self.inspector.pending_raycasts.swap_remove(index);
+				request.complete(response.hit().map(crate::inspector::RayHitInfo::from));
+			}
+		}
+		self.inspector.pending_picks.retain(|(_, request)| !request.is_abandoned());
+		self.inspector
+			.pending_raycasts
+			.retain(|(_, request)| !request.is_abandoned());
+	}
+
+	/// Applies the latest debug camera override command from the inspector viewport service.
+	fn apply_inspector_debug_camera(&mut self) {
+		let Some(command) = self.inspector.inspector.viewport_service().take_debug_camera() else {
+			return;
+		};
+		let Some((window, game_camera)) = self.inspector.main_window else {
+			return;
+		};
+		let world = self.scenes[SceneId::WORLD.index()].scope.clone();
+		match command {
+			crate::inspector::DebugCameraCommand::Set { camera, transform } => {
+				let settings = camera.unwrap_or_else(Camera::new);
+				let handle = match self.inspector.debug_camera {
+					Some(handle) => {
+						world.factory::<Camera>().derive(handle, settings);
+						handle
+					}
+					None => {
+						let handle = world.create(settings).handle();
+						self.inspector.debug_camera = Some(handle);
+						handle
+					}
+				};
+				world
+					.channel::<TransformationUpdate>()
+					.send(TransformationUpdate::new(handle, transform));
+				if !self.inspector.debug_camera_active {
+					self.inspector.debug_camera_active = true;
+					self.application
+						.messages()
+						.channel::<rendering::SetWindowCamera>()
+						.send(rendering::SetWindowCamera::new(window, handle));
+				}
+			}
+			crate::inspector::DebugCameraCommand::Release => {
+				if self.inspector.debug_camera_active {
+					self.inspector.debug_camera_active = false;
+					if let Some(game_camera) = game_camera {
+						self.application
+							.messages()
+							.channel::<rendering::SetWindowCamera>()
+							.send(rendering::SetWindowCamera::new(window, game_camera));
+					}
+				}
+			}
+		}
+	}
+
+	/// Publishes the main window's latest camera, view, and pixel extent to the inspector viewport service.
+	fn publish_inspector_viewport(&self) {
+		let (window, game_camera) = match self.inspector.main_window {
+			Some((window, game_camera)) => (Some(window), game_camera),
+			None => (None, None),
+		};
+		let (active_camera, view, extent) = window
+			.and_then(|window| self.renderer.window_view(window))
+			.map_or((None, None, None), |(camera, view, extent)| {
+				(Some(camera), Some(view), Some([extent.width(), extent.height()]))
+			});
+		self.inspector.inspector.viewport_service().publish(
+			crate::inspector::ViewportSnapshot {
+				window,
+				game_camera,
+				active_camera: active_camera.or(if self.inspector.debug_camera_active {
+					self.inspector.debug_camera
+				} else {
+					game_camera
+				}),
+				debug_camera_active: self.inspector.debug_camera_active,
+				extent,
+				view,
+			},
+		);
+	}
+
+	/// Registers a per-tick engine host hook run after user tick code and before renderer adoption.
+	pub(crate) fn add_tick_hook(&mut self, hook: impl FnMut(&mut Self) + 'static) {
+		self.tick_hooks.push(std::boxed::Box::new(hook));
+	}
+
+	/// Runs all registered per-tick host hooks with mutable access to this application.
+	fn run_tick_hooks(&mut self) {
+		if self.tick_hooks.is_empty() {
+			return;
+		}
+		let mut hooks = std::mem::take(&mut self.tick_hooks);
+		for hook in &mut hooks {
+			hook(self);
+		}
+		hooks.append(&mut self.tick_hooks);
+		self.tick_hooks = hooks;
+	}
+
+	/// Returns the application's lifecycle event listener for background host threads.
+	pub(crate) fn close_listener(&self) -> DefaultListener<Events> {
+		self.application.events().listener()
 	}
 
 	/// Drains lifecycle events, then signals and joins all application worker threads.
@@ -1842,8 +2029,8 @@ use crate::{
 	input::Action,
 	inspector::{
 		CAMERA_UPDATE_MESSAGE_TYPE, CONE_LIGHT_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE, DESTROY_MESSAGE_TYPE,
-		DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE, DefaultInspector, POINT_LIGHT_UPDATE_MESSAGE_TYPE,
-		TRANSFORMATION_UPDATE_MESSAGE_TYPE, http::HttpInspectorServer,
+		DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE, DefaultInspector, NAME_UPDATE_MESSAGE_TYPE,
+		POINT_LIGHT_UPDATE_MESSAGE_TYPE, TRANSFORMATION_UPDATE_MESSAGE_TYPE, http::HttpInspectorServer,
 	},
 	rendering::{
 		pipelines::{

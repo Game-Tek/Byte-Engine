@@ -690,6 +690,15 @@ Changeable while the application runs; see [runtime settings](/docs/reference/pa
 | --- | --- | --- | --- |
 | `render.pass.<name>` | `enabled` or `bypassed` | `enabled` | Switches a render pass between its prepare and bypass paths. An update for a pass not installed yet waits for it. |
 | `render.debug.view.<pass>.<view>` | Strict boolean | `false` | Shows the named debug view of a pass in a free debug target of each sink, once the pass has registered it. Refused while every target is in use, or while `render.debug-views.enabled = false`. |
+| `render.debug.primitives.all` | Strict boolean | `false` | Draws wireframes for every renderer primitive category below through the `debug-meshes` pass. |
+| `render.debug.primitives.cameras` | Strict boolean | `false` | Draws camera bodies, perspective frustums, and depth-of-field focus planes (skipping the sink's own active camera). |
+| `render.debug.primitives.lights` | Strict boolean | `false` | Draws wireframes for point, cone, and directional lights. |
+| `render.debug.primitives.point-lights` | Strict boolean | `false` | Draws point light cores and exposure-scaled shadow spheres in each light's color. |
+| `render.debug.primitives.cone-lights` | Strict boolean | `false` | Draws cone light apexes, axes, and inner and outer cones in each light's color. |
+| `render.debug.primitives.directional-lights` | Strict boolean | `false` | Draws directional light sun disks and parallel light-travel arrows in each light's color. |
+| `render.debug.primitives.decals` | Strict boolean | `false` | Draws decal projection boxes and `-Z` projection direction arrows. |
+| `render.debug.primitives.particles` | Strict boolean | `false` | Draws particle emitter markers and `+Z` emission direction arrows. |
+| `render.debug.primitives.fields` | Strict boolean | `false` | Draws vector field bounding boxes. |
 | `render.taa.scale` | Finite number above 0, at most 1 | 1 | The [render scale](#render-scale): the fraction of the window's pixel size the scene renders at when an enabled pass upscales. Held to the range the upscaling technique supports: 0.5 through 1 for `engine`, and the device's range for `metalfx`. |
 | `render.taa.technique` | `engine` or `metalfx`, in any letter case | `engine` | How [temporal antialiasing](#temporal-antialiasing) blends frames. Both upscale by `render.taa.scale`. Where the device lacks `metalfx`, the pass uses `engine`. |
 | `render.taa.feedback-min` | 0 through 1, at most `render.taa.feedback-max` | 0.88 | The history's least weight in the [temporal antialiasing](#temporal-antialiasing) blend. |

@@ -81,8 +81,8 @@ impl<F: RenderFeature> InstalledFeature for InstalledStep<F> {
 		self.0.remove(sink);
 	}
 
-	fn update(&mut self) {
-		self.0.update_feature();
+	fn update(&mut self, transforms: &crate::rendering::ShownTransforms) {
+		self.0.update_feature(transforms);
 	}
 
 	fn needs_frame(&mut self) -> bool {

@@ -214,7 +214,7 @@ impl Framing {
 	}
 
 	/// The camera that sees the whole subject from as far as it goes, and nothing much farther.
-	fn camera(&self) -> Camera {
+	pub(crate) fn camera(&self) -> Camera {
 		let far = self.radius * (ZOOM_RANGE[1] + 2.0);
 		Camera::new()
 			.with_clip_planes((self.radius * 0.01).max(0.001), far)
@@ -232,8 +232,6 @@ struct Slot {
 	subject: Option<Handle>,
 	framing: Framing,
 	extent: Extent,
-	/// The detail level the slot's camera draws its subject at, or `None` to select levels by distance.
-	detail_level: Option<u32>,
 }
 
 /// The `Stage` struct is the editor's preview scene and the slots its resource windows show, kept for the whole run
@@ -374,22 +372,42 @@ impl Stage {
 				subject,
 				framing,
 				extent,
-				detail_level: None,
 			});
 		} else {
 			let slot = &mut self.slots[index];
 			slot.subject = subject;
 			slot.framing = framing;
-			slot.detail_level = None;
 		}
 	}
 
-	/// Moves the slot's camera to `transform`, as the editor flies a gym's.
-	pub(crate) fn view(&self, index: usize, transform: Transform) {
-		let camera = self.slots[index].camera;
-		self.scope
-			.channel::<TransformationUpdate>()
-			.send(TransformationUpdate::new(camera, transform));
+	/// Moves the slot's camera and subject to explicit transforms, optionally updating camera settings and extent.
+	pub(crate) fn update_slot(
+		&mut self,
+		index: usize,
+		camera_transform: Transform,
+		subject_transform: Option<Transform>,
+		camera: Option<Camera>,
+		extent: [u32; 2],
+	) {
+		if index >= self.slots.len() {
+			return;
+		}
+		self.resize(index, extent);
+		let slot = &self.slots[index];
+		if let Some(camera) = camera {
+			self.scope.factory::<Camera>().derive(slot.camera, camera);
+		}
+		let transforms = self.scope.channel::<TransformationUpdate>();
+		transforms.send(TransformationUpdate::new(slot.camera, camera_transform));
+		if let (Some(subject), Some(subject_transform)) = (slot.subject, subject_transform) {
+			transforms.send(TransformationUpdate::new(subject, subject_transform));
+		}
+	}
+
+	/// Returns the initial [`Framing`] for a preview subject at `slot`'s origin, so the editor thread can steer it
+	/// purely in CPU math without round-tripping to the engine.
+	pub(crate) fn framing_of(&self, index: usize) -> Option<Framing> {
+		self.slots.get(index).map(|slot| slot.framing)
 	}
 
 	/// Asks which entity the slot's picture shows at `pixel`, from its top-left pixel, and returns the query, which
@@ -429,47 +447,6 @@ impl Stage {
 	/// The image the slot is drawn into, once the renderer answered.
 	pub(crate) fn image(&self, index: usize) -> Option<crate::ghi::ImageHandle> {
 		self.slots[index].image
-	}
-
-	/// Draws the slot's subject at detail `level`, or by distance for `None`, by giving its camera that level; see
-	/// [`Camera::with_detail_level`].
-	pub(crate) fn show_level(&mut self, index: usize, level: Option<u32>) {
-		let slot = &mut self.slots[index];
-		if slot.detail_level == level {
-			return;
-		}
-		slot.detail_level = level;
-		let camera = slot.framing.camera().with_detail_level(level);
-		self.scope.factory::<Camera>().derive(slot.camera, camera);
-	}
-
-	/// Turns the slot's subject by the arcball drag `turn`, from and to, and moves its camera `zoom` scroll steps
-	/// closer; see [`Framing::turn`] and [`Framing::zoom`].
-	pub(crate) fn steer(&mut self, index: usize, turn: Option<([f32; 2], [f32; 2])>, zoom: f32) {
-		if turn.is_none() && zoom == 0.0 {
-			return;
-		}
-		let framing = &mut self.slots[index].framing;
-		if let Some((from, to)) = turn {
-			framing.turn(from, to);
-		}
-		framing.zoom(zoom);
-		self.place(index);
-	}
-
-	/// Fills a window of `viewport` layout units, `[width, height]`, with the slot's image, drawn at `scale` pixels per
-	/// unit, and shows its subject in the middle of the room a drawer showing `shown` leaves, from 0 hidden to 1 in place,
-	/// at `center` units from the left. Returns how wide the subject shows, in units, so the window can decide whether
-	/// the drawer makes room for it.
-	pub(crate) fn present(&mut self, index: usize, viewport: [f32; 2], scale: f32, center: f32) -> f32 {
-		self.resize(index, viewport.map(|side| (side * scale).round() as u32));
-		let framing = &mut self.slots[index].framing;
-		let offset = center - viewport[0] * 0.5;
-		if (framing.offset, framing.height) != (offset, viewport[1]) {
-			framing.shift(offset, viewport[1]);
-			self.place(index);
-		}
-		self.slots[index].framing.width(viewport[1])
 	}
 
 	/// Makes the slot's image `extent` pixels large, when it isn't already.

@@ -44,7 +44,9 @@ pub mod pipelines;
 pub mod targets;
 
 pub use debug::debug_views::{DebugViewCatalog, DebugViews, ShownDebugViews};
-pub use debug::{DebugDepthMode, DebugMesh, DebugMeshRenderPass, DebugSceneManager, DebugShape};
+pub use debug::{
+	DebugDepthMode, DebugMesh, DebugMeshRenderPass, DebugSceneManager, DebugShape, PrimitiveDebugSettings,
+};
 pub use decal::Decal;
 pub use device::GraphicsDevice;
 pub use fields::{Fields, SetVectorFieldTexels, VectorField};

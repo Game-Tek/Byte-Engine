@@ -324,6 +324,16 @@ impl State {
 		state
 	}
 
+	/// Replaces the palette's entries once an async asset listing arrives, preserving the current search query.
+	pub(crate) fn replace_entries(&mut self, entries: Vec<Entry>, recent: &[(String, Kind)]) {
+		self.recent = recent
+			.iter()
+			.filter_map(|(label, kind)| entries.iter().position(|entry| entry.label == *label && entry.kind == *kind))
+			.collect();
+		self.entries = entries;
+		self.find();
+	}
+
 	/// Finds the results for the search, as the console finds entities by name, and highlights the best one. An
 	/// empty search lists the recently used entries first, then the rest in order.
 	pub(crate) fn find(&mut self) {

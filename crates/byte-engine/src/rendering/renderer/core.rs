@@ -137,6 +137,8 @@ enum SinkMode {
 		camera: Handle,
 		/// The camera the sink's last frame showed, or `None` when the sink skipped its last frame or hasn't shown one.
 		last_shown: Option<Handle>,
+		/// The view and pixel extent the sink last rendered with.
+		last_view: Option<(View, Extent)>,
 		/// Whether scene pipelines and post-scene passes have not yet been built for this sink.
 		pending_init: bool,
 	},
@@ -1024,7 +1026,7 @@ impl Renderer {
 
 				// Update shared feature state first so settings like render scale take effect this frame.
 				for registration in &mut self.registrations {
-					registration.installed().update();
+					registration.installed().update(transforms);
 				}
 
 				{
@@ -1037,6 +1039,7 @@ impl Renderer {
 							SinkMode::Scene {
 								camera: camera_handle,
 								last_shown,
+								last_view,
 								..
 							} => {
 								// History continues only for the same camera without a discontinuous placement (e.g. seek cut).
@@ -1059,6 +1062,7 @@ impl Renderer {
 									Some(pose) => crate::rendering::make_xr_view_from_camera(camera, &shown(*camera_handle), &pose),
 									None => make_perspective_view_from_camera(camera, &shown(*camera_handle), extent),
 								};
+								*last_view = Some((view, extent));
 								let scene = entry.target.scene();
 								let lighting = &self.scenes[scene.index()];
 								let non_camera_moved = transforms.changed().iter().any(|(handle, _)| *handle != *camera_handle);
@@ -1749,6 +1753,7 @@ impl Renderer {
 			Some(camera) => SinkMode::Scene {
 				camera: *camera,
 				last_shown: None,
+				last_view: None,
 				pending_init: false,
 			},
 			None => SinkMode::WindowGraph { built: false },
@@ -1813,6 +1818,7 @@ impl Renderer {
 			mode: SinkMode::Scene {
 				camera: render_image.camera(),
 				last_shown: None,
+				last_view: None,
 				pending_init: false,
 			},
 			tails: SmallVec::new(),
@@ -1857,6 +1863,7 @@ impl Renderer {
 				mode: SinkMode::Scene {
 					camera: display.camera(),
 					last_shown: None,
+					last_view: None,
 					pending_init: false,
 				},
 				tails: SmallVec::new(),

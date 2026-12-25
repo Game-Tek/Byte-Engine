@@ -15,7 +15,10 @@ impl GraphicsApplication {
 		// Register future-only lifecycle listeners before returning the producer factory.
 		let listener = factory.listener();
 		let delete_listener = self.world().channel::<DeleteMessage>().listener();
-		let scene = rendering::DebugSceneManager::new(self.renderer.context_mut(), listener, delete_listener);
+		let primitives_port = self.configure(rendering::debug::primitives::PRIMITIVE_DEBUG_CONFIGURATION);
+		let world = self.world().clone();
+		let scene = rendering::DebugSceneManager::new(self.renderer.context_mut(), listener, delete_listener)
+			.with_primitives(&world, primitives_port);
 		self.renderer.add_render_pass(scene, rendering::SinkScope::All);
 
 		factory

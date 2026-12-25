@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 
+use crate::core::factory::CreateMessage;
+
 /// The `Name` struct gives an entity a human-readable identity for inspection and tooling.
 ///
 /// Attach a name while spawning an entity with
@@ -9,8 +11,38 @@ use std::borrow::Cow;
 ///
 /// Most names are string literals, so static text is kept borrowed and only
 /// runtime-built names allocate.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, facet::Facet)]
+#[facet(opaque, proxy = SerializableName)]
 pub struct Name(Cow<'static, str>);
+
+/// The `NameUpdate` type replaces an entity's name: a [`Name`] created again under the entity's handle.
+/// The inspector posts it as `NameUpdate`.
+pub type NameUpdate = CreateMessage<Name>;
+
+/// Checked reflection boundary of [`Name`] rejecting empty strings.
+#[derive(facet::Facet)]
+#[facet(transparent)]
+struct SerializableName(String);
+
+impl TryFrom<SerializableName> for Name {
+	type Error = String;
+
+	fn try_from(value: SerializableName) -> Result<Self, Self::Error> {
+		if value.0.is_empty() {
+			return Err(
+				"Entity name cannot be empty. The most likely cause is an empty `NameUpdate` payload. Send a non-empty string."
+					.to_string(),
+			);
+		}
+		Ok(Self(Cow::Owned(value.0)))
+	}
+}
+
+impl From<&Name> for SerializableName {
+	fn from(name: &Name) -> Self {
+		Self(name.0.to_string())
+	}
+}
 
 impl Name {
 	/// Creates a name from static or owned text.

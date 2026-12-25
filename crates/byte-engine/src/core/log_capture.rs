@@ -94,6 +94,39 @@ pub(crate) fn entries_since(seen: u64, mut f: impl FnMut(&Entry)) -> u64 {
 	newest
 }
 
+/// One captured log record serialized for inspector clients and event streams.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct CapturedLog {
+	/// Monotonic sequence number of this entry.
+	pub revision: u64,
+	/// Log level name (`ERROR`, `WARN`, `INFO`, `DEBUG`, `TRACE`).
+	pub level: &'static str,
+	/// Formatted message without timestamp, level, or target prefix.
+	pub message: String,
+	/// Full captured line including timestamp, level, and target.
+	pub text: String,
+}
+
+/// Returns the newest revision and every log record pushed after `seen` (excluding console command echoes).
+pub(crate) fn logs_since(seen: u64) -> (u64, Vec<CapturedLog>) {
+	let kept = entries();
+	let newest = revision();
+	let unseen = newest.saturating_sub(seen).min(kept.len() as u64) as usize;
+	let first_revision = newest.saturating_sub(unseen as u64);
+	let mut logs = Vec::new();
+	for (offset, entry) in kept.range(kept.len() - unseen..).enumerate() {
+		if let LineKind::Log(level) = entry.kind {
+			logs.push(CapturedLog {
+				revision: first_revision + offset as u64 + 1,
+				level: level.as_str(),
+				message: entry.message().to_owned(),
+				text: entry.text.clone(),
+			});
+		}
+	}
+	(newest, logs)
+}
+
 /// Where the level sits in a record's text: after the `HH:MM:SS ` time, padded to five characters.
 pub(crate) const LEVEL: std::ops::Range<usize> = 9..14;
 

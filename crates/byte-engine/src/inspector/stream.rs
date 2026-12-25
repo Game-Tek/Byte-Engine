@@ -318,6 +318,22 @@ impl RetainedStreams {
 	pub(crate) fn revision(&self) -> u64 {
 		self.revision.load(Ordering::SeqCst)
 	}
+
+	/// Returns the latest retained record of every stream, sorted by stream name.
+	#[cfg_attr(not(feature = "headed"), allow(dead_code))]
+	pub(crate) fn all(&self) -> Vec<(String, serde_json::Value)> {
+		let records = self.records.lock();
+		let mut entries: Vec<_> = records
+			.iter()
+			.map(|(stream, record)| {
+				let value =
+					serde_json::from_slice(&record.line).expect("retained records are the JSON the writer serialized");
+				(stream.clone(), value)
+			})
+			.collect();
+		entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+		entries
+	}
 }
 
 #[cfg(test)]

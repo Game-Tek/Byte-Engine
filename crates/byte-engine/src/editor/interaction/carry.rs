@@ -82,8 +82,6 @@ pub(crate) struct Carry {
 	/// Whether the load was dragged out of the palette, so releasing the button places it. Otherwise it's pinned to the
 	/// pointer, and the next press places it.
 	pub(crate) held: bool,
-	/// The physics query asked for the surface under the pointer, while it waits for its answer.
-	pub(crate) query: Option<Handle>,
 	/// The surface point the pointer last carried the load to.
 	pub(crate) position: Point,
 	/// How high above that point the load sits, and which way it faces; a light's, or none for a mesh or prefab.
@@ -103,7 +101,6 @@ impl Carry {
 		Self {
 			load: Load::Spawned { root, entity, source },
 			held,
-			query: None,
 			position,
 			light,
 		}
@@ -114,7 +111,6 @@ impl Carry {
 		Self {
 			load: Load::Prefab(id.to_string()),
 			held,
-			query: None,
 			position,
 			light: None,
 		}

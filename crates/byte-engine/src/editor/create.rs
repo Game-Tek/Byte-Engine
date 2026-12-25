@@ -7,13 +7,12 @@ use resource_management::asset::Asset;
 use serde_json::{Value, json};
 
 use super::views::palette::{self, Create};
-use crate::application::graphics::GraphicsApplication;
+use crate::inspector::{DefaultInspector, MaterialHeader};
 
 /// Writes what `what` names into `folder`, as `/` or a folder ID such as `levels/`, under the first name no source
 /// there has: `untitled.level`, `untitled.bema` with its graph `untitled.bemx`, or `<material> variant.bema`. Returns
 /// what's edited next: a new material's graph, or the new variant.
-pub(super) fn create(app: &GraphicsApplication, folder: &str, what: &Create) -> Option<palette::Entry> {
-	let inspector = app.inspector();
+pub(super) fn create(inspector: &DefaultInspector, folder: &str, what: &Create) -> Option<palette::Entry> {
 	let created = match what {
 		Create::Level => inspector.source_assets("level").and_then(|levels| {
 			let id = format!("{}.level", free_stem(folder, "untitled", |stem| has(&levels, stem, "level")));
@@ -34,7 +33,7 @@ pub(super) fn create(app: &GraphicsApplication, folder: &str, what: &Create) -> 
 				.map(|()| (id, Some(graph)))
 		}),
 		Create::Variant(parent) => inspector.source_assets("bema").and_then(|materials| {
-			let source = variant_source(parent, &read_material(app, parent)?)?;
+			let source = variant_source(parent, &read_material(inspector, parent)?)?;
 			let base = format!("{} variant", palette::entity_name(parent));
 			let id = format!("{}.bema", free_stem(folder, &base, |stem| has(&materials, stem, "bema")));
 			let variant = palette::Entry::new(id.clone(), palette::Kind::Variant);
@@ -62,32 +61,29 @@ fn has(ids: &[String], stem: &str, extension: &str) -> bool {
 	})
 }
 
-/// The root materials among the `.bema` sources in `assets`, with the IDs of their graphs. A source that can't be read
-/// or parsed is left out, as is a variant.
-pub(super) fn root_materials<'a>(app: &GraphicsApplication, assets: &'a [Asset]) -> impl Iterator<Item = (&'a Asset, String)> {
-	materials(app, assets).filter_map(|(asset, material)| Some((asset, root_graph(&material)?)))
+/// The root materials among `assets` matching pre-parsed `headers`, with the IDs of their graphs.
+pub(super) fn root_materials<'a>(
+	assets: &'a [Asset],
+	headers: &'a [MaterialHeader],
+) -> impl Iterator<Item = (&'a Asset, &'a str)> {
+	assets.iter().filter_map(move |asset| {
+		let header = headers.iter().find(|header| header.id == asset.id)?;
+		Some((asset, header.graph.as_deref()?))
+	})
 }
 
-/// The variants among the `.bema` sources in `assets`: those with a `parent`. A source that can't be read or parsed is
-/// left out.
-pub(super) fn variants<'a>(app: &GraphicsApplication, assets: &'a [Asset]) -> impl Iterator<Item = &'a Asset> {
-	materials(app, assets)
-		.filter(|(_, material)| material.get("parent").is_some())
-		.map(|(asset, _)| asset)
+/// The variants among `assets` matching pre-parsed `headers`.
+pub(super) fn variants<'a>(assets: &'a [Asset], headers: &'a [MaterialHeader]) -> impl Iterator<Item = &'a Asset> {
+	assets.iter().filter(move |asset| {
+		headers
+			.iter()
+			.any(|header| header.id == asset.id && header.is_variant)
+	})
 }
 
-/// Every `.bema` source in `assets` that reads and parses, with its parsed source.
-fn materials<'a>(app: &GraphicsApplication, assets: &'a [Asset]) -> impl Iterator<Item = (&'a Asset, Value)> {
-	assets
-		.iter()
-		.filter(|asset| asset.id.ends_with(".bema"))
-		.filter_map(|asset| read_material(app, &asset.id).ok().map(|material| (asset, material)))
-}
-
-/// Reads and parses the `.bema` source `id`.
-pub(super) fn read_material(app: &GraphicsApplication, id: &str) -> Result<Value, String> {
-	let bytes = app.inspector().read_source_asset(id)?;
-	let text = std::str::from_utf8(&bytes).map_err(|_| {
+/// Parses a `.bema` source from raw UTF-8 bytes.
+pub(super) fn parse_material(id: &str, bytes: &[u8]) -> Result<Value, String> {
+	let text = std::str::from_utf8(bytes).map_err(|_| {
 		format!(
 			"Material '{id}' isn't text. The most likely cause is a binary file named as a material. Save it as UTF-8 JSON5."
 		)
@@ -99,7 +95,14 @@ pub(super) fn read_material(app: &GraphicsApplication, id: &str) -> Result<Value
 	})
 }
 
+/// Reads and parses the `.bema` source `id` via `inspector`.
+pub(super) fn read_material(inspector: &DefaultInspector, id: &str) -> Result<Value, String> {
+	let bytes = inspector.read_source_asset(id)?;
+	parse_material(id, &bytes)
+}
+
 /// The graph of `material`, a parsed `.bema` source, when it's a root material: one without a `parent`.
+#[cfg(test)]
 fn root_graph(material: &Value) -> Option<String> {
 	if material.get("parent").is_some() {
 		return None;

@@ -6,6 +6,10 @@ icon: Settings
 
 Every headed application serves an HTTP inspector on loopback while it runs,
 or on the address `inspector.address` names; see [Parameters](#parameters).
+Loopback browser origins (`http://localhost:*`, `http://127.0.0.1:*`,
+`http://[::1]:*`) receive Cross-Origin Resource Sharing (CORS) headers and `OPTIONS` preflight responses so
+local debug webpages can inspect and command the engine directly with `fetch()`.
+Foreign origins are refused with `403 Forbidden`.
 Its routes, parameters, and status codes are specified by the
 [HTTP API](/docs/api/inspector/summarizeMetrics) in the API section; this page
 specifies what the data means. To read metrics while measuring a change,
@@ -80,6 +84,7 @@ its type serializes to. Every application has these:
 | `point_light`, `cone_light`, `directional_light` | The latest settings published for the light the entity is, as authored, in its update message's payload shape. |
 | `action` | For an input action created after the inspector started, `type`: the type of value it takes, as the `type` tag of an input value, such as `Vector3`. |
 | `mesh` | The latest mesh published for the entity: `resource`, the stored mesh's resource ID, when it draws one stored mesh, or an empty object for generated geometry and for copies drawn as one mesh. |
+| `level_origin` | For a spawned level root, the source file `id` and spawn `count` it came from. |
 
 A property is present only when the entity has it. Because `transform`,
 `camera`, and the light properties have their update message's payload shape,
@@ -92,6 +97,7 @@ Every application accepts these:
 
 | Message | Payload | Effect |
 | --- | --- | --- |
+| `NameUpdate` | A non-empty name string. | Renames the entity. |
 | `TransformationUpdate` | A complete transform: `position` and `scale` as three numbers, `orientation` as four. | Moves the entity. |
 | `CameraUpdate` | Camera settings, as the camera payload table describes. | Replaces every setting of the camera the entity is, from the next frame on. |
 | `PointLightUpdate`, `ConeLightUpdate`, `DirectionalLightUpdate` | A light's settings, as the level's [`point_light`, `cone_light`, and `directional_light` kinds](/docs/reference/assets/levels#kinds) write them. | Replaces every setting of the light of that kind the entity is, from the next frame on. |
@@ -176,23 +182,21 @@ The resource query lists the ID of every stored resource of one class, such as
 and matched exactly. It reads the store, so a development build lists only the
 resources it already baked. A class no resource has lists nothing.
 
-The mesh query answers, for one stored mesh, its stored description without
-its geometry: its primitives in order, each with its material, vertex count,
-streams, detail levels, bounding box, skin, and node; its materials; its vertex
-components; and its skeleton. A development build bakes the mesh first when
-it's missing or stale. An ID that names no mesh fails with the cause. Only
-in-process tools ask it.
+The mesh query (`GET /assets/mesh?id=<id>`) answers, for one stored mesh, its
+stored description without its geometry: its primitives in order, each with its
+material, vertex count, detail levels, bounding box, and skin; its materials;
+and whether it has a skeleton. A development build bakes the mesh first when
+it's missing or stale. An ID that names no mesh fails with the cause.
 
 A mesh's bounds are the smallest axis-aligned box that holds the bounding boxes
 of all its primitives, in the coordinates the mesh was authored in. Node
 transforms aren't applied. A mesh with no primitives has no bounds.
 
-The thumbnail query answers, in a development build, the pixels of the
-[thumbnail](/docs/reference/assets#thumbnails) of one stored image, material,
-variant, or mesh, decoded from BC7 into 128 rows of 8-bit sRGB RGBA from the
-top, baking it first when it's missing or stale. A source that has
-no thumbnail, or a machine without a GPU to draw one, fails with the cause.
-Only in-process tools ask it.
+The thumbnail query (`GET /assets/thumbnail?id=<id>`) answers, in a development
+build, the 128×128 PNG [thumbnail](/docs/reference/assets#thumbnails) of one
+stored image, material, variant, or mesh, decoded from BC7 and baking it first
+when it's missing or stale. A source that has no thumbnail, or a machine without
+a GPU to draw one, fails with the cause.
 
 ## Assets
 
@@ -232,14 +236,16 @@ application bakes on demand.
 | Write | Replaces one source file's text, creating the file and its directories when missing. Readers never see a partly written file. The application then bakes again what read the file, as it does after any source change. |
 | Image settings | The [image settings](/docs/reference/assets#image-settings) a PNG, JPEG, or EXR source bakes with: its semantic from its file name, and each setting from its sidecar and directory defaults, or the semantic's default. Also whether the image has a sidecar of its own. |
 | Image setting change | Sets one image setting in the image's own sidecar, creating the sidecar when missing, and keeps its other keys. The sidecar is written as JSON, without the comments it held. |
-| Transports | In-process tools list, read, and write, and read and change image settings. The HTTP inspector lists and reads, with `GET /assets?extension=bemx` and `GET /assets/source?id=<id>`; it never writes, since it has no authentication. |
+| Transports | In-process tools list, read, and write, and read and change image settings. The HTTP inspector lists and reads, with `GET /assets?extension=bemx`, `GET /assets/folders`, `GET /assets/source?id=<id>`, and `GET /assets/image-settings?id=<id>`; it never writes, since it has no authentication. |
 | Release builds | Every request fails, since release applications don't read source assets. |
 
 ## Configuration
 
-The configuration route lists every runtime setting update with its parameter,
-the requested value, and its state: pending until the pass it targets is
-installed, set with the value in effect, or not set with the reason.
+The configuration route (`GET /configuration`) lists every runtime setting update
+with its parameter, the requested value, and its state: pending until the pass
+it targets is installed, set with the value in effect, or not set with the
+reason. `GET /configuration/parameters` lists every declared runtime parameter
+with its full name, accepted value shape, and current value.
 
 An update request names one parameter and the value to give it. It answers
 with the update's event, and the owning system applies it on a later tick.
@@ -254,6 +260,25 @@ with the update's event, and the owning system applies it on a later tick.
 | A system owns the parameter's prefix | The event is pending until that system sets it or refuses it. |
 | No system owns the parameter's prefix | The event comes back not set. |
 | A field is missing or unknown | The request is refused, and no event is created. |
+
+## Viewport, queries, and streams
+
+- **Viewport (`GET /viewport`, `POST /viewport/camera`, `DELETE /viewport/camera`).**
+  Reports the main window handle, game camera, active camera, whether the debug
+  camera is active, pixel extent, and the last rendered view (eye, field of view, near/far
+  planes, and view/projection matrices). Post a transform (and optional camera
+  settings) to `POST /viewport/camera` to take over the main window with an
+  engine-managed debug camera without moving the game's camera; send
+  `DELETE /viewport/camera` or `POST /viewport/camera` with `{"release": true}`
+  to hand the window back to the game camera.
+- **Spatial queries (`POST /queries/pick`, `POST /queries/raycast`).**
+  Submits a GPU screen pick (pixel coordinates and optional camera handle) or a
+  physics raycast (origin, direction, and maximum distance) to the application
+  tick and returns the picked entity handle or nearest ray hit. Queues are
+  bounded and time out after 5 seconds.
+- **Debug data streams (`GET /streams`).**
+  Returns the latest retained JSON snapshot of every registered debug data
+  stream.
 
 ## Events
 
@@ -270,14 +295,16 @@ event name and its data.
 | `tick` | The tick's metric row, as the frame rows hold it. | A tick ends. |
 | `gpu` | The tick's metric row again, now with its GPU times. | The frame that an earlier `tick` event's tick submitted completes. |
 | `configuration` | The configuration update, as the configuration route lists it. | An update is requested or its state changes. |
+| `entity` | `updated` entity snapshots, `removed` handle IDs, and `lagged`. | Entities spawn, change a tracked property, or delete (when requested via `events=entity`). |
+| `log` | `sequence`, `level`, `target`, `message`, and `raw`. | The application logs a line (when requested via `events=log`). |
 | `lagged` | `first`, the oldest tick still retained, and `missed`, the number of ticks the client didn't receive. | The cursor's next tick has left the retained ticks. |
 | `closing` | None. | The application is closing. |
 
 | Rule | Value |
 | --- | --- |
 | Cursor | An opaque string. Pass the latest one back unchanged. |
-| Order | `lagged`, then `gpu`, then `tick` in tick order, then `configuration`, then `closing`. |
-| Filter | A comma-separated list of `tick`, `gpu`, and `configuration`. Unlisted events are skipped, and the cursor still moves past them. `lagged` and `closing` are always sent. |
+| Order | `lagged`, then `gpu`, then `tick` in tick order, then `configuration`, then `entity`, then `log`, then `closing`. |
+| Filter | A comma-separated list of `tick`, `gpu`, `configuration`, `entity`, and `log`. Defaults to `tick,gpu,configuration`. `lagged` and `closing` are always sent. |
 | Wait | 0 to 30,000 ms, 0 by default. The response returns as soon as an event exists, or with an empty list once the wait ends. A request without a cursor never waits. |
 | Waiting requests | 4 at a time; further requests that would wait are refused. |
 | Rendering on demand | A request doesn't wake the loop, so an idle application stays idle. |

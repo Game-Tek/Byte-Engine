@@ -98,6 +98,11 @@ pub trait RenderFeature: Sized + 'static {
 	/// Updates shared state once per frame before any sink prepares so all sinks see identical settings.
 	fn update(&mut self) {}
 
+	/// Updates shared state with the frame's resolved entity transforms once per frame before any sink prepares.
+	fn update_with_transforms(&mut self, _transforms: &crate::rendering::ShownTransforms) {
+		self.update();
+	}
+
 	/// Whether shared state changed since the last presented frame; adopt pending inputs here before [`RenderPass::needs_frame`].
 	fn needs_frame(&mut self) -> bool {
 		false
@@ -248,8 +253,8 @@ impl<F> std::fmt::Debug for RenderFeatureId<F> {
 pub(crate) trait InstalledFeature {
 	/// Drops what the registration built for `sink`, which no frame renders again.
 	fn remove_sink(&mut self, sink: usize);
-	/// Brings the feature up to date for the frame; see [`RenderFeature::update`].
-	fn update(&mut self);
+	/// Brings the feature up to date for the frame; see [`RenderFeature::update_with_transforms`].
+	fn update(&mut self, transforms: &crate::rendering::ShownTransforms);
 	/// Asks the feature and then every pass whether they need a frame, so each adopts its inputs.
 	fn needs_frame(&mut self) -> bool;
 	/// Returns the feature for `crate::rendering::Renderer::render_feature_mut` to downcast.
@@ -312,8 +317,8 @@ impl<F: RenderFeature> Installed<F> {
 	}
 
 	/// Lets the feature adopt what changed since the last tick, before any of its passes prepare.
-	pub(super) fn update_feature(&mut self) {
-		self.feature.update();
+	pub(super) fn update_feature(&mut self, transforms: &crate::rendering::ShownTransforms) {
+		self.feature.update_with_transforms(transforms);
 	}
 
 	/// Whether the feature itself needs a frame, whatever its passes answer.
@@ -357,8 +362,8 @@ where
 		self.remove(sink);
 	}
 
-	fn update(&mut self) {
-		self.update_feature();
+	fn update(&mut self, transforms: &crate::rendering::ShownTransforms) {
+		self.update_feature(transforms);
 	}
 
 	fn needs_frame(&mut self) -> bool {
@@ -590,8 +595,8 @@ impl<B: SceneBackground> InstalledFeature for InstalledSceneBackground<B> {
 		self.passes.retain(|(_, of, _)| *of != sink);
 	}
 
-	fn update(&mut self) {
-		self.feature.update();
+	fn update(&mut self, transforms: &crate::rendering::ShownTransforms) {
+		self.feature.update_with_transforms(transforms);
 	}
 
 	fn needs_frame(&mut self) -> bool {

@@ -20,7 +20,13 @@ use serde::{Serialize, Serializer};
 
 use crate::{
 	configuration::{Configuration, ConfigurationEvent},
-	core::metrics::{Metrics, Sample},
+	core::{
+		handle::Handle,
+		log_capture::{self, CapturedLog},
+		messaging::message_observer::MessageObserver,
+		metrics::{Metrics, Sample},
+	},
+	inspector::{InspectedEntity, properties::Properties},
 };
 
 /// The longest a request may wait for events.
@@ -58,8 +64,7 @@ impl EventSignal {
 		}
 	}
 
-	/// Wakes every waiting request so it reads what changed. Only the headed runtime serves waiting requests.
-	#[cfg(feature = "headed")]
+	/// Wakes every waiting request so it reads what changed.
 	pub(crate) fn notify(&self) {
 		// Sequentially consistent with the waiter's increment and load in `wait`: either the waiter sees the new
 		// generation, or this load sees the waiter and notifies after it released the lock into the condvar.
@@ -71,7 +76,7 @@ impl EventSignal {
 	}
 
 	/// Marks the application as closing and wakes every waiting request; every later request reports it.
-	#[cfg(feature = "headed")]
+	#[cfg(any(feature = "headed", test))]
 	pub(crate) fn close(&self) {
 		self.closed.store(true, Ordering::SeqCst);
 		self.notify();
@@ -79,6 +84,18 @@ impl EventSignal {
 
 	fn generation(&self) -> u64 {
 		self.generation.load(Ordering::SeqCst)
+	}
+
+	/// Returns the current notification generation for in-process event loops.
+	#[cfg(feature = "headed")]
+	pub(crate) fn generation_raw(&self) -> u64 {
+		self.generation()
+	}
+
+	/// Blocks until a notification after `seen` arrives or `deadline` passes.
+	#[cfg(feature = "headed")]
+	pub(crate) fn wait_until(&self, seen: u64, deadline: Instant) {
+		self.wait(seen, deadline);
 	}
 
 	fn is_closed(&self) -> bool {
@@ -126,18 +143,26 @@ impl Drop for WaitSlot<'_> {
 ///
 /// It serializes as an opaque string, which [`FromStr`] parses back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct EventCursor {
+pub struct EventCursor {
 	/// The next tick to report.
 	tick: u64,
 	/// The completed renderer frames already reported.
 	frames: u64,
 	/// The [`Configuration::changes_since`] revision already reported.
 	configuration: u64,
+	/// The [`Properties::changes_since`] revision already reported.
+	entity: u64,
+	/// The [`log_capture::logs_since`] revision already reported.
+	log: u64,
 }
 
 impl fmt::Display for EventCursor {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(f, "{}-{}-{}", self.tick, self.frames, self.configuration)
+		write!(
+			f,
+			"{}-{}-{}-{}-{}",
+			self.tick, self.frames, self.configuration, self.entity, self.log
+		)
 	}
 }
 
@@ -146,15 +171,27 @@ impl FromStr for EventCursor {
 
 	fn from_str(cursor: &str) -> Result<Self, ()> {
 		let mut parts = cursor.split('-').map(|part| part.parse::<u64>().map_err(|_| ()));
-		let cursor = Self {
-			tick: parts.next().ok_or(())??,
-			frames: parts.next().ok_or(())??,
-			configuration: parts.next().ok_or(())??,
+		let tick = parts.next().ok_or(())??;
+		let frames = parts.next().ok_or(())??;
+		let configuration = parts.next().ok_or(())??;
+		let (entity, log) = match parts.next() {
+			None => (0, 0),
+			Some(entity) => {
+				let entity = entity?;
+				let log = parts.next().ok_or(())??;
+				if parts.next().is_some() {
+					return Err(());
+				}
+				(entity, log)
+			}
 		};
-		match parts.next() {
-			None => Ok(cursor),
-			Some(_) => Err(()),
-		}
+		Ok(Self {
+			tick,
+			frames,
+			configuration,
+			entity,
+			log,
+		})
 	}
 }
 
@@ -166,10 +203,12 @@ impl Serialize for EventCursor {
 
 /// The `EventFilter` struct selects the optional events a client wants; `lagged` and `closing` are always sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct EventFilter {
-	tick: bool,
-	gpu: bool,
-	configuration: bool,
+pub struct EventFilter {
+	pub tick: bool,
+	pub gpu: bool,
+	pub configuration: bool,
+	pub entity: bool,
+	pub log: bool,
 }
 
 impl Default for EventFilter {
@@ -178,6 +217,8 @@ impl Default for EventFilter {
 			tick: true,
 			gpu: true,
 			configuration: true,
+			entity: false,
+			log: false,
 		}
 	}
 }
@@ -185,18 +226,22 @@ impl Default for EventFilter {
 impl FromStr for EventFilter {
 	type Err = ();
 
-	/// Parses a comma-separated list of `tick`, `gpu`, and `configuration`, rejecting any other name.
+	/// Parses a comma-separated list of `tick`, `gpu`, `configuration`, `entity`, and `log`, rejecting any other name.
 	fn from_str(names: &str) -> Result<Self, ()> {
 		let mut filter = Self {
 			tick: false,
 			gpu: false,
 			configuration: false,
+			entity: false,
+			log: false,
 		};
 		for name in names.split(',') {
 			match name {
 				"tick" => filter.tick = true,
 				"gpu" => filter.gpu = true,
 				"configuration" => filter.configuration = true,
+				"entity" => filter.entity = true,
+				"log" => filter.log = true,
 				_ => return Err(()),
 			}
 		}
@@ -207,13 +252,21 @@ impl FromStr for EventFilter {
 /// The `Event` enum is one change a client learns about, serialized as `{"event": <name>, "data": <data>}`.
 #[derive(Serialize)]
 #[serde(tag = "event", content = "data", rename_all = "kebab-case")]
-pub(crate) enum Event {
+pub enum Event {
 	/// A tick ended.
 	Tick(Sample),
 	/// The frame an already reported tick submitted completed, so its row now has GPU times.
 	Gpu(Sample),
 	/// A configuration update was requested or its state changed.
 	Configuration(ConfigurationEvent),
+	/// Entities were spawned, updated, or deleted since the previous cursor.
+	Entity {
+		updated: Vec<InspectedEntity>,
+		removed: Vec<u32>,
+		lagged: bool,
+	},
+	/// A log record was emitted since the previous cursor.
+	Log(CapturedLog),
 	/// Ticks left the ring before the client read them.
 	Lagged { first: u64, missed: u64 },
 	/// The application is closing.
@@ -222,34 +275,53 @@ pub(crate) enum Event {
 
 /// The `EventBatch` struct is one response: the events after the request's cursor and the cursor to pass next.
 #[derive(Serialize)]
-pub(crate) struct EventBatch {
-	pub(crate) cursor: EventCursor,
-	pub(crate) events: Vec<Event>,
+pub struct EventBatch {
+	pub cursor: EventCursor,
+	pub events: Vec<Event>,
 }
 
 /// The `EventWaitError` enum reports why a request for events was refused.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum EventWaitError {
+pub enum EventWaitError {
 	/// [`MAX_EVENT_WAITERS`] requests already wait.
 	Busy,
 }
 
-/// Returns the cursor at the current tick, before any event, with the configuration revision at zero so the first
-/// batch carries every retained configuration update.
-fn start_cursor(metrics: &Metrics) -> EventCursor {
+/// Returns the cursor at the current tick, entity revision, and log revision, before any new event, with the
+/// configuration revision at zero so the first batch carries every retained configuration update.
+fn start_cursor(metrics: &Metrics, properties: &Properties) -> EventCursor {
 	let now = metrics.updates(u64::MAX, u64::MAX);
 	EventCursor {
 		tick: now.next_tick,
 		frames: now.completed_frames,
 		configuration: 0,
+		entity: properties.revision(),
+		log: log_capture::revision(),
 	}
+}
+
+/// Materializes current [`InspectedEntity`] snapshots for `handles` (sorted by handle ID).
+fn snapshot_handles(observer: &MessageObserver, properties: &Properties, handles: &[Handle]) -> Vec<InspectedEntity> {
+	let mut entities: Vec<_> = handles
+		.iter()
+		.filter_map(|&handle| observer.entity(handle))
+		.map(|entity| InspectedEntity {
+			entity,
+			properties: Vec::new(),
+		})
+		.collect();
+	properties.read(&mut entities);
+	entities
 }
 
 /// Appends the events after `cursor` to `events`, in the order the reference specifies, and returns the cursor
 /// past them. Filtered events are skipped, but the cursor still moves past them.
+#[expect(clippy::too_many_arguments)]
 fn collect(
 	metrics: &Metrics,
 	configuration: &Configuration,
+	properties: &Properties,
+	observer: &MessageObserver,
 	closed: bool,
 	cursor: EventCursor,
 	filter: EventFilter,
@@ -272,6 +344,28 @@ fn collect(
 	if filter.configuration {
 		events.extend(changes.into_iter().map(Event::Configuration));
 	}
+	let entity_revision = if filter.entity {
+		let entity_changes = properties.changes_since(cursor.entity);
+		if entity_changes.lagged || !entity_changes.updated.is_empty() || !entity_changes.removed.is_empty() {
+			let updated = snapshot_handles(observer, properties, &entity_changes.updated);
+			let removed = entity_changes.removed.into_iter().map(Handle::id).collect();
+			events.push(Event::Entity {
+				updated,
+				removed,
+				lagged: entity_changes.lagged,
+			});
+		}
+		entity_changes.next
+	} else {
+		cursor.entity
+	};
+	let log_revision = if filter.log {
+		let (newest, logs) = log_capture::logs_since(cursor.log);
+		events.extend(logs.into_iter().map(Event::Log));
+		newest
+	} else {
+		cursor.log
+	};
 	if closed {
 		events.push(Event::Closing);
 	}
@@ -279,6 +373,8 @@ fn collect(
 		tick: ticks.next_tick.max(cursor.tick),
 		frames: ticks.completed_frames,
 		configuration: revision,
+		entity: entity_revision,
+		log: log_revision,
 	}
 }
 
@@ -287,6 +383,8 @@ fn collect(
 pub(crate) fn wait_for_events(
 	metrics: &Metrics,
 	configuration: &Configuration,
+	properties: &Properties,
+	observer: &MessageObserver,
 	signal: &EventSignal,
 	after: Option<EventCursor>,
 	filter: EventFilter,
@@ -297,8 +395,10 @@ pub(crate) fn wait_for_events(
 		let cursor = collect(
 			metrics,
 			configuration,
+			properties,
+			observer,
 			signal.is_closed(),
-			start_cursor(metrics),
+			start_cursor(metrics, properties),
 			filter,
 			&mut events,
 		);
@@ -309,7 +409,16 @@ pub(crate) fn wait_for_events(
 	loop {
 		// Read the generation before the stores, so a notification raised while collecting ends the next wait.
 		let generation = signal.generation();
-		cursor = collect(metrics, configuration, signal.is_closed(), cursor, filter, &mut events);
+		cursor = collect(
+			metrics,
+			configuration,
+			properties,
+			observer,
+			signal.is_closed(),
+			cursor,
+			filter,
+			&mut events,
+		);
 		if !events.is_empty() || Instant::now() >= deadline {
 			return Ok(EventBatch { cursor, events });
 		}

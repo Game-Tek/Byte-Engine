@@ -13,11 +13,13 @@
 )]
 
 use std::{
+	collections::VecDeque,
 	sync::{
-		Arc,
+		Arc, Condvar, Mutex as StdMutex,
 		atomic::{AtomicBool, Ordering},
-		mpsc::{Receiver, RecvError, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
+		mpsc::{Receiver, RecvError, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel},
 	},
+	thread::JoinHandle,
 	time::Duration,
 };
 
@@ -28,7 +30,7 @@ use resource_management::{
 	resources::geometry::mesh::Mesh,
 };
 
-use super::DefaultInspector;
+use super::{DefaultInspector, EventSignal};
 use crate::{
 	core::{EntityHandle, execution::alley::Alley, handle::Handle, messaging::message_bus::MessageScope},
 	gameplay::{
@@ -37,6 +39,190 @@ use crate::{
 	},
 	simulation::space::Transform,
 };
+
+/// Priority lane for [`AssetWorker`] jobs; interactive work always preempts background work (such as thumbnails).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AssetPriority {
+	/// User-initiated reads, writes, listings, mesh opens, and saves.
+	Interactive,
+	/// Speculative background work such as palette thumbnails.
+	Background,
+}
+
+/// The `AsyncRequest` struct receives the result of one background [`DefaultInspector`] asset/store operation and
+/// cancels it if dropped before execution begins.
+pub struct AsyncRequest<T> {
+	receiver: Receiver<Result<T, String>>,
+	abandoned: Arc<AtomicBool>,
+}
+
+impl<T> AsyncRequest<T> {
+	/// Returns an already-failed request without touching the worker.
+	fn failed(error: String) -> Self {
+		let (tx, receiver) = sync_channel(1);
+		let _ = tx.try_send(Err(error));
+		Self {
+			receiver,
+			abandoned: Arc::new(AtomicBool::new(false)),
+		}
+	}
+
+	/// Polls for completion without blocking.
+	pub fn try_recv(&self) -> Result<Result<T, String>, TryRecvError> {
+		self.receiver.try_recv()
+	}
+
+	/// Waits until the operation completes.
+	pub fn recv(&self) -> Result<T, String> {
+		self.receiver.recv().unwrap_or_else(|_| {
+			Err("The inspector asset worker stopped before answering. The most likely cause is application shutdown.".to_string())
+		})
+	}
+
+	/// Waits up to `timeout` for completion.
+	pub fn recv_timeout(&self, timeout: Duration) -> Result<Result<T, String>, RecvTimeoutError> {
+		self.receiver.recv_timeout(timeout)
+	}
+}
+
+impl<T> Drop for AsyncRequest<T> {
+	fn drop(&mut self) {
+		self.abandoned.store(true, Ordering::Release);
+	}
+}
+
+/// Summary of one `.bema` material source file's header (root graph vs. variant).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct MaterialHeader {
+	/// Asset ID of the `.bema` file.
+	pub id: String,
+	/// Graph ID referenced by a root material, or `None` for a variant.
+	pub graph: Option<String>,
+	/// Whether the `.bema` file declares a `parent` (making it a material variant).
+	pub is_variant: bool,
+}
+
+/// One queued job executed on [`AssetWorker`]'s persistent `compio` runtime.
+struct AssetJob {
+	abandoned: Arc<AtomicBool>,
+	run: Box<dyn FnOnce(&ResourceManager, &compio::runtime::Runtime) + Send>,
+}
+
+/// Shared two-lane priority queue backing [`AssetWorker`].
+#[derive(Default)]
+struct AssetQueue {
+	interactive: VecDeque<AssetJob>,
+	background: VecDeque<AssetJob>,
+	closed: bool,
+}
+
+/// Persistent single-runtime worker executing all [`DefaultInspector`] store and source-asset requests off-thread
+/// without allocating a new `compio::Runtime` per call.
+pub(super) struct AssetWorker {
+	queue: Arc<(StdMutex<AssetQueue>, Condvar)>,
+	signal: Arc<EventSignal>,
+	thread: Option<JoinHandle<()>>,
+}
+
+impl AssetWorker {
+	fn start(resources: EntityHandle<ResourceManager>, signal: Arc<EventSignal>) -> Result<Self, String> {
+		let queue = Arc::new((StdMutex::new(AssetQueue::default()), Condvar::new()));
+		let worker_queue = Arc::clone(&queue);
+		let worker_signal = Arc::clone(&signal);
+		let thread = std::thread::Builder::new()
+			.name("Inspector assets".to_owned())
+			.spawn(move || {
+				let runtime = match compio::runtime::Runtime::new() {
+					Ok(runtime) => runtime,
+					Err(error) => {
+						log::error!(
+							"Inspector asset worker could not create its async runtime: {error}. Close other applications or raise the open file limit."
+						);
+						return;
+					}
+				};
+				loop {
+					let job = {
+						let (lock, condvar) = &*worker_queue;
+						let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+						loop {
+							if let Some(job) = state.interactive.pop_front().or_else(|| state.background.pop_front()) {
+								break Some(job);
+							}
+							if state.closed {
+								break None;
+							}
+							state = condvar.wait(state).unwrap_or_else(|p| p.into_inner());
+						}
+					};
+					let Some(job) = job else {
+						break;
+					};
+					if job.abandoned.load(Ordering::Acquire) {
+						continue;
+					}
+					(job.run)(&resources, &runtime);
+					worker_signal.notify();
+				}
+			})
+			.map_err(|error| {
+				format!(
+					"Inspector asset worker could not start: {error}. The most likely cause is a system out of threads. Close other applications."
+				)
+			})?;
+		Ok(Self {
+			queue,
+			signal,
+			thread: Some(thread),
+		})
+	}
+
+	fn submit<T, F>(&self, priority: AssetPriority, operation: F) -> AsyncRequest<T>
+	where
+		T: Send + 'static,
+		F: FnOnce(&ResourceManager, &compio::runtime::Runtime) -> Result<T, String> + Send + 'static,
+	{
+		let (respond, receiver) = sync_channel(1);
+		let abandoned = Arc::new(AtomicBool::new(false));
+		let job = AssetJob {
+			abandoned: Arc::clone(&abandoned),
+			run: Box::new(move |resources, runtime| {
+				let result = operation(resources, runtime);
+				let _ = respond.try_send(result);
+			}),
+		};
+		let (lock, condvar) = &*self.queue;
+		let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+		if state.closed {
+			return AsyncRequest::failed(
+				"The inspector asset worker is closing. The most likely cause is application shutdown.".to_string(),
+			);
+		}
+		match priority {
+			AssetPriority::Interactive => state.interactive.push_back(job),
+			AssetPriority::Background => state.background.push_back(job),
+		}
+		condvar.notify_one();
+		let _ = &self.signal;
+		AsyncRequest { receiver, abandoned }
+	}
+}
+
+impl Drop for AssetWorker {
+	fn drop(&mut self) {
+		let (lock, condvar) = &*self.queue;
+		{
+			let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+			state.closed = true;
+			state.interactive.clear();
+			state.background.clear();
+		}
+		condvar.notify_all();
+		if let Some(thread) = self.thread.take() {
+			let _ = thread.join();
+		}
+	}
+}
 
 /// The `Spawned` struct is a level [`DefaultInspector::spawn_level_in`] spawned, kept so a tool can trace the
 /// entities a query finds back to the level's source.
@@ -67,6 +253,11 @@ pub struct LevelResponse {
 }
 
 impl LevelResponse {
+	/// Checks for the level spawn result without blocking.
+	pub fn try_recv(&self) -> Result<Result<Handle, String>, TryRecvError> {
+		self.receiver.try_recv()
+	}
+
 	/// Waits for the level spawn result up to `timeout`.
 	pub fn recv_timeout(&self, timeout: Duration) -> Result<Result<Handle, String>, RecvTimeoutError> {
 		self.receiver.recv_timeout(timeout)
@@ -84,9 +275,15 @@ impl Drop for LevelResponse {
 	}
 }
 
+/// Payload carried by a queued [`LevelRequest`].
+enum LevelRequestKind {
+	Source(String),
+	Loaded { loaded: Loaded, transform: Transform },
+}
+
 /// The `LevelRequest` struct is a level a transport asked to spawn, and where its result goes.
 struct LevelRequest {
-	source: String,
+	kind: LevelRequestKind,
 	respond: SyncSender<Result<Handle, String>>,
 	abandoned: Arc<AtomicBool>,
 }
@@ -139,10 +336,19 @@ impl DefaultInspector {
 	/// at the start of its next tick through [`Self::spawn_requested_levels`], so wake its loop after queueing. When the
 	/// queue is full, this returns [`LevelSubmitError::QueueFull`] immediately instead of blocking the transport thread.
 	pub fn request_level(&self, source: String) -> Result<LevelResponse, LevelSubmitError> {
+		self.enqueue_level_request(LevelRequestKind::Source(source))
+	}
+
+	/// Queues an already-loaded level or prefab to spawn at `transform` on the application's next tick.
+	pub fn request_spawn_loaded(&self, loaded: Loaded, transform: Transform) -> Result<LevelResponse, LevelSubmitError> {
+		self.enqueue_level_request(LevelRequestKind::Loaded { loaded, transform })
+	}
+
+	fn enqueue_level_request(&self, kind: LevelRequestKind) -> Result<LevelResponse, LevelSubmitError> {
 		let (respond, receiver) = sync_channel(1);
 		let abandoned = Arc::new(AtomicBool::new(false));
 		match self.level_requests.requests.try_send(LevelRequest {
-			source,
+			kind,
 			respond,
 			abandoned: Arc::clone(&abandoned),
 		}) {
@@ -154,8 +360,8 @@ impl DefaultInspector {
 		}
 	}
 
-	/// Spawns every level transports queued with [`Self::request_level`], decoding on `alley`, and sends each its root
-	/// or error.
+	/// Spawns every level transports queued with [`Self::request_level`] or [`Self::request_spawn_loaded`], decoding on
+	/// `alley`, and sends each its root or error.
 	///
 	/// Requests whose caller already dropped its [`LevelResponse`] (for example after an HTTP timeout) are skipped
 	/// before loading prefabs or spawning entities. The application calls it once a tick, before its tick code, with its
@@ -167,7 +373,11 @@ impl DefaultInspector {
 			if request.abandoned.load(Ordering::Acquire) {
 				continue;
 			}
-			let _ = request.respond.try_send(self.spawn_level(&request.source, alley));
+			let result = match request.kind {
+				LevelRequestKind::Source(source) => self.spawn_level(&source, alley),
+				LevelRequestKind::Loaded { loaded, transform } => self.spawn_loaded(&loaded, transform, alley),
+			};
+			let _ = request.respond.try_send(result);
 		}
 	}
 
@@ -223,186 +433,301 @@ impl DefaultInspector {
 	/// Gives the inspector the resource manager [`Self::resources`] lists resources from. Only the first call takes
 	/// effect, since an application has one resource manager.
 	pub fn set_resource_manager(&self, resources: EntityHandle<ResourceManager>) {
-		let _ = self.resource_manager.set(resources);
+		if self.resource_manager.set(resources.clone()).is_ok()
+			&& let Ok(worker) = AssetWorker::start(resources, Arc::clone(&self.event_signal))
+		{
+			let _ = self.asset_worker.set(worker);
+		}
+	}
+
+	/// Non-blocking version of [`Self::load_level`] executed on the interactive asset lane.
+	pub fn load_level_async(&self, id: &str) -> AsyncRequest<Loaded> {
+		let id = id.to_owned();
+		let failure = format!("'{id}' could not be loaded.");
+		self.submit_store(AssetPriority::Interactive, &failure, move |store, runtime| {
+			runtime.block_on(Loaded::load(store, &id))
+		})
+	}
+
+	/// Non-blocking version of [`Self::assets`] executed on the interactive asset lane.
+	pub fn assets_async(&self, classes: &[&str]) -> AsyncRequest<Vec<Asset>> {
+		let classes: Vec<String> = classes.iter().map(|class| (*class).to_owned()).collect();
+		self.submit_store(
+			AssetPriority::Interactive,
+			"Assets could not be listed.",
+			move |store, runtime| {
+				runtime.block_on(async move {
+					#[cfg(debug_assertions)]
+					{
+						let debug_classes = classes.clone();
+						let listed = store
+							.on_assets(async move |workers| {
+								let refs: Vec<&str> = debug_classes.iter().map(String::as_str).collect();
+								workers.manager().assets(&refs).await
+							})
+							.await;
+						if let Some(assets) = listed {
+							return assets;
+						}
+					}
+					let mut assets = Vec::new();
+					for class in &classes {
+						let stored = query_all(store, class).await?;
+						assets.extend(stored.into_iter().map(|id| Asset {
+							id,
+							classes: vec![class.clone()],
+							baked: true,
+						}));
+					}
+					assets.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+					Ok(assets)
+				})
+			},
+		)
 	}
 
 	/// Returns every asset that is, or can bake to, a resource of one of `classes`, such as `Mesh`, once each, in ID
 	/// order, and says which are baked. It bakes nothing.
-	///
-	/// Use it to let a person browse what they can use, such as in an editor's palette. An application that bakes
-	/// nothing, such as a release build, lists what its store holds. It walks the asset directory on the calling
-	/// thread, once for all the classes, so ask for them together, and only when a list is wanted. Next, use the
-	/// picked one, such as with [`Self::mesh`] or [`Self::load_level`], which bakes it when it's missing or stale. The
-	/// rules are specified under [Assets](/docs/reference/inspector#assets).
 	pub fn assets(&self, classes: &[&str]) -> Result<Vec<Asset>, String> {
-		self.on_store("Assets could not be listed.", |store| async move {
-			#[cfg(debug_assertions)]
-			{
-				let classes: Vec<String> = classes.iter().map(|class| (*class).to_owned()).collect();
-				let listed = store
-					.on_assets(async move |workers| {
-						let classes: Vec<&str> = classes.iter().map(String::as_str).collect();
-						workers.manager().assets(&classes).await
-					})
-					.await;
-				if let Some(assets) = listed {
-					return assets;
-				}
-			}
-			let mut assets = Vec::new();
-			for class in classes {
-				let stored = query_all(store, class).await?;
-				assets.extend(stored.into_iter().map(|id| Asset {
-					id,
-					classes: vec![(*class).to_owned()],
-					baked: true,
-				}));
-			}
-			assets.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-			Ok(assets)
+		self.assets_async(classes).recv()
+	}
+
+	/// Non-blocking version of [`Self::class`] executed on the interactive asset lane.
+	pub fn class_async(&self, id: &str) -> AsyncRequest<String> {
+		let id = id.to_owned();
+		let failure = format!("'{id}' could not be read.");
+		self.submit_store(AssetPriority::Interactive, &failure, move |store, runtime| {
+			runtime.block_on(async {
+				store
+					.class(&id)
+					.await
+					.map_err(|error| format!("'{id}' could not be read. {error}"))
+			})
 		})
 	}
 
 	/// Returns the class of the resource `id`, such as `Mesh`, which a development build bakes first when it's missing or
 	/// stale.
-	///
-	/// Use it to bake an asset from [`Self::assets`] and learn which of its classes it is. Baking can take seconds, so
-	/// call it off the frame.
 	pub fn class(&self, id: &str) -> Result<String, String> {
-		self.on_store(&format!("'{id}' could not be read."), |store| async {
-			store.class(id).await.map_err(|error| format!("'{id}' could not be read. {error}"))
-		})
+		self.class_async(id).recv()
 	}
 
-	/// Returns the ID of every stored resource of `class`, such as `Mesh`, in ID order. A development build's store holds
-	/// only what was baked; list with [`Self::assets`] what can still bake too.
-	///
-	/// It reads the resource store on a thread of its own and waits for it, so call it when a list is wanted, such as
-	/// when an editor opens its asset palette, not every frame.
+	/// Returns the ID of every stored resource of `class`, such as `Mesh`, in ID order.
 	pub fn resources(&self, class: &str) -> Result<Vec<String>, String> {
-		self.on_store("Resources could not be listed.", |store| query_all(store, class))
+		let class = class.to_owned();
+		self.submit_store(
+			AssetPriority::Interactive,
+			"Resources could not be listed.",
+			move |store, runtime| runtime.block_on(query_all(store, &class)),
+		)
+		.recv()
 	}
 
-	/// Returns the stored mesh `id` without its geometry: its primitives, with their counts, bounds, and materials,
-	/// such as to describe the mesh in an editor or frame it with [`Mesh::bounding_box`].
-	///
-	/// It reads the store on a thread of its own and waits for it, like [`Self::resources`], and a development build
-	/// bakes the mesh first when it's missing or stale. See [Resources](/docs/reference/inspector#resources).
-	pub fn mesh(&self, id: &str) -> Result<Mesh, String> {
-		let failure = format!("The mesh '{id}' could not be read.");
-		self.on_store(&failure, |store| async {
-			let mesh = store
-				.request::<Mesh>(id)
-				.await
-				.map_err(|error| format!("{failure} {error}"))?;
-			Ok(mesh.into_resource())
-		})
-	}
-
-	/// Returns the pixels of the [thumbnail](/docs/reference/assets#thumbnails) of the stored image, material, variant,
-	/// or mesh `id`, decoded from the BC7 it's stored in: 128 by 128 RGBA8, sRGB encoded, rows from the top. A
-	/// development build bakes the thumbnail first when it's missing or stale; a release build bakes none, so it finds
-	/// only what a debug bake stored.
-	///
-	/// It reads the store on a thread of its own and waits for it, like [`Self::resources`], and drawing a thumbnail
-	/// can take as long as baking its source, so call it off the frame, such as from an editor's loader thread.
-	pub fn thumbnail(&self, id: &str) -> Result<Vec<u8>, String> {
-		use resource_management::resources::thumbnail::{Thumbnail, decode_thumbnail, thumbnail_id};
-		let failure = format!("The thumbnail of '{id}' could not be read.");
-		self.on_store(&failure, |store| async {
-			let mut thumbnail = store
-				.request::<Thumbnail>(&thumbnail_id(id))
-				.await
-				.map_err(|error| format!("{failure} {error:?}"))?;
-			let payload = thumbnail
-				.load(resource_management::resource::ReadTargetsMut::backing_storage())
-				.await
-				.map_err(|_| {
-					format!("{failure} The most likely cause is an unreadable resource store. Check the resources directory.")
-				})?;
-			let stored = payload.buffer().ok_or_else(|| {
-				format!("{failure} The most likely cause is a store that doesn't keep payloads in memory. Bake it again.")
-			})?;
-			decode_thumbnail(stored).map_err(|cause| format!("{failure} {cause}"))
-		})
-	}
-
-	/// Returns the ID of every source asset whose name ends in `.{extension}`, such as `bemx`, in ID order, in a
-	/// development build.
-	///
-	/// It reads the asset directory on a thread of its own and waits for it, like [`Self::resources`]. Next, read one
-	/// with [`Self::read_source_asset`]. The rules are specified under
-	/// [Source assets](/docs/reference/inspector#source-assets).
-	pub fn source_assets(&self, extension: &str) -> Result<Vec<String>, String> {
-		let suffix = format!(".{extension}");
-		let mut ids = self.on_assets("Source assets could not be listed.", async |assets| assets.sources().await)?;
-		ids.retain(|id| id.ends_with(&suffix));
-		Ok(ids)
-	}
-
-	/// Returns every folder under the asset directory that holds a source asset, in a development build: `/` for the
-	/// asset directory itself, then each folder's ID with a trailing `/`, such as `levels/`, in ID order.
-	///
-	/// Use it to let a person pick where a new source asset goes, then write it with [`Self::write_source_asset`].
-	pub fn source_folders(&self) -> Result<Vec<String>, String> {
-		let ids = self.on_assets("Source folders could not be listed.", async |assets| assets.sources().await)?;
-		Ok(folders_of(&ids))
-	}
-
-	/// Returns the bytes of the source asset `id`, unchanged, in a development build: a `.bemx` graph's text or a PNG
-	/// image's encoded pixels alike. Next, write a changed text back with [`Self::write_source_asset`].
-	pub fn read_source_asset(&self, id: &str) -> Result<Vec<u8>, String> {
+	/// Non-blocking version of [`Self::mesh`] executed on the interactive asset lane.
+	pub fn mesh_async(&self, id: &str) -> AsyncRequest<Mesh> {
 		let id = id.to_owned();
-		self.on_assets("The source asset could not be read.", async move |assets| {
-			assets.read_source(&id).await
+		let failure = format!("The mesh '{id}' could not be read.");
+		let inner_failure = failure.clone();
+		self.submit_store(AssetPriority::Interactive, &failure, move |store, runtime| {
+			runtime.block_on(async {
+				let mesh = store
+					.request::<Mesh>(&id)
+					.await
+					.map_err(|error| format!("{inner_failure} {error}"))?;
+				Ok(mesh.into_resource())
+			})
 		})
+	}
+
+	/// Returns the stored mesh `id` without its geometry.
+	pub fn mesh(&self, id: &str) -> Result<Mesh, String> {
+		self.mesh_async(id).recv()
+	}
+
+	/// Non-blocking version of [`Self::thumbnail`] executed on the background asset lane so thumbnails never block
+	/// interactive requests.
+	pub fn thumbnail_async(&self, id: &str) -> AsyncRequest<Vec<u8>> {
+		use resource_management::resources::thumbnail::{Thumbnail, decode_thumbnail, thumbnail_id};
+		let id = id.to_owned();
+		let failure = format!("The thumbnail of '{id}' could not be read.");
+		let inner_failure = failure.clone();
+		self.submit_store(AssetPriority::Background, &failure, move |store, runtime| {
+			runtime.block_on(async {
+				let mut thumbnail = store
+					.request::<Thumbnail>(&thumbnail_id(&id))
+					.await
+					.map_err(|error| format!("{inner_failure} {error:?}"))?;
+				let payload = thumbnail
+					.load(resource_management::resource::ReadTargetsMut::backing_storage())
+					.await
+					.map_err(|_| {
+						format!("{inner_failure} The most likely cause is an unreadable resource store. Check the resources directory.")
+					})?;
+				let stored = payload.buffer().ok_or_else(|| {
+					format!("{inner_failure} The most likely cause is a store that doesn't keep payloads in memory. Bake it again.")
+				})?;
+				decode_thumbnail(stored).map_err(|cause| format!("{inner_failure} {cause}"))
+			})
+		})
+	}
+
+	/// Returns the pixels of the [thumbnail](/docs/reference/assets#thumbnails) of `id`.
+	pub fn thumbnail(&self, id: &str) -> Result<Vec<u8>, String> {
+		self.thumbnail_async(id).recv()
+	}
+
+	/// Non-blocking version of [`Self::source_assets`] executed on the interactive asset lane.
+	pub fn source_assets_async(&self, extension: &str) -> AsyncRequest<Vec<String>> {
+		let suffix = format!(".{extension}");
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"Source assets could not be listed.",
+			async move |assets| {
+				let mut ids = assets.sources().await?;
+				ids.retain(|id| id.ends_with(&suffix));
+				Ok(ids)
+			},
+		)
+	}
+
+	/// Returns the ID of every source asset whose name ends in `.{extension}`, such as `bemx`, in ID order.
+	pub fn source_assets(&self, extension: &str) -> Result<Vec<String>, String> {
+		self.source_assets_async(extension).recv()
+	}
+
+	/// Non-blocking version of [`Self::source_folders`] executed on the interactive asset lane.
+	pub fn source_folders_async(&self) -> AsyncRequest<Vec<String>> {
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"Source folders could not be listed.",
+			async move |assets| Ok(folders_of(&assets.sources().await?)),
+		)
+	}
+
+	/// Returns every folder under the asset directory that holds a source asset.
+	pub fn source_folders(&self) -> Result<Vec<String>, String> {
+		self.source_folders_async().recv()
+	}
+
+	/// Non-blocking version of [`Self::read_source_asset`] executed on the interactive asset lane.
+	pub fn read_source_asset_async(&self, id: &str) -> AsyncRequest<Vec<u8>> {
+		let id = id.to_owned();
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"The source asset could not be read.",
+			async move |assets| assets.read_source(&id).await,
+		)
+	}
+
+	/// Returns the bytes of the source asset `id`, unchanged.
+	pub fn read_source_asset(&self, id: &str) -> Result<Vec<u8>, String> {
+		self.read_source_asset_async(id).recv()
+	}
+
+	/// Non-blocking version of [`Self::write_source_asset`] executed on the interactive asset lane.
+	pub fn write_source_asset_async(&self, id: &str, text: &str) -> AsyncRequest<()> {
+		let (id, text) = (id.to_owned(), text.to_owned());
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"The source asset could not be written.",
+			async move |assets| assets.write_source(&id, text.as_bytes()).await,
+		)
 	}
 
 	/// Replaces the text of the source asset `id`, creating it when missing, in a development build.
-	///
-	/// The application then bakes again what read it, as after any source change. Only in-process tools write: the
-	/// HTTP inspector has no authentication, so it never calls this.
 	pub fn write_source_asset(&self, id: &str, text: &str) -> Result<(), String> {
-		let (id, text) = (id.to_owned(), text.to_owned());
-		self.on_assets("The source asset could not be written.", async move |assets| {
-			assets.write_source(&id, text.as_bytes()).await
-		})
+		self.write_source_asset_async(id, text).recv()
 	}
 
-	/// Returns what the standalone image source `id` bakes with: its semantic, the settings in effect, and whether it
-	/// has a sidecar of its own, in a development build. Next, change one with [`Self::set_image_setting`]. The rules
-	/// are specified under [Source assets](/docs/reference/inspector#source-assets).
+	/// Non-blocking version of [`Self::image_settings`] executed on the interactive asset lane.
+	pub fn image_settings_async(&self, id: &str) -> AsyncRequest<ResolvedImageSettings> {
+		let id = id.to_owned();
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"The image settings could not be read.",
+			async move |assets| assets.image_settings(&id).await,
+		)
+	}
+
+	/// Returns what the standalone image source `id` bakes with.
 	pub fn image_settings(&self, id: &str) -> Result<ResolvedImageSettings, String> {
-		let id = id.to_owned();
-		self.on_assets("The image settings could not be read.", async move |assets| {
-			assets.image_settings(&id).await
-		})
+		self.image_settings_async(id).recv()
 	}
 
-	/// Sets `setting` in the sidecar of the standalone image source `id`, creating the sidecar when it's missing, in a
-	/// development build. The application then bakes the image again, as after any source change.
+	/// Non-blocking version of [`Self::set_image_setting`] executed on the interactive asset lane.
+	pub fn set_image_setting_async(&self, id: &str, setting: ImageSetting) -> AsyncRequest<()> {
+		let id = id.to_owned();
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"The image setting could not be changed.",
+			async move |assets| assets.set_image_setting(&id, setting).await,
+		)
+	}
+
+	/// Sets `setting` in the sidecar of the standalone image source `id`.
 	pub fn set_image_setting(&self, id: &str, setting: ImageSetting) -> Result<(), String> {
-		let id = id.to_owned();
-		self.on_assets("The image setting could not be changed.", async move |assets| {
-			assets.set_image_setting(&id, setting).await
-		})
+		self.set_image_setting_async(id, setting).recv()
 	}
 
-	/// Runs `operation` on the application's asset manager.
-	fn on_assets<T: Send + 'static>(
+	/// Lists `.bema` material headers (root graph vs. variant) off-thread so palettes never parse source files on a UI thread.
+	pub fn material_headers_async(&self) -> AsyncRequest<Vec<MaterialHeader>> {
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"Material headers could not be listed.",
+			async move |assets| {
+				let ids = assets.sources().await?;
+				let mut headers = Vec::new();
+				for id in ids.into_iter().filter(|id| id.ends_with(".bema")) {
+					let Ok(bytes) = assets.read_source(&id).await else {
+						continue;
+					};
+					let Ok(text) = std::str::from_utf8(&bytes) else {
+						continue;
+					};
+					let Ok(value) = resource_management::asset::parse_json(text) else {
+						continue;
+					};
+					let is_variant = value.get("parent").is_some();
+					let graph = if is_variant {
+						None
+					} else {
+						value.get("graph").and_then(serde_json::Value::as_str).map(str::to_owned)
+					};
+					headers.push(MaterialHeader { id, graph, is_variant });
+				}
+				Ok(headers)
+			},
+		)
+	}
+
+	/// Submits an async operation against the asset manager onto [`Self::asset_worker`].
+	fn submit_assets<T: Send + 'static>(
 		&self,
+		priority: AssetPriority,
 		failure: &str,
 		operation: impl AsyncFnOnce(&resource_management::asset::manager::AssetManager) -> Result<T, String> + Send + 'static,
-	) -> Result<T, String> {
-		self.on_store(failure, |store| with_assets(store, operation))
+	) -> AsyncRequest<T> {
+		self.submit_store(priority, failure, move |store, runtime| {
+			runtime.block_on(with_assets(store, operation))
+		})
 	}
 
-	/// Runs `operation` on the application's resource manager, on the calling thread under a runtime of its own, and
-	/// waits for it.
-	///
-	/// The store reads files asynchronously, so the operation needs a runtime. A caller that already drives one, such
-	/// as a task on another runtime, holds up that runtime's other tasks until this returns. `failure` begins the errors
-	/// that keep it from running at all.
+	/// Submits an operation against the resource manager onto [`Self::asset_worker`].
+	fn submit_store<T, F>(&self, priority: AssetPriority, failure: &str, operation: F) -> AsyncRequest<T>
+	where
+		T: Send + 'static,
+		F: FnOnce(&ResourceManager, &compio::runtime::Runtime) -> Result<T, String> + Send + 'static,
+	{
+		let Some(worker) = self.asset_worker.get() else {
+			return AsyncRequest::failed(format!(
+				"{failure} The most likely cause is that the application has no resource manager. Use the inspector of a graphics application."
+			));
+		};
+		worker.submit(priority, operation)
+	}
+
+	/// Runs `operation` on the application's resource manager using the persistent asset worker when available, or an
+	/// ephemeral runtime when `spawn_level_in` borrows local state.
 	fn on_store<'s, T, F>(&'s self, failure: &str, operation: impl FnOnce(&'s ResourceManager) -> F) -> Result<T, String>
 	where
 		F: Future<Output = Result<T, String>>,
@@ -657,5 +982,48 @@ mod tests {
 		inspector.spawn_requested_levels(&mut Alley::with_parallelism(2));
 		assert!(live.recv().expect("response sent").is_ok());
 		assert!(!inspector.entities(None, None).is_empty());
+	}
+
+	#[test]
+	fn async_asset_requests_complete_and_drop_cancellation_cleans_up() {
+		let directory = std::env::temp_dir().join(format!("inspector-async-assets-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&directory);
+		std::fs::create_dir_all(directory.join("materials")).unwrap();
+		std::fs::write(directory.join("materials/a.bema"), "{ graph: \"pbr.bemg\" }").unwrap();
+		std::fs::write(directory.join("materials/b.bema"), "{ parent: \"materials/a.bema\" }").unwrap();
+
+		let (inspector, _world) = inspector();
+		let store = ResourceManager::hosted(resource_management::resource::storage_backend::MemoryStorageBackend::new());
+		#[cfg(debug_assertions)]
+		store.install_assets(
+			resource_management::asset::storage_backend::FileStorageBackend::new(directory.clone()),
+			|_| {},
+		);
+		inspector.set_resource_manager(EntityHandle::from(store));
+
+		// Dropping an in-flight async request must not hang or panic the worker.
+		let cancelled = inspector.source_folders_async();
+		drop(cancelled);
+
+		#[cfg(debug_assertions)]
+		{
+			let folders = inspector
+				.source_folders_async()
+				.recv_timeout(std::time::Duration::from_secs(5))
+				.expect("folders response")
+				.expect("folders ok");
+			assert_eq!(folders, ["/", "materials/"]);
+
+			let headers = inspector
+				.material_headers_async()
+				.recv_timeout(std::time::Duration::from_secs(5))
+				.expect("headers response")
+				.expect("headers ok");
+			assert_eq!(headers.len(), 2);
+			assert!(headers.iter().any(|h| h.id == "materials/a.bema" && h.graph.as_deref() == Some("pbr.bemg") && !h.is_variant));
+			assert!(headers.iter().any(|h| h.id == "materials/b.bema" && h.graph.is_none() && h.is_variant));
+		}
+
+		std::fs::remove_dir_all(directory).unwrap();
 	}
 }

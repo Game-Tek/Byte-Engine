@@ -5,7 +5,6 @@
 //! drag's keys are down, and asks [`offered`] what would finish an action left partway, which the hint bar shows once
 //! the user stops there. Adding a key is adding a row to [`BINDINGS`], and the hint bar offers it from then on.
 
-use crate::application::graphics::GraphicsApplication;
 use crate::editor::EditorState;
 use crate::editor::interaction::gizmo::Tool;
 use crate::editor::shell::{Shell, ShellAction};
@@ -184,7 +183,7 @@ impl Situation<'_> {
 }
 
 /// What a binding runs on the editor when pressed.
-type Run = fn(&mut EditorState, &mut Engine<Shell>, &mut GraphicsApplication);
+type Run = fn(&mut EditorState, &mut Engine<Shell>);
 
 /// The `Binding` struct is one row of [`BINDINGS`]: keys held together, what they do, when, and what a press runs.
 pub(crate) struct Binding {
@@ -269,135 +268,131 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 		&[Key::Escape],
 		"Close the editor",
 		|s| s.on_scene() && !s.dragging,
-		|editor, engine, app| editor.pop(engine, app),
+		|editor, engine| editor.pop(engine),
 	),
 	// The main screen, which gives way to the scene under it.
-	&runs(&[Key::Enter], "Edit scene", at_home, |editor, engine, app| {
-		editor.pop(engine, app)
-	}),
-	&runs(&[Key::Escape], "Edit scene", at_home, |editor, engine, app| {
-		editor.pop(engine, app)
-	}),
+	&runs(&[Key::Enter], "Edit scene", at_home, |editor, engine| editor.pop(engine)),
+	&runs(&[Key::Escape], "Edit scene", at_home, |editor, engine| editor.pop(engine)),
 	// The shortcuts Cmd starts; the palette refuses to open over a field taking text or a carried load.
 	&runs(
 		&[Key::Cmd, Key::K],
 		"Search everything",
 		palette_opens,
-		|editor, engine, app| editor.toggle_palette(engine, app, Scope::All),
+		|editor, engine| editor.toggle_palette(engine, Scope::All),
 	),
 	&runs(
 		&[Key::Cmd, Key::A],
 		"Add a node",
 		|s| palette_opens(s) && s.layers.graph().is_some(),
-		|editor, engine, app| editor.toggle_palette(engine, app, Scope::Place),
+		|editor, engine| editor.toggle_palette(engine, Scope::Place),
 	),
-	&runs(&[Key::Cmd, Key::A], "Place", palette_opens, |editor, engine, app| {
-		editor.toggle_palette(engine, app, Scope::Place)
+	&runs(&[Key::Cmd, Key::A], "Place", palette_opens, |editor, engine| {
+		editor.toggle_palette(engine, Scope::Place)
 	}),
-	&runs(&[Key::Cmd, Key::E], "Explore", palette_opens, |editor, engine, app| {
-		editor.toggle_palette(engine, app, Scope::Explore)
+	&runs(&[Key::Cmd, Key::E], "Explore", palette_opens, |editor, engine| {
+		editor.toggle_palette(engine, Scope::Explore)
 	}),
-	&runs(&[Key::Cmd, Key::F], "Find", palette_opens, |editor, engine, app| {
-		editor.toggle_palette(engine, app, Scope::Entities)
+	&runs(&[Key::Cmd, Key::F], "Find", palette_opens, |editor, engine| {
+		editor.toggle_palette(engine, Scope::Entities)
 	}),
 	// A gym's waypoints are found over the gym, so Go to opens over one too.
 	&runs(
 		&[Key::Cmd, Key::G],
 		"Go to",
 		|s| palette_opens(s) || matches!(s.top(), Some(Layer::Gym(_))),
-		|editor, engine, app| editor.toggle_palette(engine, app, Scope::Waypoints),
+		|editor, engine| editor.toggle_palette(engine, Scope::Waypoints),
 	),
-	&runs(&[Key::Cmd, Key::Period], "Settings", palette_opens, |editor, engine, app| {
-		editor.toggle_palette(engine, app, Scope::Configure)
+	&runs(&[Key::Cmd, Key::Period], "Settings", palette_opens, |editor, engine| {
+		editor.toggle_palette(engine, Scope::Configure)
 	}),
-	&runs(&[Key::Cmd, Key::Z], "Undo", undoes, |editor, engine, app| {
-		editor.step_history(engine, app, false)
+	&runs(&[Key::Cmd, Key::Z], "Undo", undoes, |editor, engine| {
+		editor.step_history(engine, false)
 	}),
-	&runs(&[Key::Cmd, Key::Shift, Key::Z], "Redo", undoes, |editor, engine, app| {
-		editor.step_history(engine, app, true)
+	&runs(&[Key::Cmd, Key::Shift, Key::Z], "Redo", undoes, |editor, engine| {
+		editor.step_history(engine, true)
 	}),
 	&runs(
 		&[Key::Cmd, Key::S],
 		"Save",
 		|s| s.layers.graph().is_some(),
-		|_, engine, _| engine.ctx_mut().queue(ShellAction::SaveGraph),
+		|_, engine| engine.ctx_mut().queue(ShellAction::SaveGraph),
 	),
-	&runs(&[Key::Cmd, Key::S], "Save", undoes, |editor, engine, app| {
-		editor.save_levels(engine, app)
+	&runs(&[Key::Cmd, Key::S], "Save", undoes, |editor, engine| {
+		editor.save_levels(engine)
 	}),
 	// The scene list, whose selection steps through its rows as the palette's highlight does.
 	&repeating(
 		&[Key::Up],
 		"Select previous",
 		|s| s.on_scene(),
-		|editor, engine, _| editor.step_selection(engine, -1),
+		|editor, engine| editor.step_selection(engine, -1),
 	),
 	&repeating(
 		&[Key::Down],
 		"Select next",
 		|s| s.on_scene(),
-		|editor, engine, _| editor.step_selection(engine, 1),
+		|editor, engine| editor.step_selection(engine, 1),
 	),
 	&runs(
 		&[Key::Slash],
 		"Search the scene",
 		|s| s.on_scene() && !s.dragging,
-		|_, engine, _| engine.ctx_mut().search_scene = true,
+		|_, engine| engine.ctx_mut().search_scene = true,
 	),
 	// The palette, and the setting it found.
-	&repeating(&[Key::Up], "Previous", chooses, |editor, engine, _| {
+	&repeating(&[Key::Up], "Previous", chooses, |editor, engine| {
 		editor.move_highlight(engine, -1)
 	}),
-	&repeating(&[Key::Down], "Next", chooses, |editor, engine, _| {
+	&repeating(&[Key::Down], "Next", chooses, |editor, engine| {
 		editor.move_highlight(engine, 1)
 	}),
 	&runs(
 		&[Key::Enter],
 		"Pick",
 		|s| matches!(s.top(), Some(Layer::Palette(_))),
-		|editor, engine, app| editor.pick_highlighted(engine, app),
+		|editor, engine| editor.pick_highlighted(engine),
 	),
 	&runs(
 		&[Key::Enter],
 		"Set",
 		|s| matches!(s.top(), Some(Layer::Setting(_))),
-		|editor, engine, app| editor.set_setting(engine, app),
+		|editor, engine| editor.set_setting(engine),
 	),
 	&runs(
 		&[Key::Escape],
 		"Close",
 		|s| matches!(s.top(), Some(Layer::Palette(_))),
-		|editor, engine, app| editor.pop(engine, app),
+		|editor, engine| editor.pop(engine),
 	),
 	&runs(
 		&[Key::Escape],
 		"Back",
 		|s| matches!(s.top(), Some(Layer::Setting(_))),
-		|editor, engine, app| editor.pop(engine, app),
+		|editor, engine| editor.pop(engine),
 	),
 	// A carried load, until a click places it; a field taking text answers Enter and Escape itself.
 	&runs(
 		&[Key::Escape],
 		"Cancel",
 		|s| matches!(s.top(), Some(Layer::Carry(_))),
-		|editor, engine, app| editor.pop(engine, app),
+		|editor, engine| editor.pop(engine),
 	),
 	// A gym being browsed for an asset.
 	&runs(
 		&[Key::Enter],
 		"Place",
 		|s| matches!(s.top(), Some(Layer::Gym(_))),
-		|editor, engine, app| editor.place_from_gym(engine, app),
+		|editor, engine| editor.place_from_gym(engine),
 	),
 	&runs(
 		&[Key::Escape],
 		"Back",
 		|s| matches!(s.top(), Some(Layer::Gym(_))),
-		|editor, engine, app| editor.leave_gym(engine, app),
+		|editor, engine| editor.leave_gym(engine),
 	),
 	// A resource window's own view.
-	&runs(&[Key::Escape], "Close the window", resource_view, |editor, engine, app| {
-		editor.pop(engine, app)
+	&runs(&[Key::Escape], "Close the window", resource_view, |editor, engine| {
+		editor.pop(engine)
 	}),
 ];
 

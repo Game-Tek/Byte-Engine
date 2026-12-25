@@ -8,8 +8,11 @@
 	)
 )]
 
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+
 use facet::{Facet, ScalarType};
 use serde_json::Value;
+use utils::sync::Mutex;
 
 use super::shape::describe_json_shape;
 use super::{DefaultInspector, InspectedAction};
@@ -20,10 +23,54 @@ use crate::core::{
 };
 use crate::input::{self, ActionEvent, Types};
 
+/// Maximum queued inspector messages awaiting tick-thread delivery before `queue_message` rejects with backpressure.
+const QUEUED_MESSAGE_CAPACITY: usize = 256;
+
+/// One validated message ready to be sent on its destination channel on the application's tick thread.
+type PreparedPost = Box<dyn FnOnce() + Send>;
+
+/// Bounded non-blocking queue of validated inspector messages drained by the application tick thread so a stalled
+/// consumer cannot block debug clients on message-bus pool backpressure.
+pub(super) struct PendingMessages {
+	tx: SyncSender<PreparedPost>,
+	rx: Mutex<Receiver<PreparedPost>>,
+}
+
+impl PendingMessages {
+	pub(super) fn new() -> Self {
+		let (tx, rx) = sync_channel(QUEUED_MESSAGE_CAPACITY);
+		Self {
+			tx,
+			rx: Mutex::new(rx),
+		}
+	}
+
+	pub(super) fn enqueue(&self, post: PreparedPost) -> Result<(), String> {
+		self.tx.try_send(post).map_err(|error| match error {
+			TrySendError::Full(_) => {
+				"Inspector message queue is full. The most likely cause is that the application is paused or not ticking to drain queued messages. Retry once the application resumes ticking."
+					.to_string()
+			}
+			TrySendError::Disconnected(_) => {
+				unreachable!("PendingMessages owns its receiver for its entire lifetime")
+			}
+		})
+	}
+
+	pub(super) fn drain(&self) -> Vec<PreparedPost> {
+		self.rx.lock().try_iter().collect()
+	}
+}
+
 /// The `MessagePoster` trait decouples looking up a registered protocol message from invoking its channel send,
 /// allowing the registry read lock to drop before potentially blocking on message-bus backpressure.
 trait MessagePoster: Send + Sync {
-	fn post(&self, target: Handle, payload: &str) -> Result<(), String>;
+	fn prepare(&self, target: Handle, payload: &str) -> Result<PreparedPost, String>;
+	fn post(&self, target: Handle, payload: &str) -> Result<(), String> {
+		let send = self.prepare(target, payload)?;
+		send();
+		Ok(())
+	}
 	fn clone_box(&self) -> Box<dyn MessagePoster>;
 }
 
@@ -43,7 +90,7 @@ where
 	M::Payload: Facet<'static>,
 	F: Fn(Handle, &M::Payload) -> Result<(), String> + Clone + Send + Sync + 'static,
 {
-	fn post(&self, target: Handle, payload: &str) -> Result<(), String> {
+	fn prepare(&self, target: Handle, payload: &str) -> Result<PreparedPost, String> {
 		if matches!(M::Payload::SHAPE.scalar_type(), Some(ScalarType::Unit)) && payload.trim() != "null" {
 			return Err(format!(
 				"Inspector message payload is invalid. The most likely cause is that '{}' requires JSON null for its reflected unit shape.",
@@ -57,12 +104,15 @@ where
 			)
 		})?;
 		(self.check)(target, &payload)?;
-		self.channel.send(M::from_handle_and_payload(target, payload));
-		// Terminal posts retire the handle from diagnostics, as the inspector's deletion watcher does.
-		if M::ENDS_TARGET_LIFECYCLE {
-			self.channel.forget_entity(target);
-		}
-		Ok(())
+		let message = M::from_handle_and_payload(target, payload);
+		let channel = self.channel.clone();
+		Ok(Box::new(move || {
+			channel.send(message);
+			// Terminal posts retire the handle from diagnostics, as the inspector's deletion watcher does.
+			if M::ENDS_TARGET_LIFECYCLE {
+				channel.forget_entity(target);
+			}
+		}))
 	}
 
 	fn clone_box(&self) -> Box<dyn MessagePoster> {
@@ -94,6 +144,8 @@ pub(super) struct SerializableMessage {
 	payload_shape: Value,
 }
 
+/// The stable inspection-protocol name for an entity name replacement message.
+pub const NAME_UPDATE_MESSAGE_TYPE: &str = "NameUpdate";
 /// The stable inspection-protocol name for a transform replacement message.
 pub const TRANSFORMATION_UPDATE_MESSAGE_TYPE: &str = "TransformationUpdate";
 /// The stable inspection-protocol name for a camera settings replacement message.
@@ -211,19 +263,39 @@ impl DefaultInspector {
 	///
 	/// Transports pass the payload exactly as received after parsing the message envelope.
 	pub fn post_message(&self, message_type: &str, target: Handle, payload: &str) -> Result<(), String> {
-		let poster = {
-			let messages = self.serializable_messages.read();
-			messages
-				.get(message_type)
-				.ok_or_else(|| {
-					format!(
-						"Inspector message type is unsupported. The most likely cause is that '{message_type}' is not registered for inspector posting."
-					)
-				})?
-				.poster
-				.clone_box()
-		};
+		let poster = self.lookup_poster(message_type)?;
 		poster.post(target, payload)
+	}
+
+	/// Validates and queues one registered targeted world message without blocking on message-bus backpressure.
+	///
+	/// Delivery occurs on the application's tick thread via [`Self::deliver_queued_messages`]. Returns an error
+	/// immediately if validation fails or the bounded queue is full.
+	pub fn queue_message(&self, message_type: &str, target: Handle, payload: &str) -> Result<(), String> {
+		let poster = self.lookup_poster(message_type)?;
+		let prepared = poster.prepare(target, payload)?;
+		self.pending_messages.enqueue(prepared)
+	}
+
+	/// Publishes every message queued with [`Self::queue_message`] onto its destination channel.
+	///
+	/// The application calls this once per tick before user code.
+	pub fn deliver_queued_messages(&self) {
+		for post in self.pending_messages.drain() {
+			post();
+		}
+	}
+
+	fn lookup_poster(&self, message_type: &str) -> Result<Box<dyn MessagePoster>, String> {
+		let messages = self.serializable_messages.read();
+		messages
+			.get(message_type)
+			.map(|entry| entry.poster.clone_box())
+			.ok_or_else(|| {
+				format!(
+					"Inspector message type is unsupported. The most likely cause is that '{message_type}' is not registered for inspector posting."
+				)
+			})
 	}
 }
 

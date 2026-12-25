@@ -9,12 +9,12 @@
 
 #![expect(
 	clippy::disallowed_types,
-	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
+	reason = "Custom application panel closures are registered from the main thread and invoked on the editor thread"
 )]
 
 use std::future::Future;
 use std::pin::Pin;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -28,7 +28,8 @@ use crate::ui::{Polled, Reactive};
 use crate::utils::r#async::FusedFuture;
 
 /// Starts a panel's function in the block's slot, for the selected entity.
-pub(crate) type Mount = Rc<dyn Fn(&mut EvaluationContext<Shell>, Handle) -> Pin<Box<dyn Future<Output = ()> + '_>>>;
+pub(crate) type Mount =
+	Arc<dyn Fn(&mut EvaluationContext<Shell>, Handle) -> Pin<Box<dyn Future<Output = ()> + '_>> + Send + Sync>;
 
 /// The `Registration` struct is one panel an application registered: the component type that shows it, its block's
 /// title, and how to start it.

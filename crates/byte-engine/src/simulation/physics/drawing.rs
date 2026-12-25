@@ -1,0 +1,547 @@
+//! Debug drawing of what a physics step simulated, for the `physics.debug` parameter.
+
+/// The `Drawing` struct shows a world's colliders, contacts, and constraints, so a wrong shape or a misplaced joint can
+/// be seen instead of guessed from how bodies move.
+///
+/// Call [`Self::update`] after each step.
+pub(crate) struct Drawing {
+	debug: DebugDrawing,
+	/// What is drawn for each body, by its slot and generation, so a body that replaces another is drawn anew.
+	colliders: HashMap<StableVecHandle, DrawnCollider>,
+	contacts: Vec<Handle>,
+	joints: Vec<Handle>,
+	/// Working storage for the meshes of one collider, or of every contact or constraint.
+	meshes: Vec<DebugMesh>,
+	/// Working storage for [`hull_edges`].
+	edges: Vec<HullEdge>,
+}
+
+/// The `DrawnCollider` struct keeps where a collider was drawn, so that it's only drawn again once it moves.
+#[derive(Default)]
+struct DrawnCollider {
+	place: Option<(Point, Orientation)>,
+	handles: Vec<Handle>,
+}
+
+impl Drawing {
+	/// Creates a drawing whose debug meshes appear in `scope`.
+	pub(crate) fn new(scope: &MessageScope) -> Self {
+		Self {
+			debug: DebugDrawing::new(scope),
+			colliders: HashMap::default(),
+			contacts: Vec::new(),
+			joints: Vec::new(),
+			meshes: Vec::new(),
+			edges: Vec::new(),
+		}
+	}
+
+	/// Shows `world` as its last step left it, in place of what the last call showed.
+	pub(crate) fn update(&mut self, world: &World) {
+		let Self {
+			debug,
+			colliders,
+			contacts,
+			joints,
+			meshes,
+			edges,
+		} = self;
+
+		let bodies = world.bodies();
+		colliders.retain(|slot, collider| {
+			let exists = bodies.contains_handle(*slot);
+			if !exists {
+				debug.show(&mut collider.handles, std::iter::empty());
+			}
+			exists
+		});
+		for (slot, body) in bodies.handled_iter() {
+			// The shape of a body that doesn't rotate collides upright, whatever the body's orientation.
+			let orientation = if body.turns_shape() {
+				body.orientation
+			} else {
+				Orientation::identity()
+			};
+			let place = (body.position, orientation);
+			let drawn = colliders.entry(slot).or_default();
+			if drawn.place.replace(place) == Some(place) {
+				continue;
+			}
+			let color = body_color(body.body_type);
+			for part in body.collision_shape.parts() {
+				draw_shape(part, place, color, edges, meshes);
+			}
+			debug.show(&mut drawn.handles, meshes.drain(..));
+		}
+
+		for contact in world.contacts() {
+			let point = contact.a.point;
+			meshes.push(ball(point, CONTACT_RADIUS, CONTACT_COLOR));
+			meshes.push(line(point, point + contact.normal * NORMAL_LENGTH, CONTACT_COLOR));
+		}
+		debug.show(contacts, meshes.drain(..));
+
+		for (constraint, bodies) in world.joined_bodies() {
+			draw_constraint(constraint, bodies, meshes);
+		}
+		debug.show(joints, meshes.drain(..));
+	}
+}
+
+/// Adds the meshes that show `shape`, which isn't a hull set, at `place`.
+fn draw_shape(
+	shape: &Shapes,
+	place: (Point, Orientation),
+	color: RGBA,
+	edges: &mut Vec<HullEdge>,
+	meshes: &mut Vec<DebugMesh>,
+) {
+	let (position, orientation) = place;
+	// Rotating a local offset into the world frame crosses a spatial math boundary.
+	let to_world = |local: Point<LocalSpace>| {
+		position + orientation.rotate_vector(Vector::from_maths((local - Point::origin()).into_maths()))
+	};
+	match shape {
+		Shapes::Sphere { radius } => meshes.push(ball(position, *radius, color)),
+		Shapes::Cube { size } => meshes.push(mesh(
+			DebugShape::Box {
+				center: position,
+				half_extents: Vector::from_maths(size.into_maths()),
+				orientation,
+			},
+			color,
+		)),
+		Shapes::Capsule { radius, height, center } => {
+			let reach = Vector::new(0.0, capsule_reach(*radius, *height), 0.0);
+			meshes.push(mesh(
+				DebugShape::Capsule {
+					start: to_world(*center - reach),
+					end: to_world(*center + reach),
+					radius: *radius,
+				},
+				color,
+			));
+		}
+		Shapes::Cone { radius, height, apex } => {
+			let base = *apex + Vector::new(0.0, 0.0, *height);
+			let [.., normal] = orientation.axes();
+			meshes.push(mesh(
+				DebugShape::Circle {
+					center: to_world(base),
+					radius: *radius,
+					normal,
+				},
+				color,
+			));
+			for (x, y) in [(*radius, 0.0), (0.0, *radius), (-*radius, 0.0), (0.0, -*radius)] {
+				meshes.push(line(to_world(*apex), to_world(base + Vector::new(x, y, 0.0)), color));
+			}
+		}
+		Shapes::ConvexHull(hull) => {
+			let vertices = hull.vertices();
+			meshes.extend(
+				hull_edges(hull, edges)
+					.map(|corners| corners.map(|corner| to_world(vertices[corner as usize])))
+					.map(|[start, end]| line(start, end, color)),
+			);
+		}
+		// Shapes::parts gives the pieces of a set, which are hulls.
+		Shapes::HullSet(_) => {}
+	}
+}
+
+/// The `HullEdge` type is the lower and the higher corner of an edge of a hull's triangle, with that triangle.
+type HullEdge = ([u32; 2], u32);
+
+/// Returns the corners of the edges where two sides of `hull` meet, without the edges that split a flat side into
+/// triangles. `edges` is working storage.
+fn hull_edges<'a>(hull: &'a ConvexHull, edges: &'a mut Vec<HullEdge>) -> impl Iterator<Item = [u32; 2]> + 'a {
+	let triangles = hull.triangles();
+	edges.clear();
+	for (index, &[a, b, c]) in triangles.iter().enumerate() {
+		edges.extend([[a, b], [b, c], [c, a]].map(|[from, to]| ([from.min(to), from.max(to)], index as u32)));
+	}
+	// The surface is closed, so every edge belongs to two triangles, which sorting puts next to each other.
+	edges.sort_unstable();
+	let normal = move |triangle: u32| {
+		let [a, b, c] = triangles[triangle as usize].map(|corner| hull.vertices()[corner as usize]);
+		(b - a).cross(c - a)
+	};
+	edges
+		.as_chunks::<2>()
+		.0
+		.iter()
+		.filter_map(move |[(corners, first), (_, second)]| {
+			let (first, second) = (normal(*first), normal(*second));
+			let flat = first.dot(second) >= FLAT * (first.length_squared() * second.length_squared()).sqrt();
+			(!flat).then_some(*corners)
+		})
+}
+
+/// Adds the meshes that show where `constraint` holds its two `bodies`.
+fn draw_constraint(constraint: &Constraint, bodies: [&PhysicsBody; 2], meshes: &mut Vec<DebugMesh>) {
+	let local = constraint.anchors();
+	let anchors = [bodies[0].to_world(local[0]), bodies[1].to_world(local[1])];
+	meshes.extend(anchors.map(|anchor| ball(anchor, ANCHOR_RADIUS, JOINT_COLOR)));
+	let axis = match constraint.kind() {
+		Kind::Distance { .. } => {
+			meshes.push(line(anchors[0], anchors[1], JOINT_COLOR));
+			return;
+		}
+		Kind::Hinge { axis, .. } | Kind::ConstantVelocity { axis, .. } => Some(axis),
+		// Only the limits of a ball count from its axis.
+		Kind::Ball { axis, lean, twist } => (lean.is_some() || twist.is_some()).then_some(axis),
+	};
+	for (body, anchor) in bodies.into_iter().zip(anchors) {
+		meshes.push(line(body.world_space_center_of_mass(), anchor, JOINT_COLOR));
+	}
+	if let Some(axis) = axis {
+		// The axis is a direction of the first body.
+		let half = axis * (AXIS_LENGTH * 0.5);
+		meshes.push(line(
+			bodies[0].to_world(local[0] - half),
+			bodies[0].to_world(local[0] + half),
+			JOINT_COLOR,
+		));
+	}
+}
+
+/// Returns a debug mesh of `shape` that shows through the scene, because colliders and joints sit inside the meshes
+/// they move.
+fn mesh(shape: DebugShape, color: RGBA) -> DebugMesh {
+	DebugMesh::new(shape, color).depth_mode(DebugDepthMode::Ignore)
+}
+
+fn ball(center: Point, radius: f32, color: RGBA) -> DebugMesh {
+	mesh(DebugShape::Sphere { center, radius }, color)
+}
+
+fn line(start: Point, end: Point, color: RGBA) -> DebugMesh {
+	mesh(DebugShape::Segment { start, end }, color)
+}
+
+/// Returns the color that the colliders of `body_type` are drawn in.
+fn body_color(body_type: BodyTypes) -> RGBA {
+	match body_type {
+		BodyTypes::Static => RGBA::new(0.35, 0.45, 0.6, 1.0),
+		BodyTypes::Kinematic => RGBA::new(0.1, 0.8, 1.0, 1.0),
+		BodyTypes::Dynamic => RGBA::new(1.0, 0.85, 0.1, 1.0),
+		BodyTypes::Sensor => RGBA::new(0.1, 1.0, 0.1, 1.0),
+	}
+}
+
+const CONTACT_COLOR: RGBA = RGBA::new(1.0, 0.1, 0.05, 1.0);
+const JOINT_COLOR: RGBA = RGBA::new(1.0, 0.1, 0.9, 1.0);
+
+/// Sizes in meters, which docs/reference/physics.mdx specifies.
+const CONTACT_RADIUS: f32 = 0.02;
+const NORMAL_LENGTH: f32 = 0.2;
+const ANCHOR_RADIUS: f32 = 0.03;
+const AXIS_LENGTH: f32 = 0.3;
+
+/// The cosine of the angle between two triangles of a hull, about 0.8 degrees, under which they are one flat side.
+const FLAT: f32 = 0.9999;
+
+#[cfg(test)]
+mod tests {
+	use std::collections::BTreeMap;
+
+	use math::Scale;
+	use resource_management::parameters::Parameter;
+
+	use super::*;
+	use crate::{
+		core::{
+			execution::alley::Alley,
+			factory::{CreateMessage, Creator as _},
+			messaging::{
+				channel::Channel as _,
+				listener::{DefaultListener, Listener as _},
+				message::DeleteMessage,
+				message_bus::{MessageBus, MessageBusConfig},
+			},
+		},
+		simulation::{
+			physics::{Body, Physics, build_convex_hull, build_hull_set},
+			space::{Transform, TransformationUpdate},
+			time::{MediaTime, Time},
+		},
+	};
+
+	/// A physics world with debug drawing on, and what an application that shows debug meshes would have on screen.
+	struct DrawnWorld {
+		bus: MessageBus,
+		world: MessageScope,
+		physics: Physics,
+		alley: Alley,
+		created: DefaultListener<CreateMessage<DebugMesh>>,
+		deleted: DefaultListener<DeleteMessage>,
+		shown: BTreeMap<u32, DebugShape>,
+	}
+
+	impl DrawnWorld {
+		fn new(debug: &str) -> Self {
+			let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
+			let world = bus.new_scope("world");
+			let parameters = [Parameter::new("debug", debug)];
+			let physics = Physics::new(&world, &parameters[..]);
+			bus.begin_tick();
+			Self {
+				created: world.factory().listener(),
+				deleted: world.channel().listener(),
+				shown: Default::default(),
+				alley: Alley::with_parallelism(1),
+				bus,
+				world,
+				physics,
+			}
+		}
+
+		fn place(&self, handle: Handle, transform: Transform) {
+			self.world
+				.channel::<TransformationUpdate>()
+				.send(TransformationUpdate::new(handle, transform));
+		}
+
+		fn body(&self, body: Body, transform: Transform) -> Handle {
+			let handle = self.world.create(body).handle();
+			self.place(handle, transform);
+			handle
+		}
+
+		fn delete(&self, handle: Handle) {
+			self.world.channel::<DeleteMessage>().send(DeleteMessage::new(handle));
+		}
+
+		/// Steps the world and returns how many debug meshes the step published.
+		fn step(&mut self) -> usize {
+			let step = MediaTime::from_seconds_f32(1.0 / 60.0);
+			self.physics.flush_deletions();
+			self.physics.step(Time::new(step, step), &mut self.alley);
+			let mut published = 0;
+			while let Some(message) = self.created.read() {
+				self.shown.insert(message.handle().id(), message.data().shape());
+				published += 1;
+			}
+			while let Some(message) = self.deleted.read() {
+				self.shown.remove(&message.handle().id());
+			}
+			self.bus.begin_tick();
+			published
+		}
+
+		/// Returns the centers of the balls of `radius` on screen.
+		fn balls(&self, radius: f32) -> Vec<Point> {
+			let ball = |shape: &DebugShape| match shape {
+				DebugShape::Sphere { center, radius: drawn } if *drawn == radius => Some(*center),
+				_ => None,
+			};
+			self.shown.values().filter_map(ball).collect()
+		}
+
+		/// Returns the ends of the lines on screen.
+		fn lines(&self) -> Vec<[Point; 2]> {
+			let line = |shape: &DebugShape| match shape {
+				DebugShape::Segment { start, end } => Some([*start, *end]),
+				_ => None,
+			};
+			self.shown.values().filter_map(line).collect()
+		}
+	}
+
+	fn near(a: Point, b: Point) -> bool {
+		(a - b).length() < 1e-3
+	}
+
+	/// A quarter turn about the z-axis, which takes +y to -x.
+	fn quarter_turn_at(position: Point) -> Transform {
+		let turn =
+			Orientation::try_from_rotation_vector(Vector::<math::WorldSpace>::new(0.0, 0.0, std::f32::consts::FRAC_PI_2))
+				.expect("a turn");
+		Transform::new(position, Scale::new(1.0, 1.0, 1.0), turn)
+	}
+
+	#[test]
+	fn debug_drawing_shows_each_shape_where_it_collides() {
+		let capsule = || Shapes::capsule(0.25, 2.0, Point::new(0.0, 1.0, 0.0));
+		let at = Point::new(5.0, 0.0, 0.0);
+		let drawn = |body: Body| {
+			let mut drawn = DrawnWorld::new("true");
+			drawn.body(body, quarter_turn_at(at));
+			drawn.step();
+			drawn
+		};
+		let shape = |body: Body| *drawn(body).shown.values().next().expect("a shape");
+
+		// A capsule stands on its body's origin, so a quarter turn lays it along -x.
+		let DebugShape::Capsule { start, end, radius } = shape(Body::new(BodyTypes::Static, capsule())) else {
+			panic!("a capsule is drawn as one");
+		};
+		assert_eq!(radius, 0.25);
+		assert!(near(start, Point::new(4.75, 0.0, 0.0)) && near(end, Point::new(3.25, 0.0, 0.0)));
+		// A character's capsule collides upright however the character is turned.
+		let DebugShape::Capsule { start, end, .. } = shape(Body::new(BodyTypes::Kinematic, capsule()).with_rotation(false))
+		else {
+			panic!("a capsule is drawn as one");
+		};
+		assert!(near(start, Point::new(5.0, 0.25, 0.0)) && near(end, Point::new(5.0, 1.75, 0.0)));
+
+		assert_eq!(
+			shape(Body::new(BodyTypes::Sensor, Shapes::sphere(0.5))),
+			DebugShape::Sphere { center: at, radius: 0.5 }
+		);
+		let DebugShape::Box {
+			center, half_extents, ..
+		} = shape(Body::new(BodyTypes::Static, Shapes::cube(Vector::new(1.0, 2.0, 3.0))))
+		else {
+			panic!("a box is drawn as one");
+		};
+		assert_eq!((center, half_extents), (at, Vector::new(1.0, 2.0, 3.0)));
+
+		// A cone keeps pointing along +z in a turn about z: a base circle, and lines from its tip.
+		let cone = drawn(Body::new(BodyTypes::Sensor, Shapes::cone(1.0, 4.0, Point::origin())));
+		assert!(cone.shown.values().any(|shape| matches!(shape,
+			DebugShape::Circle { center, radius, .. } if near(*center, Point::new(5.0, 0.0, 4.0)) && *radius == 1.0)));
+		assert_eq!(cone.lines().len(), 4);
+		assert!(cone.lines().iter().all(|[tip, _]| near(*tip, at)));
+
+		// A cube's hull has twelve edges. The lines that split its sides into triangles aren't drawn.
+		let corners: Vec<_> = (0..8)
+			.map(|corner| Point::new((corner & 1) as f32, (corner >> 1 & 1) as f32, (corner >> 2) as f32))
+			.collect();
+		let hull = || build_convex_hull(&corners).expect("a cube has volume");
+		let cube = drawn(Body::new(BodyTypes::Static, Shapes::convex_hull(hull()))).lines();
+		assert_eq!(cube.len(), 12);
+		assert!(cube.iter().all(|[start, end]| ((*end - *start).length() - 1.0).abs() < 1e-3));
+		let set = build_hull_set([hull(), hull()]).expect("two pieces");
+		assert_eq!(drawn(Body::new(BodyTypes::Static, Shapes::hull_set(set))).lines().len(), 24);
+	}
+
+	#[test]
+	fn debug_drawing_follows_bodies_as_they_move_change_and_leave() {
+		let mut drawn = DrawnWorld::new("true");
+		let wall = drawn.body(Body::new(BodyTypes::Static, Shapes::sphere(1.0)), Transform::identity());
+		assert_eq!(drawn.step(), 1);
+		assert_eq!(drawn.step(), 0, "a collider that stays put isn't published again");
+
+		drawn.place(wall, Transform::from_position(Point::new(2.0, 0.0, 0.0)));
+		drawn.step();
+		assert_eq!(drawn.balls(1.0), [Point::new(2.0, 0.0, 0.0)]);
+
+		// A replacing body in the same place shows its own shape instead of the old one.
+		drawn
+			.world
+			.factory::<Body>()
+			.derive(wall, Body::new(BodyTypes::Static, Shapes::sphere(3.0)));
+		drawn.place(wall, Transform::from_position(Point::new(2.0, 0.0, 0.0)));
+		drawn.step();
+		assert_eq!((drawn.balls(1.0).len(), drawn.balls(3.0).len()), (0, 1));
+
+		drawn.delete(wall);
+		drawn.step();
+		assert!(drawn.shown.is_empty());
+
+		let mut hidden = DrawnWorld::new("false");
+		hidden.body(Body::new(BodyTypes::Static, Shapes::sphere(1.0)), Transform::identity());
+		assert_eq!(hidden.step(), 0);
+	}
+
+	#[test]
+	fn debug_drawing_shows_contacts_while_bodies_touch_awake() {
+		let mut drawn = DrawnWorld::new("true");
+		// The floor's top is at height zero.
+		drawn.body(
+			Body::new(BodyTypes::Static, Shapes::cube(Vector::new(5.0, 1.0, 5.0))),
+			Transform::from_position(Point::new(0.0, -1.0, 0.0)),
+		);
+		let resting = Transform::from_position(Point::new(1.0, 0.5, 0.0));
+		let sphere = drawn.body(Body::new(BodyTypes::Dynamic, Shapes::sphere(0.5)), resting);
+		drawn.step();
+		let [contact] = drawn.balls(0.02)[..] else {
+			panic!("a sphere touches a floor at one point");
+		};
+		assert!(
+			(contact - Point::new(1.0, 0.0, 0.0)).length() < 0.02,
+			"contact at {contact:?}"
+		);
+		let [[start, end]] = drawn.lines()[..] else {
+			panic!("a contact has one normal");
+		};
+		assert!(near(start, contact) && ((end - start).length() - 0.2).abs() < 1e-3);
+		assert!((end - start).y().abs() > 0.199, "the floor's normal is vertical");
+
+		// Asleep, the sphere has no contacts, and they return when it's pushed.
+		for _ in 0..120 {
+			drawn.step();
+		}
+		assert!(drawn.balls(0.02).is_empty(), "a sleeping body has no contacts");
+		assert!(drawn.physics.apply_impulse(sphere, Vector::new(0.1, 0.0, 0.0)));
+		drawn.step();
+		assert_eq!(drawn.balls(0.02).len(), 1);
+
+		drawn.place(sphere, Transform::from_position(Point::new(1.0, 5.0, 0.0)));
+		drawn.step();
+		assert!(drawn.balls(0.02).is_empty() && drawn.lines().is_empty());
+	}
+
+	#[test]
+	fn debug_drawing_shows_joints_at_their_anchors() {
+		let mut drawn = DrawnWorld::new("true");
+		let post = |x: f32| {
+			(
+				Body::new(BodyTypes::Static, Shapes::sphere(0.1)),
+				Transform::from_position(Point::new(x, 0.0, 0.0)),
+			)
+		};
+		let first = drawn.body(post(0.0).0, quarter_turn_at(Point::origin()));
+		let second = drawn.body(post(2.0).0, post(2.0).1);
+		// The first body's quarter turn takes its anchor at -y to +x, and the hinge's axis along y to -x.
+		let hinge = Constraint::hinge(first, second, math::UnitVector::y_axis(), None)
+			.with_anchors(Point::new(0.0, -1.0, 0.0), Point::new(-1.0, 0.0, 0.0));
+		let joint = drawn.world.create(hinge).handle();
+		drawn.step();
+		let middle = Point::new(1.0, 0.0, 0.0);
+		let anchors = drawn.balls(0.03);
+		assert!(anchors.len() == 2 && anchors.iter().all(|anchor| near(*anchor, middle)));
+		let shows = |drawn: &DrawnWorld, from: f32, to: f32| {
+			let ends = [from, to].map(|x| Point::new(x, 0.0, 0.0));
+			drawn
+				.lines()
+				.iter()
+				.any(|line| near(line[0], ends[0]) && near(line[1], ends[1]))
+		};
+		assert_eq!(drawn.lines().len(), 3);
+		assert!(
+			shows(&drawn, 0.0, 1.0) && shows(&drawn, 2.0, 1.0),
+			"each body reaches to its anchor"
+		);
+		assert!(shows(&drawn, 1.15, 0.85), "the axis turns with the first body");
+
+		// A rod is a line between its anchors, and has none while they are in the same place.
+		drawn
+			.world
+			.factory::<Constraint>()
+			.derive(joint, Constraint::distance(first, second, 2.0));
+		drawn.step();
+		assert!(drawn.lines().len() == 1 && shows(&drawn, 0.0, 2.0));
+		drawn.place(second, quarter_turn_at(Point::origin()));
+		drawn.step();
+		assert_eq!((drawn.lines().len(), drawn.balls(0.03).len()), (0, 2));
+
+		drawn.delete(second);
+		drawn.step();
+		assert!(drawn.balls(0.03).is_empty(), "a joint needs both bodies");
+	}
+}
+
+use math::{Orientation, Point, Vector};
+use utils::{RGBA, StableVecHandle, hash::HashMap};
+
+use crate::{
+	core::{handle::Handle, messaging::message_bus::MessageScope},
+	rendering::debug::{DebugDepthMode, DebugDrawing, DebugMesh, DebugShape},
+	simulation::physics::{
+		BodyTypes, Constraint, ConvexHull, LocalSpace, PhysicsBody, Shapes, collider::capsule_reach, constraint::Kind,
+		dynabit::World,
+	},
+};

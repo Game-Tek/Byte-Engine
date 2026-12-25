@@ -64,7 +64,8 @@ impl DebugMeshRenderPass {
 		sink: &Sink,
 		frame_allocator: &'a bumpalo::Bump,
 	) -> (&'a [PreparedDraw], &'a [PreparedDraw]) {
-		let sphere = scene.mesh(MeshKind::Sphere);
+		let cap = scene.mesh(MeshKind::Cap);
+		let sides = scene.mesh(MeshKind::Sides);
 		let r#box = scene.mesh(MeshKind::Box);
 		let cylinder = scene.mesh(MeshKind::Cylinder);
 		let ring = scene.mesh(MeshKind::Ring);
@@ -81,7 +82,8 @@ impl DebugMeshRenderPass {
 			let color = debug_mesh.color();
 			for_each_shape_instance(debug_mesh.shape(), |kind, model| {
 				let mesh = match kind {
-					MeshKind::Sphere => sphere,
+					MeshKind::Cap => cap,
+					MeshKind::Sides => sides,
 					MeshKind::Box => r#box,
 					MeshKind::Cylinder => cylinder,
 					MeshKind::Ring => ring,
@@ -213,12 +215,9 @@ impl RenderFeature for DebugSceneManager {
 
 /// Visits the one to three unit meshes that form a semantic debug shape.
 fn for_each_shape_instance(shape: DebugShape, mut visit: impl FnMut(MeshKind, Matrix)) {
-	let sphere = |center: Point, radius: f32| {
-		model_matrix(
-			center,
-			Orientation::identity().into_matrix(),
-			Vec3f::new(radius, radius, radius),
-		)
+	// The outline of the half sphere around `center` on the side `reach` is on, along the rotation's z-axis.
+	let cap = |center: Point, rotation: Matrix, radius: f32, reach: f32| {
+		model_matrix(center, rotation, Vec3f::new(radius, radius, reach))
 	};
 	// The +Z unit cylinder spans `axis` from `start` once it is centered and stretched along the axis.
 	let cylinder = |start: Point, axis: Vector, direction: UnitVector, length: f32, radius: f32| {
@@ -229,7 +228,14 @@ fn for_each_shape_instance(shape: DebugShape, mut visit: impl FnMut(MeshKind, Ma
 		)
 	};
 	match shape {
-		DebugShape::Sphere { center, radius } => visit(MeshKind::Sphere, sphere(center, radius)),
+		DebugShape::Sphere { center, radius } => {
+			for reach in [radius, -radius] {
+				visit(
+					MeshKind::Cap,
+					cap(center, Orientation::identity().into_matrix(), radius, reach),
+				);
+			}
+		}
 		DebugShape::Box {
 			center,
 			half_extents,
@@ -239,12 +245,15 @@ fn for_each_shape_instance(shape: DebugShape, mut visit: impl FnMut(MeshKind, Ma
 			model_matrix(center, orientation.into_matrix(), half_extents.into_maths()),
 		),
 		DebugShape::Capsule { start, end, radius } => {
-			// A zero-length capsule is still a well-defined sphere.
-			visit(MeshKind::Sphere, sphere(start, radius));
 			let axis = end - start;
-			if let Ok((direction, length)) = axis.normalize_with_length() {
-				visit(MeshKind::Cylinder, cylinder(start, axis, direction, length, radius));
-				visit(MeshKind::Sphere, sphere(end, radius));
+			// A zero-length capsule is still a well-defined sphere, whichever way it points.
+			let (direction, length) = axis.normalize_with_length().unwrap_or((UnitVector::y_axis(), 0.0));
+			// One rotation for every part, so that the half circles of the caps meet the sides.
+			let rotation = orientation_from_direction(direction).into_matrix();
+			visit(MeshKind::Cap, cap(start, rotation, radius, -radius));
+			visit(MeshKind::Cap, cap(end, rotation, radius, radius));
+			if length > 0.0 {
+				visit(MeshKind::Sides, cylinder(start, axis, direction, length, radius));
 			}
 		}
 		DebugShape::Segment { start, end } => {
@@ -328,8 +337,8 @@ mod tests {
 		);
 	}
 
-	/// Confirms +Z unit cylinders span the caller's world-space endpoints after expansion, and a zero-length capsule
-	/// expands to one sphere.
+	/// Confirms +Z unit meshes span the caller's world-space endpoints after expansion, a capsule's caps close it where
+	/// its sides end, and a zero-length capsule has no sides.
 	#[test]
 	fn capsule_and_segment_cylinders_follow_their_endpoints() {
 		let point = Point::new(1.0, 2.0, 3.0);
@@ -340,7 +349,7 @@ mod tests {
 		});
 		assert_eq!(
 			zero_length.iter().map(|(mesh, _)| *mesh).collect::<Vec<_>>(),
-			[MeshKind::Sphere]
+			[MeshKind::Cap, MeshKind::Cap]
 		);
 
 		let capsule_start = Point::new(-2.0, 1.0, 3.0);
@@ -350,9 +359,22 @@ mod tests {
 			end: capsule_end,
 			radius: 0.75,
 		});
-		assert_eq!(capsule[1].0, MeshKind::Cylinder);
-		assert_transformed_point(capsule[1].1, [0.0, 0.0, -1.0], capsule_start);
-		assert_transformed_point(capsule[1].1, [0.0, 0.0, 1.0], capsule_end);
+		let [(MeshKind::Cap, start_cap), (MeshKind::Cap, end_cap), (MeshKind::Sides, sides)] = capsule[..] else {
+			panic!("a capsule is two caps and the sides between them");
+		};
+		assert_transformed_point(sides, [0.0, 0.0, -1.0], capsule_start);
+		assert_transformed_point(sides, [0.0, 0.0, 1.0], capsule_end);
+		// The caps bulge away from each other, by the radius.
+		let (direction, _) = (capsule_end - capsule_start).normalize_with_length().unwrap();
+		assert_transformed_point(start_cap, [0.0, 0.0, 1.0], capsule_start - direction * 0.75);
+		assert_transformed_point(end_cap, [0.0, 0.0, 1.0], capsule_end + direction * 0.75);
+		// Each side runs from the rim of one cap to the rim of the other.
+		for [x, y] in [[1.0, 0.0], [0.0, 1.0]] {
+			for (cap, z) in [(start_cap, -1.0), (end_cap, 1.0)] {
+				let rim = cap * Vec4f::new(x, y, 0.0, 1.0);
+				assert_transformed_point(sides, [x, y, z], Point::new(rim.x, rim.y, rim.z));
+			}
+		}
 
 		let segment_start = Point::new(2.0, -3.0, 7.0);
 		let segment_end = Point::new(-1.0, 6.0, 2.0);

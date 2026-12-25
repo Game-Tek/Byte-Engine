@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- See what physics simulates: with `physics.debug = true`, [colliders, contacts, and joints](docs/use/physics-debug-drawing.mdx) draw over the scene.
 - Breaking: shaders that run once for each pixel of a render pass have a stage of their own, `Screen`, so no pass draws a big triangle by hand. Write one BESL shader, name it in a [`screen` pipeline](docs/reference/assets/index.mdx#pipelines), and call `draw_screen`; see [shade every pixel of a render pass](docs/use/ghi/screen-passes.mdx). The depth test, scissor, blending, and attachment reads work as for geometry. Bake your assets again: `deferred-vertex.besl` and `ui/layer-over-vertex.besl` are gone, and `PipelineManagerClient::request_pipeline_with_fragment` is now `request_pipeline_with_shader`.
 - Breaking: the atmosphere sky is a `Screen` draw over the scene color instead of a compute pass, so the depth test skips covered pixels, and the sky no longer writes `Lit` as a storage image in `deferred`, where `Lit` isn't created as one. The picture is the same, except that a `screen_height` below 1 now ends on its exact row, where the sky used to run up to seven rows further. `SceneBackgroundTargets` loses `coarse_depth`; a scene background of your own draws over `color` in a render pass and tests `depth` for `equal`. Rebake, because the sky shaders and `sky.pipeline` changed.
 - `deferred` material evaluation no longer runs its surface and lighting shaders where the sky shows. The depth test rejected those pixels only after the shaders had run, and their writes to storage images landed.

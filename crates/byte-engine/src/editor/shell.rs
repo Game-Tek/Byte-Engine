@@ -482,7 +482,7 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (EvaluationContex
 							.flow(flow::column)
 					})
 					.await;
-				row(&mut place, handle, width).await
+				row(&mut place, handle).await
 			},
 		)
 		.await;
@@ -493,6 +493,15 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (EvaluationContex
 				.height(Sizing::fill())
 				.clip(true)
 				.scroll(Scroll::y())
+				.flow(flow::column)
+		})
+		.await;
+	// Apart from the list, so the rows shrink beside the scroll bar.
+	let mut rows = list
+		.element("rows")
+		.container(|c| {
+			c.width(Sizing::full())
+				.height(Sizing::fit())
 				.flow(flow::column_with_gap(ROW_GAP))
 				.placement(make_room)
 		})
@@ -508,12 +517,9 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (EvaluationContex
 		})
 		.await;
 	let empty = kit::label(&mut empty_line, "text", "", TextRole::Label).await;
-	list.each(
-		|shell: &Shell| &shell.shown,
-		async move |ctx, handle| row(ctx, handle, width).await,
-	)
-	.await;
-	kit::scroll_bar(&mut list).await;
+	rows.each(|shell: &Shell| &shell.shown, async |ctx, handle| row(ctx, handle).await)
+		.await;
+	kit::scroll_bar(&mut list, Some(rows)).await;
 	(list, empty)
 }
 
@@ -954,10 +960,11 @@ fn entity_tint(purpose: &str) -> [RGBA; 2] {
 	}
 }
 
-/// Scene list row button that selects `handle` on click and updates its name/type on `scene_revision`.
-async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, width: f32) {
+/// Scene list row button, as wide as its parent, that selects `handle` on click and updates its name/type on
+/// `scene_revision`.
+async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle) {
 	let mut row = kit::Button::declare(ctx, "row", kit::Look::Quiet(TEXT), kit::Face::Empty, |c| {
-		c.width(width.into())
+		c.width(Sizing::full())
 			.height(ROW_HEIGHT.into())
 			.clip(false)
 			.padding(ROW_PADDING, 0.0)
@@ -1188,7 +1195,8 @@ async fn entity_drawer(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shel
 				.flow(flow::column_with_gap(BLOCK_GAP as u32))
 		})
 		.await;
-	kit::scroll_bar(&mut blocks).await;
+	// The bar fits in the inset, beside the blocks.
+	kit::scroll_bar(&mut blocks, None).await;
 
 	let fields = Fields {
 		head,
@@ -1947,6 +1955,26 @@ mod tests {
 		settle(&mut engine);
 		let first = top(&mut engine, "camera 0").expect("The first row shows.");
 		let list = at(150.0, 60.0);
+		// How wide the row under `place` is.
+		let row_width = |engine: &Engine<super::Shell>, place: UiPoint| {
+			let row = engine.hit(place).and_then(|id| engine.geometry(id)).expect("A row is there.");
+			row.logical.width()
+		};
+		engine.pointer_moved(list);
+		settle(&mut engine);
+		let narrow = row_width(&engine, list);
+		assert!(narrow < super::CONTENT_WIDTH, "The rows leave the scroll bar room.");
+		let shown = std::mem::take(&mut engine.ctx_mut().shown);
+		engine.ctx_mut().shown.extend_from_slice(&shown[..3]);
+		settle(&mut engine);
+		assert_eq!(
+			row_width(&engine, list),
+			super::CONTENT_WIDTH,
+			"Without a bar, the rows take the list's width."
+		);
+		engine.ctx_mut().shown = shown;
+		settle(&mut engine);
+		assert_eq!(row_width(&engine, list), narrow, "They shrink again with the bar.");
 		scroll(&mut engine, list, -56.0);
 		assert_eq!(
 			top(&mut engine, "camera 2"),

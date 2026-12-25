@@ -293,6 +293,26 @@ pub(crate) mod utils {
 		}
 	}
 
+	/// Maps portable primitive topology to Metal's pipeline input topology class.
+	pub(crate) fn primitive_topology_class(
+		topology: crate::resources::pipelines::raster::PrimitiveTopology,
+	) -> mtl::MTLPrimitiveTopologyClass {
+		match topology {
+			crate::resources::pipelines::raster::PrimitiveTopology::TriangleList => mtl::MTLPrimitiveTopologyClass::Triangle,
+			crate::resources::pipelines::raster::PrimitiveTopology::LineList => mtl::MTLPrimitiveTopologyClass::Line,
+		}
+	}
+
+	/// Maps portable primitive topology to Metal's draw primitive type.
+	pub(crate) fn primitive_type(
+		topology: crate::resources::pipelines::raster::PrimitiveTopology,
+	) -> mtl::MTLPrimitiveType {
+		match topology {
+			crate::resources::pipelines::raster::PrimitiveTopology::TriangleList => mtl::MTLPrimitiveType::Triangle,
+			crate::resources::pipelines::raster::PrimitiveTopology::LineList => mtl::MTLPrimitiveType::Line,
+		}
+	}
+
 	/// Maps a portable depth comparison function to Metal's depth-stencil compare function.
 	pub(crate) fn depth_compare(compare: crate::resources::pipelines::raster::DepthCompare) -> mtl::MTLCompareFunction {
 		match compare {

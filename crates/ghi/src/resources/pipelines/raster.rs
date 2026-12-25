@@ -13,6 +13,7 @@ pub struct Builder<'a> {
 	pub(crate) face_winding: FaceWinding,
 	pub(crate) cull_mode: CullMode,
 	pub(crate) fill_mode: FillMode,
+	pub(crate) topology: PrimitiveTopology,
 	pub(crate) depth_write: bool,
 	pub(crate) depth_compare: DepthCompare,
 }
@@ -52,6 +53,7 @@ impl<'a> Builder<'a> {
 			face_winding: FaceWinding::Clockwise,
 			cull_mode: CullMode::Back,
 			fill_mode: FillMode::Solid,
+			topology: PrimitiveTopology::TriangleList,
 			depth_write: true,
 			depth_compare: DepthCompare::GreaterEqual,
 		}
@@ -81,6 +83,12 @@ impl<'a> Builder<'a> {
 	/// Selects whether triangles are filled or rasterized as their edges.
 	pub fn fill_mode(mut self, fill_mode: FillMode) -> Self {
 		self.fill_mode = fill_mode;
+		self
+	}
+
+	/// Selects how input vertices are assembled into primitives (triangles or line segments).
+	pub fn topology(mut self, topology: PrimitiveTopology) -> Self {
+		self.topology = topology;
 		self
 	}
 
@@ -140,6 +148,16 @@ pub enum FillMode {
 	Solid,
 	/// Rasterizes triangle edges without filling their interiors.
 	Wireframe,
+}
+
+/// The `PrimitiveTopology` enum selects how vertex-stage draws assemble vertices into primitives.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
+pub enum PrimitiveTopology {
+	/// Every three vertices form one independent triangle.
+	#[default]
+	TriangleList,
+	/// Every two vertices form one independent line segment.
+	LineList,
 }
 
 /// The `BlendMode` enum selects how a raster pipeline blends fragment output into a color attachment.

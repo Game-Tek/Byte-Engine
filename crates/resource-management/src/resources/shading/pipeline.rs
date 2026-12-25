@@ -56,6 +56,8 @@ pub struct RasterPipeline {
 	pub cull_mode: CullMode,
 	#[serde(default)]
 	pub fill_mode: FillMode,
+	#[serde(default)]
+	pub topology: PrimitiveTopology,
 	#[serde(default = "default_depth_write")]
 	pub depth_write: bool,
 	#[serde(default)]
@@ -192,6 +194,29 @@ pub enum FillMode {
 	Solid,
 	/// Rasterizes triangle edges without filling their interiors.
 	Wireframe,
+}
+
+/// The `PrimitiveTopology` enum selects how a persisted raster pipeline assembles vertices into primitives.
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	Default,
+	PartialEq,
+	Eq,
+	serde::Serialize,
+	serde::Deserialize,
+	rkyv::Archive,
+	rkyv::Serialize,
+	rkyv::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PrimitiveTopology {
+	/// Every three vertices form one independent triangle.
+	#[default]
+	TriangleList,
+	/// Every two vertices form one independent line segment.
+	LineList,
 }
 
 const fn default_depth_write() -> bool {

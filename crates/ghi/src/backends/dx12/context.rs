@@ -739,6 +739,7 @@ pub(crate) struct Pipeline {
 	has_mesh_shader: bool,
 	/// Whether screen draws use the pipeline.
 	pub(crate) screen: bool,
+	pub(crate) topology: crate::resources::pipelines::raster::PrimitiveTopology,
 	/// Per-slot vertex strides patched onto bound vertex buffer views (D3D12 stores strides on views, not PSOs).
 	vertex_strides: SmallVec<[u32; 4]>,
 }
@@ -759,6 +760,7 @@ pub(crate) struct CompiledPipeline {
 	has_mesh_shader: bool,
 	/// Whether screen draws use the pipeline.
 	pub(crate) screen: bool,
+	topology: crate::resources::pipelines::raster::PrimitiveTopology,
 	vertex_strides: SmallVec<[u32; 4]>,
 }
 
@@ -1835,7 +1837,9 @@ use ::utils::{
 use smallvec::SmallVec;
 use windows::Win32::Foundation::{HANDLE, RECT};
 use windows::Win32::Graphics::Direct3D::Dxc::*;
-use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_2, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
+use windows::Win32::Graphics::Direct3D::{
+	D3D_FEATURE_LEVEL_12_2, D3D_PRIMITIVE_TOPOLOGY_LINELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+};
 use windows::Win32::Graphics::Direct3D12 as d3d12;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;

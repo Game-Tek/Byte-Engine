@@ -407,6 +407,7 @@ impl PipelineManagerServer {
 					face_winding,
 					cull_mode,
 					fill_mode,
+					topology,
 					depth_write,
 					depth_compare,
 					..
@@ -459,6 +460,14 @@ impl PipelineManagerServer {
 					.fill_mode(match fill_mode {
 						FillMode::Solid => raster::FillMode::Solid,
 						FillMode::Wireframe => raster::FillMode::Wireframe,
+					})
+					.topology(match topology {
+						resource_management::resources::shading::pipeline::PrimitiveTopology::TriangleList => {
+							raster::PrimitiveTopology::TriangleList
+						}
+						resource_management::resources::shading::pipeline::PrimitiveTopology::LineList => {
+							raster::PrimitiveTopology::LineList
+						}
 					})
 					.depth_write(*depth_write)
 					.depth_compare(depth_compare_to_ghi(*depth_compare));

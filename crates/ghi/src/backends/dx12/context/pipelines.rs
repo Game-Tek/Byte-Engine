@@ -23,6 +23,7 @@ impl Device {
 			native: NativePipeline::State(pipeline_state),
 			has_mesh_shader: builder.shaders.iter().any(|shader| matches!(shader.stage, ShaderTypes::Mesh)),
 			screen: builder.is_screen(),
+			topology: builder.topology,
 			vertex_strides,
 		}
 	}
@@ -44,6 +45,7 @@ impl Device {
 			native,
 			has_mesh_shader,
 			screen,
+			topology,
 			vertex_strides,
 		} = pipeline;
 		let layout = self.store_pipeline_layout(layout);
@@ -53,6 +55,7 @@ impl Device {
 			native,
 			has_mesh_shader,
 			screen,
+			topology,
 			vertex_strides,
 		});
 		PipelineHandle::from_index((self.pipelines.len() - 1) as u64)
@@ -119,7 +122,10 @@ impl Device {
 				NumElements: input_elements.len() as u32,
 			},
 			IBStripCutValue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
-			PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+			PrimitiveTopologyType: match builder.topology {
+				pipelines::raster::PrimitiveTopology::TriangleList => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+				pipelines::raster::PrimitiveTopology::LineList => D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE,
+			},
 			NumRenderTargets: render_targets.NumRenderTargets,
 			RTVFormats: render_targets.RTFormats,
 			DSVFormat: depth_stencil_format,
@@ -469,6 +475,7 @@ impl Device {
 			native: NativePipeline::State(pipeline_state),
 			has_mesh_shader: false,
 			screen: false,
+			topology: pipelines::raster::PrimitiveTopology::TriangleList,
 			vertex_strides: SmallVec::new(),
 		}
 	}

@@ -646,7 +646,11 @@ impl Device {
 			NativePipeline::RayTracing(ray_tracing) => unsafe { command_list.SetPipelineState1(&ray_tracing.state_object) },
 		}
 		if matches!(pipeline.kind, PipelineKind::Raster) {
-			unsafe { command_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) };
+			let topology = match pipeline.topology {
+				crate::resources::pipelines::raster::PrimitiveTopology::TriangleList => D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+				crate::resources::pipelines::raster::PrimitiveTopology::LineList => D3D_PRIMITIVE_TOPOLOGY_LINELIST,
+			};
+			unsafe { command_list.IASetPrimitiveTopology(topology) };
 			// D3D12 reads vertex strides from the views, so vertex buffers bound before the pipeline take its strides now.
 			let command_buffer = &mut self.command_buffers[command_buffer_handle.index() as usize];
 			command_buffer.vertex_strides.clone_from(&pipeline.vertex_strides);

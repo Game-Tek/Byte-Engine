@@ -150,6 +150,7 @@ impl AssetHandler for ParticleSystemAssetHandler {
 				face_winding: FaceWinding::default(),
 				cull_mode: CullMode::None,
 				fill_mode: FillMode::Solid,
+				topology: Default::default(),
 				depth_write,
 				depth_compare: Default::default(),
 			}))

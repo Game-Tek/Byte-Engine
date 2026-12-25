@@ -283,8 +283,10 @@ pub(crate) fn build_raster_pipeline(
 			crate::resources::pipelines::raster::DepthCompare::Always => vk::CompareOp::ALWAYS,
 		});
 
-	let input_assembly_state =
-		vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+	let input_assembly_state = vk::PipelineInputAssemblyStateCreateInfo::default().topology(match builder.topology {
+		crate::resources::pipelines::raster::PrimitiveTopology::TriangleList => vk::PrimitiveTopology::TRIANGLE_LIST,
+		crate::resources::pipelines::raster::PrimitiveTopology::LineList => vk::PrimitiveTopology::LINE_LIST,
+	});
 
 	let viewports = [vk::Viewport::default().y(9.0).width(16.0).height(9.0).max_depth(1.0)];
 	let scissors = [vk::Rect2D::default().extent(vk::Extent2D { width: 16, height: 9 })];

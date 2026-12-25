@@ -502,6 +502,7 @@ pub(crate) struct RasterState {
 	pub(crate) face_winding: crate::resources::pipelines::raster::FaceWinding,
 	pub(crate) cull_mode: crate::resources::pipelines::raster::CullMode,
 	pub(crate) fill_mode: crate::resources::pipelines::raster::FillMode,
+	pub(crate) topology: crate::resources::pipelines::raster::PrimitiveTopology,
 	pub(crate) depth_write: bool,
 	/// Whether screen draws use the pipeline.
 	pub(crate) screen: bool,
@@ -769,7 +770,7 @@ impl crate::device::Device for Factory {
 			descriptor.setVertexFunctionDescriptor(Some(vertex_function));
 			descriptor.setFragmentFunctionDescriptor(fragment_function.as_deref());
 			descriptor.setVertexDescriptor(vertex_descriptor.as_deref());
-			descriptor.setInputPrimitiveTopology(mtl::MTLPrimitiveTopologyClass::Triangle);
+			descriptor.setInputPrimitiveTopology(utils::primitive_topology_class(builder.topology));
 			configure_metal4_render_targets(&descriptor.colorAttachments(), render_targets);
 			Retained::into_super(descriptor)
 		} else {
@@ -811,6 +812,7 @@ impl crate::device::Device for Factory {
 				face_winding: builder.face_winding,
 				cull_mode: builder.cull_mode,
 				fill_mode: builder.fill_mode,
+				topology: builder.topology,
 				depth_write: builder.depth_write,
 				screen: builder.is_screen(),
 				object_threadgroup_size,

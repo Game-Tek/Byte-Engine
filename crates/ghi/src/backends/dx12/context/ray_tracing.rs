@@ -32,6 +32,7 @@ impl Device {
 			native: NativePipeline::RayTracing(Box::new(state)),
 			has_mesh_shader: false,
 			screen: false,
+			topology: crate::resources::pipelines::raster::PrimitiveTopology::TriangleList,
 			vertex_strides: SmallVec::new(),
 		}
 	}

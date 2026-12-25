@@ -370,6 +370,14 @@ impl CommandBufferRecording<'_> {
 		(buffer.gpu_address + entry.start as u64, record_use)
 	}
 
+	/// Returns the Metal draw primitive type of the currently bound raster pipeline.
+	fn bound_primitive_type(&self) -> mtl::MTLPrimitiveType {
+		let pipeline = self.bound_pipeline.expect(
+			"No pipeline bound. The most likely cause is that a draw was recorded before bind_raster_pipeline.",
+		);
+		utils::primitive_type(self.device.pipelines[pipeline.index() as usize].raster().topology)
+	}
+
 	/// Returns the threads of one object and one mesh threadgroup of the mesh pipeline a prepared draw bound.
 	fn mesh_threadgroup_sizes(&self) -> (mtl::MTLSize, mtl::MTLSize) {
 		let pipeline = self.bound_pipeline.expect(
@@ -1201,11 +1209,12 @@ impl BoundRasterizationPipelineMode for CommandBufferRecording<'_> {
 		self.use_bound_vertex_buffers();
 		self.prepare_draw("draw", []);
 		self.apply_bound_vertex_buffers();
+		let primitive_type = self.bound_primitive_type();
 		// SAFETY: An active render encoder exists and the validated vertex range belongs to the bound pipeline.
 		unsafe {
 			self.render_encoder("draw")
 				.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-					mtl::MTLPrimitiveType::Triangle,
+					primitive_type,
 					first_vertex as _,
 					vertex_count as _,
 					instance_count as _,
@@ -1267,11 +1276,12 @@ impl BoundRasterizationPipelineMode for CommandBufferRecording<'_> {
 		self.prepare_draw("draw_indexed", []);
 		self.apply_bound_vertex_buffers();
 
+		let primitive_type = self.bound_primitive_type();
 		// SAFETY: An active render encoder exists and the index-buffer address and draw ranges were validated above.
 		unsafe {
 			self.render_encoder("draw_indexed")
 				.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferLength_instanceCount_baseVertex_baseInstance(
-					mtl::MTLPrimitiveType::Triangle,
+					primitive_type,
 					index_count as _,
 					utils::to_index_type(index_type),
 					index_buffer_address,
@@ -1337,8 +1347,9 @@ impl BoundRasterizationPipelineMode for CommandBufferRecording<'_> {
 		self.prepare_draw("draw_indirect", [record_use]);
 		self.apply_bound_vertex_buffers();
 
+		let primitive_type = self.bound_primitive_type();
 		self.render_encoder("draw_indirect")
-			.drawPrimitives_indirectBuffer(mtl::MTLPrimitiveType::Triangle, indirect_buffer_address);
+			.drawPrimitives_indirectBuffer(primitive_type, indirect_buffer_address);
 		self.record_render_attachment_writes();
 	}
 }

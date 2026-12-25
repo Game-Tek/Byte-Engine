@@ -364,6 +364,11 @@ pub struct LoadedModule {
 	pub source: String,
 }
 
+/// The deepest nested submodule path [`ModuleLoader`] loads for one shader.
+const MAX_MODULE_DEPTH: usize = 32;
+/// The most module files [`ModuleLoader`] loads for one shader.
+const MAX_LOADED_MODULES: usize = 256;
+
 impl ModuleLoader {
 	/// Starts loading the modules `source`, a shader file, needs.
 	pub fn new(source: &str) -> Result<Self, CompilationError> {
@@ -371,7 +376,7 @@ impl ModuleLoader {
 			pending: std::collections::VecDeque::new(),
 			modules: Vec::new(),
 		};
-		loader.enqueue(None, &[], pending_modules(&crate::parse(source)?));
+		loader.enqueue(None, &[], pending_modules(&crate::parse(source)?))?;
 		Ok(loader)
 	}
 
@@ -435,6 +440,13 @@ impl ModuleLoader {
 			}
 		};
 
+		if self.modules.len() >= MAX_LOADED_MODULES {
+			return Err(invalid(format!(
+				"Shader loads more than {MAX_LOADED_MODULES} modules. The most likely cause is a recursive or generated chain of module declarations. Break the cycle or reduce the number of modules. See {}.",
+				crate::online_docs_url(MODULES_DOCS_PATH)
+			)));
+		}
+
 		let (root, path) = match self.pending.pop_front().expect("A query means a module is pending") {
 			Pending::Declared { root, path } => (root, path),
 			Pending::Root { segments, prefix } => (Some(segments[..prefix].join("::")), Vec::new()),
@@ -446,7 +458,7 @@ impl ModuleLoader {
 			))
 		})?;
 		let requests = pending_modules(&parsed);
-		self.enqueue(root.as_deref(), &path, requests);
+		self.enqueue(root.as_deref(), &path, requests)?;
 
 		self.modules.push(LoadedModule {
 			root,
@@ -478,26 +490,55 @@ impl ModuleLoader {
 	}
 
 	/// Queues the requests of a file at `path` inside the module from the asset root `root`.
-	fn enqueue(&mut self, root: Option<&str>, path: &[String], requests: Vec<ModuleRequest<'_>>) {
+	fn enqueue(&mut self, root: Option<&str>, path: &[String], requests: Vec<ModuleRequest<'_>>) -> Result<(), CompilationError> {
+		let invalid = |message: String| CompilationError::Lex(LexError::invalid(message));
+		let root_depth = root.map_or(0, |root| root.split("::").count());
 		for request in requests {
 			match request {
-				ModuleRequest::Declared(declared) => self.pending.push_back(Pending::Declared {
-					root: root.map(str::to_string),
-					path: path.iter().cloned().chain(declared.into_iter().map(str::to_string)).collect(),
-				}),
+				ModuleRequest::Declared(declared) => {
+					let next_path: Vec<String> = path.iter().cloned().chain(declared.into_iter().map(str::to_string)).collect();
+					if root_depth + next_path.len() > MAX_MODULE_DEPTH {
+						return Err(invalid(format!(
+							"Module `{}` nests deeper than {MAX_MODULE_DEPTH} levels. The most likely cause is a recursive chain of `mod;` declarations. Flatten the module hierarchy or break the cycle. See {}.",
+							next_path.join("::"),
+							crate::online_docs_url(MODULES_DOCS_PATH)
+						)));
+					}
+					if self.modules.len() + self.pending.len() >= MAX_LOADED_MODULES {
+						return Err(invalid(format!(
+							"Shader requests more than {MAX_LOADED_MODULES} modules. The most likely cause is a recursive or generated chain of module declarations. Reduce the number of modules or break the cycle. See {}.",
+							crate::online_docs_url(MODULES_DOCS_PATH)
+						)));
+					}
+					self.pending.push_back(Pending::Declared {
+						root: root.map(str::to_string),
+						path: next_path,
+					});
+				}
 				ModuleRequest::Root(used) => {
+					let segments: Vec<String> = used.split("::").map(str::to_string).collect();
+					if segments.len() > MAX_MODULE_DEPTH {
+						return Err(invalid(format!(
+							"Module path `::{used}` nests deeper than {MAX_MODULE_DEPTH} levels. The most likely cause is an excessively deep or generated `use ::` path. Shorten the module path. See {}.",
+							crate::online_docs_url(MODULES_DOCS_PATH)
+						)));
+					}
 					let queued = self.pending.iter().any(
 						|pending| matches!(pending, Pending::Root { segments, .. } if names_module(used, &segments.join("::"))),
 					);
 					if !queued && !self.covers(used) {
-						self.pending.push_back(Pending::Root {
-							segments: used.split("::").map(str::to_string).collect(),
-							prefix: 1,
-						});
+						if self.modules.len() + self.pending.len() >= MAX_LOADED_MODULES {
+							return Err(invalid(format!(
+								"Shader requests more than {MAX_LOADED_MODULES} modules. The most likely cause is a recursive or generated chain of `use ::` declarations. Reduce the number of modules or break the cycle. See {}.",
+								crate::online_docs_url(MODULES_DOCS_PATH)
+							)));
+						}
+						self.pending.push_back(Pending::Root { segments, prefix: 1 });
 					}
 				}
 			}
 		}
+		Ok(())
 	}
 
 	/// Reports whether a loaded module from the asset root starts the `use` path `used`.

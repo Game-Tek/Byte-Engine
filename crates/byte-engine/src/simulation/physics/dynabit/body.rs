@@ -110,20 +110,26 @@ impl PhysicsBody {
 		1.0 / self.inv_mass
 	}
 
-	/// Local-axis inverse inertia (`inv_mass / principal_inertia`), or zeros if non-rotating.
+	/// Local-axis inverse inertia (`inv_mass / principal_inertia`), or zeros if non-rotating, static, or degenerate.
 	// Kept `inline(always)` for the solver hot loop; outlining regressed sphere-pile steps ~4% on Apple M4.
 	#[inline(always)]
 	pub(crate) fn inverse_moments(&self) -> [f32; 3] {
+		if !self.rotates || self.inv_mass == 0.0 || !self.inv_mass.is_finite() {
+			return [0.0; 3];
+		}
+		let invert = |moment: f32| {
+			if moment.is_finite() && moment > f32::EPSILON {
+				let inv = self.inv_mass / moment;
+				if inv.is_finite() { inv } else { 0.0 }
+			} else {
+				0.0
+			}
+		};
 		match self.collision_shape {
-			_ if !self.rotates => [0.0; 3],
-			Shapes::Sphere { radius } => [self.inv_mass / sphere_moment(radius); 3],
+			Shapes::Sphere { radius } => [invert(sphere_moment(radius)); 3],
 			_ => {
 				let moments = self.collision_shape.principal_inertia();
-				[
-					self.inv_mass / moments.x,
-					self.inv_mass / moments.y,
-					self.inv_mass / moments.z,
-				]
+				[invert(moments.x), invert(moments.y), invert(moments.z)]
 			}
 		}
 	}
@@ -166,9 +172,28 @@ impl PhysicsBody {
 		let angular_velocity = if self.angular_velocity.to_array() == [0.0; 3] {
 			self.angular_velocity
 		} else {
-			let moments = self.collision_shape.principal_inertia();
+			let raw_moments = self.collision_shape.principal_inertia();
+			let sanitize = |moment: f32| if moment.is_finite() && moment > f32::EPSILON { moment } else { 0.0 };
+			let moments = maths_rs::Vec3f::new(
+				sanitize(raw_moments.x),
+				sanitize(raw_moments.y),
+				sanitize(raw_moments.z),
+			);
 			let local_velocity = self.orientation.inverse().rotate_vector(self.angular_velocity).into_maths();
-			let local_acceleration = maths_rs::cross(local_velocity * moments, local_velocity) / moments;
+			let torque = maths_rs::cross(local_velocity * moments, local_velocity);
+			let safe_div = |num: f32, den: f32| {
+				if den > f32::EPSILON {
+					let value = num / den;
+					if value.is_finite() { value } else { 0.0 }
+				} else {
+					0.0
+				}
+			};
+			let local_acceleration = maths_rs::Vec3f::new(
+				safe_div(torque.x, moments.x),
+				safe_div(torque.y, moments.y),
+				safe_div(torque.z, moments.z),
+			);
 			self.angular_velocity + self.orientation.rotate_vector(Vector::from_maths(local_acceleration)) * seconds
 		};
 
@@ -261,7 +286,7 @@ impl PhysicsBody {
 
 	/// True when the body moves more than half its thinnest reach in `dt`, requiring swept CCD in [`intersect`] to prevent tunneling.
 	pub fn outruns_its_shape(&self, dt: f32) -> bool {
-		self.speed() * dt > self.collision_shape.thinnest_reach() * 0.5
+		dt.is_finite() && dt > 0.0 && self.speed() * dt > self.collision_shape.thinnest_reach() * 0.5
 	}
 
 	/// Casts `ray` (or a sphere of `radius`) against this shape up to `max_distance`; returns `(distance, outward_normal)` (0 if starting inside).
@@ -290,7 +315,9 @@ impl PhysicsBody {
 	) -> Option<(f32, UnitVector)> {
 		let place = |share: f32| (Placement::at(self, from + travel * share), Placement::of(other));
 		let closing_speed = |toward_other: UnitVector| toward_other.dot(travel);
-		let (share, nearest, ..) = advance_until_touching(place, travel.length(), closing_speed, 1.0, scratch)?;
+		let [x, y, z] = travel.to_array().map(f64::from);
+		let top_speed = (x * x + y * y + z * z).sqrt() as f32;
+		let (share, nearest, ..) = advance_until_touching(place, top_speed, closing_speed, 1.0, scratch)?;
 		// Shapes that already touch where the move starts only stop it if it presses them together.
 		(closing_speed(nearest.normal()) > 0.0).then(|| (share, -nearest.normal()))
 	}
@@ -315,12 +342,8 @@ impl PhysicsBody {
 
 	/// Broadphase AABB for the next `dt` seconds: exact [`Self::bounds`] for slow bodies, or velocity+spin swept AABB if [`Self::outruns_its_shape`].
 	pub fn swept_bounds(&self, dt: f32) -> AABB {
-		debug_assert!(
-			dt.is_finite() && dt >= 0.0,
-			"Swept bounds interval is invalid. The most likely cause is passing a negative or non-finite frame interval."
-		);
 		let current = self.bounds();
-		if !self.outruns_its_shape(dt) {
+		if !dt.is_finite() || dt <= 0.0 || !self.outruns_its_shape(dt) {
 			return current;
 		}
 		const MARGIN: f32 = 0.01;

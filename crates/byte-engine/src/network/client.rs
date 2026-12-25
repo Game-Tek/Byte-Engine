@@ -9,6 +9,7 @@ use std::{
 use betp::packets::{DisconnectPacket, Payload};
 
 use crate::network::{
+	MAX_DATAGRAMS_PER_TICK, MAX_TRANSIENT_ERRORS_PER_TICK,
 	datagram::{ClientDatagramPipeline, DatagramOutcome, EncodedDatagram, MAX_BETP_DATAGRAM_SIZE},
 	is_transient, random_salt,
 };
@@ -98,11 +99,19 @@ impl Client {
 
 		// One spare byte lets the pipeline reject an oversized datagram instead of reading a truncated one.
 		let mut buffer = [0u8; MAX_BETP_DATAGRAM_SIZE + 1];
-		loop {
+		let mut received_datagrams = 0usize;
+		let mut transient_errors = 0usize;
+		while received_datagrams < MAX_DATAGRAMS_PER_TICK && transient_errors < MAX_TRANSIENT_ERRORS_PER_TICK {
 			let length = match self.socket.recv(&mut buffer) {
-				Ok(length) => length,
+				Ok(length) => {
+					received_datagrams += 1;
+					length
+				}
 				Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-				Err(error) if is_transient(&error) => continue,
+				Err(error) if is_transient(&error) => {
+					transient_errors += 1;
+					continue;
+				}
 				Err(error) => return Err(error),
 			};
 			let outcome = self
@@ -122,8 +131,8 @@ impl Client {
 
 		let outcome = self.pipeline.advance(current_time, &mut self.outbound);
 		self.send_outbound();
-		// The server went quiet for longer than the timeout.
-		self.ended = matches!(outcome, DatagramOutcome::Disconnected { .. });
+		// The server went quiet or never answered the handshake within the timeout.
+		self.ended = matches!(outcome, DatagramOutcome::Disconnected { .. }) || self.pipeline.has_ended();
 
 		Ok(())
 	}
@@ -133,17 +142,25 @@ impl Client {
 		!self.ended && self.pipeline.is_connected()
 	}
 
+	/// Returns whether the connection or the attempt to make it has ended, by either side or by a timeout.
+	pub fn has_ended(&self) -> bool {
+		self.ended || self.pipeline.has_ended()
+	}
+
 	/// Returns the id the server knows this client by, once connected.
 	pub fn connection_id(&self) -> Option<u64> {
 		self.pipeline.connection_id().filter(|_| !self.ended)
 	}
 
-	/// Queues a payload for the server. The next [`Self::update`] sends it.
+	/// Queues a payload for the server, returning `false` if the session has ended or the outbound queue is full.
 	///
-	/// Reliable payloads arrive once and in the order they were queued. Payloads queued before [`Self::is_connected`]
-	/// turns `true` go out once it does.
-	pub fn send(&mut self, reliable: bool, data: Payload) {
-		self.pipeline.send(reliable, data);
+	/// The next [`Self::update`] sends queued payloads. Reliable payloads arrive once and in the order they were
+	/// queued. Payloads queued before [`Self::is_connected`] turns `true` go out once it does.
+	pub fn send(&mut self, reliable: bool, data: Payload) -> bool {
+		if self.ended {
+			return false;
+		}
+		self.pipeline.send(reliable, data)
 	}
 
 	/// Removes and returns every payload received since the last drain, reliable ones in the order they were sent.
@@ -162,7 +179,9 @@ impl Client {
 impl Drop for Client {
 	/// Tells the server that the session ended, so it frees the slot without waiting for a timeout.
 	fn drop(&mut self) {
-		if let Some(id) = self.connection_id() {
+		// Use the negotiated id even while still waiting for confirmation so dropping a connecting client frees its
+		// server slot immediately.
+		if let Some(id) = self.pipeline.session_connection_id().filter(|_| !self.ended) {
 			let _ = self
 				.socket
 				.send(EncodedDatagram::encode(DisconnectPacket::new(id).into()).as_bytes());

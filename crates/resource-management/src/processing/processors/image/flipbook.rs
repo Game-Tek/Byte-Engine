@@ -288,14 +288,24 @@ fn process_parallel_cpu<E: Send>(
 	expected_chain_size: usize,
 	decode_into: &(impl Fn(usize, &mut [u8], usize) -> Result<FramePixels, E> + Sync),
 ) -> Result<Vec<Vec<u8>>, FlipbookBakeError<E>> {
-	let row_bytes = src_extent.width() as usize * 4;
-	let frame_bytes = row_bytes * src_extent.height() as usize;
+	let row_bytes = (src_extent.width() as usize)
+		.checked_mul(4)
+		.ok_or(FlipbookBakeError::Process(LoadErrors::FailedToProcess))?;
+	let frame_bytes = row_bytes
+		.checked_mul(src_extent.height() as usize)
+		.ok_or(FlipbookBakeError::Process(LoadErrors::FailedToProcess))?;
 	run_parallel_frames(
 		unique_count,
-		|| vec![0u8; frame_bytes],
+		Vec::new,
 		|index, scratch| {
-			let pixels = decode_into(index, scratch, row_bytes).map_err(FlipbookBakeError::Decode)?;
-			encode_frame_cpu(scratch, row_bytes, src_extent, output_extent, pixels, expected_chain_size)
+			if scratch.len() < frame_bytes {
+				scratch
+					.try_reserve_exact(frame_bytes - scratch.len())
+					.map_err(|_| FlipbookBakeError::Process(LoadErrors::FailedToProcess))?;
+				scratch.resize(frame_bytes, 0);
+			}
+			let pixels = decode_into(index, &mut scratch[..frame_bytes], row_bytes).map_err(FlipbookBakeError::Decode)?;
+			encode_frame_cpu(&scratch[..frame_bytes], row_bytes, src_extent, output_extent, pixels, expected_chain_size)
 				.map_err(FlipbookBakeError::Process)
 		},
 	)
@@ -365,8 +375,17 @@ fn process_sequential_cpu<E>(
 	expected_chain_size: usize,
 	next_frame: &mut impl FnMut(&mut [u8], usize) -> Result<SequentialFlipbookFrame, E>,
 ) -> Result<(Vec<Vec<u8>>, Vec<usize>), FlipbookBakeError<E>> {
-	let row_bytes = src_extent.width() as usize * 4;
-	let mut scratch = vec![0u8; row_bytes * src_extent.height() as usize];
+	let row_bytes = (src_extent.width() as usize)
+		.checked_mul(4)
+		.ok_or(FlipbookBakeError::Process(LoadErrors::FailedToProcess))?;
+	let frame_bytes = row_bytes
+		.checked_mul(src_extent.height() as usize)
+		.ok_or(FlipbookBakeError::Process(LoadErrors::FailedToProcess))?;
+	let mut scratch = Vec::new();
+	scratch
+		.try_reserve_exact(frame_bytes)
+		.map_err(|_| FlipbookBakeError::Process(LoadErrors::FailedToProcess))?;
+	scratch.resize(frame_bytes, 0);
 	let mut chains = Vec::new();
 	let mut frame_order = Vec::new();
 

@@ -302,7 +302,8 @@ pub fn polygon_area_xz<Space>(polygon: &[Point<Space>]) -> f32 {
 /// area. The part counterclockwise of the line goes into `left` and the rest into `right`; both keep the polygon's
 /// winding and replace what the vectors held. Vertices within `tolerance` of the line belong to both parts. An edge
 /// that crosses from one side to the other gains a vertex on the line, interpolated in all three coordinates. A
-/// part that reaches no further than `tolerance` from the line is a sliver and is left empty.
+/// part that reaches no further than `tolerance` from the line is a sliver and is left empty. When `start` and
+/// `end` have no finite direction on XZ, the polygon is copied uncut into `left` and `right` is left empty.
 pub fn split_convex_polygon_xz<Space>(
 	polygon: &[Point<Space>],
 	start: Point<Space>,
@@ -319,7 +320,16 @@ pub fn split_convex_polygon_xz<Space>(
 	let Some(&first) = polygon.first() else {
 		return;
 	};
-	let inv_length = 1.0 / distance_xz(start, end);
+	let length = distance_xz(start, end);
+	if !length.is_finite() || length <= f32::EPSILON {
+		left.extend_from_slice(polygon);
+		return;
+	}
+	let inv_length = 1.0 / length;
+	if !inv_length.is_finite() {
+		left.extend_from_slice(polygon);
+		return;
+	}
 	let first_distance = signed_area_xz(start, end, first) * inv_length;
 	let mut current_distance = first_distance;
 
@@ -861,6 +871,25 @@ mod tests {
 		split_convex_polygon_xz(&square, point(2.0005, 0.0), point(2.0005, 1.0), 1.0e-3, &mut left, &mut right);
 		assert_eq!(left, square);
 		assert!(right.is_empty());
+	}
+
+	#[test]
+	fn splitting_with_a_degenerate_or_non_finite_cutter_edge_keeps_the_polygon_uncut() {
+		let square = [point(0.0, 0.0), point(2.0, 0.0), point(2.0, 2.0), point(0.0, 2.0)];
+		let (mut left, mut right) = (vec![point(9.0, 9.0)], vec![point(9.0, 9.0)]);
+
+		for (start, end) in [
+			(point(1.0, 1.0), point(1.0, 1.0)),
+			(Point::new(1.0, 0.0, 1.0), Point::new(1.0, 5.0, 1.0)),
+			(point(1.0, 1.0), point(1.0 + f32::EPSILON * 0.5, 1.0)),
+			(point(f32::NAN, 0.0), point(1.0, 0.0)),
+			(point(0.0, 0.0), point(f32::INFINITY, 0.0)),
+		] {
+			split_convex_polygon_xz(&square, start, end, 1.0e-3, &mut left, &mut right);
+			assert_eq!(left, square);
+			assert!(right.is_empty());
+			assert!(left.iter().all(|&vertex| is_finite(vertex)));
+		}
 	}
 
 	#[test]

@@ -72,7 +72,7 @@ impl BaseApplication {
 		let parameters = resolve_cache_parameters(parameters, &cache);
 
 		let metrics = Arc::new(Metrics::new());
-		let trace = parameters.iter().any(|parameter| parameter.is("trace"));
+		let trace = trace_enabled(&parameters);
 		install_subscriber(
 			Arc::clone(&metrics),
 			trace,
@@ -167,6 +167,13 @@ impl Parameters for BaseApplication {
 	fn get_parameter(&self, name: &str) -> Option<&Parameter> {
 		self.parameters.get_parameter(name)
 	}
+}
+
+/// Returns whether the `trace` parameter enables tracing (`--trace` or `--trace=true`, not `--trace=false`).
+fn trace_enabled(parameters: &[Parameter]) -> bool {
+	parameters
+		.get_parameter("trace")
+		.is_some_and(|parameter| parameter.value().is_empty() || parameter.as_bool_simple())
 }
 
 /// Sizes the application's message storage from the `messages.capacity` parameter.
@@ -289,3 +296,20 @@ use resource_management::parameters::read_configuration_file;
 
 use super::Parameter;
 use crate::configuration::{cache_directory, resolve_application_path, resolve_cache_parameters};
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn trace_parameter_respects_explicit_false_and_bare_flag() {
+		assert!(!trace_enabled(&[]));
+		assert!(trace_enabled(&[Parameter::new("trace", "")]));
+		assert!(trace_enabled(&[Parameter::new("trace", "true")]));
+		assert!(trace_enabled(&[Parameter::new("trace", "1")]));
+		assert!(!trace_enabled(&[Parameter::new("trace", "false")]));
+		assert!(!trace_enabled(&[Parameter::new("trace", "FALSE")]));
+		assert!(!trace_enabled(&[Parameter::new("trace", "0")]));
+		assert!(!trace_enabled(&[Parameter::new("trace", "invalid")]));
+	}
+}

@@ -63,15 +63,15 @@ impl Lexer<'_, '_> {
 	/// so a `when` value takes that type instead of guessing one from literals.
 	pub(super) fn lex_value(&mut self, value: &parser::Node, expected: Option<NodeId>) -> Result<NodeId, LexError> {
 		match &value.node {
-			parser::Nodes::When { .. } => {
-				self.lex_branch_value(value, expected.as_ref(), false)
-			}
+			parser::Nodes::When { .. } => self.lex_branch_value(value, expected.as_ref(), false),
 			// The group keeps its node, so backends still parenthesize the value.
 			parser::Nodes::Expression(parser::Expressions::Expression(elements)) if elements.len() == 1 => {
-				let element = self.lex_value(&elements[0], expected)?;
-				Ok(self
-					.program
-					.add(Node::expression(Expressions::Expression { elements: vec![element] })))
+				self.nested(|lexer| {
+					let element = lexer.lex_value(&elements[0], expected)?;
+					Ok(lexer
+						.program
+						.add(Node::expression(Expressions::Expression { elements: vec![element] })))
+				})
 			}
 			_ => self.lex(value),
 		}
@@ -86,50 +86,52 @@ impl Lexer<'_, '_> {
 		expected: Option<&NodeId>,
 		needs_local: bool,
 	) -> Result<NodeId, LexError> {
-		let parser::Nodes::When { scrutinee, arms } = &branch.node else {
-			unreachable!("Only `when` nodes are lowered as branch values");
-		};
-		let (scrutinee, r#type, domain, arms) = self.lex_when_parts(scrutinee, arms, |lexer, statements| {
-			lexer.lex_branch_block(statements, expected)
-		})?;
-		let (arms, default) = when::normalize_arms(domain, arms)?;
+		self.nested(|lexer| {
+			let parser::Nodes::When { scrutinee, arms } = &branch.node else {
+				unreachable!("Only `when` nodes are lowered as branch values");
+			};
+			let (scrutinee, r#type, domain, arms) = lexer.lex_when_parts(scrutinee, arms, |lexer, statements| {
+				lexer.lex_branch_block(statements, expected)
+			})?;
+			let (arms, default) = when::normalize_arms(domain, arms)?;
 
-		// A `bool` picks one of two arms, which a `?:` or an `if`/`else` writes more directly than a `switch`.
-		let (arms, default) = match when::bool_branches(domain, arms, default) {
-			Ok((then, otherwise)) => {
-				if !needs_local && let (Some(if_true), Some(if_false)) = (then.plain_value(), otherwise.plain_value()) {
-					return Ok(self.program.add(Node::expression(Expressions::Ternary {
-						condition: scrutinee,
-						if_true,
-						if_false,
-					})));
+			// A `bool` picks one of two arms, which a `?:` or an `if`/`else` writes more directly than a `switch`.
+			let (arms, default) = match when::bool_branches(domain, arms, default) {
+				Ok((then, otherwise)) => {
+					if !needs_local && let (Some(if_true), Some(if_false)) = (then.plain_value(), otherwise.plain_value()) {
+						return Ok(lexer.program.add(Node::expression(Expressions::Ternary {
+							condition: scrutinee,
+							if_true,
+							if_false,
+						})));
+					}
+
+					let temporary = lexer.temporary(value_type(lexer.program, [&then, &otherwise], expected)?);
+					let then = then.assign_into(lexer.program, &temporary);
+					let otherwise = otherwise.assign_into(lexer.program, &temporary);
+					let statement = lexer
+						.program
+						.add(Node::conditional(scrutinee, then, Some(ElseBranch::Block(otherwise))));
+					return lexer.hoist(temporary, statement);
 				}
+				Err(integer) => integer,
+			};
 
-				let temporary = self.temporary(value_type(self.program, [&then, &otherwise], expected)?);
-				let then = then.assign_into(self.program, &temporary);
-				let otherwise = otherwise.assign_into(self.program, &temporary);
-				let statement = self
-					.program
-					.add(Node::conditional(scrutinee, then, Some(ElseBranch::Block(otherwise))));
-				return self.hoist(temporary, statement);
-			}
-			Err(integer) => integer,
-		};
-
-		let temporary = self.temporary(value_type(
-			self.program,
-			arms.iter().map(|(_, block)| block).chain([&default]),
-			expected,
-		)?);
-		let arms = arms
-			.into_iter()
-			.map(|(values, block)| (values, block.assign_into(self.program, &temporary)))
-			.collect();
-		let default = default.assign_into(self.program, &temporary);
-		let statement = self
-			.program
-			.add(Node::when(scrutinee, r#type, when::when_arms(arms), default));
-		self.hoist(temporary, statement)
+			let temporary = lexer.temporary(value_type(
+				lexer.program,
+				arms.iter().map(|(_, block)| block).chain([&default]),
+				expected,
+			)?);
+			let arms = arms
+				.into_iter()
+				.map(|(values, block)| (values, block.assign_into(lexer.program, &temporary)))
+				.collect();
+			let default = default.assign_into(lexer.program, &temporary);
+			let statement = lexer
+				.program
+				.add(Node::when(scrutinee, r#type, when::when_arms(arms), default));
+			lexer.hoist(temporary, statement)
+		})
 	}
 
 	/// Lexes one arm of a `when` value. Its locals stay private to it, as in [`Lexer::lex_block`].

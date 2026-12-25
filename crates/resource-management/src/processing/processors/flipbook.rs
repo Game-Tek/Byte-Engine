@@ -25,7 +25,8 @@ pub fn fit_extent(extent: Extent, max_extent: u32) -> Extent {
 			((u64::from(side) * u64::from(max_extent) + u64::from(largest) / 2) / u64::from(largest)).max(1) as u32
 		}
 	};
-	Extent::rectangle(scale(width).next_multiple_of(4), scale(height).next_multiple_of(4))
+	let round_up = |side: u32| side.checked_next_multiple_of(4).unwrap_or(u32::MAX & !3);
+	Extent::rectangle(round_up(scale(width)), round_up(scale(height)))
 }
 
 /// Returns the source frame index that output frame `output` shows, or `None` when it falls at or past `end`.
@@ -33,9 +34,15 @@ pub fn fit_extent(extent: Extent, max_extent: u32) -> Extent {
 /// Output frame `i` shows the source frame at time `i / target_fps` after `start`: the nearest source frame at or
 /// before that time, counted at `source_fps`.
 pub fn source_frame(output: u32, start: u32, end: Option<u32>, source_fps: f64, target_fps: u32) -> Option<u32> {
+	if !source_fps.is_finite() || source_fps <= 0.0 || target_fps == 0 {
+		return None;
+	}
 	// A tiny bias keeps exact boundaries, such as 30 fps resampled to 15 fps, from flooring one frame early.
-	let offset = (f64::from(output) * source_fps / f64::from(target_fps) + 1e-9).floor() as u64;
-	let frame = u64::from(start) + offset;
+	let raw = (f64::from(output) * source_fps / f64::from(target_fps) + 1e-9).floor();
+	if !raw.is_finite() || raw < 0.0 || raw > f64::from(u32::MAX) {
+		return None;
+	}
+	let frame = u64::from(start).checked_add(raw as u64)?;
 	let frame = u32::try_from(frame).ok()?;
 	(end.is_none_or(|end| frame < end)).then_some(frame)
 }
@@ -330,5 +337,27 @@ mod tests {
 		let prepared = prepare_frame(&[255, 255, 255, 255, 0, 0, 0, 0], Extent::rectangle(2, 1), Extent::rectangle(1, 1), Global).data;
 		assert_eq!(prepared[3], 128);
 		assert_eq!(prepared[0], (color::linear_to_srgb(0.5) * 255.0).round() as u8);
+	}
+
+	#[test]
+	fn fit_extent_and_source_frame_guard_extreme_and_invalid_inputs() {
+		let max_fit = fit_extent(Extent::rectangle(u32::MAX, 4), u32::MAX);
+		assert_eq!(max_fit.width() % 4, 0);
+		assert_eq!(max_fit.height(), 4);
+
+		for (source_fps, target_fps) in [
+			(30.0, 0),
+			(0.0, 30),
+			(-24.0, 30),
+			(f64::NAN, 30),
+			(f64::INFINITY, 30),
+			(f64::NEG_INFINITY, 30),
+		] {
+			assert_eq!(
+				source_frame(1, 0, None, source_fps, target_fps),
+				None,
+				"source_fps={source_fps}, target_fps={target_fps}"
+			);
+		}
 	}
 }

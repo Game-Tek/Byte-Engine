@@ -185,8 +185,21 @@ impl ClipNode {
 			.map_or(Some(0.0), Value::as_f64)
 			.ok_or_else(|| "The most likely cause is that `offset` isn't a number of seconds.".to_string())?;
 		let mut chain = Vec::new();
+		let mut visited = vec![false; skeleton.nodes.len()];
 		let mut current = Some(followed);
 		while let Some(node) = current {
+			if node >= skeleton.nodes.len() {
+				return Err(format!(
+					"The most likely cause is that clip '{id}''s skeleton has a node parent index ({node}) outside its {} nodes. Re-export the skeleton.",
+					skeleton.nodes.len()
+				));
+			}
+			if visited[node] {
+				return Err(format!(
+					"The most likely cause is that clip '{id}''s skeleton contains a parent cycle involving node {node}. Fix the skeleton hierarchy and re-export it."
+				));
+			}
+			visited[node] = true;
 			let track = animation.tracks.iter().position(|track| track.node as usize == node);
 			chain.push((node, track));
 			current = skeleton.nodes[node].parent.map(|parent| parent as usize);
@@ -206,17 +219,18 @@ impl ClipNode {
 		let time = (seconds + self.offset) as f32;
 		let skeleton = evaluation.skeleton(animation.skeleton.as_str())?;
 		// Composes the chain root first, as the global pose does, so the node's transform matches it.
-		let global = self
-			.chain
-			.iter()
-			.map(|&(node, track)| {
-				let rest = skeleton.nodes[node].rest_local;
-				let track = track.and_then(|index| animation.tracks.get(index));
-				let local = crate::animation::skeletal::sample_node(rest, track, time);
-				math::AffineMatrix::from_scale_rotation_translation(local.scale, local.rotation, local.translation)
-			})
-			.reduce(|parent, local| parent * local)
-			.expect("the chain holds the node");
+		let mut global: Option<math::AffineMatrix> = None;
+		for &(node, track) in &self.chain {
+			let rest = skeleton.nodes.get(node)?.rest_local;
+			let track = track.and_then(|index| animation.tracks.get(index));
+			let local = crate::animation::skeletal::sample_node(rest, track, time);
+			let matrix = math::AffineMatrix::from_scale_rotation_translation(local.scale, local.rotation, local.translation);
+			global = Some(match global {
+				Some(parent) => parent * matrix,
+				None => matrix,
+			});
+		}
+		let global = global?;
 		let (scale, rotation, translation) = global.to_scale_rotation_translation::<math::WorldSpace>()?;
 		Some(Transform::new(Point::origin() + translation, scale, rotation))
 	}

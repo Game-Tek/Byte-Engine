@@ -2,7 +2,7 @@
 //! loop. The Packing table of the asset reference's Lightmap UVs section defines each rule.
 
 use super::maps::ChartMap;
-use super::{LightmapUvSettings, place_lightmap_charts};
+use super::{LightmapUvSettings, MAX_LIGHTMAP_RESOLUTION, place_lightmap_charts};
 
 /// The density charts pack at again, relative to the last, when one of them finds no position.
 const DENSITY_STEP: f64 = 0.9;
@@ -48,13 +48,25 @@ struct Bitmap {
 }
 
 impl Bitmap {
-	/// Clears the bitmap to `width` × `height` texels, keeping its memory.
-	fn reset(&mut self, width: usize, height: usize) {
+	/// Clears the bitmap to `width` × `height` texels, keeping its memory. Returns `false` if the size overflows or
+	/// cannot be allocated.
+	fn reset(&mut self, width: usize, height: usize) -> bool {
+		let words = width.div_ceil(64);
+		let Some(total_words) = words.checked_mul(height) else {
+			return false;
+		};
+		self.bits.clear();
+		if self.bits.try_reserve(total_words).is_err() {
+			self.width = 0;
+			self.height = 0;
+			self.words = 0;
+			return false;
+		}
 		self.width = width;
 		self.height = height;
-		self.words = width.div_ceil(64);
-		self.bits.clear();
-		self.bits.resize(self.words * height, 0);
+		self.words = words;
+		self.bits.resize(total_words, 0);
+		true
 	}
 
 	fn set(&mut self, x: usize, y: usize) {
@@ -84,14 +96,24 @@ pub(super) fn pack(
 	corner_locals: &[u32],
 	resolution: u32,
 ) -> Packing {
-	let resolution = resolution as usize;
 	let extents: Vec<[f64; 2]> = maps.iter().map(extent).collect();
+	if resolution == 0 || resolution > MAX_LIGHTMAP_RESOLUTION {
+		return Packing {
+			placements: place_in_rows(&extents, resolution.clamp(1, MAX_LIGHTMAP_RESOLUTION)),
+			cramped: true,
+		};
+	}
+	let resolution = resolution as usize;
 	// The largest rectangle first; a stable sort keeps the lowest index first among equals.
 	let mut order: Vec<usize> = (0..maps.len()).collect();
 	order.sort_by(|&a, &b| (extents[b][0] * extents[b][1]).total_cmp(&(extents[a][0] * extents[a][1])));
 
 	let area: f64 = maps.iter().map(|map| map.area).sum();
-	let mut density = if area > 0.0 { resolution as f64 / area.sqrt() } else { 1.0 };
+	let mut density = if area.is_finite() && area > 0.0 {
+		resolution as f64 / area.sqrt()
+	} else {
+		1.0
+	};
 	let mut packer = Packer::default();
 	let mut placements = vec![
 		Placement {
@@ -102,7 +124,9 @@ pub(super) fn pack(
 		maps.len()
 	];
 	for _ in 0..DENSITY_ROUNDS {
-		packer.clear(resolution);
+		if !packer.clear(resolution) {
+			break;
+		}
 		let fits = order.iter().all(|&chart| {
 			match packer.place(&maps[chart], extents[chart], &charts[chart].0, corner_locals, density, resolution) {
 				Some(placement) => {
@@ -133,8 +157,8 @@ fn extent(map: &ChartMap) -> [f64; 2] {
 
 impl Packer {
 	/// Empties the square for another packing round of `resolution` texels per side.
-	fn clear(&mut self, resolution: usize) {
-		self.occupied.reset(resolution, resolution);
+	fn clear(&mut self, resolution: usize) -> bool {
+		self.occupied.reset(resolution, resolution)
 	}
 
 	/// Places one chart at `density`, as is or turned, and marks its footprint taken, or returns `None` when it finds no
@@ -196,14 +220,30 @@ impl Packer {
 		let mut maximum = [0.0f64; 2];
 		for &point in &map.points {
 			let point = transform.uv(point);
+			if !point[0].is_finite() || !point[1].is_finite() {
+				return false;
+			}
 			maximum = [0, 1].map(|axis| maximum[axis].max(f64::from(point[axis])));
 		}
 		// The covered texels span 1 through the floor of the maximum, and the footprint one more on each side.
-		let [width, height] = maximum.map(|value| value.floor() as usize + 2);
-		if width > resolution || height > resolution {
+		let mut dimensions = [0usize; 2];
+		for axis in 0..2 {
+			let value = maximum[axis];
+			if !value.is_finite() || value < 0.0 || value > resolution as f64 {
+				return false;
+			}
+			let Some(extent) = (value.floor() as usize).checked_add(2) else {
+				return false;
+			};
+			if extent > resolution {
+				return false;
+			}
+			dimensions[axis] = extent;
+		}
+		let [width, height] = dimensions;
+		if !self.covered.reset(width, height) {
 			return false;
 		}
-		self.covered.reset(width, height);
 		for &face in faces {
 			let corners = [0, 1, 2].map(|corner| {
 				let point = map.points[corner_locals[face as usize * 3 + corner] as usize];
@@ -211,8 +251,7 @@ impl Packer {
 			});
 			cover_triangle(&mut self.covered, corners);
 		}
-		dilate(&self.covered, &mut self.footprints[orientation]);
-		true
+		dilate(&self.covered, &mut self.footprints[orientation])
 	}
 }
 
@@ -250,8 +289,10 @@ fn cover_triangle(bitmap: &mut Bitmap, corners: [[f64; 2]; 3]) {
 }
 
 /// Writes to `footprint` the texels of `covered` and every texel that touches one of them, diagonals included.
-fn dilate(covered: &Bitmap, footprint: &mut Bitmap) {
-	footprint.reset(covered.width, covered.height);
+fn dilate(covered: &Bitmap, footprint: &mut Bitmap) -> bool {
+	if !footprint.reset(covered.width, covered.height) {
+		return false;
+	}
 	let words = covered.words;
 	for y in 0..covered.height {
 		let row = covered.row(y);
@@ -273,6 +314,7 @@ fn dilate(covered: &Bitmap, footprint: &mut Bitmap) {
 			footprint.bits[y * words + words - 1] &= mask;
 		}
 	}
+	true
 }
 
 /// Returns the first position, by row then column, at which `footprint` lies inside `occupied` and shares no texel with

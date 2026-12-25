@@ -149,6 +149,13 @@ fn resolve_intrinsic_parameter_type(program: &Program, intrinsic: &NodeId, index
 	resolve_value_type(program, &parameter_type)
 }
 
+/// The deepest expression recursion the VM compiler accepts while lowering one function.
+pub(super) const MAX_COMPILE_DEPTH: usize = 128;
+/// The deepest chain of `const` references the VM compiler inlines before rejecting.
+pub(super) const MAX_CONST_DEPTH: usize = 64;
+/// The most expression-compilation steps one function may perform, stopping exponential `const` DAGs.
+pub(super) const MAX_COMPILE_STEPS: usize = 100_000;
+
 /// The `Compiler` struct lowers one BESL function into bounded register-machine instructions.
 struct Compiler<'a> {
 	/// The linked program whose nodes the compiler reads.
@@ -169,6 +176,12 @@ struct Compiler<'a> {
 	workgroup_slots: &'a mut FxHashMap<String, u32>,
 	/// The jump placeholders of each open loop, innermost last.
 	loops: Vec<LoopPatches>,
+	/// Active expression recursion depth while compiling or inferring types.
+	expression_depth: usize,
+	/// Active `const` inlining depth.
+	const_depth: usize,
+	/// Remaining expression-lowering steps for this function.
+	remaining_compile_steps: usize,
 }
 
 /// The `LoopPatches` struct collects the jumps that `continue` and `break` emit inside one open loop. The loop points
@@ -280,9 +293,17 @@ impl<'a> Compiler<'a> {
 	}
 
 	/// Appends `arguments` to the function's flat call-argument table and emits [`Instruction::Call`].
-	fn emit_call(&mut self, dst: Option<usize>, function: usize, arguments: &[usize]) {
-		let args_start = self.call_args.len() as u32;
-		let args_len = u8::try_from(arguments.len()).expect("BESL function calls have at most 255 arguments");
+	fn emit_call(&mut self, dst: Option<usize>, function: usize, arguments: &[usize]) -> Result<(), VmError> {
+		let args_start = u32::try_from(self.call_args.len()).map_err(|_| VmError::UnsupportedExpression {
+			message: "Function call argument table exceeded the VM limit. The most likely cause is too many function calls in one function. Split the function into smaller helpers.".to_string(),
+		})?;
+		let args_len = u8::try_from(arguments.len()).map_err(|_| VmError::UnsupportedExpression {
+			message: format!(
+				"Function call passes {} arguments, exceeding the VM limit of {}. The most likely cause is a function with too many parameters. Group related parameters into a struct.",
+				arguments.len(),
+				u8::MAX
+			),
+		})?;
 		self.call_args.extend(arguments.iter().map(|&reg| reg as u32));
 		self.emit(Instruction::Call {
 			dst: dst.map_or(NO_REGISTER, |reg| reg as u32),
@@ -290,6 +311,7 @@ impl<'a> Compiler<'a> {
 			args_start,
 			args_len,
 		});
+		Ok(())
 	}
 
 	/// Returns the dense slot index for a workgroup variable `name`, assigning one on first use.
@@ -338,6 +360,9 @@ impl<'a> Compiler<'a> {
 			workgroup_names,
 			workgroup_slots,
 			loops: Vec::new(),
+			expression_depth: 0,
+			const_depth: 0,
+			remaining_compile_steps: MAX_COMPILE_STEPS,
 		};
 
 		// Parameters occupy registers `0..params.len()` so calls copy arguments directly into the callee's prefix.

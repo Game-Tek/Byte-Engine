@@ -195,7 +195,13 @@ impl<Space> NavigationMesh<Space> {
 		}
 
 		let polygon_count = polygon_indices.len();
-		let index_count = polygon_indices.iter().map(Vec::len).sum();
+		let index_count = polygon_indices
+			.iter()
+			.try_fold(0usize, |total, indices| {
+				let next = total.checked_add(indices.len())?;
+				u32::try_from(next).ok().map(|_| next)
+			})
+			.ok_or(NavigationMeshBuildError::TooManyPolygonVertices)?;
 		let mut polygon_vertices = Vec::with_capacity(index_count);
 		let mut polygons = Vec::with_capacity(polygon_count);
 
@@ -204,6 +210,8 @@ impl<Space> NavigationMesh<Space> {
 			if indices.len() < 3 {
 				return Err(NavigationMeshBuildError::PolygonTooSmall { polygon });
 			}
+			let vertex_count = u16::try_from(indices.len())
+				.map_err(|_| NavigationMeshBuildError::PolygonTooLarge { polygon })?;
 
 			for (offset, &vertex) in indices.iter().enumerate() {
 				if vertex as usize >= vertices.len() {
@@ -217,7 +225,7 @@ impl<Space> NavigationMesh<Space> {
 			}
 
 			let area = polygon_area_xz(&vertices, &indices);
-			if area == 0.0 {
+			if !area.is_finite() || area == 0.0 {
 				return Err(NavigationMeshBuildError::DegeneratePolygon { polygon });
 			}
 			if !is_convex_xz(&vertices, &indices, area) {
@@ -229,8 +237,8 @@ impl<Space> NavigationMesh<Space> {
 			} else {
 				Winding::Clockwise
 			};
-			let first_vertex = u32::try_from(polygon_vertices.len()).expect("navigation mesh vertex index exceeds u32");
-			let vertex_count = u16::try_from(indices.len()).expect("navigation polygon vertex count exceeds u16");
+			let first_vertex = u32::try_from(polygon_vertices.len())
+				.map_err(|_| NavigationMeshBuildError::TooManyPolygonVertices)?;
 			let centroid = polygon_centroid(&vertices, &indices);
 			let [minimum_x, maximum_x, minimum_z, maximum_z] = polygon_bounds_xz(&vertices, &indices);
 			polygon_vertices.extend_from_slice(&indices);
@@ -743,7 +751,57 @@ fn oriented_portal_handles<Space>(
 	}
 }
 
-fn polygon_area_xz<Space>(vertices: &[Point<Space>], indices: &[NavigationVertexHandle]) -> f32 {
+/// Computes twice the signed XZ area of `(first, second, third)` in `f64` so large finite `f32` coordinates never overflow.
+fn signed_area_xz_f64<Space>(first: Point<Space>, second: Point<Space>, third: Point<Space>) -> f64 {
+	let ax = f64::from(second.x()) - f64::from(first.x());
+	let az = f64::from(second.z()) - f64::from(first.z());
+	let bx = f64::from(third.x()) - f64::from(first.x());
+	let bz = f64::from(third.z()) - f64::from(first.z());
+	ax * bz - az * bx
+}
+
+/// Computes XZ Euclidean distance between two points in `f64`.
+fn distance_xz_f64<Space>(first: Point<Space>, second: Point<Space>) -> f64 {
+	let dx = f64::from(second.x()) - f64::from(first.x());
+	let dz = f64::from(second.z()) - f64::from(first.z());
+	dx.hypot(dz)
+}
+
+/// Tests whether two closed XZ segments intersect using `f64` cross products.
+fn segments_intersect_xz_f64<Space>(
+	first: Point<Space>,
+	second: Point<Space>,
+	third: Point<Space>,
+	fourth: Point<Space>,
+) -> bool {
+	let first_side = signed_area_xz_f64(first, second, third);
+	let second_side = signed_area_xz_f64(first, second, fourth);
+	let third_side = signed_area_xz_f64(third, fourth, first);
+	let fourth_side = signed_area_xz_f64(third, fourth, second);
+
+	let on_segment = |point: Point<Space>, start: Point<Space>, end: Point<Space>| {
+		let x = point.x();
+		let z = point.z();
+		x >= start.x().min(end.x())
+			&& x <= start.x().max(end.x())
+			&& z >= start.z().min(end.z())
+			&& z <= start.z().max(end.z())
+	};
+
+	if first_side == 0.0 && on_segment(third, first, second)
+		|| second_side == 0.0 && on_segment(fourth, first, second)
+		|| third_side == 0.0 && on_segment(first, third, fourth)
+		|| fourth_side == 0.0 && on_segment(second, third, fourth)
+	{
+		return true;
+	}
+
+	((first_side > 0.0 && second_side < 0.0) || (first_side < 0.0 && second_side > 0.0))
+		&& ((third_side > 0.0 && fourth_side < 0.0) || (third_side < 0.0 && fourth_side > 0.0))
+}
+
+fn polygon_area_xz<Space>(vertices: &[Point<Space>], indices: &[NavigationVertexHandle]) -> f64 {
+	let origin = vertices[indices[0] as usize];
 	indices
 		.iter()
 		.copied()
@@ -751,13 +809,17 @@ fn polygon_area_xz<Space>(vertices: &[Point<Space>], indices: &[NavigationVertex
 		.map(|(from, to)| {
 			let from = vertices[from as usize];
 			let to = vertices[to as usize];
-			from.x() * to.z() - to.x() * from.z()
+			let fx = f64::from(from.x()) - f64::from(origin.x());
+			let fz = f64::from(from.z()) - f64::from(origin.z());
+			let tx = f64::from(to.x()) - f64::from(origin.x());
+			let tz = f64::from(to.z()) - f64::from(origin.z());
+			fx * tz - tx * fz
 		})
-		.sum::<f32>()
+		.sum::<f64>()
 		* 0.5
 }
 
-fn is_convex_xz<Space>(vertices: &[Point<Space>], indices: &[NavigationVertexHandle], polygon_area: f32) -> bool {
+fn is_convex_xz<Space>(vertices: &[Point<Space>], indices: &[NavigationVertexHandle], polygon_area: f64) -> bool {
 	let corners_are_convex = indices
 		.iter()
 		.copied()
@@ -765,10 +827,14 @@ fn is_convex_xz<Space>(vertices: &[Point<Space>], indices: &[NavigationVertexHan
 		.zip(indices.iter().copied().cycle().skip(2))
 		.all(|((first, second), third)| {
 			let [first, second, third] = [first, second, third].map(|vertex| vertices[vertex as usize]);
-			let corner = signed_area_xz(first, second, third);
+			let corner = signed_area_xz_f64(first, second, third);
+			let base = distance_xz_f64(first, third);
+			if !corner.is_finite() || !base.is_finite() {
+				return false;
+			}
 			// A vertex inserted on a neighbor's edge sits on its own edge's line only within rounding, so corners that
 			// close to straight count as straight. Twice the triangle's area over its base is the vertex's distance.
-			corner.abs() <= NAVIGATION_TOLERANCE * distance_xz(first, third)
+			corner.abs() <= f64::from(NAVIGATION_TOLERANCE) * base
 				|| corner.is_sign_positive() == polygon_area.is_sign_positive()
 		});
 	if !corners_are_convex {
@@ -787,7 +853,7 @@ fn is_convex_xz<Space>(vertices: &[Point<Space>], indices: &[NavigationVertexHan
 				continue;
 			}
 
-			if segments_intersect_xz(
+			if segments_intersect_xz_f64(
 				vertices[indices[first_edge] as usize],
 				vertices[indices[first_next] as usize],
 				vertices[indices[second_edge] as usize],
@@ -802,12 +868,12 @@ fn is_convex_xz<Space>(vertices: &[Point<Space>], indices: &[NavigationVertexHan
 }
 
 fn polygon_centroid<Space>(vertices: &[Point<Space>], indices: &[NavigationVertexHandle]) -> Point<Space> {
-	let [x, y, z] = indices.iter().fold([0.0; 3], |[x, y, z], &vertex| {
+	let [x, y, z] = indices.iter().fold([0.0f64; 3], |[x, y, z], &vertex| {
 		let point = vertices[vertex as usize];
-		[x + point.x(), y + point.y(), z + point.z()]
+		[x + f64::from(point.x()), y + f64::from(point.y()), z + f64::from(point.z())]
 	});
-	let count = indices.len() as f32;
-	Point::new(x / count, y / count, z / count)
+	let count = indices.len() as f64;
+	Point::new((x / count) as f32, (y / count) as f32, (z / count) as f32)
 }
 
 fn polygon_bounds_xz<Space>(vertices: &[Point<Space>], indices: &[NavigationVertexHandle]) -> [f32; 4] {
@@ -844,6 +910,10 @@ pub enum NavigationMeshBuildError {
 	TooManyVertices,
 	/// The polygon count exceeds the handle range.
 	TooManyPolygons,
+	/// A polygon has more vertices than a 16-bit vertex count can store.
+	PolygonTooLarge { polygon: NodeHandle },
+	/// The combined vertex count across all polygons exceeds the 32-bit index range.
+	TooManyPolygonVertices,
 	/// A vertex contains NaN or infinity.
 	NonFiniteVertex { vertex: NavigationVertexHandle },
 	/// A polygon contains fewer than three vertices.
@@ -882,6 +952,14 @@ impl fmt::Display for NavigationMeshBuildError {
 			),
 			Self::TooManyPolygons => formatter.write_str(
 				"Invalid navigation mesh. The most likely cause is geometry with more polygons than 32-bit handles can address.",
+			),
+			Self::PolygonTooLarge { polygon } => write!(
+				formatter,
+				"Invalid navigation polygon {polygon}. The most likely cause is a polygon with more than {} vertices. Split the polygon into smaller convex polygons.",
+				u16::MAX
+			),
+			Self::TooManyPolygonVertices => formatter.write_str(
+				"Invalid navigation mesh. The most likely cause is total polygon corners exceeding the 32-bit index range. Simplify or partition the navigation mesh into smaller regions.",
 			),
 			Self::NonFiniteVertex { vertex } => write!(
 				formatter,
@@ -1170,6 +1248,55 @@ mod tests {
 			Some(NavigationMeshBuildError::InconsistentSharedEdge { first: 0, second: 1 })
 		);
 	}
+
+	#[test]
+	fn rejects_oversized_polygons_and_large_scale_concave_or_degenerate_polygons() {
+		// Polygon with more than u16::MAX vertices returns an error instead of panicking.
+		let oversized_count = usize::from(u16::MAX) + 1;
+		let vertices: Vec<Point> = (0..oversized_count).map(|i| point(i as f32, 0.0)).collect();
+		let indices: Vec<NavigationVertexHandle> = (0..oversized_count as u32).collect();
+		assert_eq!(
+			NavigationMesh::new(vertices, vec![indices]).err(),
+			Some(NavigationMeshBuildError::PolygonTooLarge { polygon: 0 })
+		);
+
+		// At 1e20 scale, f32 cross products overflow to Inf/NaN, but f64 validation still rejects concave and degenerate polygons.
+		let scale = 1.0e20;
+		let large_concave = NavigationMesh::new(
+			vec![
+				point(0.0, 0.0),
+				point(2.0 * scale, 0.0),
+				point(scale, scale),
+				point(2.0 * scale, 2.0 * scale),
+				point(0.0, 2.0 * scale),
+			],
+			vec![vec![0, 1, 2, 3, 4]],
+		);
+		assert_eq!(
+			large_concave.err(),
+			Some(NavigationMeshBuildError::NonConvexPolygon { polygon: 0 })
+		);
+
+		let large_collinear = NavigationMesh::new(
+			vec![point(0.0, 0.0), point(scale, scale), point(2.0 * scale, 2.0 * scale)],
+			vec![vec![0, 1, 2]],
+		);
+		assert_eq!(
+			large_collinear.err(),
+			Some(NavigationMeshBuildError::DegeneratePolygon { polygon: 0 })
+		);
+
+		let large_convex = NavigationMesh::new(
+			vec![
+				point(0.0, 0.0),
+				point(scale, 0.0),
+				point(scale, scale),
+				point(0.0, scale),
+			],
+			vec![vec![0, 1, 2, 3]],
+		);
+		assert!(large_convex.is_ok());
+	}
 }
 
 use std::{
@@ -1179,7 +1306,7 @@ use std::{
 
 use math::{
 	Point, WorldSpace, barycentric_xz, closest_point_on_segment_xz, distance_xz, is_finite, segments_crossing_xz,
-	segments_intersect_xz, signed_area_xz, signed_distance_to_line_xz,
+	signed_area_xz, signed_distance_to_line_xz,
 };
 
 use super::{Graph, NodeHandle, PathSearch};

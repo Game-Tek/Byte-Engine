@@ -11,6 +11,11 @@ use utils::Extent;
 
 use super::VideoError;
 
+/// Maximum width or height accepted for a video track.
+pub(super) const MAX_VIDEO_DIMENSION: u32 = 16_384;
+/// Maximum number of samples accepted in a single video track sample table.
+const MAX_SAMPLE_COUNT: usize = 1 << 20;
+
 /// The `Track` struct locates every frame of a video track in its file, so a reader can decode frames one at a time.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Track {
@@ -58,7 +63,17 @@ fn read_track(file: &[u8], media: &[u8]) -> Result<Track, VideoError> {
 	let description = child(table, *b"stsd")?.ok_or_else(|| damaged("a track has no sample description"))?;
 	let entry = description.get(8..).ok_or_else(|| damaged("the sample description is cut short"))?;
 	let codec: [u8; 4] = bytes(entry, 4..8)?.try_into().expect("The range is four bytes long.");
-	let extent = Extent::rectangle(u32::from(be16(entry, 32)?), u32::from(be16(entry, 34)?));
+	let width = u32::from(be16(entry, 32)?);
+	let height = u32::from(be16(entry, 34)?);
+	if width == 0 || height == 0 {
+		return Err(damaged("a track has zero width or height"));
+	}
+	if width > MAX_VIDEO_DIMENSION || height > MAX_VIDEO_DIMENSION {
+		return Err(damaged(&format!(
+			"a track's {width}×{height} extent exceeds the {MAX_VIDEO_DIMENSION}×{MAX_VIDEO_DIMENSION} limit"
+		)));
+	}
+	let extent = Extent::rectangle(width, height);
 
 	let durations = child(table, *b"stts")?.ok_or_else(|| damaged("a track has no sample durations"))?;
 	let first_duration = if be32(durations, 4)? > 0 { be32(durations, 12)? } else { 0 };
@@ -68,10 +83,7 @@ fn read_track(file: &[u8], media: &[u8]) -> Result<Track, VideoError> {
 		30.0
 	};
 
-	let samples = sample_ranges(table)?;
-	if let Some(sample) = samples.iter().find(|sample| sample.end > file.len()) {
-		return Err(damaged(&format!("a sample ends at byte {}, past the file's end", sample.end)));
-	}
+	let samples = sample_ranges(table, file.len())?;
 
 	Ok(Track {
 		codec,
@@ -82,14 +94,36 @@ fn read_track(file: &[u8], media: &[u8]) -> Result<Track, VideoError> {
 }
 
 /// Returns the byte range of every sample, from the sample sizes, the chunk offsets, and the samples of each chunk.
-fn sample_ranges(table: &[u8]) -> Result<Vec<Range<usize>>, VideoError> {
+fn sample_ranges(table: &[u8], file_len: usize) -> Result<Vec<Range<usize>>, VideoError> {
 	let sizes = child(table, *b"stsz")?.ok_or_else(|| damaged("a track has no sample sizes"))?;
 	// Sample sizes: version and flags, one size shared by every sample or 0, the sample count, then each size when
 	// none is shared.
 	let shared_size = be32(sizes, 4)?;
 	let sample_count = be32(sizes, 8)? as usize;
+	if sample_count > MAX_SAMPLE_COUNT {
+		return Err(damaged(&format!(
+			"the sample count ({sample_count}) exceeds the {MAX_SAMPLE_COUNT} limit"
+		)));
+	}
+	if shared_size == 0 {
+		let required_sizes_bytes = sample_count
+			.checked_mul(4)
+			.and_then(|bytes| bytes.checked_add(12))
+			.ok_or_else(|| damaged("the sample size table overflows"))?;
+		if sizes.len() < required_sizes_bytes {
+			return Err(damaged("the sample size table is cut short"));
+		}
+	}
 	let size = |sample: usize| -> Result<usize, VideoError> {
-		Ok(if shared_size != 0 { shared_size as usize } else { be32(sizes, 12 + sample * 4)? as usize })
+		Ok(if shared_size != 0 {
+			shared_size as usize
+		} else {
+			let offset = sample
+				.checked_mul(4)
+				.and_then(|bytes| bytes.checked_add(12))
+				.ok_or_else(|| damaged("a sample size offset overflows"))?;
+			be32(sizes, offset)? as usize
+		})
 	};
 
 	// Chunk offsets are 32 bits wide, or 64 bits in large files.
@@ -98,20 +132,53 @@ fn sample_ranges(table: &[u8]) -> Result<Vec<Range<usize>>, VideoError> {
 		None => (child(table, *b"co64")?.ok_or_else(|| damaged("a track has no chunk offsets"))?, true),
 	};
 	let chunk_count = be32(offsets, 4)? as usize;
+	let offset_entry_size = if wide { 8 } else { 4 };
+	let required_offsets_bytes = chunk_count
+		.checked_mul(offset_entry_size)
+		.and_then(|bytes| bytes.checked_add(8))
+		.ok_or_else(|| damaged("the chunk offset table overflows"))?;
+	if offsets.len() < required_offsets_bytes {
+		return Err(damaged("the chunk offset table is cut short"));
+	}
 	let chunk_offset = |chunk: usize| -> Result<usize, VideoError> {
-		Ok(if wide { be64(offsets, 8 + chunk * 8)? as usize } else { be32(offsets, 8 + chunk * 4)? as usize })
+		let entry = chunk
+			.checked_mul(offset_entry_size)
+			.and_then(|bytes| bytes.checked_add(8))
+			.ok_or_else(|| damaged("a chunk offset index overflows"))?;
+		if wide {
+			usize::try_from(be64(offsets, entry)?).map_err(|_| damaged("a 64-bit chunk offset exceeds platform limits"))
+		} else {
+			Ok(be32(offsets, entry)? as usize)
+		}
 	};
 
 	// Each sample-to-chunk entry gives the first chunk, counted from 1, from which chunks hold its sample count.
 	let runs = child(table, *b"stsc")?.ok_or_else(|| damaged("a track has no sample-to-chunk table"))?;
 	let run_count = be32(runs, 4)? as usize;
+	let required_runs_bytes = run_count
+		.checked_mul(12)
+		.and_then(|bytes| bytes.checked_add(8))
+		.ok_or_else(|| damaged("the sample-to-chunk table overflows"))?;
+	if runs.len() < required_runs_bytes {
+		return Err(damaged("the sample-to-chunk table is cut short"));
+	}
 	let run = |index: usize| -> Result<(usize, usize), VideoError> {
-		Ok((be32(runs, 8 + index * 12)? as usize, be32(runs, 12 + index * 12)? as usize))
+		let entry = index
+			.checked_mul(12)
+			.and_then(|bytes| bytes.checked_add(8))
+			.ok_or_else(|| damaged("a sample-to-chunk index overflows"))?;
+		Ok((be32(runs, entry)? as usize, be32(runs, entry + 4)? as usize))
 	};
 
-	let mut samples = Vec::with_capacity(sample_count.min(1 << 20));
+	let mut samples = Vec::new();
+	samples
+		.try_reserve(sample_count.min(4_096))
+		.map_err(|_| damaged("not enough memory for sample table"))?;
 	let mut run_index = 0;
 	for chunk in 0..chunk_count {
+		if samples.len() == sample_count {
+			break;
+		}
 		// Move to the last run that starts at or before this chunk.
 		while run_index + 1 < run_count && run(run_index + 1)?.0 <= chunk + 1 {
 			run_index += 1;
@@ -124,6 +191,9 @@ fn sample_ranges(table: &[u8]) -> Result<Vec<Range<usize>>, VideoError> {
 			}
 			let length = size(samples.len())?;
 			let end = offset.checked_add(length).ok_or_else(|| damaged("a sample's size overflows"))?;
+			if end > file_len {
+				return Err(damaged(&format!("a sample ends at byte {end}, past the file's end")));
+			}
 			samples.push(offset..end);
 			offset = end;
 		}
@@ -281,5 +351,71 @@ mod tests {
 		assert!(matches!(video_track(cut), Err(VideoError::Unreadable(_))));
 		// A well-formed file without a movie box has no video track.
 		assert_eq!(video_track(b"\0\0\0\x08free"), Err(VideoError::NoVideoTrack));
+	}
+
+	#[test]
+	fn oversized_sample_table_and_invalid_dimensions_are_rejected_without_allocating() {
+		fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+			let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+			out.extend_from_slice(kind);
+			out.extend_from_slice(body);
+			out
+		}
+		fn full(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+			boxed(kind, &[&[0u8; 4][..], body].concat())
+		}
+		let words = |values: &[u32]| values.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>();
+
+		let build_bomb = |width: u16, height: u16, shared_size: u32, sample_count: u32, per_chunk: u32| {
+			let mut entry = vec![0u8; 6];
+			entry.extend_from_slice(&1u16.to_be_bytes());
+			entry.extend_from_slice(&[0u8; 16]);
+			entry.extend_from_slice(&width.to_be_bytes());
+			entry.extend_from_slice(&height.to_be_bytes());
+			entry.extend_from_slice(&[0u8; 50]);
+			let mut description = words(&[1]);
+			description.extend(boxed(b"png ", &entry));
+
+			let table = [
+				full(b"stsd", &description),
+				full(b"stts", &words(&[1, 1, 100])),
+				full(b"stsc", &words(&[1, 1, per_chunk, 1])),
+				full(b"stsz", &words(&[shared_size, sample_count])),
+				full(b"stco", &words(&[1, 0])),
+			]
+			.concat();
+			let mut handler = words(&[0]);
+			handler.extend_from_slice(b"vide");
+			handler.extend_from_slice(&[0u8; 13]);
+			let media = [
+				full(b"mdhd", &words(&[0, 0, 2400, 100, 0])),
+				full(b"hdlr", &handler),
+				boxed(b"minf", &boxed(b"stbl", &table)),
+			]
+			.concat();
+			boxed(b"moov", &boxed(b"trak", &boxed(b"mdia", &media)))
+		};
+
+		// 1 billion sample count in a ~200-byte file must fail immediately instead of allocating 16+ GiB.
+		let huge_count = build_bomb(64, 64, 16, 1_000_000_000, 1_000_000_000);
+		assert!(matches!(video_track(&huge_count), Err(VideoError::Unreadable(_))));
+
+		// Sample count within limit but pointing past EOF must fail inside the loop before accumulating ranges.
+		let past_eof = build_bomb(64, 64, 1024, 500_000, 500_000);
+		assert!(matches!(video_track(&past_eof), Err(VideoError::Unreadable(_))));
+
+		// Zero or oversized dimensions must be rejected.
+		assert!(matches!(
+			video_track(&build_bomb(0, 64, 0, 0, 0)),
+			Err(VideoError::Unreadable(_))
+		));
+		assert!(matches!(
+			video_track(&build_bomb(64, 0, 0, 0, 0)),
+			Err(VideoError::Unreadable(_))
+		));
+		assert!(matches!(
+			video_track(&build_bomb(20_000, 64, 0, 0, 0)),
+			Err(VideoError::Unreadable(_))
+		));
 	}
 }

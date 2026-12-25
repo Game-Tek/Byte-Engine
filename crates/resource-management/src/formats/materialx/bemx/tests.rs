@@ -716,3 +716,76 @@ fn a_vector_displacement_is_reported() {
 		}
 	);
 }
+
+#[test]
+fn billion_laughs_diamond_nodegraph_expansion_fails_cleanly() {
+	// 24 levels where each custom node instantiates the next level twice = 2^24 = 16M frames without a frame cap.
+	let mut body = String::new();
+	body.push_str(
+		r#"<nodedef name="ND_leaf" node="leaf">
+			<input name="x" type="float" value="0.5"/>
+			<output name="out" type="float"/>
+		</nodedef>
+		<nodegraph name="NG_leaf" nodedef="ND_leaf">
+			<add name="n" type="float">
+				<input name="in1" type="float" interfacename="x"/>
+				<input name="in2" type="float" value="0.1"/>
+			</add>
+			<output name="out" type="float" nodename="n"/>
+		</nodegraph>"#,
+	);
+	for level in 1..=24 {
+		let prev = if level == 1 {
+			"leaf".to_string()
+		} else {
+			format!("lvl_{}", level - 1)
+		};
+		body.push_str(&format!(
+			r#"<nodedef name="ND_lvl_{level}" node="lvl_{level}">
+				<input name="x" type="float" value="0.5"/>
+				<output name="out" type="float"/>
+			</nodedef>
+			<nodegraph name="NG_lvl_{level}" nodedef="ND_lvl_{level}">
+				<{prev} name="a" type="float"><input name="x" type="float" interfacename="x"/></{prev}>
+				<{prev} name="b" type="float"><input name="x" type="float" interfacename="x"/></{prev}>
+				<add name="sum" type="float">
+					<input name="in1" type="float" nodename="a"/>
+					<input name="in2" type="float" nodename="b"/>
+				</add>
+				<output name="out" type="float" nodename="sum"/>
+			</nodegraph>"#
+		));
+	}
+	body.push_str(
+		r#"<lvl_24 name="top" type="float"><input name="x" type="float" value="0.25"/></lvl_24>
+		<standard_surface name="shader" type="surfaceshader">
+			<input name="specular_roughness" type="float" nodename="top"/>
+		</standard_surface>
+		<surfacematerial name="M" type="material">
+			<input name="surfaceshader" type="surfaceshader" nodename="shader"/>
+		</surfacematerial>"#,
+	);
+
+	assert!(matches!(failure(&body), ConvertError::InliningLimitExceeded { .. }));
+}
+
+#[test]
+fn deep_flat_node_chain_fails_cleanly_without_stack_overflow() {
+	let mut body = String::from(r#"<constant name="n0" type="float"><input name="value" type="float" value="0.5"/></constant>"#);
+	for i in 1..=600 {
+		body.push_str(&format!(
+			r#"<add name="n{i}" type="float"><input name="in1" type="float" nodename="n{}"/><input name="in2" type="float" value="0.001"/></add>"#,
+			i - 1
+		));
+	}
+	body.push_str(
+		r#"<standard_surface name="shader" type="surfaceshader">
+			<input name="specular_roughness" type="float" nodename="n600"/>
+		</standard_surface>
+		<surfacematerial name="M" type="material">
+			<input name="surfaceshader" type="surfaceshader" nodename="shader"/>
+		</surfacematerial>"#,
+	);
+
+	assert!(matches!(failure(&body), ConvertError::InliningLimitExceeded { .. }));
+}

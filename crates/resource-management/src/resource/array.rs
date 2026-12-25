@@ -18,19 +18,25 @@ pub(crate) fn is_supported(size: usize, element_size: usize) -> bool {
 	(1..=MAXIMUM_ELEMENT_SIZE).contains(&element_size) && element_size.is_multiple_of(4) && size.is_multiple_of(element_size)
 }
 
-/// Returns the most bytes [`encode`] writes for an array of `size` bytes.
-pub(crate) fn maximum_encoded_size(size: usize, element_size: usize) -> usize {
-	debug_assert!(is_supported(size, element_size));
-	// SAFETY: The function computes a size from two numbers, of which the element size is one the codec takes.
-	unsafe { ffi::meshopt_encodeVertexBufferBound(size / element_size, element_size) }
+/// Returns the most bytes [`encode`] writes for an array of `size` bytes, or `None` when the geometry is unsupported.
+pub(crate) fn maximum_encoded_size(size: usize, element_size: usize) -> Option<usize> {
+	if !is_supported(size, element_size) {
+		return None;
+	}
+	// SAFETY: `is_supported` guarantees `element_size` is a multiple of 4 in `1..=256` and `size` is a multiple of
+	// `element_size`.
+	Some(unsafe { ffi::meshopt_encodeVertexBufferBound(size / element_size, element_size) })
 }
 
 /// Codes `array`, whose elements are `element_size` bytes each, at the start of `output` and returns how many bytes it
-/// wrote, or `None` when `output` is too short. [`maximum_encoded_size`] bytes are always enough.
+/// wrote, or `None` when the geometry is unsupported or `output` is too short. [`maximum_encoded_size`] bytes are
+/// always enough.
 pub(crate) fn encode(array: &[u8], element_size: usize, output: &mut [u8]) -> Option<usize> {
-	debug_assert!(is_supported(array.len(), element_size));
-	// SAFETY: Both pointers come with the length of the slice behind them, which the encoder stays within. It reads the
-	// array byte by byte, so the slice needs no alignment.
+	if !is_supported(array.len(), element_size) {
+		return None;
+	}
+	// SAFETY: `is_supported` validated `element_size` and divisibility; both pointers come with the length of the
+	// slice behind them, which the encoder stays within. It reads the array byte by byte, so no alignment is required.
 	let written = unsafe {
 		ffi::meshopt_encodeVertexBufferLevel(
 			output.as_mut_ptr(),

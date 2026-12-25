@@ -104,6 +104,9 @@ impl Constraints {
 		dt: f32,
 	) {
 		self.rows.clear();
+		if !dt.is_finite() || dt <= 0.0 {
+			return;
+		}
 		for (place, held) in self.held.iter_mut().enumerate() {
 			// A row that does not act in this step starts the next one it acts in from nothing.
 			let kept = std::mem::take(&mut held.kept);
@@ -121,11 +124,20 @@ impl Constraints {
 			}
 			let slots = [first_slot, second_slot];
 			let [first_anchor, second_anchor] = held.constraint.anchors();
+			let bodies = slots.map(|slot| solver.state(slot));
+			let anchors = [first.to_world(first_anchor), second.to_world(second_anchor)];
+			if !math::is_finite(anchors[0])
+				|| !math::is_finite(anchors[1])
+				|| !math::is_finite(bodies[0].center())
+				|| !math::is_finite(bodies[1].center())
+			{
+				continue;
+			}
 			let joined = Joined {
 				place,
 				slots,
-				bodies: slots.map(|slot| solver.state(slot)),
-				anchors: [first.to_world(first_anchor), second.to_world(second_anchor)],
+				bodies,
+				anchors,
 				dt,
 			};
 
@@ -159,7 +171,10 @@ impl Constraints {
 			}
 			for row in &mut self.rows[first_row..] {
 				// A row that only pulls or only pushes may have changed which since it left the impulse.
-				row.pull(solver.pair_mut(slots), kept[row.number].clamp(row.range[0], row.range[1]));
+				let warm = kept[row.number];
+				if warm.is_finite() {
+					row.pull(solver.pair_mut(slots), warm.clamp(row.range[0], row.range[1]));
+				}
 			}
 		}
 	}
@@ -201,10 +216,16 @@ struct Joined {
 }
 
 impl Joined {
-	/// Builds a distance row along the anchor-to-anchor axis (`None` if zero-length and already coincident).
+	/// Builds a distance row along the anchor-to-anchor axis (`None` if invalid, or zero-length and already coincident).
 	fn rod(&self, length: f32) -> Option<Row> {
+		if !length.is_finite() || length < 0.0 {
+			return None;
+		}
 		let apart = self.anchors[1] - self.anchors[0];
 		let distance = apart.length();
+		if !distance.is_finite() {
+			return None;
+		}
 		let direction = if distance > f32::EPSILON {
 			apart / distance
 		} else if length > 0.0 {
@@ -243,9 +264,12 @@ impl Joined {
 		self.about(number, pins.twists_about?, self.take_up(pins.twist), BOTH_WAYS)
 	}
 
-	/// Builds a one-sided row clamping twist to the nearer bound of `limit`; `None` if folded 180°.
+	/// Builds a one-sided row clamping twist to the nearer bound of `limit`; `None` if folded 180° or invalid.
 	fn twist_stop(&self, number: usize, pins: &Pins, limit: [Radians; 2]) -> Option<Row> {
 		let [back, on] = limit.map(Radians::value);
+		if !back.is_finite() || !on.is_finite() || back > on || !pins.twist.is_finite() {
+			return None;
+		}
 		// Clamp only against the nearer limit bound with a one-sided impulse range.
 		let (end, range) = if pins.twist - back < on - pins.twist {
 			(back, [f32::NEG_INFINITY, 0.0])
@@ -256,16 +280,20 @@ impl Joined {
 		self.about(number, pins.twists_about?, closing, range)
 	}
 
-	/// Builds a one-sided row limiting pin lean to `limit`; `None` when pins are aligned.
+	/// Builds a one-sided row limiting pin lean to `limit`; `None` when pins are aligned or limit is invalid.
 	fn lean_stop(&self, number: usize, pins: &Pins, limit: Radians) -> Option<Row> {
+		let limit = limit.value();
+		if !limit.is_finite() || limit < 0.0 {
+			return None;
+		}
 		// The second pin leans away from the first by turning about the direction across both.
 		let [first_pin, second_pin] = pins.world;
 		let leans_about = first_pin.cross(second_pin);
 		let sine = leans_about.length();
-		if sine <= f32::EPSILON {
+		if !sine.is_finite() || sine <= f32::EPSILON {
 			return None;
 		}
-		let past = sine.atan2(first_pin.dot(second_pin)) - limit.value();
+		let past = sine.atan2(first_pin.dot(second_pin)) - limit;
 		self.about(number, leans_about / sine, self.stop(past, past <= 0.0), [0.0, f32::INFINITY])
 	}
 
@@ -275,13 +303,13 @@ impl Joined {
 		let turn = turned[0].inverse().compose(turned[1]).compose(rest.inverse());
 		let turn = turn.to_rotation_vector::<LocalSpace>();
 		let angle = turn.length();
-		if angle <= f32::EPSILON {
+		if !angle.is_finite() || angle <= f32::EPSILON {
 			return None;
 		}
 		// Cap one-sided impulse to torque * dt so resistance slows/stops without reversing motion.
 		let most = resistance.torque(Radians::new(angle)) * self.dt;
-		// A torque that is not a number, or that would push the body on, holds nothing back.
-		if most.is_nan() || most <= 0.0 {
+		// A torque that is not finite, or that would push the body on, holds nothing back.
+		if !most.is_finite() || most <= 0.0 {
 			return None;
 		}
 		self.about(number, to_world(turned[0], turn / angle), 0.0, [0.0, most])
@@ -299,15 +327,37 @@ impl Joined {
 		self.row(number, Vector::zero(), [arm; 2], closing, range)
 	}
 
-	/// Assembles a [`Row`], or `None` if neither body has nonzero effective mobility along it.
+	/// Assembles a [`Row`], or `None` if neither body has nonzero effective mobility along it or any input is invalid.
 	fn row(&self, number: usize, direction: Vector, arms: [Vector; 2], closing: f32, range: [f32; 2]) -> Option<Row> {
+		let finite = |v: Vector| v.x().is_finite() && v.y().is_finite() && v.z().is_finite();
+		if !closing.is_finite()
+			|| !finite(direction)
+			|| !finite(arms[0])
+			|| !finite(arms[1])
+			|| range[0].is_nan()
+			|| range[1].is_nan()
+			|| range[0] > range[1]
+		{
+			return None;
+		}
 		// Effective inverse mass = linear inverse masses + rotational inverse inertia projections.
 		let turns = [0, 1].map(|side| self.bodies[side].turn(arms[side]));
 		let inverse_mass = [0, 1].map(|side| self.bodies[side].inverse_mass());
+		if !finite(turns[0])
+			|| !finite(turns[1])
+			|| !inverse_mass[0].is_finite()
+			|| !inverse_mass[1].is_finite()
+		{
+			return None;
+		}
 		let resistance =
 			direction.length_squared() * (inverse_mass[0] + inverse_mass[1]) + arms[0].dot(turns[0]) + arms[1].dot(turns[1]);
 		// Two bodies that nothing moves or turns so, or mass or inertia data that is not valid.
 		if !resistance.is_finite() || resistance <= f32::EPSILON {
+			return None;
+		}
+		let mass = 1.0 / resistance;
+		if !mass.is_finite() {
 			return None;
 		}
 		Some(Row {
@@ -318,7 +368,7 @@ impl Joined {
 			arms,
 			turns,
 			inverse_mass,
-			mass: 1.0 / resistance,
+			mass,
 			closing,
 			range,
 			applied: 0.0,
@@ -438,7 +488,13 @@ impl Row {
 		let parting_speed = self.direction.dot(second_linear - first_linear) + second_angular.dot(self.arms[1])
 			- first_angular.dot(self.arms[0]);
 		let wanted = self.applied + (parting_speed + self.closing) * self.mass;
-		self.pull(motions, wanted.clamp(self.range[0], self.range[1]) - self.applied);
+		if !wanted.is_finite() {
+			return;
+		}
+		let delta = wanted.clamp(self.range[0], self.range[1]) - self.applied;
+		if delta.is_finite() {
+			self.pull(motions, delta);
+		}
 	}
 
 	/// Applies `impulse` symmetrically to both bodies and updates `applied`.

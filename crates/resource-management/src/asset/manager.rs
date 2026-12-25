@@ -494,7 +494,9 @@ impl AssetManager {
 			})?;
 			for (stored, _) in page.items {
 				let id = ResourceId::new(stored.id());
-				let base = id.get_base();
+				let Some(base) = id.try_get_base() else {
+					continue;
+				};
 				let base = base.as_ref();
 				// Only a format that lists its classes is known to bake from files; others may bake from none. The walk
 				// leaves out mounts that aren't discovered, so the file itself decides.
@@ -552,7 +554,13 @@ impl AssetManager {
 
 	/// Reads raw source bytes for `id` (pair with [`Self::write_source`]).
 	pub async fn read_source(&self, id: &str) -> Result<Vec<u8>, String> {
-		let bytes = self.storage_backend.resolve(ResourceId::new(id), &std::alloc::Global).await.map_err(|error| {
+		let url = ResourceId::new(id);
+		if url.try_get_base().is_none() {
+			return Err(format!(
+				"Source asset ID '{id}' is invalid. The most likely cause is an empty ID or one with only a fragment or mount name. List the source assets to find a valid ID."
+			));
+		}
+		let bytes = self.storage_backend.resolve(url, &std::alloc::Global).await.map_err(|error| {
 			error.describe(id, || {
 				format!(
 					"Source asset '{id}' could not be read. The most likely cause is that no file has this ID, spelled with this case, under the asset directory. List the source assets to find its ID."
@@ -575,7 +583,12 @@ impl AssetManager {
 			)
 		};
 		let url = ResourceId::new(id);
-		let semantic = crate::processing::processors::image::guess_semantic_from_name(url.get_base());
+		let Some(base) = url.try_get_base() else {
+			return Err(format!(
+				"Source asset ID '{id}' is invalid. The most likely cause is an empty ID or one with only a fragment or mount name. Pass the ID of an image file under the asset directory."
+			));
+		};
+		let semantic = crate::processing::processors::image::guess_semantic_from_name(base);
 		let backend = &self.storage_backend;
 		let spec = backend
 			.load_sidecar(url)

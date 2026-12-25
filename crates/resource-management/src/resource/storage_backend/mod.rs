@@ -62,6 +62,12 @@ pub trait ReadStorageBackend: Sync + Send {
 	fn as_memory(&self) -> Option<&MemoryStorageBackend> {
 		None
 	}
+
+	/// Returns the active dependency-resolution scope when this backend is wrapped inside [`crate::resource::solver`].
+	#[doc(hidden)]
+	fn solve_scope(&self) -> Option<&crate::resource::solver::SolveScope<'_>> {
+		None
+	}
 }
 
 /// The `WriteStorageBackend` trait provides complete and incremental resource-authoring paths.

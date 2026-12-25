@@ -1253,3 +1253,10 @@ fn matching_routes_on_events_fit_only_the_clips_that_have_them() {
 		assert_eq!(h.state(), Some(expected), "after {played} ms");
 	}
 }
+
+#[test]
+fn player_lanes_handles_zero_fast_lanes_without_panicking() {
+	assert_eq!(player_lanes(0, 0), 1);
+	assert_eq!(player_lanes(100, 0), 1);
+	assert_eq!(player_lanes(100, 4), 4);
+}

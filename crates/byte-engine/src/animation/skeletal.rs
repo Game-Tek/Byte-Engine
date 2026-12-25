@@ -27,14 +27,20 @@ pub(crate) fn sample_tracks(nodes: &[SkeletonNode], tracks: &[NodeTrack], time: 
 		let Some(local) = output.get_mut(track.node as usize) else {
 			continue;
 		};
-		if let Some(curve) = &track.translation {
-			local.translation = sample_resource_curve(curve, time);
+		if let Some(curve) = &track.translation
+			&& let Some(value) = sample_resource_curve(curve, time)
+		{
+			local.translation = value;
 		}
-		if let Some(curve) = &track.rotation {
-			local.rotation = sample_resource_curve(curve, time);
+		if let Some(curve) = &track.rotation
+			&& let Some(value) = sample_resource_curve(curve, time)
+		{
+			local.rotation = value;
 		}
-		if let Some(curve) = &track.scale {
-			local.scale = sample_resource_curve(curve, time);
+		if let Some(curve) = &track.scale
+			&& let Some(value) = sample_resource_curve(curve, time)
+		{
+			local.scale = value;
 		}
 	}
 }
@@ -43,14 +49,20 @@ pub(crate) fn sample_tracks(nodes: &[SkeletonNode], tracks: &[NodeTrack], time: 
 pub(crate) fn sample_node(rest: LocalTransform, track: Option<&NodeTrack>, time: f32) -> LocalTransform {
 	let mut local = rest;
 	if let Some(track) = track {
-		if let Some(curve) = &track.translation {
-			local.translation = sample_resource_curve(curve, time);
+		if let Some(curve) = &track.translation
+			&& let Some(value) = sample_resource_curve(curve, time)
+		{
+			local.translation = value;
 		}
-		if let Some(curve) = &track.rotation {
-			local.rotation = sample_resource_curve(curve, time);
+		if let Some(curve) = &track.rotation
+			&& let Some(value) = sample_resource_curve(curve, time)
+		{
+			local.rotation = value;
 		}
-		if let Some(curve) = &track.scale {
-			local.scale = sample_resource_curve(curve, time);
+		if let Some(curve) = &track.scale
+			&& let Some(value) = sample_resource_curve(curve, time)
+		{
+			local.scale = value;
 		}
 	}
 	local
@@ -75,30 +87,43 @@ pub fn write_global_pose(skeleton: &Skeleton, local_pose: &[LocalTransform], out
 	for (index, node) in skeleton.nodes.iter().enumerate() {
 		let local = local_pose[index];
 		let local = AffineMatrix::from_scale_rotation_translation(local.scale, local.rotation, local.translation);
-		output.push(match node.parent {
-			Some(parent) => output[parent as usize] * local,
-			None => local,
-		});
+		let global = match node.parent {
+			Some(parent) if (parent as usize) < index => output[parent as usize] * local,
+			_ => local,
+		};
+		output.push(global);
 	}
 }
 
-/// Samples one validated resource curve at `time`.
-fn sample_resource_curve<V: CurveValue<N>, T: CurveComponents<N>, const N: usize>(curve: &Curve<V, T>, time: f32) -> V {
+/// Samples one resource curve at `time`, returning `None` if the curve has no keys or mismatched key arrays.
+fn sample_resource_curve<V: CurveValue<N>, T: CurveComponents<N>, const N: usize>(
+	curve: &Curve<V, T>,
+	time: f32,
+) -> Option<V> {
 	let (interpolation, tangents) = match curve {
 		Curve::Step { .. } => (CurveInterpolation::Step, None),
 		Curve::Linear { .. } => (CurveInterpolation::Linear, None),
 		Curve::CubicSpline { tangents, .. } => (CurveInterpolation::CubicSpline, Some(tangents.as_ref())),
 	};
 	let (times, values) = (curve.times(), curve.values());
-	interpolate(
+	if times.is_empty() || values.len() < times.len() {
+		return None;
+	}
+	if let Some(tangents) = tangents
+		&& (tangents.in_tangents.len() < times.len() || tangents.out_tangents.len() < times.len())
+	{
+		return None;
+	}
+	let span = KeySpan::find(times, time, |key| *key)?;
+	Some(interpolate(
 		interpolation,
-		KeySpan::find(times, time, |key| *key),
+		span,
 		|key| values[key],
 		|key| {
 			let tangents = tangents.expect("Only cubic curves read tangents.");
 			(tangents.in_tangents[key].components(), tangents.out_tangents[key].components())
 		},
-	)
+	))
 }
 
 #[cfg(test)]
@@ -114,9 +139,9 @@ mod tests {
 			values: Box::from([math::Vector::new(2.0, 4.0, 6.0), math::Vector::new(6.0, 8.0, 10.0)]),
 		};
 
-		assert_eq!(sample_resource_curve(&curve, 0.0), math::Vector::new(2.0, 4.0, 6.0));
-		assert_eq!(sample_resource_curve(&curve, 2.0), math::Vector::new(4.0, 6.0, 8.0));
-		assert_eq!(sample_resource_curve(&curve, 4.0), math::Vector::new(6.0, 8.0, 10.0));
+		assert_eq!(sample_resource_curve(&curve, 0.0), Some(math::Vector::new(2.0, 4.0, 6.0)));
+		assert_eq!(sample_resource_curve(&curve, 2.0), Some(math::Vector::new(4.0, 6.0, 8.0)));
+		assert_eq!(sample_resource_curve(&curve, 4.0), Some(math::Vector::new(6.0, 8.0, 10.0)));
 	}
 
 	#[test]
@@ -129,7 +154,7 @@ mod tests {
 			]),
 		};
 
-		assert_eq!(sample_resource_curve(&curve, 0.5), math::Orientation::identity());
+		assert_eq!(sample_resource_curve(&curve, 0.5), Some(math::Orientation::identity()));
 	}
 
 	#[test]
@@ -143,6 +168,46 @@ mod tests {
 			}),
 		};
 
-		assert_eq!(sample_resource_curve(&curve, 1.0), math::Vector::new(1.0, 0.0, 0.0));
+		assert_eq!(sample_resource_curve(&curve, 1.0), Some(math::Vector::new(1.0, 0.0, 0.0)));
+	}
+
+	#[test]
+	fn empty_curves_preserve_rest_pose_and_unsorted_parents_fall_back_to_local() {
+		use resource_management::resources::geometry::{
+			animation::NodeTrack,
+			skeleton::{LocalTransform, Skeleton},
+		};
+
+		let rest = LocalTransform {
+			translation: math::Vector::new(1.0, 2.0, 3.0),
+			..LocalTransform::identity()
+		};
+		let empty_track = NodeTrack {
+			node: 0,
+			translation: Some(TranslationCurve::Linear {
+				times: Box::from([]),
+				values: Box::from([]),
+			}),
+			rotation: Some(RotationCurve::Step {
+				times: Box::from([]),
+				values: Box::from([]),
+			}),
+			scale: None,
+		};
+		assert_eq!(super::sample_node(rest, Some(&empty_track), 0.5), rest);
+
+		// Forward parent (0 -> 1), self-parent (1 -> 1), and out-of-bounds parent (2 -> 99) must not panic.
+		let skeleton = Skeleton {
+			nodes: vec![
+				crate::animation::test_node(Some("a"), Some(1), rest),
+				crate::animation::test_node(Some("b"), Some(1), rest),
+				crate::animation::test_node(Some("c"), Some(99), rest),
+			],
+			root_bone: None,
+		};
+		let local_pose = [rest, rest, rest];
+		let mut globals = Vec::new();
+		super::write_global_pose(&skeleton, &local_pose, &mut globals);
+		assert_eq!(globals.len(), 3);
 	}
 }

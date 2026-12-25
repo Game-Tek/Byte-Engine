@@ -146,8 +146,10 @@ const HISTORY: usize = 20;
 /// [`Self::velocity`] at the release. It keeps a fixed ring, so it never allocates.
 #[derive(Clone, Copy)]
 pub(crate) struct VelocityTracker {
-	/// Time in milliseconds, then x and y in layout units.
-	samples: [[f32; 3]; HISTORY],
+	/// Time in milliseconds (`f64` so multi-hour sessions keep sub-millisecond precision).
+	times: [f64; HISTORY],
+	/// Pointer x and y in layout units.
+	positions: [[f32; 2]; HISTORY],
 	/// How many samples are kept, up to [`HISTORY`].
 	len: usize,
 	/// Where the next sample goes.
@@ -157,22 +159,27 @@ pub(crate) struct VelocityTracker {
 impl VelocityTracker {
 	pub(crate) fn new() -> Self {
 		Self {
-			samples: [[0.0; 3]; HISTORY],
+			times: [0.0; HISTORY],
+			positions: [[0.0; 2]; HISTORY],
 			len: 0,
 			next: 0,
 		}
 	}
 
 	/// Records the pointer at `x`, `y` at `milliseconds`. A sample at the time of the newest replaces it.
-	pub(crate) fn push(&mut self, milliseconds: f32, x: f32, y: f32) {
+	pub(crate) fn push(&mut self, milliseconds: f64, x: f32, y: f32) {
+		if !milliseconds.is_finite() || !x.is_finite() || !y.is_finite() {
+			return;
+		}
 		if self.len > 0 {
 			let newest = (self.next + HISTORY - 1) % HISTORY;
-			if self.samples[newest][0] == milliseconds {
-				self.samples[newest] = [milliseconds, x, y];
+			if self.times[newest] == milliseconds {
+				self.positions[newest] = [x, y];
 				return;
 			}
 		}
-		self.samples[self.next] = [milliseconds, x, y];
+		self.times[self.next] = milliseconds;
+		self.positions[self.next] = [x, y];
 		self.next = (self.next + 1) % HISTORY;
 		self.len = (self.len + 1).min(HISTORY);
 	}
@@ -183,15 +190,17 @@ impl VelocityTracker {
 		if self.len == 0 {
 			return [0.0; 2];
 		}
-		let newest = self.samples[(self.next + HISTORY - 1) % HISTORY];
+		let newest_slot = (self.next + HISTORY - 1) % HISTORY;
+		let newest_time = self.times[newest_slot];
+		let newest_position = self.positions[newest_slot];
 		// Sums for the normal equations of x(t) = a + b t + c t², with t relative to the newest sample.
 		let mut sums = [0.0f32; 5];
 		let mut moments = [[0.0f32; 3]; 2];
 		let mut count = 0;
 		for back in 0..self.len {
-			let sample = self.samples[(self.next + HISTORY - 1 - back) % HISTORY];
-			let t = sample[0] - newest[0];
-			if -t > HORIZON_MILLISECONDS {
+			let slot = (self.next + HISTORY - 1 - back) % HISTORY;
+			let t = (self.times[slot] - newest_time) as f32;
+			if !t.is_finite() || -t > HORIZON_MILLISECONDS {
 				break;
 			}
 			count += 1;
@@ -201,20 +210,29 @@ impl VelocityTracker {
 				power *= t;
 			}
 			for axis in 0..2 {
-				let value = sample[axis + 1] - newest[axis + 1];
+				let value = self.positions[slot][axis] - newest_position[axis];
 				moments[axis][0] += value;
 				moments[axis][1] += value * t;
 				moments[axis][2] += value * t * t;
 			}
 		}
+		let linear = |axis: usize| {
+			if sums[2].abs() <= f32::EPSILON {
+				0.0
+			} else {
+				let slope = moments[axis][1] / sums[2];
+				if slope.is_finite() { slope } else { 0.0 }
+			}
+		};
 		match count {
 			0 | 1 => [0.0; 2],
 			// Two samples fit a line exactly; the quadratic system would be singular.
-			2 => {
-				let slope = |axis: usize| moments[axis][1] / sums[2];
-				[slope(0), slope(1)]
-			}
-			_ => [0, 1].map(|axis| quadratic_slope(sums, moments[axis]).unwrap_or(moments[axis][1] / sums[2])),
+			2 => [linear(0), linear(1)],
+			_ => [0, 1].map(|axis| {
+				quadratic_slope(sums, moments[axis])
+					.filter(|slope| slope.is_finite())
+					.unwrap_or_else(|| linear(axis))
+			}),
 		}
 	}
 }
@@ -298,7 +316,7 @@ mod tests {
 		assert_eq!(tracker.velocity(), [0.0, 0.0]);
 		for step in 1..6 {
 			let t = step as f32 * 16.0;
-			tracker.push(t, 2.0 * t, -0.5 * t);
+			tracker.push(f64::from(t), 2.0 * t, -0.5 * t);
 		}
 		let [x, y] = tracker.velocity();
 		assert!((x - 2.0).abs() < 1e-3 && (y + 0.5).abs() < 1e-3, "{x} {y}");
@@ -306,7 +324,7 @@ mod tests {
 		let mut tracker = VelocityTracker::new();
 		for step in 0..6 {
 			let t = step as f32 * 16.0;
-			tracker.push(t, 0.01 * t * t, 0.0);
+			tracker.push(f64::from(t), 0.01 * t * t, 0.0);
 		}
 		// d/dt 0.01 t² at t = 80 ms.
 		assert!((tracker.velocity()[0] - 1.6).abs() < 1e-2, "{:?}", tracker.velocity());
@@ -318,11 +336,29 @@ mod tests {
 	fn the_velocity_tracker_forgets_old_motion() {
 		let mut tracker = VelocityTracker::new();
 		for step in 0..5 {
-			tracker.push(step as f32 * 16.0, step as f32 * 40.0, 0.0);
+			tracker.push(step as f64 * 16.0, step as f32 * 40.0, 0.0);
 		}
 		tracker.push(300.0, 160.0, 0.0);
 		assert_eq!(tracker.velocity(), [0.0, 0.0]);
 		tracker.push(316.0, 160.0, 0.0);
 		assert_eq!(tracker.velocity(), [0.0, 0.0]);
+	}
+
+	/// After more than 4.66 hours (`f32` precision freeze at 16,777,216 ms), `f64` timestamps still measure velocity
+	/// accurately, and non-finite or coincident samples never produce NaN.
+	#[test]
+	fn velocity_tracker_retains_precision_past_four_point_six_hours_and_guards_nan() {
+		let base_ms = 20_000_000.0_f64;
+		let mut tracker = VelocityTracker::new();
+		for step in 0..5 {
+			let dt = step as f32 * 16.0;
+			tracker.push(base_ms + f64::from(dt), 1.5 * dt, -0.25 * dt);
+		}
+		let [vx, vy] = tracker.velocity();
+		assert!((vx - 1.5).abs() < 1e-3 && (vy + 0.25).abs() < 1e-3, "{vx} {vy}");
+
+		tracker.push(f64::NAN, f32::NAN, f32::INFINITY);
+		let [vx2, vy2] = tracker.velocity();
+		assert!(vx2.is_finite() && vy2.is_finite());
 	}
 }

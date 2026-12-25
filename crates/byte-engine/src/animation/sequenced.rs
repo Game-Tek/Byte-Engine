@@ -69,7 +69,7 @@ impl SequencedPose {
 		Self {
 			clip: clip.to_string(),
 			time,
-			weight: weight.clamp(0.0, 1.0),
+			weight: sanitize_weight(weight),
 			targets: None,
 			clip_pose: Vec::new(),
 			blended: Vec::new(),
@@ -88,7 +88,7 @@ impl SequencedPose {
 
 	/// Moves the clip to `time` seconds and `weight`, clamped to 0 through 1.
 	pub(crate) fn at(&mut self, time: f32, weight: f32) {
-		(self.time, self.weight) = (time, weight.clamp(0.0, 1.0));
+		(self.time, self.weight) = (time, sanitize_weight(weight));
 	}
 
 	/// Blends the sequenced clip over `graph_pose`, the graph's local pose for `skeleton`, into [`Self::global`].
@@ -115,10 +115,15 @@ impl SequencedPose {
 		let nodes = skeleton.nodes.len();
 		self.clip_pose.resize(nodes, LocalTransform::identity());
 		self.blended.resize(nodes, LocalTransform::identity());
-		let time = self.time.clamp(0.0, resident.packed.duration());
+		let duration = resident.packed.duration();
+		let time = if duration.is_finite() && duration > 0.0 && self.time.is_finite() {
+			self.time.clamp(0.0, duration)
+		} else {
+			0.0
+		};
 		resident.packed.sample_pose(time, targets, &mut self.clip_pose);
 
-		let weight = self.weight;
+		let weight = sanitize_weight(self.weight);
 		if weight >= 1.0 || graph_pose.len() != nodes {
 			self.blended.copy_from_slice(&self.clip_pose);
 		} else {
@@ -126,5 +131,28 @@ impl SequencedPose {
 		}
 		write_global_pose(skeleton, &self.blended, &mut self.global);
 		true
+	}
+}
+
+/// Clamps a blend weight to `[0, 1]`, turning non-finite weights into `0.0`.
+fn sanitize_weight(weight: f32) -> f32 {
+	if weight.is_finite() { weight.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{SequencedPose, sanitize_weight};
+
+	#[test]
+	fn sequenced_pose_sanitizes_non_finite_weights() {
+		assert_eq!(sanitize_weight(f32::NAN), 0.0);
+		assert_eq!(sanitize_weight(f32::INFINITY), 0.0);
+		assert_eq!(sanitize_weight(-0.5), 0.0);
+		assert_eq!(sanitize_weight(2.0), 1.0);
+
+		let mut pose = SequencedPose::new("clip.animation", f32::NAN, f32::NAN);
+		assert_eq!(pose.weight, 0.0);
+		pose.at(f32::INFINITY, f32::NEG_INFINITY);
+		assert_eq!(pose.weight, 0.0);
 	}
 }

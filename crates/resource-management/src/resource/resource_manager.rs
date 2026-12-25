@@ -498,7 +498,7 @@ impl<'m> Requests<'m> {
 		let manager = self.manager;
 		// The record read here is solved directly, so the requested resource is read from storage once.
 		let (stored, reader) = manager.read_stored(id, self.refresh).await?;
-		match T::Model::solve_stored(stored, reader, manager.reads()).await {
+		match crate::resource::solver::solve_root::<T::Model>(stored, reader, manager.reads()).await {
 			Ok(reference) => Ok(reference),
 			// A stored record that no longer solves, such as one of an older resource model, waits for its bake.
 			Err(_) if self.refresh => Box::pin(manager.request(id)).await,

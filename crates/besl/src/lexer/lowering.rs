@@ -260,20 +260,22 @@ impl<'p, 'b> Lexer<'p, 'b> {
 	/// widened value, and the VM jumps on it directly. An empty `false` arm leaves out the `else`, and a `false` arm that
 	/// holds only another such branch becomes an `else if` link.
 	fn lex_when_statement(&mut self, scrutinee: &parser::Node, arms: &[parser::WhenArm]) -> Result<NodeId, LexError> {
-		let (scrutinee, r#type, domain, arms) = self.lex_when_parts(scrutinee, arms, Self::lex_block)?;
-		let (arms, default) = when::normalize_arms(domain, arms)?;
-		let (if_true, if_false) = match when::bool_branches(domain, arms, default) {
-			Ok(branches) => branches,
-			Err((arms, default)) => {
-				return Ok(self.program.add(Node::when(scrutinee, r#type, when::when_arms(arms), default)));
-			}
-		};
-		let else_branch = match if_false.as_slice() {
-			[] => None,
-			[link] if matches!(self.program[*link].node(), Nodes::Conditional(_)) => Some(ElseBranch::If(*link)),
-			_ => Some(ElseBranch::Block(if_false)),
-		};
-		Ok(self.program.add(Node::conditional(scrutinee, if_true, else_branch)))
+		self.nested(|lexer| {
+			let (scrutinee, r#type, domain, arms) = lexer.lex_when_parts(scrutinee, arms, Self::lex_block)?;
+			let (arms, default) = when::normalize_arms(domain, arms)?;
+			let (if_true, if_false) = match when::bool_branches(domain, arms, default) {
+				Ok(branches) => branches,
+				Err((arms, default)) => {
+					return Ok(lexer.program.add(Node::when(scrutinee, r#type, when::when_arms(arms), default)));
+				}
+			};
+			let else_branch = match if_false.as_slice() {
+				[] => None,
+				[link] if matches!(lexer.program[*link].node(), Nodes::Conditional(_)) => Some(ElseBranch::If(*link)),
+				_ => Some(ElseBranch::Block(if_false)),
+			};
+			Ok(lexer.program.add(Node::conditional(scrutinee, if_true, else_branch)))
+		})
 	}
 
 	/// Lexes a `when`'s scrutinee, then each arm's body with `lex_arm`, and returns them with the scrutinee's type and
@@ -369,20 +371,25 @@ impl<'p, 'b> Lexer<'p, 'b> {
 		Ok(self.program.add(Node::r#use(Some(name), &target)))
 	}
 
-	/// Links one parsed node and its subtree against the current scope chain.
-	///
-	/// Every nested node goes through this call, so it rejects programs nested deeper than [`MAX_NESTING_DEPTH`]
-	/// before linking them would overflow the stack.
-	pub(super) fn lex(&mut self, parser_node: &parser::Node) -> Result<NodeId, LexError> {
+	/// Runs `f` one nesting level deeper, rejecting programs nested deeper than [`MAX_NESTING_DEPTH`].
+	pub(super) fn nested<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, LexError>) -> Result<R, LexError> {
 		if self.nesting_depth >= MAX_NESTING_DEPTH {
 			return Err(LexError::invalid(format!(
 				"Expression is nested too deeply. The most likely cause is a generated or malformed expression with more than {MAX_NESTING_DEPTH} levels of nesting. Split it into several `let` statements."
 			)));
 		}
 		self.nesting_depth += 1;
-		let node = self.lex_node(parser_node);
+		let result = f(self);
 		self.nesting_depth -= 1;
-		node
+		result
+	}
+
+	/// Links one parsed node and its subtree against the current scope chain.
+	///
+	/// Every nested node goes through this call, so it rejects programs nested deeper than [`MAX_NESTING_DEPTH`]
+	/// before linking them would overflow the stack.
+	pub(super) fn lex(&mut self, parser_node: &parser::Node) -> Result<NodeId, LexError> {
+		self.nested(|lexer| lexer.lex_node(parser_node))
 	}
 
 	/// Links one parsed node and its subtree. Only [`Lexer::lex`] calls it, so the nesting depth stays bounded.
@@ -391,7 +398,11 @@ impl<'p, 'b> Lexer<'p, 'b> {
 	fn lex_node(&mut self, parser_node: &parser::Node) -> Result<NodeId, LexError> {
 		let node = match &parser_node.node {
 			parser::Nodes::Scope { name, children } => {
-				assert_ne!(*name, "root"); // The root scope node cannot be an inner part of the self.program.
+				if *name == "root" {
+					return Err(LexError::invalid(
+						"Module name `root` is reserved. The most likely cause is an inner scope named `root`, which collides with the program root. Rename the module.",
+					));
+				}
 
 				let name = self.program.intern(name);
 				let this: NodeId = self.program.add(Node::scope(name));
@@ -420,9 +431,23 @@ impl<'p, 'b> Lexer<'p, 'b> {
 						crate::online_docs_url(STRUCTS_DOCS_PATH)
 					)));
 				}
-				if let Some(n) = get_reference(self.program, &self.scopes, name) {
-					// If the type already exists, return it.
-					return Ok(n);
+				if let Some(existing) = self.program.find_name(name).and_then(|interned| {
+					let scope = *self.scopes.last()?;
+					let children = if scope == self.program.root() {
+						self.program.root_declarations()
+					} else {
+						match self.program[scope].node() {
+							Nodes::Scope { children, .. } => children.as_slice(),
+							_ => &[],
+						}
+					};
+					find_named_child(self.program, children, interned)
+				}) && matches!(self.program[existing].node(), Nodes::Struct { .. })
+				{
+					return Err(LexError::invalid(format!(
+						"Struct `{name}` is already declared in this scope. The most likely cause is a duplicate struct declaration with the same name. Rename or remove the duplicate struct. See {}.",
+						crate::online_docs_url(STRUCTS_DOCS_PATH)
+					)));
 				}
 
 				// Lex the fields before the struct joins the scope chain. A field typed as its own struct would

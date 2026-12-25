@@ -66,6 +66,8 @@ pub struct ImpostorSettings {
 
 /// The fewest texels one frame of an atlas spans per side.
 pub const MIN_FRAME_RESOLUTION: u32 = 16;
+/// The largest impostor atlas resolution accepted per side.
+pub const MAX_IMPOSTOR_RESOLUTION: u32 = 8_192;
 
 impl Default for ImpostorSettings {
 	/// Starting values from the defaults of Unreal's Impostor Baker.
@@ -92,8 +94,13 @@ impl ImpostorSettings {
 		if !self.frames.is_power_of_two() || !(2..=64).contains(&self.frames) {
 			return Some("`impostor.frames` must be a power of two from 2 to 64");
 		}
-		if !self.resolution.is_power_of_two() || self.frame_resolution() < MIN_FRAME_RESOLUTION {
-			return Some("`impostor.resolution` must be a power of two that gives each frame at least 16 texels");
+		if !self.resolution.is_power_of_two()
+			|| self.resolution > MAX_IMPOSTOR_RESOLUTION
+			|| self.frame_resolution() < MIN_FRAME_RESOLUTION
+		{
+			return Some(
+				"`impostor.resolution` must be a power of two up to 8192 that gives each frame at least 16 texels",
+			);
 		}
 		if !(0.0..=1.0).contains(&self.alpha_cutoff) {
 			return Some("`impostor.alpha_cutoff` must be from 0 to 1");
@@ -162,7 +169,13 @@ fn sign(value: f32) -> f32 {
 /// Maps octahedral coordinates in `[0, 1]²` to a unit direction in mesh space, with +Y up, as the
 /// [impostors reference](/docs/reference/rendering/impostors) specifies. Hemi-octahedral coordinates cover only the upper hemisphere.
 pub fn decode(projection: ImpostorProjection, coordinates: [f32; 2]) -> [f32; 3] {
+	if !coordinates[0].is_finite() || !coordinates[1].is_finite() {
+		return [0.0, 1.0, 0.0];
+	}
 	let e = [coordinates[0] * 2.0 - 1.0, coordinates[1] * 2.0 - 1.0];
+	if !e[0].is_finite() || !e[1].is_finite() {
+		return [0.0, 1.0, 0.0];
+	}
 	let direction = match projection {
 		ImpostorProjection::Octahedral => {
 			let y = 1.0 - e[0].abs() - e[1].abs();
@@ -179,16 +192,26 @@ pub fn decode(projection: ImpostorProjection, coordinates: [f32; 2]) -> [f32; 3]
 		}
 	};
 	let [x, y, z] = direction;
-	// Every decoded direction has an L1 norm of 1, so it is never zero.
-	Vector::<ModelSpace>::new(x, y, z).normalized().expect("decoded directions are never zero").into_vector().to_array()
+	if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+		return [0.0, 1.0, 0.0];
+	}
+	Vector::<ModelSpace>::new(x, y, z)
+		.normalized()
+		.map_or([0.0, 1.0, 0.0], |normalized| normalized.into_vector().to_array())
 }
 
 /// Returns the direction from the bake sphere's center toward the camera of frame `frame`, its column and row.
 ///
 /// Frames sit on grid vertices, so the grid's edges map exactly to the pole and the horizon.
 pub fn frame_direction(projection: ImpostorProjection, frames: u32, frame: [u32; 2]) -> [f32; 3] {
+	if frames < 2 {
+		return [0.0, 1.0, 0.0];
+	}
 	let last = (frames - 1) as f32;
-	decode(projection, [frame[0] as f32 / last, frame[1] as f32 / last])
+	decode(
+		projection,
+		[frame[0].min(frames - 1) as f32 / last, frame[1].min(frames - 1) as f32 / last],
+	)
 }
 
 /// Returns the constant error of an impostor's detail level, in mesh units, for a bake sphere of radius `radius`.
@@ -331,6 +354,42 @@ mod tests {
 			// The winding's cross product points into the surface, toward the center.
 			let [edge_b, edge_c] = [edge_b, edge_c].map(|[x, y, z]: [f32; 3]| Vector::<ModelSpace>::new(x, y, z));
 			assert!(dot(edge_b.cross(edge_c).to_array(), center) > 0.0);
+		}
+	}
+
+	#[test]
+	fn oversized_resolution_and_degenerate_impostor_inputs_are_guarded() {
+		assert!(
+			ImpostorSettings {
+				resolution: MAX_IMPOSTOR_RESOLUTION * 2,
+				..Default::default()
+			}
+			.invalid_reason()
+			.is_some()
+		);
+		assert!(
+			ImpostorSettings {
+				resolution: MAX_IMPOSTOR_RESOLUTION,
+				..Default::default()
+			}
+			.invalid_reason()
+			.is_none()
+		);
+
+		for frames in [0, 1] {
+			let dir = frame_direction(ImpostorProjection::HemiOctahedral, frames, [0, 0]);
+			assert!(dir.iter().all(|c| c.is_finite()));
+		}
+		for coords in [
+			[f32::NAN, 0.5],
+			[0.5, f32::INFINITY],
+			[f32::NEG_INFINITY, f32::INFINITY],
+			[f32::MAX, f32::MAX],
+		] {
+			for projection in [ImpostorProjection::Octahedral, ImpostorProjection::HemiOctahedral] {
+				let dir = decode(projection, coords);
+				assert!(dir.iter().all(|c| c.is_finite()), "{projection:?} {coords:?} -> {dir:?}");
+			}
 		}
 	}
 }

@@ -904,7 +904,14 @@ impl UiRenderPass {
 		};
 		let size: usize = images
 			.iter()
-			.map(|&(_, source)| region_layout(ghi::Formats::RGBA8UNORM, image_region(source)).padded_size)
+			.map(|&(_, source)| {
+				let region = image_region(source);
+				if region.size[0] == 0 || region.size[1] == 0 {
+					0
+				} else {
+					region_layout(ghi::Formats::RGBA8UNORM, region).padded_size
+				}
+			})
 			.sum();
 		if size == 0 {
 			return;

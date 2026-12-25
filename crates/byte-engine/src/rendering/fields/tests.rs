@@ -202,3 +202,18 @@ fn a_plane_update_is_told_each_texels_world_position_halfway_up_the_box() {
 	// The image's second axis runs along the box's z.
 	assert_rgba_close(rgba(&field, [1, 0]), [11.0, 1.0, -2.0, 12.25], 1e-4);
 }
+
+#[test]
+fn validated_field_texel_count_rejects_zero_overflow_and_oversized_extents() {
+	use utils::Extent;
+
+	use super::validated_field_texel_count;
+
+	assert_eq!(validated_field_texel_count(Extent::cube(0, 16, 1)), None);
+	assert_eq!(validated_field_texel_count(Extent::cube(16, 0, 1)), None);
+	assert_eq!(validated_field_texel_count(Extent::cube(u32::MAX, u32::MAX, u32::MAX)), None);
+	// Exceeds the 64M-texel cap (1024^3 = 1G texels).
+	assert_eq!(validated_field_texel_count(Extent::cube(1024, 1024, 1024)), None);
+	assert_eq!(validated_field_texel_count(Extent::cube(64, 64, 16)), Some(65_536));
+	assert_eq!(validated_field_texel_count(Extent::rectangle(32, 32)), Some(1_024));
+}

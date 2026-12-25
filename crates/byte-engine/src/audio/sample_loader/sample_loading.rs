@@ -474,8 +474,25 @@ impl AudioSampleLoader {
 				crate::online_docs_url("reference/audio#streaming")
 			));
 		}
-		let read_ahead = (layout.sample_rate as usize * STREAM_READ_AHEAD_SECONDS).min(layout.frame_count);
-		if !self.make_room(resource_id, read_ahead * layout.channel_count * size_of::<f32>()) {
+		let read_ahead = (layout.sample_rate as usize)
+			.saturating_mul(STREAM_READ_AHEAD_SECONDS)
+			.min(layout.frame_count);
+		let read_ahead_bytes = read_ahead
+			.checked_mul(layout.channel_count)
+			.and_then(|scalars| scalars.checked_mul(size_of::<f32>()))
+			.ok_or_else(|| {
+				"Invalid audio stream read-ahead size. The most likely cause is a sample rate or channel count whose read-ahead buffer overflows platform memory. Lower the sample rate or re-bake the audio asset."
+					.to_string()
+			})?;
+		if read_ahead_bytes > self.pool.byte_budget {
+			return Err(format!(
+				"Audio stream read-ahead exceeds the sample pool budget. The most likely cause is that the stream's read-ahead requires {} while the pool allows {}. Raise `audio.sample-pool-mib` or lower the sample rate. See {}.",
+				utils::ByteSize::from(read_ahead_bytes),
+				utils::ByteSize::from(self.pool.byte_budget),
+				crate::online_docs_url("reference/audio#sample-pool")
+			));
+		}
+		if !self.make_room(resource_id, read_ahead_bytes) {
 			return Ok(AudioSamplePoolLoad::WaitingForCapacity);
 		}
 		let metadata = *reference.resource();

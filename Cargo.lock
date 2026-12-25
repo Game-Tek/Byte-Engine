@@ -300,6 +300,7 @@ dependencies = [
  "facet-json",
  "flate2",
  "flume",
+ "getrandom 0.4.3",
  "half",
  "hashbrown",
  "kanal",

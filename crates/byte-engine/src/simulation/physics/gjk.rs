@@ -104,6 +104,14 @@ pub fn rounded_shape_ray_cast<Space>(
 	ray: &Ray<Space>,
 	max_distance: f32,
 ) -> Option<(f32, UnitVector<Space>)> {
+	if !math::is_finite(ray.origin())
+		|| !radius.is_finite()
+		|| radius < 0.0
+		|| max_distance.is_nan()
+		|| max_distance < 0.0
+	{
+		return None;
+	}
 	// Van den Bergen GJK ray cast: advance `at` along `ray` to each separating support plane (offset by `radius`),
 	// rebuilding simplex differences whenever `at` moves.
 	let direction = ray.direction();
@@ -160,7 +168,8 @@ pub fn rounded_shape_ray_cast<Space>(
 	}
 
 	// Accept grazing hits only if the converged point is within RAY_REACH of the surface.
-	if nearest.distance_squared.sqrt() > radius + RAY_REACH {
+	let final_gap = nearest.distance_squared.sqrt();
+	if !final_gap.is_finite() || final_gap > radius + RAY_REACH || !distance.is_finite() || distance > max_distance {
 		return None;
 	}
 	let Some(facing) = facing else {
@@ -1035,5 +1044,21 @@ mod tests {
 			}
 		}
 		assert!(hits > 300, "{hits} of 2000");
+	}
+
+	#[test]
+	fn invalid_ray_origins_radii_and_max_distances_report_no_hit() {
+		let cube = unit_box();
+		let valid_ray = ray([5.0, 0.0, 0.0], [-1.0, 0.0, 0.0]);
+		let nan_origin = Ray::new(Point::new(f32::NAN, 0.0, 0.0), UnitVector::x_axis());
+		let inf_origin = Ray::new(Point::new(f32::INFINITY, 0.0, 0.0), -UnitVector::x_axis());
+
+		assert!(rounded_shape_ray_cast(hull_support(&cube), 0.0, &nan_origin, f32::INFINITY).is_none());
+		assert!(rounded_shape_ray_cast(hull_support(&cube), 0.0, &inf_origin, f32::INFINITY).is_none());
+		assert!(rounded_shape_ray_cast(hull_support(&cube), f32::NAN, &valid_ray, f32::INFINITY).is_none());
+		assert!(rounded_shape_ray_cast(hull_support(&cube), f32::INFINITY, &valid_ray, f32::INFINITY).is_none());
+		assert!(rounded_shape_ray_cast(hull_support(&cube), -0.5, &valid_ray, f32::INFINITY).is_none());
+		assert!(rounded_shape_ray_cast(hull_support(&cube), 0.0, &valid_ray, f32::NAN).is_none());
+		assert!(rounded_shape_ray_cast(hull_support(&cube), 0.0, &valid_ray, -1.0).is_none());
 	}
 }

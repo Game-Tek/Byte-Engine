@@ -681,33 +681,62 @@ impl ReDBStorageBackend {
 		let mut deleted_encoding = ResourcePayloadEncoding::Raw;
 		let mut deleted_range = None;
 
-		{
-			let mut resources_table = write.open_table(RESOURCES_TABLE).unwrap();
-			let mut class_table = write.open_table(RESOURCE_CLASS_INDEX_TABLE).unwrap();
-			let mut property_table = write.open_table(RESOURCE_PROPERTY_INDEX_TABLE).unwrap();
-			let mut packed_offsets = write.open_table(PACKED_RESOURCE_OFFSETS_TABLE).unwrap();
+		let delete_error = |action: &str, error: &dyn std::fmt::Display| {
+			format!(
+				"Failed to {action} while deleting resource. The most likely cause is a corrupt or inaccessible resources database: {error}. Delete the resources directory and bake again."
+			)
+		};
 
-			if let Some(existing) = resources_table.get(&id).unwrap() {
-				let resource: SerializableResource = crate::from_slice(existing.value()).unwrap();
+		{
+			let mut resources_table = write
+				.open_table(RESOURCES_TABLE)
+				.map_err(|error| delete_error("open the resources table", &error))?;
+			let mut class_table = write
+				.open_table(RESOURCE_CLASS_INDEX_TABLE)
+				.map_err(|error| delete_error("open the resource class index table", &error))?;
+			let mut property_table = write
+				.open_table(RESOURCE_PROPERTY_INDEX_TABLE)
+				.map_err(|error| delete_error("open the resource property index table", &error))?;
+			let mut packed_offsets = write
+				.open_table(PACKED_RESOURCE_OFFSETS_TABLE)
+				.map_err(|error| delete_error("open the packed resource offsets table", &error))?;
+
+			if let Some(existing) = resources_table
+				.get(&id)
+				.map_err(|error| delete_error("read the existing resource record", &error))?
+			{
+				let resource: SerializableResource = crate::from_slice(existing.value())
+					.map_err(|error| delete_error("deserialize the stored resource record", &error))?;
 				deleted_hash = Some(resource.hash());
 				deleted_encoding = resource.encoding();
 				if self.storage_mode == ResourceStorageMode::Packed {
 					let offset = packed_offsets
 						.get(&id)
-						.unwrap()
-						.expect("stored packed resource should have an offset")
+						.map_err(|error| delete_error("read the packed resource offset", &error))?
+						.ok_or_else(|| {
+							"Stored packed resource has no offset entry. The most likely cause is a corrupt resources database. Delete the resources directory and bake again."
+								.to_string()
+						})?
 						.value();
-					deleted_range = Some(PackedRange::new(
-						offset,
-						u64::try_from(resource.stored_size()).expect("stored resource size should fit in u64"),
-					));
+					let stored_size = u64::try_from(resource.stored_size())
+						.map_err(|error| delete_error("convert the stored resource size", &error))?;
+					deleted_range = Some(PackedRange::new(offset, stored_size));
 				}
 				update_resource_indexes(&mut class_table, &mut property_table, &resource, id.0, false);
 			}
-			let _ = resources_table.remove(&id);
-			let _ = packed_offsets.remove(&id);
+			resources_table
+				.remove(&id)
+				.map_err(|error| delete_error("remove the resource record", &error))?;
+			packed_offsets
+				.remove(&id)
+				.map_err(|error| delete_error("remove the packed offset entry", &error))?;
 			for table in RECORD_TABLES {
-				let _ = write.open_table(table).unwrap().remove(&id);
+				let mut record_table = write
+					.open_table(table)
+					.map_err(|error| delete_error("open a resource record table", &error))?;
+				record_table
+					.remove(&id)
+					.map_err(|error| delete_error("remove a resource record entry", &error))?;
 			}
 		}
 

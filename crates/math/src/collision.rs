@@ -144,8 +144,50 @@ impl<Space> PartialOrd for DynamicIntersection<Space> {
 	}
 }
 
+#[inline]
+fn is_at_most(left: f32, right: f32) -> bool {
+	left <= right
+}
+
+#[inline]
+fn is_at_least(left: f32, right: f32) -> bool {
+	left >= right
+}
+
+#[inline]
+fn is_finite_vector<Space>(vector: Vector<Space>) -> bool {
+	vector.x().is_finite() && vector.y().is_finite() && vector.z().is_finite()
+}
+
+#[inline]
+fn is_valid_sphere<Space>(sphere: &Sphere<Space>) -> bool {
+	crate::is_finite(sphere.center()) && sphere.radius().is_finite() && sphere.radius() >= 0.0
+}
+
+#[inline]
+fn is_valid_capsule<Space>(capsule: &Capsule<Space>) -> bool {
+	crate::is_finite(capsule.start())
+		&& crate::is_finite(capsule.end())
+		&& capsule.radius().is_finite()
+		&& capsule.radius() >= 0.0
+}
+
+#[inline]
+fn is_valid_ray<Space>(ray: &Ray<Space>) -> bool {
+	crate::is_finite(ray.origin()) && is_finite_vector(ray.direction().into_vector())
+}
+
+#[inline]
+fn is_valid_obb<Space>(obb: &OrientedBox<Space>) -> bool {
+	crate::is_finite(obb.center())
+		&& obb.half_extents().iter().all(|&extent| extent.is_finite() && extent >= 0.0)
+}
+
 /// Returns the first non-negative distance where `ray` intersects `aabb`.
 pub fn ray_aabb_intersection<Space>(ray: &Ray<Space>, aabb: &AABB<Space>) -> Option<f32> {
+	if !is_valid_ray(ray) || !aabb.is_valid() {
+		return None;
+	}
 	let origin = ray.origin();
 	let direction = ray.direction();
 	let min = aabb.min();
@@ -159,21 +201,25 @@ pub fn ray_aabb_intersection<Space>(ray: &Ray<Space>, aabb: &AABB<Space>) -> Opt
 		(origin.y(), direction.y(), min.y(), max.y()),
 		(origin.z(), direction.z(), min.z(), max.z()),
 	] {
-		if direction == 0.0 {
-			if origin < min || origin > max {
+		let inv_direction = direction.recip();
+		if direction == 0.0 || !inv_direction.is_finite() {
+			if !(origin >= min && origin <= max) {
 				return None;
 			}
 			continue;
 		}
 
-		let inv_direction = direction.recip();
 		let first = (min - origin) * inv_direction;
 		let second = (max - origin) * inv_direction;
+		if first.is_nan() || second.is_nan() {
+			return None;
+		}
 		entry = entry.max(first.min(second));
 		exit = exit.min(first.max(second));
 	}
 
-	(entry <= exit && exit >= 0.0).then(|| entry.max(0.0))
+	let distance = entry.max(0.0);
+	(entry <= exit && exit >= 0.0 && distance.is_finite()).then_some(distance)
 }
 
 /// Returns whether `sphere` is inside or touches every frustum plane (inward-pointing normals).
@@ -185,20 +231,32 @@ pub fn sphere_in_frustum<Space>(sphere: &Sphere<Space>, frustum_planes: &[Plane<
 // Inlined so capsule tests avoid a shared call (2–3% faster capsule-pile physics on M4).
 #[inline]
 pub fn sphere_vs_sphere<Space>(sphere_a: &Sphere<Space>, sphere_b: &Sphere<Space>) -> Option<Intersection<Space>> {
+	if !is_valid_sphere(sphere_a) || !is_valid_sphere(sphere_b) {
+		return None;
+	}
 	let offset = sphere_b.center() - sphere_a.center();
 	let radius_sum = sphere_a.radius() + sphere_b.radius();
 	let distance_squared = offset.length_squared();
-	if distance_squared > radius_sum * radius_sum {
+	if !is_at_most(distance_squared, radius_sum * radius_sum) {
 		return None;
 	}
 
 	// Coincident centers have no geometric normal, so use a stable axis instead of producing NaNs.
-	let (normal, distance) = offset
-		.normalize_with_length()
-		.unwrap_or_else(|_| (UnitVector::x_axis(), distance_squared.sqrt()));
+	let (normal, distance) = match offset.normalize_with_length() {
+		Ok(result) => result,
+		Err(crate::NormalizationError::ZeroLength) => (UnitVector::x_axis(), 0.0),
+		Err(crate::NormalizationError::NonFinite) => return None,
+	};
+	if !distance_squared.is_finite() && !is_at_most(distance, radius_sum) {
+		return None;
+	}
+	let depth = (radius_sum - distance).max(0.0);
+	if !depth.is_finite() {
+		return None;
+	}
 	Some(Intersection {
 		normal,
-		depth: (radius_sum - distance).max(0.0),
+		depth,
 		point_on_a: sphere_a.center() + normal * sphere_a.radius(),
 		point_on_b: sphere_b.center() - normal * sphere_b.radius(),
 	})
@@ -208,24 +266,30 @@ pub fn sphere_vs_sphere<Space>(sphere_a: &Sphere<Space>, sphere_b: &Sphere<Space
 // Always inlined into the large narrow-phase dispatch to avoid a call (3–4% faster box-pile physics on M4).
 #[inline(always)]
 pub fn aabb_vs_aabb<Space>(a: &AABB<Space>, b: &AABB<Space>) -> Option<Intersection<Space>> {
+	if !a.is_valid() || !b.is_valid() {
+		return None;
+	}
 	let (a_min, a_max) = (a.min().to_array(), a.max().to_array());
 	let (b_min, b_max) = (b.min().to_array(), b.max().to_array());
 	// Keep the overlap endpoints for both the separating-axis test and contact points.
 	let overlap_min: [f32; 3] = std::array::from_fn(|axis| a_min[axis].max(b_min[axis]));
 	let overlap_max: [f32; 3] = std::array::from_fn(|axis| a_max[axis].min(b_max[axis]));
 	let overlap: [f32; 3] = std::array::from_fn(|axis| overlap_max[axis] - overlap_min[axis]);
-	if overlap[0] < 0.0 || overlap[1] < 0.0 || overlap[2] < 0.0 {
+	if !(overlap[0] >= 0.0 && overlap[1] >= 0.0 && overlap[2] >= 0.0) {
 		return None;
 	}
 
 	// Index the shallowest axis branchlessly to avoid ~50% branch mispredictions across random box pairs.
 	let axis = shallowest_axis(overlap);
+	if !overlap[axis].is_finite() {
+		return None;
+	}
 	// Only the selected axis contributes to the normal's orientation. The sign points from A's center to B's.
-	let a_center = a_min[axis] + (a_max[axis] - a_min[axis]) * 0.5;
-	let b_center = b_min[axis] + (b_max[axis] - b_min[axis]) * 0.5;
+	let a_center = a_min[axis] * 0.5 + a_max[axis] * 0.5;
+	let b_center = b_min[axis] * 0.5 + b_max[axis] * 0.5;
 	let sign = signed_axis(b_center - a_center);
 	// The contact points lie on the facing surfaces of the boxes, in the middle of the overlap.
-	let mut point_on_a: [f32; 3] = std::array::from_fn(|axis| (overlap_min[axis] + overlap_max[axis]) * 0.5);
+	let mut point_on_a: [f32; 3] = std::array::from_fn(|axis| overlap_min[axis] * 0.5 + overlap_max[axis] * 0.5);
 	let mut point_on_b = point_on_a;
 	(point_on_a[axis], point_on_b[axis]) = if sign > 0.0 {
 		(a_max[axis], b_min[axis])
@@ -250,6 +314,9 @@ fn shallowest_axis([overlap_x, overlap_y, overlap_z]: [f32; 3]) -> usize {
 
 /// Returns the contact between a sphere and an axis-aligned box.
 pub fn sphere_vs_aabb<Space>(sphere: &Sphere<Space>, aabb: &AABB<Space>) -> Option<Intersection<Space>> {
+	if !is_valid_sphere(sphere) || !aabb.is_valid() {
+		return None;
+	}
 	let center = sphere.center();
 	let closest = Point::new(
 		center.x().clamp(aabb.min().x(), aabb.max().x()),
@@ -258,17 +325,28 @@ pub fn sphere_vs_aabb<Space>(sphere: &Sphere<Space>, aabb: &AABB<Space>) -> Opti
 	);
 	let toward_box = closest - center;
 	let distance_squared = toward_box.length_squared();
-	if distance_squared > sphere.radius() * sphere.radius() {
+	if !is_at_most(distance_squared, sphere.radius() * sphere.radius()) {
 		return None;
 	}
 
-	if let Ok((normal, distance)) = toward_box.normalize_with_length() {
-		return Some(Intersection {
-			normal,
-			depth: sphere.radius() - distance,
-			point_on_a: center + normal * sphere.radius(),
-			point_on_b: closest,
-		});
+	match toward_box.normalize_with_length() {
+		Ok((normal, distance)) => {
+			if !distance_squared.is_finite() && !is_at_most(distance, sphere.radius()) {
+				return None;
+			}
+			let depth = (sphere.radius() - distance).max(0.0);
+			if !depth.is_finite() {
+				return None;
+			}
+			return Some(Intersection {
+				normal,
+				depth,
+				point_on_a: center + normal * sphere.radius(),
+				point_on_b: closest,
+			});
+		}
+		Err(crate::NormalizationError::NonFinite) => return None,
+		Err(crate::NormalizationError::ZeroLength) => {}
 	}
 
 	// A center inside the box clamps to itself; select the nearest face for a stable separation direction.
@@ -286,6 +364,10 @@ pub fn sphere_vs_aabb<Space>(sphere: &Sphere<Space>, aabb: &AABB<Space>) -> Opti
 	} else {
 		(0, face_distance.x())
 	};
+	let depth = sphere.radius() + nearest_face;
+	if !nearest_face.is_finite() || !depth.is_finite() {
+		return None;
+	}
 	let sign = match axis {
 		0 => signed_axis(delta.x()),
 		1 => signed_axis(delta.y()),
@@ -297,7 +379,7 @@ pub fn sphere_vs_aabb<Space>(sphere: &Sphere<Space>, aabb: &AABB<Space>) -> Opti
 
 	Some(Intersection {
 		normal,
-		depth: sphere.radius() + nearest_face,
+		depth,
 		point_on_a: center + normal * sphere.radius(),
 		point_on_b,
 	})
@@ -305,6 +387,9 @@ pub fn sphere_vs_aabb<Space>(sphere: &Sphere<Space>, aabb: &AABB<Space>) -> Opti
 
 /// Returns the contact between an overlapping/touching capsule (shape A) and sphere.
 pub fn capsule_vs_sphere<Space>(capsule: &Capsule<Space>, sphere: &Sphere<Space>) -> Option<Intersection<Space>> {
+	if !is_valid_capsule(capsule) || !is_valid_sphere(sphere) {
+		return None;
+	}
 	// A capsule is a swept sphere, so reduce to the sphere at the segment's closest point.
 	let nearest = closest_point_on_segment(capsule.start(), capsule.end(), sphere.center());
 	sphere_vs_sphere(&Sphere::new(nearest, capsule.radius()), sphere)
@@ -312,12 +397,18 @@ pub fn capsule_vs_sphere<Space>(capsule: &Capsule<Space>, sphere: &Sphere<Space>
 
 /// Returns the contact between two overlapping/touching capsules (midpoint of shared stretch when parallel).
 pub fn capsule_vs_capsule<Space>(a: &Capsule<Space>, b: &Capsule<Space>) -> Option<Intersection<Space>> {
+	if !is_valid_capsule(a) || !is_valid_capsule(b) {
+		return None;
+	}
 	let (on_a, on_b) = closest_points_between_segments([a.start(), a.end()], [b.start(), b.end()]);
 	sphere_vs_sphere(&Sphere::new(on_a, a.radius()), &Sphere::new(on_b, b.radius()))
 }
 
 /// Returns the contact between a capsule (shape A) and AABB (midpoint on parallel face, or deepest endpoint/midpoint if penetrating).
 pub fn capsule_vs_aabb<Space>(capsule: &Capsule<Space>, aabb: &AABB<Space>) -> Option<Intersection<Space>> {
+	if !is_valid_capsule(capsule) || !aabb.is_valid() {
+		return None;
+	}
 	let nearest = closest_point_on_segment_to_aabb(capsule.start(), capsule.end(), aabb);
 	sphere_vs_aabb(&Sphere::new(nearest, capsule.radius()), aabb)
 }
@@ -559,9 +650,15 @@ impl<Space> ObbOverlap<Space> {
 
 /// SAT minimum-overlap result between two OBBs without contact points (`None` if separated); see [`obb_vs_obb`].
 pub fn obb_overlap<Space>(a: &OrientedBox<Space>, b: &OrientedBox<Space>) -> Option<ObbOverlap<Space>> {
+	if !is_valid_obb(a) || !is_valid_obb(b) {
+		return None;
+	}
 	let (a_axes, b_axes) = (a.axes().map(UnitVector::into_vector), b.axes().map(UnitVector::into_vector));
 	let (a_half, b_half) = (a.half_extents(), b.half_extents());
 	let between = b.center() - a.center();
+	if !is_finite_vector(between) {
+		return None;
+	}
 
 	// 15-axis SAT in `a`'s frame (`turn` = B axes in A frame, `offset` = B center in A frame).
 	let turn: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| a_axes[i].dot(b_axes[j])));
@@ -580,7 +677,7 @@ pub fn obb_overlap<Space>(a: &OrientedBox<Space>, b: &OrientedBox<Space>) -> Opt
 	for i in 0..3 {
 		let reach = a_half[i] + (0..3).map(|j| b_half[j] * spread[i][j]).sum::<f32>();
 		let depth = reach - offset[i].abs();
-		if depth < 0.0 {
+		if !(depth >= 0.0 && depth.is_finite()) {
 			return None;
 		}
 		shallowest_side(depth, offset[i], ObbSeparation::SideOfA(i));
@@ -589,7 +686,7 @@ pub fn obb_overlap<Space>(a: &OrientedBox<Space>, b: &OrientedBox<Space>) -> Opt
 		let along: f32 = (0..3).map(|i| offset[i] * turn[i][j]).sum();
 		let reach = (0..3).map(|i| a_half[i] * spread[i][j]).sum::<f32>() + b_half[j];
 		let depth = reach - along.abs();
-		if depth < 0.0 {
+		if !(depth >= 0.0 && depth.is_finite()) {
 			return None;
 		}
 		shallowest_side(depth, along, ObbSeparation::SideOfB(j));
@@ -605,7 +702,7 @@ pub fn obb_overlap<Space>(a: &OrientedBox<Space>, b: &OrientedBox<Space>) -> Opt
 			let (j1, j2) = ((j + 1) % 3, (j + 2) % 3);
 			// Edges that run the same way have no direction square to both that the sides do not already cover.
 			let length_squared = length_squared_of(turn[i][j]);
-			if length_squared < 1e-6 {
+			if !is_at_least(length_squared, 1e-6) {
 				continue;
 			}
 			let along = offset[i2] * turn[i1][j] - offset[i1] * turn[i2][j];
@@ -614,13 +711,15 @@ pub fn obb_overlap<Space>(a: &OrientedBox<Space>, b: &OrientedBox<Space>) -> Opt
 				+ b_half[j1] * spread[i][j2]
 				+ b_half[j2] * spread[i][j1];
 			let overlap = reach - along.abs();
-			if overlap < 0.0 {
+			if !(overlap >= 0.0 && overlap.is_finite()) {
 				return None;
 			}
 			if least > 0.0 && overlap * overlap < least * least * length_squared {
 				let depth = overlap / length_squared.sqrt();
-				crossing = Some((depth, along, ObbSeparation::Edges(i, j)));
-				least = clearly_under(depth);
+				if depth.is_finite() {
+					crossing = Some((depth, along, ObbSeparation::Edges(i, j)));
+					least = clearly_under(depth);
+				}
 			}
 		}
 	}
@@ -658,16 +757,20 @@ fn length_squared_of(cosine: f32) -> f32 {
 
 /// Returns the entry and exit distances where `ray` intersects `sphere`.
 pub fn ray_vs_sphere<Space>(ray: &Ray<Space>, sphere: &Sphere<Space>) -> Option<(f32, f32)> {
+	if !is_valid_ray(ray) || !is_valid_sphere(sphere) {
+		return None;
+	}
 	let offset = sphere.center() - ray.origin();
 	let projection = ray.direction().dot(offset);
 	let perpendicular_squared = offset.length_squared() - projection * projection;
 	let radius_squared = sphere.radius() * sphere.radius();
-	if perpendicular_squared > radius_squared {
+	if !is_at_most(perpendicular_squared, radius_squared) {
 		return None;
 	}
 
 	let half_chord = (radius_squared - perpendicular_squared).max(0.0).sqrt();
-	Some((projection - half_chord, projection + half_chord))
+	let (entry, exit) = (projection - half_chord, projection + half_chord);
+	(entry.is_finite() && exit.is_finite()).then_some((entry, exit))
 }
 
 /// Returns the first sphere contact reached while both spheres move for `dt` seconds.
@@ -678,22 +781,29 @@ pub fn sphere_vs_sphere_dynamic<Space>(
 	b_velocity: Vector<Space>,
 	dt: f32,
 ) -> Option<DynamicIntersection<Space>> {
-	let displacement = (a_velocity - b_velocity) * dt;
-	let Ok((direction, travel_distance)) = displacement.normalize_with_length() else {
-		return collision_at_time(sphere_a, sphere_b, a_velocity, b_velocity, 0.0);
-	};
-	if !travel_distance.is_finite() {
-		return collision_at_time(sphere_a, sphere_b, a_velocity, b_velocity, 0.0);
+	if !is_valid_sphere(sphere_a)
+		|| !is_valid_sphere(sphere_b)
+		|| !is_finite_vector(a_velocity)
+		|| !is_finite_vector(b_velocity)
+		|| !dt.is_finite()
+		|| dt < 0.0
+	{
+		return None;
 	}
+	let displacement = (a_velocity - b_velocity) * dt;
+	let (direction, travel_distance) = match displacement.normalize_with_length() {
+		Ok((direction, travel_distance)) if travel_distance.is_finite() => (direction, travel_distance),
+		Ok(_) | Err(crate::NormalizationError::NonFinite) => return None,
+		Err(crate::NormalizationError::ZeroLength) => {
+			return collision_at_time(sphere_a, sphere_b, a_velocity, b_velocity, 0.0);
+		}
+	};
 	let expanded = Sphere::new(sphere_b.center(), sphere_a.radius() + sphere_b.radius());
 	let (entry, exit) = ray_vs_sphere(&Ray::new(sphere_a.center(), direction), &expanded)?;
-	if exit < 0.0 {
+	if !is_at_least(exit, 0.0) || !is_at_most(entry, travel_distance) {
 		return None;
 	}
-	let fraction = (entry.max(0.0) / travel_distance).min(1.0);
-	if entry > travel_distance {
-		return None;
-	}
+	let fraction = (entry.max(0.0) / travel_distance).clamp(0.0, 1.0);
 
 	collision_at_time(sphere_a, sphere_b, a_velocity, b_velocity, fraction * dt)
 }
@@ -707,6 +817,9 @@ fn collision_at_time<Space>(
 ) -> Option<DynamicIntersection<Space>> {
 	let moved_a = Sphere::new(sphere_a.center() + a_velocity * toi, sphere_a.radius());
 	let moved_b = Sphere::new(sphere_b.center() + b_velocity * toi, sphere_b.radius());
+	if !is_valid_sphere(&moved_a) || !is_valid_sphere(&moved_b) || !toi.is_finite() {
+		return None;
+	}
 	if moved_a.center() == moved_b.center() {
 		// Coincident centers have no geometric normal; derive it from relative velocity directly.
 		let normal = (b_velocity - a_velocity)
@@ -1207,5 +1320,123 @@ mod tests {
 		// Exits through +X once its far edge (sqrt(0.125) behind center) clears the side.
 		assert!((contact.normal().into_vector() - Vector::new(1.0, 0.0, 0.0)).length() <= 1e-5);
 		assert_float_eq_with_epsilon!(contact.depth(), 0.5 + 0.125f32.sqrt(), 1e-5);
+	}
+
+	#[test]
+	fn non_finite_and_negative_inputs_never_panic_or_produce_phantom_contacts() {
+		let valid_aabb: AABB<WorldSpace> = AABB::new(Point::new(-1.0, -1.0, -1.0), Point::new(1.0, 1.0, 1.0));
+		let nan_aabb: AABB<WorldSpace> = AABB::new(Point::new(f32::NAN, -1.0, -1.0), Point::new(1.0, 1.0, 1.0));
+		let inf_aabb: AABB<WorldSpace> = AABB::new(Point::new(f32::NEG_INFINITY, -1.0, -1.0), Point::new(1.0, 1.0, 1.0));
+
+		let valid_sphere: Sphere<WorldSpace> = Sphere::new(Point::origin(), 1.0);
+		let nan_sphere: Sphere<WorldSpace> = Sphere::new(Point::new(f32::NAN, 0.0, 0.0), 1.0);
+		let nan_radius_sphere: Sphere<WorldSpace> = Sphere::new(Point::origin(), f32::NAN);
+		let neg_sphere: Sphere<WorldSpace> = Sphere::new(Point::origin(), -1.0);
+
+		let valid_capsule = standing_capsule();
+		let nan_capsule = Capsule::new(Point::new(f32::NAN, 0.0, 0.0), Point::new(0.0, 1.0, 0.0), 0.5);
+		let neg_capsule = Capsule::new(Point::origin(), Point::new(0.0, 1.0, 0.0), -0.5);
+
+		let valid_ray: Ray<WorldSpace> = Ray::new(Point::new(0.0, 0.0, -5.0), UnitVector::z_axis());
+		let nan_ray: Ray<WorldSpace> = Ray::new(Point::new(f32::NAN, 0.0, -5.0), UnitVector::z_axis());
+
+		let level = crate::Orientation::identity();
+		let valid_obb = oriented([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], level);
+		let nan_center_obb = oriented([f32::NAN, 0.0, 0.0], [1.0, 1.0, 1.0], level);
+		let nan_extent_obb = oriented([0.0, 0.0, 0.0], [f32::NAN, 1.0, 1.0], level);
+		let inf_extent_obb = oriented([0.0, 0.0, 0.0], [f32::INFINITY, 1.0, 1.0], level);
+
+		// AABB vs AABB
+		assert_eq!(aabb_vs_aabb(&nan_aabb, &valid_aabb), None);
+		assert_eq!(aabb_vs_aabb(&valid_aabb, &nan_aabb), None);
+		assert_eq!(aabb_vs_aabb(&inf_aabb, &valid_aabb), None);
+
+		// Ray vs AABB
+		assert_eq!(ray_aabb_intersection(&valid_ray, &nan_aabb), None);
+		assert_eq!(ray_aabb_intersection(&valid_ray, &inf_aabb), None);
+		assert_eq!(ray_aabb_intersection(&nan_ray, &valid_aabb), None);
+
+		// Sphere vs Sphere
+		assert_eq!(sphere_vs_sphere(&nan_sphere, &valid_sphere), None);
+		assert_eq!(sphere_vs_sphere(&nan_radius_sphere, &valid_sphere), None);
+		assert_eq!(sphere_vs_sphere(&neg_sphere, &valid_sphere), None);
+		assert_eq!(sphere_vs_sphere(&neg_sphere, &neg_sphere), None);
+
+		// Sphere vs AABB (must not panic in clamp on NaN/Inf AABB)
+		assert_eq!(sphere_vs_aabb(&valid_sphere, &nan_aabb), None);
+		assert_eq!(sphere_vs_aabb(&valid_sphere, &inf_aabb), None);
+		assert_eq!(sphere_vs_aabb(&nan_sphere, &valid_aabb), None);
+		assert_eq!(sphere_vs_aabb(&nan_radius_sphere, &valid_aabb), None);
+		assert_eq!(sphere_vs_aabb(&neg_sphere, &valid_aabb), None);
+
+		// Capsule queries (must not panic in clamp on NaN/Inf AABB)
+		assert_eq!(capsule_vs_aabb(&valid_capsule, &nan_aabb), None);
+		assert_eq!(capsule_vs_aabb(&valid_capsule, &inf_aabb), None);
+		assert_eq!(capsule_vs_aabb(&nan_capsule, &valid_aabb), None);
+		assert_eq!(capsule_vs_aabb(&neg_capsule, &valid_aabb), None);
+		assert_eq!(capsule_vs_sphere(&nan_capsule, &valid_sphere), None);
+		assert_eq!(capsule_vs_sphere(&neg_capsule, &valid_sphere), None);
+		assert_eq!(capsule_vs_capsule(&nan_capsule, &valid_capsule), None);
+		assert_eq!(capsule_vs_capsule(&neg_capsule, &valid_capsule), None);
+
+		// OBB vs OBB
+		assert_eq!(obb_overlap(&nan_center_obb, &valid_obb), None);
+		assert_eq!(obb_overlap(&nan_extent_obb, &valid_obb), None);
+		assert_eq!(obb_overlap(&inf_extent_obb, &valid_obb), None);
+		assert_eq!(obb_vs_obb(&nan_center_obb, &valid_obb), None);
+
+		// Ray vs Sphere
+		assert_eq!(ray_vs_sphere(&nan_ray, &valid_sphere), None);
+		assert_eq!(ray_vs_sphere(&valid_ray, &nan_sphere), None);
+		assert_eq!(ray_vs_sphere(&valid_ray, &nan_radius_sphere), None);
+		assert_eq!(ray_vs_sphere(&valid_ray, &neg_sphere), None);
+
+		// Frustum check rejects negative and non-finite spheres
+		let planes: [Plane<WorldSpace>; 6] = [
+			Plane::new(UnitVector::x_axis(), 10.0),
+			Plane::new(-UnitVector::x_axis(), 10.0),
+			Plane::new(UnitVector::y_axis(), 10.0),
+			Plane::new(-UnitVector::y_axis(), 10.0),
+			Plane::new(UnitVector::z_axis(), 10.0),
+			Plane::new(-UnitVector::z_axis(), 10.0),
+		];
+		assert!(!sphere_in_frustum(&neg_sphere, &planes));
+		assert!(!sphere_in_frustum(&nan_sphere, &planes));
+		assert!(!sphere_in_frustum(&nan_radius_sphere, &planes));
+	}
+
+	#[test]
+	fn dynamic_spheres_reject_negative_or_non_finite_time_velocities_and_spheres() {
+		let first: Sphere<WorldSpace> = Sphere::new(Point::origin(), 1.0);
+		let second = Sphere::new(Point::new(4.0, 0.0, 0.0), 1.0);
+		let overlapping = Sphere::new(Point::new(0.5, 0.0, 0.0), 1.0);
+		let approach_a = Vector::new(1.0, 0.0, 0.0);
+		let approach_b = Vector::new(-1.0, 0.0, 0.0);
+
+		// Negative or non-finite dt always returns None, even for initially overlapping or receding spheres.
+		assert_eq!(sphere_vs_sphere_dynamic(&first, &second, -approach_a, -approach_b, -2.0), None);
+		assert_eq!(sphere_vs_sphere_dynamic(&first, &overlapping, Vector::zero(), Vector::zero(), -1.0), None);
+		assert_eq!(sphere_vs_sphere_dynamic(&first, &overlapping, Vector::zero(), Vector::zero(), f32::NAN), None);
+		assert_eq!(sphere_vs_sphere_dynamic(&first, &overlapping, Vector::zero(), Vector::zero(), f32::INFINITY), None);
+		assert_eq!(sphere_vs_sphere_dynamic(&first, &overlapping, Vector::zero(), Vector::zero(), f32::NEG_INFINITY), None);
+
+		// Non-finite velocities always return None, even if spheres start overlapping.
+		assert_eq!(
+			sphere_vs_sphere_dynamic(&first, &overlapping, Vector::new(f32::NAN, 0.0, 0.0), Vector::zero(), 1.0),
+			None
+		);
+		assert_eq!(
+			sphere_vs_sphere_dynamic(&first, &overlapping, Vector::zero(), Vector::new(f32::INFINITY, 0.0, 0.0), 1.0),
+			None
+		);
+
+		// Invalid spheres return None.
+		let negative = Sphere::new(Point::origin(), -1.0);
+		assert_eq!(sphere_vs_sphere_dynamic(&negative, &negative, Vector::zero(), Vector::zero(), 1.0), None);
+		assert_eq!(sphere_vs_sphere_dynamic(&negative, &first, approach_a, approach_b, 2.0), None);
+
+		// Zero dt still detects initial overlap and rejects separated spheres.
+		assert!(sphere_vs_sphere_dynamic(&first, &overlapping, approach_a, approach_b, 0.0).is_some());
+		assert_eq!(sphere_vs_sphere_dynamic(&first, &second, approach_a, approach_b, 0.0), None);
 	}
 }

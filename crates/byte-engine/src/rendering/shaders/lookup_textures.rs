@@ -71,9 +71,10 @@ pub(crate) fn create_lookup_texture(
 			.host_access(ghi::HostAccess::Write)
 			.length(layout.padded_size),
 	);
-	// SAFETY: No GPU work has used the new staging buffer, and the mapping ends before the copy is recorded.
+	// SAFETY: No GPU work has used the new staging buffer, the returned slice does not outlive the buffer, and
+	// the mapping ends before the copy is recorded.
 	#[allow(unsafe_code)]
-	let staging_bytes = unsafe { context.map_unsynchronized(staging) }.into_bytes();
+	let staging_bytes = unsafe { context.map_unsynchronized(staging).into_bytes() };
 	layout.write_rows(staging_bytes, pixels, layout.compact_bytes_per_row);
 	let copy = layout.copy(staging.into(), 0, image.into(), 0);
 	pending.record(move |recording| {

@@ -499,9 +499,15 @@ impl Properties<'_, Image> {
 #[track_caller]
 pub(super) fn assert_rgba_len(width: u32, height: u32, source: &ImageSource) {
 	if let Some(pixels) = source.pixels() {
+		let expected = (width as usize)
+			.checked_mul(height as usize)
+			.and_then(|texels| texels.checked_mul(4))
+			.expect(
+				"RGBA image dimensions overflowed byte length. The most likely cause is an invalid width or height. Pass dimensions whose width * height * 4 fits in memory.",
+			);
 		assert_eq!(
 			pixels.len(),
-			width as usize * height as usize * 4,
+			expected,
 			"RGBA image data must contain exactly width * height * 4 bytes"
 		);
 	}
@@ -516,4 +522,20 @@ pub(in super::super) fn detached_container(setup: impl Setup<Container>) -> Cont
 		unreachable!("the element was made as a container");
 	};
 	container
+}
+
+#[cfg(test)]
+mod tests {
+	use super::assert_rgba_len;
+	use crate::ui::components::image::ImageSource;
+
+	#[test]
+	fn assert_rgba_len_detects_dimension_overflow_instead_of_wrapping() {
+		let source = ImageSource::from(Vec::<u8>::new());
+		// On 64-bit, `u32::MAX * u32::MAX * 4` fits in usize (~7.3e19 > u64::MAX = 1.8e19 -> OVERFLOWS u64!).
+		let overflow = std::panic::catch_unwind(|| assert_rgba_len(u32::MAX, u32::MAX, &source));
+		assert!(overflow.is_err());
+		// 0x0 with empty slice matches cleanly.
+		assert_rgba_len(0, 0, &source);
+	}
 }

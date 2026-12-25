@@ -85,11 +85,13 @@ impl ChannelServer {
 				peer.send_outbound();
 				match outcome {
 					DatagramOutcome::Connected { id } => self.events.push(Events::ClientConnected { id }),
-					DatagramOutcome::Disconnected { id } => self.events.push(Events::ClientDisconnected { id }),
-					DatagramOutcome::Handled | DatagramOutcome::Dropped(_) => {}
+					DatagramOutcome::Disconnected { id: Some(id) } => self.events.push(Events::ClientDisconnected { id }),
+					DatagramOutcome::Disconnected { id: None }
+					| DatagramOutcome::Handled
+					| DatagramOutcome::Dropped(_) => {}
 				}
 			}
-			if let DatagramOutcome::Disconnected { id } = peer.pipeline.advance(current_time, &mut peer.outbound) {
+			if let DatagramOutcome::Disconnected { id: Some(id) } = peer.pipeline.advance(current_time, &mut peer.outbound) {
 				self.events.push(Events::ClientDisconnected { id });
 			}
 			peer.send_outbound();
@@ -102,7 +104,7 @@ impl ChannelServer {
 	/// Queues a payload for every connected client.
 	pub fn send(&mut self, reliable: bool, data: Payload) {
 		for peer in self.peers.iter_mut().filter(|peer| peer.pipeline.is_connected()) {
-			peer.pipeline.send(reliable, data);
+			let _ = peer.pipeline.send(reliable, data);
 		}
 	}
 
@@ -130,7 +132,7 @@ impl ChannelClient {
 
 	/// Queues a payload for the server. The next [`Self::update`] sends it.
 	pub fn send(&mut self, reliable: bool, data: Payload) {
-		self.0.pipeline.send(reliable, data);
+		let _ = self.0.pipeline.send(reliable, data);
 	}
 
 	/// Reads every datagram the server sent, then sends handshake, payload, retry, and keepalive datagrams.

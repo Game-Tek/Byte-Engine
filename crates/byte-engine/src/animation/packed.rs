@@ -135,7 +135,7 @@ impl<'a> PackedAnimation<'a> {
 		}
 		// Place the time once per timeline; every curve on it reads the same two rows. Most clips have one timeline,
 		// so only the timelines the clip has are written.
-		let placed: smallvec::SmallVec<[KeySpan; STACK_TIMELINES]> =
+		let placed: smallvec::SmallVec<[Option<KeySpan>; STACK_TIMELINES]> =
 			timelines.iter().map(|timeline| self.place(timeline, time)).collect();
 		let placed = placed.as_slice();
 		let mut place = |channel| placed[timeline_of(channel)];
@@ -150,7 +150,7 @@ impl<'a> PackedAnimation<'a> {
 	pub(crate) fn sample_nodes(self, time: f32, targets: &TrackTargets, nodes: &[u32], output: &mut [LocalTransform]) {
 		let (tracks, timelines) = (self.tracks(), self.timelines());
 		// The nodes' curves usually share one timeline, so the latest placement serves the next curve too.
-		let mut placed: Option<(usize, KeySpan)> = None;
+		let mut placed: Option<(usize, Option<KeySpan>)> = None;
 		let mut place = |channel| {
 			let timeline = timeline_of(channel);
 			match placed {
@@ -186,30 +186,38 @@ impl<'a> PackedAnimation<'a> {
 			scale_offset,
 		]: &[u32; TRACK_WORDS],
 		local: &mut LocalTransform,
-		place: &mut impl FnMut(u32) -> KeySpan,
+		place: &mut impl FnMut(u32) -> Option<KeySpan>,
 	) {
-		if translation != NONE {
-			local.translation = self.sample_channel(translation, translation_offset, place(translation));
+		if translation != NONE
+			&& let Some(rows) = place(translation)
+		{
+			local.translation = self.sample_channel(translation, translation_offset, rows);
 		}
-		if rotation != NONE {
-			local.rotation = self.sample_channel(rotation, rotation_offset, place(rotation));
+		if rotation != NONE
+			&& let Some(rows) = place(rotation)
+		{
+			local.rotation = self.sample_channel(rotation, rotation_offset, rows);
 		}
-		if scale != NONE {
-			local.scale = self.sample_channel(scale, scale_offset, place(scale));
+		if scale != NONE
+			&& let Some(rows) = place(scale)
+		{
+			local.scale = self.sample_channel(scale, scale_offset, rows);
 		}
 	}
 
 	/// Places `time` on `timeline`: the words where the rows its curves read start, and how far between them it lies.
-	fn place(self, &[key_count, times, rows, row_words]: &[u32; TIMELINE_WORDS], time: f32) -> KeySpan {
-		let times = &self.words[times as usize..][..key_count as usize];
-		let keys = KeySpan::find(times, time, |bits| f32::from_bits(*bits));
+	fn place(self, &[key_count, times, rows, row_words]: &[u32; TIMELINE_WORDS], time: f32) -> Option<KeySpan> {
+		let start = times as usize;
+		let end = start.checked_add(key_count as usize)?;
+		let times = self.words.get(start..end)?;
+		let keys = KeySpan::find(times, time, |bits| f32::from_bits(*bits))?;
 		let row = |key: usize| rows as usize + key * row_words as usize;
-		KeySpan {
+		Some(KeySpan {
 			step: row(keys.step),
 			lower: row(keys.lower),
 			upper: row(keys.upper),
 			..keys
-		}
+		})
 	}
 
 	/// Interpolates one channel between the rows `rows` placed, where the channel's curve starts `offset` words into
@@ -311,9 +319,9 @@ fn pack_data(duration: f32, frame_rate: Option<f32>, tracks: Vec<NodeTrack>) -> 
 	for track in tracks {
 		// Array elements evaluate left to right, so each timeline's rows keep translation, rotation, scale order.
 		let [translation, rotation, scale] = [
-			track.translation.map(|curve| pack_curve(curve, &mut timelines)),
-			track.rotation.map(|curve| pack_curve(curve, &mut timelines)),
-			track.scale.map(|curve| pack_curve(curve, &mut timelines)),
+			track.translation.and_then(|curve| pack_curve(curve, &mut timelines)),
+			track.rotation.and_then(|curve| pack_curve(curve, &mut timelines)),
+			track.scale.and_then(|curve| pack_curve(curve, &mut timelines)),
 		]
 		.map(|channel| channel.unwrap_or((NONE, 0)));
 		packed_tracks.push([
@@ -373,16 +381,16 @@ fn pack_data(duration: f32, frame_rate: Option<f32>, tracks: Vec<NodeTrack>) -> 
 fn pack_curve<V: CurveValue<N>, T: CurveComponents<N>, const N: usize>(
 	curve: Curve<V, T>,
 	timelines: &mut Vec<PackedTimeline>,
-) -> (u32, u32) {
+) -> Option<(u32, u32)> {
 	let mut words = Vec::new();
-	let (interpolation, times) = match curve {
+	let (interpolation, times, words_per_key) = match curve {
 		Curve::Step { times, values } => {
 			words.extend(values.into_iter().flat_map(stored_key).map(f32::to_bits));
-			(CurveInterpolation::Step, times)
+			(CurveInterpolation::Step, times, N)
 		}
 		Curve::Linear { times, values } => {
 			words.extend(values.into_iter().flat_map(stored_key).map(f32::to_bits));
-			(CurveInterpolation::Linear, times)
+			(CurveInterpolation::Linear, times, N)
 		}
 		Curve::CubicSpline {
 			times,
@@ -397,9 +405,12 @@ fn pack_curve<V: CurveValue<N>, T: CurveComponents<N>, const N: usize>(
 						.map(f32::to_bits),
 				);
 			}
-			(CurveInterpolation::CubicSpline, times)
+			(CurveInterpolation::CubicSpline, times, 3 * N)
 		}
 	};
+	if times.is_empty() || words.len() != times.len().saturating_mul(words_per_key) {
+		return None;
+	}
 	// Curves share a timeline only when their key times match exactly, so sharing never changes a sample.
 	let same_times = |timeline: &PackedTimeline| {
 		timeline.times.len() == times.len()
@@ -418,9 +429,9 @@ fn pack_curve<V: CurveValue<N>, T: CurveComponents<N>, const N: usize>(
 	};
 	let timeline = &mut timelines[index];
 	let offset = timeline.row_words;
-	timeline.row_words += (words.len() / timeline.times.len()) as u32;
+	timeline.row_words += words_per_key as u32;
 	timeline.curves.push(words);
-	(((index as u32) << 2) | interpolation as u32, offset)
+	Some((((index as u32) << 2) | interpolation as u32, offset))
 }
 
 /// Returns the components that sampling would rebuild from `key`, which normalizes rotations ahead of time.
@@ -606,5 +617,52 @@ mod tests {
 		clip.sample_pose(0.0, &targets, &mut output);
 
 		assert_eq!(output[0].translation, math::Vector::new(2.0, 0.0, 0.0));
+	}
+
+	#[test]
+	fn packing_and_sampling_empty_curves_falls_back_to_rest_pose() {
+		let rest = LocalTransform {
+			translation: math::Vector::new(4.0, 5.0, 6.0),
+			..LocalTransform::identity()
+		};
+		let skeleton = Skeleton {
+			nodes: vec![test_node(Some("Root"), None, rest)],
+			root_bone: None,
+		};
+		let animation = Animation {
+			name: None,
+			skeleton: Link::new("empty-curves.skeleton"),
+			duration: 1.0,
+			frame_rate: None,
+			tracks: vec![NodeTrack {
+				node: 0,
+				translation: Some(TranslationCurve::Linear {
+					times: Box::from([]),
+					values: Box::from([]),
+				}),
+				rotation: Some(RotationCurve::Step {
+					times: Box::from([]),
+					values: Box::from([]),
+				}),
+				scale: Some(ScaleCurve::CubicSpline {
+					times: Box::from([]),
+					values: Box::from([]),
+					tangents: Box::new(CubicTangents {
+						in_tangents: Box::from([]),
+						out_tangents: Box::from([]),
+					}),
+				}),
+			}],
+			root_displacement: None,
+			events: Vec::new(),
+		};
+		let packed = PackedAnimationData::from_resource(animation, None);
+		let clip = PackedAnimation::from_words(&packed.data);
+		let targets = TrackTargets::by_name(clip, &skeleton, &skeleton);
+		let mut output = [LocalTransform::identity()];
+
+		clip.sample_pose(0.5, &targets, &mut output);
+
+		assert_eq!(output[0], rest);
 	}
 }

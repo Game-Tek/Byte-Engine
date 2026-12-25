@@ -1096,6 +1096,9 @@ use crate::ResourceId;
 use crate::r#async::read;
 use crate::resource::reader::MappedFileBacking;
 
+/// Generous upper bound on a single source asset file read into memory (4 GiB).
+const MAX_SOURCE_ASSET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 /// Loads the exact source file without looking for or parsing an adjacent BEAD sidecar.
 ///
 /// Paths are relative to `base_path`. Request settings separately through [`StorageBackend::load_sidecar`].
@@ -1104,7 +1107,9 @@ pub async fn read_asset_from_source<'a>(
 	base_path: Option<&'a std::path::Path>,
 	allocator: &'a dyn Allocator,
 ) -> Result<AssetStorageBytes<'a>, SourceError> {
-	let base = url.get_base();
+	let Some(base) = url.try_get_base() else {
+		return Err(SourceError::Missing);
+	};
 
 	// No file can hold a web address.
 	if base.as_ref().starts_with("http://") || base.as_ref().starts_with("https://") {
@@ -1112,13 +1117,36 @@ pub async fn read_asset_from_source<'a>(
 	}
 
 	let base_path = base_path.unwrap_or(std::path::Path::new(""));
+	let path = storage_backend::source_path(base_path, base.as_ref()).map_err(|_| SourceError::Unreadable)?;
 	// Asset IDs are case-sensitive on every platform, so a case-insensitive file system doesn't read a file whose name
 	// only differs in case.
 	if !path_has_exact_case(base_path, base.as_ref())? {
 		return Err(SourceError::Missing);
 	}
-	let path = base_path.join(base.as_ref());
+	ensure_file_symlink_stays_in_root(base_path, &path)?;
 	read_asset_bytes(&path, allocator).await
+}
+
+/// Rejects a file symbolic link whose target resolves outside `base_path`, while still allowing intentional linked
+/// asset directories (such as `byte_engine`).
+pub(crate) fn ensure_file_symlink_stays_in_root(base_path: &std::path::Path, path: &std::path::Path) -> Result<(), SourceError> {
+	let Ok(link_meta) = std::fs::symlink_metadata(path) else {
+		return Ok(());
+	};
+	if !link_meta.file_type().is_symlink() {
+		return Ok(());
+	}
+	let root = if base_path.as_os_str().is_empty() {
+		std::path::Path::new(".")
+	} else {
+		base_path
+	};
+	let canonical_root = std::fs::canonicalize(root).map_err(SourceError::from)?;
+	let canonical_target = std::fs::canonicalize(path).map_err(SourceError::from)?;
+	if !canonical_target.starts_with(&canonical_root) {
+		return Err(SourceError::Unreadable);
+	}
+	Ok(())
 }
 
 /// Returns whether every component of `relative`, under `base`, names a directory entry spelled exactly as written.
@@ -1181,15 +1209,30 @@ async fn read_asset_bytes<'a>(
 	path: &std::path::Path,
 	allocator: &'a dyn Allocator,
 ) -> Result<AssetStorageBytes<'a>, SourceError> {
+	// Stat before opening so FIFOs, sockets, and device nodes such as `/dev/zero` are rejected without blocking.
+	let metadata = std::fs::metadata(path)?;
+	if !metadata.is_file() || metadata.len() > MAX_SOURCE_ASSET_BYTES {
+		return Err(SourceError::Unreadable);
+	}
 	let file = std::fs::File::open(path)?;
+	let open_metadata = file.metadata()?;
+	if !open_metadata.is_file() || open_metadata.len() > MAX_SOURCE_ASSET_BYTES {
+		return Err(SourceError::Unreadable);
+	}
 	match MappedFileBacking::new(&file) {
 		Ok(mapped_file) => Ok(AssetStorageBytes::MappedFile(mapped_file)),
 		Err(_) => {
 			// Mapping can fail where reading doesn't, such as for an empty file.
 			drop(file);
 			let source_bytes = read(path).await?;
+			if source_bytes.len() as u64 > MAX_SOURCE_ASSET_BYTES {
+				return Err(SourceError::Unreadable);
+			}
 
-			let mut source_data = Vec::with_capacity_in(source_bytes.len(), allocator);
+			let mut source_data = Vec::new_in(allocator);
+			source_data
+				.try_reserve_exact(source_bytes.len())
+				.map_err(|_| SourceError::Unreadable)?;
 
 			source_data.extend_from_slice(&source_bytes);
 

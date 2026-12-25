@@ -25,18 +25,20 @@ pub(crate) fn advance(
 	holds: &[MediaTime],
 	released: &[bool],
 ) -> Advanced {
+	let duration = duration.max(MediaTime::ZERO);
+	let shifted = MediaTime::from_ticks(time.as_ticks().saturating_add(delta.as_ticks()));
 	if delta < MediaTime::ZERO {
 		return Advanced {
-			time: (time + delta).max(MediaTime::ZERO),
+			time: shifted.max(MediaTime::ZERO),
 			held: None,
 		};
 	}
-	let target = (time + delta).min(duration);
+	let target = shifted.min(duration);
 	// Holds at or after `time` in order; one at `time` itself is one the player rests at.
 	let first = holds.partition_point(|hold| *hold < time);
 	let blocking = (first..holds.len())
 		.take_while(|&index| holds[index] <= target)
-		.find(|&index| !released[index]);
+		.find(|&index| !released.get(index).copied().unwrap_or(false));
 	match blocking {
 		Some(index) => Advanced {
 			time: holds[index],
@@ -88,10 +90,21 @@ impl Iterator for CrossedMarkers {
 
 /// Scales a step's delta by a player's rate, rounding to the nearest tick so equal steps advance equally.
 pub(crate) fn scaled(delta: MediaTime, rate: f32) -> MediaTime {
+	if !rate.is_finite() {
+		return MediaTime::ZERO;
+	}
 	if rate == 1.0 {
 		return delta;
 	}
-	MediaTime::from_ticks((delta.as_ticks() as f64 * rate as f64).round() as i64)
+	let product = (delta.as_ticks() as f64 * f64::from(rate)).round();
+	let ticks = if product >= i64::MAX as f64 {
+		i64::MAX
+	} else if product <= i64::MIN as f64 {
+		i64::MIN
+	} else {
+		product as i64
+	};
+	MediaTime::from_ticks(ticks)
 }
 
 #[cfg(test)]
@@ -146,6 +159,42 @@ mod tests {
 			crossed(&markers, s(3), s(2)).collect::<Vec<_>>(),
 			[2, 1],
 			"backward fires [to, from)"
+		);
+	}
+
+	#[test]
+	fn scaled_and_advance_saturate_without_overflow_for_extreme_rates() {
+		use super::scaled;
+
+		let huge_forward = scaled(s(1), f32::MAX);
+		assert_eq!(huge_forward, MediaTime::MAX);
+		assert_eq!(
+			advance(s(5), huge_forward, s(10), &[], &[]),
+			Advanced {
+				time: s(10),
+				held: None,
+			}
+		);
+
+		let huge_backward = scaled(s(1), -f32::MAX);
+		assert_eq!(huge_backward, MediaTime::MIN);
+		assert_eq!(
+			advance(s(5), huge_backward, s(10), &[], &[]),
+			Advanced {
+				time: s(0),
+				held: None,
+			}
+		);
+
+		assert_eq!(scaled(s(1), f32::NAN), MediaTime::ZERO);
+		assert_eq!(scaled(s(1), f32::INFINITY), MediaTime::ZERO);
+		// Negative duration clamps to zero and short released slices do not panic.
+		assert_eq!(
+			advance(s(0), s(5), s(-1), &[s(2)], &[]),
+			Advanced {
+				time: s(0),
+				held: None,
+			}
 		);
 	}
 }

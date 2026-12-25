@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// How long a container with snap waits after the last scroll delta before it snaps.
-const SNAP_WAIT_MILLISECONDS: f32 = 100.0;
+const SNAP_WAIT_MILLISECONDS: f64 = 100.0;
 /// A fling stops once the distance it has left is under this many layout units.
 const FLING_REST: f32 = 0.5;
 /// How far, in layout units, a box may reach past the visible part and still count as shown, so float error in a
@@ -63,7 +63,7 @@ pub(in crate::ui::layout) struct ScrollMotion {
 	states: HashMap<Id, State>,
 	gesture: Option<Gesture>,
 	/// Milliseconds of frame time since the engine started, which pointer samples and snap waits are timed by.
-	clock: f32,
+	clock: f64,
 }
 
 /// One container's scroll. A container with a scroll and no state stands at 0.
@@ -74,7 +74,7 @@ struct State {
 	/// A fling's speed on each axis, in layout units per millisecond, or 0.
 	speed: [f32; 2],
 	/// When the last scroll delta landed, while a snap waits for the deltas to stop.
-	snap_after: Option<f32>,
+	snap_after: Option<f64>,
 	/// The offset a component asked for, applied at the next step.
 	requested: Option<Offset>,
 }
@@ -155,15 +155,25 @@ impl ScrollMotion {
 
 	/// Asks the container `id` to head to `offset`, which the next step keeps within its range.
 	pub(super) fn scroll_to(&mut self, id: Id, offset: Offset) {
+		if !offset.x().is_finite() || !offset.y().is_finite() {
+			return;
+		}
 		self.states.entry(id).or_insert_with(State::new).requested = Some(offset);
 	}
 
 	/// Moves the place the container `id` heads to by `by`, from where a request already heads it or else from its
 	/// position, so requests that arrive before a step add up. The next step keeps it within the range.
 	pub(super) fn scroll_by(&mut self, id: Id, by: Offset) {
+		if !by.x().is_finite() || !by.y().is_finite() {
+			return;
+		}
 		let state = self.states.entry(id).or_insert_with(State::new);
 		let from = state.requested.map_or_else(|| state.position(), lanes);
-		state.requested = Some(Offset::new(from[0] + by.x(), from[1] + by.y()));
+		let next = Offset::new(from[0] + by.x(), from[1] + by.y());
+		if !next.x().is_finite() || !next.y().is_finite() {
+			return;
+		}
+		state.requested = Some(next);
 	}
 
 	/// Scrolls each container with a scroll among `target`'s ancestors, innermost first, so `target`'s box from the
@@ -276,8 +286,10 @@ impl ScrollMotion {
 		motion: MotionPreference,
 	) -> bool {
 		let ScrollInput { pointer, deltas, over } = input;
-		let milliseconds = elapsed.as_seconds_f32() * 1000.0;
-		self.clock += milliseconds;
+		let milliseconds = elapsed.as_seconds_f64() * 1000.0;
+		if milliseconds.is_finite() && milliseconds > 0.0 {
+			self.clock += milliseconds;
+		}
 		// An idle frame, the common one, touches no state.
 		if self.gesture.is_none() && deltas.is_empty() && !self.moving() {
 			return false;
@@ -353,6 +365,9 @@ impl ScrollMotion {
 	/// move toward `delta`. The position stays within the range, and a fling or a spring stops there.
 	fn land_delta(&mut self, tree: &RetainedTree, layout: &ScrollLayout, over: Option<Id>, delta: UiVector) {
 		let delta = [delta.x, delta.y];
+		if !delta[0].is_finite() || !delta[1].is_finite() {
+			return;
+		}
 		let Some(over) = over else {
 			return;
 		};
@@ -424,7 +439,7 @@ pub(super) fn innermost_scroll(tree: &RetainedTree, source: Id, accepts: impl Fn
 #[derive(Clone, Copy)]
 struct Frame {
 	/// Milliseconds since the engine started, at the end of this frame.
-	clock: f32,
+	clock: f64,
 	elapsed: MediaTime,
 	motion: MotionPreference,
 }

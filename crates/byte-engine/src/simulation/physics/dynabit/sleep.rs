@@ -85,13 +85,20 @@ impl Sleep {
 		let Some((position, orientation)) = self.places.get(slot) else {
 			return true;
 		};
-		(body.position - *position).length_squared() > REST_REACH * REST_REACH
-			|| half_turn_squared(body.orientation, *orientation) > (REST_TURN * 0.5) * (REST_TURN * 0.5)
+		let distance_sq = (body.position - *position).length_squared();
+		let turn_sq = half_turn_squared(body.orientation, *orientation);
+		!distance_sq.is_finite()
+			|| distance_sq > REST_REACH * REST_REACH
+			|| !turn_sq.is_finite()
+			|| turn_sq > (REST_TURN * 0.5) * (REST_TURN * 0.5)
 	}
 
 	/// Counts a step of `seconds` seconds toward the current watch. Returns whether the watch ends with that step,
 	/// which is when to call [`Self::settle`].
 	pub(crate) fn watch(&mut self, seconds: f32) -> bool {
+		if !seconds.is_finite() || seconds <= 0.0 {
+			return false;
+		}
 		self.watched += seconds;
 		let ended = self.watched >= REST_TIME;
 		if ended {
@@ -273,5 +280,52 @@ impl Islands {
 	fn rests(&mut self, slot: usize) -> bool {
 		let root = self.root(slot);
 		!self.restless[root]
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use math::Scale;
+
+	use super::*;
+	use crate::simulation::physics::{BodyTypes, Shapes};
+
+	fn body_at(position: Point) -> PhysicsBody {
+		PhysicsBody {
+			body_type: BodyTypes::Dynamic,
+			collision_shape: Shapes::sphere(0.5),
+			position,
+			orientation: Orientation::identity(),
+			scale: Scale::identity(),
+			linear_velocity: Vector::zero(),
+			angular_velocity: Vector::zero(),
+			inv_mass: 1.0,
+			center_of_mass: Point::origin(),
+			elasticity: 0.0,
+			friction: 0.5,
+			rotates: true,
+			gravity: true,
+			handle: crate::core::standalone::factory::<()>().create(()),
+			rest: Rest::default(),
+			driven: None,
+		}
+	}
+
+	#[test]
+	fn non_finite_body_positions_always_count_as_straying_and_invalid_watch_intervals_are_ignored() {
+		let mut sleep = Sleep::default();
+		let mut bodies = StableVec::new();
+		bodies.push(body_at(Point::origin()));
+		sleep.settle(&mut bodies, true, std::iter::empty(), |_, _| {});
+
+		assert!(!sleep.strays(0, &body_at(Point::origin())));
+		assert!(sleep.strays(0, &body_at(Point::new(f32::NAN, 0.0, 0.0))));
+		assert!(sleep.strays(0, &body_at(Point::new(f32::INFINITY, 0.0, 0.0))));
+
+		assert!(!sleep.watch(0.0));
+		assert!(!sleep.watch(-1.0));
+		assert!(!sleep.watch(f32::NAN));
+		assert!(!sleep.watch(f32::INFINITY));
+		assert!(sleep.watch(REST_TIME));
 	}
 }

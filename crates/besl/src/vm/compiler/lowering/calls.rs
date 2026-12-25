@@ -21,7 +21,7 @@ impl<'a> Compiler<'a> {
 				require_type(expected_type, &return_type)?;
 				let (function, arguments) = self.compile_call_arguments(function, &signature, parameters)?;
 				let register = self.allocate_register();
-				self.emit_call(Some(register), function, &arguments);
+				self.emit_call(Some(register), function, &arguments)?;
 				Ok(register)
 			}
 			node => Err(VmError::UnsupportedExpression {
@@ -43,8 +43,13 @@ impl<'a> Compiler<'a> {
 		for (parameter, signature_parameter) in parameters.iter().zip(&signature.params) {
 			arguments.push(self.compile_value_expression(parameter, &signature_parameter.value_type)?);
 		}
-		// Every function a call reaches is compiled, so it has an index.
-		Ok((self.function_ids[function], arguments))
+		let function_id = self.function_ids.get(function).copied().ok_or_else(|| VmError::UnsupportedExpression {
+			message: format!(
+				"Function `{}` was not compiled for the VM. The most likely cause is a function reached through an unsupported declaration.",
+				self.program.name(*function).unwrap_or("<unnamed>")
+			),
+		})?;
+		Ok((function_id, arguments))
 	}
 
 	pub(super) fn compile_constructor_expression(

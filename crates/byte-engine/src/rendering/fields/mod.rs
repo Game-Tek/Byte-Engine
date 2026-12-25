@@ -42,6 +42,29 @@ const FIELDS_DOCS_PATH: &str = "reference/rendering/vector-fields";
 /// The longest step an update shader is told, in seconds, so a stall doesn't arrive as one huge step.
 const LONGEST_STEP: f32 = 0.1;
 
+/// Maximum texels in one vector field (64M texels = 512 MiB in `RGBA16F`), guarding against unbounded GPU/staging
+/// allocations or integer overflow from extreme 3D extents.
+const MAX_FIELD_TEXELS: usize = 64 * 1024 * 1024;
+
+/// Validates `extent` for a vector field and returns its total texel count when non-empty, within
+/// [`MAX_FIELD_TEXELS`], and representable by [`ghi::ImageCopyLayout::new`].
+pub(crate) fn validated_field_texel_count(extent: Extent) -> Option<usize> {
+	let (width, height, depth) = extent.as_tuple();
+	if width == 0 || height == 0 {
+		return None;
+	}
+	let depth = depth.max(1);
+	let normalized = Extent::cube(width, height, depth);
+	let texels = (width as usize)
+		.checked_mul(height as usize)?
+		.checked_mul(depth as usize)?;
+	if texels > MAX_FIELD_TEXELS {
+		return None;
+	}
+	ghi::ImageCopyLayout::new(FIELD_FORMAT, normalized, depth as usize)?;
+	Some(texels)
+}
+
 /// The state of the compute pipeline that updates one field.
 struct Update {
 	/// The pipeline's asset ID, to tell a field published again with the same pipeline from one that changed it.
@@ -304,6 +327,15 @@ impl Fields {
 				);
 				continue;
 			}
+			if validated_field_texel_count(extent).is_none() {
+				log::error!(
+					"Vector field '{}' was not created: its extent {:?} exceeds the {MAX_FIELD_TEXELS}-texel limit or overflows staging layout. The most likely cause is a huge 3D extent. Reduce the field's width, height, or depth so width * height * depth <= {MAX_FIELD_TEXELS}. See {}.",
+					field.name(),
+					extent,
+					utils::online_docs_url(FIELDS_DOCS_PATH),
+				);
+				continue;
+			}
 			let kind = FieldKind::of(extent);
 			let slot = match self.slots.take(handle, field.name(), kind) {
 				Ok(slot) => slot,
@@ -394,7 +426,16 @@ impl Fields {
 				continue;
 			};
 			let (width, height, depth) = live.extent.as_tuple();
-			let expected = width as usize * height as usize * depth as usize;
+			let Some(expected) = (width as usize)
+				.checked_mul(height as usize)
+				.and_then(|area| area.checked_mul(depth.max(1) as usize))
+			else {
+				log::warn!(
+					"Vector field texels were left out: the field extent {width} x {height} x {depth} overflowed texel count. The most likely cause is an invalid field extent. Recreate the field with smaller dimensions. See {}.",
+					utils::online_docs_url(FIELDS_DOCS_PATH),
+				);
+				continue;
+			};
 			if message.texels().len() != expected {
 				log::warn!(
 					"Vector field texels were left out: the message holds {} texels and the field has {expected}. The most likely cause is texels computed for another extent. Send one texel for each of the field's {width} x {height} x {depth} texels. See {}.",
@@ -415,7 +456,7 @@ fn stage_texels(
 	live: &mut Live,
 	texels: &[[f32; 4]],
 ) -> ghi::BufferImageCopyDescriptor {
-	let layout = ghi::ImageCopyLayout::new(FIELD_FORMAT, live.extent, live.extent.depth() as usize)
+	let layout = ghi::ImageCopyLayout::new(FIELD_FORMAT, live.extent, live.extent.depth().max(1) as usize)
 		.expect("Vector field layout overflowed. The most likely cause is an extent too large to address.");
 	let staging = *live.staging.get_or_insert_with(|| {
 		frame.build_buffer::<[u8]>(

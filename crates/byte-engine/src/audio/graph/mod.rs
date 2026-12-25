@@ -438,4 +438,31 @@ mod tests {
 		assert!(compiled.plan.processors.is_empty());
 		assert_eq!(compiled.plan.muted_drain_latency, PITCH_SHIFT_LATENCY);
 	}
+
+	#[test]
+	fn single_input_random_node_does_not_divide_by_zero_across_repeated_selections() {
+		let mut inputs = SelectorInputs::new();
+		inputs.push(AudioNodeId(0));
+		let mut node = RandomNode {
+			inputs,
+			state: 0,
+			last_index: None,
+		};
+		for _ in 0..4 {
+			let selection = node.selection();
+			assert_eq!(selection.index, 0);
+			node.commit(selection);
+		}
+
+		let mut graph = sample("audio/a.wav");
+		let mut graph_inputs = SelectorInputs::new();
+		graph_inputs.push(AudioNodeId(0));
+		graph.push(AudioNode::Random(Box::new(RandomNode {
+			inputs: graph_inputs,
+			state: 0,
+			last_index: None,
+		})));
+		assert_eq!(compile_submission(&mut graph).resource_id, "audio/a.wav");
+		assert_eq!(compile_submission(&mut graph).resource_id, "audio/a.wav");
+	}
 }

@@ -614,3 +614,21 @@ fn rejects_documents_that_do_not_describe_a_valid_graph() {
 		Error::Parse(ParseError::UnsupportedVersion { .. })
 	));
 }
+
+#[test]
+fn deep_inheritance_chain_is_rejected_quickly_without_cubic_blowup() {
+	let mut body = String::from(
+		r#"<nodedef name="ND_0" node="custom0"><input name="a" type="float" value="1.0"/><output name="out" type="float"/></nodedef>"#,
+	);
+	for i in 1..=200 {
+		body.push_str(&format!(
+			r#"<nodedef name="ND_{i}" node="custom{i}" inherit="ND_{}"><input name="p{i}" type="float" value="1.0"/></nodedef>"#,
+			i - 1
+		));
+	}
+
+	assert!(matches!(
+		failure(&document(&body)),
+		Error::Resolve(ResolveError::InheritanceDepthExceeded { .. })
+	));
+}

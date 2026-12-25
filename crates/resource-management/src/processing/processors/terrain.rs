@@ -104,19 +104,34 @@ impl TerrainLayout {
 	/// `extent` needs at least two samples on each side and `tile_size` must be at least one. Next, measure the nodes
 	/// with [`plan_terrain`].
 	pub fn new(extent: [u32; 2], tile_size: u32) -> Self {
-		debug_assert!(extent.iter().all(|&side| side >= 2) && tile_size >= 1);
+		assert!(
+			extent.iter().all(|&side| side >= 2),
+			"Terrain height map extent {extent:?} is too small. The most likely cause is a height map with fewer than two samples on a side. Supply an extent of at least [2, 2]."
+		);
+		assert!(
+			tile_size >= 1,
+			"Terrain tile size must be at least 1. The most likely cause is a terrain manifest with `tile_size = 0`. Set `tile_size` to a positive power of two."
+		);
 		let quads = extent.map(|side| u64::from(side - 1));
 		let mut levels = Vec::new();
 		let mut first_node = 0u32;
 		loop {
-			let size = u64::from(tile_size) << levels.len();
-			let [columns, rows] = quads.map(|quads| quads.div_ceil(size) as u32);
+			let shift = u32::try_from(levels.len()).expect("Terrain level count fits in u32.");
+			let size = u64::from(tile_size).checked_shl(shift).unwrap_or(u64::MAX);
+			let [columns, rows] = quads.map(|quads| {
+				u32::try_from(quads.div_ceil(size)).expect("Terrain grid dimensions fit in u32.")
+			});
 			levels.push(TerrainLevel {
 				columns,
 				rows,
 				first_node,
 			});
-			first_node += columns * rows;
+			let level_nodes = columns
+				.checked_mul(rows)
+				.expect("Terrain level node count overflows u32. Raise `tile_size` or reduce the height map extent.");
+			first_node = first_node
+				.checked_add(level_nodes)
+				.expect("Terrain total node count overflows u32. Raise `tile_size` or reduce the height map extent.");
 			if columns == 1 && rows == 1 {
 				break;
 			}
@@ -167,12 +182,25 @@ impl TerrainLayout {
 
 	/// Returns the samples `key` spans. `key` must name a node of this layout.
 	fn span(&self, key: TerrainNodeKey) -> NodeSpan {
-		let size = self.tile_size << key.level;
-		let edge = |index: u32, samples: u32| [index * size, ((index + 1) * size).min(samples - 1)];
+		let size = u64::from(self.tile_size)
+			.checked_shl(key.level)
+			.unwrap_or(u64::MAX);
+		let edge = |index: u32, samples: u32| {
+			let last_sample = u64::from(samples - 1);
+			let first = u64::from(index).saturating_mul(size).min(last_sample) as u32;
+			let last = u64::from(index)
+				.saturating_add(1)
+				.saturating_mul(size)
+				.min(last_sample) as u32;
+			[first, last]
+		};
+		let step = 1u32
+			.checked_shl(key.level)
+			.expect("Terrain node level exceeds u32 step range.");
 		NodeSpan {
 			columns: edge(key.column, self.extent[0]),
 			rows: edge(key.row, self.extent[1]),
-			step: 1 << key.level,
+			step,
 		}
 	}
 }
@@ -704,5 +732,17 @@ mod tests {
 
 		assert!(gap > 0.0);
 		assert!(gap <= plan.skirt_depths[0] && gap <= plan.skirt_depths[1]);
+	}
+
+	#[test]
+	#[should_panic(expected = "tile size")]
+	fn terrain_layout_rejects_zero_tile_size() {
+		let _ = TerrainLayout::new([17, 17], 0);
+	}
+
+	#[test]
+	#[should_panic(expected = "too small")]
+	fn terrain_layout_rejects_degenerate_extent() {
+		let _ = TerrainLayout::new([1, 17], 4);
 	}
 }

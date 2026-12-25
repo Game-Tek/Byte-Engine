@@ -189,12 +189,29 @@ impl Sink {
 	/// Returns `[focal_length, aperture, clamped_focus_distance]` in meters (clamped past focal length).
 	pub(crate) fn thin_lens(&self) -> [f32; 3] {
 		let [f_number, focus_distance, sensor_height] = self.lens;
-		let focal_length = sensor_height / (2.0 * (self.view.y_fov().to_radians() * 0.5).tan());
-		[
-			focal_length,
-			focal_length / f_number,
-			focus_distance.max(focal_length + MIN_FOCUS_BEYOND_FOCAL_LENGTH),
-		]
+		let sensor_height = if sensor_height.is_finite() && sensor_height > 0.0 {
+			sensor_height
+		} else {
+			0.024
+		};
+		let half_fov_tan = (self.view.y_fov().to_radians() * 0.5).tan();
+		let focal_length = if half_fov_tan.is_finite() && half_fov_tan > f32::EPSILON {
+			sensor_height / (2.0 * half_fov_tan)
+		} else {
+			0.0
+		};
+		let aperture = if !f_number.is_nan() && f_number > 0.0 {
+			focal_length / f_number
+		} else {
+			0.0
+		};
+		let min_focus = focal_length + MIN_FOCUS_BEYOND_FOCAL_LENGTH;
+		let focus_distance = if focus_distance.is_finite() {
+			focus_distance.max(min_focus)
+		} else {
+			min_focus
+		};
+		[focal_length, aperture, focus_distance]
 	}
 
 	/// Sets sub-pixel raster jitter in pixels (`+x` right, `+y` down); [`Self::view`] stays unjittered for velocity/reprojection.
@@ -251,14 +268,32 @@ impl Sink {
 	pub(crate) fn circle_of_confusion(&self) -> [f32; 2] {
 		let [focal_length, aperture, focus_distance] = self.thin_lens();
 		let [_, _, sensor_height] = self.lens;
-		// The circle of confusion of a point at infinity, in pixels; a pinhole's infinite f-number makes it 0.
-		let at_infinity = aperture * focal_length / (focus_distance - focal_length) * self.extent().height() as f32 / sensor_height;
+		let sensor_height = if sensor_height.is_finite() && sensor_height > 0.0 {
+			sensor_height
+		} else {
+			0.024
+		};
+		let denom = focus_distance - focal_length;
 		let view = self.view;
 		let (near, far) = (view.near(), view.far());
-		[
-			at_infinity * (1.0 - focus_distance / far),
-			-at_infinity * focus_distance * (far - near) / (near * far),
-		]
+		if !(denom.is_finite()
+			&& denom > 0.0
+			&& near.is_finite()
+			&& far.is_finite()
+			&& near > 0.0
+			&& far > near)
+		{
+			return [0.0, 0.0];
+		}
+		// The circle of confusion of a point at infinity, in pixels; a pinhole's infinite f-number makes it 0.
+		let at_infinity = aperture * focal_length / denom * self.extent().height() as f32 / sensor_height;
+		let c0 = at_infinity * (1.0 - focus_distance / far);
+		let c1 = -at_infinity * focus_distance * (far - near) / (near * far);
+		if c0.is_finite() && c1.is_finite() {
+			[c0, c1]
+		} else {
+			[0.0, 0.0]
+		}
 	}
 
 	/// True if an enabled pass reads `target` this frame; see [`Self::with_read_targets`].
@@ -476,6 +511,7 @@ impl Sink {
 
 /// Scales `output` by `scale` per axis, rounded to nearest pixel (minimum 1).
 fn render_extent(output: Extent, scale: f32) -> Extent {
+	let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
 	let axis = |pixels: u32| ((pixels as f32 * scale).round() as u32).max(1);
 	Extent::rectangle(axis(output.width()), axis(output.height()))
 }
@@ -499,5 +535,17 @@ mod tests {
 	fn the_render_extent_keeps_at_least_one_pixel() {
 		let sink = Sink::new(View::identity(), Extent::rectangle(3, 1), 0).with_render_scale(0.1);
 		assert_eq!(sink.extent(), Extent::rectangle(1, 1));
+	}
+
+	#[test]
+	fn thin_lens_and_circle_of_confusion_stay_finite_on_degenerate_views() {
+		let sink = Sink::new(View::identity(), Extent::rectangle(1920, 1080), 0)
+			.with_lens(0.0, f32::NAN, 0.0)
+			.with_render_scale(f32::NAN);
+		let [focal, aperture, focus] = sink.thin_lens();
+		assert!(focal.is_finite() && aperture.is_finite() && focus.is_finite());
+		let [c0, c1] = sink.circle_of_confusion();
+		assert!(c0.is_finite() && c1.is_finite());
+		assert_eq!(sink.render_extent(), Extent::rectangle(1920, 1080));
 	}
 }

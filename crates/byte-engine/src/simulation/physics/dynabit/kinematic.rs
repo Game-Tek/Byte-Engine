@@ -77,27 +77,47 @@ impl Mover {
 		obstacles: &mut Vec<u32>,
 		scratch: &mut ContactScratch,
 	) -> Option<Point> {
+		if !seconds.is_finite() || seconds <= 0.0 {
+			return None;
+		}
 		let body = bodies.get_slot(slot)?;
+		if !math::is_finite(body.position) {
+			self.target = None;
+			return None;
+		}
 		let falls = body.gravity && !self.supported;
 		let target = self.target.take();
+		if let Some(target) = target
+			&& !math::is_finite(target)
+		{
+			return None;
+		}
 		if target.is_none() && !falls {
 			return None;
 		}
 		if falls {
-			self.fall += gravity * seconds;
+			let next_fall = self.fall + gravity * seconds;
+			if is_finite_vector(next_fall) {
+				self.fall = next_fall;
+			}
 		}
 		let travel = target.map_or(Vector::zero(), |target| target - body.position) + self.fall * seconds;
+		if !is_finite_vector(travel) {
+			return None;
+		}
 
 		// No slide is longer than the move it starts from, so only the static and kinematic bodies within the move,
 		// the skin, and the ground snap distance of the body can stop it. Dynamic ones are pushed aside by the step's
 		// contacts, as by a body without mass.
-		let grow = travel.length() + SKIN + if body.gravity { GROUND_SNAP } else { 0.0 };
+		let grow = vector_length_f64(travel) + f64::from(SKIN) + if body.gravity { f64::from(GROUND_SNAP) } else { 0.0 };
 		let bounds = body.bounds();
 		let (low, high) = (bounds.min().to_array(), bounds.max().to_array());
 		let near = |other: &PhysicsBody| {
 			let bounds = other.bounds();
 			let (min, max) = (bounds.min().to_array(), bounds.max().to_array());
-			(0..3).all(|axis| low[axis] - grow <= max[axis] && min[axis] <= high[axis] + grow)
+			(0..3).all(|axis| {
+				f64::from(low[axis]) - grow <= f64::from(max[axis]) && f64::from(min[axis]) <= f64::from(high[axis]) + grow
+			})
 		};
 		obstacles.clear();
 		obstacles.extend(
@@ -114,15 +134,29 @@ impl Mover {
 		let mut at = slide(body, at, travel, found.clone(), scratch);
 		if body.gravity && self.fall.y() <= 0.0 {
 			match ground(body, at, found, scratch) {
-				Some(drop) => {
-					at = at - Vector::new(0.0, drop, 0.0);
+				Some(drop) if drop.is_finite() => {
+					let snapped = at - Vector::new(0.0, drop, 0.0);
+					if math::is_finite(snapped) {
+						at = snapped;
+					}
 					(self.supported, self.fall) = (true, Vector::zero());
 				}
-				None => self.supported = false,
+				_ => self.supported = false,
 			}
 		}
-		Some(at)
+		math::is_finite(at).then_some(at)
 	}
+}
+
+/// Returns whether every component of `vector` is finite.
+fn is_finite_vector(vector: Vector) -> bool {
+	vector.x().is_finite() && vector.y().is_finite() && vector.z().is_finite()
+}
+
+/// Computes Euclidean length in `f64` so large finite `f32` moves (e.g. `1e20`) do not overflow `x*x + y*y + z*z`.
+fn vector_length_f64(vector: Vector) -> f64 {
+	let [x, y, z] = vector.to_array().map(f64::from);
+	(x * x + y * y + z * z).sqrt()
 }
 
 /// Returns `at` moved so that `body`'s shape there is at least half a skin clear of every one of `obstacles`.
@@ -141,8 +175,11 @@ fn push_out<'a>(
 		};
 		// The depth is how far the shapes overlap, or less than zero by how far apart they are.
 		let short = contact.depth() + SKIN;
-		if short > SKIN * 0.5 {
-			at = at - contact.normal() * short;
+		if short.is_finite() && short > SKIN * 0.5 {
+			let next = at - contact.normal() * short;
+			if math::is_finite(next) {
+				at = next;
+			}
 		}
 	}
 	at
@@ -165,15 +202,20 @@ fn slide<'a>(
 	const STILL: f32 = 1e-6;
 	let mut stopped_by: SmallVec<[UnitVector; SLIDE_PASSES]> = SmallVec::new();
 	for _ in 0..SLIDE_PASSES {
-		let length = travel.length();
-		if length <= STILL {
+		let length = vector_length_f64(travel) as f32;
+		if !length.is_finite() || length <= STILL {
 			break;
 		}
 		let Some((share, normal)) = first_obstacle(body, at, travel, obstacles.clone(), scratch) else {
-			return at + travel;
+			let next = at + travel;
+			return if math::is_finite(next) { next } else { at };
 		};
-		let kept = (share * length - SKIN).max(0.0) / length;
-		at += travel * kept;
+		let kept = (share - SKIN / length).max(0.0);
+		let next = at + travel * kept;
+		if !math::is_finite(next) {
+			break;
+		}
+		at = next;
 		let left = travel * (1.0 - kept);
 		// Only the part that presses into the surface goes. A move away from it keeps all of itself.
 		travel = left - normal * normal.dot(left).min(0.0);

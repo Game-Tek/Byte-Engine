@@ -483,3 +483,38 @@ fn a_body_that_names_a_hull_set_that_did_not_load_fails_the_spawn() {
 	let error = spawn(&w, r#"{ entities: [{ components: { body: { type: "static", shape: { hull: { "$resource": "wall.glb" } } } } }] }"#).unwrap_err();
 	assert!(error.contains("wall.glb") && error.contains("hull set") && drain(&mut bodies).is_empty(), "{error}");
 }
+
+#[test]
+fn bodies_with_invalid_velocity_capsule_center_friction_or_elasticity_fail_the_spawn() {
+	for (problem, body_json) in [
+		("negative friction", r#"{ type: "dynamic", shape: { sphere: { radius: 0.5 } }, friction: -0.1 }"#),
+		("infinite friction", r#"{ type: "dynamic", shape: { sphere: { radius: 0.5 } }, friction: 1e40 }"#),
+		("negative elasticity", r#"{ type: "dynamic", shape: { sphere: { radius: 0.5 } }, elasticity: -0.1 }"#),
+		("elasticity above 1", r#"{ type: "dynamic", shape: { sphere: { radius: 0.5 } }, elasticity: 1.5 }"#),
+		("infinite elasticity", r#"{ type: "dynamic", shape: { sphere: { radius: 0.5 } }, elasticity: 1e40 }"#),
+		("infinite velocity", r#"{ type: "dynamic", shape: { sphere: { radius: 0.5 } }, velocity: [1e40, 0, 0] }"#),
+		(
+			"infinite capsule center",
+			r#"{ type: "dynamic", shape: { capsule: { radius: 0.3, height: 1.8, center: [0, 1e40, 0] } } }"#,
+		),
+	] {
+		let w = world();
+		let mut bodies = listen::<Body>(&w);
+		let src = format!("{{ entities: [{{ components: {{ body: {body_json} }} }}] }}");
+		let error = spawn(&w, &src).expect_err(problem);
+		assert!(drain(&mut bodies).is_empty(), "{problem}: {error}");
+	}
+
+	// Boundary values (friction 0, elasticity 0 and 1) are accepted.
+	let w = world();
+	let mut bodies = listen::<Body>(&w);
+	spawn(
+		&w,
+		r#"{ entities: [
+			{ components: { body: { type: "dynamic", shape: { sphere: { radius: 0.5 } }, friction: 0, elasticity: 0 } } },
+			{ components: { body: { type: "dynamic", shape: { sphere: { radius: 0.5 } }, friction: 2.5, elasticity: 1 } } },
+		] }"#,
+	)
+	.unwrap();
+	assert_eq!(drain(&mut bodies).len(), 2);
+}

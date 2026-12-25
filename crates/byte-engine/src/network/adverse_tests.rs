@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use betp::packets::DisconnectPacket;
+
 use super::{
 	datagram::{ClientDatagramPipeline, DatagramDrop, DatagramOutcome, EncodedDatagram, ServerDatagramPipeline},
 	payload,
@@ -235,7 +237,7 @@ fn misrouted_peer_traffic_cannot_deliver_or_refresh_another_session() {
 	assert_eq!(
 		pair_b.server.advance(start + Duration::from_secs(6), &mut scratch),
 		DatagramOutcome::Disconnected {
-			id: pair_b.client.connection_id().unwrap(),
+			id: Some(pair_b.client.connection_id().unwrap()),
 		}
 	);
 	assert_eq!(
@@ -254,22 +256,29 @@ fn a_lost_challenge_response_is_resent_and_a_confirming_message_is_delivered_onc
 	let mut client_output = Vec::new();
 	let mut server_output = Vec::new();
 
+	// Handshake retries are paced by `betp::RETRY_INTERVAL`, so earlier ticks emit nothing.
 	pair.client.advance(start + Duration::from_millis(1), &mut client_output);
+	assert!(client_output.is_empty());
+
+	let retry_tick = start + betp::RETRY_INTERVAL;
+	pair.client.advance(retry_tick, &mut client_output);
+	assert_eq!(client_output.len(), 1);
 	assert!(!pair.client.is_connected());
 	assert_eq!(
 		pair.server
-			.process_datagram(client_output[0].as_bytes(), start, &mut server_output),
+			.process_datagram(client_output[0].as_bytes(), retry_tick, &mut server_output),
 		DatagramOutcome::Connected { id: 0x1010 ^ 0x2020 }
 	);
 
 	pair.server.send(true, payload(9));
-	pair.server.advance(start + Duration::from_millis(2), &mut server_output);
+	pair.server
+		.advance(retry_tick + Duration::from_millis(2), &mut server_output);
 	assert_eq!(server_output.len(), 1);
 
 	for _ in 0..2 {
 		assert_eq!(
 			pair.client
-				.process_datagram(server_output[0].as_bytes(), start, &mut client_output),
+				.process_datagram(server_output[0].as_bytes(), retry_tick + Duration::from_millis(2), &mut client_output),
 			DatagramOutcome::Handled
 		);
 	}
@@ -282,12 +291,19 @@ fn a_client_the_server_never_confirms_reports_the_attempt_ended_after_the_timeou
 	let start = Instant::now();
 	let (mut pair, _) = challenged_pair(0x1010, 0x2020, start);
 	let mut client_output = Vec::new();
+	let expected_id = 0x1010 ^ 0x2020;
 
 	assert_eq!(
 		pair.client.advance(start + Duration::from_secs(6), &mut client_output),
-		DatagramOutcome::Disconnected { id: 0x1010 ^ 0x2020 }
+		DatagramOutcome::Disconnected { id: Some(expected_id) }
+	);
+	assert_eq!(client_output.len(), 1);
+	assert_eq!(
+		betp::read_packet(client_output[0].as_bytes()),
+		Ok(DisconnectPacket::new(expected_id).into())
 	);
 	assert!(!pair.client.is_connected());
+	assert!(pair.client.has_ended());
 	assert_eq!(
 		pair.client.advance(start + Duration::from_secs(7), &mut client_output),
 		DatagramOutcome::Handled

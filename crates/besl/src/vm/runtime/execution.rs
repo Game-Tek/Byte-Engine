@@ -282,6 +282,10 @@ impl ExecutableProgram {
 		collective_behavior: CollectiveBehavior,
 	) -> Result<(), VmError> {
 		self.reject_closest_hit_entry()?;
+		let subgroup_size = state.config.subgroup_size;
+		if subgroup_size == 0 || subgroup_size > 128 {
+			return Err(VmError::InvalidSubgroupSize { size: subgroup_size });
+		}
 		state.enter_call()?;
 		let mut frame = descriptors.take_execution_frame();
 		frame.reset_entry(self.main_function, &self.functions[self.main_function]);
@@ -878,13 +882,17 @@ impl ExecutableProgram {
 						frame.registers.resize(required, SlotValue::Uninit);
 					}
 					let start = args_start as usize;
-					for (param_idx, &arg_reg) in function.call_args[start..start + args_len as usize].iter().enumerate() {
+					let arg_count = args_len as usize;
+					for (param_idx, &arg_reg) in function.call_args[start..start + arg_count].iter().enumerate() {
 						SlotValue::copy_slot(
 							&mut frame.registers,
 							&mut frame.large_values,
 							callee_base + param_idx,
 							base + arg_reg as usize,
 						)?;
+					}
+					if arg_count < callee.register_count {
+						frame.registers[callee_base + arg_count..required].fill(SlotValue::Uninit);
 					}
 					frame.call_stack.push(CallReturn {
 						function_index,
@@ -956,6 +964,12 @@ impl ExecutableProgram {
 						ColdProgress::Advance => {}
 						ColdProgress::JumpTo(target) => pc = target,
 						ColdProgress::ReturnVoid => {
+							if function.return_type.is_some() {
+								return Err(VmError::UnsupportedStatement {
+									message: "`guard_image_bounds` cannot return from a function that returns a value"
+										.to_string(),
+								});
+							}
 							if let Some(caller) = frame.call_stack.pop() {
 								pop_caller!(caller);
 							} else {
@@ -1674,8 +1688,12 @@ impl ExecutableProgram {
 				let coord = coord2(registers, coord)?;
 				let tile = config.tile.ok_or(VmError::TileInputUnavailable { name: "write" })?;
 				// A tile function owns only its own tile, so out-of-tile writes are errors.
-				let origin = [tile.position[0] * tile.size, tile.position[1] * tile.size];
-				if (0..2).any(|axis| coord[axis] < origin[axis] || coord[axis] - origin[axis] >= tile.size) {
+				let size = u64::from(tile.size);
+				let origin = [u64::from(tile.position[0]) * size, u64::from(tile.position[1]) * size];
+				if (0..2).any(|axis| {
+					let pixel = u64::from(coord[axis]);
+					pixel < origin[axis] || pixel - origin[axis] >= size
+				}) {
 					return Err(VmError::TileWriteOutsideTile {
 						pixel: coord,
 						tile: tile.position,
@@ -1751,7 +1769,9 @@ impl ExecutableProgram {
 		state.hit = Some(hit);
 		let returned = closest_hit.execute_closest_hit(&payload_value, descriptors, state);
 		state.hit = None;
-		Ok(returned?.expect("A closest hit's main returns its payload"))
+		returned?.ok_or_else(|| VmError::UnsupportedStatement {
+			message: "Closest-hit shader returned without producing a payload value".to_string(),
+		})
 	}
 }
 

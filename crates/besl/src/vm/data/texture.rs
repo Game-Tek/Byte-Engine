@@ -132,17 +132,40 @@ fn address_texel(index: i64, size: u32, address: Address) -> u32 {
 
 /// Returns the texel a point sampler selects on one axis of `size` texels.
 fn nearest_axis(uv: f32, size: u32, address: Address) -> u32 {
-	address_texel((uv * size as f32).floor() as i64, size, address)
+	let coordinate = uv * size as f32;
+	if !coordinate.is_finite() {
+		let index = if coordinate.is_nan() {
+			0
+		} else if coordinate.is_sign_negative() {
+			i64::MIN
+		} else {
+			i64::MAX
+		};
+		return address_texel(index, size, address);
+	}
+	address_texel(coordinate.floor() as i64, size, address)
 }
 
 /// Returns the two texels a linear sampler blends on one axis of `size` texels, and the weight of the second.
 fn linear_axis(uv: f32, size: u32, address: Address) -> (u32, u32, f32) {
 	let coordinate = uv * size as f32 - 0.5;
+	if !coordinate.is_finite() {
+		let index = if coordinate.is_nan() {
+			0
+		} else if coordinate.is_sign_negative() {
+			i64::MIN
+		} else {
+			i64::MAX
+		};
+		let texel = address_texel(index, size, address);
+		return (texel, texel, 0.0);
+	}
 	let low = coordinate.floor();
+	let low_index = low as i64;
 	(
-		address_texel(low as i64, size, address),
-		address_texel(low as i64 + 1, size, address),
-		coordinate - low,
+		address_texel(low_index, size, address),
+		address_texel(low_index.saturating_add(1), size, address),
+		(coordinate - low).clamp(0.0, 1.0),
 	)
 }
 

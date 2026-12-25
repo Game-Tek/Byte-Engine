@@ -71,6 +71,10 @@ impl From<usize> for Place<'_> {
 	}
 }
 
+/// The largest CPU buffer the VM will lay out or allocate (64 MiB), enough for every engine buffer while stopping
+/// multi-gigabyte OOM allocations.
+pub(in super::super) const MAX_BUFFER_BYTE_SIZE: usize = 64 * 1024 * 1024;
+
 /// The `Buffer` struct provides mutable CPU storage for binding structured host data to a VM invocation.
 #[derive(Debug)]
 pub struct Buffer {
@@ -93,14 +97,20 @@ impl Buffer {
 		let byte_count = layout
 			.size()
 			.checked_mul(element_count)
+			.filter(|&bytes| bytes <= MAX_BUFFER_BYTE_SIZE)
 			.ok_or_else(|| VmError::UnsupportedBufferLayout {
-				message: "Runtime-sized buffer storage is too large. The most likely cause is element-count overflow."
-					.to_string(),
+				message: format!(
+					"Buffer storage exceeds the VM limit of {MAX_BUFFER_BYTE_SIZE} bytes. The most likely cause is an oversized buffer or element count. Use a smaller element count."
+				),
 			})?;
-		Ok(Self {
-			layout,
-			data: vec![0; byte_count],
-		})
+		let mut data = Vec::new();
+		data.try_reserve_exact(byte_count).map_err(|_| VmError::UnsupportedBufferLayout {
+			message: format!(
+				"Failed to allocate {byte_count} bytes for VM buffer storage. The most likely cause is insufficient memory for the requested buffer size. Use a smaller buffer."
+			),
+		})?;
+		data.resize(byte_count, 0);
+		Ok(Self { layout, data })
 	}
 
 	pub fn bytes(&self) -> &[u8] {

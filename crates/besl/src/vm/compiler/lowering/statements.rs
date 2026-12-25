@@ -407,7 +407,7 @@ impl<'a> Compiler<'a> {
 		}
 		let signature = extract_function_signature(program, function)?;
 		let (function, arguments) = self.compile_call_arguments(function, &signature, parameters)?;
-		self.emit_call(None, function, &arguments);
+		self.emit_call(None, function, &arguments)?;
 		Ok(())
 	}
 

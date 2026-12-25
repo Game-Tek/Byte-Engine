@@ -358,9 +358,9 @@ impl Program<'_> {
 				binding.layout = None;
 				binding.placement = Some(next);
 			}
-			next.resource += count;
+			next.resource = next.resource.saturating_add(count);
 			if takes_sampler {
-				next.sampler += count;
+				next.sampler = next.sampler.saturating_add(count);
 			}
 		}
 	}

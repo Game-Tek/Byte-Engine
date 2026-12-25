@@ -127,6 +127,10 @@ impl<P: Copy> PathSearch<P> {
 		path: &mut Vec<NodeHandle>,
 	) -> bool {
 		path.clear();
+		let node_count = graph.node_count();
+		if start as usize >= node_count || target as usize >= node_count {
+			return false;
+		}
 		self.generation = self.generation.wrapping_add(1);
 		if self.generation == 0 {
 			// Wrapped around u32::MAX; clear stale stamps once so generation 1 starts fresh.
@@ -143,7 +147,6 @@ impl<P: Copy> PathSearch<P> {
 			cost: 0f32,
 			node: start,
 		});
-		let node_count = graph.node_count();
 		debug_assert!(
 			node_count <= NO_PREDECESSOR as usize,
 			"graph node count exceeds reserved sentinel handle"
@@ -182,12 +185,21 @@ impl<P: Copy> PathSearch<P> {
 			}
 
 			for next in graph.neighbors(node) {
+				if next as usize >= node_count {
+					continue;
+				}
 				let (step_cost, payload) = step(node, current_path.payload, next);
+				if !is_valid_cost(step_cost) {
+					continue;
+				}
 				let new_cost = current_path.cost + step_cost;
+				let h = heuristic(next, payload);
+				let priority = new_cost + h;
+				if !is_valid_cost(h) || !priority.is_finite() {
+					continue;
+				}
 				let next_path = &mut paths[next as usize];
-				let improves_path = next_path.generation != generation || new_cost < next_path.cost;
-
-				if improves_path {
+				if next_path.generation != generation || new_cost < next_path.cost {
 					*next_path = PathState {
 						generation,
 						cost: new_cost,
@@ -195,7 +207,7 @@ impl<P: Copy> PathSearch<P> {
 						payload,
 					};
 					frontier.push(FrontierEntry {
-						priority: new_cost + heuristic(next, payload),
+						priority,
 						cost: new_cost,
 						node: next,
 					});
@@ -206,15 +218,43 @@ impl<P: Copy> PathSearch<P> {
 		if paths[target as usize].generation != generation {
 			return false;
 		}
-
-		// Follow predecessors backward, then reverse them into traversal order.
-		path.extend(std::iter::successors(Some(target), |&current| {
-			let state = paths[current as usize];
-			(state.generation == generation && state.predecessor != NO_PREDECESSOR).then_some(state.predecessor)
-		}));
-		path.reverse();
-		true
+		reconstruct_path(paths, generation, start, target, node_count, path)
 	}
+}
+
+/// Returns whether a step cost or heuristic estimate is finite and non-negative.
+fn is_valid_cost(value: f32) -> bool {
+	value.is_finite() && value >= 0.0
+}
+
+/// Rebuilds the node path from `target` back to `start`, bounded by `node_count` so cycles can never hang or OOM.
+fn reconstruct_path<P: Copy>(
+	paths: &[PathState<P>],
+	generation: u32,
+	start: NodeHandle,
+	target: NodeHandle,
+	node_count: usize,
+	path: &mut Vec<NodeHandle>,
+) -> bool {
+	let mut current = target;
+	for _ in 0..node_count {
+		path.push(current);
+		if current == start {
+			path.reverse();
+			return true;
+		}
+		let state = paths[current as usize];
+		if state.generation != generation
+			|| state.predecessor == NO_PREDECESSOR
+			|| state.predecessor as usize >= node_count
+		{
+			path.clear();
+			return false;
+		}
+		current = state.predecessor;
+	}
+	path.clear();
+	false
 }
 
 /// The `FrontierEntry` struct prioritizes a pending node and detects outdated routes.
@@ -581,6 +621,76 @@ mod tests {
 		let neighbors: Vec<_> = (1..=65).map(|value| graph.push_connected(start, value)).collect();
 
 		assert_eq!(graph.neighbors(start).collect::<Vec<_>>(), neighbors);
+	}
+
+	#[test]
+	fn out_of_bounds_endpoints_and_neighbors_return_safely_without_panicking() {
+		struct OutOfBoundsNeighborGraph;
+		impl Graph<()> for OutOfBoundsNeighborGraph {
+			fn node_count(&self) -> usize {
+				2
+			}
+			fn neighbors(&self, node: NodeHandle) -> impl Iterator<Item = NodeHandle> + '_ {
+				let list: &[NodeHandle] = match node {
+					0 => &[99, 1],
+					1 => &[0, u32::MAX],
+					_ => &[],
+				};
+				list.iter().copied()
+			}
+		}
+
+		let empty = TrivialGraph::<u8>::new();
+		assert!(a_star(0, 0, &empty, |_, _| 1.0).is_empty());
+
+		let mut search = PathSearch::new();
+		let mut path = vec![7];
+		assert!(!search.find_into(5, 0, &OutOfBoundsNeighborGraph, |_, _| 1.0, &mut path));
+		assert!(path.is_empty());
+		assert!(!search.find_into(0, 5, &OutOfBoundsNeighborGraph, |_, _| 1.0, &mut path));
+		assert!(path.is_empty());
+
+		assert!(search.find_into(0, 1, &OutOfBoundsNeighborGraph, |_, _| 1.0, &mut path));
+		assert_eq!(path, [0, 1]);
+	}
+
+	#[test]
+	fn negative_nan_and_infinite_costs_or_heuristics_are_rejected_without_looping() {
+		let mut graph = TrivialGraph::new();
+		let a = graph.push(0);
+		let b = graph.push_connected(a, 1);
+		let c = graph.push_connected(b, 2);
+		graph.connect((a, c));
+
+		// Negative edge (a, c) must be ignored in favor of valid path a -> b -> c.
+		let mut search = PathSearch::new();
+		let mut path = Vec::new();
+		assert!(search.find_with(
+			a,
+			(),
+			c,
+			&graph,
+			|from, (), to| {
+				if (from, to) == (a, c) {
+					(-5.0, ())
+				} else {
+					(1.0, ())
+				}
+			},
+			|_, ()| 0.0,
+			&mut path,
+		));
+		assert_eq!(path, [a, b, c]);
+
+		// NaN / Inf edge costs and negative / NaN / Inf heuristics produce no path rather than looping or panicking.
+		for bad_cost in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+			assert!(!search.find_with(a, (), c, &graph, |_, (), _| (bad_cost, ()), |_, ()| 0.0, &mut path));
+			assert!(path.is_empty());
+		}
+		for bad_h in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+			assert!(!search.find_with(a, (), c, &graph, |_, (), _| (1.0, ()), |_, ()| bad_h, &mut path));
+			assert!(path.is_empty());
+		}
 	}
 }
 

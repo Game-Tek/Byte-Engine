@@ -190,10 +190,18 @@ impl<'a> Compiler<'a> {
 				} else {
 					StageValue::Output(*location)
 				};
+				let count = count.map_or(1, std::num::NonZeroUsize::get);
+				if count > MAX_SHARED_ELEMENTS {
+					return Err(VmError::StorageLimitExceeded {
+						kind: "output",
+						requested: count,
+						limit: MAX_SHARED_ELEMENTS,
+					});
+				}
 				Ok(ResolvedStageOutput {
 					output,
 					value_type: resolve_value_type(self.program, format)?,
-					count: count.map_or(1, std::num::NonZeroUsize::get),
+					count,
 				})
 			}
 			node => Err(VmError::UnsupportedExpression {
@@ -302,46 +310,49 @@ fn resolve_buffer_access(
 	runtime_element_type: Option<ValueType>,
 	selectors: &[AccessSelector],
 ) -> Result<ResolvedBufferAccess, VmError> {
-	let (mut resolved, mut current_stride, mut current_count) = if let Some(value_type) = runtime_element_type {
-		let Some(AccessSelector::Index(index_expression)) = selectors.first() else {
-			return Err(VmError::UnsupportedExpression {
-				message: "Runtime-sized buffer access must select an element first".to_string(),
-			});
+	let (mut resolved, mut current_stride, mut current_count, mut current_is_array) =
+		if let Some(value_type) = runtime_element_type {
+			let Some(AccessSelector::Index(index_expression)) = selectors.first() else {
+				return Err(VmError::UnsupportedExpression {
+					message: "Runtime-sized buffer access must select an element first".to_string(),
+				});
+			};
+			(
+				ResolvedBufferAccess {
+					slot,
+					offset: 0,
+					stride: layout.size(),
+					count: None,
+					index_expression: Some(*index_expression),
+					value_type,
+				},
+				layout.size(),
+				1,
+				false,
+			)
+		} else {
+			let Some(AccessSelector::Member(member_name)) = selectors.first() else {
+				return Err(VmError::UnsupportedExpression {
+					message: "Buffer access must select a named member first".to_string(),
+				});
+			};
+			let member = layout.member(member_name).ok_or_else(|| VmError::UnknownBufferMember {
+				member: member_name.clone(),
+			})?;
+			(
+				ResolvedBufferAccess {
+					slot,
+					offset: member.offset(),
+					stride: member.value_type().size(),
+					count: Some(member.count()),
+					index_expression: None,
+					value_type: member.value_type().clone(),
+				},
+				member.value_type().size(),
+				member.count(),
+				member.is_array,
+			)
 		};
-		(
-			ResolvedBufferAccess {
-				slot,
-				offset: 0,
-				stride: layout.size(),
-				count: None,
-				index_expression: Some(*index_expression),
-				value_type,
-			},
-			layout.size(),
-			1,
-		)
-	} else {
-		let Some(AccessSelector::Member(member_name)) = selectors.first() else {
-			return Err(VmError::UnsupportedExpression {
-				message: "Buffer access must select a named member first".to_string(),
-			});
-		};
-		let member = layout.member(member_name).ok_or_else(|| VmError::UnknownBufferMember {
-			member: member_name.clone(),
-		})?;
-		(
-			ResolvedBufferAccess {
-				slot,
-				offset: member.offset(),
-				stride: member.value_type().size(),
-				count: Some(member.count()),
-				index_expression: None,
-				value_type: member.value_type().clone(),
-			},
-			member.value_type().size(),
-			member.count(),
-		)
-	};
 
 	for selector in selectors.iter().skip(1) {
 		match selector {
@@ -351,18 +362,26 @@ fn resolve_buffer_access(
 						message: "Buffer access cannot use more than one dynamic index".to_string(),
 					});
 				}
-				// An array-valued struct field indexes its elements in place.
-				if current_count == 1
-					&& let Some(elements) = resolved.value_type.array_elements()
-				{
-					current_count = elements.len();
-					resolved.value_type = elements[0].value_type().clone();
-					current_stride = resolved.value_type.size();
+				// An array-valued struct field indexes its elements in place; non-array members cannot be indexed.
+				if !current_is_array {
+					if let Some(elements) = resolved.value_type.array_elements() {
+						current_count = elements.len();
+						resolved.value_type = elements[0].value_type().clone();
+						current_stride = resolved.value_type.size();
+					} else {
+						return Err(VmError::UnsupportedExpression {
+							message: format!(
+								"Cannot index non-array buffer member of type `{}`. The most likely cause is indexing a scalar, vector, or non-array struct field. Remove the index or declare the member as an array.",
+								resolved.value_type.name()
+							),
+						});
+					}
 				}
 				resolved.stride = current_stride;
 				resolved.count = Some(current_count);
 				resolved.index_expression = Some(*index_expression);
 				current_count = 1;
+				current_is_array = false;
 			}
 			AccessSelector::Member(field_name) => {
 				if current_count > 1 {
@@ -370,11 +389,13 @@ fn resolve_buffer_access(
 						message: "Buffer array requires an element index before member access".to_string(),
 					});
 				}
-				let (field_offset, field_type, field_count) = aggregate_member_layout(&resolved.value_type, field_name)?;
+				let (field_offset, field_type, field_count, field_is_array) =
+					aggregate_member_layout(&resolved.value_type, field_name)?;
 				resolved.offset += field_offset;
 				resolved.value_type = field_type;
 				current_stride = resolved.value_type.size();
 				current_count = field_count;
+				current_is_array = field_is_array;
 			}
 		}
 	}

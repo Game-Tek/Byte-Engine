@@ -120,7 +120,10 @@ impl Curve {
 	pub fn sample(&self, time: f64, out: &mut [f32]) {
 		debug_assert_eq!(out.len(), self.stride, "the output holds one value");
 		let stride = self.stride;
-		let keys = KeySpan::find(&self.times, time, |key| *key);
+		let Some(keys) = KeySpan::find(&self.times, time, |key| *key) else {
+			out.fill(0.0);
+			return;
+		};
 		let value = |key: usize| &self.values[key * stride..(key + 1) * stride];
 		// Outside the keys the held key is also the upper one, and a step curve always holds its key.
 		if self.interpolation == CurveInterpolation::Step || keys.step == keys.upper {
@@ -166,7 +169,9 @@ impl Curve {
 	pub fn sample_orientation(&self, time: f64) -> Orientation {
 		debug_assert_eq!(self.stride, 4, "an orientation curve holds quaternions");
 		let orientation = |components: [f32; 4]| Orientation::try_from_array(components).unwrap_or_default();
-		let keys = KeySpan::find(&self.times, time, |key| *key);
+		let Some(keys) = KeySpan::find(&self.times, time, |key| *key) else {
+			return Orientation::identity();
+		};
 		if self.interpolation == CurveInterpolation::Linear && keys.step != keys.upper {
 			let key = |key: usize| {
 				orientation(
@@ -269,5 +274,13 @@ mod tests {
 		] {
 			assert!(Curve::from_value(&value).is_err(), "{value} should be rejected");
 		}
+	}
+
+	#[test]
+	fn sampling_with_non_finite_time_stays_finite() {
+		let curve = curve(json!({ "linear": [[0, 1], [2, 5]] }));
+		assert!(curve.sample_scalar(f64::NAN).is_finite());
+		assert!(curve.sample_scalar(f64::INFINITY).is_finite());
+		assert!(curve.sample_scalar(f64::NEG_INFINITY).is_finite());
 	}
 }

@@ -3,7 +3,7 @@
 use std::{collections::VecDeque, time::Instant};
 
 use crate::{
-	KEEPALIVE_INTERVAL, RETRY_INTERVAL, WINDOW,
+	KEEPALIVE_INTERVAL, MAX_QUEUED_MESSAGES, MAX_RECEIVED_MESSAGES, MAX_UNRELIABLE_MESSAGES, RETRY_INTERVAL, WINDOW,
 	packets::{Acknowledgement, DataPacket, KeepAlivePacket, MessagePacket, Packets, Payload},
 	sequence_greater_than,
 };
@@ -15,27 +15,30 @@ use crate::{
 /// every packet of the connection to [`Self::receive`], and send what [`Self::flush`] returns.
 #[derive(Debug)]
 pub(crate) struct Stream {
-	/// Reliable messages waiting for room in the window.
+	/// Reliable messages waiting for room in the window, bounded by [`MAX_QUEUED_MESSAGES`].
 	queued: VecDeque<Payload>,
-	/// Unacknowledged reliable messages, each at `sequence % WINDOW`.
-	in_flight: [Option<InFlight>; WINDOW],
+	/// Unacknowledged reliable messages, each at `sequence % WINDOW`, heap-allocated to keep `Stream` small on the stack.
+	in_flight: Box<[Option<InFlight>; WINDOW]>,
 	/// The sequence the next admitted message takes.
 	next_sequence: u16,
-	/// Unreliable payloads for the next flush.
+	/// Unreliable payloads for the next flush, bounded by [`MAX_UNRELIABLE_MESSAGES`].
 	unreliable: Vec<Payload>,
-	/// Reliable messages that arrived ahead of a missing one, each at `sequence % WINDOW`.
-	held: [Option<Payload>; WINDOW],
+	/// Reliable messages that arrived ahead of a missing one, each at `sequence % WINDOW`, heap-allocated.
+	held: Box<[Option<Payload>; WINDOW]>,
 	/// The sequence of the next reliable message to deliver.
 	next_expected: u16,
 	/// What the next packet acknowledges: the newest message received and which of the ones before it arrived.
 	acknowledgement: Acknowledgement,
-	/// Set when a message arrived, so the next flush acknowledges it even when nothing else is due.
+	/// Set when a valid or recently duplicated message arrived, so the next flush acknowledges it promptly.
 	acknowledgement_due: bool,
-	/// Payloads ready for the application, in delivery order.
-	received: Vec<Payload>,
+	/// Payloads ready for the application, in delivery order, bounded by [`MAX_RECEIVED_MESSAGES`].
+	received: VecDeque<Payload>,
 	/// When the stream last sent anything, which decides when a keepalive is due.
 	last_sent: Option<Instant>,
 }
+
+// Keep `Stream` small on the stack so creating or moving sessions never places ~66 KB arrays on the call stack.
+const _: () = assert!(std::mem::size_of::<Stream>() <= 256);
 
 #[derive(Debug, Clone, Copy)]
 struct InFlight {
@@ -44,29 +47,63 @@ struct InFlight {
 	last_sent: Option<Instant>,
 }
 
+/// Allocates a window-sized array directly on the heap without staging a large temporary array on the stack.
+fn boxed_window<T: Copy>() -> Box<[Option<T>; WINDOW]> {
+	let boxed_slice: Box<[Option<T>]> = vec![None; WINDOW].into_boxed_slice();
+	boxed_slice
+		.try_into()
+		.unwrap_or_else(|_| unreachable!("allocated exactly WINDOW slots"))
+}
+
 impl Stream {
 	pub fn new() -> Self {
 		Self {
 			queued: VecDeque::new(),
-			in_flight: [None; WINDOW],
+			in_flight: boxed_window(),
 			next_sequence: 0,
 			unreliable: Vec::new(),
-			held: [None; WINDOW],
+			held: boxed_window(),
 			next_expected: 0,
 			acknowledgement: Acknowledgement::default(),
 			acknowledgement_due: false,
-			received: Vec::new(),
+			received: VecDeque::new(),
 			last_sent: None,
 		}
 	}
 
-	/// Queues a payload for the next [`Self::flush`].
-	pub fn send(&mut self, reliable: bool, data: Payload) {
+	/// Clears outbound queues, in-flight retries, and un-delivered gaps while keeping already-delivered payloads.
+	pub fn clear_outbound(&mut self) {
+		self.queued.clear();
+		self.unreliable.clear();
+		self.in_flight.fill(None);
+		self.held.fill(None);
+		self.acknowledgement_due = false;
+	}
+
+	/// Resets every sequence, acknowledgement, and queue so a reused session starts clean without reallocating windows.
+	pub fn reset(&mut self) {
+		self.clear_outbound();
+		self.received.clear();
+		self.next_sequence = 0;
+		self.next_expected = 0;
+		self.acknowledgement = Acknowledgement::default();
+		self.last_sent = None;
+	}
+
+	/// Queues a payload for the next [`Self::flush`], returning `false` when the queue is at capacity.
+	pub fn send(&mut self, reliable: bool, data: Payload) -> bool {
 		if reliable {
+			if self.queued.len() >= MAX_QUEUED_MESSAGES {
+				return false;
+			}
 			self.queued.push_back(data);
 		} else {
+			if self.unreliable.len() >= MAX_UNRELIABLE_MESSAGES {
+				return false;
+			}
 			self.unreliable.push(data);
 		}
+		true
 	}
 
 	/// Takes in one packet that the session matched to this connection.
@@ -74,7 +111,9 @@ impl Stream {
 		match packet {
 			Packets::Data(packet) => {
 				self.acknowledge(packet.get_acknowledgement());
-				self.received.push(*packet.get_data());
+				if self.received.len() < MAX_RECEIVED_MESSAGES {
+					self.received.push_back(*packet.get_data());
+				}
 			}
 			Packets::Message(packet) => {
 				self.acknowledge(packet.get_acknowledgement());
@@ -85,9 +124,16 @@ impl Stream {
 		}
 	}
 
-	/// Removes and returns the payloads delivered so far.
+	/// Removes and returns the payloads delivered so far, promoting any contiguous held messages as room opens.
 	pub fn drain_received(&mut self) -> impl Iterator<Item = Payload> + '_ {
-		self.received.drain(..)
+		std::iter::from_fn(|| {
+			if let Some(payload) = self.received.pop_front() {
+				self.promote_held();
+				return Some(payload);
+			}
+			self.promote_held();
+			self.received.pop_front()
+		})
 	}
 
 	/// Returns the packets to send now: new and overdue messages, unreliable payloads, and a keepalive when nothing
@@ -148,13 +194,30 @@ impl Stream {
 
 	/// Holds a reliable message until every earlier one has arrived, then delivers the run of messages it completes.
 	fn hold(&mut self, sequence: u16, data: Payload) {
-		// Even a duplicate needs acknowledging: the peer resent it because the last acknowledgement was lost.
-		self.acknowledgement_due = true;
-
-		// Earlier sequences were delivered already, and a peer that respects the window never sends further ahead.
-		if usize::from(sequence.wrapping_sub(self.next_expected)) >= WINDOW {
+		let forward_distance = usize::from(sequence.wrapping_sub(self.next_expected));
+		if forward_distance >= WINDOW {
+			// Acknowledge only a recent duplicate we already accepted, so far-future or bogus sequences cannot
+			// trigger an acknowledgement storm.
+			let backward_distance = usize::from(self.next_expected.wrapping_sub(sequence));
+			if (1..=WINDOW).contains(&backward_distance) && self.acknowledgement.contains(sequence) {
+				self.acknowledgement_due = true;
+			}
 			return;
 		}
+
+		// A duplicate that is already held in the window still needs an acknowledgement in case the earlier one was lost.
+		if self.acknowledgement.contains(sequence) {
+			self.acknowledgement_due = true;
+			return;
+		}
+
+		// Apply backpressure when the delivery buffer is full: leave the message unacknowledged so the peer retries it
+		// once the application drains received payloads.
+		if self.received.len() >= MAX_RECEIVED_MESSAGES {
+			return;
+		}
+
+		self.acknowledgement_due = true;
 
 		// The window keeps every held message within 32 of the newest one. Before any message, the empty
 		// acknowledgement at 0 marks message 0 as the newest when it arrives first.
@@ -163,11 +226,19 @@ impl Stream {
 			let advance = u32::from(sequence.wrapping_sub(ack));
 			Acknowledgement::new(sequence, ack_bitfield.checked_shl(advance).unwrap_or(0) | 1)
 		} else {
-			Acknowledgement::new(ack, ack_bitfield | 1 << ack.wrapping_sub(sequence))
+			let bit = 1u32.checked_shl(u32::from(ack.wrapping_sub(sequence))).unwrap_or(0);
+			Acknowledgement::new(ack, ack_bitfield | bit)
 		};
 		self.held[slot(sequence)] = Some(data);
-		while let Some(data) = self.held[slot(self.next_expected)].take() {
-			self.received.push(data);
+		self.promote_held();
+	}
+
+	/// Moves contiguous held messages into the bounded delivery queue while capacity remains.
+	fn promote_held(&mut self) {
+		while self.received.len() < MAX_RECEIVED_MESSAGES
+			&& let Some(data) = self.held[slot(self.next_expected)].take()
+		{
+			self.received.push_back(data);
 			self.next_expected = self.next_expected.wrapping_add(1);
 		}
 	}
@@ -318,5 +389,144 @@ mod tests {
 			matches!(&acknowledgement[..], [Packets::KeepAlive(packet)] if packet.get_acknowledgement() == Acknowledgement::new(0, 1))
 		);
 		assert_eq!(receiver.flush(ID, start + Duration::from_millis(2)), []);
+	}
+
+	#[test]
+	fn outbound_reliable_and_unreliable_queues_enforce_strict_capacities() {
+		let start = Instant::now();
+		let mut stream = Stream::new();
+
+		for index in 0..MAX_QUEUED_MESSAGES {
+			assert!(stream.send(true, Payload::filled(index as u8)));
+		}
+		assert!(!stream.send(true, Payload::filled(0xFF)));
+
+		for index in 0..MAX_UNRELIABLE_MESSAGES {
+			assert!(stream.send(false, Payload::filled(index as u8)));
+		}
+		assert!(!stream.send(false, Payload::filled(0xEE)));
+
+		let flushed = stream.flush(ID, start);
+		// Flushing admits one WINDOW of reliable messages and drains all queued unreliable payloads.
+		assert_eq!(flushed.len(), WINDOW + MAX_UNRELIABLE_MESSAGES);
+		// Room reopened in both queues.
+		assert!(stream.send(true, Payload::filled(1)));
+		assert!(stream.send(false, Payload::filled(2)));
+	}
+
+	#[test]
+	fn unreliable_flood_is_capped_at_max_received_while_still_processing_acknowledgements() {
+		let start = Instant::now();
+		let mut stream = Stream::new();
+		assert!(stream.send(true, Payload::filled(0xAA)));
+		let sent = stream.flush(ID, start);
+		assert_eq!(sent.len(), 1);
+
+		for index in 0..MAX_RECEIVED_MESSAGES {
+			let packet = DataPacket::new(ID, Acknowledgement::default(), Payload::filled(index as u8)).into();
+			stream.receive(&packet);
+		}
+		// Excess unreliable payload is dropped, yet its acknowledgement still retires message 0.
+		let excess = DataPacket::new(ID, Acknowledgement::new(0, 1), Payload::filled(0xFF)).into();
+		stream.receive(&excess);
+
+		let delivered = stream.drain_received().collect::<Vec<_>>();
+		assert_eq!(delivered.len(), MAX_RECEIVED_MESSAGES);
+		assert_eq!(delivered[0], Payload::filled(0));
+		assert_eq!(delivered[MAX_RECEIVED_MESSAGES - 1], Payload::filled((MAX_RECEIVED_MESSAGES - 1) as u8));
+		assert_eq!(stream.flush(ID, start + RETRY_INTERVAL), []);
+	}
+
+	#[test]
+	fn reliable_messages_apply_backpressure_when_received_is_full_and_deliver_after_drain() {
+		let start = Instant::now();
+		let (mut sender, mut receiver) = (Stream::new(), Stream::new());
+		// Prime receiver keepalive timer so only explicit ACK-due traffic flushes immediately.
+		let _ = receiver.flush(ID, start);
+
+		// Fill the receiver's delivery buffer with unreliable data.
+		for index in 0..MAX_RECEIVED_MESSAGES {
+			let packet = DataPacket::new(ID, Acknowledgement::default(), Payload::filled(index as u8)).into();
+			receiver.receive(&packet);
+		}
+
+		// Reliable message 0 arrives while full: it must not be dropped-and-ACKed.
+		assert!(sender.send(true, Payload::filled(0x77)));
+		let first = sender.flush(ID, start);
+		receiver.receive(&first[0]);
+		assert_eq!(receiver.flush(ID, start + Duration::from_millis(1)), []);
+
+		// Once the application drains, the sender's retry delivers message 0 cleanly.
+		assert_eq!(receiver.drain_received().count(), MAX_RECEIVED_MESSAGES);
+		let retry = sender.flush(ID, start + RETRY_INTERVAL);
+		assert_eq!(retry, first);
+		receiver.receive(&retry[0]);
+		assert_eq!(receiver.drain_received().collect::<Vec<_>>(), [Payload::filled(0x77)]);
+		assert!(matches!(
+			&receiver.flush(ID, start + RETRY_INTERVAL)[..],
+			[Packets::KeepAlive(ka)] if ka.get_acknowledgement() == Acknowledgement::new(0, 1)
+		));
+	}
+
+	#[test]
+	fn held_messages_crossing_received_capacity_boundary_are_promoted_on_drain_in_order() {
+		let mut stream = Stream::new();
+
+		// Fill to MAX_RECEIVED_MESSAGES - 1 with unreliable data.
+		for _ in 0..(MAX_RECEIVED_MESSAGES - 1) {
+			let packet = DataPacket::new(ID, Acknowledgement::default(), Payload::filled(0)).into();
+			stream.receive(&packet);
+		}
+
+		// Hold out-of-order reliable messages 1 and 2, then complete the run with 0.
+		stream.receive(&MessagePacket::new(ID, 1, Acknowledgement::default(), Payload::filled(11)).into());
+		stream.receive(&MessagePacket::new(ID, 2, Acknowledgement::default(), Payload::filled(22)).into());
+		stream.receive(&MessagePacket::new(ID, 0, Acknowledgement::default(), Payload::filled(10)).into());
+
+		let delivered = stream.drain_received().collect::<Vec<_>>();
+		assert_eq!(delivered.len(), MAX_RECEIVED_MESSAGES + 2);
+		assert_eq!(
+			&delivered[MAX_RECEIVED_MESSAGES - 1..],
+			&[Payload::filled(10), Payload::filled(11), Payload::filled(22)]
+		);
+	}
+
+	#[test]
+	fn out_of_window_and_unseen_sequences_do_not_trigger_acknowledgement_storms() {
+		let start = Instant::now();
+		let mut receiver = Stream::new();
+		// Consume the initial keepalive so any packet sent before KEEPALIVE_INTERVAL proves acknowledgement_due was set.
+		let _ = receiver.flush(ID, start);
+
+		// Bogus far-future and pre-first-message wraparound sequences must be ignored completely.
+		for bogus_sequence in [WINDOW as u16, 2_000, 32_767, u16::MAX - 5, u16::MAX] {
+			let packet = MessagePacket::new(ID, bogus_sequence, Acknowledgement::default(), Payload::filled(9)).into();
+			receiver.receive(&packet);
+			assert_eq!(
+				receiver.flush(ID, start + Duration::from_millis(1)),
+				[],
+				"bogus sequence {bogus_sequence} must not trigger an ACK"
+			);
+		}
+
+		// Deliver a genuine message, consume its ACK, then verify a real duplicate IS acknowledged while far-future is not.
+		let valid = MessagePacket::new(ID, 0, Acknowledgement::default(), Payload::filled(1)).into();
+		receiver.receive(&valid);
+		assert!(matches!(
+			&receiver.flush(ID, start + Duration::from_millis(2))[..],
+			[Packets::KeepAlive(ka)] if ka.get_acknowledgement() == Acknowledgement::new(0, 1)
+		));
+
+		// Far-future sequence still does not trigger an ACK.
+		let far_future = MessagePacket::new(ID, (WINDOW + 1) as u16, Acknowledgement::default(), Payload::filled(2)).into();
+		receiver.receive(&far_future);
+		assert_eq!(receiver.flush(ID, start + Duration::from_millis(3)), []);
+
+		// Recent duplicate of message 0 DOES trigger an ACK so the peer stops retrying.
+		receiver.receive(&valid);
+		assert!(matches!(
+			&receiver.flush(ID, start + Duration::from_millis(4))[..],
+			[Packets::KeepAlive(ka)] if ka.get_acknowledgement() == Acknowledgement::new(0, 1)
+		));
 	}
 }

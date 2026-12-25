@@ -144,9 +144,16 @@ impl Mapping {
 		(self.address, self.byte_count)
 	}
 
-	/// Consumes the mapping and returns its bytes, valid while the contract of the call that mapped them holds.
-	pub fn into_bytes<'a>(self) -> &'a mut [u8] {
-		// SAFETY: The mapping covers `byte_count` mapped bytes, and its creator promised them to this owner alone.
+	/// Consumes the mapping and returns its bytes as a mutable slice.
+	///
+	/// # Safety
+	///
+	/// - The caller must ensure the backing buffer and its creating context remain alive and mapped for the entire
+	///   chosen lifetime `'a`, with no concurrent GPU or CPU access to this byte range during `'a`.
+	/// - The chosen lifetime `'a` must not outlive the mapping contract of the call that produced this [`Mapping`].
+	pub unsafe fn into_bytes<'a>(self) -> &'a mut [u8] {
+		// SAFETY: The mapping covers `byte_count` mapped bytes transferred exclusively to this owner, and the caller
+		// guarantees that the backing allocation remains live, mapped, and unaliased for `'a`.
 		unsafe { std::slice::from_raw_parts_mut(self.address as *mut u8, self.byte_count) }
 	}
 }
@@ -252,7 +259,7 @@ impl PrivateHandle for BufferHandle {
 
 #[cfg(test)]
 mod tests {
-	use super::BufferContents;
+	use super::{BufferContents, Mapping};
 
 	#[repr(C, align(64))]
 	#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -279,6 +286,18 @@ mod tests {
 			<u32 as BufferContents>::from_raw_parts(storage.as_mut_ptr().cast(), std::mem::size_of::<u32>()),
 			Some(storage.as_mut_ptr())
 		);
+	}
+
+	#[test]
+	fn mapping_into_bytes_exposes_mapped_storage_within_bounded_lifetime() {
+		let mut backing = [1u8, 2, 3, 4];
+		// SAFETY: `backing` stays alive and unaliased for the duration of this test.
+		let mapping = unsafe { Mapping::from_raw_parts(backing.as_mut_ptr(), backing.len()) };
+		assert_eq!(mapping.byte_count(), 4);
+		// SAFETY: The returned slice is dropped before `backing` is read again.
+		let bytes = unsafe { mapping.into_bytes() };
+		bytes.copy_from_slice(&[5, 6, 7, 8]);
+		assert_eq!(backing, [5, 6, 7, 8]);
 	}
 }
 

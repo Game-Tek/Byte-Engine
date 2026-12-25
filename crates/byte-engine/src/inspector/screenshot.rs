@@ -184,9 +184,16 @@ impl ScreenshotFormat {
 
 /// Returns the rows of a readback that hold pixels, without GPU row padding.
 fn visible_rows(readback: &ghi::TextureReadback) -> Result<impl Iterator<Item = &[u8]>, String> {
+	let width = readback.extent.width() as usize;
 	let height = readback.extent.height() as usize;
 	let bytes_per_row = readback.bytes_per_row;
-	let row_size = (readback.extent.width() as usize)
+	if width == 0 || height == 0 || bytes_per_row == 0 {
+		return Err(
+			"Screenshot dimensions are empty. The most likely cause is a zero-sized sink or uninitialized readback extent. Capture a window or target with nonzero width and height."
+				.to_string(),
+		);
+	}
+	let row_size = width
 		.checked_mul(readback.format.size())
 		.ok_or_else(|| "Screenshot row size overflowed. The most likely cause is an invalid sink extent.".to_string())?;
 	let required = bytes_per_row
@@ -219,7 +226,17 @@ fn encode_png(readback: &ghi::TextureReadback) -> Result<Vec<u8>, String> {
 	let mut rgba = Vec::new();
 	let prepare = |rgba: &mut Vec<u8>| -> Result<_, String> {
 		let rows = visible_rows(readback)?;
-		rgba.reserve(width * 4 * height);
+		let output_bytes = width
+			.checked_mul(height)
+			.and_then(|pixels| pixels.checked_mul(4))
+			.ok_or_else(|| {
+				"Screenshot image size overflowed. The most likely cause is an invalid sink extent. Capture a target with valid dimensions."
+					.to_string()
+			})?;
+		rgba.try_reserve_exact(output_bytes).map_err(|_| {
+			"Screenshot image buffer could not be allocated. The most likely cause is an image larger than available memory. Capture a smaller target."
+				.to_string()
+		})?;
 		Ok(rows)
 	};
 	match readback.format {
@@ -391,11 +408,23 @@ fn planar_samples<T>(
 	convert: impl Fn(u32) -> T,
 	wrap: fn(Vec<T>) -> exr::prelude::FlatSamples,
 ) -> Result<Vec<exr::prelude::FlatSamples>, String> {
-	let pixel_count = (readback.extent.width() * readback.extent.height()) as usize;
-	let mut planes = (0..channel_count)
-		.map(|_| Vec::with_capacity(pixel_count))
-		.collect::<Vec<_>>();
-	for row in visible_rows(readback)? {
+	let rows = visible_rows(readback)?;
+	let pixel_count = (readback.extent.width() as usize)
+		.checked_mul(readback.extent.height() as usize)
+		.ok_or_else(|| {
+			"Screenshot pixel count overflowed. The most likely cause is an invalid sink extent. Capture a target with valid dimensions."
+				.to_string()
+		})?;
+	let mut planes = Vec::with_capacity(channel_count);
+	for _ in 0..channel_count {
+		let mut plane = Vec::new();
+		plane.try_reserve_exact(pixel_count).map_err(|_| {
+			"Screenshot channel buffer could not be allocated. The most likely cause is an image larger than available memory. Capture a smaller target."
+				.to_string()
+		})?;
+		planes.push(plane);
+	}
+	for row in rows {
 		for pixel in row.chunks_exact(channel_size * channel_count) {
 			for (plane, value) in planes.iter_mut().zip(pixel.chunks_exact(channel_size)) {
 				let bits = match *value {
@@ -413,9 +442,21 @@ fn planar_samples<T>(
 
 /// Splits a packed R11G11B10F readback into red, green, and blue `f32` planes.
 fn packed_r11g11b10f_planes(readback: &ghi::TextureReadback) -> Result<Vec<exr::prelude::FlatSamples>, String> {
-	let pixel_count = (readback.extent.width() * readback.extent.height()) as usize;
-	let mut planes = [(); 3].map(|_| Vec::with_capacity(pixel_count));
-	for row in visible_rows(readback)? {
+	let rows = visible_rows(readback)?;
+	let pixel_count = (readback.extent.width() as usize)
+		.checked_mul(readback.extent.height() as usize)
+		.ok_or_else(|| {
+			"Screenshot pixel count overflowed. The most likely cause is an invalid sink extent. Capture a target with valid dimensions."
+				.to_string()
+		})?;
+	let mut planes = [Vec::new(), Vec::new(), Vec::new()];
+	for plane in &mut planes {
+		plane.try_reserve_exact(pixel_count).map_err(|_| {
+			"Screenshot channel buffer could not be allocated. The most likely cause is an image larger than available memory. Capture a smaller target."
+				.to_string()
+		})?;
+	}
+	for row in rows {
 		for pixel in row.as_chunks::<4>().0 {
 			for (plane, value) in planes.iter_mut().zip(unpack_r11g11b10f(u32::from_ne_bytes(*pixel))) {
 				plane.push(value);
@@ -528,6 +569,42 @@ mod tests {
 
 		let error = encode_png(&readback(vec![0; 3], ghi::Formats::BGRAu8, 4)).expect_err("reject incomplete row");
 		assert!(error.starts_with("Screenshot buffer is incomplete."));
+	}
+
+	#[test]
+	fn encoders_reject_empty_and_overflowing_readbacks_without_panicking() {
+		for (width, height, bytes_per_row) in [(0, 0, 0), (0, 4, 0), (4, 0, 16), (4, 4, 0)] {
+			for format in [ghi::Formats::BGRAu8, ghi::Formats::RGBu11u11u10] {
+				let invalid = ghi::TextureReadback {
+					bytes: Vec::new(),
+					extent: utils::Extent::rectangle(width, height),
+					format,
+					bytes_per_row,
+					bytes_per_image: 0,
+				};
+				assert!(
+					encode_png(&invalid).is_err(),
+					"PNG must reject ({width}x{height}, pitch={bytes_per_row}, {format:?})"
+				);
+				assert!(
+					encode_exr(&invalid).is_err(),
+					"EXR must reject ({width}x{height}, pitch={bytes_per_row}, {format:?})"
+				);
+			}
+		}
+
+		// Huge extent with empty bytes must fail validation before attempting to allocate pixel planes.
+		for format in [ghi::Formats::BGRAu8, ghi::Formats::RGBu11u11u10] {
+			let huge = ghi::TextureReadback {
+				bytes: Vec::new(),
+				extent: utils::Extent::rectangle(u32::MAX, u32::MAX),
+				format,
+				bytes_per_row: 4,
+				bytes_per_image: 0,
+			};
+			assert!(encode_png(&huge).is_err());
+			assert!(encode_exr(&huge).is_err());
+		}
 	}
 
 	#[test]

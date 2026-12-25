@@ -20,7 +20,59 @@ use crate::core::{
 };
 use crate::input::{self, ActionEvent, Types};
 
-type SerializableMessagePoster = Box<dyn Fn(Handle, &str) -> Result<(), String> + Send + Sync + 'static>;
+/// The `MessagePoster` trait decouples looking up a registered protocol message from invoking its channel send,
+/// allowing the registry read lock to drop before potentially blocking on message-bus backpressure.
+trait MessagePoster: Send + Sync {
+	fn post(&self, target: Handle, payload: &str) -> Result<(), String>;
+	fn clone_box(&self) -> Box<dyn MessagePoster>;
+}
+
+/// The `TypedMessagePoster` struct deserializes and publishes one registered targeted message type.
+struct TypedMessagePoster<M, F>
+where
+	M: TargetedMessage + Clone + Send + Sync + 'static,
+{
+	message_type: &'static str,
+	channel: DefaultChannel<M>,
+	check: F,
+}
+
+impl<M, F> MessagePoster for TypedMessagePoster<M, F>
+where
+	M: TargetedMessage + Clone + Send + Sync + 'static,
+	M::Payload: Facet<'static>,
+	F: Fn(Handle, &M::Payload) -> Result<(), String> + Clone + Send + Sync + 'static,
+{
+	fn post(&self, target: Handle, payload: &str) -> Result<(), String> {
+		if matches!(M::Payload::SHAPE.scalar_type(), Some(ScalarType::Unit)) && payload.trim() != "null" {
+			return Err(format!(
+				"Inspector message payload is invalid. The most likely cause is that '{}' requires JSON null for its reflected unit shape.",
+				self.message_type
+			));
+		}
+		let payload = facet_json::from_str::<M::Payload>(payload).map_err(|error| {
+			format!(
+				"Inspector message payload is invalid. The most likely cause is that '{}' payload does not match its reflected shape: {error}",
+				self.message_type
+			)
+		})?;
+		(self.check)(target, &payload)?;
+		self.channel.send(M::from_handle_and_payload(target, payload));
+		// Terminal posts retire the handle from diagnostics, as the inspector's deletion watcher does.
+		if M::ENDS_TARGET_LIFECYCLE {
+			self.channel.forget_entity(target);
+		}
+		Ok(())
+	}
+
+	fn clone_box(&self) -> Box<dyn MessagePoster> {
+		Box::new(Self {
+			message_type: self.message_type,
+			channel: self.channel.clone(),
+			check: self.check.clone(),
+		})
+	}
+}
 
 /// The `RegisteredMessageType` struct describes one message type accepted by an inspector protocol adapter.
 ///
@@ -38,7 +90,7 @@ pub struct RegisteredMessageType {
 
 /// The `SerializableMessage` struct provides one source of truth for posting and describing an accepted protocol message.
 pub(super) struct SerializableMessage {
-	poster: SerializableMessagePoster,
+	poster: Box<dyn MessagePoster>,
 	payload_shape: Value,
 }
 
@@ -115,7 +167,7 @@ impl DefaultInspector {
 		&self,
 		message_type: &'static str,
 		channel: DefaultChannel<M>,
-		check: impl Fn(Handle, &M::Payload) -> Result<(), String> + Send + Sync + 'static,
+		check: impl Fn(Handle, &M::Payload) -> Result<(), String> + Clone + Send + Sync + 'static,
 	) where
 		M: TargetedMessage + Clone + Send + Sync + 'static,
 		M::Payload: Facet<'static>,
@@ -130,24 +182,10 @@ impl DefaultInspector {
 		messages.insert(
 			message_type,
 			SerializableMessage {
-				poster: Box::new(move |target, payload| {
-					if matches!(M::Payload::SHAPE.scalar_type(), Some(ScalarType::Unit)) && payload.trim() != "null" {
-						return Err(format!(
-							"Inspector message payload is invalid. The most likely cause is that '{message_type}' requires JSON null for its reflected unit shape."
-						));
-					}
-					let payload = facet_json::from_str::<M::Payload>(payload).map_err(|error| {
-						format!(
-							"Inspector message payload is invalid. The most likely cause is that '{message_type}' payload does not match its reflected shape: {error}"
-						)
-					})?;
-					check(target, &payload)?;
-					channel.send(M::from_handle_and_payload(target, payload));
-					// Terminal posts retire the handle from diagnostics, as the inspector's deletion watcher does.
-					if M::ENDS_TARGET_LIFECYCLE {
-						channel.forget_entity(target);
-					}
-					Ok(())
+				poster: Box::new(TypedMessagePoster {
+					message_type,
+					channel,
+					check,
 				}),
 				payload_shape,
 			},
@@ -173,15 +211,19 @@ impl DefaultInspector {
 	///
 	/// Transports pass the payload exactly as received after parsing the message envelope.
 	pub fn post_message(&self, message_type: &str, target: Handle, payload: &str) -> Result<(), String> {
-		self.serializable_messages
-			.read()
-			.get(message_type)
-			.ok_or_else(|| {
-				format!(
-				"Inspector message type is unsupported. The most likely cause is that '{message_type}' is not registered for inspector posting."
-				)
-			})
-			.and_then(|message| (message.poster)(target, payload))
+		let poster = {
+			let messages = self.serializable_messages.read();
+			messages
+				.get(message_type)
+				.ok_or_else(|| {
+					format!(
+						"Inspector message type is unsupported. The most likely cause is that '{message_type}' is not registered for inspector posting."
+					)
+				})?
+				.poster
+				.clone_box()
+		};
+		poster.post(target, payload)
 	}
 }
 
@@ -471,5 +513,136 @@ mod tests {
 
 		assert_eq!(actions.iter().map(|entity| entity.handle()).collect::<Vec<_>>(), [action]);
 		assert_eq!(actions[0].property("action"), Some(&json!({ "type": "Float" })));
+	}
+
+	#[test]
+	fn action_triggers_reject_zero_length_quaternions_and_normalize_large_circles() {
+		let message_bus = MessageBus::default();
+		message_bus.observe().expect("attach test message observer");
+		let world = message_bus.new_scope("action-validation-test");
+		let action_events = message_bus.new_scope("action-validation-events").channel::<ActionEvent>();
+		let mut listener = action_events.listener();
+		let inspector = DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		);
+		inspector.register_actions(action_events);
+		let quat_action: Handle = world
+			.create(Action::new("Aim", &[], Types::Quaternion))
+			.with(Name::new("Aim"))
+			.handle();
+		let stick_action: Handle = world
+			.create(Action::new("Move", &[], Types::Circle))
+			.with(Name::new("Move"))
+			.handle();
+
+		assert!(
+			inspector
+				.post_message(
+					TRIGGER_ACTION_MESSAGE_TYPE,
+					quat_action,
+					r#"{ "type": "Quaternion", "value": [0.0, 0.0, 0.0, 0.0] }"#,
+				)
+				.is_err()
+		);
+		assert!(listener.read().is_none());
+
+		inspector
+			.post_message(
+				TRIGGER_ACTION_MESSAGE_TYPE,
+				stick_action,
+				r#"{ "type": "Circle", "value": [1e20, 0.0] }"#,
+			)
+			.expect("large finite circle normalizes to unit length");
+		assert_eq!(
+			listener.read().expect("stick action event").value(),
+			InputValue::Circle(crate::input::Circle::new(1.0, 0.0))
+		);
+	}
+
+	#[test]
+	fn post_message_releases_registry_lock_before_blocking_channel_send() {
+		use crate::core::messaging::message_bus::{CHUNK_BYTES, MessageBusConfig};
+
+		let bus = MessageBus::new(MessageBusConfig {
+			capacity: 2 * CHUNK_BYTES,
+			ticks: false,
+			observed: true,
+		})
+		.expect("small pool bus");
+		let scope = bus.new_scope("post-lock-order-test");
+		let channel = scope.channel::<ReflectedTestMessage>();
+		let mut listener = channel.listener();
+		let other_channel = scope.channel::<DeleteMessage>();
+
+		let inspector = Arc::new(DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			scope,
+			Arc::new(Metrics::new()),
+		));
+		inspector.register_message("ReflectedTestMessage", channel.clone());
+
+		// Fill both chunks so the next post blocks on pool backpressure.
+		let target = crate::core::standalone::factory().create(());
+		let mut filled = 0usize;
+		while bus.topics().iter().find(|t| t.message_type.contains("ReflectedTestMessage")).map_or(0, |t| t.chunks) < 2 {
+			channel.send(ReflectedTestMessage {
+				target,
+				payload: ReflectedPayload {
+					name: "fill".to_string(),
+					weight: filled as u32,
+				},
+			});
+			filled += 1;
+		}
+		// `filled` is `slots_per_chunk + 1` (chunk 0 full plus slot 0 of chunk 1), so `filled - 2` slots remain.
+		let remaining_slots = filled - 2;
+		for index in 0..remaining_slots {
+			channel.send(ReflectedTestMessage {
+				target,
+				payload: ReflectedPayload {
+					name: "fill2".to_string(),
+					weight: index as u32,
+				},
+			});
+		}
+
+		let poster_inspector = Arc::clone(&inspector);
+		let poster = std::thread::spawn(move || {
+			poster_inspector.post_message(
+				"ReflectedTestMessage",
+				target,
+				r#"{ "name": "blocked", "weight": 99 }"#,
+			)
+		});
+
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+		while bus.pool().waits == 0 {
+			assert!(std::time::Instant::now() < deadline, "post_message did not hit pool wait");
+			std::thread::yield_now();
+		}
+
+		// While `post_message` is blocked inside `channel.send`, registering a new message must not deadlock.
+		inspector.register_message(DELETE_MESSAGE_TYPE, other_channel);
+
+		// Drain the listener to release chunk 0 and unblock the poster.
+		let mut received_blocked = false;
+		while let Some(message) = listener.read() {
+			if message.payload.name == "blocked" && message.payload.weight == 99 {
+				received_blocked = true;
+			}
+		}
+		poster.join().expect("poster thread").expect("post succeeded");
+		if !received_blocked {
+			while let Some(message) = listener.read() {
+				if message.payload.name == "blocked" && message.payload.weight == 99 {
+					received_blocked = true;
+				}
+			}
+		}
+		assert!(received_blocked);
 	}
 }

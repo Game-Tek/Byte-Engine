@@ -715,7 +715,9 @@ impl GPUMipProcessor {
 		// SAFETY: `slot_id` is exclusively owned by the caller requesting the resize, so no in-flight GPU work reads it.
 		#[allow(unsafe_code)]
 		let mapping = unsafe { self.gpu.context.map_unsynchronized(buffer) };
-		let bytes = mapping.into_bytes();
+		// SAFETY: The buffer remains mapped and unaliased while we extract its pointer and capacity.
+		#[allow(unsafe_code)]
+		let bytes = unsafe { mapping.into_bytes() };
 		let capacity = bytes.len();
 		let ptr = NonNull::new(bytes.as_mut_ptr()).ok_or(GPUMipError::GPUExecution)?;
 		Ok((ptr, capacity))
@@ -1687,10 +1689,13 @@ fn create_block_scratch(context: &mut ghi::implementation::Context, width: u32, 
 			.host_access(ghi::HostAccess::Read)
 			.length(chain_size / BLOCK_BYTES),
 	);
-	// SAFETY: The buffer was just created and is not in flight; we keep its mapped pointer for readback after GPU
+	// SAFETY: The buffer was just created and is not in flight.
+	#[allow(unsafe_code)]
+	let mapping = unsafe { context.map_unsynchronized(buffer) };
+	// SAFETY: The buffer remains mapped and unaliased while we extract its base pointer for readback after GPU
 	// synchronization completes.
 	#[allow(unsafe_code)]
-	let ptr = NonNull::new(unsafe { context.map_unsynchronized(buffer) }.into_bytes().as_mut_ptr())
+	let ptr = NonNull::new(unsafe { mapping.into_bytes() }.as_mut_ptr())
 		.expect("Mapped block readback buffer must be non-null");
 	BlockScratch {
 		buffer,

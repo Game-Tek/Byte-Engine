@@ -624,6 +624,13 @@ fn parse_module_nested<'i, 'a: 'i>(mut iterator: Tokens<'i, 'a>) -> FeatureParse
 		iterator.next();
 		iterator.next_str(":")?;
 		iterator.next_str("mod")?;
+		if let Some(reserved) = path.split("::").find(|segment| is_reserved_module_name(segment)) {
+			return Err(ParsingFailReasons::BadSyntax {
+				message: format!(
+					"Module name `{reserved}` is reserved. The most likely cause is a module path containing a reserved name such as `crate`, `super`, `self`, or `root`. Rename the module."
+				),
+			});
+		}
 		iterator.next_str("{")?;
 		let (children, iterator) = parse_declarations(iterator, true)?;
 		check_module_declarations(path, &children).map_err(|message| ParsingFailReasons::BadSyntax { message })?;

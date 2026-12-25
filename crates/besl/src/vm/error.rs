@@ -114,6 +114,7 @@ define_vm_errors! {
 	MeshOutputIndexOutOfBounds { kind: &'static str, index: usize, count: usize } => "Mesh {kind} output index {index} exceeds {count} declared outputs. The most likely cause is that the shader wrote beyond the counts supplied to `set_mesh_output_counts`.",
 	MeshOutputCountLimitExceeded { kind: &'static str, requested: u32, limit: u32 } => "Mesh {kind} output count {requested} exceeds the configured limit of {limit}. The most likely cause is that the shader requested more mesh output storage than the host allows.",
 	TaskMeshOutputCountLimitExceeded { requested: u32, limit: u32 } => "Task mesh output count {requested} exceeds the configured limit of {limit}. The most likely cause is that the shader requested more mesh workgroups than the host allows.",
+	StorageLimitExceeded { kind: &'static str, requested: usize, limit: usize } => "VM {kind} storage count {requested} exceeds the limit of {limit}. The most likely cause is an oversized workgroup, task payload, or stage output declaration. Lower the declared element count.",
 	DivergentWorkgroupBarrier { lane: usize, expected_instruction: usize, found_instruction: Option<usize> } => { |f|
 		fmt_divergent(
 			f,

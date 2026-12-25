@@ -157,6 +157,8 @@ pub enum ResolveError {
 	UnknownInheritance { referrer: String, name: String },
 	/// An inheritance chain refers back to itself.
 	InheritanceCycle { name: String },
+	/// An inheritance chain exceeds the maximum supported depth.
+	InheritanceDepthExceeded { name: String },
 	/// A reference selects an output the upstream element does not have.
 	UnknownOutput {
 		referrer: String,
@@ -207,6 +209,10 @@ impl Display for ResolveError {
 			ResolveError::InheritanceCycle { name } => write!(
 				f,
 				"Inheritance cycle at '{name}'. The most likely cause is two elements inheriting from each other."
+			),
+			ResolveError::InheritanceDepthExceeded { name } => write!(
+				f,
+				"Inheritance chain at '{name}' is too deep. The most likely cause is a generated or malformed document with excessive `inherit` nesting. Flatten the inheritance hierarchy."
 			),
 			ResolveError::UnknownOutput {
 				referrer,

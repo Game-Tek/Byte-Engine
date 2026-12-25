@@ -139,7 +139,14 @@ pub(crate) trait KeyTime: Copy + PartialOrd {
 impl KeyTime for f32 {
 	fn factor_and_span(time: Self, lower: Self, upper: Self) -> (f32, f32) {
 		let span = upper - lower;
-		let factor = if span > 0.0 { (time - lower) / span } else { 0.0 }.clamp(0.0, 1.0);
+		if !span.is_finite() || span <= 0.0 {
+			return (0.0, 0.0);
+		}
+		let factor = if time.is_finite() {
+			((time - lower) / span).clamp(0.0, 1.0)
+		} else {
+			0.0
+		};
 		(factor, span)
 	}
 }
@@ -148,28 +155,38 @@ impl KeyTime for f64 {
 	fn factor_and_span(time: Self, lower: Self, upper: Self) -> (f32, f32) {
 		// The difference is taken at full width, so a late key's factor keeps its precision.
 		let span = upper - lower;
-		let factor = if span > 0.0 { (time - lower) / span } else { 0.0 }.clamp(0.0, 1.0);
+		if !span.is_finite() || span <= 0.0 {
+			return (0.0, 0.0);
+		}
+		let factor = if time.is_finite() {
+			((time - lower) / span).clamp(0.0, 1.0)
+		} else {
+			0.0
+		};
 		(factor as f32, span as f32)
 	}
 }
 
 impl KeySpan {
-	/// Finds where `time` lies among `keys`, whose times `seconds` reads. Keys must ascend, and a curve has at least
-	/// one.
+	/// Finds where `time` lies among `keys`, whose times `seconds` reads, or `None` when `keys` is empty.
+	/// Keys must ascend.
 	///
 	/// Times before the first key or after the last one hold that key.
-	pub(crate) fn find<K, T: KeyTime>(keys: &[K], time: T, seconds: impl Fn(&K) -> T) -> Self {
+	pub(crate) fn find<K, T: KeyTime>(keys: &[K], time: T, seconds: impl Fn(&K) -> T) -> Option<Self> {
+		if keys.is_empty() {
+			return None;
+		}
 		let first_after = keys.partition_point(|key| seconds(key) <= time);
-		let upper = first_after.min(keys.len().saturating_sub(1));
+		let upper = first_after.min(keys.len() - 1);
 		let lower = upper.saturating_sub(1);
 		let (factor, span) = T::factor_and_span(time, seconds(&keys[lower]), seconds(&keys[upper]));
-		Self {
+		Some(Self {
 			step: first_after.saturating_sub(1),
 			lower,
 			upper,
 			factor,
 			span,
-		}
+		})
 	}
 }
 
@@ -213,13 +230,58 @@ pub(crate) fn relative_local_transform(parent: LocalTransform, object: LocalTran
 	}
 }
 
+/// Tracks visited skeleton nodes on the stack (exact up to 512 nodes, bounded by total node count above that) so
+/// ancestor walks terminate on cyclic or corrupted hierarchies without allocating.
+struct AncestorGuard {
+	visited: [u64; 8],
+	remaining: usize,
+}
+
+impl AncestorGuard {
+	fn new(node_count: usize) -> Self {
+		Self {
+			visited: [0; 8],
+			remaining: node_count,
+		}
+	}
+
+	/// Records `node` and returns `false` if it was already visited or the step limit was reached.
+	fn visit(&mut self, node: usize) -> bool {
+		if self.remaining == 0 {
+			return false;
+		}
+		self.remaining -= 1;
+		let word = node / 64;
+		if word < self.visited.len() {
+			let mask = 1u64 << (node % 64);
+			if (self.visited[word] & mask) != 0 {
+				return false;
+			}
+			self.visited[word] |= mask;
+		}
+		true
+	}
+}
+
 /// Returns `node`'s transform in the object space of `pose`, composed with its ancestors' local transforms.
 pub(crate) fn object_transform(skeleton: &Skeleton, pose: &[LocalTransform], node: usize) -> LocalTransform {
-	let mut transform = pose[node];
-	let mut ancestor = skeleton.nodes[node].parent;
+	let (Some(&initial), Some(skeleton_node)) = (pose.get(node), skeleton.nodes.get(node)) else {
+		return LocalTransform::identity();
+	};
+	let mut guard = AncestorGuard::new(skeleton.nodes.len());
+	guard.visit(node);
+	let mut transform = initial;
+	let mut ancestor = skeleton_node.parent;
 	while let Some(parent) = ancestor {
-		transform = pose[parent as usize].compose(transform);
-		ancestor = skeleton.nodes[parent as usize].parent;
+		let parent = parent as usize;
+		if !guard.visit(parent) {
+			break;
+		}
+		let (Some(&parent_pose), Some(parent_node)) = (pose.get(parent), skeleton.nodes.get(parent)) else {
+			break;
+		};
+		transform = parent_pose.compose(transform);
+		ancestor = parent_node.parent;
 	}
 	transform
 }
@@ -262,10 +324,18 @@ pub(crate) fn model_rotation(
 	node: Option<u32>,
 ) -> Orientation {
 	let mut rotation = Orientation::identity();
+	let mut guard = AncestorGuard::new(skeleton.nodes.len());
 	let mut ancestor = node;
 	while let Some(node) = ancestor {
-		rotation = local_rotation(node as usize).compose(rotation);
-		ancestor = skeleton.nodes[node as usize].parent;
+		let node = node as usize;
+		if !guard.visit(node) {
+			break;
+		}
+		let Some(skeleton_node) = skeleton.nodes.get(node) else {
+			break;
+		};
+		rotation = local_rotation(node).compose(rotation);
+		ancestor = skeleton_node.parent;
 	}
 	rotation
 }
@@ -285,4 +355,57 @@ pub(crate) fn yaw_of_direction(x: f32, z: f32) -> f32 {
 /// Wraps an angle in radians into -π..π.
 pub(crate) fn wrap_angle(angle: f32) -> f32 {
 	(angle + PI).rem_euclid(2.0 * PI) - PI
+}
+
+#[cfg(test)]
+mod tests {
+	use math::{Orientation, Vector};
+	use resource_management::resources::geometry::skeleton::{LocalTransform, Skeleton};
+
+	use super::{KeySpan, model_rotation, object_transform};
+	use crate::animation::test_node;
+
+	#[test]
+	fn key_span_returns_none_for_empty_keys_and_guards_non_finite_time() {
+		assert_eq!(KeySpan::find::<f32, f32>(&[], 0.0, |t| *t), None);
+		let span = KeySpan::find(&[0.0f32, 1.0], f32::NAN, |t| *t).expect("non-empty keys");
+		assert!(span.factor.is_finite() && span.span.is_finite());
+	}
+
+	#[test]
+	fn object_transform_and_model_rotation_terminate_on_cyclic_and_out_of_bounds_skeletons() {
+		// 2-node cycle: 0 -> 1 -> 0, plus a node with an out-of-bounds parent.
+		let skeleton = Skeleton {
+			nodes: vec![
+				test_node(Some("a"), Some(1), LocalTransform::identity()),
+				test_node(Some("b"), Some(0), LocalTransform::identity()),
+				test_node(Some("c"), Some(99), LocalTransform::identity()),
+			],
+			root_bone: None,
+		};
+		let pose = [
+			LocalTransform {
+				translation: Vector::new(1.0, 0.0, 0.0),
+				..LocalTransform::identity()
+			},
+			LocalTransform {
+				translation: Vector::new(2.0, 0.0, 0.0),
+				..LocalTransform::identity()
+			},
+			LocalTransform {
+				translation: Vector::new(3.0, 0.0, 0.0),
+				..LocalTransform::identity()
+			},
+		];
+
+		let cyclic = object_transform(&skeleton, &pose, 0);
+		assert_eq!(cyclic.translation, Vector::new(3.0, 0.0, 0.0));
+		let oob = object_transform(&skeleton, &pose, 2);
+		assert_eq!(oob.translation, Vector::new(3.0, 0.0, 0.0));
+		assert_eq!(object_transform(&skeleton, &pose, 99), LocalTransform::identity());
+
+		assert_eq!(model_rotation(&skeleton, |_| Orientation::identity(), Some(0)), Orientation::identity());
+		assert_eq!(model_rotation(&skeleton, |_| Orientation::identity(), Some(2)), Orientation::identity());
+		assert_eq!(model_rotation(&skeleton, |_| Orientation::identity(), Some(99)), Orientation::identity());
+	}
 }

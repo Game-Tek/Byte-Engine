@@ -5,7 +5,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use super::{CHUNK_BYTES, MessageBus, MessageBusConfig, MessageRouteError};
+use super::{CHUNK_BYTES, MAX_CAPACITY, MessageBus, MessageBusConfig, MessageBusConfigError, MessageRouteError};
 use crate::core::{
 	messaging::channel::{Channel as _, DefaultChannel},
 	messaging::listener::Listener as _,
@@ -527,4 +527,26 @@ fn concurrent_producers_and_a_draining_consumer_recycle_a_small_pool() {
 	});
 
 	assert_eq!(listener.read(), None);
+}
+
+#[test]
+fn config_rejects_capacities_below_minimum_or_above_maximum() {
+	assert!(matches!(
+		MessageBus::new(MessageBusConfig::new(0)),
+		Err(MessageBusConfigError::CapacityTooSmall { .. })
+	));
+	assert!(matches!(
+		MessageBus::new(MessageBusConfig::new(CHUNK_BYTES)),
+		Err(MessageBusConfigError::CapacityTooSmall { .. })
+	));
+	assert!(matches!(
+		MessageBus::new(MessageBusConfig::new(usize::MAX)),
+		Err(MessageBusConfigError::CapacityTooLarge { .. })
+	));
+	let over_limit = MAX_CAPACITY.saturating_add(CHUNK_BYTES);
+	let error = MessageBus::new(MessageBusConfig::new(over_limit))
+		.err()
+		.expect("oversized capacity must fail validation");
+	assert!(matches!(error, MessageBusConfigError::CapacityTooLarge { .. }));
+	assert!(error.to_string().contains("messages.capacity"));
 }

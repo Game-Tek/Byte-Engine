@@ -18,7 +18,7 @@ use objc2_core_video::{
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 use utils::Extent;
 
-use super::{FramePixels, VideoError, VideoInfo, copy_strided_rows, four_character_code};
+use super::{FramePixels, VideoError, VideoInfo, copy_strided_rows, four_character_code, quicktime::MAX_VIDEO_DIMENSION};
 
 /// The `Reader` struct holds the AVFoundation objects that decode one track, so frames are read on demand.
 pub(super) struct Reader {
@@ -59,11 +59,28 @@ impl Reader {
 
 		// SAFETY: `track` is live.
 		let size = unsafe { track.naturalSize() };
+		let width = size.width.round();
+		let height = size.height.round();
+		if !width.is_finite()
+			|| !height.is_finite()
+			|| width < 1.0
+			|| height < 1.0
+			|| width > f64::from(MAX_VIDEO_DIMENSION)
+			|| height > f64::from(MAX_VIDEO_DIMENSION)
+		{
+			return Err(VideoError::Unreadable(format!(
+				"a video track has invalid dimensions {width}×{height}"
+			)));
+		}
 		// SAFETY: `track` is live.
 		let frames_per_second = f64::from(unsafe { track.nominalFrameRate() });
 		let info = VideoInfo {
-			extent: Extent::rectangle(size.width.round() as u32, size.height.round() as u32),
-			frames_per_second: if frames_per_second > 0.0 { frames_per_second } else { 30.0 },
+			extent: Extent::rectangle(width as u32, height as u32),
+			frames_per_second: if frames_per_second.is_finite() && frames_per_second > 0.0 {
+				frames_per_second
+			} else {
+				30.0
+			},
 		};
 
 		// BGRA keeps ProRes 4444's alpha.
@@ -137,23 +154,48 @@ impl Reader {
 		let base = CVPixelBufferGetBaseAddress(&pixels).cast::<u8>().cast_const();
 		let format = CVPixelBufferGetPixelFormatType(&pixels);
 
-		let row_bytes = width * 4;
-		let copied = if format != kCVPixelFormatType_32BGRA {
-			Err(VideoError::Unreadable("a frame arrived in another pixel format than BGRA".into()))
-		} else if (width as u32, height as u32) != (self.info.extent.width(), self.info.extent.height()) {
-			Err(VideoError::Unreadable(format!(
-				"a frame is {width}×{height} pixels, not the track's {}×{}",
-				self.info.extent.width(),
-				self.info.extent.height()
-			)))
-		} else if dst_stride < row_bytes || dst.len() < height.saturating_sub(1) * dst_stride + row_bytes {
-			Err(VideoError::Unreadable("destination buffer is too small for the frame".into()))
-		} else {
-			// SAFETY: The buffer is locked, so its base address points at `stride × height` readable bytes until unlock.
-			let bytes = unsafe { std::slice::from_raw_parts(base, stride * height) };
+		let copied = (|| -> Result<(), VideoError> {
+			if format != kCVPixelFormatType_32BGRA {
+				return Err(VideoError::Unreadable("a frame arrived in another pixel format than BGRA".into()));
+			}
+			if width == 0 || height == 0 {
+				return Err(VideoError::Unreadable("a frame has zero width or height".into()));
+			}
+			if base.is_null() {
+				return Err(VideoError::Unreadable("a frame's pixel buffer has a null base address".into()));
+			}
+			if (u32::try_from(width).ok(), u32::try_from(height).ok())
+				!= (Some(self.info.extent.width()), Some(self.info.extent.height()))
+			{
+				return Err(VideoError::Unreadable(format!(
+					"a frame is {width}×{height} pixels, not the track's {}×{}",
+					self.info.extent.width(),
+					self.info.extent.height()
+				)));
+			}
+			let row_bytes = width
+				.checked_mul(4)
+				.ok_or_else(|| VideoError::Unreadable("a frame's row size overflows".into()))?;
+			if stride < row_bytes {
+				return Err(VideoError::Unreadable("a frame's row stride is smaller than its width".into()));
+			}
+			let src_len = stride
+				.checked_mul(height)
+				.ok_or_else(|| VideoError::Unreadable("a frame's buffer size overflows".into()))?;
+			let dst_needed = height
+				.saturating_sub(1)
+				.checked_mul(dst_stride)
+				.and_then(|offset| offset.checked_add(row_bytes))
+				.ok_or_else(|| VideoError::Unreadable("destination stride overflows".into()))?;
+			if dst_stride < row_bytes || dst.len() < dst_needed {
+				return Err(VideoError::Unreadable("destination buffer is too small for the frame".into()));
+			}
+			// SAFETY: The buffer is locked, `base` is non-null, `stride >= row_bytes`, and `src_len == stride * height`
+			// fits in `usize`, so `base` points at `src_len` readable bytes until unlock.
+			let bytes = unsafe { std::slice::from_raw_parts(base, src_len) };
 			copy_strided_rows(bytes, stride, dst, dst_stride, row_bytes, height, false);
 			Ok(())
-		};
+		})();
 		// SAFETY: The buffer was locked above with the same flags.
 		unsafe { CVPixelBufferUnlockBaseAddress(&pixels, CVPixelBufferLockFlags::ReadOnly) };
 		copied?;
@@ -162,10 +204,17 @@ impl Reader {
 
 	/// Decodes the next frame into `rgba8`, or returns `false` at the end of the track.
 	pub(super) fn read_frame(&mut self, rgba8: &mut Vec<u8>) -> Result<bool, VideoError> {
-		let row_bytes = self.info.extent.width() as usize * 4;
-		let byte_len = row_bytes * self.info.extent.height() as usize;
+		let row_bytes = (self.info.extent.width() as usize)
+			.checked_mul(4)
+			.ok_or_else(|| VideoError::Unreadable("frame dimensions overflow buffer size".into()))?;
+		let byte_len = row_bytes
+			.checked_mul(self.info.extent.height() as usize)
+			.ok_or_else(|| VideoError::Unreadable("frame dimensions overflow buffer size".into()))?;
 		let previous_len = rgba8.len();
 		if previous_len < byte_len {
+			rgba8
+				.try_reserve(byte_len - previous_len)
+				.map_err(|_| VideoError::Unreadable("not enough memory for decoded frame".into()))?;
 			rgba8.resize(byte_len, 0);
 		}
 		let Some(format) = self.read_frame_into(&mut rgba8[..byte_len], row_bytes)? else {

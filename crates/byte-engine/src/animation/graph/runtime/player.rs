@@ -725,7 +725,7 @@ const PLAYERS_PER_LANE: usize = 16;
 
 /// Lane count for `players`, capped at `fast_lanes` so slow cores don't bottleneck the step.
 fn player_lanes(players: usize, fast_lanes: usize) -> usize {
-	(players / PLAYERS_PER_LANE).clamp(1, fast_lanes)
+	(players / PLAYERS_PER_LANE).clamp(1, fast_lanes.max(1))
 }
 
 impl AnimationPool {

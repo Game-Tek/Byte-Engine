@@ -156,9 +156,10 @@ impl GPUIBLProcessor {
 		};
 
 		let atlas_layout = upload_layout(source_atlas_extent)?;
-		// SAFETY: Every bake waits for its submission, so no submitted work reads the upload buffer, and the mapping
-		// ends here.
-		let upload = unsafe { self.gpu.context.map_unsynchronized(scratch.upload) }.into_bytes();
+		// SAFETY: Every bake waits for its submission, so no submitted work reads the upload buffer.
+		let mapping = unsafe { self.gpu.context.map_unsynchronized(scratch.upload) };
+		// SAFETY: The upload buffer remains mapped and unaliased for the slice's lifetime before the GPU copy is recorded.
+		let upload = unsafe { mapping.into_bytes() };
 		// The atlas is written compact at the start of the upload, then its rows move out to the copy pitch.
 		write_source_atlas(
 			source_width,

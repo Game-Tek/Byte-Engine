@@ -30,7 +30,7 @@ pub(crate) fn is_mount_name(name: &str) -> bool {
 pub(crate) fn get_base(url: &str) -> Option<&str> {
 	let mut split = url.split('#');
 	let url = split.next()?;
-	if url.is_empty() {
+	if url.is_empty() || split_mount(url).1.is_empty() {
 		return None;
 	}
 	let path = std::path::Path::new(url);
@@ -86,15 +86,22 @@ impl<'a> ResourceId<'a> {
 		ResourceId::new(split_mount(self.full).1)
 	}
 
+	/// Returns the base path before any `#` fragment, or `None` when the ID has no base path (such as `""`, `"#"`, or `"app:"`).
+	pub fn try_get_base(&self) -> Option<ResourceIdBase<'a>> {
+		get_base(self.full).map(|base| ResourceIdBase { base })
+	}
+
+	/// Returns the base path before any `#` fragment, or an empty base when the ID has none.
+	///
+	/// Prefer [`Self::try_get_base`] at untrusted entry points where a missing base path should be rejected explicitly.
 	pub fn get_base(&self) -> ResourceIdBase<'a> {
 		ResourceIdBase {
-			base: get_base(self.full).unwrap(),
+			base: get_base(self.full).unwrap_or(""),
 		}
 	}
 
 	pub fn get_extension(&self) -> &'a str {
-		let mut split = self.full.split('#');
-		let url = split.next().unwrap();
+		let url = self.full.split('#').next().unwrap_or("");
 		let path = std::path::Path::new(url);
 		path.extension().and_then(|extension| extension.to_str()).unwrap_or_default()
 	}
@@ -114,7 +121,7 @@ impl<'a> ResourceId<'a> {
 			return path.to_string();
 		}
 
-		let (mount, base) = split_mount(self.get_base().base);
+		let (mount, base) = split_mount(self.try_get_base().map_or("", |base| base.base));
 		let directory = base.rsplit_once(['/', '\\']).map_or("", |(directory, _)| directory);
 
 		let mount_length = mount.map_or(0, |mount| mount.len() + 1);
@@ -331,5 +338,16 @@ pub mod tests {
 			ResourceId::new("levels/arena.lightmap.bead").get_asset_type(),
 			"lightmap.bead"
 		);
+	}
+
+	#[test]
+	fn empty_fragment_and_bare_mount_ids_return_none_without_panicking() {
+		for raw in ["", "#", "#fragment", "app:", "app:#fragment"] {
+			let id = ResourceId::new(raw);
+			assert_eq!(id.try_get_base(), None, "{raw:?}");
+			assert_eq!(id.get_base().as_ref(), "", "{raw:?}");
+			let _ = id.resolve_relative("child.png");
+		}
+		assert_eq!(ResourceId::new("app:config.json").try_get_base().map(|b| b.as_ref().to_string()), Some("app:config.json".to_string()));
 	}
 }

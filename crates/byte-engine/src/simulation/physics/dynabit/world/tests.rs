@@ -363,7 +363,8 @@ fn published_transform_preserves_scale() {
 	let (expected, handle) = (body.scale, body.handle);
 	scene.add(body);
 
-	scene.world.update(Time::new(MediaTime::ZERO, MediaTime::ZERO), &mut scene.authored, &scene.published, &mut scene.alley);
+	let dt = MediaTime::from_seconds_f32(FRAME_DT);
+	scene.world.update(Time::new(dt, dt), &mut scene.authored, &scene.published, &mut scene.alley);
 	let update = scene.reader.read().expect("transform update");
 	assert_eq!((update.handle(), update.transform().scale()), (handle, expected));
 }
@@ -1312,4 +1313,199 @@ fn a_kinematic_body_is_placed_where_its_first_transform_says_and_moves_out_of_wh
 	scene.place(walker, pt(0.3, 0.0, 0.0));
 	scene.run(1);
 	assert_eq!(overlap(&scene.world), 0.0);
+}
+
+#[test]
+fn zero_and_negative_dt_skip_simulation_without_nan_or_panic() {
+	let mut scene = Scene::on_ground(1);
+	let ball = scene.spawn(
+		Body::new(BodyTypes::Dynamic, Shapes::sphere(0.5)).with_velocity(v(3.0, -2.0, 0.0)),
+		pt(0.0, 0.4, 0.0),
+	);
+	let walker = scene.spawn(character(true), pt(2.0, 2.0, 0.0));
+	// Adopt bodies and initial placements on a zero-dt update without advancing motion.
+	scene.run_dt(MediaTime::ZERO, 1);
+	let initial_ball = scene.body(ball).position;
+	let initial_walker = scene.body(walker).position;
+
+	scene.place(walker, pt(5.0, 2.0, 0.0));
+	for dt in [MediaTime::ZERO, MediaTime::from_seconds_f32(-FRAME_DT)] {
+		let moved = scene.run_dt(dt, 1);
+		assert!(moved.is_empty(), "dt={dt:?} should not step dynamic or kinematic bodies");
+		assert_eq!(scene.body(ball).position, initial_ball);
+		assert_eq!(scene.body(walker).position, initial_walker);
+		assert!(math::is_finite(scene.body(ball).position));
+		assert!(scene.body(ball).linear_velocity.length().is_finite());
+	}
+	// Ray queries are still answered on zero-dt updates.
+	let query = scene
+		.queries
+		.create(RayQuery::segment(pt(0.0, 5.0, 0.0), pt(0.0, -5.0, 0.0)).unwrap());
+	scene.run_dt(MediaTime::ZERO, 1);
+	let answer = scene.responses.read().expect("ray query answered on zero dt");
+	assert_eq!(answer.data().query(), query);
+	assert!(answer.data().hit().is_some());
+}
+
+#[test]
+fn invalid_friction_elasticity_mass_and_shapes_never_poison_the_world() {
+	let mut scene = Scene::on_ground(1);
+	let bad_material = scene.spawn(
+		Body::new(BodyTypes::Dynamic, Shapes::cube(v(0.5, 0.5, 0.5)))
+			.with_friction(-2.0)
+			.with_elasticity(f32::NAN)
+			.with_velocity(v(4.0, -2.0, 0.0)),
+		pt(0.0, 0.45, 0.0),
+	);
+	let nan_friction = scene.spawn(
+		Body::new(BodyTypes::Dynamic, Shapes::sphere(0.5))
+			.with_friction(f32::NAN)
+			.with_elasticity(-3.0),
+		pt(2.0, 0.45, 0.0),
+	);
+	let zero_capsule = scene.spawn(
+		Body::new(BodyTypes::Dynamic, Shapes::capsule(0.0, 0.0, Point::origin())),
+		pt(-2.0, 1.0, 0.0),
+	);
+	let zero_mass = scene.spawn(
+		Body::new(BodyTypes::Dynamic, Shapes::sphere(0.5)).with_mass(0.0),
+		pt(4.0, 2.0, 0.0),
+	);
+	let nan_mass = scene.spawn(
+		Body::new(BodyTypes::Dynamic, Shapes::sphere(0.5)).with_mass(f32::NAN),
+		pt(6.0, 2.0, 0.0),
+	);
+	let nan_vel_body = scene.spawn(
+		Body::new(BodyTypes::Dynamic, Shapes::sphere(f32::NAN))
+			.with_velocity(v(f32::NAN, f32::INFINITY, 0.0)),
+		pt(-4.0, 2.0, 0.0),
+	);
+	// Direct PhysicsBody with negative friction and spinning zero-extent shape to test solver/integrator guards too.
+	let direct_zero_spin = scene.add(
+		make_body(BodyTypes::Dynamic, Shapes::capsule(0.0, 0.0, Point::origin()))
+			.at(pt(-6.0, 1.0, 0.0))
+			.ang_vel(v(1.0, 2.0, 3.0))
+			.friction(-1.0),
+	);
+
+	// Non-finite authored transform and impulse must be rejected cleanly.
+	scene.place(bad_material, pt(f32::NAN, 0.0, 0.0));
+	assert!(!scene.world.apply_impulse(bad_material, v(f32::NAN, 0.0, 0.0)));
+
+	scene.run(30);
+
+	for handle in [
+		bad_material,
+		nan_friction,
+		zero_capsule,
+		zero_mass,
+		nan_mass,
+		nan_vel_body,
+		direct_zero_spin,
+	] {
+		let body = scene.body(handle);
+		assert!(math::is_finite(body.position), "position={:?}", body.position);
+		assert!(body.linear_velocity.length().is_finite(), "vel={:?}", body.linear_velocity);
+		assert!(body.angular_velocity.length().is_finite(), "ang={:?}", body.angular_velocity);
+	}
+	// Invalid-mass dynamic bodies behave as static (zero inverse mass) and stay put.
+	assert_eq!(scene.body(zero_mass).inv_mass, 0.0);
+	assert_eq!(scene.body(nan_mass).inv_mass, 0.0);
+	assert_eq!(scene.body(zero_mass).position, pt(4.0, 2.0, 0.0));
+}
+
+#[test]
+fn huge_finite_mass_falls_under_gravity_without_overflowing() {
+	let mut scene = Scene::new(1);
+	let heavy = scene.spawn(
+		Body::new(BodyTypes::Dynamic, Shapes::sphere(0.5)).with_mass(3.0e37),
+		pt(0.0, 10.0, 0.0),
+	);
+	scene.run(60);
+
+	let body = scene.body(heavy);
+	assert!(math::is_finite(body.position), "position={:?}", body.position);
+	assert!(body.linear_velocity.length().is_finite(), "vel={:?}", body.linear_velocity);
+	assert!(body.position.y() < 5.0 && body.linear_velocity.y() < -10.0);
+}
+
+#[test]
+fn invalid_ray_queries_return_no_hit_from_the_world() {
+	let mut scene = Scene::on_ground(1);
+	scene.run(1);
+
+	let down = math::Ray::new(pt(0.0, 5.0, 0.0), -UnitVector::y_axis());
+	let nan_origin = math::Ray::new(pt(f32::NAN, 5.0, 0.0), -UnitVector::y_axis());
+	let queries = [
+		scene.queries.create(RayQuery::new(nan_origin, 20.0)),
+		scene.queries.create(RayQuery::new(down, f32::NAN)),
+		scene.queries.create(RayQuery::new(down, -5.0)),
+		scene.queries.create(RayQuery::new(down, 20.0).with_radius(f32::NAN)),
+		scene.queries.create(RayQuery::new(down, 20.0).with_radius(-1.0)),
+		scene.queries.create(RayQuery::new(down, 20.0).with_radius(f32::INFINITY)),
+	];
+	scene.run(1);
+
+	let answers = scene.responses.to_vec();
+	assert_eq!(answers.len(), queries.len());
+	assert!(answers.iter().all(|answer| answer.data().hit().is_none()));
+}
+
+#[test]
+fn kinematic_body_rejects_non_finite_targets_and_stops_at_wall_on_huge_targets() {
+	let mut scene = Scene::new(1);
+	scene.spawn_wall(0);
+	let walker = scene.spawn(character(false), Point::origin());
+	scene.run(1);
+
+	// Non-finite target must not move or bypass the wall.
+	scene.place(walker, pt(f32::NAN, 0.0, 0.0));
+	scene.run(1);
+	assert_eq!(scene.body(walker).position, Point::origin());
+
+	// Huge finite target (1e20) must stop cleanly before the wall instead of producing NaN or teleporting past it.
+	scene.place(walker, pt(1.0e20, 0.0, 0.0));
+	scene.run(1);
+	let stopped = scene.body(walker).position;
+	assert!(math::is_finite(stopped), "stopped={stopped:?}");
+	assert_near(stopped.x(), BEFORE_WALL, 0.01);
+}
+
+#[test]
+fn invalid_constraints_never_poison_bodies_with_nan() {
+	let mut scene = Scene::new(1);
+	let first = scene.spawn(Body::new(BodyTypes::Dynamic, Shapes::sphere(0.5)), pt(0.0, 5.0, 0.0));
+	let second = scene.spawn(Body::new(BodyTypes::Dynamic, Shapes::sphere(0.5)), pt(2.0, 5.0, 0.0));
+
+	scene.join(Constraint::distance(first, second, f32::NAN));
+	scene.join(Constraint::distance(first, second, -5.0));
+	scene.join(Constraint::distance(first, second, f32::INFINITY));
+	scene.join(
+		Constraint::distance(first, second, 1.0)
+			.with_anchors(Point::new(f32::NAN, 0.0, 0.0), Point::origin()),
+	);
+	scene.join(Constraint::hinge(
+		first,
+		second,
+		UnitVector::z_axis(),
+		Some(Radians::new(1.0)..=Radians::new(-1.0)),
+	));
+	scene.join(
+		Constraint::ball(
+			first,
+			second,
+			UnitVector::x_axis(),
+			Some(Radians::new(f32::NAN)),
+			Some(Radians::new(f32::NAN)..=Radians::new(1.0)),
+		)
+		.with_resistance(Resistance::Linear { stiffness: f32::NAN }),
+	);
+	scene.run(30);
+
+	for handle in [first, second] {
+		let body = scene.body(handle);
+		assert!(math::is_finite(body.position), "pos={:?}", body.position);
+		assert!(body.linear_velocity.length().is_finite(), "vel={:?}", body.linear_velocity);
+		assert!(body.angular_velocity.length().is_finite(), "ang={:?}", body.angular_velocity);
+	}
 }

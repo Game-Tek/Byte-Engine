@@ -157,6 +157,14 @@ impl MediaTime {
 		Self(self.0.saturating_sub(rhs.0))
 	}
 
+	/// Returns the quotient, or `None` when dividing by zero or when the result falls outside the timeline range.
+	pub const fn checked_div(self, rhs: i64) -> Option<Self> {
+		match self.0.checked_div(rhs) {
+			Some(ticks) => Some(Self(ticks)),
+			None => None,
+		}
+	}
+
 	/// Creates a time value from units whose rate exactly divides the timebase.
 	fn from_rate_units(unit_count: i64, units_per_second: u32) -> Option<Self> {
 		if units_per_second == 0 || TICKS_PER_SECOND % i64::from(units_per_second) != 0 {
@@ -254,9 +262,11 @@ impl Div<i64> for MediaTime {
 	fn div(self, rhs: i64) -> Self::Output {
 		assert!(
 			rhs != 0,
-			"Media time division by zero is invalid. The most likely cause is averaging an empty timeline."
+			"Media time division by zero is invalid. The most likely cause is averaging an empty timeline. Check that the divisor is non-zero before dividing."
 		);
-		Self(self.0 / rhs)
+		self.checked_div(rhs).expect(
+			"Media time division overflowed. The most likely cause is dividing the minimum timeline value by -1. Use `MediaTime::checked_div` or clamp the input before dividing.",
+		)
 	}
 }
 
@@ -306,6 +316,20 @@ mod tests {
 		let error = round_trip.abs_diff(standard);
 
 		assert!(error <= std::time::Duration::from_nanos(18));
+	}
+
+	#[test]
+	fn checked_div_rejects_zero_and_min_by_negative_one() {
+		assert_eq!(MediaTime::from_ticks(120).checked_div(3), Some(MediaTime::from_ticks(40)));
+		assert_eq!(MediaTime::from_ticks(120).checked_div(0), None);
+		assert_eq!(MediaTime::MIN.checked_div(-1), None);
+		assert_eq!(MediaTime::MIN.checked_div(2), Some(MediaTime::from_ticks(i64::MIN / 2)));
+	}
+
+	#[test]
+	#[should_panic(expected = "Media time division overflowed")]
+	fn dividing_min_by_negative_one_reports_timeline_overflow() {
+		let _ = MediaTime::MIN / -1;
 	}
 }
 

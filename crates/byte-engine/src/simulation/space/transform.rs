@@ -157,13 +157,22 @@ impl Transform {
 	/// Returns this transform relative to `parent`, so that `parent.compose(&relative)` places it back here.
 	///
 	/// Use it to find the offset that keeps something where it is when it starts to follow `parent`, such as the
-	/// offset of an [`Anchor`](crate::gameplay::Anchor). `parent` must have no scale of zero.
+	/// offset of an [`Anchor`](crate::gameplay::Anchor). Any axis where `parent` has a zero or degenerate scale maps
+	/// to zero instead of producing non-finite values.
 	pub fn relative_to(&self, parent: &Self) -> Self {
 		let turn_back = parent.orientation.inverse();
+		let safe_recip = |axis: f32| {
+			if axis == 0.0 || !axis.is_finite() {
+				0.0
+			} else {
+				let inv = axis.recip();
+				if inv.is_finite() { inv } else { 0.0 }
+			}
+		};
 		let scale = Scale::new(
-			parent.scale.x().recip(),
-			parent.scale.y().recip(),
-			parent.scale.z().recip(),
+			safe_recip(parent.scale.x()),
+			safe_recip(parent.scale.y()),
+			safe_recip(parent.scale.z()),
 		);
 		Self::new(
 			Point::origin() + scale * turn_back.rotate_vector(self.position - parent.position),
@@ -406,6 +415,39 @@ mod tests {
 		assert_eq!(placed.scale(), Scale::new(2.0, 2.0, 2.0));
 		assert_eq!(placed.get_orientation(), quarter_turn);
 		assert_eq!(Transform::identity().compose(&local), local, "the identity places nothing");
+	}
+
+	#[test]
+	fn relative_to_produces_finite_transforms_even_with_zero_or_subnormal_parent_scale() {
+		let child = Transform::new(
+			Point::new(4.0, -2.0, 6.0),
+			Scale::new(2.0, 3.0, 4.0),
+			Orientation::identity(),
+		);
+		for parent_scale in [
+			Scale::new(0.0, 0.0, 0.0),
+			Scale::new(0.0, 2.0, -3.0),
+			Scale::new(f32::MIN_POSITIVE * 1e-4, 1.0, 0.0),
+		] {
+			let parent = Transform::new(Point::new(1.0, 2.0, 3.0), parent_scale, Orientation::identity());
+			let relative = child.relative_to(&parent);
+			assert!(math::is_finite(relative.get_position()), "scale={parent_scale:?}");
+			assert!(
+				relative.scale().x().is_finite()
+					&& relative.scale().y().is_finite()
+					&& relative.scale().z().is_finite(),
+				"scale={parent_scale:?}"
+			);
+		}
+		// Non-zero scales still invert compose accurately.
+		let parent = Transform::new(
+			Point::new(1.0, -2.0, 3.0),
+			Scale::new(2.0, 4.0, -2.0),
+			Orientation::identity(),
+		);
+		let round_trip = parent.compose(&child.relative_to(&parent));
+		assert!(round_trip.get_position().distance_to(child.get_position()) < 1e-5);
+		assert_eq!(round_trip.scale(), child.scale());
 	}
 }
 

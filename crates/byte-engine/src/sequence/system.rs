@@ -643,7 +643,7 @@ impl SequenceSystem {
 				}
 				SequenceControl::Seek(time) => {
 					moved = Some((player.time, Motion::Jump));
-					player.time = time.clamp(MediaTime::ZERO, duration);
+					player.time = time.clamp(MediaTime::ZERO, duration.max(MediaTime::ZERO));
 					player.waiting = None;
 				}
 				SequenceControl::Release(name) => match holds.iter().position(|hold| hold.name == name) {
@@ -888,14 +888,20 @@ impl SequenceSystem {
 		let seconds = player.time.as_seconds_f64();
 		wanted.clear();
 		wanted.resize(registered.loaded.setups.len(), false);
-		if let Some(shot) = player.shot {
-			for setup in &registered.loaded.sequence.shots[shot].setups {
-				wanted[*setup as usize] = true;
+		if let Some(shot) = player.shot
+			&& let Some(shot) = registered.loaded.sequence.shots.get(shot)
+		{
+			for setup in &shot.setups {
+				if let Some(slot) = wanted.get_mut(*setup as usize) {
+					*slot = true;
+				}
 			}
 		}
-		for (setup, start, end) in &registered.timing.setup_sections {
-			if seconds >= *start && seconds < *end {
-				wanted[*setup] = true;
+		for &(setup, start, end) in &registered.timing.setup_sections {
+			if seconds >= start && seconds < end
+				&& let Some(slot) = wanted.get_mut(setup)
+			{
+				*slot = true;
 			}
 		}
 
@@ -1036,7 +1042,7 @@ impl Timing {
 			.iter()
 			.map(|marker| {
 				(
-					MediaTime::from_seconds_f64(marker.time),
+					non_negative_media_time(marker.time),
 					SequenceMarkerId::named(&marker.name),
 				)
 			})
@@ -1047,15 +1053,29 @@ impl Timing {
 			.map(|section| (section.setup as usize, section.start, section.end))
 			.collect();
 		Self {
-			duration: MediaTime::from_seconds_f64(sequence.duration),
+			duration: non_negative_media_time(sequence.duration),
 			holds: sequence
 				.holds
 				.iter()
-				.map(|hold| MediaTime::from_seconds_f64(hold.time))
+				.map(|hold| non_negative_media_time(hold.time))
 				.collect(),
 			markers,
 			setup_sections,
 		}
+	}
+}
+
+/// Converts a sequence timestamp in seconds into a non-negative [`MediaTime`], clamping NaN, negative, and overflowing
+/// values safely instead of panicking.
+fn non_negative_media_time(seconds: f64) -> MediaTime {
+	if !seconds.is_finite() || seconds <= 0.0 {
+		return MediaTime::ZERO;
+	}
+	let ticks = (seconds * MediaTime::TICKS_PER_SECOND as f64).round();
+	if ticks >= i64::MAX as f64 {
+		MediaTime::MAX
+	} else {
+		MediaTime::from_ticks(ticks as i64)
 	}
 }
 
@@ -1079,4 +1099,20 @@ impl Publisher<CreateMessage<SequenceControl>> for MessageScope {
 
 impl TargetedMessagePublisher<SequenceControl> for MessageScope {
 	type Message = CreateMessage<SequenceControl>;
+}
+
+#[cfg(test)]
+mod tests {
+	use super::non_negative_media_time;
+	use crate::MediaTime;
+
+	#[test]
+	fn non_negative_media_time_sanitizes_negative_nan_and_overflowing_durations() {
+		assert_eq!(non_negative_media_time(-5.0), MediaTime::ZERO);
+		assert_eq!(non_negative_media_time(f64::NAN), MediaTime::ZERO);
+		assert_eq!(non_negative_media_time(f64::INFINITY), MediaTime::ZERO);
+		assert_eq!(non_negative_media_time(f64::NEG_INFINITY), MediaTime::ZERO);
+		assert_eq!(non_negative_media_time(1e30), MediaTime::MAX);
+		assert_eq!(non_negative_media_time(2.0), MediaTime::from_seconds(2));
+	}
 }

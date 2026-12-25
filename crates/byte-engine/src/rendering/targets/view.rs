@@ -43,10 +43,23 @@ impl View {
 		direction: UnitVector,
 		up: UnitVector,
 	) -> Self {
-		assert!(
-			direction.dot(up.into_vector()).abs() < 0.99,
-			"Perspective view up direction is invalid. The most likely cause is that the up direction is parallel to the view direction."
-		);
+		let up = if direction.dot(up.into_vector()).abs() < 0.99 {
+			up
+		} else {
+			up_reference(direction)
+		};
+		let fov_degrees = if fov.value().is_finite() {
+			fov.value().clamp(0.001, 179.999)
+		} else {
+			45.0
+		};
+		let fov = Degrees::new(fov_degrees);
+		let aspect_ratio = if aspect_ratio.is_finite() && aspect_ratio > 0.0 {
+			aspect_ratio.max(1e-6)
+		} else {
+			1.0
+		};
+		let (near, far) = sanitize_clip_planes(near, far);
 		Self {
 			projection: projection_matrix(fov, aspect_ratio, near, far),
 			view: world_view_matrix_with_up(position, direction, up),
@@ -115,20 +128,37 @@ impl View {
 			Vec4f::from((forward.into_maths(), 0.0)),
 			Vec4f::new(0.0, 0.0, 0.0, 1.0),
 		));
+		let (near, far) = sanitize_clip_planes(near, far);
+		let vertical_span = tan_up - tan_down;
+		let horizontal_span = tan_right - tan_left;
+		let (tan_left, tan_right, tan_up, tan_down) = if tan_left.is_finite()
+			&& tan_right.is_finite()
+			&& tan_up.is_finite()
+			&& tan_down.is_finite()
+			&& horizontal_span.abs() > f32::EPSILON
+			&& vertical_span.abs() > f32::EPSILON
+		{
+			(tan_left, tan_right, tan_up, tan_down)
+		} else {
+			(-1.0, 1.0, 1.0, -1.0)
+		};
+		let y_fov_degrees = (tan_up.atan() - tan_down.atan()).to_degrees().abs().clamp(0.001, 179.999);
+		let aspect_ratio = ((tan_right - tan_left) / (tan_up - tan_down)).abs().max(1e-6);
 		Self {
 			projection: asymmetric_projection_matrix(tan_left, tan_right, tan_up, tan_down, near, far),
 			view: basis * Matrix::from_translation(-position.into_maths()),
 			near,
 			far,
 			// The equivalent symmetric frustum, for passes that only need its size, such as level-of-detail selection.
-			y_fov: Degrees::new((tan_up.atan() - tan_down.atan()).to_degrees()),
-			aspect_ratio: (tan_right - tan_left) / (tan_up - tan_down),
+			y_fov: Degrees::new(y_fov_degrees),
+			aspect_ratio,
 			tangents: Some([tan_left, tan_right, tan_up, tan_down]),
 		}
 	}
 
 	/// Creates a perspective view with this view's settings and new clipping planes.
 	pub fn from_from_z_planes(&self, near: f32, far: f32) -> Self {
+		let (near, far) = sanitize_clip_planes(near, far);
 		if let Some([tan_left, tan_right, tan_up, tan_down]) = self.tangents {
 			return Self {
 				projection: asymmetric_projection_matrix(tan_left, tan_right, tan_up, tan_down, near, far),
@@ -207,10 +237,9 @@ impl View {
 	/// `numerator / (d + denominator_offset)`, in that order. Shaders that read `Depth` and need distances, such as
 	/// temporal antialiasing and motion blur, take them as parameters.
 	pub fn depth_unprojection(&self) -> (f32, f32) {
-		debug_assert!(
-			self.near > 0.0 && self.far > self.near,
-			"Depth unprojection constants are invalid. The most likely cause is a non-perspective view. Unproject depth only through perspective views."
-		);
+		if !(self.near.is_finite() && self.far.is_finite() && self.near > 0.0 && self.far > self.near) {
+			return (0.0, 0.0);
+		}
 		let clip_range = self.far - self.near;
 		// The projection maps z to depth as a + b / z. These constants reconstruct positive z as b / (depth - a).
 		(self.near * self.far / clip_range, self.near / clip_range)
@@ -243,16 +272,34 @@ impl View {
 	/// Use it to find what lies under the pointer, such as with
 	/// [`RayQuery`](crate::simulation::physics::RayQuery), or to drag something along a line or plane in the world.
 	pub fn ray(&self, ndc: [f32; 2]) -> Ray {
+		let fallback = || {
+			let eye = self.eye();
+			let origin = if eye.x.is_finite() && eye.y.is_finite() && eye.z.is_finite() {
+				Point::from_maths(eye)
+			} else {
+				Point::origin()
+			};
+			Ray::new(origin, UnitVector::z_axis())
+		};
+		if !ndc[0].is_finite() || !ndc[1].is_finite() {
+			return fallback();
+		}
 		let inverse_view_projection = inverse(self.view_projection());
 		// Depth is reversed: the near plane sits at 1 and the far plane at 0.
-		let unproject = |depth: f32| {
+		let unproject = |depth: f32| -> Option<Point> {
 			let point = inverse_view_projection * Vec4f::new(ndc[0], ndc[1], depth, 1.0);
-			Point::from_maths(Vec3f::from(point) / point.w)
+			if !point.w.is_finite() || point.w.abs() <= f32::EPSILON {
+				return None;
+			}
+			let world = Vec3f::from(point) / point.w;
+			(world.x.is_finite() && world.y.is_finite() && world.z.is_finite()).then(|| Point::from_maths(world))
 		};
-		let (near, far) = (unproject(1.0), unproject(0.0));
-		let direction = (far - near)
-			.normalized()
-			.expect("View ray direction is invalid. The most likely cause is a view whose near and far planes coincide.");
+		let (Some(near), Some(far)) = (unproject(1.0), unproject(0.0)) else {
+			return fallback();
+		};
+		let Ok(direction) = (far - near).normalized() else {
+			return Ray::new(near, UnitVector::z_axis());
+		};
 		Ray::new(near, direction)
 	}
 
@@ -267,8 +314,13 @@ impl View {
 			let z = if index & 4 == 0 { 0.0 } else { 1.0 };
 			let homogeneous_corner = inverse_view_projection * Vec4f::new(x, y, z, 1.0);
 
-			// Perspective division converts the explicit clip-space boundary back into a world point.
-			*corner = Point::from_maths(Vec3f::from(homogeneous_corner) / homogeneous_corner.w);
+			if homogeneous_corner.w.is_finite() && homogeneous_corner.w.abs() > f32::EPSILON {
+				// Perspective division converts the explicit clip-space boundary back into a world point.
+				let world = Vec3f::from(homogeneous_corner) / homogeneous_corner.w;
+				if world.x.is_finite() && world.y.is_finite() && world.z.is_finite() {
+					*corner = Point::from_maths(world);
+				}
+			}
 		}
 
 		corners
@@ -320,13 +372,30 @@ fn world_view_matrix_with_up(position: Point, direction: UnitVector, up: UnitVec
 	orientation * Matrix::from_translation(-position.into_maths())
 }
 
+/// Sanitizes perspective clip planes so `0 < near < far` and both are finite.
+fn sanitize_clip_planes(near: f32, far: f32) -> (f32, f32) {
+	let near = if near.is_finite() && near > 0.0 {
+		near.clamp(1e-6, 1e15)
+	} else {
+		0.1
+	};
+	let far = if far.is_finite() && far > near {
+		far.min(1e16)
+	} else {
+		(near * 2.0).max(near + 0.1).min(1e16)
+	};
+	(near, far)
+}
+
 /// Converts an extracted homogeneous plane into the unit-normal representation required by [`Plane`].
 fn plane_from_coefficients(coefficients: Vec4f) -> Plane {
 	let unnormalized_normal = Vector::<WorldSpace>::from_maths(Vec3f::new(coefficients.x, coefficients.y, coefficients.z));
-	let (normal, length) = unnormalized_normal
-		.normalize_with_length()
-		.expect("Frustum plane normal is invalid. The most likely cause is a non-invertible view-projection matrix.");
-	Plane::new(normal, coefficients.w / length)
+	match unnormalized_normal.normalize_with_length() {
+		Ok((normal, length)) if length.is_finite() && length > 0.0 && coefficients.w.is_finite() => {
+			Plane::new(normal, coefficients.w / length)
+		}
+		_ => Plane::new(UnitVector::z_axis(), 0.0),
+	}
 }
 
 #[cfg(test)]
@@ -439,6 +508,51 @@ mod tests {
 					"Front-facing triangle reversed winding for {direction:?}: {signed_area}"
 				);
 			}
+		}
+	}
+
+	#[test]
+	fn degenerate_views_do_not_panic_in_frustum_planes_corners_or_ray() {
+		let views = [
+			View::identity(),
+			View::new_perspective_with_up(
+				Degrees::new(f32::NAN),
+				0.0,
+				-1.0,
+				-2.0,
+				Point::origin(),
+				UnitVector::y_axis(),
+				UnitVector::y_axis(),
+			),
+			View::new_perspective(
+				Degrees::new(180.0),
+				f32::INFINITY,
+				10.0,
+				5.0,
+				Point::origin(),
+				UnitVector::z_axis(),
+			),
+			View::new_asymmetric(
+				[0.0, 0.0, 0.0, 0.0],
+				0.0,
+				0.0,
+				Point::origin(),
+				Orientation::identity(),
+			),
+		];
+		for view in views {
+			let planes = view.get_frustum_planes();
+			for plane in planes {
+				assert!(plane.distance().is_finite());
+			}
+			let corners = view.get_frustum_corners();
+			for corner in corners {
+				assert!(corner.x().is_finite() && corner.y().is_finite() && corner.z().is_finite());
+			}
+			let ray = view.ray([f32::NAN, f32::INFINITY]);
+			assert!(ray.origin().x().is_finite() && ray.origin().y().is_finite() && ray.origin().z().is_finite());
+			let (num, offset) = view.depth_unprojection();
+			assert!(num.is_finite() && offset.is_finite());
 		}
 	}
 }

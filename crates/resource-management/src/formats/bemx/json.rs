@@ -288,6 +288,7 @@ enum State {
 	Unread,
 	Reading,
 	Read(NodeId),
+	Failed,
 }
 
 /// The `Reader` struct turns named JSON entries into graph nodes, reading every node an entry connects to first.
@@ -326,7 +327,7 @@ impl<'d, 'e> Reader<'d, 'e> {
 		})
 	}
 
-	/// Returns the identifier of the entry at `position`, adding it and everything it reads on first use.
+	/// Returns the identifier of the entry at `position`, adding it and everything it reads iteratively on first use.
 	fn resolve(&mut self, position: usize) -> Result<NodeId, ParseError> {
 		match self.ids[position] {
 			State::Read(id) => return Ok(id),
@@ -335,20 +336,150 @@ impl<'d, 'e> Reader<'d, 'e> {
 					node: self.entries[position].0.to_string(),
 				});
 			}
+			State::Failed => {
+				return Err(ParseError::InvalidField {
+					node: Some(self.entries[position].0.to_string()),
+					field: "node".to_string(),
+					expected: "a valid node",
+				});
+			}
 			State::Unread => {}
 		}
 
-		self.ids[position] = State::Reading;
+		enum Frame {
+			Enter(usize),
+			Build(usize),
+		}
 
-		let (name, fields) = self.entries[position];
-		let node = self.node(name, fields)?;
-		let id = self.builder.add(node).map_err(|error| ParseError::Graph {
-			node: name.to_string(),
-			error,
-		})?;
+		let mut stack = vec![Frame::Enter(position)];
+		let result = (|| -> Result<(), ParseError> {
+			while let Some(frame) = stack.pop() {
+				match frame {
+					Frame::Enter(current) => {
+						match self.ids[current] {
+							State::Read(_) => continue,
+							State::Reading => {
+								return Err(ParseError::Cycle {
+									node: self.entries[current].0.to_string(),
+								});
+							}
+							State::Failed => {
+								return Err(ParseError::InvalidField {
+									node: Some(self.entries[current].0.to_string()),
+									field: "node".to_string(),
+									expected: "a valid node",
+								});
+							}
+							State::Unread => {}
+						}
 
-		self.ids[position] = State::Read(id);
+						self.ids[current] = State::Reading;
+						stack.push(Frame::Build(current));
 
+						let (name, fields) = self.entries[current];
+						let kind = fields
+							.get("node")
+							.and_then(Json::as_str)
+							.ok_or_else(|| ParseError::MissingField {
+								node: name.to_string(),
+								field: "node",
+							})?;
+						let spec = kinds::kind(kind).ok_or_else(|| ParseError::UnknownKind {
+							node: name.to_string(),
+							kind: kind.to_string(),
+						})?;
+						let field = Fields { name, fields };
+						field.allow(|key| spec.accepts(key))?;
+
+						let mut dependencies = Vec::new();
+						let mut push_ref = |key: &str| -> Result<(), ParseError> {
+							if let Some(Json::String(reference)) = fields.get(key) {
+								let target = *self.positions.get(reference.as_str()).ok_or_else(|| {
+									ParseError::UnknownReference {
+										node: Some(name.to_string()),
+										field: key.to_string(),
+										reference: reference.clone(),
+									}
+								})?;
+								dependencies.push(target);
+							}
+							Ok(())
+						};
+
+						match kind {
+							"combine" => {
+								for key in &NUMBERED_INPUTS[..COMBINE_INPUTS] {
+									if !fields.contains_key(*key) {
+										break;
+									}
+									push_ref(key)?;
+								}
+							}
+							"switch" => {
+								push_ref("which")?;
+								for key in &NUMBERED_INPUTS {
+									if !fields.contains_key(*key) {
+										break;
+									}
+									push_ref(key)?;
+								}
+							}
+							_ => {
+								for input in spec.inputs {
+									push_ref(input.name)?;
+								}
+							}
+						}
+
+						for target in dependencies.into_iter().rev() {
+							match self.ids[target] {
+								State::Read(_) => {}
+								State::Reading => {
+									return Err(ParseError::Cycle {
+										node: self.entries[target].0.to_string(),
+									});
+								}
+								State::Failed => {
+									return Err(ParseError::InvalidField {
+										node: Some(self.entries[target].0.to_string()),
+										field: "node".to_string(),
+										expected: "a valid node",
+									});
+								}
+								State::Unread => stack.push(Frame::Enter(target)),
+							}
+						}
+					}
+					Frame::Build(current) => {
+						let (name, fields) = self.entries[current];
+						let node = self.node(name, fields)?;
+						let id = self.builder.add(node).map_err(|error| ParseError::Graph {
+							node: name.to_string(),
+							error,
+						})?;
+						self.ids[current] = State::Read(id);
+					}
+				}
+			}
+			Ok(())
+		})();
+
+		if let Err(error) = result {
+			// Mark every active entry on the stack as failed so later lookups (such as `types()`) skip them in O(1).
+			for frame in stack {
+				if let Frame::Build(active) = frame {
+					self.ids[active] = State::Failed;
+				}
+			}
+			if matches!(self.ids[position], State::Reading) {
+				self.ids[position] = State::Failed;
+			}
+			return Err(error);
+		}
+
+		let State::Read(id) = self.ids[position] else {
+			unreachable!("Iterative resolution always finishes with `State::Read`.");
+		};
 		Ok(id)
 	}
 
@@ -587,7 +718,10 @@ impl<'d, 'e> Reader<'d, 'e> {
 						reference: reference.clone(),
 					})?;
 
-				self.resolve(position).map(Some)
+				let State::Read(id) = self.ids[position] else {
+					unreachable!("Every upstream node is resolved iteratively before building this node.");
+				};
+				Ok(Some(id))
 			}
 			Some(_) => {
 				let value = field.value(key)?.expect("The key is present.");

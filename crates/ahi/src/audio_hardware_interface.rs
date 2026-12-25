@@ -359,7 +359,16 @@ impl HardwareParameters {
 		}
 	}
 
+	/// Sets the requested hardware sample rate in Hz.
+	///
+	/// # Panics
+	///
+	/// Panics when `sample_rate` is zero.
 	pub fn sample_rate(mut self, sample_rate: u32) -> Self {
+		assert!(
+			sample_rate > 0,
+			"Audio hardware sample rate must be greater than zero. The most likely cause is a zeroed or uninitialized sample rate setting. Pass a positive sample rate in Hz, such as 48000."
+		);
 		self.sample_rate = sample_rate;
 		self
 	}
@@ -393,7 +402,7 @@ impl Default for HardwareParameters {
 
 #[cfg(test)]
 mod tests {
-	use super::{ChannelLayout, Streams};
+	use super::{ChannelLayout, HardwareParameters, Streams};
 
 	#[test]
 	fn interleaved_samples_become_the_frames_of_their_layout() {
@@ -432,5 +441,11 @@ mod tests {
 				ChannelLayout::FivePointOne,
 			]
 		);
+	}
+
+	#[test]
+	#[should_panic(expected = "Audio hardware sample rate must be greater than zero")]
+	fn hardware_parameters_reject_a_zero_sample_rate() {
+		let _ = HardwareParameters::new().sample_rate(0);
 	}
 }

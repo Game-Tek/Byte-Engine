@@ -62,11 +62,13 @@ impl AudioGraph {
 		let mut nodes = SmallVec::new();
 		let mut chain = SmallVec::<[&str; 8]>::new();
 		let output = expand_into(id, &baked, &mut chain, &mut nodes)?;
-		Ok(Self {
+		let mut graph = Self {
 			nodes,
 			output,
 			channel: None,
-		})
+		};
+		graph.optimize();
+		Ok(graph)
 	}
 
 	/// Compiles the current selection and advances the selectors on its path, for one spawn of an asset.

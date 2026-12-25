@@ -13,7 +13,10 @@ use std::{
 
 use oxhttp::{
 	ListeningServer, Server,
-	model::{Body, Method, Request, Response, StatusCode},
+	model::{
+		Body, HeaderValue, Method, Request, Response, StatusCode,
+		header::CONNECTION,
+	},
 };
 use resource_management::parameters::Parameters;
 use serde::{Deserialize, Serialize};
@@ -22,8 +25,8 @@ use crate::{
 	configuration::ConfigurationValue,
 	core::{EntityHandle, execution::waker::LoopWaker, handle::Handle},
 	inspector::{
-		DefaultInspector, EventCursor, EventFilter, EventWaitError, MAX_EVENT_WAIT, MAX_SCREENSHOT_CAPTURES, ScreenshotError,
-		ScreenshotFormat, ScreenshotSelection, ScreenshotSubmitError,
+		DefaultInspector, EventCursor, EventFilter, EventWaitError, LevelSubmitError, MAX_EVENT_WAIT,
+		MAX_SCREENSHOT_CAPTURES, ScreenshotError, ScreenshotFormat, ScreenshotSelection, ScreenshotSubmitError,
 	},
 	rendering::renderer::ScreenshotCapture,
 };
@@ -31,6 +34,14 @@ use crate::{
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Level spawn timeout (longer than screenshots because prefabs may load from the store first).
 const LEVEL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum body size accepted by JSON `POST` routes (`/messages`, `/configuration`, `/screenshots`).
+const MAX_JSON_BODY_BYTES: u64 = 1024 * 1024;
+/// Maximum body size accepted by `POST /levels`.
+const MAX_LEVEL_BODY_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum byte length of a configuration parameter name submitted over HTTP.
+const MAX_CONFIGURATION_PARAMETER_LEN: usize = 256;
+/// Maximum byte length of a text configuration value submitted over HTTP.
+const MAX_CONFIGURATION_TEXT_VALUE_LEN: usize = 4096;
 
 /// HTTP transport over a shared [`DefaultInspector`] exposing entities, messages ([`DefaultInspector::register_message`], [`Transform`](crate::simulation::space::Transform), [`Value`](crate::input::Value)), configuration, screenshots, metrics, assets, levels, and event streaming.
 /// See the [inspector reference](/docs/reference/inspector) for endpoint schemas and limits.
@@ -86,7 +97,11 @@ impl HttpInspectorServer {
 			let reads_events = request.method() == Method::GET && request.uri().path() == "/events";
 			let response = handle_request(&inspector, &waker, request);
 			// A request is input to the application, like a window event, so an idle loop runs after it.
-			if !reads_events {
+			if !reads_events
+				&& !matches!(
+					response.status(),
+					StatusCode::FORBIDDEN | StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNSUPPORTED_MEDIA_TYPE
+				) {
 				waker.wake();
 			}
 			response
@@ -122,20 +137,24 @@ fn free_port(addresses: &[IpAddr], preferred: u16) -> io::Result<u16> {
 
 /// Answers one inspector request.
 fn handle_request(inspector: &DefaultInspector, waker: &LoopWaker, request: &mut Request<Body>) -> Response<Body> {
+	if let Some(refusal) = check_loopback_request(request) {
+		abort_request_body(request);
+		return refusal;
+	}
 	match (request.method(), request.uri().path()) {
 		(&Method::GET, "/screenshots") => screenshot_response(inspector, waker, request.uri().query()),
-		(&Method::POST, "/screenshots") => screenshots_response(inspector, waker, request.body_mut()),
+		(&Method::POST, "/screenshots") => screenshots_response(inspector, waker, request),
 		(&Method::GET, "/messages") => messages_response(inspector),
 		(&Method::GET, "/messages/types") => message_types_response(inspector),
-		(&Method::POST, "/messages") => message_response(inspector, request.body_mut()),
+		(&Method::POST, "/messages") => message_response(inspector, request),
 		(&Method::GET, "/configuration") => json_response(&inspector.configuration_events()),
-		(&Method::POST, "/configuration") => configuration_response(inspector, request.body_mut()),
+		(&Method::POST, "/configuration") => configuration_response(inspector, request),
 		#[cfg(feature = "headed")]
 		(&Method::GET, "/debug-views") => json_response(&inspector.debug_views()),
 		(&Method::GET, "/metrics") => metrics_response(inspector, request.uri().query()),
 		(&Method::GET, "/metrics/frames") => metrics_frames_response(inspector, request.uri().query()),
 		(&Method::GET, "/entities") => entities_response(inspector, request.uri().query()),
-		(&Method::POST, "/levels") => level_response(inspector, waker, request.body_mut()),
+		(&Method::POST, "/levels") => level_response(inspector, waker, request),
 		(&Method::GET, "/resources") => resources_response(inspector, request.uri().query()),
 		(&Method::GET, "/assets") => assets_response(inspector, request.uri().query()),
 		(&Method::GET, "/assets/source") => source_asset_response(inspector, request.uri().query()),
@@ -146,6 +165,133 @@ fn handle_request(inspector: &DefaultInspector, waker: &LoopWaker, request: &mut
 		}
 		_ => response(StatusCode::NOT_FOUND, Body::empty()),
 	}
+}
+
+/// Rejects DNS-rebinding `Host` headers and cross-origin browser `Origin` headers with `403 Forbidden`.
+fn check_loopback_request(request: &Request<Body>) -> Option<Response<Body>> {
+	if let Some(authority) = request.uri().authority()
+		&& !is_loopback_host(authority.as_str())
+	{
+		return Some(forbidden_host());
+	}
+	let mut host_headers = request.headers().get_all("host").iter();
+	if let Some(host) = host_headers.next()
+		&& (host_headers.next().is_some() || !host.to_str().is_ok_and(is_loopback_host))
+	{
+		return Some(forbidden_host());
+	}
+	let mut origin_headers = request.headers().get_all("origin").iter();
+	if let Some(origin) = origin_headers.next()
+		&& (origin_headers.next().is_some() || !origin.to_str().is_ok_and(is_loopback_origin))
+	{
+		return Some(response(
+			StatusCode::FORBIDDEN,
+			"Inspector request was refused due to a cross-origin `Origin` header. The most likely cause is a browser page on another origin attempting to reach the local inspector. Send requests from a local tool or a loopback `http://` origin.",
+		));
+	}
+	None
+}
+
+fn forbidden_host() -> Response<Body> {
+	response(
+		StatusCode::FORBIDDEN,
+		"Inspector request was refused due to a non-loopback `Host` header. The most likely cause is a DNS rebinding attempt or an external hostname. Send requests with a loopback `Host` such as `localhost`, `127.0.0.1`, or `[::1]`.",
+	)
+}
+
+/// Returns whether an HTTP `Host` or `Origin` authority names `localhost`, `127.0.0.1`, or `[::1]` with an optional port.
+fn is_loopback_host(host: &str) -> bool {
+	let host = host.trim();
+	if let Some(rest) = host.strip_prefix("[::1]") {
+		return match rest {
+			"" => true,
+			port => port.strip_prefix(':').is_some_and(is_valid_port),
+		};
+	}
+	let (name, port) = match host.rsplit_once(':') {
+		Some((name, port)) => (name, Some(port)),
+		None => (host, None),
+	};
+	let host_ok = name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1";
+	host_ok && port.is_none_or(is_valid_port)
+}
+
+/// Returns whether `port` is a non-empty ASCII decimal TCP port (`0..=65535`).
+fn is_valid_port(port: &str) -> bool {
+	!port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+/// Returns whether an HTTP `Origin` header names a plain-HTTP loopback origin.
+fn is_loopback_origin(origin: &str) -> bool {
+	let origin = origin.trim();
+	let Some(scheme) = origin.get(..7) else {
+		return false;
+	};
+	scheme.eq_ignore_ascii_case("http://") && is_loopback_host(&origin[7..])
+}
+
+/// Requires `application/json` whenever a JSON `POST` request sends a `Content-Type` header, blocking browser simple-request CSRF.
+fn check_json_content_type(request: &Request<Body>) -> Option<Response<Body>> {
+	let mut headers = request.headers().get_all("content-type").iter();
+	let header = headers.next()?;
+	let valid = headers.next().is_none()
+		&& header.to_str().is_ok_and(|value| {
+			value
+				.split(';')
+				.next()
+				.is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"))
+		});
+	if !valid {
+		return Some(response(
+			StatusCode::UNSUPPORTED_MEDIA_TYPE,
+			"Inspector JSON request has an unsupported `Content-Type`. The most likely cause is a browser simple request (`text/plain`, `application/x-www-form-urlencoded`, or `multipart/form-data`) or a missing `application/json` media type. Send `Content-Type: application/json`.",
+		));
+	}
+	None
+}
+
+/// Drops any unread request body and forces connection close so `oxhttp` neither drains attacker bytes nor reuses a desynced socket.
+fn abort_request_body(request: &mut Request<Body>) {
+	*request.body_mut() = Body::empty();
+	request.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
+}
+
+/// Reads a request body up to `max_bytes`, returning `413 Payload Too Large` when `Content-Length` or the stream exceeds it.
+fn read_bounded_body(request: &mut Request<Body>, max_bytes: u64) -> Result<Vec<u8>, Box<Response<Body>>> {
+	for header in request.headers().get_all("content-length") {
+		if let Ok(text) = header.to_str()
+			&& let Ok(length) = text.trim().parse::<u64>()
+			&& length > max_bytes
+		{
+			abort_request_body(request);
+			return Err(Box::new(payload_too_large(max_bytes)));
+		}
+	}
+	let mut bytes = Vec::new();
+	let mut limited = std::io::Read::take(request.body_mut(), max_bytes.saturating_add(1));
+	if let Err(error) = std::io::Read::read_to_end(&mut limited, &mut bytes) {
+		abort_request_body(request);
+		return Err(Box::new(response(
+			StatusCode::BAD_REQUEST,
+			format!(
+				"Inspector request body could not be read. The most likely cause is a truncated or closed connection: {error}. Retry sending the complete request body."
+			),
+		)));
+	}
+	if bytes.len() as u64 > max_bytes {
+		abort_request_body(request);
+		return Err(Box::new(payload_too_large(max_bytes)));
+	}
+	Ok(bytes)
+}
+
+fn payload_too_large(max_bytes: u64) -> Response<Body> {
+	response(
+		StatusCode::PAYLOAD_TOO_LARGE,
+		format!(
+			"Inspector request body exceeds the {max_bytes}-byte limit. The most likely cause is an oversized payload. Send a request body of at most {max_bytes} bytes."
+		),
+	)
 }
 
 /// Serializes the current factory-backed entity catalog.
@@ -163,18 +309,32 @@ fn entities_response(inspector: &DefaultInspector, query: Option<&str>) -> Respo
 }
 
 /// Has the application spawn the level whose source is the request body and answers with its root.
-fn level_response(inspector: &DefaultInspector, waker: &LoopWaker, body: &mut Body) -> Response<Body> {
-	let mut source = String::new();
-	if let Err(error) = std::io::Read::read_to_string(body, &mut source) {
-		return response(
-			StatusCode::BAD_REQUEST,
-			format!(
-				"Level request is invalid. The most likely cause is a body that isn't UTF-8 text: {error}. Send the level's source as UTF-8 JSON."
-			),
-		);
-	}
+fn level_response(inspector: &DefaultInspector, waker: &LoopWaker, request: &mut Request<Body>) -> Response<Body> {
+	let bytes = match read_bounded_body(request, MAX_LEVEL_BODY_BYTES) {
+		Ok(bytes) => bytes,
+		Err(error) => return *error,
+	};
+	let source = match String::from_utf8(bytes) {
+		Ok(source) => source,
+		Err(error) => {
+			return response(
+				StatusCode::BAD_REQUEST,
+				format!(
+					"Level request is invalid. The most likely cause is a body that isn't UTF-8 text: {error}. Send the level's source as UTF-8 JSON."
+				),
+			);
+		}
+	};
 	// The application spawns the level at the start of a tick, so its loop must run before this thread waits.
-	let spawned = inspector.request_level(source);
+	let spawned = match inspector.request_level(source) {
+		Ok(spawned) => spawned,
+		Err(LevelSubmitError::QueueFull) => {
+			return response(
+				StatusCode::TOO_MANY_REQUESTS,
+				"Level request queue is full. The most likely cause is that level requests arrive faster than application ticks can spawn them. Retry once the application processes pending levels.",
+			);
+		}
+	};
 	waker.wake();
 	match spawned.recv_timeout(LEVEL_TIMEOUT) {
 		Ok(Ok(root)) => json_response(&serde_json::json!({ "root": root.id() })),
@@ -397,8 +557,16 @@ struct MessageRequest {
 }
 
 /// Parses and posts one complete message envelope from the HTTP request body.
-fn message_response(inspector: &DefaultInspector, body: &mut Body) -> Response<Body> {
-	let request: MessageRequest = match serde_json::from_reader(body) {
+fn message_response(inspector: &DefaultInspector, request: &mut Request<Body>) -> Response<Body> {
+	if let Some(refusal) = check_json_content_type(request) {
+		abort_request_body(request);
+		return refusal;
+	}
+	let bytes = match read_bounded_body(request, MAX_JSON_BODY_BYTES) {
+		Ok(bytes) => bytes,
+		Err(error) => return *error,
+	};
+	let request: MessageRequest = match serde_json::from_slice(&bytes) {
 		Ok(request) => request,
 		Err(error) => {
 			return response(
@@ -431,8 +599,16 @@ struct ConfigurationRequest {
 }
 
 /// Queues a configuration update and returns its pending (or immediately rejected) event.
-fn configuration_response(inspector: &DefaultInspector, body: &mut Body) -> Response<Body> {
-	let request: ConfigurationRequest = match serde_json::from_reader(body) {
+fn configuration_response(inspector: &DefaultInspector, request: &mut Request<Body>) -> Response<Body> {
+	if let Some(refusal) = check_json_content_type(request) {
+		abort_request_body(request);
+		return refusal;
+	}
+	let bytes = match read_bounded_body(request, MAX_JSON_BODY_BYTES) {
+		Ok(bytes) => bytes,
+		Err(error) => return *error,
+	};
+	let request: ConfigurationRequest = match serde_json::from_slice(&bytes) {
 		Ok(request) => request,
 		Err(error) => {
 			return response(
@@ -443,6 +619,24 @@ fn configuration_response(inspector: &DefaultInspector, body: &mut Body) -> Resp
 			);
 		}
 	};
+	if request.parameter.is_empty() || request.parameter.len() > MAX_CONFIGURATION_PARAMETER_LEN {
+		return response(
+			StatusCode::BAD_REQUEST,
+			format!(
+				"Configuration parameter name is invalid. The most likely cause is an empty name or one longer than {MAX_CONFIGURATION_PARAMETER_LEN} bytes. Send a valid parameter name such as `render.lod.force`."
+			),
+		);
+	}
+	if let ConfigurationValue::Text(text) = &request.value
+		&& text.len() > MAX_CONFIGURATION_TEXT_VALUE_LEN
+	{
+		return response(
+			StatusCode::BAD_REQUEST,
+			format!(
+				"Configuration text value exceeds the {MAX_CONFIGURATION_TEXT_VALUE_LEN}-byte limit. The most likely cause is an oversized string value. Send a text value of at most {MAX_CONFIGURATION_TEXT_VALUE_LEN} bytes."
+			),
+		);
+	}
 	let event = inspector.update_configuration(&request.parameter, request.value);
 	json_response_with_status(StatusCode::ACCEPTED, &event)
 }
@@ -538,8 +732,16 @@ impl CaptureFields {
 }
 
 /// Handles one same-frame screenshot batch and returns every image as one `multipart/form-data` part.
-fn screenshots_response(inspector: &DefaultInspector, waker: &LoopWaker, body: &mut Body) -> Response<Body> {
-	let captures = serde_json::from_reader::<_, ScreenshotsBody>(body)
+fn screenshots_response(inspector: &DefaultInspector, waker: &LoopWaker, request: &mut Request<Body>) -> Response<Body> {
+	if let Some(refusal) = check_json_content_type(request) {
+		abort_request_body(request);
+		return refusal;
+	}
+	let bytes = match read_bounded_body(request, MAX_JSON_BODY_BYTES) {
+		Ok(bytes) => bytes,
+		Err(error) => return *error,
+	};
+	let captures = serde_json::from_slice::<ScreenshotsBody>(&bytes)
 		.map_err(|error| error.to_string())
 		.and_then(|body| {
 			body.captures
@@ -920,14 +1122,32 @@ mod tests {
 		}
 
 		fn request(&self, method: &str, path: &str, body: &str) -> Vec<u8> {
+			self.request_with_headers(method, path, "localhost", &[], body)
+		}
+
+		fn request_with_headers(
+			&self,
+			method: &str,
+			path: &str,
+			host: &str,
+			extra_headers: &[(&str, &str)],
+			body: &str,
+		) -> Vec<u8> {
 			let mut stream = TcpStream::connect(self.address).expect("connect");
-			stream.set_read_timeout(Some(Duration::from_secs(1))).expect("timeout");
-			write!(
-				stream,
-				"{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-				body.len()
-			)
-			.expect("write request");
+			stream.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+			let mut raw = format!("{method} {path} HTTP/1.1\r\n");
+			if !host.is_empty() {
+				raw.push_str(&format!("Host: {host}\r\n"));
+			}
+			for (name, value) in extra_headers {
+				raw.push_str(&format!("{name}: {value}\r\n"));
+			}
+			if !extra_headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-length")) {
+				raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+			}
+			raw.push_str("Connection: close\r\n\r\n");
+			raw.push_str(body);
+			stream.write_all(raw.as_bytes()).expect("write request");
 			let mut response = Vec::new();
 			stream.read_to_end(&mut response).expect("read response");
 			response
@@ -1691,5 +1911,144 @@ mod tests {
 			202,
 		);
 		assert_eq!(unowned["state"]["status"], "not-set");
+	}
+
+	#[test]
+	fn csrf_and_dns_rebinding_defenses_block_untrusted_host_origin_and_simple_content_types() {
+		let (_, server) = default_server();
+
+		// Loopback Host headers (with or without port) are accepted.
+		for host in ["localhost", "localhost:6680", "127.0.0.1", "127.0.0.1:6680", "[::1]", "[::1]:6680"] {
+			let response = server.request_with_headers("GET", "/entities", host, &[], "");
+			assert!(response.starts_with(b"HTTP/1.1 200"), "host {host}: {response:?}");
+		}
+
+		// Non-loopback Host headers are rejected with 403 (DNS rebinding defense).
+		for host in [
+			"evil.example",
+			"evil.example:6680",
+			"localhost.evil.example",
+			"127.0.0.1.evil.example",
+			"[::1].evil.example",
+			"localhost:99999",
+		] {
+			let response = server.request_with_headers("GET", "/entities", host, &[], "");
+			assert!(response.starts_with(b"HTTP/1.1 403"), "host {host}: {response:?}");
+		}
+
+		// Loopback Origin headers are allowed; cross-origin and null Origins are rejected with 403.
+		for origin in ["http://localhost", "http://localhost:3000", "http://127.0.0.1:6680", "http://[::1]:6680"] {
+			let response = server.request_with_headers("GET", "/entities", "localhost", &[("Origin", origin)], "");
+			assert!(response.starts_with(b"HTTP/1.1 200"), "origin {origin}: {response:?}");
+		}
+		for origin in [
+			"http://evil.example",
+			"https://localhost:6680",
+			"http://localhost.evil.example",
+			"http://127.0.0.1@evil.example",
+			"null",
+		] {
+			let response = server.request_with_headers("DELETE", "/", "localhost", &[("Origin", origin)], "");
+			assert!(response.starts_with(b"HTTP/1.1 403"), "origin {origin}: {response:?}");
+		}
+
+		// Browser simple-request Content-Types are rejected on JSON POST endpoints with 415.
+		for path in ["/messages", "/configuration", "/screenshots"] {
+			for content_type in [
+				"text/plain",
+				"text/plain; charset=utf-8",
+				"application/x-www-form-urlencoded",
+				"multipart/form-data; boundary=abc",
+			] {
+				let response = server.request_with_headers(
+					"POST",
+					path,
+					"localhost",
+					&[("Content-Type", content_type)],
+					"{}",
+				);
+				assert!(
+					response.starts_with(b"HTTP/1.1 415"),
+					"{path} {content_type}: {response:?}"
+				);
+			}
+		}
+
+		// Explicit `application/json` (with optional charset) is accepted.
+		let response = server.request_with_headers(
+			"POST",
+			"/configuration",
+			"localhost",
+			&[("Content-Type", "application/json; charset=utf-8")],
+			r#"{"parameter":"render.unknown.knob","value":"on"}"#,
+		);
+		assert!(response.starts_with(b"HTTP/1.1 202"), "{response:?}");
+	}
+
+	#[test]
+	fn oversized_post_bodies_and_configuration_strings_are_rejected() {
+		let (_, server) = default_server();
+
+		// Oversized Content-Length is rejected up front with 413 on all POST endpoints.
+		for (path, over_limit) in [
+			("/messages", super::MAX_JSON_BODY_BYTES + 1),
+			("/configuration", super::MAX_JSON_BODY_BYTES + 1),
+			("/screenshots", super::MAX_JSON_BODY_BYTES + 1),
+			("/levels", super::MAX_LEVEL_BODY_BYTES + 1),
+		] {
+			let length = over_limit.to_string();
+			let response = server.request_with_headers(
+				"POST",
+				path,
+				"localhost",
+				&[("Content-Type", "application/json"), ("Content-Length", &length)],
+				"",
+			);
+			assert!(response.starts_with(b"HTTP/1.1 413"), "{path}: {response:?}");
+		}
+
+		// Streaming/body read also enforces the byte limit when Content-Length header is absent.
+		let oversized = vec![b' '; (super::MAX_JSON_BODY_BYTES + 1) as usize];
+		let mut request = oxhttp::model::Request::builder()
+			.method(oxhttp::model::Method::POST)
+			.uri("/configuration")
+			.header("Host", "localhost")
+			.body(oxhttp::model::Body::from(oversized))
+			.expect("request");
+		assert_eq!(
+			super::read_bounded_body(&mut request, super::MAX_JSON_BODY_BYTES)
+				.unwrap_err()
+				.status(),
+			oxhttp::model::StatusCode::PAYLOAD_TOO_LARGE
+		);
+
+		// Oversized parameter names and text values are rejected with 400.
+		let long_name = "a".repeat(super::MAX_CONFIGURATION_PARAMETER_LEN + 1);
+		server.send(
+			"POST",
+			"/configuration",
+			&format!(r#"{{"parameter":"{long_name}","value":1}}"#),
+			400,
+		);
+		let long_value = "x".repeat(super::MAX_CONFIGURATION_TEXT_VALUE_LEN + 1);
+		server.send(
+			"POST",
+			"/configuration",
+			&format!(r#"{{"parameter":"render.pass.bloom","value":"{long_value}"}}"#),
+			400,
+		);
+	}
+
+	#[test]
+	fn levels_endpoint_returns_429_when_queue_is_full() {
+		let (inspector, server) = default_server();
+		// Fill the queue without draining so the HTTP route hits QueueFull immediately instead of blocking.
+		let mut held = Vec::new();
+		while let Ok(response) = inspector.request_level(r#"{"entities":[]}"#.to_owned()) {
+			held.push(response);
+		}
+
+		server.send("POST", "/levels", r#"{"entities":[]}"#, 429);
+		drop(held);
 	}
 }

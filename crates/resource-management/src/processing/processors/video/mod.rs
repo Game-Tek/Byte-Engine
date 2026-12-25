@@ -220,13 +220,23 @@ impl<'a> VideoReader<'a> {
 				let Some(sample) = track.samples.get(*next) else {
 					return Ok(false);
 				};
-				let byte_len = track.extent.width() as usize * track.extent.height() as usize * 4;
+				let row_bytes = (track.extent.width() as usize)
+					.checked_mul(4)
+					.ok_or_else(|| VideoError::Unreadable("frame dimensions overflow buffer size".into()))?;
+				let byte_len = row_bytes
+					.checked_mul(track.extent.height() as usize)
+					.ok_or_else(|| VideoError::Unreadable("frame dimensions overflow buffer size".into()))?;
+				if rgba8.len() < byte_len {
+					rgba8
+						.try_reserve(byte_len - rgba8.len())
+						.map_err(|_| VideoError::Unreadable("not enough memory for decoded frame".into()))?;
+				}
 				rgba8.resize(byte_len, 0);
 				decode_png_rgba8_into(
 					&source[sample.clone()],
 					Some(track.extent),
 					rgba8,
-					track.extent.width() as usize * 4,
+					row_bytes,
 				)
 				.map_err(|reason| {
 					VideoError::Unreadable(format!("frame {next} isn't a PNG image of the track's size: {reason}"))

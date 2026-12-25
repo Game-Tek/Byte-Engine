@@ -9,27 +9,41 @@ use resource_management::resources::geometry::skeleton::LocalTransform;
 /// space's [`BlendWeights`] are. Quaternion components use the first positively weighted pose as their hemisphere
 /// reference. This keeps antipodal representations from cancelling.
 pub fn blend_local_poses(poses: &[&[LocalTransform]], weights: &[f32], output: &mut [LocalTransform]) {
-	debug_assert!(
-		poses.len() == weights.len() && poses.iter().all(|pose| pose.len() == output.len()),
-		"Blend inputs do not match. The most likely cause is a pose of another skeleton, or a weight for no pose."
-	);
-	debug_assert!(
-		weights.iter().all(|weight| weight.is_finite() && *weight >= 0.0),
-		"Blend weight is invalid. The most likely cause is a negative or non-finite weight."
-	);
-	let weight_sum = weights.iter().sum::<f32>();
-	debug_assert!(
-		weight_sum > f32::EPSILON,
-		"Blend has no effective input. The most likely cause is that every weight is zero."
-	);
+	let count = poses.len().min(weights.len());
+	let poses = &poses[..count];
+	let weights = &weights[..count];
+	if count == 0 || poses.iter().any(|pose| pose.len() != output.len()) {
+		output.fill(LocalTransform::identity());
+		return;
+	}
 
-	let reference = weights
-		.iter()
-		.position(|weight| *weight > 0.0)
-		.expect("a positive total weight guarantees one reference rotation");
+	// Accumulate positive finite weights in f64 so large weights like f32::MAX do not overflow their sum to infinity.
+	let mut weight_sum = 0.0f64;
+	let mut reference = None;
+	for (index, &weight) in weights.iter().enumerate() {
+		if weight.is_finite() && weight > 0.0 {
+			weight_sum += f64::from(weight);
+			if reference.is_none() {
+				reference = Some(index);
+			}
+		}
+	}
+	let Some(reference) = reference.filter(|_| weight_sum.is_finite() && weight_sum > f64::from(f32::EPSILON)) else {
+		output.fill(LocalTransform::identity());
+		return;
+	};
 	// Each pose's share is the same for every node, so it's divided out once. A blend weighs at most a triangle of
 	// clips, so the shares stay on the stack.
-	let normalized_weights: smallvec::SmallVec<[f32; 4]> = weights.iter().map(|weight| weight / weight_sum).collect();
+	let normalized_weights: smallvec::SmallVec<[f32; 4]> = weights
+		.iter()
+		.map(|&weight| {
+			if weight.is_finite() && weight > 0.0 {
+				(f64::from(weight) / weight_sum) as f32
+			} else {
+				0.0
+			}
+		})
+		.collect();
 	for node in 0..output.len() {
 		let reference_rotation = poses[reference][node].rotation;
 		let mut translation = Vector::zero();
@@ -97,7 +111,12 @@ impl BlendSpace1D {
 			upper if upper == self.positions.len() => BlendWeights::single(upper - 1),
 			upper => {
 				let lower = upper - 1;
-				let factor = (value - self.positions[lower]) / (self.positions[upper] - self.positions[lower]);
+				let span = f64::from(self.positions[upper]) - f64::from(self.positions[lower]);
+				let factor = if span.is_finite() && span > 0.0 {
+					((f64::from(value) - f64::from(self.positions[lower])) / span).clamp(0.0, 1.0) as f32
+				} else {
+					0.0
+				};
 				BlendWeights::from_samples([(lower, 1.0 - factor), (upper, factor)])
 			}
 		})
@@ -163,20 +182,22 @@ impl BlendSpace2D {
 		let mut closest = None;
 		for indices in &self.triangles {
 			let points = indices.map(|index| self.positions[index]);
-			let weights = barycentric_coordinates(points[0], points[1], points[2], value)
-				.expect("blend-space construction rejects degenerate triangles");
-			if weights.iter().all(|weight| *weight >= -1.0e-5) {
+			if let Some(weights) = barycentric_coordinates(points[0], points[1], points[2], value)
+				&& weights.iter().all(|weight| weight.is_finite() && *weight >= -1.0e-5)
+			{
 				return Some(triangle_weights(*indices, weights));
 			}
 
 			let (clamped, distance_squared) = closest_triangle_weights(points, value);
-			if closest.is_none_or(|(_, closest_distance)| distance_squared < closest_distance) {
+			if distance_squared.is_finite() && closest.is_none_or(|(_, closest_distance)| distance_squared < closest_distance) {
 				closest = Some(((*indices, clamped), distance_squared));
 			}
 		}
 
-		let ((indices, weights), _) = closest.expect("blend-space construction requires at least one triangle");
-		Some(triangle_weights(indices, weights))
+		match closest {
+			Some(((indices, weights), _)) => Some(triangle_weights(indices, weights)),
+			None => self.triangles.first().map(|indices| BlendWeights::single(indices[0])),
+		}
 	}
 }
 
@@ -286,16 +307,20 @@ fn barycentric_coordinates(a: [f32; 2], b: [f32; 2], c: [f32; 2], point: [f32; 2
 	let ac = subtract2(c, a);
 	let ap = subtract2(point, a);
 	let denominator = cross2(ab, ac);
-	if denominator.abs() <= f32::EPSILON {
+	if !denominator.is_finite() || denominator.abs() <= f64::from(f32::EPSILON) {
 		return None;
 	}
 	let second = cross2(ap, ac) / denominator;
 	let third = cross2(ab, ap) / denominator;
-	Some([1.0 - second - third, second, third])
+	let first = 1.0 - second - third;
+	if !first.is_finite() || !second.is_finite() || !third.is_finite() {
+		return None;
+	}
+	Some([first as f32, second as f32, third as f32])
 }
 
 /// Returns barycentric weights for the closest point on a triangle.
-fn closest_triangle_weights(points: [[f32; 2]; 3], value: [f32; 2]) -> ([f32; 3], f32) {
+fn closest_triangle_weights(points: [[f32; 2]; 3], value: [f32; 2]) -> ([f32; 3], f64) {
 	let mut closest_weights = [1.0, 0.0, 0.0];
 	let mut closest_distance = distance_squared2(points[0], value);
 	for (start, end, start_weights, end_weights) in [
@@ -305,11 +330,21 @@ fn closest_triangle_weights(points: [[f32; 2]; 3], value: [f32; 2]) -> ([f32; 3]
 	] {
 		let edge = subtract2(end, start);
 		let edge_length_squared = dot2(edge, edge);
-		let factor = (dot2(subtract2(value, start), edge) / edge_length_squared).clamp(0.0, 1.0);
-		let closest_point = [start[0] + edge[0] * factor, start[1] + edge[1] * factor];
-		let distance = distance_squared2(closest_point, value);
+		let factor = if edge_length_squared.is_finite() && edge_length_squared > 0.0 {
+			(dot2(subtract2(value, start), edge) / edge_length_squared).clamp(0.0, 1.0)
+		} else {
+			0.0
+		};
+		let closest_point = [
+			f64::from(start[0]) + edge[0] * factor,
+			f64::from(start[1]) + edge[1] * factor,
+		];
+		let dx = closest_point[0] - f64::from(value[0]);
+		let dy = closest_point[1] - f64::from(value[1]);
+		let distance = dx * dx + dy * dy;
 		if distance < closest_distance {
 			closest_distance = distance;
+			let factor = factor as f32;
 			closest_weights =
 				std::array::from_fn(|component| start_weights[component] * (1.0 - factor) + end_weights[component] * factor);
 		}
@@ -319,26 +354,29 @@ fn closest_triangle_weights(points: [[f32; 2]; 3], value: [f32; 2]) -> ([f32; 3]
 
 /// Clamps a triangle's barycentric weights to `[0, 1]` and renormalizes them.
 fn triangle_weights(indices: [usize; 3], weights: [f32; 3]) -> BlendWeights {
-	let clamped = weights.map(|weight| weight.clamp(0.0, 1.0));
+	let clamped = weights.map(|weight| if weight.is_finite() { weight.clamp(0.0, 1.0) } else { 0.0 });
 	let sum = clamped.iter().sum::<f32>();
+	if !sum.is_finite() || sum <= f32::EPSILON {
+		return BlendWeights::single(indices[0]);
+	}
 	BlendWeights::from_samples(std::array::from_fn::<_, 3, _>(|corner| {
 		(indices[corner], clamped[corner] / sum)
 	}))
 }
 
-fn subtract2(left: [f32; 2], right: [f32; 2]) -> [f32; 2] {
-	[left[0] - right[0], left[1] - right[1]]
+fn subtract2(left: [f32; 2], right: [f32; 2]) -> [f64; 2] {
+	[f64::from(left[0]) - f64::from(right[0]), f64::from(left[1]) - f64::from(right[1])]
 }
 
-fn dot2(left: [f32; 2], right: [f32; 2]) -> f32 {
+fn dot2(left: [f64; 2], right: [f64; 2]) -> f64 {
 	left[0] * right[0] + left[1] * right[1]
 }
 
-fn cross2(left: [f32; 2], right: [f32; 2]) -> f32 {
+fn cross2(left: [f64; 2], right: [f64; 2]) -> f64 {
 	left[0] * right[1] - left[1] * right[0]
 }
 
-fn distance_squared2(left: [f32; 2], right: [f32; 2]) -> f32 {
+fn distance_squared2(left: [f32; 2], right: [f32; 2]) -> f64 {
 	let difference = subtract2(left, right);
 	dot2(difference, difference)
 }
@@ -402,5 +440,40 @@ mod tests {
 		assert!((weight(0) - 0.0).abs() < 1.0e-6);
 		assert!((weight(1) - 0.5).abs() < 1.0e-6);
 		assert!((weight(2) - 0.5).abs() < 1.0e-6);
+	}
+
+	#[test]
+	fn blend_local_poses_and_spaces_handle_zero_non_finite_and_extreme_inputs() {
+		let pose = [transform(4.0, [0.0, 0.0, 0.0, 1.0])];
+		let mut output = [transform(9.0, [0.0, 0.0, 0.0, 1.0])];
+
+		// Empty poses, all-zero weights, negative/NaN weights do not panic and reset to identity.
+		blend_local_poses(&[], &[], &mut output);
+		assert_eq!(output[0], LocalTransform::identity());
+		blend_local_poses(&[&pose], &[0.0], &mut output);
+		assert_eq!(output[0], LocalTransform::identity());
+		blend_local_poses(&[&pose], &[f32::NAN], &mut output);
+		assert_eq!(output[0], LocalTransform::identity());
+		// Overflowing sum of finite positive weights normalizes cleanly via f64.
+		blend_local_poses(&[&pose, &pose], &[f32::MAX, f32::MAX], &mut output);
+		assert_eq!(output[0].translation, math::Vector::new(4.0, 0.0, 0.0));
+
+		// Extreme 1D span [-f32::MAX, f32::MAX] does not overflow span to Infinity/NaN.
+		let wide_1d = BlendSpace1D::new(vec![-f32::MAX, f32::MAX]).expect("valid 1D space");
+		let weights = wide_1d.weights(0.0).expect("finite query");
+		assert_eq!(weights.iter().count(), 2);
+		for (_, w) in weights.iter() {
+			assert!(w.is_finite() && (w - 0.5).abs() < 1e-5, "{w}");
+		}
+
+		// Huge 2D coordinates stay finite and normalized.
+		let wide_2d = BlendSpace2D::new(
+			vec![[0.0, 0.0], [1e20, 0.0], [0.0, 1e20]],
+			vec![[0, 1, 2]],
+		)
+		.expect("valid 2D space");
+		let w2 = wide_2d.weights([1e20, 1e20]).expect("finite query");
+		let total: f32 = w2.iter().map(|(_, w)| w).sum();
+		assert!((total - 1.0).abs() < 1e-4, "{total}");
 	}
 }

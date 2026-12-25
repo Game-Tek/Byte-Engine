@@ -161,8 +161,11 @@ impl RandomNode {
 	/// Peeks at the next selection without changing authored graph state.
 	pub(crate) fn selection(&self) -> RandomSelection {
 		let next_state = self.state.wrapping_add(RANDOM_STATE_INCREMENT);
-		let random = mix_random_bits(next_state);
 		let input_count = self.inputs.len();
+		if input_count <= 1 {
+			return RandomSelection { index: 0, next_state };
+		}
+		let random = mix_random_bits(next_state);
 		let index = match self.last_index {
 			Some(previous) => {
 				// Draw from N - 1 slots, then skip the previous input. This

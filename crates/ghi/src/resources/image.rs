@@ -191,7 +191,8 @@ impl PrivateHandle for ImageHandle {
 mod tests {
 	use utils::Extent;
 
-	use super::{aligned_copy_pitches, mip_count, mip_extent};
+	use super::{ImageCopyLayout, aligned_copy_pitches, mip_count, mip_extent};
+	use crate::Formats;
 
 	#[test]
 	fn mip_count_stops_the_chain_at_one_texel_of_the_largest_side() {
@@ -229,6 +230,65 @@ mod tests {
 		assert_eq!(mip_extent(Extent::rectangle(17, 9), 0), Extent::rectangle(17, 9));
 		assert_eq!(mip_extent(Extent::rectangle(17, 9), 1), Extent::rectangle(8, 4));
 		assert_eq!(mip_extent(Extent::rectangle(17, 9), 4), Extent::rectangle(1, 1));
+	}
+
+	#[test]
+	fn write_rows_ignores_empty_zero_stride_and_short_inputs_without_panicking() {
+		// Zero-image layouts and zero-pitch layouts return early without dividing or chunking by zero.
+		let zero_images = ImageCopyLayout::new(Formats::RGBA8UNORM, Extent::rectangle(2, 2), 0).unwrap();
+		let zero_pitches = ImageCopyLayout {
+			compact_bytes_per_row: 0,
+			row_count: 0,
+			compact_bytes_per_image: 0,
+			compact_size: 0,
+			padded_bytes_per_row: 0,
+			padded_bytes_per_image: 0,
+			padded_size: 0,
+		};
+		let mut destination = [0xAAu8; 16];
+		zero_images.write_rows(&mut destination, &[1, 2, 3, 4], 0);
+		zero_pitches.write_rows(&mut destination, &[1, 2, 3, 4], 0);
+		assert_eq!(destination, [0xAAu8; 16]);
+		zero_images.pack_rows(&mut []);
+		zero_pitches.pack_rows(&mut []);
+
+		// 0x0 extent clamps to 1x1 in copy_layout; zero stride still returns cleanly without panicking.
+		let empty_extent = ImageCopyLayout::new(Formats::RGBA8UNORM, Extent::rectangle(0, 0), 1).unwrap();
+		empty_extent.write_rows(&mut destination, &[1, 2, 3, 4], 0);
+		assert_eq!(destination, [0xAAu8; 16]);
+
+		// 2x2 RGBA8UNORM has 8 compact bytes per row and 256 padded bytes per row.
+		let layout = ImageCopyLayout::new(Formats::RGBA8UNORM, Extent::rectangle(2, 2), 1).unwrap();
+		let mut staging = vec![0xCCu8; layout.padded_size];
+
+		// Zero stride and stride smaller than compact row width are no-ops.
+		layout.write_rows(&mut staging, &[1u8; 16], 0);
+		layout.write_rows(&mut staging, &[1u8; 16], layout.compact_bytes_per_row - 1);
+		assert!(staging.iter().all(|&byte| byte == 0xCC));
+
+		// A short trailing row copies complete preceding rows and stops cleanly before the truncated row.
+		let short_source: Vec<u8> = (1u8..=12).collect();
+		layout.write_rows(&mut staging, &short_source, layout.compact_bytes_per_row);
+		assert_eq!(&staging[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+		assert_eq!(&staging[layout.padded_bytes_per_row..layout.padded_bytes_per_row + 8], &[0xCC; 8]);
+
+		// Sub-rect uploads whose final row has exact compact bytes (< stride) still copy every row.
+		let mut subrect_staging = vec![0u8; layout.padded_size];
+		// Two rows strided by 12 bytes, ending right after the 8 compact bytes of row 1 (total 20 bytes).
+		let mut subrect_source = vec![0u8; 20];
+		subrect_source[..8].copy_from_slice(&[10, 11, 12, 13, 14, 15, 16, 17]);
+		subrect_source[12..20].copy_from_slice(&[20, 21, 22, 23, 24, 25, 26, 27]);
+		layout.write_rows(&mut subrect_staging, &subrect_source, 12);
+		assert_eq!(&subrect_staging[..8], &[10, 11, 12, 13, 14, 15, 16, 17]);
+		assert_eq!(
+			&subrect_staging[layout.padded_bytes_per_row..layout.padded_bytes_per_row + 8],
+			&[20, 21, 22, 23, 24, 25, 26, 27]
+		);
+
+		// Short destination buffer does not panic.
+		let mut tiny_destination = [0xEEu8; 4];
+		layout.write_rows(&mut tiny_destination, &[1u8; 16], layout.compact_bytes_per_row);
+		assert_eq!(tiny_destination, [0xEEu8; 4]);
 	}
 }
 
@@ -277,11 +337,26 @@ impl ImageCopyLayout {
 	}
 
 	/// Copies rows from `source` (strided by `source_bytes_per_row` for sub-rects) into `destination` (`>= padded_size`).
+	///
+	/// Returns without writing when the layout is empty or inconsistent, when `source_bytes_per_row` is smaller than
+	/// one compact row, or once `source` has fewer than [`Self::compact_bytes_per_row`] bytes left for the next row.
 	pub fn write_rows(&self, destination: &mut [u8], source: &[u8], source_bytes_per_row: usize) {
-		let rows = destination[..self.padded_size].chunks_exact_mut(self.padded_bytes_per_row);
+		if self.padded_size == 0
+			|| self.compact_bytes_per_row == 0
+			|| self.padded_bytes_per_row == 0
+			|| self.padded_bytes_per_row < self.compact_bytes_per_row
+			|| source_bytes_per_row < self.compact_bytes_per_row
+		{
+			return;
+		}
+		let copy_len = self.padded_size.min(destination.len());
+		let rows = destination[..copy_len].chunks_exact_mut(self.padded_bytes_per_row);
 		// Images follow each other without padding between them, so every staged row follows the previous one.
 		for (destination, source) in rows.zip(source.chunks(source_bytes_per_row)) {
-			destination[..self.compact_bytes_per_row].copy_from_slice(&source[..self.compact_bytes_per_row]);
+			let Some(source_row) = source.get(..self.compact_bytes_per_row) else {
+				break;
+			};
+			destination[..self.compact_bytes_per_row].copy_from_slice(source_row);
 		}
 	}
 
@@ -289,7 +364,10 @@ impl ImageCopyLayout {
 	pub fn pack_rows(&self, bytes: &mut [u8]) {
 		assert_eq!(bytes.len(), self.padded_size);
 		// Compact rows already on the copy pitch sit where the GPU reads them, so every move would be onto itself.
-		if self.padded_bytes_per_row == self.compact_bytes_per_row {
+		if self.padded_bytes_per_row == self.compact_bytes_per_row
+			|| self.compact_bytes_per_row == 0
+			|| self.padded_size == 0
+		{
 			return;
 		}
 		// Rows move toward the end, so walking backward never overwrites a row before it moved.

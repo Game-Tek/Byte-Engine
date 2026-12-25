@@ -22,9 +22,35 @@ impl<'a> Compiler<'a> {
 	}
 
 	/// Compiles a scalar BESL expression into one register-producing VM instruction sequence.
+	pub(super) fn compile_value_expression(
+		&mut self,
+		expression: &NodeId,
+		expected_type: &ValueType,
+	) -> Result<usize, VmError> {
+		if self.expression_depth >= MAX_COMPILE_DEPTH {
+			return Err(VmError::UnsupportedExpression {
+				message: format!(
+					"Expression nesting exceeded the VM compiler limit of {MAX_COMPILE_DEPTH}. The most likely cause is deeply nested expressions or constant chains. Split the expression into smaller `let` bindings."
+				),
+			});
+		}
+		let Some(remaining) = self.remaining_compile_steps.checked_sub(1) else {
+			return Err(VmError::UnsupportedExpression {
+				message: format!(
+					"Function compilation exceeded the VM limit of {MAX_COMPILE_STEPS} expression steps. The most likely cause is an exponentially expanding `const` chain or a generated shader. Compute shared values in `let` bindings instead."
+				),
+			});
+		};
+		self.remaining_compile_steps = remaining;
+		self.expression_depth += 1;
+		let result = self.compile_value_expression_inner(expression, expected_type);
+		self.expression_depth -= 1;
+		result
+	}
+
 	// Expression lowering is an exhaustive AST dispatcher; branch-local validation remains next to emitted instructions.
 	#[allow(clippy::excessive_nesting, clippy::too_many_lines)]
-	pub(super) fn compile_value_expression(
+	fn compile_value_expression_inner(
 		&mut self,
 		expression: &NodeId,
 		expected_type: &ValueType,
@@ -154,7 +180,17 @@ impl<'a> Compiler<'a> {
 							}
 							Nodes::Const { value, .. } => {
 								let value = *value;
-								return self.compile_value_expression(&value, expected_type);
+								if self.const_depth >= MAX_CONST_DEPTH {
+									return Err(VmError::UnsupportedExpression {
+										message: format!(
+											"Constant chain `{member_name}` exceeded the VM limit of {MAX_CONST_DEPTH} levels. The most likely cause is a deeply nested or generated chain of `const` declarations. Reduce the chain depth."
+										),
+									});
+								}
+								self.const_depth += 1;
+								let compiled = self.compile_value_expression(&value, expected_type);
+								self.const_depth -= 1;
+								return compiled;
 							}
 							_ => None,
 						}
@@ -385,6 +421,24 @@ impl<'a> Compiler<'a> {
 
 	/// Lowers value-producing texture, image, atomic, numeric, and invocation intrinsics into typed instructions.
 	pub(super) fn infer_expression_type(
+		&mut self,
+		expression: &NodeId,
+		expected_type: &ValueType,
+	) -> Result<ValueType, VmError> {
+		if self.expression_depth >= MAX_COMPILE_DEPTH {
+			return Err(VmError::UnsupportedExpression {
+				message: format!(
+					"Expression nesting exceeded the VM compiler limit of {MAX_COMPILE_DEPTH}. The most likely cause is deeply nested expressions or constant chains. Split the expression into smaller `let` bindings."
+				),
+			});
+		}
+		self.expression_depth += 1;
+		let result = self.infer_expression_type_inner(expression, expected_type);
+		self.expression_depth -= 1;
+		result
+	}
+
+	fn infer_expression_type_inner(
 		&mut self,
 		expression: &NodeId,
 		expected_type: &ValueType,

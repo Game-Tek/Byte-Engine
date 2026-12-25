@@ -109,15 +109,21 @@ impl Manifold {
 		if self.handles != [a.handle, b.handle] {
 			return false;
 		}
+		if !math::is_finite(a.position) || !math::is_finite(b.position) {
+			return false;
+		}
 		let [(a_place, a_turn), (b_place, b_turn)] = self.places;
 		let most = (RECYCLE_TURN * 0.5) * (RECYCLE_TURN * 0.5);
-		if half_turn_squared(a.orientation, a_turn) > most || half_turn_squared(b.orientation, b_turn) > most {
+		let a_turn_sq = half_turn_squared(a.orientation, a_turn);
+		let b_turn_sq = half_turn_squared(b.orientation, b_turn);
+		if !a_turn_sq.is_finite() || a_turn_sq > most || !b_turn_sq.is_finite() || b_turn_sq > most {
 			return false;
 		}
 		let ((now_offset, now_turn), (then_offset, then_turn)) = (seen(a, b), self.seen);
 		// The sine of half a small angle is as good as half of it.
 		let turned = 2.0 * half_turn_squared(now_turn, then_turn).sqrt();
-		if (now_offset - then_offset).length() + turned * self.reach > RECYCLE_REACH {
+		let drift = (now_offset - then_offset).length() + turned * self.reach;
+		if !drift.is_finite() || drift > RECYCLE_REACH {
 			return false;
 		}
 
@@ -159,7 +165,8 @@ fn seen(a: &PhysicsBody, b: &PhysicsBody) -> (Vector, Orientation) {
 /// within one step of `dt` seconds. Their contacts cannot be recycled in this step or the next, so they are not
 /// worth keeping.
 pub(crate) fn outpaces(a: &PhysicsBody, b: &PhysicsBody, dt: f32) -> bool {
-	(a.linear_velocity - b.linear_velocity).length_squared() * dt * dt > RECYCLE_REACH * RECYCLE_REACH
+	let travel_sq = (a.linear_velocity - b.linear_velocity).length_squared() * dt * dt;
+	!travel_sq.is_finite() || travel_sq > RECYCLE_REACH * RECYCLE_REACH
 }
 
 /// The `ManifoldPart` struct keeps the manifolds that one lane made or recycled in a step, so that the next step can
@@ -315,5 +322,23 @@ mod tests {
 		let other = turning_box(upper.position, upper.orientation);
 		assert!(!recycles(&lower, &other));
 		assert!(!recycles(&upper, &lower));
+	}
+
+	#[test]
+	fn non_finite_bodies_never_recycle_stale_manifolds_and_always_outpace() {
+		let (lower, upper, manifold) = stacked();
+		let mut nan_upper = placed(&upper, Point::new(f32::NAN, 0.99, 0.0), upper.orientation);
+		let mut contacts = Vec::new();
+		assert!(!manifold.recycle((&lower, 0), (&nan_upper, 1), &mut contacts));
+		assert!(contacts.is_empty());
+
+		let inf_upper = placed(&upper, Point::new(f32::INFINITY, 0.99, 0.0), upper.orientation);
+		assert!(!manifold.recycle((&lower, 0), (&inf_upper, 1), &mut contacts));
+		assert!(contacts.is_empty());
+
+		nan_upper.position = upper.position;
+		nan_upper.linear_velocity = Vector::new(f32::NAN, 0.0, 0.0);
+		assert!(outpaces(&lower, &nan_upper, 1.0 / 60.0));
+		assert!(outpaces(&lower, &upper, f32::NAN));
 	}
 }

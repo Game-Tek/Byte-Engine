@@ -123,17 +123,21 @@ impl Ear {
 		let outside = std::array::from_fn::<f32, 3, _>(|axis| (local[axis].abs() - half[axis]).max(0.0));
 		let distance = <Vector>::from_array(outside).length();
 		// Linear from 1 at the surface to 0 at the fade distance; a zero fade cuts the sound at the surface.
-		let gain = if distance == 0.0 {
+		let gain = if !distance.is_finite() {
+			0.0
+		} else if distance == 0.0 {
 			1.0
+		} else if !volume.fade.is_finite() || volume.fade <= 0.0 {
+			0.0
 		} else {
-			(1.0 - distance / volume.fade).max(0.0)
+			(1.0 - distance / volume.fade).clamp(0.0, 1.0)
 		};
 		let [x, _, z] = inverse
 			.rotate_vector(orientation.rotate_vector(-<Vector>::from(right())))
 			.to_array();
 		let horizontal = x.hypot(z);
 		// A side axis along the microphone's vertical axis is heard to its left and right.
-		let left = if horizontal < 1e-4 {
+		let left = if !horizontal.is_finite() || horizontal < 1e-4 {
 			[-1.0, 0.0]
 		} else {
 			[x / horizontal, z / horizontal]
@@ -817,5 +821,35 @@ mod tests {
 		rig.world.channel::<DeleteMessage>().send(DeleteMessage::new(handle));
 
 		assert!(matches!(&rig.tick()[..], [AudioCommand::Stop(voice)] if *voice == second));
+	}
+
+	#[test]
+	fn nan_transforms_and_volumes_stay_finite_and_do_not_spam_place_commands() {
+		let mut rig = Rig::new();
+		rig.world.create(Microphone::binaural()).with(at(0.0, 0.0, 0.0));
+		rig.world
+			.create(AudioGraphAsset::new("sfx/nan_point.audiograph"))
+			.with(at(f32::NAN, 0.0, 1.0));
+		rig.world
+			.create(AudioGraphAsset::new("sfx/nan_vol.audiograph"))
+			.with(SoundVolume::cuboid())
+			.with(at(f32::NAN, 0.0, 0.0));
+
+		let first = placements(&rig.tick());
+		assert_eq!(first.len(), 2);
+		for placement in first {
+			match placement {
+				Placement::Silent | Placement::NonDiegetic => {}
+				Placement::At { distance, direction } => {
+					assert!(distance.is_finite() && direction[0].is_finite() && direction[1].is_finite());
+				}
+				Placement::Around { gain, left } => {
+					assert!(gain.is_finite() && left[0].is_finite() && left[1].is_finite());
+				}
+			}
+		}
+		// Static NaN entities must not compare unequal to themselves and spam Place commands on subsequent ticks.
+		assert!(placements(&rig.tick()).is_empty());
+		assert!(placements(&rig.tick()).is_empty());
 	}
 }

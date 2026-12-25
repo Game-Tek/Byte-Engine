@@ -117,8 +117,11 @@ pub trait StorageBackend: Send + Sync {
 	/// including absent ones. Read the source separately with [`Self::resolve`].
 	fn load_sidecar<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<Option<BEADType>, SourceError>> {
 		Box::pin(async move {
+			let Some(base) = url.try_get_base() else {
+				return Ok(None);
+			};
 			let mut settings = None;
-			for path in sidecar_paths(url.get_base().as_ref()) {
+			for path in sidecar_paths(base.as_ref()) {
 				if let Some(layer) = self.load_bead(ResourceId::new(&path)).await? {
 					settings = Some(match settings {
 						Some(base) => merge_bead(base, layer),
@@ -437,7 +440,12 @@ impl StorageBackend for FileStorageBackend {
 	}
 
 	fn directory_accessible(&self, path: &Path) -> Option<bool> {
-		let path = self.base_path.join(path);
+		let Some(relative) = path.to_str() else {
+			return Some(false);
+		};
+		let Ok(path) = source_path(&self.base_path, relative) else {
+			return Some(false);
+		};
 		Some(path.is_dir() && std::fs::read_dir(path).is_ok())
 	}
 
@@ -447,14 +455,20 @@ impl StorageBackend for FileStorageBackend {
 
 	fn write<'a>(&'a self, id: &'a str, contents: &'a [u8]) -> BoxedFuture<'a, Result<(), String>> {
 		let path = source_path(&self.base_path, id);
+		let root = self.base_path.clone();
 		let contents = contents.to_vec();
 		Box::pin(async move {
 			let path = path?;
 			let written = path.clone();
-			match crate::r#async::offload(move || write_atomically(&written, &contents)).await {
+			match crate::r#async::offload(move || {
+				ensure_write_stays_within_root(&root, &written)?;
+				write_atomically(&written, &contents)
+			})
+			.await
+			{
 				Ok(result) => result.map_err(|error| {
 					format!(
-						"Source asset '{id}' could not be written to '{}'. The most likely cause is that the asset directory is read-only or the disk is full: {error}. Check the directory's permissions and free space.",
+						"Source asset '{id}' could not be written to '{}'. The most likely cause is that the asset directory is read-only, the path escapes through a symlink, or the disk is full: {error}. Check the directory's permissions and free space.",
 						path.display()
 					)
 				}),
@@ -468,16 +482,32 @@ impl StorageBackend for FileStorageBackend {
 
 	fn version<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<AssetVersion, SourceError>> {
 		future(async move {
-			let base = url.get_base();
-			let path = self.base_path.join(base.as_ref());
+			let Some(base) = url.try_get_base() else {
+				return Ok(AssetVersion::missing());
+			};
+			let Ok(path) = source_path(&self.base_path, base.as_ref()) else {
+				return Err(SourceError::Unreadable);
+			};
+			// Inspect metadata with `stat` before opening so FIFOs and special files never block or escape.
+			let metadata = match std::fs::metadata(&path) {
+				Ok(metadata) => metadata,
+				Err(error) => {
+					return match SourceError::from(error) {
+						SourceError::Missing => Ok(AssetVersion::missing()),
+						error => Err(error),
+					};
+				}
+			};
+			if !metadata.is_file() {
+				return Err(SourceError::Unreadable);
+			}
+			super::ensure_file_symlink_stays_in_root(&self.base_path, &path)?;
+			if !super::path_has_exact_case(&self.base_path, base.as_ref())? {
+				return Ok(AssetVersion::missing());
+			}
 			match AsyncFile::open(path).await {
 				// A file whose name differs only in case is another asset, so it's missing here, as `resolve` agrees.
-				Ok(file) => {
-					if !super::path_has_exact_case(&self.base_path, base.as_ref())? {
-						return Ok(AssetVersion::missing());
-					}
-					Ok(AssetVersion::from_metadata(&file.metadata().await?))
-				}
+				Ok(file) => Ok(AssetVersion::from_metadata(&file.metadata().await?)),
 				Err(error) => match SourceError::from(error) {
 					SourceError::Missing => Ok(AssetVersion::missing()),
 					error => Err(error),
@@ -489,11 +519,12 @@ impl StorageBackend for FileStorageBackend {
 
 /// Returns the path of the source asset `id` under `root`, or an error when the ID is empty or leaves `root`, such as
 /// one with a `..` part or an absolute one.
-fn source_path(root: &Path, id: &str) -> Result<PathBuf, String> {
+pub(crate) fn source_path(root: &Path, id: &str) -> Result<PathBuf, String> {
 	use std::path::Component;
 
 	let relative = Path::new(id);
 	if id.is_empty()
+		|| id.contains('\0')
 		|| !relative
 			.components()
 			.all(|component| matches!(component, Component::Normal(_)))
@@ -503,6 +534,35 @@ fn source_path(root: &Path, id: &str) -> Result<PathBuf, String> {
 		));
 	}
 	Ok(root.join(relative))
+}
+
+/// Rejects writes whose target or deepest existing ancestor resolves through a symlink outside `root`.
+fn ensure_write_stays_within_root(root: &Path, target: &Path) -> std::io::Result<()> {
+	let canonical_root = std::fs::canonicalize(root)?;
+	// Walk upward until an existing path is found so symlinked ancestors and targets are checked before creation.
+	let mut existing = target;
+	while !existing.exists() {
+		let Some(parent) = existing.parent() else {
+			break;
+		};
+		existing = parent;
+	}
+	let canonical_existing = std::fs::canonicalize(existing)?;
+	if !canonical_existing.starts_with(&canonical_root) {
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::PermissionDenied,
+			"target resolves outside the asset root",
+		));
+	}
+	if let Ok(meta) = std::fs::symlink_metadata(target)
+		&& meta.file_type().is_symlink()
+	{
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::PermissionDenied,
+			"refusing to write through a symbolic link",
+		));
+	}
+	Ok(())
 }
 
 /// Replaces the file at `path` with `contents`, creating its directories when missing.
@@ -746,7 +806,10 @@ pub mod tests {
 			allocator: &'a dyn std::alloc::Allocator,
 		) -> super::BoxedFuture<'a, ResolveResult<'a>> {
 			Box::pin(async move {
-				let mocked = self.0.lock().unwrap().get(url.get_base().as_ref()).cloned();
+				let Some(base) = url.try_get_base() else {
+					return Err(super::SourceError::Missing);
+				};
+				let mocked = self.0.lock().unwrap().get(base.as_ref()).cloned();
 				if let Some(bytes) = mocked {
 					return Ok(AssetStorageBytes::Owned(bytes));
 				}
@@ -756,7 +819,10 @@ pub mod tests {
 
 		fn version<'a>(&'a self, url: ResourceId<'a>) -> super::BoxedFuture<'a, Result<super::AssetVersion, super::SourceError>> {
 			Box::pin(async move {
-				if let Some(bytes) = self.0.lock().unwrap().get(url.get_base().as_ref()) {
+				let Some(base) = url.try_get_base() else {
+					return Ok(super::AssetVersion::missing());
+				};
+				if let Some(bytes) = self.0.lock().unwrap().get(base.as_ref()) {
 					return Ok(super::AssetVersion::from_content(bytes));
 				}
 				FileStorageBackend {
@@ -1022,6 +1088,71 @@ pub mod tests {
 
 		fs::remove_dir_all(root).unwrap();
 		fs::remove_dir_all(engine).unwrap();
+	}
+
+	#[crate::r#async::test]
+	async fn traversal_empty_mount_and_special_files_are_rejected_without_hanging() {
+		let directory = temporary_asset_directory();
+		let assets = directory.join("assets");
+		fs::create_dir_all(&assets).unwrap();
+		fs::write(directory.join("secret.txt"), b"outside-secret").unwrap();
+
+		let backend = FileStorageBackend::new(assets.clone());
+
+		for bad in ["", "#", "#frag", "app:", "../secret.txt", "nested/../../secret.txt", "/etc/passwd"] {
+			let id = ResourceId::new(bad);
+			assert!(backend.resolve(id, &Global).await.is_err(), "resolve({bad:?}) must fail");
+		}
+		for traversal in ["../secret.txt", "nested/../../secret.txt", "/etc/passwd"] {
+			assert_eq!(
+				backend.version(ResourceId::new(traversal)).await,
+				Err(super::SourceError::Unreadable),
+				"version({traversal:?}) must reject traversal"
+			);
+			assert_eq!(backend.directory_accessible(std::path::Path::new(traversal)), Some(false));
+		}
+		for empty in ["", "#", "app:"] {
+			assert_eq!(
+				backend.version(ResourceId::new(empty)).await,
+				Ok(AssetVersion::missing()),
+				"version({empty:?}) must not panic"
+			);
+		}
+
+		#[cfg(unix)]
+		{
+			// File symlink pointing outside `base_path` must be rejected for read, version, and write.
+			std::os::unix::fs::symlink(directory.join("secret.txt"), assets.join("escaped.txt")).unwrap();
+			assert_eq!(
+				backend.resolve(ResourceId::new("escaped.txt"), &Global).await.err(),
+				Some(super::SourceError::Unreadable)
+			);
+			assert_eq!(
+				backend.version(ResourceId::new("escaped.txt")).await,
+				Err(super::SourceError::Unreadable)
+			);
+			assert!(backend.write("escaped.txt", b"overwrite").await.is_err());
+			assert_eq!(fs::read(directory.join("secret.txt")).unwrap(), b"outside-secret");
+
+			// A named pipe (FIFO) must be rejected immediately via stat without blocking on open.
+			let fifo = assets.join("hang.fifo");
+			if std::process::Command::new("mkfifo")
+				.arg(&fifo)
+				.status()
+				.is_ok_and(|status| status.success())
+			{
+				assert_eq!(
+					backend.resolve(ResourceId::new("hang.fifo"), &Global).await.err(),
+					Some(super::SourceError::Unreadable)
+				);
+				assert_eq!(
+					backend.version(ResourceId::new("hang.fifo")).await,
+					Err(super::SourceError::Unreadable)
+				);
+			}
+		}
+
+		fs::remove_dir_all(directory).unwrap();
 	}
 }
 

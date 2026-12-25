@@ -68,6 +68,9 @@ pub(crate) enum HostEvent {
 	},
 	/// A resource window was closed by the OS.
 	WindowClosed(Handle),
+	/// The window drew from the last [`OverlayCommand::PresentUi`], so the next render can follow it. `None` is the main
+	/// overlay.
+	UiAdopted { window: Option<Handle> },
 	/// Motion or text-scale preference changed.
 	Preferences { motion: MotionPreference, text_scale: f32 },
 	/// Screen reader activated or requested an action on `window`.
@@ -100,7 +103,8 @@ pub(crate) enum HostEvent {
 pub(crate) enum OverlayCommand {
 	/// Enables or disables input capture and frees or restores the main window's cursor capture.
 	SetOpen(bool),
-	/// Publishes the latest UI render snapshot to the main overlay (`window: None`) or a resource window (`Some`).
+	/// Publishes the latest UI render snapshot to the main overlay (`window: None`) or a resource window (`Some`), which
+	/// [`HostEvent::UiAdopted`] answers.
 	PresentUi { window: Option<Handle>, render: Render },
 	/// Sets the OS cursor pointer shape for `window`.
 	SetPointer { window: Handle, pointer: Pointer },
@@ -545,16 +549,23 @@ impl OverlayHost {
 						app.actions_mut().1.cancel_seat(SeatHandle::stub());
 					}
 				}
-				OverlayCommand::PresentUi { window: None, render } => {
-					self.main_renders.create(render);
-				}
-				OverlayCommand::PresentUi {
-					window: Some(window),
-					render,
-				} => {
-					if let Some(resource) = self.resource_windows.iter().find(|r| r.window == window) {
-						resource.renders.create(render);
+				OverlayCommand::PresentUi { window, render } => {
+					let target = match window {
+						None => Some((&mut self.main_renders, self.overlay_feature)),
+						Some(window) => self
+							.resource_windows
+							.iter_mut()
+							.find(|resource| resource.window == window)
+							.map(|resource| (&mut resource.renders, resource.overlay)),
+					};
+					if let Some((renders, overlay)) = target {
+						renders.create(render);
+						// Adopted here and not with the frame, so the editor thread has the whole frame to build the next one.
+						app.renderer_mut().render_feature_mut(overlay).adopt();
 					}
+					// A closed window answers too, so the editor never waits for it.
+					let _ = self.events_tx.send(HostEvent::UiAdopted { window });
+					sent = true;
 				}
 				OverlayCommand::SetPointer { window, pointer } => {
 					self.window_pointers.send(SetWindowPointer::new(window, pointer));

@@ -139,6 +139,8 @@ pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static 
 struct WindowUi {
 	engine: Engine<Shell>,
 	published: Option<(Size, RenderRevision)>,
+	/// Whether the last published render still waits for the window to adopt it; see [`Self::present`].
+	in_flight: bool,
 	thumbnails_seen: Option<(u64, u64)>,
 	accessible: bool,
 }
@@ -148,6 +150,7 @@ impl WindowUi {
 		Self {
 			engine,
 			published: None,
+			in_flight: false,
 			thumbnails_seen: None,
 			accessible: false,
 		}
@@ -155,7 +158,13 @@ impl WindowUi {
 
 	/// Evaluates the UI engine when due or resized and forwards changed renders, pointers, and accessibility updates
 	/// non-blockingly over `host`.
+	///
+	/// Does nothing until the window adopts the last render. The window draws only the newest render, and each one's
+	/// motion blur and damage are relative to the one before, so a render that replaced another would lose both.
 	fn present(&mut self, window: Option<Handle>, overlay_window: Option<Handle>, host: &OverlayClient, alloc: &bumpalo::Bump) {
+		if self.in_flight {
+			return;
+		}
 		let viewport = self.engine.ctx().viewport;
 		let due = self.engine.next_tick().is_some_and(|tick| tick <= Instant::now());
 		if !due && self.published.is_some_and(|(size, _)| size == viewport) {
@@ -178,6 +187,7 @@ impl WindowUi {
 				window: overlay_window,
 				render: render.clone(),
 			});
+			self.in_flight = true;
 		}
 		self.published = Some((viewport, render.revision()));
 	}
@@ -447,6 +457,8 @@ impl EditorRuntime {
 		let now = Instant::now();
 		let ui_due = std::iter::once(&self.ui)
 			.chain(self.resources.iter().map(|r| &r.ui))
+			// The host wakes the thread when it adopts the render in flight.
+			.filter(|ui| !ui.in_flight)
 			.filter_map(|ui| ui.engine.next_tick())
 			.min();
 		let active = self.state.flight.is_some()
@@ -577,6 +589,12 @@ impl EditorRuntime {
 					if let Some(index) = self.resources.iter().position(|r| r.window == window) {
 						let resource = self.resources.remove(index);
 						self.release(&resource);
+					}
+				}
+				HostEvent::UiAdopted { window: None } => self.ui.in_flight = false,
+				HostEvent::UiAdopted { window: Some(window) } => {
+					if let Some(resource) = self.resources.iter_mut().find(|resource| resource.window == window) {
+						resource.ui.in_flight = false;
 					}
 				}
 				HostEvent::Preferences { motion, text_scale } => {
@@ -2821,6 +2839,22 @@ mod tests {
 		let commands: Vec<_> = commands_rx.try_iter().collect();
 		assert!(commands.iter().any(|cmd| matches!(cmd, OverlayCommand::SetOpen(true))));
 		assert!(commands.iter().any(|cmd| matches!(cmd, OverlayCommand::PresentUi { window: None, .. })));
+
+		// The window draws only the newest render, so nothing replaces this one until the window adopts it.
+		let presents = |commands: &std::sync::mpsc::Receiver<OverlayCommand>| {
+			commands
+				.try_iter()
+				.filter(|command| matches!(command, OverlayCommand::PresentUi { window: None, .. }))
+				.count()
+		};
+		for _ in 0..3 {
+			runtime.ui.engine.ctx_mut().toasts.post(log::Level::Error, "changes what the editor shows");
+			runtime.step();
+		}
+		assert_eq!(presents(&commands_rx), 0);
+		events_tx.send(HostEvent::UiAdopted { window: None }).expect("send adopted");
+		runtime.step();
+		assert_eq!(presents(&commands_rx), 1);
 
 		// Rename the entity via editor operation -> queued non-blockingly through DefaultInspector::queue_message.
 		runtime.state.apply_entity_edit(

@@ -2,7 +2,7 @@
 
 use super::theme;
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::{Anchor, Depth, LayoutExtent, Position, Sizing, Transform, Values};
+use crate::ui::{Anchor, Depth, Events, LayoutExtent, Position, Transform, Values};
 use crate::utils::r#async::select;
 
 /// How wide the bar is.
@@ -11,25 +11,68 @@ const WIDTH: f32 = 4.0;
 const MARGIN: f32 = 2.0;
 /// The shortest the bar gets, so it's still seen beside a very long list.
 const SHORTEST: f32 = 24.0;
-/// The room the bar takes from the entries beside it: itself, and its margin on both sides.
+/// The room an entry beside the bar leaves it: the bar, and its margin on both sides.
 const ROOM: f32 = WIDTH + MARGIN * 2.0;
 
 /// Declares a scroll bar over the right edge of `container`, which scrolls down with
 /// [`Properties::scroll`](crate::ui::Properties::scroll). It follows the content on its own, shows only while there's
 /// more than fits, and lets the pointer through to what's under it.
 ///
-/// Pass the column inside `container` that holds the entries as `entries` to narrow it while the bar shows, so the bar
-/// never covers them. Pass `None` when `container` already keeps room for the bar beside them.
-pub(crate) async fn scroll_bar<C: 'static>(container: &mut EvaluationContext<C>, entries: Option<EvaluationContext<C>>) {
+/// `placed` gets where the bar starts and ends down the window each time that changes, or `None` while it doesn't show.
+/// Keep it in the context for the entries that make way with [`make_way`].
+pub(crate) async fn scroll_bar<C: 'static>(
+	container: &mut EvaluationContext<C>,
+	placed: impl Fn(&mut C, Option<[f32; 2]>) + Clone + 'static,
+) {
 	container
 		.element("scroll bar")
-		.component(async move |ctx| follow(ctx, entries).await)
+		.component(async move |ctx| follow(ctx, placed).await)
 		.await;
 }
 
-/// Declares the bar under `ctx`, the scrolling container, and keeps it matching the container's extent and scroll, and
-/// `entries` as wide as the bar leaves them.
-async fn follow<C: 'static>(ctx: &mut EvaluationContext<C>, mut entries: Option<EvaluationContext<C>>) {
+/// Narrows what `entry` paints while the pointer is on it and the bar that `bar` reads, as [`scroll_bar`] placed it, is
+/// beside it. An entry paints its box only under the pointer, so the others have nothing to narrow and sleep.
+///
+/// Only the display width changes: a layout replay would draw the scrolling content without motion blur.
+pub(crate) async fn make_way<C: 'static>(
+	entry: &mut EvaluationContext<C>,
+	bar: impl Fn(&C) -> Option<[f32; 2]> + Clone + 'static,
+) {
+	entry
+		.element("way")
+		.component(async move |ctx| {
+			loop {
+				ctx.on(Events::PointerEntered).await;
+				let mut bar = ctx.proactive(bar.clone());
+				loop {
+					select! {
+						_ = ctx.on(Events::PointerExited) => break,
+						_ = bar.next() => {},
+					}
+					let Some(place) = ctx.geometry().await else { continue };
+					let (top, width) = (place.display.y(), place.logical.width());
+					let inset = bar
+						.latest()
+						.copied()
+						.flatten()
+						.map_or(0.0, |bar| inset([top, top + place.display.height()], bar));
+					ctx.update_container(|c| c.display_width((width - inset).max(0.0).into()))
+						.await;
+				}
+			}
+		})
+		.await;
+}
+
+/// How much an entry between `entry`'s two ends narrows for a bar between `bar`'s: the bar's whole room beside it, and
+/// less the farther it is above or below, so the entry gives way smoothly as the bar arrives.
+fn inset(entry: [f32; 2], bar: [f32; 2]) -> f32 {
+	let gap = (bar[0] - entry[1]).max(entry[0] - bar[1]).max(0.0);
+	(ROOM - gap).max(0.0)
+}
+
+/// Declares the bar under `ctx`, the scrolling container, and keeps it matching the container's extent and scroll.
+async fn follow<C: 'static>(ctx: &mut EvaluationContext<C>, placed: impl Fn(&mut C, Option<[f32; 2]>) + Clone + 'static) {
 	// Out of the container's flow, so it doesn't scroll with the content.
 	let mut bar = ctx
 		.element("bar")
@@ -46,8 +89,6 @@ async fn follow<C: 'static>(ctx: &mut EvaluationContext<C>, mut entries: Option<
 		.await;
 	let mut extent = LayoutExtent::default();
 	let mut scrolled = Values::default();
-	// How wide the entries are, so scrolling alone doesn't lay them out again.
-	let mut beside = Sizing::full();
 	loop {
 		select! {
 			changed = ctx.extent_change(extent) => extent = changed,
@@ -62,16 +103,10 @@ async fn follow<C: 'static>(ctx: &mut EvaluationContext<C>, mut entries: Option<
 			None => c.opacity(0.0),
 		})
 		.await;
-		let left = match place {
-			Some(_) => (extent.size.x() - ROOM).max(0.0).into(),
-			None => Sizing::full(),
-		};
-		if left != beside {
-			beside = left;
-			if let Some(entries) = &mut entries {
-				entries.update_container(|c| c.width(left)).await;
-			}
-		}
+		let start = ctx.geometry().await.map_or(0.0, |geometry| geometry.display.y());
+		let placed = placed.clone();
+		ctx.with(move |context| placed(context, place.map(|(top, height)| [start + top, start + top + height])))
+			.await;
 	}
 }
 
@@ -87,7 +122,19 @@ fn place(visible: f32, overflow: f32, scrolled: f32) -> Option<(f32, f32)> {
 
 #[cfg(test)]
 mod tests {
-	use super::place;
+	use super::{ROOM, inset, place};
+
+	#[test]
+	fn an_entry_makes_way_as_the_bar_arrives() {
+		assert_eq!(inset([100.0, 126.0], [90.0, 114.0]), ROOM, "The bar is beside it.");
+		assert_eq!(inset([100.0, 126.0], [126.0, 150.0]), ROOM, "The bar touches it.");
+		assert_eq!(
+			inset([100.0, 126.0], [126.0 + ROOM * 0.25, 160.0]),
+			ROOM * 0.75,
+			"The bar nears it."
+		);
+		assert_eq!(inset([100.0, 126.0], [40.0, 64.0]), 0.0, "The bar is away.");
+	}
 
 	#[test]
 	fn the_bar_is_as_long_as_the_share_in_view_and_runs_from_end_to_end() {

@@ -86,6 +86,8 @@ pub struct Shell {
 	pub(crate) pointed: bool,
 	/// The selected entity while the search finds it, whose row stays over the list as the list scrolls.
 	pub(crate) pinned: Option<Handle>,
+	/// Where the scene list's scroll bar starts and ends down the window while it shows, for the row beside it.
+	scene_bar: Option<[f32; 2]>,
 	/// The other filtered entity handles in display order from [`Editor::frame`](crate::editor::Editor::frame); changes bump `scene_revision`.
 	pub(crate) shown: Vec<Handle>,
 	/// The editor's modes, from the scene up: what shows, and what takes input.
@@ -154,6 +156,7 @@ impl Shell {
 			searching: false,
 			pointed: false,
 			pinned: None,
+			scene_bar: None,
 			shown: Vec::new(),
 			layers: Layers::default(),
 			tool: Tool::Move,
@@ -493,15 +496,6 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (EvaluationContex
 				.height(Sizing::fill())
 				.clip(true)
 				.scroll(Scroll::y())
-				.flow(flow::column)
-		})
-		.await;
-	// Apart from the list, so the rows shrink beside the scroll bar.
-	let mut rows = list
-		.element("rows")
-		.container(|c| {
-			c.width(Sizing::full())
-				.height(Sizing::fit())
 				.flow(flow::column_with_gap(ROW_GAP))
 				.placement(make_room)
 		})
@@ -517,9 +511,9 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (EvaluationContex
 		})
 		.await;
 	let empty = kit::label(&mut empty_line, "text", "", TextRole::Label).await;
-	rows.each(|shell: &Shell| &shell.shown, async |ctx, handle| row(ctx, handle).await)
+	list.each(|shell: &Shell| &shell.shown, async |ctx, handle| row(ctx, handle).await)
 		.await;
-	kit::scroll_bar(&mut list, Some(rows)).await;
+	kit::scroll_bar(&mut list, |shell: &mut Shell, bar| shell.scene_bar = bar).await;
 	(list, empty)
 }
 
@@ -976,6 +970,9 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle) {
 		.element("mark")
 		.container(|c| c.width(ICON_SIZE.into()).height(ICON_SIZE.into()).flow(flow::row))
 		.await;
+	// The pinned row is over the list, so the bar is never beside it, only near.
+	let clear = move |shell: &Shell| shell.scene_bar.filter(|_| shell.pinned != Some(handle));
+	kit::make_way(&mut row.element, clear).await;
 	// The mark's icon, by its purpose.
 	let mut marked: Option<(&'static str, EvaluationContext<Shell>)> = None;
 	let mut label = kit::label(&mut row.element, "label", "", TextRole::Body).await;
@@ -1195,8 +1192,8 @@ async fn entity_drawer(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shel
 				.flow(flow::column_with_gap(BLOCK_GAP as u32))
 		})
 		.await;
-	// The bar fits in the inset, beside the blocks.
-	kit::scroll_bar(&mut blocks, None).await;
+	// The bar fits in the inset, beside the blocks, so none makes way.
+	kit::scroll_bar(&mut blocks, |_, _| {}).await;
 
 	let fields = Fields {
 		head,
@@ -1955,26 +1952,38 @@ mod tests {
 		settle(&mut engine);
 		let first = top(&mut engine, "camera 0").expect("The first row shows.");
 		let list = at(150.0, 60.0);
-		// How wide the row under `place` is.
-		let row_width = |engine: &Engine<super::Shell>, place: UiPoint| {
+		// How wide the row under `place` draws with the pointer on it.
+		let lit_width = |engine: &mut Engine<super::Shell>, place: UiPoint| {
+			engine.pointer_moved(place);
+			settle(engine);
 			let row = engine.hit(place).and_then(|id| engine.geometry(id)).expect("A row is there.");
-			row.logical.width()
+			row.display.width()
 		};
-		engine.pointer_moved(list);
-		settle(&mut engine);
-		let narrow = row_width(&engine, list);
-		assert!(narrow < super::CONTENT_WIDTH, "The rows leave the scroll bar room.");
+		let (beside, below) = (at(150.0, 21.0), at(150.0, 100.0));
+		assert!(
+			lit_width(&mut engine, beside) < super::CONTENT_WIDTH,
+			"The row beside the bar makes way."
+		);
+		assert_eq!(lit_width(&mut engine, below), super::CONTENT_WIDTH, "The bar isn't beside it.");
 		let shown = std::mem::take(&mut engine.ctx_mut().shown);
 		engine.ctx_mut().shown.extend_from_slice(&shown[..3]);
-		settle(&mut engine);
-		assert_eq!(
-			row_width(&engine, list),
-			super::CONTENT_WIDTH,
-			"Without a bar, the rows take the list's width."
-		);
+		assert_eq!(lit_width(&mut engine, beside), super::CONTENT_WIDTH, "There's no bar.");
 		engine.ctx_mut().shown = shown;
 		settle(&mut engine);
-		assert_eq!(row_width(&engine, list), narrow, "They shrink again with the bar.");
+		// The rows keep moving between two renders while the bar and the lit row follow, so they draw with motion blur.
+		engine.pointer_moved(beside);
+		settle(&mut engine);
+		engine.render();
+		for by in [-10.0, -10.0, 10.0, 10.0] {
+			engine.update_scroll_state(UiVector::new(0.0, by));
+			engine.advance_clock(MediaTime::from_seconds_f32(0.016));
+			engine.evaluate(size, &allocator);
+			let render = engine.render();
+			assert!(
+				render.texts().any(|text| render.motion(&text.placement).is_some()),
+				"A scrolled frame moves the names."
+			);
+		}
 		scroll(&mut engine, list, -56.0);
 		assert_eq!(
 			top(&mut engine, "camera 2"),

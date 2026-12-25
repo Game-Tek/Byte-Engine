@@ -117,12 +117,23 @@ collision-free motion for such a character.
 
 ## Debug drawing
 
-With the `navigation.debug` parameter set to `true`, the navigation system draws
+With `navigation.debug = true`, the navigation system draws
 the mesh's boundary, each agent's radius as a circle where it stands, and each
 agent's latest path in the world as debug meshes, 5 cm above the surface,
 moving the circle with the agent, replacing the path at the agent's next search,
 and removing both when the agent is deleted. The application shows them by
 registering the debug mesh render pass.
+
+### Runtime settings
+
+Changeable while the application runs when [`Navigation::with_configuration`](/docs/api/latest/byte_engine/gameplay/pathfinding/Navigation#method.with_configuration) connects `app.configure(Navigation::DEBUG_CONFIGURATION)`; see [runtime settings](/docs/reference/parameters#runtime-settings).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `navigation.debug` | Strict boolean | `false` | Draws the mesh boundary, agent radii, and agent paths together. |
+| `navigation.debug.boundary` | Strict boolean | `false` | Draws the navigation mesh boundary edges on their own. |
+| `navigation.debug.agents` | Strict boolean | `false` | Draws each navigation agent's radius circle on its own. |
+| `navigation.debug.paths` | Strict boolean | `false` | Draws each navigation agent's latest path on its own. |
 
 ## Tolerances
 

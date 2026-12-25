@@ -139,9 +139,11 @@ struct PlacedAgent {
 ///
 /// # Configuration
 /// Read from the parameters the caller routes to it, usually `app.parameters().scope("navigation")`:
-/// - `debug`: When `true`, draws the mesh's boundary, each agent's radius, and each agent's latest path in the world
-///   as debug meshes, which the application shows by registering
-///   `GraphicsApplication::setup_debug_mesh_render_pass` first.
+/// - `debug`, `debug.boundary`, `debug.agents`, `debug.paths`: When `true`, draws the mesh's boundary, each agent's
+///   radius, and each agent's latest path in the world as debug meshes, which the application shows by registering
+///   `GraphicsApplication::setup_debug_mesh_render_pass` first. Connect [`Self::with_configuration`] with
+///   `app.configure(Navigation::DEBUG_CONFIGURATION)` to toggle them live from the editor palette (`Cmd+.` / `Cmd+K`),
+///   console, or HTTP inspector.
 pub struct Navigation {
 	areas: DefaultListener<CreateMessage<NavigationArea>>,
 	agents: DefaultListener<CreateMessage<NavigationAgent>>,
@@ -161,8 +163,100 @@ pub struct Navigation {
 	search: PathSearch<Point>,
 	/// Reusable polygon corridor buffer for [`Self::find_path`].
 	polygon_path: Vec<NodeHandle>,
+	/// World scope kept to construct [`Drawing`] lazily when runtime debug settings turn on.
+	#[cfg(feature = "headed")]
+	scope: MessageScope,
+	/// Active navigation debug drawing toggles, updated from startup parameters and [`Self::configuration`].
+	#[cfg(feature = "headed")]
+	debug_settings: NavigationDebugSettings,
+	/// Runtime configuration port for `navigation.debug*`, when attached via [`Self::with_configuration`].
+	#[cfg(feature = "headed")]
+	configuration: Option<ConfigurationPort>,
 	#[cfg(feature = "headed")]
 	drawing: Option<Drawing>,
+}
+
+/// Runtime toggles selecting which navigation elements emit debug wireframes.
+#[cfg(feature = "headed")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NavigationDebugSettings {
+	/// Master toggle (`navigation.debug`): enables mesh boundary, agent radii, and paths together.
+	all: bool,
+	/// Draw the navigation mesh boundary (`navigation.debug.boundary`).
+	boundary: bool,
+	/// Draw each agent's radius circle (`navigation.debug.agents`).
+	agents: bool,
+	/// Draw each agent's latest route (`navigation.debug.paths`).
+	paths: bool,
+}
+
+#[cfg(feature = "headed")]
+impl NavigationDebugSettings {
+	/// Declarative runtime settings exposed under [`Navigation::DEBUG_CONFIGURATION`].
+	const SETTINGS: &'static [Setting<Self>] = &[
+		Setting {
+			name: "",
+			accepts: Accepts::Bool,
+			apply: |mut s, v| {
+				s.all = v.bool();
+				Ok(s)
+			},
+			value: |s| Read::Bool(s.all),
+		},
+		Setting {
+			name: ".boundary",
+			accepts: Accepts::Bool,
+			apply: |mut s, v| {
+				s.boundary = v.bool();
+				Ok(s)
+			},
+			value: |s| Read::Bool(s.boundary),
+		},
+		Setting {
+			name: ".agents",
+			accepts: Accepts::Bool,
+			apply: |mut s, v| {
+				s.agents = v.bool();
+				Ok(s)
+			},
+			value: |s| Read::Bool(s.agents),
+		},
+		Setting {
+			name: ".paths",
+			accepts: Accepts::Bool,
+			apply: |mut s, v| {
+				s.paths = v.bool();
+				Ok(s)
+			},
+			value: |s| Read::Bool(s.paths),
+		},
+	];
+
+	fn from_parameters(parameters: &impl Parameters) -> Self {
+		let flag = |name| parameters.get_parameter(name).is_some_and(|p| p.as_bool_simple());
+		Self {
+			all: flag("debug"),
+			boundary: flag("debug.boundary"),
+			agents: flag("debug.agents"),
+			paths: flag("debug.paths"),
+		}
+	}
+
+	const fn show_boundary(self) -> bool {
+		self.all || self.boundary
+	}
+
+	const fn show_agents(self) -> bool {
+		self.all || self.agents
+	}
+
+	const fn show_paths(self) -> bool {
+		self.all || self.paths
+	}
+
+	const fn any(self) -> bool {
+		self.all || self.boundary || self.agents || self.paths
+	}
 }
 
 /// The `Drawing` struct keeps the debug meshes that show the mesh's boundary, the agents' radii, and their paths, so
@@ -173,12 +267,23 @@ pub struct Navigation {
 struct Drawing {
 	debug: DebugDrawing,
 	boundary: Vec<Handle>,
+	boundary_drawn: bool,
 	radii: BTreeMap<u32, Vec<Handle>>,
 	paths: BTreeMap<u32, Vec<Handle>>,
 }
 
 #[cfg(feature = "headed")]
 impl Drawing {
+	fn new(world: &MessageScope) -> Self {
+		Self {
+			debug: DebugDrawing::new(world),
+			boundary: Vec::new(),
+			boundary_drawn: false,
+			radii: BTreeMap::new(),
+			paths: BTreeMap::new(),
+		}
+	}
+
 	/// Shows `meshes` under the handles kept for `id` in `kept`, the agent's radius or its path.
 	fn show_for(
 		&mut self,
@@ -191,6 +296,24 @@ impl Drawing {
 		if !handles.is_empty() {
 			kept(self).insert(id, handles);
 		}
+	}
+
+	/// Deletes every active debug mesh in `kept` (`radii` or `paths`).
+	fn clear_map(&mut self, kept: fn(&mut Self) -> &mut BTreeMap<u32, Vec<Handle>>) {
+		let removed = std::mem::take(kept(self));
+		for (_, mut handles) in removed {
+			self.debug.show(&mut handles, std::iter::empty());
+		}
+	}
+
+	/// Deletes every active navigation debug mesh so turning drawing off leaves nothing behind.
+	fn clear(&mut self) {
+		if self.boundary_drawn || !self.boundary.is_empty() {
+			self.debug.show(&mut self.boundary, std::iter::empty());
+			self.boundary_drawn = false;
+		}
+		self.clear_map(|drawing| &mut drawing.radii);
+		self.clear_map(|drawing| &mut drawing.paths);
 	}
 }
 
@@ -208,14 +331,16 @@ fn line(start: Point, end: Point, color: RGBA) -> DebugMesh {
 }
 
 impl Navigation {
+	/// Configuration prefix to pass to `GraphicsApplication::configure` for [`Self::with_configuration`].
+	#[cfg(feature = "headed")]
+	pub const DEBUG_CONFIGURATION: &'static str = "navigation.debug";
+
 	/// Creates a system that builds from the navigation areas published in `world` from now on, set up from
 	/// `parameters`, the navigation subtree of the application's.
 	#[cfg_attr(not(feature = "headed"), allow(unused_variables))]
 	pub fn new(world: &MessageScope, parameters: impl Parameters) -> Self {
 		#[cfg(feature = "headed")]
-		let debug = parameters
-			.get_parameter("debug")
-			.is_some_and(|parameter| parameter.as_bool_simple());
+		let debug_settings = NavigationDebugSettings::from_parameters(&parameters);
 		Self {
 			areas: world.factory::<NavigationArea>().listener(),
 			agents: world.factory::<NavigationAgent>().listener(),
@@ -230,12 +355,36 @@ impl Navigation {
 			search: PathSearch::default(),
 			polygon_path: Vec::new(),
 			#[cfg(feature = "headed")]
-			drawing: debug.then(|| Drawing {
-				debug: DebugDrawing::new(world),
-				boundary: Vec::new(),
-				radii: BTreeMap::new(),
-				paths: BTreeMap::new(),
-			}),
+			scope: world.clone(),
+			#[cfg(feature = "headed")]
+			debug_settings,
+			#[cfg(feature = "headed")]
+			configuration: None,
+			#[cfg(feature = "headed")]
+			drawing: debug_settings.any().then(|| Drawing::new(world)),
+		}
+	}
+
+	/// Connects a runtime [`ConfigurationPort`] (typically `app.configure(Navigation::DEBUG_CONFIGURATION)`) so
+	/// `navigation.debug`, `navigation.debug.boundary`, `navigation.debug.agents`, and `navigation.debug.paths` appear
+	/// in the editor palette, console, and HTTP inspector and take effect live on the next update.
+	#[cfg(feature = "headed")]
+	pub fn with_configuration(mut self, port: ConfigurationPort) -> Self {
+		port.declare(
+			NavigationDebugSettings::SETTINGS
+				.iter()
+				.map(|setting| setting.parameter(self.debug_settings)),
+		);
+		self.configuration = Some(port);
+		self.drain_configuration();
+		self
+	}
+
+	/// Drains queued runtime configuration updates for `navigation.debug*` into [`Self::debug_settings`].
+	#[cfg(feature = "headed")]
+	fn drain_configuration(&mut self) {
+		if let Some(port) = &self.configuration {
+			port.drain(&mut self.debug_settings, NavigationDebugSettings::SETTINGS);
 		}
 	}
 
@@ -244,6 +393,8 @@ impl Navigation {
 	///
 	/// When the rebuild fails, the previous mesh stays and the error says which polygon was invalid.
 	pub fn update(&mut self, delta: MediaTime) -> Result<(), NavigationMeshBuildError> {
+		#[cfg(feature = "headed")]
+		self.drain_configuration();
 		let mut changed = false;
 		let seconds = delta.as_seconds_f32();
 
@@ -332,13 +483,55 @@ impl Navigation {
 
 		if changed {
 			self.mesh = self.build()?;
-			#[cfg(feature = "headed")]
-			if let Some(drawing) = &mut self.drawing {
+		}
+		#[cfg(feature = "headed")]
+		self.sync_debug_drawing(changed);
+		Ok(())
+	}
+
+	/// Synchronizes navigation debug meshes with [`Self::debug_settings`], clearing any disabled category cleanly.
+	#[cfg(feature = "headed")]
+	fn sync_debug_drawing(&mut self, mesh_changed: bool) {
+		if !self.debug_settings.any() {
+			if let Some(mut drawing) = self.drawing.take() {
+				drawing.clear();
+			}
+			return;
+		}
+		let drawing = self.drawing.get_or_insert_with(|| Drawing::new(&self.scope));
+		if self.debug_settings.show_boundary() {
+			if mesh_changed || !drawing.boundary_drawn {
 				let edges = self.mesh.boundary().map(|(from, to)| line(from, to, BOUNDARY_COLOR));
 				drawing.debug.show(&mut drawing.boundary, edges);
+				drawing.boundary_drawn = true;
 			}
+		} else if drawing.boundary_drawn || !drawing.boundary.is_empty() {
+			drawing.debug.show(&mut drawing.boundary, std::iter::empty());
+			drawing.boundary_drawn = false;
 		}
-		Ok(())
+		if self.debug_settings.show_agents() {
+			for (id, agent) in &self.agents_storage {
+				if let Some(position) = agent.position
+					&& !drawing.radii.contains_key(id)
+				{
+					let circle = DebugShape::Circle {
+						center: position + Vector::new(0.0, LINE_HEIGHT, 0.0),
+						radius: agent.agent.radius,
+						normal: UnitVector::y_axis(),
+					};
+					drawing.show_for(
+						|drawing| &mut drawing.radii,
+						*id,
+						std::iter::once(DebugMesh::new(circle, RADIUS_COLOR)),
+					);
+				}
+			}
+		} else if !drawing.radii.is_empty() {
+			drawing.clear_map(|drawing| &mut drawing.radii);
+		}
+		if !self.debug_settings.show_paths() && !drawing.paths.is_empty() {
+			drawing.clear_map(|drawing| &mut drawing.paths);
+		}
 	}
 
 	/// Finds the route from where `agent` stands to `target`, moving both ends onto the mesh first.
@@ -367,7 +560,8 @@ impl Navigation {
 		self.mesh
 			.find_path_into_with_scratch(start, target, &mut self.search, &mut self.polygon_path, path)?;
 		#[cfg(feature = "headed")]
-		if let Some(drawing) = &mut self.drawing {
+		if self.debug_settings.show_paths() {
+			let drawing = self.drawing.get_or_insert_with(|| Drawing::new(&self.scope));
 			let legs = path.windows(2).map(|pair| line(pair[0], pair[1], PATH_COLOR));
 			drawing.show_for(|drawing| &mut drawing.paths, id, legs);
 		}
@@ -453,7 +647,13 @@ impl Navigation {
 		// into the last quarter of a second's instead of taking it alone.
 		let follow = 1.0 - (-seconds / VELOCITY_AVERAGE_SECONDS).exp();
 		#[cfg(feature = "headed")]
-		let drawing = &mut self.drawing;
+		let draw_agents = self.debug_settings.show_agents();
+		#[cfg(feature = "headed")]
+		let mut drawing = if draw_agents {
+			Some(self.drawing.get_or_insert_with(|| Drawing::new(&self.scope)))
+		} else {
+			None
+		};
 		for (id, agent) in &mut self.agents_storage {
 			let id = *id;
 			if !is_finite_vector(agent.velocity) {
@@ -469,7 +669,7 @@ impl Navigation {
 			let _ = id;
 			// An agent's radius is drawn where it stands, and again wherever it moves.
 			#[cfg(feature = "headed")]
-			if let (Some(drawing), Some(position)) = (drawing.as_mut(), agent.position)
+			if let (Some(drawing), Some(position)) = (drawing.as_deref_mut(), agent.position)
 				&& (agent.displacement.length() > 0.0 || !drawing.radii.contains_key(&id))
 			{
 				let circle = DebugShape::Circle {
@@ -989,6 +1189,93 @@ mod tests {
 		assert_eq!(drawn, 6);
 	}
 
+	#[cfg(feature = "headed")]
+	#[test]
+	fn debug_drawing_toggles_live_via_runtime_configuration_and_clears_disabled_categories() {
+		use crate::configuration::{Configuration, ConfigurationUpdateState, ConfigurationValue};
+
+		let bus = MessageBus::new(MessageBusConfig::new(1 << 20)).expect("a valid bus");
+		let world = bus.new_scope("world");
+		let configuration = Configuration::new();
+		let port = configuration.register(Navigation::DEBUG_CONFIGURATION);
+		let navigation = Navigation::new(&world, &[][..] as &[Parameter]).with_configuration(port);
+
+		let params: Vec<(String, ConfigurationValue)> = configuration
+			.parameters()
+			.into_iter()
+			.map(|p| (p.name, p.value))
+			.collect();
+		assert_eq!(
+			params,
+			vec![
+				("navigation.debug".into(), ConfigurationValue::Bool(false)),
+				("navigation.debug.agents".into(), ConfigurationValue::Bool(false)),
+				("navigation.debug.boundary".into(), ConfigurationValue::Bool(false)),
+				("navigation.debug.paths".into(), ConfigurationValue::Bool(false)),
+			]
+		);
+
+		let mut created = world.factory::<DebugMesh>().listener();
+		let mut deleted = world.channel::<DeleteMessage>().listener();
+		let mut rig = NavRig { bus, world, navigation };
+		let mut shown = BTreeMap::<u32, DebugShape>::new();
+		let sync_shown = |created: &mut DefaultListener<CreateMessage<DebugMesh>>,
+		                  deleted: &mut DefaultListener<DeleteMessage>,
+		                  shown: &mut BTreeMap<u32, DebugShape>| {
+			while let Some(message) = created.read() {
+				shown.insert(message.handle().id(), message.data().shape().clone());
+			}
+			while let Some(message) = deleted.read() {
+				shown.remove(&message.handle().id());
+			}
+		};
+
+		rig.bus.begin_tick();
+		rig.place(NavigationArea::walkable(5.0, 5.0), Transform::identity());
+		let walker = rig.agent(-3.0, 0.0);
+		rig.update();
+		let mut path = Vec::new();
+		rig.navigation.find_path(walker, Point::new(4.0, 0.0, 0.0), &mut path).unwrap();
+		sync_shown(&mut created, &mut deleted, &mut shown);
+		assert!(shown.is_empty(), "off by default draws nothing");
+
+		// Turn on boundary alone after mesh is already built: boundary draws immediately without area changes.
+		let id = configuration.update("navigation.debug.boundary", ConfigurationValue::Bool(true));
+		rig.bus.begin_tick();
+		rig.update();
+		sync_shown(&mut created, &mut deleted, &mut shown);
+		assert!(matches!(
+			configuration.event(id).unwrap().state(),
+			ConfigurationUpdateState::Set {
+				value: ConfigurationValue::Bool(true)
+			}
+		));
+		assert_eq!(shown.len(), 4, "4 boundary segments draw without agent circles or paths");
+
+		// Master toggle enables agents and paths as well.
+		configuration.update("navigation.debug.boundary", ConfigurationValue::Bool(false));
+		configuration.update("navigation.debug", ConfigurationValue::Bool(true));
+		rig.bus.begin_tick();
+		rig.update();
+		rig.navigation.find_path(walker, Point::new(4.0, 0.0, 0.0), &mut path).unwrap();
+		sync_shown(&mut created, &mut deleted, &mut shown);
+		assert_eq!(shown.len(), 6, "4 boundary edges + 1 agent circle + 1 path segment");
+
+		// Disabling master toggle clears every navigation debug mesh cleanly.
+		configuration.update("navigation.debug", ConfigurationValue::Bool(false));
+		rig.bus.begin_tick();
+		rig.update();
+		sync_shown(&mut created, &mut deleted, &mut shown);
+		assert!(shown.is_empty(), "all navigation debug meshes clear when disabled");
+
+		// Re-enabling agents alone draws stationary agent circles again.
+		configuration.update("navigation.debug.agents", ConfigurationValue::Bool(true));
+		rig.bus.begin_tick();
+		rig.update();
+		sync_shown(&mut created, &mut deleted, &mut shown);
+		assert_eq!(shown.len(), 1, "stationary agent radius re-appears cleanly");
+	}
+
 	#[test]
 	fn unknown_agent_keeps_requested_velocity() {
 		let mut rig = NavRig::floor();
@@ -1049,7 +1336,10 @@ use math::{Point, Vector};
 use resource_management::parameters::Parameters;
 #[cfg(feature = "headed")]
 use {
-	crate::rendering::debug::{DebugDrawing, DebugMesh, DebugShape},
+	crate::{
+		configuration::{Accepts, ConfigurationPort, Read, Setting},
+		rendering::debug::{DebugDrawing, DebugMesh, DebugShape},
+	},
 	math::UnitVector,
 	utils::RGBA,
 };

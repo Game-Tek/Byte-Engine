@@ -543,6 +543,22 @@ impl ApplicationDelegate {
 	}
 }
 
+/// Gives the front window the keys when no window has them.
+///
+/// AppKit leaves the application without a key window when its key window or a dialog closes, so keys would reach none of
+/// the windows left until the user clicked one. An inactive application takes no focus from the active one.
+fn focus_front_window(app: &NSApplication) {
+	if !app.isActive() || app.keyWindow().is_some() {
+		return;
+	}
+	// The windows are listed from front to back.
+	let windows = app.orderedWindows();
+	let next = windows.iter().find(|window| window.isVisible() && window.canBecomeKeyWindow());
+	if let Some(next) = next {
+		next.makeKeyAndOrderFront(None);
+	}
+}
+
 /// Brings minimized or hidden windows back and gives the first one key focus.
 fn restore_windows(app: &NSApplication) {
 	let windows = app.windows();
@@ -932,19 +948,7 @@ impl App {
 		window.window.close();
 		self.state.with(|state| state.windows.retain(|reports| reports.window != id));
 
-		// AppKit leaves the application without a key window when its key window closes, so keys would reach none of
-		// the windows left until the user clicked one. An inactive application takes no focus from the active one.
-		let app = NSApp(self.mtm);
-		if app.isActive() && app.keyWindow().is_none() {
-			// The windows are listed from front to back.
-			let next = app
-				.orderedWindows()
-				.iter()
-				.find(|window| window.isVisible() && window.canBecomeKeyWindow());
-			if let Some(next) = next {
-				next.makeKeyAndOrderFront(None);
-			}
-		}
+		focus_front_window(&NSApp(self.mtm));
 	}
 
 	fn window(&self, id: WindowId) -> Option<&NSWindow> {
@@ -1120,6 +1124,9 @@ impl App {
 			}
 		}
 
+		if !self.dialog_results.borrow().is_empty() {
+			focus_front_window(&app);
+		}
 		// Dialog results join the queue after this poll's input.
 		let mut results = self.dialog_results.borrow_mut();
 		state.with(|state| {

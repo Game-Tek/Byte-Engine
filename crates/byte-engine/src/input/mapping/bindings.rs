@@ -341,7 +341,7 @@ fn parse_binding(binding: &Json) -> Result<Binding, String> {
 
 /// Reads a mapping value, whose JSON type selects the input value type.
 fn parse_value(value: &Json) -> Result<Value, String> {
-	let expected = "a Boolean, a number, or an array of 2, 3, or 4 numbers";
+	let expected = "a Boolean, a number, a string of one character, or an array of 2, 3, or 4 numbers";
 	let numbers = |elements: &[Json]| {
 		elements
 			.iter()
@@ -352,6 +352,13 @@ fn parse_value(value: &Json) -> Result<Value, String> {
 	Ok(match value {
 		Json::Bool(value) => Value::Bool(*value),
 		Json::Number(number) => Value::Float(number.as_f64().unwrap_or_default() as f32),
+		Json::String(text) => {
+			let mut characters = text.chars();
+			match (characters.next(), characters.next()) {
+				(Some(character), None) => Value::Unicode(character),
+				_ => return Err(invalid("`value`", expected)),
+			}
+		}
 		Json::Array(elements) => match *numbers(elements)?.as_slice() {
 			[x, y] => Value::Vector2(Axis2::new(x, y)),
 			[x, y, z] => Value::Vector3(Axis3::new(x, y, z)),
@@ -432,7 +439,7 @@ fn write_value(value: Value) -> Json {
 		Value::Float(value) => value.into(),
 		Value::Int(value) => (value as f32).into(),
 		Value::Rgba(value) => value.r.into(),
-		Value::Unicode(_) => 0.0f32.into(),
+		Value::Unicode(value) => value.to_string().into(),
 		Value::Vector2(value) => numbers(&[value.x, value.y]),
 		Value::Vector3(value) => numbers(&[value.x, value.y, value.z]),
 		Value::Quaternion(value) => numbers(&[value.x, value.y, value.z, value.w]),

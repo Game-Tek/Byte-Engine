@@ -48,6 +48,7 @@ resolve, such as a tool drawn over the game that keeps the clicks it handles.
 | --- | --- |
 | Order | Each tick, the application runs its layers in the order they were added, then resolves the world's actions. |
 | Capture | Input a layer's sink captures doesn't reach later layers or the world's actions. A captured press keeps its control until it's released. |
+| Typed text | A character belongs to the press of the key that typed it, until that key is released. Capturing the press captures its text, key repeats included. Each action reports its press, so a consumer that used a press for a shortcut can drop the text it typed. |
 | Earlier layers | A layer that let a press through still sees that control until it's released, even when a later layer or the world's actions capture the press. Capturing the release in the earlier layer doesn't take it from the one that captured the press. |
 | Limit | One collector serves at most 32 sinks. |
 | Held actions | A world action that's held when a layer starts capturing its input keeps its value until the world's sink cancels it. |

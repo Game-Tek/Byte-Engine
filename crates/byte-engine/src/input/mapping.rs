@@ -10,7 +10,7 @@ pub(super) mod gesture;
 pub mod repeat;
 pub(super) mod resolve;
 pub mod trigger;
-use super::ValueMapping;
+use super::{Value, ValueMapping};
 
 /// The `TriggerMapping` struct preserves a binding resolved to dense control indices, with its gate decided up front.
 #[derive(Copy, Clone, Debug)]
@@ -118,6 +118,14 @@ impl TriggerMapping {
 	/// Reports whether a button, not the source itself, drives this binding.
 	pub(super) fn gated(&self) -> bool {
 		self.gate != Gate::None
+	}
+
+	/// Reports whether the binding follows its source at `value`: one mapped to a character follows only that character.
+	pub(super) fn follows(&self, value: Value) -> bool {
+		match (self.mapping.value, value) {
+			(Value::Unicode(wanted), Value::Unicode(typed)) => wanted == typed,
+			_ => true,
+		}
 	}
 
 	/// Returns the control whose press starts this binding: its button, or its own source.

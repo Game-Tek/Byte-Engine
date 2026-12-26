@@ -1489,3 +1489,68 @@ fn a_combination_needs_distinct_held_boolean_controls_of_one_device_class() {
 		assert!(error.contains(name), "{error}");
 	}
 }
+
+#[test]
+fn a_sink_that_captures_a_press_captures_the_text_it_types_until_its_release() {
+	let (mut f, mut shortcuts, mut field) = Fixture::with_two_sinks();
+	let open = shortcuts.action_with("Open", &[bind("Keyboard.W")], Types::Boolean, TickPolicy::OnChange);
+	field.action_with("Type", &[bind("Keyboard.Character")], Types::Unicode, TickPolicy::OnChange);
+	let typed = |f: &mut Fixture, character, key: Option<&'static str>| {
+		let name = TriggerReference::Name;
+		f.collector.record_text(SeatHandle::stub(), f.keyboard, name("Keyboard.Character"), character, key.map(name), None);
+	};
+
+	f.record("Keyboard.W", true);
+	typed(&mut f, 'w', Some("Keyboard.W"));
+	typed(&mut f, '/', None);
+	f.pull(&mut shortcuts, handles(open));
+	assert_eq!(f.values(&mut field), [Value::Unicode('/')], "text of another key isn't captured");
+
+	// A key repeat types again on a later tick.
+	typed(&mut f, 'w', Some("Keyboard.W"));
+	f.pull_pass(&mut shortcuts);
+	assert!(f.values(&mut field).is_empty());
+
+	f.record("Keyboard.W", false);
+	f.pull_pass(&mut shortcuts);
+	f.pull_pass(&mut field);
+	f.record("Keyboard.W", true);
+	typed(&mut f, 'w', Some("Keyboard.W"));
+	f.pull_pass(&mut shortcuts);
+	let text = f.pull_pass(&mut field);
+	assert_eq!(text.iter().map(|a| a.value).collect::<Vec<_>>(), [Value::Unicode('w')], "a press nothing captured types");
+}
+
+#[test]
+fn an_action_names_one_press_for_a_key_and_its_text() {
+	let (mut f, mut sink) = Fixture::with_sink();
+	sink.action_with("Key", &[bind("Keyboard.W")], Types::Boolean, TickPolicy::OnChange);
+	sink.action_with("Text", &[bind("Keyboard.Character")], Types::Unicode, TickPolicy::OnChange);
+	let mut press = || {
+		f.record("Keyboard.W", true);
+		let key = Some(TriggerReference::Name("Keyboard.W"));
+		f.collector.record_text(SeatHandle::stub(), f.keyboard, TriggerReference::Name("Keyboard.Character"), 'w', key, None);
+		f.record("Keyboard.W", false);
+		let presses: Vec<_> = f.pull_pass(&mut sink).into_iter().map(|a| a.press.unwrap()).collect();
+		assert_eq!(presses.len(), 3);
+		assert!(presses.iter().all(|press| *press == presses[0]));
+		presses[0]
+	};
+	assert_ne!(press(), press());
+}
+
+#[test]
+fn a_binding_mapped_to_a_character_presses_a_boolean_action_each_time_its_typed() {
+	let (mut f, mut sink) = Fixture::with_sink();
+	let doc = r#"{ "actions": { "Search": [{ "source": "Keyboard.Character", "value": "?" }] } }"#;
+	sink.action_with("Search", &[bind("Keyboard.Character").mapped('/'.into())], Types::Boolean, TickPolicy::OnChange);
+	for character in ['a', '/', '/', '?'] { f.record("Keyboard.Character", character); }
+	assert_eq!(f.values(&mut sink), [Value::Bool(true); 2]);
+
+	// A player can choose another character, which saves and loads.
+	let bindings = Bindings::from_json(doc).unwrap();
+	assert_eq!(Bindings::from_json(&bindings.to_json()).unwrap(), bindings);
+	sink.sink.apply(&f.collector, &bindings).unwrap();
+	for character in ['/', '?'] { f.record("Keyboard.Character", character); }
+	assert_eq!(f.values(&mut sink), [Value::Bool(true)]);
+}

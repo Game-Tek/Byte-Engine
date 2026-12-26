@@ -1230,6 +1230,7 @@ impl EditorRuntime {
 						self.state.helpers_visible,
 						self.state.helpers,
 						self.ui.engine.ctx().snap,
+						load.window.is_none().then(|| self.ui.engine.ctx().selection().is_some()),
 					);
 					let engine = match load.window {
 						None => Some(&mut self.ui.engine),

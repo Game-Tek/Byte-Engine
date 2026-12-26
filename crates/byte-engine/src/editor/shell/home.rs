@@ -2,7 +2,7 @@
 //! [`crate::editor::ascii`].
 
 use super::{Shell, ShellAction};
-use crate::editor::interaction::bindings::Key;
+use crate::editor::interaction::bindings::{self, Key};
 use crate::editor::kit::theme::{ROW_HEIGHT, TEXT, TextRole};
 use crate::editor::kit::{self, Button, Face, Look};
 use crate::editor::views::drawer;
@@ -55,7 +55,7 @@ async fn menu(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
 		})
 		.await;
 	let mut edit = item(&mut menu, "Edit scene", &[Key::Enter]).await;
-	let mut anything = item(&mut menu, "Do anything", &[Key::Cmd, Key::K]).await;
+	let mut anything = item(&mut menu, "Do anything", bindings::SEARCH.keys).await;
 	let mut level = item(&mut menu, "New level", &[]).await;
 
 	let id = menu.id();

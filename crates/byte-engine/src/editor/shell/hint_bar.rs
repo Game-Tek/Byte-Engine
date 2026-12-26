@@ -61,6 +61,7 @@ pub(super) async fn hint_bar(ctx: &mut EvaluationContext<Shell>) {
 					scene: true,
 					dragging: dragged.is_some(),
 					tool: shell.tool,
+					selected: shell.selection().is_some(),
 				};
 				bindings::offered(&situation, held, &mut hints);
 			})
@@ -160,17 +161,22 @@ async fn declare(bar: &mut EvaluationContext<Shell>, index: usize, binding: &Bin
 		.element(("hint", index))
 		.container(|c| c.size(Sizing::fit()).flow(flow::centered_row_with_gap(LABEL_GAP)))
 		.await;
-	let mut keys = row
-		.element("keys")
-		.container(|c| c.size(Sizing::fit()).flow(flow::centered_row_with_gap(CAP_GAP)))
-		.await;
-	for (index, key) in binding.key_labels().enumerate() {
-		kit::keycap(&mut keys, ("key", index), key, CAP_HEIGHT, KEY_SIZE).await;
-	}
+	keys(&mut row, binding).await;
 	row.element("label")
 		.text(binding.label, |t| t.font_size(LABEL_SIZE).style([solid(GLASS_MUTED)]))
 		.await;
 	row
+}
+
+/// Declares the keycaps of `binding` in `row`.
+pub(super) async fn keys(row: &mut EvaluationContext<Shell>, binding: &Binding) {
+	let mut keys = row
+		.element("keys")
+		.container(|c| c.size(Sizing::fit()).clip(false).flow(flow::centered_row_with_gap(CAP_GAP)))
+		.await;
+	for (index, key) in binding.key_labels().enumerate() {
+		kit::keycap(&mut keys, ("key", index), key, CAP_HEIGHT, KEY_SIZE).await;
+	}
 }
 
 #[cfg(test)]

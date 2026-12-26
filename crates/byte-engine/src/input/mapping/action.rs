@@ -121,6 +121,8 @@ impl ActionBindingDescription {
 		self
 	}
 
+	/// Sets how the source's value becomes the action's. Map `Keyboard.Character` to a character, such as `'/'`, to bind
+	/// whichever key types it in the player's layout. See [Value mapping](/docs/reference/input/value-mapping).
 	pub fn mapped(mut self, mapping: ValueMapping) -> Self {
 		self.mapping = mapping;
 		self

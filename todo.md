@@ -538,3 +538,9 @@ Deferred on 2026-12-19 while adding application-driven vector fields (`crates/by
 - Hand `Fields` to post-scene passes. Only `PipelineManager::prepare` receives it; `RenderPass::prepare` and `RenderPassBuilder` don't.
 - A renderer-level test of `Fields::prepare` (clear, upload, and update dispatch order) against a GHI device.
 - Compile the 3D storage image path on Vulkan and DirectX 12; only Metal has run it.
+
+## Editor asset selection (deferred)
+
+Deferred on 2026-12-26 until the palette's focus commands and shortcuts were committed.
+
+- Work on the asset selection path.

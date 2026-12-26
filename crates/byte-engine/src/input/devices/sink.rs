@@ -43,6 +43,9 @@ pub struct ResolvedAction {
 	/// The window the input was used in, such as the window a pointer pressed in, or the focused window for a key.
 	/// `None` for input from no window, such as a gamepad, and for a held value's repetition.
 	pub window: Option<Handle>,
+	/// Identifies the press the input is part of, which a key's release and the text it types share, so a consumer that
+	/// used the press for a shortcut can drop its text. `None` for a cancelled action and a held value's repetition.
+	pub press: Option<u64>,
 }
 
 /// The `Capture` enum reports whether a sink's consumer took an action's input.
@@ -410,6 +413,7 @@ impl<A: Allocator + Clone> InputSink<A> {
 							value,
 							phase: ActionPhase::Cancelled,
 							window: None,
+							press: None,
 						});
 					},
 				);
@@ -501,6 +505,7 @@ impl<A: Allocator + Clone> InputSink<A> {
 					value: resolution.value,
 					phase: resolution.phase,
 					window: record.window,
+					press: Some(record.press),
 				}) == Capture::Captured;
 				captured |= taken;
 				if DRAGS && let (Some(slot), Mode::Drag(drags)) = (resolution.drag, &mut action.mode) {
@@ -612,6 +617,7 @@ impl<A: Allocator + Clone> InputSink<A> {
 					value: held.value,
 					phase,
 					window: None,
+					press: None,
 				});
 			}
 		}

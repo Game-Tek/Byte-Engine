@@ -149,6 +149,25 @@ A change must keep these rules:
 The tests in `editor/ascii.rs` guard the grid bounds, the idle state, the
 reduced-motion rule, and all three BESL shaders in the VM.
 
+## Palette
+
+A `Scope` decides which entries the palette gathers. Within them, the search and recent use rank the entries, and each
+entry's `Reach` (`editor/views/palette.rs`) comes before both: how specific the thing is that choosing the entry acts
+on. A command on the selected entity leads, since that's what the user is working on. To rank commands on something
+else, add a level to `Reach`, from the most specific to the least, and return it from `Kind::reach`.
+
+A change must keep these rules:
+
+| Rule | Why |
+| --- | --- |
+| Raise a specific command only when each typed word starts one of its words. | Fuzzy search also matches scattered letters, so typing `fen` would put **Focus selection** above `fence.glb`. |
+| List a specific command only while what it acts on exists. | It would lead the results and do nothing. |
+| Bind every shortcut as an action, a letter included, and don't match typed text for one. | The text a press types belongs to that press, so the editor drops it when the press ran a shortcut. Otherwise K would open the palette and type in its field. |
+| Name a shortcut's palette command in its row of `BINDINGS` (`editor/interaction/bindings.rs`) with `listed_as`, and read the keys with `of_command` each time a row draws. | That table is the only place that says which keys do what, so a row can't disagree with the shortcut, even if the keys change while the editor runs. |
+
+`what_acts_on_the_selection_leads_unless_the_search_names_something_else` in `editor/views/palette.rs` guards the
+ranking.
+
 ## Assets
 
 The designer works with assets and never bakes one on purpose. The palette

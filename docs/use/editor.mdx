@@ -72,8 +72,8 @@ while the editor is closed.
 
 ## Edit the scene
 
-The shortcuts below name the Cmd key, as on macOS. On Linux and Windows, press Ctrl instead: Ctrl+K where a step
-says Cmd+K.
+The shortcuts below name the Cmd key, as on macOS. On Linux and Windows, press Ctrl instead: Ctrl+F where a step
+says Cmd+F.
 
 1. Press F5 to open the editor. It pauses world simulation time (physics, sequences, animations, time-driven shaders,
    particles, and audio), frees the cursor, and takes all of your application's input until you close it with F5 or
@@ -85,9 +85,9 @@ says Cmd+K.
 
    The first time you open the editor in a run, it starts on the main screen: your running game drawn as text, with
    the engine's logo and a few actions in the middle. Press Enter or pick **Edit scene** to turn the text
-   back into the picture and start editing. Press Cmd+K or pick **Do anything** to search everything the editor can
+   back into the picture and start editing. Press K or P, or pick **Do anything**, to search everything the editor can
    do, or pick **New level** to create a level file. Later, F5 opens the editor on the scene; to see the main screen
-   again, press Cmd+K and pick **Main screen**. If you ask your system to reduce motion, the text fades in and out and
+   again, press K and pick **Main screen**. If you ask your system to reduce motion, the text fades in and out and
    its characters stay still.
 
    If you stop partway through something for a second, a bar at the bottom of the window lists the keys that finish
@@ -104,18 +104,23 @@ says Cmd+K.
 
    To jump to a spot of a large level, press Cmd+G and pick one of its waypoints; the camera goes to the view the
    waypoint marks. A level marks views with the `waypoint` kind; see [waypoints](/docs/reference/assets/levels#waypoints). To
-   mark the view you're looking at, press Cmd+K and pick **Save view as waypoint**, which places a waypoint named
+   mark the view you're looking at, press K and pick **Save view as waypoint**, which places a waypoint named
    after how many the scene has. **Save view as camera** places a camera there instead, with your game camera's
    settings, which a [sequence](/docs/use/sequences) or your code can show. Save the level, as step 6 shows, to keep
    either. To mark a view for yourself without adding it to the level your team shares, pick **Save view as personal
    waypoint** instead.
 
-   To find an entity, press Cmd+F and type part of its name; an entity without a name goes by its type. Press Enter
-   or click one, and the editor selects it and glides the camera, without turning it, until the entity sits in the
-   middle of the space beside the drawers. When that space is narrow, the camera stands farther back.
+   To find an entity, press Cmd+F and type part of its name; an entity without a name goes by its type. Each has the
+   same icon as in the scene list. Press Enter or click one, and the editor selects it and glides the camera, without
+   turning it, until the entity sits in the middle of the space beside the drawers. When that space is narrow, the
+   camera stands farther back.
    With reduced motion, the camera jumps there.
    An entity that draws a stored mesh is framed whole, by the box around its mesh; any other entity is framed by its
    origin, at least 4 meters away for an entity of scale 1 and farther for larger ones.
+
+   To frame the entity that's already selected the same way, press F, or press K and pick **Focus selection**.
+   Under it, **Focus an entity** opens the same search as Cmd+F, and is the only one of the two while nothing is
+   selected.
 
    The keys move the camera while no field takes text. Click the scene search, or press /, to type in it, and press
    Enter or Escape, or click elsewhere, to give the keys back to the camera.
@@ -124,7 +129,7 @@ says Cmd+K.
    lights, decals, particle emitters, vector fields, and waypoints—appear automatically as crisp wireframe **scene
    helpers** while the editor is open, so you can hover and click them in the viewport just like meshes. Helpers show
    compact icons by default and expand to their full frustum, shadow range, cone, or volume when hovered or selected;
-   press Cmd+K and type **Helpers** to toggle categories or show all extents at once. Press the Up and Down arrow keys to
+   press K and type **Helpers** to toggle categories or show all extents at once. Press the Up and Down arrow keys to
    select the previous or next entity in the scene; hold one to keep moving. The selected entity moves to the top of
    the list. The panel beside the list, empty until then, joins the entity's row and shows the entity's name, its
    transform while it has one, and its camera or light settings. A light shows its color and intensity in the form it
@@ -158,7 +163,7 @@ says Cmd+K.
    it and type the value, which replaces the old one. Press Enter or click somewhere else to keep what you typed, or
    Escape to drop it.
 
-   Click **Snap** under the tools (or pick **Gizmo snap** in Cmd+K) to keep snapping on for every drag. The bar under
+   Click **Snap** under the tools (or press K and pick **Gizmo snap**) to keep snapping on for every drag. The bar under
    it is green while drags snap and red while they don't. Click the step
    button beside it to cycle increments (`0.1 m` to `2 m` for Move, `5°` to `90°` for Rotate, `0.1×` to `1×` for Scale),
    and click **Rel** / **Grid** to switch Move snapping between relative drag increments and absolute world-grid
@@ -190,10 +195,12 @@ says Cmd+K.
    that holds only an animation looks like a mesh until you first place it; a toast then says it holds none.
 
    Before you type, the palette lists what you used most recently in it first, even if you closed your application
-   since.
+   since. When you search everything, commands on the selected entity, such as **Focus selection**, come before those,
+   and before the other results when you type the start of their words. A command that has a shortcut shows its keys at
+   the end of its row.
 
-   Press Cmd+K instead to search everything, material graphs and settings included. Press the shortcut again to close
-   the palette, or another one to switch to it.
+   Press K or P instead to search everything, material graphs and settings included. To close the palette, press
+   Escape, or press the Cmd shortcut that opened it again. Another Cmd shortcut switches to its palette.
 
    Prefabs spawn through the spawner you give the inspector, so their components can use your own kinds. Give it
    the spawner you register your kinds with, after you register them:
@@ -206,7 +213,7 @@ says Cmd+K.
 
    See [Spawn reusable objects with prefabs](/docs/use/prefabs) to write one.
 
-   To pick from a gym, a level that shows off your assets, press Cmd+A or Cmd+K, pick **Browse gym**, and then the
+   To pick from a gym, a level that shows off your assets, press Cmd+A or K, pick **Browse gym**, and then the
    level. Any `.level` file can serve as a gym. The level opens in a large panel over your scene, on a stage of its
    own, so your game doesn't see it. Fly around it as you fly the editor's camera: W, A, S, and D, Space and Shift,
    the right mouse button to turn, and the scroll wheel for speed. Click a mesh to pick it; a click on any part of a
@@ -279,14 +286,14 @@ says Cmd+K.
    creating it when it doesn't exist. Your application then bakes the texture again. The editor writes the sidecar
    as plain JSON, so comments in it don't survive a change.
 
-9. To start a new level, press Cmd+K, pick **New level**, and pick the folder it goes in; `/` is the asset folder
+9. To start a new level, press K, pick **New level**, and pick the folder it goes in; `/` is the asset folder
    itself. To put it in a folder that doesn't exist yet, type the folder's path, such as `levels/arena`, and pick
    the **New folder** row; the editor creates the folder with the level. Then type the level's name, such as `cave`,
    and press Enter. The row under the field shows the file you get: `levels/cave.level`. When that name is taken, the
    row says so and adds a number, such as `cave 2`, so a new level never replaces another. Without a name, the level is
    `untitled.level`. The editor writes an empty level, and doesn't load it into the running game.
 
-10. To start a new material, press Cmd+K, pick **New material**, and pick its folder and type its name as for a level.
+10. To start a new material, press K, pick **New material**, and pick its folder and type its name as for a level.
     For the name `wood`, the editor writes a [root material](/docs/reference/assets/bema#material-files) with no
     parameters, `wood.bema`, and its graph, `wood.bemx`, which holds only a surface node, and opens the graph so you
     can build the surface.
@@ -307,7 +314,7 @@ says Cmd+K.
     parameter shows. The editor writes the change to the variant's file, and your application bakes the material
     again. It writes plain JSON, so comments in the file don't survive a change.
 
-11. To change a material, find its graph with Cmd+E or Cmd+K and open it. The graph opens in a window of its own. In
+11. To change a material, find its graph with Cmd+E or K and open it. The graph opens in a window of its own. In
     that window, drag between sockets to connect nodes, press Cmd+A to add one, and press Cmd+S to save the graph; your
     application reloads the material. A wire's color is the type of value it carries: green for a float, yellow,
     orange, and purple for vectors of two, three, and four components, and blue while the graph can't tell yet. Drag a

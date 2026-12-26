@@ -207,6 +207,37 @@ impl<A: Allocator + Clone> InputCollector<A> {
 		value: Value,
 		window: Option<crate::core::handle::Handle>,
 	) {
+		self.push(seat, device, reference, value, window, None);
+	}
+
+	/// Queues a `character` typed on `device`'s `reference` trigger by `key`, the control whose press typed it, or `None`
+	/// when no registered control did.
+	///
+	/// Record the key's press first: the character then belongs to it, so a sink that captures the press captures its
+	/// text. See [Input layers](/docs/reference/input/actions#input-layers).
+	pub fn record_text(
+		&mut self,
+		seat: SeatHandle,
+		device: DeviceHandle,
+		reference: TriggerReference,
+		character: char,
+		key: Option<TriggerReference>,
+		window: Option<crate::core::handle::Handle>,
+	) {
+		let key = key.and_then(|key| self.registry.resolve(&key)).map(|(index, _)| index);
+		self.push(seat, device, reference, character.into(), window, key);
+	}
+
+	/// Checks one record and queues it, as part of the press of `typed_by` for typed text.
+	fn push(
+		&mut self,
+		seat: SeatHandle,
+		device: DeviceHandle,
+		reference: TriggerReference,
+		value: Value,
+		window: Option<crate::core::handle::Handle>,
+		typed_by: Option<u32>,
+	) {
 		let Some((trigger_index, trigger)) = self.registry.resolve(&reference) else {
 			warn!("Input trigger is unknown. The most likely cause is an unregistered trigger name or handle.");
 			return;
@@ -228,7 +259,8 @@ impl<A: Allocator + Clone> InputCollector<A> {
 			warn!("Input device is unknown. The most likely cause is a device handle from another collector.");
 			return;
 		}
-		self.queue.push(seat, device, trigger_index, value, window, trigger.transient);
+		self.queue
+			.push(seat, device, trigger_index, value, window, trigger.transient, typed_by);
 	}
 
 	/// Iterates over the queued source events in arrival order without allocating.

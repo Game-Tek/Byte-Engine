@@ -81,11 +81,13 @@ pub const OPEN_GYM: &str = "open-gym";
 pub const GO_TO_WAYPOINT: &str = "go-to-waypoint";
 /// The palette entries that save a waypoint or a camera where the camera stands.
 pub const SAVE_WAYPOINT: &str = "save-waypoint";
-/// The palette entry that finds an entity of the scene and turns the camera onto it.
+/// The palette entry that lists the scene's entities to find one, whose rows show the marks of the scene list.
 pub const FIND_ENTITY: &str = "find-entity";
+/// The palette entry that moves the camera to the selected entity.
+pub const FOCUS_ENTITY: &str = "focus-entity";
 
 /// Every purpose the editor draws an icon for.
-pub const PURPOSES: [&str; 35] = [
+pub const PURPOSES: [&str; 36] = [
 	DELETE_ENTITY,
 	CLOSE_TOAST,
 	REMOVE_NODE,
@@ -121,6 +123,7 @@ pub const PURPOSES: [&str; 35] = [
 	GO_TO_WAYPOINT,
 	SAVE_WAYPOINT,
 	FIND_ENTITY,
+	FOCUS_ENTITY,
 ];
 
 /// Warns about any icon override whose name is not one of [`PURPOSES`].

@@ -691,7 +691,8 @@ fn append_pointer_position(window: &NSWindow, event: &NSEvent, time: u64, push: 
 /// Appends the physical key and any text produced by one AppKit keyboard event.
 fn append_key_event(event: &NSEvent, push: &mut impl FnMut(Events)) {
 	let pressed = event.r#type() == NSEventType::KeyDown;
-	if let Some(key) = keycode_to_key(event.keyCode()) {
+	let key = keycode_to_key(event.keyCode());
+	if let Some(key) = key {
 		push(Events::Key {
 			seat: Seat::stub(),
 			pressed,
@@ -710,6 +711,7 @@ fn append_key_event(event: &NSEvent, push: &mut impl FnMut(Events)) {
 		push(Events::Character {
 			seat: Seat::stub(),
 			character,
+			key,
 		});
 	}
 }

@@ -87,7 +87,7 @@ pub(in super::super) fn resolve<'records, const DRAGS: bool, A: Allocator>(
 	}
 	let mapping = mappings.iter().find(|mapping| {
 		let driven = match mapping.gate {
-			Gate::None => mapping.source == record.trigger,
+			Gate::None => mapping.source == record.trigger && mapping.follows(record.value),
 			Gate::Press(button) => button == record.trigger && record.value == Value::Bool(true),
 			Gate::Release(button) => button == record.trigger && record.value == Value::Bool(false),
 			Gate::Toggle(button) => button == record.trigger && record.value == Value::Bool(true),

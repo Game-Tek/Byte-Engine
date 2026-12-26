@@ -9,7 +9,7 @@ use crate::editor::EditorState;
 use crate::editor::interaction::gizmo::Tool;
 use crate::editor::shell::{Shell, ShellAction};
 use crate::editor::views::layers::{Layer, Layers};
-use crate::editor::views::palette::Scope;
+use crate::editor::views::palette::{Kind, Scope};
 use crate::input::ActionBindingDescription;
 use crate::ui::layout::engine::Engine;
 
@@ -43,7 +43,7 @@ pub(crate) enum Key {
 
 impl Key {
 	/// Every key the editor makes an action for, the ones with a [`Self::binding`].
-	pub(crate) const LISTENED: [Key; 16] = [
+	pub(crate) const LISTENED: [Key; 17] = [
 		Key::Cmd,
 		Key::Shift,
 		Key::Alt,
@@ -60,23 +60,24 @@ impl Key {
 		Key::Down,
 		Key::Enter,
 		Key::Escape,
+		Key::Slash,
 	];
 
-	/// What the key's action binds, or `None` for a press another path answers: the release, or a typed character, which
-	/// [`Self::typed`] names. The keys only shortcuts use bind as combinations with [`Self::Cmd`], which keeps them from
-	/// also flying the camera.
+	/// What the key's action binds, or `None` for the release, which the drag answers. The keys only shortcuts use bind
+	/// as combinations with [`Self::Cmd`], which keeps them from also flying the camera.
 	pub(crate) fn binding(self) -> Option<ActionBindingDescription> {
 		let shortcut = |input: &'static str| ActionBindingDescription::new(input).with("Keyboard.Shortcut");
 		Some(match self {
 			Key::Cmd => ActionBindingDescription::new("Keyboard.Shortcut"),
 			Key::Shift => ActionBindingDescription::new("Keyboard.Shift"),
 			Key::Alt => ActionBindingDescription::new("Keyboard.Alt"),
-			Key::K => shortcut("Keyboard.K"),
 			Key::A => shortcut("Keyboard.A"),
 			Key::E => shortcut("Keyboard.E"),
-			Key::F => shortcut("Keyboard.F"),
+			// These work alone too, and none is a fly key.
+			Key::K => ActionBindingDescription::new("Keyboard.K"),
+			Key::P => ActionBindingDescription::new("Keyboard.P"),
+			Key::F => ActionBindingDescription::new("Keyboard.F"),
 			Key::G => shortcut("Keyboard.G"),
-			Key::P => shortcut("Keyboard.P"),
 			Key::Period => shortcut("Keyboard.Period"),
 			Key::S => shortcut("Keyboard.S"),
 			Key::Z => shortcut("Keyboard.Z"),
@@ -84,7 +85,8 @@ impl Key {
 			Key::Down => ActionBindingDescription::new("Keyboard.Down"),
 			Key::Enter => ActionBindingDescription::new("Keyboard.Enter"),
 			Key::Escape => ActionBindingDescription::new("Keyboard.Escape"),
-			Key::Slash | Key::Release => return None,
+			Key::Slash => ActionBindingDescription::new("Keyboard.Character").mapped('/'.into()),
+			Key::Release => return None,
 		})
 	}
 
@@ -109,14 +111,6 @@ impl Key {
 			Key::Escape => "Esc",
 			Key::Slash => "/",
 			Key::Release => "Release",
-		}
-	}
-
-	/// The key a typed `character` presses, for the keys the layout decides, or `None` for text that only types.
-	pub(crate) fn typed(character: char) -> Option<Self> {
-		match character {
-			'/' => Some(Key::Slash),
-			_ => None,
 		}
 	}
 
@@ -173,6 +167,8 @@ pub(crate) struct Situation<'a> {
 	pub(crate) dragging: bool,
 	/// The gizmo's tool.
 	pub(crate) tool: Tool,
+	/// Whether an entity of the scene is selected.
+	pub(crate) selected: bool,
 }
 
 impl Situation<'_> {
@@ -202,9 +198,19 @@ pub(crate) struct Binding {
 	run: Option<Run>,
 	/// Whether holding the key runs it again on each key repeat, as stepping through a list does.
 	repeats: bool,
+	/// The palette command that does the same, whose row shows the keys.
+	command: Option<Kind>,
 }
 
 impl Binding {
+	/// The binding with the palette `command` that does the same.
+	const fn listed_as(self, command: Kind) -> Self {
+		Self {
+			command: Some(command),
+			..self
+		}
+	}
+
 	/// Whether a press runs the binding, rather than a drag reading its keys while they are held.
 	fn runs_on_press(&self) -> bool {
 		self.run.is_some()
@@ -233,6 +239,7 @@ const fn shows(keys: &'static [Key], label: &'static str, when: fn(&Situation) -
 		when,
 		run: None,
 		repeats: false,
+		command: None,
 	}
 }
 
@@ -243,6 +250,7 @@ const fn runs(keys: &'static [Key], label: &'static str, when: fn(&Situation) ->
 		when,
 		run: Some(run),
 		repeats: false,
+		command: None,
 	}
 }
 
@@ -260,6 +268,14 @@ pub(crate) const SNAP: Binding = shows(&[Key::Cmd], "Snap", dragging);
 pub(crate) const SNAP_FINELY: Binding = shows(&[Key::Cmd, Key::Shift], "Snap finely", dragging);
 /// Moves the camera along with the entity a Move drag carries while held.
 pub(crate) const CARRY: Binding = shows(&[Key::Alt], "Bring the camera", |s| dragging(s) && s.tool == Tool::Move);
+/// Opens the palette on everything. P does too, for those used to either from other editors.
+pub(crate) const SEARCH: Binding = runs(
+	&[Key::K],
+	"Search everything",
+	// An open palette takes the letter as text.
+	|s| palette_opens(s) && !chooses(s),
+	|editor, engine| editor.toggle_palette(engine, Scope::All),
+);
 
 /// Every binding, in the order a press tries them and the hint bar lists them.
 pub(crate) const BINDINGS: &[&Binding] = &[
@@ -277,13 +293,13 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 	// The main screen, which gives way to the scene under it.
 	&runs(&[Key::Enter], "Edit scene", at_home, |editor, engine| editor.pop(engine)),
 	&runs(&[Key::Escape], "Edit scene", at_home, |editor, engine| editor.pop(engine)),
-	// The shortcuts Cmd starts; the palette refuses to open over a field taking text or a carried load.
-	&runs(
-		&[Key::Cmd, Key::K],
-		"Search everything",
-		palette_opens,
-		|editor, engine| editor.toggle_palette(engine, Scope::All),
-	),
+	// The palette's keys, and the shortcuts Cmd starts; the palette refuses to open over a field taking text or a carried
+	// load.
+	&SEARCH,
+	&Binding {
+		keys: &[Key::P],
+		..SEARCH
+	},
 	&runs(
 		&[Key::Cmd, Key::A],
 		"Add a node",
@@ -298,7 +314,8 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 	}),
 	&runs(&[Key::Cmd, Key::F], "Find", palette_opens, |editor, engine| {
 		editor.toggle_palette(engine, Scope::Entities)
-	}),
+	})
+	.listed_as(Kind::FindEntity),
 	// A gym's waypoints are found over the gym, so Go to opens over one too.
 	&runs(
 		&[Key::Cmd, Key::G],
@@ -326,13 +343,12 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 	}),
 	&runs(&[Key::Cmd, Key::P], "Play / Pause", undoes, |editor, engine| {
 		editor.toggle_pause(engine)
-	}),
-	&runs(
-		&[Key::Cmd, Key::Shift, Key::P],
-		"Step frame",
-		undoes,
-		|editor, engine| editor.step_frame(engine),
-	),
+	})
+	.listed_as(Kind::TogglePause),
+	&runs(&[Key::Cmd, Key::Shift, Key::P], "Step frame", undoes, |editor, engine| {
+		editor.step_frame(engine)
+	})
+	.listed_as(Kind::StepFrame),
 	// The scene list, whose selection steps through its rows as the palette's highlight does.
 	&repeating(
 		&[Key::Up],
@@ -346,6 +362,14 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 		|s| s.on_scene(),
 		|editor, engine| editor.step_selection(engine, 1),
 	),
+	// Frames the selected entity with the camera, as F does in Unity, Unreal, and Maya.
+	&runs(
+		&[Key::F],
+		"Focus selection",
+		|s| s.on_scene() && !s.dragging && s.selected,
+		|editor, engine| editor.focus(engine),
+	)
+	.listed_as(Kind::Focus),
 	&runs(
 		&[Key::Slash],
 		"Search the scene",
@@ -409,6 +433,12 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 	}),
 ];
 
+/// The binding that does what the palette's `command` does, if any. Ask for it each time its keys are drawn instead of
+/// keeping it, so what's on screen follows a change of the keys.
+pub(crate) fn of_command(command: Kind) -> Option<&'static Binding> {
+	BINDINGS.iter().copied().find(|binding| binding.command == Some(command))
+}
+
 /// Whether a gizmo drag is under way in the scene, the only time its held keys mean anything.
 fn dragging(s: &Situation) -> bool {
 	s.on_scene() && s.dragging
@@ -448,6 +478,8 @@ fn resource_view(s: &Situation) -> bool {
 /// whose modifiers are exactly the ones held, so Cmd+Shift+Z never also undoes. A key `repeat` runs it only when the
 /// binding repeats.
 pub(crate) fn pressed(situation: &Situation, held: Held, key: Key, repeat: bool) -> Option<Run> {
+	// The modifiers held with a typed character are part of typing it, such as Shift and 7 for a slash.
+	let held = if key == Key::Slash { Held::default() } else { held };
 	BINDINGS.iter().find_map(|binding| {
 		let fits = binding.keys.last() == Some(&key) && binding.modifiers() == held.modifiers() && (binding.when)(situation);
 		binding.run.filter(|_| fits && (!repeat || binding.repeats))
@@ -493,6 +525,7 @@ mod tests {
 			scene: true,
 			dragging: false,
 			tool: Tool::Move,
+			selected: false,
 		}
 	}
 
@@ -528,10 +561,13 @@ mod tests {
 
 	#[test]
 	fn a_typed_slash_searches_the_scene_only_while_nothing_takes_text() {
-		assert_eq!(Key::typed('/'), Some(Key::Slash));
-		assert_eq!(Key::typed('a'), None, "other text only types");
 		let scene = layers(Layer::Scene);
-		assert!(pressed(&situation(&scene), Held::default(), Key::Slash, false).is_some());
+		for held in [Held::default(), Held::of(&[Key::Shift])] {
+			assert!(
+				pressed(&situation(&scene), held, Key::Slash, false).is_some(),
+				"some layouts type it with Shift"
+			);
+		}
 		for layer in [Layer::Typing, Layer::Palette(Default::default())] {
 			let over = layers(layer);
 			assert!(
@@ -539,6 +575,50 @@ mod tests {
 				"a field taking text types the slash"
 			);
 		}
+	}
+
+	#[test]
+	fn f_focuses_the_selection_and_finds_with_the_shortcut_key() {
+		let scene = layers(Layer::Scene);
+		let runs =
+			|situation: &Situation, held: &[Key]| pressed(situation, Held::of(held), Key::F, false).map(|run| run as usize);
+		let nothing = situation(&scene);
+		let selected = Situation {
+			selected: true,
+			..nothing
+		};
+		assert_eq!(runs(&nothing, &[]), None, "there's nothing to focus");
+		assert!(runs(&selected, &[]).is_some());
+		assert_ne!(runs(&selected, &[]), runs(&selected, &[Key::Cmd]));
+		let typing = layers(Layer::Typing);
+		let typing = Situation {
+			layers: &typing,
+			..selected
+		};
+		assert_eq!(runs(&typing, &[]), None, "a field taking text types the letter");
+	}
+
+	#[test]
+	fn p_or_k_opens_the_palette_only_while_nothing_takes_text() {
+		for key in [Key::P, Key::K] {
+			let runs = |layer| {
+				let layers = layers(layer);
+				pressed(&situation(&layers), Held::default(), key, false).is_some()
+			};
+			assert!(runs(Layer::Scene) && runs(Layer::Home), "{key:?}");
+			assert!(!runs(Layer::Typing) && !runs(Layer::Palette(Default::default())), "{key:?}");
+		}
+	}
+
+	#[test]
+	fn a_palette_command_shows_the_keys_that_run_it() {
+		let keys = |command| of_command(command).map(|binding| binding.key_labels().collect::<Vec<_>>().join(" "));
+		let cmd = Key::Cmd.label();
+		assert_eq!(keys(Kind::Focus).as_deref(), Some("F"));
+		assert_eq!(keys(Kind::FindEntity), Some(format!("{cmd} F")));
+		assert_eq!(keys(Kind::TogglePause), Some(format!("{cmd} P")));
+		assert_eq!(keys(Kind::StepFrame), Some(format!("{cmd} Shift P")));
+		assert_eq!(keys(Kind::NewLevel), None, "it has no shortcut");
 	}
 
 	#[test]
@@ -568,10 +648,7 @@ mod tests {
 		assert!(!labels(&s, &[Key::Cmd]).contains(&"Snap"), "Cmd snaps only during a drag");
 
 		let shortcuts = labels(&s, &[Key::Cmd]);
-		assert!(
-			shortcuts.contains(&"Search everything") && shortcuts.contains(&"Redo"),
-			"{shortcuts:?}"
-		);
+		assert!(shortcuts.contains(&"Place") && shortcuts.contains(&"Redo"), "{shortcuts:?}");
 		assert_eq!(labels(&s, &[Key::Cmd, Key::Shift]), ["Redo", "Step frame"]);
 
 		let dragging = Situation { dragging: true, ..s };
@@ -583,7 +660,7 @@ mod tests {
 	fn a_field_taking_text_keeps_the_shortcuts() {
 		let layers = layers(Layer::Typing);
 		let s = situation(&layers);
-		assert!(pressed(&s, Held::of(&[Key::Cmd]), Key::K, false).is_none());
+		assert!(pressed(&s, Held::of(&[Key::Cmd]), Key::F, false).is_none());
 		assert!(labels(&s, &[Key::Cmd]).is_empty());
 	}
 

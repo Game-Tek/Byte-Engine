@@ -616,7 +616,7 @@ macro_rules! impl_from_value_mapping {
 	};
 }
 
-impl_from_value_mapping!(bool, Axis2, Axis3, Circle, Sphere, Quaternion, f32, Value);
+impl_from_value_mapping!(bool, char, Axis2, Axis3, Circle, Sphere, Quaternion, f32, Value);
 
 /// Identifies the stage of an input interaction.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]

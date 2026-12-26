@@ -1,6 +1,6 @@
 //! The command palette: a floating search over what the editor can do, as VS Code's is.
 //!
-//! Each shortcut opens it on a [`Scope`]: Cmd+K on everything, Cmd+A on what can be placed in the scene, Cmd+E on the
+//! Each shortcut opens it on a [`Scope`]: K or P on everything, Cmd+A on what can be placed in the scene, Cmd+E on the
 //! resources to explore, Cmd+. on the game's runtime settings, and any of them on the node kinds while a material graph
 //! is open. The Browse gym command opens it on the levels, and picking one opens it as a gym to pick an asset from;
 //! see [`crate::editor::gym`]. Cmd+G opens it on the waypoints to go to, the gym's while one is open. A variant's texture parameter opens it on the textures, and picking one gives the
@@ -49,7 +49,7 @@ pub(crate) const MAX_ROWS: usize = 8;
 /// The `Scope` enum is which of the palette's versions is open, picked by the shortcut that opened it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Scope {
-	/// Everything the palette finds, opened with Cmd+K.
+	/// Everything the palette finds, opened with K or P.
 	#[default]
 	All,
 	/// What can be placed in the scene, opened with Cmd+A.
@@ -227,7 +227,7 @@ pub(crate) struct Entry {
 	pub(crate) baked: bool,
 }
 
-/// Scene helper visibility toggles exposed in the `Cmd+K` command palette.
+/// Scene helper visibility toggles exposed in the command palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelperToggle {
 	All,
@@ -281,6 +281,17 @@ impl HelperToggle {
 	}
 }
 
+/// The `Reach` enum ranks the palette's entries by how specific what they act on is, so what the user is working on comes
+/// first. Its levels go from the most specific to the least. To rank commands on something else, such as the window they
+/// open over, add its level here and return it from [`Kind::reach`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+	/// The selected entity. These entries are listed only while there is one.
+	Selection,
+	/// Anything else, which the search and recent use alone rank.
+	Everything,
+}
+
 /// The `Kind` enum is what choosing an entry does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Kind {
@@ -332,8 +343,13 @@ pub(crate) enum Kind {
 	SaveWaypoint { personal: bool },
 	/// Places a camera where the camera stands, looking where it looks.
 	SaveCamera,
-	/// Selects this entity of the scene and turns the camera's view onto it.
-	Entity(Handle),
+	/// Selects this entity of the scene and turns the camera's view onto it. Its row shows this icon, the one that marks
+	/// the entity in the scene list.
+	Entity(Handle, &'static str),
+	/// Moves the camera until the selected entity fills its view. Listed only while one is selected.
+	Focus,
+	/// Lists the scene's entities to pick the one to focus. It acts on no entity yet, so [`Self::Focus`] ranks above it.
+	FindEntity,
 	/// Toggles scene helper visibility in the editor viewport.
 	Helper(HelperToggle),
 	/// Pauses or resumes world simulation time.
@@ -372,10 +388,29 @@ impl Kind {
 			Self::Gym => OPEN_GYM,
 			Self::Waypoint(_) => GO_TO_WAYPOINT,
 			Self::SaveWaypoint { .. } | Self::SaveCamera => SAVE_WAYPOINT,
-			Self::Entity(_) => FIND_ENTITY,
+			Self::Entity(_, icon) => icon,
+			Self::FindEntity => FIND_ENTITY,
+			Self::Focus => FOCUS_ENTITY,
 			Self::Helper(_) | Self::TogglePause | Self::StepFrame | Self::ToggleSnap | Self::ToggleSnapGrid => {
 				OPEN_SETTING
 			}
+		}
+	}
+
+	/// What choosing the entry does, by the name the palette's history keeps: its icon's purpose, except that all entities
+	/// share one, so an entity that becomes a light is still the one that was used.
+	fn action(self) -> &'static str {
+		match self {
+			Self::Entity(..) => icons::FIND_ENTITY,
+			_ => self.icon(),
+		}
+	}
+
+	/// What choosing the entry acts on, which ranks it; see [`Reach`].
+	fn reach(self) -> Reach {
+		match self {
+			Self::Focus => Reach::Selection,
+			_ => Reach::Everything,
 		}
 	}
 
@@ -393,7 +428,8 @@ impl Kind {
 					| Self::Waypoint(_)
 					| Self::SaveWaypoint { .. }
 					| Self::SaveCamera
-					| Self::Entity(_)
+					| Self::Entity(..)
+					| Self::Focus
 					| Self::TogglePause
 					| Self::StepFrame
 					| Self::ToggleSnap
@@ -412,11 +448,33 @@ impl Entry {
 		}
 	}
 
+	/// The entries that focus an entity of the scene: the selected one, when one is `selected`, and one to find first.
+	pub(crate) fn focus(selected: bool) -> impl Iterator<Item = Self> {
+		let selection = selected.then(|| Self::new("Focus selection", Kind::Focus));
+		selection.into_iter().chain([Self::new("Focus an entity", Kind::FindEntity)])
+	}
+
 	/// The entry of an `asset` the inspector listed, which does what `kind` says.
 	pub(crate) fn asset(asset: &resource_management::asset::Asset, kind: Kind) -> Self {
 		Self {
 			baked: asset.baked,
 			..Self::new(asset.id.as_str(), kind)
+		}
+	}
+
+	/// The level the entry ranks at in the results of `search`. A specific entry keeps its level only while each word of
+	/// the search starts one of its label's, as every search does while it's empty. Otherwise letters scattered over the
+	/// label, such as `fen` in `Focus selection`, would put it above what the search names, such as `fence.glb`.
+	fn rank(&self, search: &str) -> Reach {
+		let reach = self.kind.reach();
+		let starts = |typed: &str| {
+			let mut words = self.label.split(|character: char| !character.is_alphanumeric());
+			words.any(|word| word.get(..typed.len()).is_some_and(|start| start.eq_ignore_ascii_case(typed)))
+		};
+		if reach == Reach::Everything || search.split_whitespace().all(starts) {
+			reach
+		} else {
+			Reach::Everything
 		}
 	}
 
@@ -515,7 +573,9 @@ impl Entry {
 			| Kind::Waypoint(_)
 			| Kind::SaveWaypoint { .. }
 			| Kind::SaveCamera
-			| Kind::Entity(_)
+			| Kind::Entity(..)
+			| Kind::Focus
+			| Kind::FindEntity
 			| Kind::Helper(_)
 			| Kind::TogglePause
 			| Kind::StepFrame
@@ -530,7 +590,7 @@ impl Entry {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Recent {
 	label: String,
-	/// What choosing the entry does, as the purpose of its icon; see [`Kind::icon`].
+	/// What choosing the entry does, see [`Kind::action`].
 	action: String,
 	/// The entity the entry stands for, which tells it from others of its name until the application closes.
 	#[serde(skip)]
@@ -541,9 +601,9 @@ impl Recent {
 	pub(crate) fn new(entry: &Entry) -> Self {
 		Self {
 			label: entry.label.clone(),
-			action: entry.kind.icon().to_owned(),
+			action: entry.kind.action().to_owned(),
 			entity: match entry.kind {
-				Kind::Entity(entity) => Some(entity),
+				Kind::Entity(entity, _) => Some(entity),
 				_ => None,
 			},
 		}
@@ -552,9 +612,9 @@ impl Recent {
 	/// Whether `entry` is the one that was used.
 	pub(crate) fn names(&self, entry: &Entry) -> bool {
 		self.label == entry.label
-			&& self.action == entry.kind.icon()
+			&& self.action == entry.kind.action()
 			&& match (self.entity, entry.kind) {
-				(Some(used), Kind::Entity(entity)) => used == entity,
+				(Some(used), Kind::Entity(entity, _)) => used == entity,
 				_ => true,
 			}
 	}
@@ -631,7 +691,8 @@ impl State {
 	}
 
 	/// Finds the results for the search, as the console finds entities by name, and highlights the best one. An
-	/// empty search lists the recently used entries first, then the rest in order.
+	/// empty search lists the recently used entries first, then the rest in order. Entries that act on something more
+	/// specific come before either; see [`Reach`].
 	pub(crate) fn find(&mut self) {
 		self.highlight = 0;
 		self.revision += 1;
@@ -640,13 +701,15 @@ impl State {
 			self.results = vec![what.entry(folder, &self.search, &self.entries)];
 			return;
 		}
-		let found: Vec<usize> = if self.search.trim().is_empty() {
+		let mut found: Vec<usize> = if self.search.trim().is_empty() {
 			let rest = (0..self.entries.len()).filter(|index| !self.recent.contains(index));
 			self.recent.iter().copied().chain(rest).collect()
 		} else {
 			let labels: Vec<&str> = self.entries.iter().map(|entry| entry.label.as_str()).collect();
 			fuzzy_find(&labels, &self.search)
 		};
+		// The sort is stable, so entries of one level keep the order that the search and recent use gave them.
+		found.sort_by_key(|&index| self.entries[index].rank(&self.search));
 		self.results = found
 			.into_iter()
 			.take(MAX_ROWS)
@@ -954,6 +1017,30 @@ mod tests {
 		state.search = "a".to_string();
 		state.find();
 		assert_eq!(labels(&state), ["a.glb"], "a search finds by name alone");
+	}
+
+	#[test]
+	fn what_acts_on_the_selection_leads_unless_the_search_names_something_else() {
+		let entries: Vec<Entry> = [Entry::new("fence.glb", Kind::Mesh), Entry::new("focus.png", Kind::Texture)]
+			.into_iter()
+			.chain(Entry::focus(true))
+			.collect();
+		let recent: Vec<Recent> = entries
+			.iter()
+			.filter(|entry| entry.kind != Kind::Focus)
+			.map(Recent::new)
+			.collect();
+		let mut state = State::new(Scope::All, entries, &recent);
+		let mut first = |search: &str| {
+			state.search = search.to_owned();
+			state.find();
+			state.results[0].label.clone()
+		};
+		for search in ["", "focus", "foc", "sel", "focus sel"] {
+			assert_eq!(first(search), "Focus selection", "'{search}'");
+		}
+		assert_eq!(first("fen"), "fence.glb", "its letters are only scattered over the command");
+		assert_eq!(first("focus en"), "Focus an entity");
 	}
 
 	#[test]

@@ -265,6 +265,7 @@ impl wayland_client::Dispatch<wl_keyboard::WlKeyboard, ()> for AppData {
 						Events::Character {
 							seat: Seat::stub(),
 							character,
+							key,
 						},
 					);
 				}
@@ -584,6 +585,7 @@ impl AppData {
 				Events::Character {
 					seat: Seat::stub(),
 					character,
+					key,
 				},
 			);
 		}

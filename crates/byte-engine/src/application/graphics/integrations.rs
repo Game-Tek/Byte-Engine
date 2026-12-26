@@ -250,6 +250,17 @@ pub fn process_default_window_input<A: std::alloc::Allocator + Clone>(
 	window: Option<crate::core::handle::Handle>,
 ) -> bool {
 	let seat = input::SeatHandle::stub();
+	if let ghi::platform::window::Events::Character { character, key, .. } = event {
+		if let Some(device) = collector
+			.devices_by_class_name("Keyboard")
+			.and_then(|mut devices| devices.next())
+		{
+			let key = key.map(|key| input::TriggerReference::Name(input::utils::keyboard_trigger(key)));
+			let reference = input::TriggerReference::Name("Keyboard.Character");
+			collector.record_text(seat, device, reference, character, key, window);
+		}
+		return false;
+	}
 	if let Some((device, trigger, value)) = translate(collector, event) {
 		// A platform key repeat changes no control: sinks time held actions' repeats themselves, and the typed text a
 		// repeat adds arrives as a character event of its own.
@@ -314,7 +325,6 @@ fn translate<A: std::alloc::Allocator + Clone>(
 			(class, trigger, input::Value::Float(dy))
 		}
 		Events::Key { pressed, key, .. } => ("Keyboard", input::utils::keyboard_trigger(key), input::Value::Bool(pressed)),
-		Events::Character { character, .. } => ("Keyboard", "Keyboard.Character", input::Value::Unicode(character)),
 		_ => return None,
 	};
 
@@ -432,6 +442,46 @@ mod tests {
 				assert_eq!(value, Ok(input::Value::Bool(down)), "{key:?} {pressed}");
 			}
 		}
+	}
+
+	#[test]
+	fn a_window_character_belongs_to_the_press_of_the_key_that_typed_it() {
+		use ghi::platform::window::input::Keys;
+
+		use crate::input::{ActionBindingDescription, Capture, InputSink, TickPolicy, Types};
+
+		let (mut collector, _) = window_input();
+		let mut sink = InputSink::new(collector.add_sink(), crate::core::standalone::channel());
+		for (name, kind) in [("Keyboard.K", Types::Boolean), ("Keyboard.Character", Types::Unicode)] {
+			let bindings = [ActionBindingDescription::new(name)];
+			sink.create_action(&collector, name, kind, &bindings, TickPolicy::OnChange);
+		}
+		let (seat, key) = (Seat::stub(), Keys::K);
+		let down = |repeat| Events::Key {
+			seat,
+			pressed: true,
+			repeat,
+			key,
+		};
+		let typed = Events::Character {
+			seat,
+			character: 'k',
+			key: Some(key),
+		};
+		// The key and its text, then a key repeat, which only types.
+		for event in [down(false), typed, down(true), typed] {
+			process_default_window_input(&mut collector, event, None);
+		}
+		let mut presses = Vec::new();
+		sink.pull(&mut collector, |action| {
+			presses.push(action.press);
+			Capture::Passed
+		});
+		assert_eq!(presses.len(), 3);
+		assert!(
+			presses[0].is_some() && presses.iter().all(|press| *press == presses[0]),
+			"{presses:?}"
+		);
 	}
 
 	#[test]

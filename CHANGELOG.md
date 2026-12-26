@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Bind an action to a [typed character](docs/use/input.mdx#bind-a-typed-character), such as `/`, wherever the keyboard layout puts it. A sink that captures a key press now also captures the [text it types](docs/reference/input/actions.mdx#input-layers). Breaking: `Events::Character` names the key that typed it, and `ResolvedAction` has a `press`.
+- Press K or P, without Cmd, to open the [editor](docs/use/editor.mdx#edit-the-scene)'s palette on everything. Breaking: Cmd+K no longer opens it.
+- Press F in the [editor](docs/use/editor.mdx#edit-the-scene) to move the camera to the selected entity. The palette lists it as **Focus selection** while an entity is selected, and ranks commands on the selection above the rest, such as **Focus an entity**, which finds one first. Every palette command that has a shortcut shows its keys at the end of its row. The entities that Cmd+F finds show the scene list's icons.
 - Keep entities to yourself in the [editor](docs/use/editor.mdx#edit-the-scene). Turn on **Only for me** for any entity a level or the editor placed, or pick **Save view as personal waypoint**, and it's saved in `.byte-editor/personal` instead of the shared `.level`. Personal entities show only while your editor is open. See [Personal entities](docs/reference/editor/personal-entities.mdx).
 - Impostors bake again. A model with a normal map failed on an undeclared derivative, and any model failed in a new resource store, on a shader that nothing bakes anymore.
 - Impostors no longer turn dark in the sun. Their shadows were drawn along wrong rays in cascades fitted to receivers, and an impostor now casts its shadow from [a little behind its surface](docs/reference/rendering/visibility/impostors.mdx#raster-passes), so it doesn't shadow itself.

@@ -19,7 +19,9 @@ use windows::{
 			},
 			Input::{
 				GetRawInputBuffer, GetRawInputData, HRAWINPUT,
-				KeyboardAndMouse::{GetAsyncKeyState, GetFocus, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON},
+				KeyboardAndMouse::{
+					GetAsyncKeyState, GetFocus, MAPVK_VSC_TO_VK, MapVirtualKeyW, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+				},
 				MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, RAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER,
 				RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
 			},
@@ -1119,7 +1121,17 @@ fn handle_event(
 				None => char::decode_utf16([unit]).next(),
 			};
 			match character {
-				Some(Ok(character)) if !character.is_control() => Events::Character { seat, character },
+				Some(Ok(character)) if !character.is_control() => {
+					// Bits 16 to 23 hold the scan code of the key press the text was translated from.
+					let scan_code = (lparam.0 >> 16) as u32 & 0xFF;
+					// SAFETY: The call only reads the thread's keyboard layout.
+					let key = unsafe { MapVirtualKeyW(scan_code, MAPVK_VSC_TO_VK) };
+					Events::Character {
+						seat,
+						character,
+						key: wparam_to_key(WPARAM(key as usize)),
+					}
+				}
 				// Skip control chars (handled as `Events::Key`) and unpaired surrogates.
 				_ => return Some(None),
 			}

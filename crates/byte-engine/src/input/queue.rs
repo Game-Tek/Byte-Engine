@@ -5,7 +5,8 @@
 //! dense table with one cell per seat, device, and trigger, so reading a
 //! control is an index computation rather than a hash. The queue applies the
 //! capture rules on its own: a captured press stays with its sink through
-//! the release, impulses never claim anything, and a captured record is
+//! the release, along with the text it types; impulses never claim anything;
+//! and a captured record is
 //! invisible to every other sink except the press's witnesses: the sinks that
 //! had already pulled the press when it was captured, which see it through its
 //! release so what they started can end.
@@ -57,6 +58,8 @@ pub(super) struct Record {
 	pub(super) sequence: u64,
 	/// An impulse: the record is a one-time sample, not the state of a held control.
 	pub(super) transient: bool,
+	/// The sequence of the press this record is part of: a press's own, which its release and the text it types share.
+	pub(super) press: u64,
 	owner: Option<Owner>,
 }
 
@@ -78,6 +81,7 @@ impl Record {
 		window: None,
 		sequence: 0,
 		transient: false,
+		press: 0,
 		owner: None,
 	};
 
@@ -168,7 +172,8 @@ impl<A: Allocator + Clone> Queue<A> {
 		self.retained.get(self.cell(source)).filter(|record| record.sequence != 0)
 	}
 
-	/// Appends a record, inheriting the owner of the press it continues.
+	/// Appends a record, inheriting the owner of the press it continues: its own control's, or for a character, that of
+	/// `typed_by`, the key that typed it.
 	///
 	/// A down on a control that's already down, such as a platform key repeat, changes nothing and is dropped: sinks
 	/// time the repeats of held actions themselves.
@@ -180,6 +185,7 @@ impl<A: Allocator + Clone> Queue<A> {
 		value: Value,
 		window: Option<Handle>,
 		transient: bool,
+		typed_by: Option<u32>,
 	) {
 		// Decode opaque identities once; queued records and gesture rules use dense indices.
 		let (seat, device) = (seat.index(), device.index());
@@ -191,22 +197,18 @@ impl<A: Allocator + Clone> Queue<A> {
 			self.rebuild(seat + 1, self.devices, self.triggers);
 		}
 		let source = (seat, device, trigger);
-		// A release belongs to the sink that took the press,
-		// even when they arrive on a later tick. Impulses and analog values never claim.
-		let previous = if transient || !matches!(value, Value::Bool(_)) {
-			None
-		} else {
-			self.record_at(self.records.len(), &source)
-		};
-		let owner = match previous {
-			Some(previous) if matches!(previous.value, Value::Bool(true)) => {
-				if matches!(value, Value::Bool(true)) && !previous.transient {
-					return;
-				}
-				previous.owner.filter(|_| !previous.transient)
-			}
-			_ => None,
-		};
+		// A release and typed text belong to the sink that took the press, even when they arrive on a later tick. Other
+		// impulses and analog values never continue one.
+		let continued = typed_by
+			.map(|key| (seat, device, key))
+			.or_else(|| (!transient && matches!(value, Value::Bool(_))).then_some(source));
+		let press = continued
+			.and_then(|source| self.record_at(self.records.len(), &source))
+			.filter(|record| record.claims());
+		if typed_by.is_none() && press.is_some() && value == Value::Bool(true) {
+			return;
+		}
+		let (press, owner) = press.map_or((self.sequence + 1, None), |press| (press.press, press.owner));
 		self.sequence += 1;
 		self.records.push(Record {
 			seat,
@@ -216,6 +218,7 @@ impl<A: Allocator + Clone> Queue<A> {
 			window,
 			sequence: self.sequence,
 			transient,
+			press,
 			owner,
 		});
 	}
@@ -284,15 +287,12 @@ impl<A: Allocator + Clone> Queue<A> {
 		if !record.claims() {
 			return;
 		}
-		// Records already queued through the release take the same owner now;
-		// records pushed later inherit it from the retained press.
+		// The press's release and text already queued take the same owner now; records pushed later inherit it from the
+		// retained press.
 		for next in &mut self.records[index + 1..] {
-			if next.source() == record.source() {
+			if next.press == record.press {
 				// An earlier sink may already hold a later record.
 				next.owner.get_or_insert(owner);
-				if next.value == Value::Bool(false) {
-					break;
-				}
 			}
 		}
 	}

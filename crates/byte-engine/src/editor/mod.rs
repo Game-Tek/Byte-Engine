@@ -321,6 +321,8 @@ pub(crate) struct EditorState {
 	pointer: UiPoint,
 	/// The keys held down, which every key's press and release updates through [`Self::press`].
 	held: interaction::bindings::Held,
+	/// The press that last ran a shortcut, whose text isn't typed; see [`ResolvedAction::press`].
+	shortcut_press: Option<u64>,
 	/// Whether the editor closed and its pass keeps drawing for the scene drawer to leave.
 	closing: bool,
 	/// World pause state observed right before the editor opened, restored when the editor closes.
@@ -429,6 +431,7 @@ impl EditorRuntime {
 				drag: None,
 				pointer: UiPoint::new(0.0, 0.0),
 				held: interaction::bindings::Held::default(),
+				shortcut_press: None,
 				closing: false,
 				paused_before_open: false,
 				applying: Vec::new(),
@@ -1079,7 +1082,9 @@ impl EditorState {
 		let handle = action.action;
 		let repeat = action.phase == ActionPhase::Repeated;
 		if let (Value::Bool(down), Some(key)) = (action.value, self.host.actions.key(handle)) {
-			self.press(engine, key, down, repeat, scene);
+			if self.press(engine, key, down, repeat, scene) {
+				self.shortcut_press = action.press;
+			}
 			return;
 		}
 		match action.value {
@@ -1163,20 +1168,10 @@ impl EditorState {
 				}
 			}
 			Value::Unicode(character) if handle == self.host.actions.character => {
-				let run = interaction::bindings::Key::typed(character).and_then(|key| {
-					interaction::bindings::pressed(
-						&self.situation(engine, scene),
-						interaction::bindings::Held::default(),
-						key,
-						repeat,
-					)
-				});
-				match run {
-					Some(run) => {
-						engine.ctx_mut().finished = true;
-						run(self, engine);
-					}
-					None => engine.input_character(character),
+				// Text of a press that ran a shortcut isn't typed, such as the K that opened the palette, whose field would
+				// take it, or its repeats while K stays down.
+				if action.press.is_none() || action.press != self.shortcut_press {
+					engine.input_character(character);
 				}
 			}
 			Value::Bool(down) if handle == self.host.actions.backspace => {
@@ -1284,6 +1279,13 @@ impl EditorState {
 			self.preparing.frame_entity(&self.inspector, entity, &mesh_id);
 		} else {
 			self.finish_look_at(engine, entity, None);
+		}
+	}
+
+	/// Frames the selected entity, as finding it in the palette does.
+	fn focus(&mut self, engine: &mut Engine<Shell>) {
+		if let Some(selected) = engine.ctx().selected {
+			self.look_at(engine, selected);
 		}
 	}
 
@@ -1854,11 +1856,20 @@ impl EditorState {
 			scene,
 			dragging,
 			tool: shell.tool,
+			selected: shell.selection().is_some(),
 		}
 	}
 
 	/// Unified key handler: updates [`Self::held`], forwards Enter/Escape to fields, re-evaluates drag snaps, and runs matching bindings.
-	fn press(&mut self, engine: &mut Engine<Shell>, key: interaction::bindings::Key, down: bool, repeat: bool, scene: bool) {
+	/// Returns whether a binding ran.
+	fn press(
+		&mut self,
+		engine: &mut Engine<Shell>,
+		key: interaction::bindings::Key,
+		down: bool,
+		repeat: bool,
+		scene: bool,
+	) -> bool {
 		self.held.set(key, down);
 		let shell = engine.ctx_mut();
 		shell.held = self.held;
@@ -1881,16 +1892,18 @@ impl EditorState {
 		if key.modifier() {
 			let pointer = self.pointer;
 			self.drag_to(engine, pointer);
-			return;
+			return false;
 		}
 		if !down {
-			return;
+			return false;
 		}
 		let held = self.held;
-		if let Some(run) = interaction::bindings::pressed(&self.situation(engine, scene), held, key, repeat) {
-			engine.ctx_mut().finished = true;
-			run(self, engine);
-		}
+		let Some(run) = interaction::bindings::pressed(&self.situation(engine, scene), held, key, repeat) else {
+			return false;
+		};
+		engine.ctx_mut().finished = true;
+		run(self, engine);
+		true
 	}
 
 	/// Opens, switches, or closes the command palette for `asked` (resolved against the active layer).
@@ -2773,6 +2786,7 @@ fn post(inspector: &DefaultInspector, entity: &mut scene::SceneEntity, action: &
 const HELPER_HIT_RADIUS_PX: f32 = 18.0;
 
 /// Immediate local palette entries shown at 0 ms while async asset/folder queries complete.
+/// `selected` says whether an entity of the scene is, and is `None` in a window without the scene.
 fn immediate_palette_entries(
 	inspector: &DefaultInspector,
 	scope: &views::palette::Scope,
@@ -2780,6 +2794,7 @@ fn immediate_palette_entries(
 	helpers_visible: bool,
 	helpers: crate::inspector::HelperSettings,
 	snap: interaction::gizmo::SnapConfig,
+	selected: Option<bool>,
 ) -> Vec<views::palette::Entry> {
 	use views::palette::{Entry, HelperToggle, Kind, Scope};
 	let mut entries = Vec::new();
@@ -2792,6 +2807,9 @@ fn immediate_palette_entries(
 			);
 		}
 		Scope::All | Scope::Place => {
+			if *scope == Scope::All {
+				entries.extend(selected.into_iter().flat_map(Entry::focus));
+			}
 			entries.extend(
 				interaction::carry::LIGHTS
 					.iter()
@@ -2910,12 +2928,14 @@ fn listed(done: &Option<Result<Vec<String>, String>>, what: &str, kind: views::p
 }
 
 /// Builds the full palette entry list once a [`preparing::PaletteLoad`] completes.
+/// See [`immediate_palette_entries`] for `selected`.
 fn build_loaded_palette(
 	inspector: &DefaultInspector,
 	load: &preparing::PaletteLoad,
 	helpers_visible: bool,
 	helpers: crate::inspector::HelperSettings,
 	snap: interaction::gizmo::SnapConfig,
+	selected: Option<bool>,
 ) -> Vec<views::palette::Entry> {
 	use views::palette::{Entry, HelperToggle, Kind, Scope};
 	let assets = match &load.assets_done {
@@ -2980,6 +3000,9 @@ fn build_loaded_palette(
 		}
 		Scope::Waypoints | Scope::Entities | Scope::Import(_) => return entries,
 		Scope::All | Scope::Place => {}
+	}
+	if load.scope == Scope::All {
+		entries.extend(selected.into_iter().flat_map(Entry::focus));
 	}
 	entries.extend(of_class(assets, "Mesh").map(|asset| Entry::asset(asset, Kind::Mesh)));
 	entries.extend(of_class(assets, "Prefab").map(|asset| Entry::asset(asset, Kind::Prefab)));
@@ -3106,6 +3129,7 @@ mod tests {
 				value: Value::Bool(true),
 				phase: ActionPhase::Started,
 				window: None,
+				press: None,
 			})
 			.expect("send toggle");
 		runtime.step();
@@ -3204,6 +3228,7 @@ mod tests {
 				value: Value::Bool(true),
 				phase: ActionPhase::Started,
 				window: None,
+				press: None,
 			})
 			.expect("open editor");
 		runtime.step();
@@ -3216,6 +3241,7 @@ mod tests {
 				value: Value::Vector3(crate::input::Axis3 { x: 0.0, y: 0.0, z: 1.0 }),
 				phase: ActionPhase::Started,
 				window: None,
+				press: None,
 			})
 			.expect("start fly");
 		runtime.step();
@@ -3244,6 +3270,7 @@ mod tests {
 				value: Value::Vector3(crate::input::Axis3 { x: 0.0, y: 0.0, z: 0.0 }),
 				phase: ActionPhase::Ended,
 				window: None,
+				press: None,
 			})
 			.expect("end fly");
 		runtime.step();
@@ -3317,6 +3344,7 @@ mod tests {
 					value,
 					phase,
 					window: None,
+					press: None,
 				})
 				.expect("send action");
 			runtime.step();
@@ -3436,6 +3464,7 @@ mod tests {
 				value: Value::Bool(true),
 				phase: ActionPhase::Started,
 				window: None,
+				press: None,
 			})
 			.expect("open");
 		runtime.step();
@@ -3450,6 +3479,7 @@ mod tests {
 				value: Value::Vector2(crate::input::Axis2 { x: 0.0, y: 0.0 }),
 				phase: ActionPhase::Updated,
 				window: None,
+				press: None,
 			})
 			.expect("hover");
 		runtime.step();
@@ -3463,6 +3493,7 @@ mod tests {
 				value: Value::Vector2(crate::input::Axis2 { x: 0.0, y: 0.0 }),
 				phase: ActionPhase::Started,
 				window: None,
+				press: None,
 			})
 			.expect("click");
 		runtime.step();
@@ -3484,6 +3515,7 @@ mod tests {
 				value: Value::Bool(true),
 				phase: ActionPhase::Started,
 				window: None,
+				press: None,
 			})
 			.expect("close");
 		runtime.step();
@@ -3526,6 +3558,7 @@ mod tests {
 				value: Value::Bool(true),
 				phase: ActionPhase::Started,
 				window: None,
+				press: None,
 			})
 			.expect("open");
 		runtime.step();
@@ -3555,6 +3588,7 @@ mod tests {
 				value: Value::Bool(true),
 				phase: ActionPhase::Started,
 				window: None,
+				press: None,
 			})
 			.expect("close");
 		runtime.step();
@@ -3586,6 +3620,7 @@ mod tests {
 					value: Value::Bool(true),
 					phase: ActionPhase::Started,
 					window: None,
+					press: None,
 				})
 				.expect("toggle");
 			runtime.step();
@@ -3818,6 +3853,140 @@ mod tests {
 		let _ = std::fs::remove_dir_all(path.parent().unwrap());
 		assert_eq!(labels(&entities)[..2], ["crate", "crate"]);
 		assert_ne!(entities[0], entities[1], "each stands for an entity of its own");
+	}
+
+	#[test]
+	fn a_press_that_runs_a_shortcut_types_nothing_even_while_held() {
+		let bus = MessageBus::default();
+		bus.observe().expect("observe bus");
+		let inspector = EntityHandle::from(DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			bus.new_scope("editor-shortcut-test"),
+			Arc::new(Metrics::new()),
+		));
+		let (client, events, actions_tx, _commands) = OverlayClient::mock(inspector.event_signal());
+		let actions = client.actions.clone();
+		let mut runtime = EditorRuntime::new(
+			Size::new(1280, 720),
+			inspector,
+			client,
+			crate::core::execution::waker::LoopWaker::default(),
+			persistence::test_path(),
+		);
+		runtime.state.greeted = true;
+		let mut send = |action, value, press| {
+			let phase = ActionPhase::Updated;
+			let action = ResolvedAction {
+				action,
+				handle: None,
+				value,
+				phase,
+				window: None,
+				press: Some(press),
+			};
+			actions_tx.send(action).expect("the editor listens");
+			// The field focuses, and takes text, a few evaluations later, each after the last frame is on screen.
+			for _ in 0..5 {
+				events
+					.send(HostEvent::UiAdopted { window: None })
+					.expect("the editor listens");
+				runtime.step();
+			}
+			match runtime.ui.engine.ctx().layers.top() {
+				Some(Layer::Palette(palette)) => Some(palette.search.clone()),
+				_ => None,
+			}
+		};
+		let search = actions
+			.keys
+			.iter()
+			.find(|(_, key)| *key == interaction::bindings::Key::K)
+			.unwrap()
+			.0;
+		send(actions.toggle, Value::Bool(true), 1);
+		assert_eq!(send(search, Value::Bool(true), 2).as_deref(), Some(""));
+		// K's own text, and that of its key repeats.
+		assert_eq!(send(actions.character, Value::Unicode('k'), 2).as_deref(), Some(""));
+		assert_eq!(send(actions.character, Value::Unicode('k'), 2).as_deref(), Some(""));
+		send(search, Value::Bool(true), 3);
+		assert_eq!(
+			send(actions.character, Value::Unicode('k'), 3).as_deref(),
+			Some("k"),
+			"a new press types"
+		);
+	}
+
+	#[test]
+	fn the_palette_focuses_the_selected_entity_before_it_offers_to_find_one() {
+		use views::palette::{Entry, Kind, Scope};
+
+		let bus = MessageBus::default();
+		bus.observe().expect("observe bus");
+		let world = bus.new_scope("editor-focus-test");
+		let inspector = EntityHandle::from(DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		));
+		world
+			.create(Name::new("main camera"))
+			.with(Transform::identity())
+			.with(Camera::new());
+		let far = Point::new(100.0, 0.0, 0.0);
+		let lamp = world.create(Name::new("lamp")).with(Transform::from_position(far)).handle();
+		let path = persistence::test_path();
+		let (mut runtime, _events, toggle) = editor_at(&inspector, &path);
+		runtime.state.motion = MotionPreference::Reduced;
+		toggle(&mut runtime);
+		// The entries that focus something, in the order that `search` lists them.
+		let offered = |runtime: &mut EditorRuntime, scope: Scope, search: &str| -> Vec<Entry> {
+			let engine = &mut runtime.ui.engine;
+			runtime.state.open_palette(engine, None, scope);
+			let palette = engine.ctx_mut().layers.palette_mut().unwrap();
+			palette.search = search.to_owned();
+			palette.find();
+			let results = palette.results.clone();
+			runtime.state.pop(engine);
+			let focuses = |entry: &Entry| matches!(entry.kind, Kind::Focus | Kind::FindEntity);
+			results.into_iter().filter(focuses).collect()
+		};
+		let kinds = |entries: &[Entry]| entries.iter().map(|entry| entry.kind).collect::<Vec<_>>();
+
+		let find = offered(&mut runtime, Scope::All, "focus");
+		assert_eq!(kinds(&find), [Kind::FindEntity], "nothing is selected");
+		runtime.state.open_palette(&mut runtime.ui.engine, None, Scope::All);
+		runtime.state.pick_entry(&mut runtime.ui.engine, &find[0]);
+		let palette = runtime.ui.engine.ctx().layers.palette().expect("it opens the entities");
+		assert!(palette.scope == Scope::Entities);
+		// The rows look like the scene list's.
+		let icon = |name: &str| {
+			let entry = palette.entries.iter().find(|entry| entry.label == name).expect("it's listed");
+			entry.kind.icon()
+		};
+		assert_eq!(
+			[icon("main camera"), icon("lamp")],
+			[views::icons::CAMERA_ENTITY, views::icons::ENTITY]
+		);
+		runtime.state.pop(&mut runtime.ui.engine);
+
+		runtime.ui.engine.ctx_mut().selected = Some(lamp);
+		assert_eq!(offered(&mut runtime, Scope::Place, ""), [], "they place nothing");
+		// Finding was used last, but the selection matters more.
+		let entries = offered(&mut runtime, Scope::All, "");
+		assert_eq!(kinds(&entries), [Kind::Focus, Kind::FindEntity]);
+		let entry = &entries[0];
+		runtime.state.open_palette(&mut runtime.ui.engine, None, Scope::All);
+
+		inspector.viewport_service().take_debug_camera();
+		runtime.state.pick_entry(&mut runtime.ui.engine, entry);
+		runtime.step();
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+		let Some(DebugCameraCommand::Set { transform, .. }) = inspector.viewport_service().take_debug_camera() else {
+			panic!("the camera moves");
+		};
+		assert!((transform.get_position() - far).length() < 20.0, "it stands by the lamp");
 	}
 
 	#[test]

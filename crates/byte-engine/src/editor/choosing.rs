@@ -82,7 +82,7 @@ impl EditorState {
 					detail: entity.kind.clone(),
 					..views::palette::Entry::new(
 						if entity.name.is_empty() { &entity.kind } else { &entity.name },
-						views::palette::Kind::Entity(entity.handle),
+						views::palette::Kind::Entity(entity.handle, entity.icon()),
 					)
 				})
 				.collect(),
@@ -103,6 +103,7 @@ impl EditorState {
 					self.helpers_visible,
 					self.helpers,
 					engine.ctx().snap,
+					window.is_none().then(|| engine.ctx().selection().is_some()),
 				)
 			}
 		};
@@ -206,7 +207,11 @@ impl EditorState {
 			views::palette::Kind::Waypoint(index) => self.go_to(engine, index),
 			views::palette::Kind::SaveWaypoint { personal } => self.save_view(engine, false, personal),
 			views::palette::Kind::SaveCamera => self.save_view(engine, true, false),
-			views::palette::Kind::Entity(entity) => self.look_at(engine, entity),
+			views::palette::Kind::Entity(entity, _) => self.look_at(engine, entity),
+			views::palette::Kind::Focus => self.focus(engine),
+			views::palette::Kind::FindEntity => {
+				self.open_palette(engine, self.active_window, views::palette::Scope::Entities);
+			}
 			views::palette::Kind::Helper(toggle) => self.toggle_helper(toggle),
 			views::palette::Kind::TogglePause => self.toggle_pause(engine),
 			views::palette::Kind::StepFrame => self.step_frame(engine),

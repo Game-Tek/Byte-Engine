@@ -74,6 +74,23 @@ Bind the combination and the plain key in the same sink. Across sinks, capture
 the combination's action to keep its key from the sinks that pull later. For
 every rule, see [Key combinations](/docs/reference/input/combinations).
 
+## Bind a typed character
+
+Some characters sit on different keys in different keyboard layouts, such as
+`/`. Bind the character instead of a key, and the action runs whichever key
+types it:
+
+```rust
+let search = Action::new(
+    "Search",
+    &[ActionBindingDescription::new("Keyboard.Character").mapped('/'.into())],
+    Types::Boolean,
+);
+```
+
+The action publishes `true` each time the player types the character, and no
+release.
+
 ## Publish a value when a button is released
 
 A binding can publish one source's value when another source records a release

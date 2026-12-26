@@ -40,7 +40,7 @@ use crate::{
 /// - `debug`, `debug.colliders`, `debug.contacts`, `debug.joints`, `debug.rays`: When `true`, draws colliders,
 ///   contacts, constraints, and ray queries in the world as debug meshes, which the application shows by registering
 ///   `GraphicsApplication::setup_debug_mesh_render_pass` first. Connect [`Self::with_configuration`] with
-///   `app.configure(Physics::DEBUG_CONFIGURATION)` to toggle them live from the editor palette (`Cmd+.` / `Cmd+K`),
+///   `app.configure(Physics::DEBUG_CONFIGURATION)` to toggle them live from the editor palette (`Cmd+.` / `K`),
 ///   console, or HTTP inspector. See [Debug drawing](/docs/reference/physics#debug-drawing) for what each shape and
 ///   color means.
 pub struct Physics {

@@ -12,7 +12,7 @@ support:
 | Trigger value | Supported action values | Conversion |
 | --- | --- | --- |
 | Boolean | Boolean, Float, Vector2, Circle, Vector3, Sphere | A Boolean value passes through unchanged. For a Float action, the binding supplies the scalar value used while the trigger is active. For a Vector2 or Circle action, Byte Engine adds the mapped Vector2 or Circle direction from each active Boolean binding, then normalizes the result. For a Vector3 or Sphere action, it does the same with Vector3 or Sphere directions. |
-| Unicode | Unicode | The character passes through unchanged. |
+| Unicode | Boolean, Unicode | A binding mapped to a character follows only that character, such as `/` wherever the keyboard layout puts it. For a Boolean action, typing the mapped character publishes `true` once, with no release; without a mapped character, the binding doesn't convert. For a Unicode action, the character passes through unchanged. |
 | Float | Boolean, Float | A Boolean action presses and releases at the binding's [actuation](#actuation) points. A Float value passes through unchanged. |
 | Integer | None | Action bindings don't convert integer trigger values. |
 | Vector2 or Circle | Boolean, Vector2, Circle, Vector3, Sphere | A Boolean action presses and releases inside the binding's [angular field](#angular-fields); without a field, the binding doesn't convert. The components pass through unchanged otherwise. A Vector3 or Sphere action can use `Function::Sphere` to map the two components to a 3D direction and apply the binding's mapped Vector3 transformation. |

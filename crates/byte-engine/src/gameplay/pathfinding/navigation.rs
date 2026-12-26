@@ -142,7 +142,7 @@ struct PlacedAgent {
 /// - `debug`, `debug.boundary`, `debug.agents`, `debug.paths`: When `true`, draws the mesh's boundary, each agent's
 ///   radius, and each agent's latest path in the world as debug meshes, which the application shows by registering
 ///   `GraphicsApplication::setup_debug_mesh_render_pass` first. Connect [`Self::with_configuration`] with
-///   `app.configure(Navigation::DEBUG_CONFIGURATION)` to toggle them live from the editor palette (`Cmd+.` / `Cmd+K`),
+///   `app.configure(Navigation::DEBUG_CONFIGURATION)` to toggle them live from the editor palette (`Cmd+.` / `K`),
 ///   console, or HTTP inspector.
 pub struct Navigation {
 	areas: DefaultListener<CreateMessage<NavigationArea>>,

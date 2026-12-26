@@ -1170,7 +1170,7 @@ fn palette_shown(layers: &Layers) -> Option<palette::Shown> {
 /// The side of the square a palette row shows its thumbnail or icon in, in pixels.
 const ROW_PICTURE: f32 = 24.0;
 
-/// Renders one palette row with its thumbnail (or tinted icon), name, and optional detail/ID.
+/// Renders one palette row with its thumbnail (or tinted icon), name, optional detail/ID, and shortcut.
 async fn palette_row(
 	parent: &mut EvaluationContext<Shell>,
 	index: usize,
@@ -1233,6 +1233,13 @@ async fn palette_row(
 			.text("Not baked yet", |t| t.font_size(11.5).style([solid(ACCENT_LIGHT)]))
 			.await;
 	}
+	// The keys that do the same without the palette, at the row's end, so the user learns them.
+	if let Some(binding) = crate::editor::interaction::bindings::of_command(entry.kind) {
+		row.element("room")
+			.container(|c| c.width(Sizing::fill()).height(1.0.into()))
+			.await;
+		hint_bar::keys(&mut row, binding).await;
+	}
 }
 
 /// Draws the icon of what choosing an entry of `kind` does.
@@ -1244,7 +1251,10 @@ async fn row_icon(parent: &mut EvaluationContext<Shell>, kind: palette::Kind) {
 /// Color-coded icon gradient per [`palette::Kind`] so entry categories read at a glance.
 fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 	match kind {
-		palette::Kind::Mesh | palette::Kind::MeshPreview | palette::Kind::Entity(_) => [ACCENT_LIGHT, ACCENT],
+		palette::Kind::Mesh | palette::Kind::MeshPreview | palette::Kind::Focus | palette::Kind::FindEntity => {
+			[ACCENT_LIGHT, ACCENT]
+		}
+		palette::Kind::Entity(_, icon) => entity_tint(icon),
 		palette::Kind::Prefab => [hex(0x8A93F0, 1.0), hex(0x5E6AD2, 1.0)],
 		palette::Kind::Light(_) => [hex(0xFFD27A, 1.0), hex(0xF5A524, 1.0)],
 		palette::Kind::Graph

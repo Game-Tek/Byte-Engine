@@ -40,7 +40,7 @@ whose only member is `source` with that string.
 | `on` | `release`, `press`, `drag`, or `toggle` | `release` | When `triggered_by` drives the binding: on the button's release, on its press, from press through movement to release, or each press switching the action on or off. A `drag` button must not be transient. Without `triggered_by`, only `toggle` applies, with the source as its button; see [Toggles](/docs/reference/input/value-mapping#toggles). |
 | `with` | Array of 1 to 4 trigger names | None | The modifiers that must be held when the binding's key goes down; see [Key combinations](/docs/reference/input/combinations). |
 | `function` | `linear` or `sphere` | `linear` | The value mapping's function. See [Value mapping](/docs/reference/input/value-mapping). |
-| `value` | Boolean, number, or array of 2, 3, or 4 numbers | `false` | The value mapping's value. |
+| `value` | Boolean, number, string of one character, or array of 2, 3, or 4 numbers | `false` | The value mapping's value. |
 | `dead_zone` | Array of 2 numbers, `[inner, outer]`, with 0 ≤ inner < outer ≤ 1 | None, so the device class dead zone applies | The binding's [dead zone](/docs/reference/input/value-mapping#dead-zones). `[0, 1]` turns it off for this binding. |
 | `actuation` | Array of 2 numbers, `[press, release]`, with 0 ≤ release < press ≤ 1 | None, so the device class actuation applies | Where an analog trigger presses and releases a Boolean action; see [Actuation](/docs/reference/input/value-mapping#actuation). |
 | `curve` | Number above 0 | None, so the device class exponent applies | The binding's [response curve](/docs/reference/input/value-mapping#response-curves) exponent. `1` turns it off for this binding. |
@@ -55,17 +55,17 @@ The `value` member's JSON type selects the mapping value's type:
 | --- | --- |
 | `true` or `false` | Boolean |
 | A number | Float |
+| A string of one character | Unicode |
 | An array of 2 numbers | Vector2, as `x`, `y` |
 | An array of 3 numbers | Vector3, as `x`, `y`, `z` |
 | An array of 4 numbers | Quaternion, as `x`, `y`, `z`, `w` |
 
-Player bindings can't hold an Integer, Unicode, or RGBA mapping value. When a sink
+Player bindings can't hold an Integer or RGBA mapping value. When a sink
 writes a binding whose mapping holds one, it writes the number a Float action
-would read from it: an Integer as that number, an RGBA value as its red
-channel, and a Unicode value as `0`. It writes a Circle mapping value as an
-array of 2 numbers and a Sphere as an array of 3: they read back as a Vector2
-and a Vector3, which every action that takes a Circle or Sphere mapping value
-also takes.
+would read from it: an Integer as that number, and an RGBA value as its red
+channel. It writes a Circle mapping value as an array of 2 numbers and a Sphere
+as an array of 3: they read back as a Vector2 and a Vector3, which every action
+that takes a Circle or Sphere mapping value also takes.
 
 ## Trigger names
 

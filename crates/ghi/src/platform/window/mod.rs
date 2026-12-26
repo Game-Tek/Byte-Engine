@@ -169,7 +169,13 @@ pub enum Events {
 		key: input::Keys,
 	},
 	/// The user entered a text character.
-	Character { seat: Seat, character: char },
+	Character {
+		seat: Seat,
+		character: char,
+		/// The key that typed it, whose [`Events::Key`] comes first; `None` for a key [`input::Keys`] doesn't name, and
+		/// for text no key typed.
+		key: Option<input::Keys>,
+	},
 	/// A mouse button changed state, as `device` sees it. Each press and release is reported once for each
 	/// [`PointingDevice`].
 	Button {

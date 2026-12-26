@@ -59,6 +59,8 @@ pub(in super::super) fn resolve_value<'records>(
 	match kind {
 		Types::Boolean => match record.value {
 			Value::Bool(value) => Some(Value::Bool(value)),
+			// The binding follows only the character it's mapped to, so typing it is a press.
+			Value::Unicode(_) if matches!(own.value, Value::Unicode(_)) => Some(Value::Bool(true)),
 			Value::Float(value) => {
 				let actuation = own.actuation.or(class.actuation).unwrap_or(Actuation::DEFAULT);
 				Some(Value::Bool(actuation.pressed(value.abs(), was == Some(Value::Bool(true)))))

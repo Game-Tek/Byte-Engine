@@ -12,10 +12,9 @@ use super::{Shell, ShellAction, typing};
 use crate::editor::kit;
 use crate::editor::kit::theme::{ERROR, FIELD_HEIGHT, INSET, MUTED, ROW_HEIGHT, TEXT, TextRole};
 use crate::editor::views::model::{Control, Group, Model, Row, typed};
-use crate::editor::views::palette::Scope;
-use crate::rendering::Pointer;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::{Anchor, Position, Scroll, Sizing, flow};
+use crate::utils::RGBA;
 use crate::utils::r#async::select;
 
 /// The width of a setting's control at the end of its row.
@@ -133,7 +132,7 @@ async fn group_block(ctx: &mut EvaluationContext<Shell>, group: Group, width: f3
 	}
 }
 
-/// One setting's row: its name, and a switch, a field, or, for what the model's file says, its text.
+/// One setting's row: its name, and a switch, a dropdown, a field, or, for what the model's file says, its text.
 async fn setting_row(ctx: &mut EvaluationContext<Shell>, row: Row, width: f32) {
 	let mut line = kit::labelled_row(ctx, &row.label, width, width - CONTROL_WIDTH).await;
 	match row.control {
@@ -162,6 +161,7 @@ async fn setting_row(ctx: &mut EvaluationContext<Shell>, row: Row, width: f32) {
 			kit::label(&mut control, "text", text, TextRole::Label).await;
 			std::future::pending::<()>().await;
 		}
+		Control::Decided(_) | Control::Choice(..) | Control::Material => dropdown(ctx, &mut line, &row).await,
 		_ => field(ctx, &mut line, &row).await,
 	}
 }
@@ -199,21 +199,11 @@ async fn switch(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationCont
 	}
 }
 
-/// A setting's field. A click steps a choice to its next value, opens the palette to pick a material's variant, and
-/// takes a typed value for any other.
+/// A setting's field, which takes a typed value when clicked.
 async fn field(ctx: &mut EvaluationContext<Shell>, line: &mut EvaluationContext<Shell>, row: &Row) {
-	let steps = matches!(row.control, Control::Decided(_) | Control::Choice(..));
-	let types = !steps && row.control != Control::Material;
 	let label = row.label.clone();
-	let mut field = kit::Field::declare(line, "well", CONTROL_WIDTH, true, TextRole::Value, None, move |c| {
-		let c = c.label(label);
-		if types {
-			c
-		} else {
-			c.role(crate::ui::Role::Button).pointer(Pointer::Hand)
-		}
-	})
-	.await;
+	let mut field =
+		kit::Field::declare(line, "well", CONTROL_WIDTH, true, TextRole::Value, None, move |c| c.label(label)).await;
 	let mut shown = None;
 	let mut changed = ctx.proactive(revision);
 	loop {
@@ -221,35 +211,91 @@ async fn field(ctx: &mut EvaluationContext<Shell>, line: &mut EvaluationContext<
 			_ = field.clicked() => true,
 			_ = changed.next() => false,
 		};
-		if clicked && types {
-			// Text the setting can't take changes nothing.
-			if let Some(edit) = field.type_text(typing).await.and_then(|text| typed(row, &text)) {
-				ctx.with(move |shell: &mut Shell| shell.queue(ShellAction::EditSetting(edit)))
-					.await;
-			}
-		} else if clicked && steps {
-			click(ctx, row).await;
-		} else if clicked {
-			let material = row.path.last().cloned().unwrap_or_default();
-			ctx.with(move |shell: &mut Shell| shell.queue(ShellAction::OpenPalette(Scope::Variants(material))))
+		// Text the setting can't take changes nothing.
+		if clicked && let Some(edit) = field.type_text(typing).await.and_then(|text| typed(row, &text)) {
+			ctx.with(move |shell: &mut Shell| shell.queue(ShellAction::EditSetting(edit)))
 				.await;
 		}
-		let of = row.clone();
-		let now = ctx
-			.with(move |shell: &mut Shell| {
-				let model = model(shell)?;
-				// A new set has no value of its own yet.
-				let own = of.control != Control::NewHull && model.owns(&of.path);
-				Some((model.text(&of), own))
-			})
-			.await;
-		if let Some((text, own)) = &now
+		let now = value(ctx, row).await;
+		if let Some((text, color)) = &now
 			&& shown != now
 		{
-			field.show(text, if *own { TEXT } else { MUTED }).await;
+			field.show(text, *color).await;
 			shown = now;
 		}
 	}
+}
+
+/// The dropdown of a setting that takes one of a few values. A material's lists the variants there are each time it's
+/// asked, so one made since the window opened is among them.
+async fn dropdown(ctx: &mut EvaluationContext<Shell>, line: &mut EvaluationContext<Shell>, row: &Row) {
+	let label = row.label.clone();
+	let mut field = kit::Select::declare(line, "well", CONTROL_WIDTH, move |c| c.label(label)).await;
+	let mut shown = None;
+	let mut changed = ctx.proactive(revision);
+	loop {
+		let asked = select! {
+			asked = field.asked() => Some(asked),
+			_ = changed.next() => None,
+		};
+		if let Some(asked) = asked {
+			if row.control == Control::Material {
+				list_variants(ctx).await;
+			}
+			let of = row.clone();
+			let offered = ctx
+				.with(move |shell: &mut Shell| model(shell).map(|model| model.choices(&of)))
+				.await;
+			let Some((choices, chosen)) = offered else {
+				continue;
+			};
+			field.offer(choices, chosen);
+			if let Some(index) = field.choose(asked, typing).await {
+				let of = row.clone();
+				ctx.with(move |shell: &mut Shell| {
+					if let Some(edit) = model(shell).and_then(|model| model.choose(&of, index)) {
+						shell.queue(ShellAction::EditSetting(edit));
+					}
+				})
+				.await;
+				// The field shows the pick already, and the change to the model shows it again.
+				shown = None;
+				continue;
+			}
+		}
+		let now = value(ctx, row).await;
+		if let Some((text, color)) = &now
+			&& shown != now
+		{
+			field.show(text, *color).await;
+			shown = now;
+		}
+	}
+}
+
+/// Lists the variants the model's materials can draw with, and waits for them.
+async fn list_variants(ctx: &mut EvaluationContext<Shell>) {
+	ctx.with(|shell: &mut Shell| {
+		if let Some(model) = shell.layers.mesh_mut().and_then(|mesh| mesh.model.as_mut()) {
+			model.variants = None;
+			shell.queue(ShellAction::ListVariants);
+		}
+	})
+	.await;
+	let mut listed = ctx.proactive(|shell: &Shell| model(shell).is_none_or(|model| model.variants.is_some()));
+	while !*listed.next().await {}
+}
+
+/// What `row` shows, brighter when the model sets it itself.
+async fn value(ctx: &mut EvaluationContext<Shell>, row: &Row) -> Option<(String, RGBA)> {
+	let of = row.clone();
+	ctx.with(move |shell: &mut Shell| {
+		let model = model(shell)?;
+		// A new set has no value of its own yet.
+		let own = of.control != Control::NewHull && model.owns(&of.path);
+		Some((model.text(&of), if own { TEXT } else { MUTED }))
+	})
+	.await
 }
 
 /// The line that says where the settings are saved, or that a change is baking.

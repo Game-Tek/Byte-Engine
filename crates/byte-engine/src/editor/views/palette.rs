@@ -15,6 +15,7 @@
 
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
 
@@ -23,6 +24,7 @@ use crate::core::handle::Handle;
 use crate::editor::import;
 use crate::editor::interaction::carry::Light;
 use crate::editor::interaction::gizmo::SnapGrid;
+use crate::editor::views::layers::Loading;
 use crate::inspector::fuzzy_find;
 use crate::ui::Size;
 use crate::ui::TextEdit;
@@ -60,19 +62,10 @@ pub(crate) enum Scope {
 	Materials,
 	/// The folders what's being created can go in, opened by the New level, New material, and New variant commands.
 	Folders(Create),
-	/// The folders the dropped models go in.
-	Import(Vec<PathBuf>),
-	/// What to do with the dropped models whose files are taken in the folder picked for them.
-	Replace {
-		files: Vec<PathBuf>,
-		folder: String,
-		/// The assets that are there with other contents.
-		taken: Vec<String>,
-	},
+	/// The steps of adding dropped models, which the palette slides through.
+	Import(Import),
 	/// The textures the open variant's `Texture2D` parameter this names can show, opened by clicking its value.
 	Textures(String),
-	/// The variants the open model's material this names can draw with, opened by clicking its value.
-	Variants(String),
 	/// The levels to browse as a gym, opened by the Browse gym command.
 	Gyms,
 	/// The waypoints of the scene, or of the gym being browsed, to go to, opened with Cmd+G.
@@ -92,12 +85,72 @@ pub(crate) enum Create {
 	Variant(String),
 }
 
+/// The `Import` struct is how far adding dropped models has come, which the palette shows from the drop until the model's
+/// own window takes its place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Import {
+	pub(crate) files: Vec<PathBuf>,
+	/// What the models hold, once they're read.
+	pub(crate) holds: String,
+	pub(crate) step: Step,
+}
+
+/// The `Step` enum is one step of an [`Import`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+	/// The files are read and checked.
+	Reading,
+	/// The user picks the folder they go in.
+	Folder,
+	/// They're copied into this folder.
+	Adding(String),
+	/// The user picks what to do about files that are in `folder` with other contents, the assets `taken`.
+	Taken { folder: String, taken: Vec<String> },
+	/// The added model `id` bakes, and the palette grows, from `since` on, to the size of the window that shows it.
+	Opening { id: String, since: Instant },
+}
+
+impl Import {
+	/// What the palette says while it has nothing to ask, or `None` while it asks.
+	pub(crate) fn loading(&self) -> Option<Loading> {
+		match &self.step {
+			Step::Reading => Some(import::reading(&self.files)),
+			Step::Adding(folder) => Some(import::adding(&self.files, folder)),
+			Step::Opening { id, .. } => Some(Loading::baking(id)),
+			Step::Folder | Step::Taken { .. } => None,
+		}
+	}
+}
+
+/// How long the palette takes to slide from one step of an import to the next, in seconds.
+pub(crate) const SLIDE: f32 = 0.32;
+/// How long it takes to grow to the size of the window that takes its place.
+pub(crate) const GROW: Duration = Duration::from_millis(450);
+
 impl Scope {
+	/// Which of the palette's pages shows the scope. The palette slides to another page and changes in place on one.
+	pub(crate) fn page(&self) -> u8 {
+		match self {
+			Self::Import(import) => match import.step {
+				Step::Reading => 1,
+				Step::Folder => 2,
+				// The last two are one wait to the user.
+				Step::Adding(_) | Step::Opening { .. } => 3,
+				Step::Taken { .. } => 4,
+			},
+			_ => 0,
+		}
+	}
+
 	/// What the search field says while it's empty.
 	pub(crate) fn prompt(&self) -> Cow<'static, str> {
 		Cow::Borrowed(match self {
-			Self::Import(files) => return Cow::Owned(import::folder_prompt(files)),
-			Self::Replace { taken, folder, .. } => return Cow::Owned(import::taken_prompt(taken, folder)),
+			Self::Import(import) => {
+				return Cow::Owned(match &import.step {
+					Step::Taken { folder, taken } => import::taken_prompt(taken, folder),
+					_ => import::folder_prompt(&import.files),
+				});
+			}
 			Self::All => "Find something to place, a resource to open, or a setting",
 			Self::Place => "Find a mesh, prefab, or light to place",
 			Self::Explore => "Find a material, variant, or texture to open",
@@ -108,7 +161,6 @@ impl Scope {
 			Self::Folders(Create::Material) => "Find the folder the new material goes in, or type a new one",
 			Self::Folders(Create::Variant(_)) => "Find the folder the new variant goes in, or type a new one",
 			Self::Textures(_) => "Find the texture the parameter shows",
-			Self::Variants(_) => "Find the variant the material draws with",
 			Self::Gyms => "Find the level to pick an asset from",
 			Self::Waypoints => "Find the waypoint to go to",
 			Self::Entities => "Find an entity to look at",
@@ -117,7 +169,11 @@ impl Scope {
 
 	/// Whether the scope finds folders, which a search can also name a new one of.
 	fn finds_folders(&self) -> bool {
-		matches!(self, Self::Folders(_) | Self::Import(_))
+		match self {
+			Self::Folders(_) => true,
+			Self::Import(import) => import.step == Step::Folder,
+			_ => false,
+		}
 	}
 }
 
@@ -224,8 +280,6 @@ pub(crate) enum Kind {
 	Folder,
 	/// Replaces the files that are taken with those of the dropped models.
 	Replace,
-	/// Draws a model's material as the model's file describes it.
-	Generated,
 	/// Lists the folders again for dropped models whose files are taken in the one picked.
 	OtherFolder,
 	/// Lists the levels to browse as a gym.
@@ -270,7 +324,7 @@ impl Kind {
 			Self::NewLevel => NEW_LEVEL,
 			Self::NewMaterial => NEW_MATERIAL,
 			Self::NewVariant => NEW_VARIANT,
-			Self::Material | Self::Generated => PICK_ROOT_MATERIAL,
+			Self::Material => PICK_ROOT_MATERIAL,
 			Self::Folder | Self::OtherFolder => PICK_FOLDER,
 			Self::Replace => REPLACE_MODEL,
 			Self::BrowseGym => BROWSE_GYMS,
@@ -415,7 +469,6 @@ impl Entry {
 			| Kind::Folder
 			| Kind::OtherFolder
 			| Kind::Replace
-			| Kind::Generated
 			| Kind::BrowseGym
 			| Kind::Waypoint(_)
 			| Kind::SaveWaypoint

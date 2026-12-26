@@ -300,15 +300,20 @@ says Cmd+K.
 Bring a glTF model into your asset folder without leaving the editor. This works in development builds, on macOS,
 Windows, and Wayland.
 
-1. Drag one or more `.glb` or `.gltf` files from your file manager over the game's window while the editor is open. A
-   green frame shows that the editor can take them. A red one means that none of the files is a model.
-2. Drop the files, then pick the folder they go in; `/` is the asset folder itself. To put them in a folder that doesn't
-   exist yet, type its path, such as `props/kitchen`, and pick the **New folder** row.
+1. Drag one or more `.glb` or `.gltf` files from your file manager over the game's window while the editor is open. The
+   window dims, and a card in its middle says what a drop does. Its frame is green when the editor can take the files,
+   and red when none of them is a model.
+2. Drop the files. The palette opens and reads them. A model that can't be added says why here, before you pick anything.
+3. Pick the folder they go in; `/` is the asset folder itself. To put them in a folder that doesn't exist yet, type its
+   path, such as `props/kitchen`, and pick the **New folder** row. The line under the folders says what the files hold.
 
-   The editor copies each model with the buffers and textures it names, and bakes it. One model opens in a window of its
-   own, and several are listed in a message once they're ready.
-3. If the folder already has one of the files with other contents, choose what to do. **Pick another folder** leaves the
+   The editor copies each model with the buffers and textures it names, and bakes it. For one model, the palette grows
+   into the model's own window, which says that the model is on its way until it's baked. On Wayland, the desktop decides
+   where that window opens. Several models are listed in a message once they're ready.
+4. If the folder already has one of the files with other contents, choose what to do. **Pick another folder** leaves the
    old file alone. **Replace** writes over it, which you can't undo. The settings you gave the old model stay.
+
+Press Escape while the palette reads the files to add nothing.
 
 A `.gltf` that reads a file from outside its own folder isn't added. Export that model as `.glb`, which holds everything
 in one file.
@@ -322,8 +327,10 @@ button, and not one that replaced a file. Closing the window keeps everything.
 A glTF model's window lists its settings in the drawer on the right: detail levels, precision, lightmap UVs, images,
 impostor, hulls, and materials. To open the window again later, press Cmd+E and type the model's name.
 
-1. Click a switch to turn a setting on or off, or a field to change its value. A field with a few choices steps to the
-   next one. A field for a number or a name takes what you type once you press Enter.
+1. Click a switch to turn a setting on or off, or a field to change its value. A field with an
+   arrow opens a list of what it can be, with the current choice under the pointer. Type to search a long list. To step
+   through the choices without opening the list, hold Alt and scroll over the field. A field for a number or a name takes
+   what you type once you press Enter.
 2. To draw a material of the model with one of your variants, click its field under **Materials** and pick the variant.
    Pick **Generated** to go back to the material from the file.
 3. To go back to a group's defaults, click **Reset** beside its title.

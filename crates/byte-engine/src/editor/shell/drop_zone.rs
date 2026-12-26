@@ -1,17 +1,20 @@
-//! The drop zone: a frame around the main window that says what dropping the files dragged over it does.
+//! The drop zone: a frame around the main window, over a dimmed scene, and a card in its middle that says what dropping
+//! the files dragged over it does.
 
-use super::{Edge, Shell, look};
+use super::{Edge, Shell, find_icon, look};
 use crate::editor::kit;
-use crate::editor::kit::theme::{ACCENT_RGB, CORNER, DANGER, GLASS_MUTED, MARGIN, SQUIRCLE, TEXT, TextRole, hex, solid};
-use crate::editor::views::{drawer, palette};
+use crate::editor::kit::theme::{
+	ACCENT, ACCENT_LIGHT, ACCENT_RGB, CORNER, DANGER, MARGIN, SQUIRCLE, TEXT, TextRole, dim, hex, solid,
+};
+use crate::editor::views::{drawer, icons, palette};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::{ConcreteLayer, Sizing, flow};
 use crate::utils::RGBA;
 
-/// The height of the bar that says what a drop does.
-const HEIGHT: f32 = 44.0;
-/// The room between the bar's edge and its text.
-const PADDING: f32 = 18.0;
+/// The room between the card's edge and what it says, across and down.
+const PADDING: [f32; 2] = [56.0, 36.0];
+/// The side of the card's icon.
+const ICON: f32 = 56.0;
 
 /// Shows the zone while files are dragged over the window, for as long as the shell runs. It arrives and leaves as the
 /// palette does, and what it says stays in it while it leaves.
@@ -27,6 +30,7 @@ pub(super) async fn drop_zone(ctx: &mut EvaluationContext<Shell>) {
 				.padding(MARGIN, MARGIN)
 				.flow(flow::center)
 				.opacity(0.0)
+				.style([dim()])
 				// The system holds the pointer during a drag, and nothing here takes presses after one.
 				.hit_testable(false)
 		})
@@ -43,29 +47,37 @@ pub(super) async fn drop_zone(ctx: &mut EvaluationContext<Shell>) {
 				.style(edge(true))
 		})
 		.await;
-	let mut bar = kit::glass(&mut frame, "bar", |c| {
-		c.width(Sizing::fit())
-			.height(HEIGHT.into())
-			.padding(PADDING, 0.0)
-			.flow(flow::center)
+	let mut card = kit::glass(&mut frame, "card", |c| {
+		c.size(Sizing::fit())
+			.padding(PADDING[0], PADDING[1])
+			.flow(flow::centered_column)
 			.hit_testable(false)
 	})
 	.await;
-	let mut label = kit::label(&mut bar, "label", "", TextRole::Body).await;
+	let mark = find_icon(&card, icons::PLACE_MESH).await;
+	let mut picture = card
+		.element("picture")
+		.container(|c| c.width(ICON.into()).height((ICON + 14.0).into()).flow(flow::row).hit_testable(false))
+		.await;
+	kit::badge(&mut picture, &mark, ICON, [ACCENT_LIGHT, ACCENT]).await;
+	let mut title = kit::label(&mut card, "title", "", TextRole::Headline).await;
+	card.element("gap").container(|c| c.width(1.into()).height(8.into())).await;
+	let mut detail = kit::label(&mut card, "detail", "", TextRole::Body).await;
 
-	let (zone_id, bar_id) = (zone.id(), bar.id());
+	let (zone_id, card_id) = (zone.id(), card.id());
 	let shown = ctx
 		.animation(drawer::shown(0.0), move |frame, v| {
 			frame.update_container(zone_id, |c| c.opacity(v.current));
-			frame.update_container(bar_id, |c| c.transform(look(v.current, Edge::Bottom)));
+			frame.update_container(card_id, |c| c.transform(look(v.current, Edge::Bottom)));
 		})
 		.await;
 	let mut dropping = ctx.proactive(|shell: &Shell| shell.dropping.clone());
 	loop {
 		let dropping = dropping.next().await.clone();
-		if let Some(Dropping { text, taken }) = &dropping {
-			let color = if *taken { TEXT } else { GLASS_MUTED };
-			label.update_text(|t| t.content(text.clone()).style([solid(color)])).await;
+		if let Some(Dropping { title: says, detail: more, taken }) = &dropping {
+			let color = if *taken { TEXT } else { DANGER };
+			title.update_text(|t| t.content(says).style([solid(color)])).await;
+			detail.update_text(|t| t.content(more)).await;
 			frame.update_container(|c| c.style(edge(*taken))).await;
 		}
 		shown
@@ -77,7 +89,8 @@ pub(super) async fn drop_zone(ctx: &mut EvaluationContext<Shell>) {
 /// The `Dropping` struct is what the drop zone says about the files dragged over the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Dropping {
-	pub(crate) text: String,
+	pub(crate) title: String,
+	pub(crate) detail: String,
 	/// Whether dropping them adds something.
 	pub(crate) taken: bool,
 }

@@ -189,7 +189,7 @@ impl ScrollMotion {
 		let length = [element.size.x(), element.size.y()];
 		// How far the containers already revealed, inside the one at hand, move the box.
 		let mut moved = [0.0; 2];
-		for ancestor in tree.ancestors(target).skip(1) {
+		for ancestor in tree.ancestors_in_layer(target).skip(1) {
 			let Some((index, range)) = range_of(tree, layout, ancestor) else {
 				continue;
 			};
@@ -372,7 +372,7 @@ impl ScrollMotion {
 			return;
 		};
 		// An axis the scroll doesn't include has an end of 0, so it never takes a delta.
-		let owner = tree.ancestors(over).find_map(|id| {
+		let owner = tree.ancestors_in_layer(over).find_map(|id| {
 			let (_, range) = range_of(tree, layout, id)?;
 			let position = self.states.get(&id).map_or([0.0; 2], State::position);
 			let takes = (0..2).any(|axis| {
@@ -431,7 +431,7 @@ impl ScrollMotion {
 /// Returns the innermost of `source` and its ancestors whose scroll `accepts`, as a gesture or a press picks the
 /// container it scrolls.
 pub(super) fn innermost_scroll(tree: &RetainedTree, source: Id, accepts: impl Fn(Id, Scroll) -> bool) -> Option<Id> {
-	tree.ancestors(source)
+	tree.ancestors_in_layer(source)
 		.find(|&id| tree.container(id).and_then(|container| container.scroll()).is_some_and(|scroll| accepts(id, scroll)))
 }
 

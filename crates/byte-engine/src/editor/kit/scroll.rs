@@ -12,7 +12,7 @@ const MARGIN: f32 = 2.0;
 /// The shortest the bar gets, so it's still seen beside a very long list.
 const SHORTEST: f32 = 24.0;
 /// The room an entry beside the bar leaves it: the bar, and its margin on both sides.
-const ROOM: f32 = WIDTH + MARGIN * 2.0;
+pub(super) const ROOM: f32 = WIDTH + MARGIN * 2.0;
 
 /// Declares a scroll bar over the right edge of `container`, which scrolls down with
 /// [`Properties::scroll`](crate::ui::Properties::scroll). It follows the content on its own, shows only while there's
@@ -71,6 +71,14 @@ fn inset(entry: [f32; 2], bar: [f32; 2]) -> f32 {
 	(ROOM - gap).max(0.0)
 }
 
+/// How much an entry narrows for the bar of the container it's in, for one that's lit without the pointer on it; see
+/// [`make_way`] otherwise. `entry` is where it starts and ends in the content, and the rest is as [`place`] takes it.
+pub(super) fn way(entry: [f32; 2], visible: f32, overflow: f32, scrolled: f32) -> f32 {
+	place(visible, overflow, scrolled).map_or(0.0, |(top, height)| {
+		inset(entry.map(|end| end - scrolled), [top, top + height])
+	})
+}
+
 /// Declares the bar under `ctx`, the scrolling container, and keeps it matching the container's extent and scroll.
 async fn follow<C: 'static>(ctx: &mut EvaluationContext<C>, placed: impl Fn(&mut C, Option<[f32; 2]>) + Clone + 'static) {
 	// Out of the container's flow, so it doesn't scroll with the content.
@@ -123,7 +131,7 @@ fn place(visible: f32, overflow: f32, scrolled: f32) -> Option<(f32, f32)> {
 
 #[cfg(test)]
 mod tests {
-	use super::{ROOM, inset, place};
+	use super::{ROOM, inset, place, way};
 
 	#[test]
 	fn an_entry_makes_way_as_the_bar_arrives() {
@@ -135,6 +143,12 @@ mod tests {
 			"The bar nears it."
 		);
 		assert_eq!(inset([100.0, 126.0], [40.0, 64.0]), 0.0, "The bar is away.");
+
+		// A container 100 tall over 400 of content has a bar 25 tall.
+		assert_eq!(way([0.0, 26.0], 100.0, 300.0, 0.0), ROOM, "The bar is beside the first.");
+		assert_eq!(way([52.0, 78.0], 100.0, 300.0, 0.0), 0.0, "The third is under it.");
+		assert_eq!(way([374.0, 400.0], 100.0, 300.0, 300.0), ROOM, "At the end it's beside the last.");
+		assert_eq!(way([0.0, 26.0], 100.0, 0.0, 0.0), 0.0, "There's no bar when everything fits.");
 	}
 
 	#[test]

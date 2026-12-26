@@ -8,7 +8,7 @@
 use std::sync::mpsc::TryRecvError;
 
 use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
-use resource_management::asset::import::{IMPORTED_EXTENSIONS, ModelImport, ModelPart};
+use resource_management::asset::import::{IMPORTED_EXTENSIONS, ModelImport, ModelPart, ModelSummary};
 use resource_management::asset::{Asset, ModelSource, ResolvedImageSettings};
 use resource_management::resources::geometry::mesh::Mesh;
 
@@ -97,6 +97,12 @@ enum Job {
 		parts_done: Option<Result<Vec<ModelPart>, String>>,
 		mesh: Option<AsyncRequest<Mesh>>,
 		mesh_done: Option<Result<Mesh, String>>,
+	},
+	/// Reads and checks dropped models, before the user picks a folder for them.
+	Check {
+		files: Vec<Awaited<PathBuf, ModelSummary>>,
+		/// When the palette began to say so.
+		since: Instant,
 	},
 	/// Copies dropped models into a folder, in order.
 	Import {
@@ -204,6 +210,14 @@ enum Job {
 		parts: Option<AsyncRequest<Vec<ModelPart>>>,
 		parts_done: Option<Result<Vec<ModelPart>, String>>,
 	},
+	/// Lists the game's material variants, for a model's window to offer for its materials.
+	ListVariants {
+		window: Option<Handle>,
+		assets: Option<AsyncRequest<Vec<Asset>>>,
+		assets_done: Option<Result<Vec<Asset>, String>>,
+		headers: Option<AsyncRequest<Vec<MaterialHeader>>>,
+		headers_done: Option<Result<Vec<MaterialHeader>, String>>,
+	},
 	/// Deletes the files an import created, then closes its window.
 	RemoveImport {
 		window: Option<Handle>,
@@ -216,10 +230,10 @@ enum Job {
 }
 
 impl Job {
+	/// The asset the user waits for with nothing else on screen to say so: a mesh's window and an import's palette do.
 	fn awaited_id(&self) -> Option<&str> {
 		match self {
-			Self::OpenMesh { id, .. }
-			| Self::PlaceMesh { id, .. }
+			Self::PlaceMesh { id, .. }
 			| Self::PlacePrefab { id, .. }
 			| Self::SpawnPrefab { id, .. }
 			| Self::OpenGraph { id, .. }
@@ -227,10 +241,6 @@ impl Job {
 			| Self::OpenVariantParent { id, .. }
 			| Self::OpenTexture { id, .. }
 			| Self::OpenGym { id, .. } => Some(id.as_str()),
-			Self::Import { files, .. } => {
-				let (file, ..) = files.iter().find(|(_, request, _)| request.is_some())?;
-				file.file_name()?.to_str()
-			}
 			Self::BakeImported { models, .. } => {
 				let (id, ..) = models.iter().find(|(_, request, _)| request.is_some())?;
 				Some(id.as_str())
@@ -266,6 +276,8 @@ impl Preparing {
 
 	/// Opens the model `id`, which a drop added by creating the files `created`, as [`Self::open_mesh`] does.
 	pub(super) fn open_imported(&mut self, inspector: &DefaultInspector, id: &str, created: Vec<String>) {
+		// What a replaced model still had to answer isn't about the new one.
+		self.jobs.retain(|job| !matches!(job, Job::OpenMesh { id: of, .. } if of == id));
 		self.read_mesh(inspector, id, Some(created));
 	}
 
@@ -283,6 +295,14 @@ impl Preparing {
 			parts_done: None,
 			mesh: Some(inspector.mesh_async(id)),
 			mesh_done: None,
+		});
+	}
+
+	/// Starts reading the dropped `files` to check them.
+	pub(super) fn check(&mut self, inspector: &DefaultInspector, files: &[PathBuf]) {
+		self.jobs.push(Job::Check {
+			files: files.iter().map(|file| (file.clone(), Some(inspector.check_model_async(file)), None)).collect(),
+			since: Instant::now(),
 		});
 	}
 
@@ -512,6 +532,17 @@ impl Preparing {
 		});
 	}
 
+	/// Queues listing the game's material variants for `window`.
+	pub(super) fn list_variants(&mut self, inspector: &DefaultInspector, window: Option<Handle>) {
+		self.jobs.push(Job::ListVariants {
+			window,
+			assets: Some(inspector.assets_async(&["Variant"])),
+			assets_done: None,
+			headers: Some(inspector.material_headers_async()),
+			headers_done: None,
+		});
+	}
+
 	/// Queues deleting the files `created` for the model `id`, the newest first, so nothing is left that names a file
 	/// that's gone. What `window` still waited for is given up.
 	pub(super) fn remove_import(
@@ -549,6 +580,8 @@ impl Preparing {
 impl EditorRuntime {
 	/// Polls all in-flight non-blocking inspector requests without blocking and applies any completed results.
 	pub(super) fn adopt_prepared(&mut self) {
+		// The window an added model shows in opens once the palette has grown to its size.
+		let growing = self.growing();
 		let mut index = 0;
 		while index < self.state.preparing.jobs.len() {
 			let done = match &mut self.state.preparing.jobs[index] {
@@ -696,6 +729,7 @@ impl EditorRuntime {
 					}
 				}
 				Job::OpenMesh {
+					id,
 					model,
 					model_done,
 					parts,
@@ -707,7 +741,7 @@ impl EditorRuntime {
 					poll_opt(model, model_done);
 					poll_opt(parts, parts_done);
 					poll_opt(mesh, mesh_done);
-					model.is_none() && parts.is_none() && mesh.is_none()
+					model.is_none() && parts.is_none() && mesh.is_none() && growing.as_ref() != Some(id)
 				}
 				Job::EditModel {
 					writes,
@@ -726,10 +760,23 @@ impl EditorRuntime {
 					poll_opt(parts, parts_done);
 					parts.is_none()
 				}
+				Job::ListVariants {
+					assets,
+					assets_done,
+					headers,
+					headers_done,
+					..
+				} => {
+					poll_opt(assets, assets_done);
+					poll_opt(headers, headers_done);
+					assets.is_none() && headers.is_none()
+				}
 				Job::RemoveImport { removed, removed_done, .. } => {
 					poll_opt(removed, removed_done);
 					removed.is_none()
 				}
+				// A small file is read in no time, and the step has to be seen to be followed.
+				Job::Check { files, since } => poll_all(files) && since.elapsed() >= import::READING_SHOWS,
 				Job::Import { files, .. } => poll_all(files),
 				Job::BakeImported { models, .. } => poll_all(models),
 				Job::Palette(load) => load.poll(),
@@ -861,7 +908,7 @@ impl EditorRuntime {
 						match opened {
 							Ok(variant) => {
 								self.state
-									.queue_resource(&id, Layer::Variant(variant), Some(PendingPreview::Material));
+									.queue_resource(&id, Layer::Variant(variant), Some(PreviewSubject::Material(id.clone())));
 							}
 							Err(error) => log::warn!("The editor couldn't open the variant. {error}"),
 						}
@@ -955,12 +1002,7 @@ impl EditorRuntime {
 					// A model that can't be read can't be baked either, and the mesh's error says why.
 					let model = model_done.and_then(Result::ok);
 					let parts = parts_done.and_then(Result::ok).unwrap_or_default();
-					// A window open on the model shows what a drop has just replaced.
-					if imported.is_some() {
-						self.close_resource(&id);
-					}
-					self.state
-						.show_mesh(&mut self.ui.engine, &id, imported, model.map(|model| (model, parts)), mesh);
+					self.show_mesh(&id, imported, model.map(|model| (model, parts)), mesh);
 				}
 				Job::EditModel {
 					window,
@@ -1023,6 +1065,27 @@ impl EditorRuntime {
 						Err(error) => toast_failure(engine, error),
 					}
 				}
+				Job::ListVariants {
+					window,
+					assets_done: Some(assets),
+					headers_done: Some(headers),
+					..
+				} => {
+					let Some(engine) = self.engine_for_window(window) else {
+						continue;
+					};
+					let listed = assets.and_then(|assets| {
+						let headers = headers?;
+						Ok(super::create::variants(&assets, &headers).map(|asset| asset.id.clone()).collect())
+					});
+					if let Err(error) = &listed {
+						toast_failure(engine, &format!("The editor couldn't list the material variants. {error}"));
+					}
+					// An empty list still offers the generated material.
+					if let Some(model) = engine.ctx_mut().layers.mesh_mut().and_then(|mesh| mesh.model.as_mut()) {
+						model.variants = Some(listed.unwrap_or_default());
+					}
+				}
 				Job::RemoveImport {
 					window,
 					id,
@@ -1040,8 +1103,16 @@ impl EditorRuntime {
 						}
 					}
 				},
+				Job::Check { files, .. } => self.state.finish_check(&mut self.ui.engine, answers(files)),
 				Job::Import { folder, replace, files } => {
-					self.state.finish_import(&mut self.ui.engine, &folder, replace, answers(files));
+					let files = answers(files);
+					// A window open on a model that was replaced shows the old one.
+					for (_, result) in &files {
+						if let Ok(ModelImport::Added { id, .. }) = result {
+							self.close_resource(id);
+						}
+					}
+					self.state.finish_import(&mut self.ui.engine, &folder, replace, files);
 				}
 				Job::BakeImported { folder, models } => {
 					self.state

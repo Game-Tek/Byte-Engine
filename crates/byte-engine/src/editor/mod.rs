@@ -243,17 +243,15 @@ struct ResourceWindow {
 	opening_preview: Option<u64>,
 }
 
-/// Preview subject queued for a resource window opened during action dispatch.
-enum PendingPreview {
-	Material,
-	Mesh(crate::math::AABB<resource_management::resources::ModelSpace>),
-}
-
 /// Resource window queued by [`EditorState`] to be opened on [`EditorRuntime`] without borrowing `resources`.
 struct PendingResource {
 	id: String,
 	layer: Layer,
-	preview: Option<PendingPreview>,
+	/// What the window shows on the preview stage, when the layer has something to show there.
+	preview: Option<PreviewSubject>,
+	/// Whether it opens over the middle of the main window, where the palette grew to its size, instead of where the
+	/// platform puts it.
+	over: bool,
 }
 
 /// Dedicated-thread runtime owning the main overlay UI, resource windows, and [`EditorState`].
@@ -557,6 +555,7 @@ impl EditorRuntime {
 		self.state.find_shown(&mut self.ui.engine, false);
 		self.state.poll_pick(&mut self.ui.engine);
 		self.state.report_settings();
+		self.open_grown();
 		self.adopt_prepared();
 		self.state.move_carry(&mut self.ui.engine);
 		self.state.fly_camera(&mut self.ui.engine);
@@ -626,6 +625,8 @@ impl EditorRuntime {
 				HostEvent::UiAdopted { window: Some(window) } => {
 					if let Some(resource) = self.resources.iter_mut().find(|resource| resource.window == window) {
 						resource.ui.in_flight = false;
+						// Its first picture is on screen, right over the palette that grew to its place.
+						import::take_over(&mut self.ui.engine, &resource.asset);
 					}
 				}
 				HostEvent::Preferences { motion, text_scale } => {
@@ -983,6 +984,8 @@ impl EditorRuntime {
 
 	/// Frees the stage slot a closed resource window previewed in.
 	fn release(&mut self, resource: &ResourceWindow) {
+		// A window closed before its first picture leaves nothing for the palette to give way to.
+		import::take_over(&mut self.ui.engine, &resource.asset);
 		if let Some(preview) = &resource.preview {
 			self.state.host.send(OverlayCommand::ClosePreview(preview.slot));
 		}
@@ -991,10 +994,14 @@ impl EditorRuntime {
 	/// Opens any resource windows queued during action handling, deduplicating already-open assets.
 	fn open_pending_resources(&mut self) {
 		let pending = std::mem::take(&mut self.state.pending_resources);
+		// A closed editor closes its windows.
+		if !self.ui.engine.ctx().layers.open() {
+			return;
+		}
 		// The window opens on the main window's display, and is sized in pixels.
 		let scale = self.ui.engine.ctx().scale;
 		let extent = RESOURCE_WINDOW.map(|side| (side as f32 * scale).round() as u32);
-		for PendingResource { id, layer, preview } in pending {
+		for PendingResource { id, layer, preview, over } in pending {
 			if self.resources.iter().any(|resource| resource.asset == id) {
 				continue;
 			}
@@ -1003,6 +1010,7 @@ impl EditorRuntime {
 				window,
 				title: id.clone(),
 				extent,
+				over,
 			});
 			let mut shell = Shell::new(Size::new(RESOURCE_WINDOW[0], RESOURCE_WINDOW[1]), self.state.icons.clone());
 			shell.layers.push(layer);
@@ -1012,19 +1020,8 @@ impl EditorRuntime {
 			engine.set_waker(self.state.waker.clone().into());
 			engine.mount(async |root| shell::window(root).await);
 
-			let opening_preview = preview.map(|preview| {
-				let token = self.state.next_preview_token();
-				let subject = match preview {
-					PendingPreview::Material => PreviewSubject::Material(id.clone()),
-					PendingPreview::Mesh(bounds) => PreviewSubject::Mesh(id.clone(), bounds),
-				};
-				self.state.host.send(OverlayCommand::OpenPreview {
-					token,
-					subject,
-					extent,
-				});
-				token
-			});
+			engine.ctx_mut().scale = scale;
+			let opening_preview = preview.map(|subject| self.state.open_preview(engine.ctx(), subject));
 
 			self.resources.push(ResourceWindow {
 				window,
@@ -1044,12 +1041,32 @@ impl EditorState {
 		token
 	}
 
+	/// Asks for a picture of `subject` that fills the window of `shell`, and returns the token its answer carries.
+	fn open_preview(&mut self, shell: &Shell, subject: PreviewSubject) -> u64 {
+		let token = self.next_preview_token();
+		let extent = [shell.viewport.x(), shell.viewport.y()].map(|side| (side * shell.scale).round().max(1.0) as u32);
+		self.host.send(OverlayCommand::OpenPreview { token, subject, extent });
+		token
+	}
+
+	/// Queues a window titled `id` that says the mesh is on its way, `over` the middle of the main window or wherever the
+	/// platform puts it.
+	fn queue_loading(&mut self, id: &str, over: bool) {
+		self.pending_resources.push(PendingResource {
+			id: id.to_owned(),
+			layer: Layer::Loading(views::layers::Loading::baking(id)),
+			preview: None,
+			over,
+		});
+	}
+
 	/// Queues `layer` (and optional preview) to open in a dedicated window titled `id`.
-	fn queue_resource(&mut self, id: &str, layer: Layer, preview: Option<PendingPreview>) {
+	fn queue_resource(&mut self, id: &str, layer: Layer, preview: Option<PreviewSubject>) {
 		self.pending_resources.push(PendingResource {
 			id: id.to_owned(),
 			layer,
 			preview,
+			over: false,
 		});
 	}
 
@@ -1135,6 +1152,8 @@ impl EditorState {
 					} else {
 						self.speed = interaction::fly::throttle(self.speed, v);
 					}
+				} else if self.held.contains(interaction::bindings::Key::Alt) {
+					engine.adjust(UiVector::new(0.0, v));
 				} else {
 					engine.update_scroll_state(UiVector::new(0.0, v));
 				}
@@ -1835,10 +1854,15 @@ impl EditorState {
 		let field_key = match key {
 			interaction::bindings::Key::Enter => Some(Key::Enter),
 			interaction::bindings::Key::Escape => Some(Key::Escape),
+			interaction::bindings::Key::Up => Some(Key::Up),
+			interaction::bindings::Key::Down => Some(Key::Down),
 			_ => None,
 		};
-		if let Some(field_key) = field_key {
-			engine.update_key_state(field_key, down);
+		match field_key {
+			// A held arrow moves on through a list.
+			Some(arrow @ (Key::Up | Key::Down)) if repeat => engine.repeat_key(arrow),
+			Some(field_key) => engine.update_key_state(field_key, down),
+			None => {}
 		}
 		if key.modifier() {
 			let pointer = self.pointer;
@@ -1895,6 +1919,8 @@ impl EditorState {
 				self.point_in_gym(engine, phase, pointer);
 				return true;
 			}
+			// A step that only waits has no rows, and leaves as it's done or on Escape.
+			Some(Layer::Palette(_)) if engine.ctx().layers.import().is_some_and(|import| import.loading().is_some()) => return true,
 			Some(Layer::Palette(_) | Layer::Setting(_)) => {}
 			_ => return false,
 		}
@@ -2136,6 +2162,7 @@ impl EditorState {
 							.create_parts(&self.inspector, window, &mesh.id, model.picked.clone());
 					}
 				}
+				shell::ShellAction::ListVariants => self.preparing.list_variants(&self.inspector, window),
 				shell::ShellAction::RemoveImport => {
 					// What's still being made isn't among the files to delete yet.
 					if let Some(mesh) = engine.ctx().layers.mesh()
@@ -2758,10 +2785,6 @@ fn start_palette_load(
 		Scope::Textures(_) => {
 			load.assets = Some(inspector.assets_async(&["Image", "Flipbook"]));
 		}
-		Scope::Variants(_) => {
-			load.assets = Some(inspector.assets_async(&["Variant"]));
-			load.headers = Some(inspector.material_headers_async());
-		}
 		Scope::Gyms => {
 			load.levels = Some(inspector.source_assets_async("level"));
 		}
@@ -2776,7 +2799,7 @@ fn start_palette_load(
 		Scope::Place => {
 			load.assets = Some(inspector.assets_async(&["Mesh", "Prefab"]));
 		}
-		Scope::Configure | Scope::Waypoints | Scope::Entities | Scope::Replace { .. } => {}
+		Scope::Configure | Scope::Waypoints | Scope::Entities => {}
 	}
 	load
 }
@@ -2839,11 +2862,6 @@ fn build_loaded_palette(
 				.collect();
 		}
 		Scope::Textures(_) => return textures(assets).collect(),
-		Scope::Variants(_) => {
-			entries.push(Entry::new("Generated from the model", Kind::Generated));
-			entries.extend(create::variants(assets, headers).map(|asset| Entry::asset(asset, Kind::Variant)));
-			return entries;
-		}
 		Scope::Gyms => {
 			if let Some(result) = &load.levels_done {
 				match result {
@@ -2862,7 +2880,7 @@ fn build_loaded_palette(
 			}
 			return entries;
 		}
-		Scope::Waypoints | Scope::Entities | Scope::Replace { .. } => return entries,
+		Scope::Waypoints | Scope::Entities => return entries,
 		Scope::All | Scope::Place => {}
 	}
 	entries.extend(of_class(assets, "Mesh").map(|asset| Entry::asset(asset, Kind::Mesh)));

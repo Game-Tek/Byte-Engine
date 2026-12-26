@@ -232,3 +232,45 @@ fn a_cancel_ends_a_scroll_where_the_content_stands() {
 	assert!(settle(&mut engine, 20));
 	assert_eq!((first_row(&engine), engine.ctx().clicks), ((-20.0, -20.0), 0));
 }
+
+/// A press, a wheel, and a focus inside a layer opened from a list never move the list the layer covers.
+#[test]
+fn scrolling_inside_a_layer_leaves_the_list_that_holds_it() {
+	let mut engine = mount(Feed::default(), async |ctx| {
+		let mut panel = ctx.element("panel").container(|c| c.width(128.into()).height(60.into()).flow(flow::column).scroll(Scroll::y())).await;
+		let mut first = panel.element("r0").container(row).await;
+		for key in ["r1", "r2", "r3"] {
+			panel.element(key).container(row).await;
+		}
+		let mut layer = first.element("layer").container(|c| {
+			row(c).height(100.into()).depth(crate::ui::Depth::absolute(1))
+		}).await;
+		layer.request_focus().await;
+	});
+	frame(&mut engine, MediaTime::ZERO);
+	engine.pointer_moved(window(10.0, 90.0));
+	engine.update_scroll_state(UiVector::new(0.0, -30.0));
+	frame(&mut engine, step());
+	assert!(settle(&mut engine, 2000));
+	drag(&mut engine, 50.0, &[42.0, 34.0]);
+	assert!(settle(&mut engine, 2000));
+	assert_eq!(first_row(&engine), (0.0, 0.0));
+}
+
+#[test]
+fn an_adjustment_bubbles_with_its_delta_and_scrolls_nothing() {
+	let mut engine = mount(Feed::default(), async |ctx| {
+		let mut panel = ctx.element("panel").container(|c| c.width(128.into()).height(60.into()).flow(flow::column).scroll(Scroll::y())).await;
+		for key in ["r0", "r1", "r2"] {
+			panel.element(key).container(row).await;
+		}
+		let delta = panel.on(Events::Adjusted).await.delta.unwrap();
+		ctx.with(move |feed: &mut Feed| feed.to = Some(Offset::new(delta.x, delta.y))).await;
+	});
+	frame(&mut engine, MediaTime::ZERO);
+	engine.pointer_moved(window(10.0, 10.0));
+	engine.adjust(UiVector::new(0.0, -30.0));
+	frame(&mut engine, step());
+	assert_eq!(engine.ctx().to, Some(Offset::new(0.0, -30.0)));
+	assert_eq!(first_row(&engine), (0.0, 0.0));
+}

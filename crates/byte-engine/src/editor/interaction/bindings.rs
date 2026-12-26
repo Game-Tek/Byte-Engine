@@ -440,7 +440,7 @@ fn at_home(s: &Situation) -> bool {
 fn resource_view(s: &Situation) -> bool {
 	matches!(
 		s.top(),
-		Some(Layer::Graph(_) | Layer::Texture(_) | Layer::Variant(_) | Layer::Mesh(_))
+		Some(Layer::Graph(_) | Layer::Texture(_) | Layer::Variant(_) | Layer::Mesh(_) | Layer::Loading(_))
 	)
 }
 

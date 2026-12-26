@@ -56,6 +56,9 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   sizes, and style recipes, such as `raised(hovered)`. A component picks a
   recipe by role and state and never takes raw colors; copy picks a
   `TextRole`. The theme is fixed at compile time.
+- **Dropdowns.** One `Select` serves every setting with a few known values. It
+  opens its list, searches it, and steps through it with Alt held, while the
+  view says what there is to pick and waits for the pick.
 - **Fields.** One `Field` serves every value the user edits in place, from an
   entity's position to an input of a graph's node, so they all look, scrub, and
   type alike. A caption stands at its left and a value at its right. Typing
@@ -162,9 +165,14 @@ whether it holds a mesh, so an unbaked one also reads its class, and one that
 holds no mesh is removed again.
 
 Files dropped on the main window arrive as `HostEvent::Files` (`editor/import.rs`). The window takes drops only while the
-editor is open, so a running game never receives one. The folder question and the replace question are palette scopes,
-`Scope::Import` and `Scope::Replace`. The copying is `AssetManager::import_model`'s, which checks every target before it
+editor is open, so a running game never receives one. One palette scope, `Scope::Import`, holds how far the import has
+come as a `Step`, and `shell.rs::palette_panel` slides from one step's page to the next. The last step grows the palette
+to the size of the model's window, which `EditorRuntime::open_grown` then opens over the middle of the main one. The
+palette closes when that window's first picture is on screen, so nothing shows between the two. The copying is `AssetManager::import_model`'s, which checks every target before it
 writes and writes the model last, so a bake that starts as soon as the model appears finds the files it names.
+
+A mesh's window opens before its mesh is read, on `Layer::Loading`, and `EditorRuntime::show_mesh` puts the mesh, or why
+there's none, in that layer's place. The palette and the window draw the wait with the same view, `shell/loading_view.rs`.
 
 A model's window (`shell/mesh_view.rs`, `shell/model_settings.rs`, `shell/model_parts.rs`) draws what
 `views/model.rs` holds: the rows, and the edit that a click or a typed value makes. A setting shows as soon as it's
@@ -178,6 +186,7 @@ A change must keep these rules:
 | Rule | Why |
 | --- | --- |
 | Never replace a file in the asset folder without asking. | Nothing keeps the old contents, so the user couldn't get them back. |
+| Say on screen what every wait is for, where its result shows. | A wait that shows somewhere else is easy to miss. |
 | List what can be used through `assets_async`, in one call for all its classes. | Keeps palette opening instant and avoids blocking the editor or game thread. |
 | Never ask for the thumbnail of an unbaked asset. | A thumbnail bakes its source, so browsing would start bakes. |
 | Never delete a file the drop or its window didn't create. | Removing an import can't be undone, and the folder may hold the user's own files. |

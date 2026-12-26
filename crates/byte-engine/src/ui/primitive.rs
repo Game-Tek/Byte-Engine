@@ -7,6 +7,10 @@ use crate::ui::{
 pub enum Events {
 	Actuated,
 	Scrolled,
+	/// The user asked to change the value under the pointer by scrolling over it, as with Alt held; see
+	/// [`Engine::adjust`](crate::ui::Engine::adjust). Delivered like [`Self::Scrolled`], with the same
+	/// [`super::UiEvent::delta`], but nothing scrolls.
+	Adjusted,
 	/// The pointer was pressed on this element and the engine holds it until
 	/// release or cancellation. Delivered to the surface under the press.
 	Grabbed,
@@ -45,6 +49,13 @@ pub enum Key {
 	Escape,
 	Backspace,
 	Enter,
+	Up,
+	Down,
+}
+
+impl Key {
+	/// How many keys there are.
+	pub(crate) const COUNT: usize = Self::Down as usize + 1;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

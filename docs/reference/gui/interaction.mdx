@@ -10,6 +10,7 @@ icon: MousePointerClick
 | --- | --- | --- | --- |
 | Actuated | Once per release since the last evaluation that ended a press without activating a drag, over the pressed surface; and once per Enter release that ends an Enter press on the same focused element; see [Accept](/docs/reference/gui/focus#accept) | The pressed surface, or the accepted element, no bubbling | |
 | Scrolled | Once per scroll recorded since the last evaluation | The surface under the cursor, then each ancestor | The scroll delta |
+| Adjusted | Once per adjustment recorded since the last evaluation: a scroll the application took as a change of the value under the pointer, such as with Alt held. No container scrolls. | The surface under the cursor, then each ancestor | The scroll delta |
 | Grabbed | When a press finds a surface and no source is held | The pressed surface, at once | |
 | Dragged | At the start of an evaluation, when the capture is active and the pointer moved | The held source | The offset from the press point |
 | Dropped | When a release produces a drop | The surface under the release point in the last evaluated frame, excluding the source, then each ancestor | The released source |
@@ -18,7 +19,7 @@ icon: MousePointerClick
 | Pointer exited | Before the entries of the same evaluation | The previous surface, then each ancestor that no longer contains the pointer | |
 | Focus blocked | Once per directional move that has a source and leaves focus in place, repeats included; see [Directional moves](/docs/reference/gui/focus#directional-moves) | The move's source, then each ancestor | |
 
-Key events carry a key, either escape, backspace, or enter, and fire only on a press.
+Key events carry a key, one of escape, backspace, enter, up, and down, and fire only on a press.
 Text edit events carry one inserted or one deleted character; a deletion is
 queued only when the focused element is a text field with content.
 
@@ -31,7 +32,7 @@ Within one evaluation: a changed size cancels any drag; the pointer syncs;
 drag and drop events route; the frame counter advances and due timers and
 frame waits wake; ready tasks run; if the application context was written,
 polled values are read again and the tasks whose value changed run;
-[placement](/docs/reference/gui/layout#placement-motion) springs and [scrolls](/docs/reference/gui/layout#scrolling) move; layout runs; hover, click, and scroll events route; hover focus applies;
+[placement](/docs/reference/gui/layout#placement-motion) springs and [scrolls](/docs/reference/gui/layout#scrolling) move; layout runs; hover, click, scroll, and adjusted events route; hover focus applies;
 directional moves apply; Enter accepts route; the focused element's keys and text
 edits route; kept focus applies; the pressed state updates; ready tasks run
 again.

@@ -19,8 +19,8 @@ pub(crate) const INSET: f32 = 8.0;
 pub(crate) const CORNER: f32 = CONTROL_CORNER + INSET;
 /// The corner radius of a control inside a panel, such as a field, a row, or a button.
 pub(crate) const CONTROL_CORNER: f32 = 9.0;
-/// The exponent of every rounded corner in the editor, pills and knobs included, which makes it a squircle; only a
-/// graph's plugs are circles. A squircle fills more of its corner than a circle does, so it takes a larger radius to
+/// The exponent of the editor's rounded corners, which makes them squircles; only a graph's plugs, and switches and
+/// sliders with their knobs, are fully round. A squircle fills more of its corner than a circle does, so it takes a larger radius to
 /// look as round.
 pub(crate) const SQUIRCLE: f32 = 4.0;
 /// The height of a panel's title row.
@@ -61,6 +61,8 @@ pub(crate) const ON_ACCENT: RGBA = hex(0x0B2413, 1.0);
 /// picks a role instead of a size and a color. Pass it to [`crate::editor::kit::label`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TextRole {
+	/// The one thing a whole panel or window says, such as what a drop does.
+	Headline,
 	/// A panel's, a block's, or a button's title.
 	Title,
 	/// Ordinary copy, such as a row's name or a field's text.
@@ -77,6 +79,7 @@ impl TextRole {
 	/// The font size, color, and font the role draws with.
 	pub(crate) const fn look(self) -> (f32, RGBA, Option<&'static str>) {
 		match self {
+			TextRole::Headline => (22.0, TEXT, None),
 			TextRole::Title => (13.0, TEXT, None),
 			TextRole::Body => (12.0, TEXT, None),
 			TextRole::Label => (12.0, MUTED, None),
@@ -308,17 +311,41 @@ pub(crate) fn channel(on: f32) -> [ConcreteLayer; 5] {
 	]
 }
 
-/// A knob, as a switch or a slider moves: a dome lit from above, bright at its crown and shaded toward its base, that
-/// casts a soft shadow into the channel under it.
-pub(crate) fn cap() -> [ConcreteLayer; 4] {
+/// A knob of white glass, as a switch or a slider moves: the channel under it shines through toward its base, and
+/// through all of it as it's `held`, from 0 to 1. Its edge catches the light, and it floats on a soft shadow.
+pub(crate) fn knob(held: f32) -> [ConcreteLayer; 5] {
+	let clear = |rest: f32, pressed: f32| rest + (pressed - rest) * held;
 	[
 		ConcreteLayer::default()
-			.color(hex(0x000000, 0.6).into())
-			.drop_shadow([0.0, 1.5], 1.5),
-		ConcreteLayer::default().color(vertical(hex(0xF7F7F9, 1.0), hex(0xA9ADB6, 1.0))),
-		top_highlight(0.9),
-		hairline(0.45),
+			.color(hex(0x000000, 0.35).into())
+			.drop_shadow([0.0, 1.5], 4.0),
+		ConcreteLayer::default().color(vertical(
+			hex(0xFFFFFF, clear(0.98, 0.6)),
+			hex(0xF2F4F8, clear(0.78, 0.3)),
+		)),
+		// The light the glass gathers along its base, as a lens does.
+		ConcreteLayer::default()
+			.color(hex(0xFFFFFF, 0.85).into())
+			.inset_shadow([0.0, -1.0], 1.5),
+		top_highlight(1.0),
+		ConcreteLayer::default().color(vertical(hex(0xFFFFFF, 0.95), hex(0xFFFFFF, 0.45))).stroke(0.75),
 	]
+}
+
+/// A switch's track, `on` from 0 to 1: a soft gray that fills with the accent, with only a hint of depth.
+pub(crate) fn track(on: f32) -> [ConcreteLayer; 3] {
+	[
+		solid(hex(0x3A3B42, 1.0)),
+		ConcreteLayer::default().color(vertical(hex(0x37C95B, on), hex(ACCENT_RGB, on))),
+		ConcreteLayer::default()
+			.color(hex(0x000000, 0.28).into())
+			.inset_shadow([0.0, 1.0], 2.5),
+	]
+}
+
+/// The shade over the window behind an open list, which leaves the list as the one thing to look at.
+pub(crate) fn dim() -> ConcreteLayer {
+	solid(hex(0x000000, 0.45))
 }
 
 /// The `0xRRGGBB` color `rgb` at two thirds of its brightness.

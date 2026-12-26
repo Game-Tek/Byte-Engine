@@ -452,6 +452,15 @@ impl RetainedTree {
 		)
 	}
 
+	/// Yields `id` followed by its visual ancestors up to the layer [`Self::layer_of`] names, so scrolling inside a layer
+	/// never moves what the layer covers.
+	pub(super) fn ancestors_in_layer(&self, id: Id) -> impl Iterator<Item = Id> + '_ {
+		let layer = self.layer_of(id);
+		let mut inside = true;
+		self.ancestors(id)
+			.take_while(move |&ancestor| std::mem::replace(&mut inside, Some(ancestor) != layer))
+	}
+
 	/// Returns the nearest absolute-depth ancestor container starting `id`'s focus layer, or `None` for the base layer.
 	pub(super) fn layer_of(&self, id: Id) -> Option<Id> {
 		let index = *self.element_indices.get(&id)?;

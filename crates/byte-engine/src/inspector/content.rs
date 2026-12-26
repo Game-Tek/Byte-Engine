@@ -28,7 +28,7 @@ use resource_management::{
 	asset::{
 		Asset, ModelSource, ResolvedImageSettings,
 		handler::implementations::models::level::bake_level,
-		import::{ModelImport, ModelPart},
+		import::{ModelImport, ModelPart, ModelSummary},
 	},
 	resource::storage_backend::Query,
 	resources::geometry::mesh::Mesh,
@@ -677,6 +677,17 @@ impl DefaultInspector {
 	/// Change one of the settings with [`Self::set_setting`].
 	pub fn model(&self, id: &str) -> Result<ModelSource, String> {
 		self.model_async(id).recv()
+	}
+
+	/// Reads the glTF at `file`, from outside the project, on the interactive asset lane; see
+	/// [`check_model`](resource_management::asset::import::check_model). Next, add it with [`Self::import_model_async`].
+	pub fn check_model_async(&self, file: &std::path::Path) -> AsyncRequest<ModelSummary> {
+		let file = file.to_owned();
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"The model could not be read.",
+			async move |_| resource_management::asset::import::check_model(&file).await,
+		)
 	}
 
 	/// Non-blocking version of [`Self::import_model`] executed on the interactive asset lane.

@@ -5,6 +5,7 @@ use resource_management::asset::ModelSource;
 use resource_management::asset::import::ModelPart;
 use resource_management::resources::geometry::mesh::Mesh;
 
+use super::views::layers::Loading;
 use super::*;
 
 impl EditorState {
@@ -14,7 +15,7 @@ impl EditorState {
 		// What an import asks is about its own files, so the answer is no guide to the next one.
 		if !matches!(
 			entry.kind,
-			views::palette::Kind::Replace | views::palette::Kind::OtherFolder | views::palette::Kind::Generated
+			views::palette::Kind::Replace | views::palette::Kind::OtherFolder
 		) {
 			self.remember(entry);
 		}
@@ -36,20 +37,6 @@ impl EditorState {
 			));
 			return;
 		}
-		// The variants palette answers the material that opened it.
-		if let Some(views::palette::Scope::Variants(material)) = palette {
-			let shell = engine.ctx_mut();
-			if let Some(model) = shell.layers.mesh().and_then(|mesh| mesh.model.as_ref()) {
-				let path = vec!["asset".to_owned(), material];
-				let edit = if entry.kind == views::palette::Kind::Generated {
-					model.drop_setting(&path)
-				} else {
-					(path, Some(serde_json::json!({ "asset": entry.label })))
-				};
-				shell.queue(shell::ShellAction::EditSetting(edit));
-			}
-			return;
-		}
 		if let Some(views::palette::Scope::Folders(what)) = &palette {
 			// Creating a new asset runs on the dedicated editor thread via the inspector's async asset worker.
 			if let Some(next) = create::create(&self.inspector, &entry.label, what) {
@@ -58,14 +45,7 @@ impl EditorState {
 			return;
 		}
 		match palette {
-			Some(views::palette::Scope::Import(files)) => self.import(&files, &entry.label, false),
-			Some(views::palette::Scope::Replace { files, folder, .. }) => {
-				if entry.kind == views::palette::Kind::Replace {
-					self.import(&files, &folder, true);
-				} else {
-					self.open_palette(engine, None, views::palette::Scope::Import(files));
-				}
-			}
+			Some(views::palette::Scope::Import(import)) => self.answer_import(engine, import, entry),
 			_ => self.choose(engine, entry, false),
 		}
 	}
@@ -96,14 +76,9 @@ impl EditorState {
 					)
 				})
 				.collect(),
-			// The answer that loses nothing comes first, so Enter alone replaces no file.
-			views::palette::Scope::Replace { .. } => vec![
-				views::palette::Entry::new("Pick another folder", views::palette::Kind::OtherFolder),
-				views::palette::Entry {
-					detail: "Can't be undone".to_owned(),
-					..views::palette::Entry::new("Replace", views::palette::Kind::Replace)
-				},
-			],
+			views::palette::Scope::Import(views::palette::Import { step, .. }) if *step != views::palette::Step::Folder => {
+				import::choices(step)
+			}
 			views::palette::Scope::Configure => self
 				.inspector
 				.configuration_parameters()
@@ -230,63 +205,100 @@ impl EditorState {
 			}
 			views::palette::Kind::Folder
 			| views::palette::Kind::Replace
-			| views::palette::Kind::OtherFolder
-			| views::palette::Kind::Generated => {}
+			| views::palette::Kind::OtherFolder => {}
 			_ => self.spawn_carry(engine, entry, held),
 		}
 	}
 
-	/// Opens the mesh `id` in a window of its own once it's read, which bakes it first when it's missing or stale.
+	/// Opens a window for the mesh `id` and reads the mesh, which bakes it first when it's missing or stale. The window
+	/// says so until [`EditorRuntime::show_mesh`] fills it.
 	pub(super) fn open_mesh(&mut self, id: &str) {
+		self.queue_loading(id, false);
 		self.preparing.open_mesh(&self.inspector, id);
 	}
+}
 
-	/// Shows the read mesh `id` in a window of its own, on the stage, framed by the box that holds it.
-	/// `model` describes what it's made of, for a glTF or a part of one, with the assets already made of its nodes, and
-	/// `imported` lists the files a drop created for it.
+impl EditorRuntime {
+	/// Shows the read mesh `id` in the window that waits for it, on the stage, framed by the box that holds it, or says
+	/// there why it can't. Without that window, which the user may have closed, the main one gets a message.
+	///
+	/// `model` describes what the mesh is made of, for a glTF or a part of one, with the assets already made of its
+	/// nodes, and `imported` lists the files a drop created for it.
 	pub(super) fn show_mesh(
 		&mut self,
-		engine: &mut Engine<Shell>,
 		id: &str,
 		imported: Option<Vec<String>>,
 		model: Option<(ModelSource, Vec<ModelPart>)>,
 		read: Result<Mesh, String>,
 	) {
-		if imported.is_some()
-			&& let Some((model, _)) = &model
-			&& model.nodes.iter().all(|node| node.triangles == 0)
-		{
-			let clips = model.clips.len();
-			let holds = match clips {
-				0 => "It holds no mesh and no animation.".to_owned(),
-				1 => "It holds 1 animation clip and no mesh.".to_owned(),
-				_ => format!("It holds {clips} animation clips and no mesh."),
+		let name = id.rsplit('/').next().unwrap_or(id);
+		let ended = |title: String, detail: String| Loading {
+			title,
+			detail,
+			busy: false,
+		};
+		let empty = model
+			.as_ref()
+			.filter(|(model, _)| imported.is_some() && model.nodes.iter().all(|node| node.triangles == 0));
+		let mesh = if let Some((model, _)) = empty {
+			let holds = match model.clips.len() {
+				0 => "The file has no meshes or animations.".to_owned(),
+				1 => "It has 1 animation clip and no meshes.".to_owned(),
+				clips => format!("It has {clips} animation clips and no meshes."),
 			};
-			engine.ctx_mut().toasts.post(log::Level::Info, &format!("Added '{id}'. {holds}"));
-			return;
-		}
-		let mesh = read.and_then(|resource| {
-			let bounds = resource.bounding_box().ok_or_else(|| {
-				"It has no primitives. The most likely cause is a model without geometry. Bake it again from a model that has some.".to_owned()
-			})?;
-			let created = imported.clone().unwrap_or_default();
-			Ok(views::layers::Mesh {
-				id: id.to_owned(),
-				bounds,
-				resource,
-				model: model.map(|(source, parts)| views::model::Model::new(source, parts, created)),
-				revision: 0,
+			Err(ended(format!("{name} was added"), holds))
+		} else {
+			read.and_then(|resource| {
+				let bounds = resource.bounding_box().ok_or_else(|| {
+					"It has no primitives. The most likely cause is a model without geometry. Bake it again from a model that has some.".to_owned()
+				})?;
+				Ok((resource, bounds))
 			})
-		});
+			.map_err(|error| {
+				let title = match imported {
+					Some(_) => format!("{name} was added, but it couldn't be baked"),
+					None => format!("{name} couldn't be shown"),
+				};
+				log::warn!("'{id}' couldn't be shown. {error}");
+				ended(title, error)
+			})
+		};
+
+		// The window may have been asked for in this same step.
+		self.open_pending_resources();
+		let resource = self.resources.iter_mut().find(|resource| resource.asset == id);
 		match mesh {
-			Ok(mesh) => {
-				let bounds = mesh.bounds;
-				self.queue_resource(id, Layer::Mesh(mesh), Some(PendingPreview::Mesh(bounds)));
+			Ok((resource_mesh, bounds)) => {
+				let added = imported.is_some();
+				let mesh = Layer::Mesh(views::layers::Mesh {
+					id: id.to_owned(),
+					bounds,
+					resource: resource_mesh,
+					model: model.map(|(source, parts)| views::model::Model::new(source, parts, imported.unwrap_or_default())),
+					revision: 0,
+				});
+				match resource {
+					Some(resource) => {
+						if resource.ui.engine.ctx_mut().layers.finish_loading(mesh) {
+							let subject = PreviewSubject::Mesh(id.to_owned(), bounds);
+							resource.opening_preview = Some(self.state.open_preview(resource.ui.engine.ctx(), subject));
+						}
+					}
+					None if added => {
+						let toasts = &mut self.ui.engine.ctx_mut().toasts;
+						toasts.post(log::Level::Info, &format!("Added '{id}'. It's ready to place."));
+					}
+					None => {}
+				}
 			}
-			Err(error) if imported.is_some() => {
-				toast_failure(engine, &format!("'{id}' was added, but it couldn't be baked. {error}"));
+			Err(end) => {
+				let message = format!("{}. {}", end.title, end.detail);
+				let shown = resource.is_some_and(|resource| resource.ui.engine.ctx_mut().layers.finish_loading(Layer::Loading(end)));
+				if !shown {
+					let level = if empty.is_some() { log::Level::Info } else { log::Level::Warn };
+					self.ui.engine.ctx_mut().toasts.post(level, &message);
+				}
 			}
-			Err(error) => toast_failure(engine, &format!("The editor couldn't preview '{id}'. {error}")),
 		}
 	}
 }

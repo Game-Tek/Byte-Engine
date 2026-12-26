@@ -11,6 +11,7 @@ mod gym_view;
 mod hint_bar;
 pub(crate) mod home;
 mod level_slider;
+mod loading_view;
 mod mesh_view;
 mod model_parts;
 mod model_settings;
@@ -46,11 +47,11 @@ use crate::editor::views::palette;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
 use crate::ui::{
-	Animation, AnimationHandle, Smoothing, Anchor, Curve, Id, LayoutExtent, Offset, Position, Properties, Scroll, Size, Sizing, Spring, Transform, UiPoint, Vector,
+	Animation, AnimationHandle, Smoothing, Anchor, Curve, Easing, FlowInput, FlowOutput, Id, LayoutExtent, Offset, Position, Properties, Scroll, Size, Sizing, Spring, Transform, UiPoint, Vector,
 	flow,
 };
 use crate::utils::RGBA;
-use crate::utils::r#async::select;
+use crate::utils::r#async::{FutureExt as _, select};
 
 /// One-shot commands queued by UI components on [`Shell`] for [`Editor`](crate::editor::Editor) to drain each frame.
 pub(crate) enum ShellAction {
@@ -63,6 +64,8 @@ pub(crate) enum ShellAction {
 	EditSetting(crate::editor::views::model::Edit),
 	/// Makes an asset of each node ticked in the window's model.
 	CreateParts,
+	/// Lists the material variants the window's model can draw with, into its `variants`.
+	ListVariants,
 	/// Deletes the files the drop that opened the window created, and those the window created since.
 	RemoveImport,
 	EditVariant(String, serde_json::Value),
@@ -438,6 +441,9 @@ pub(crate) async fn window(root: &mut EvaluationContext<Shell>) {
 	root.element("mesh")
 		.component(async |ctx| mesh_view::mesh_view(ctx).await)
 		.await;
+	root.element("loading")
+		.component(async |ctx| loading_view::loading_view(ctx).await)
+		.await;
 	root.element("palette").component(async |ctx| palette_view(ctx).await).await;
 	// What the window's own changes run into is said here, not behind it.
 	root.element("toasts")
@@ -721,36 +727,171 @@ async fn palette_view(ctx: &mut EvaluationContext<Shell>) {
 	}
 }
 
-/// Runs the open palette panel (animated via [`look`]) until closed and settled, then returns it for removal.
+/// The height of a page that only says what's loading.
+const LOADING_HEIGHT: f32 = 184.0;
+
+/// The `Page` struct is one step of the palette: the field with what it finds, or what's loading. It slides in at the
+/// palette's side as the one before slides out at the other.
+struct Page {
+	element: EvaluationContext<Shell>,
+	/// How many of the palette's widths the page is from its place.
+	slide: AnimationHandle<Shell, f32, Easing>,
+	/// The field and its results; `None` for a page that asks nothing.
+	search: Option<Search>,
+}
+
+/// The `Search` struct is a [`Page`]'s field, with the rows of what it finds.
+struct Search {
+	field: kit::SearchField<Shell>,
+	marker: kit::Highlight<Shell>,
+	rows: Option<EvaluationContext<Shell>>,
+}
+
+impl Page {
+	/// Declares page number `index` in `track`, which slides in `from` that many of its widths away.
+	async fn declare(track: &mut EvaluationContext<Shell>, index: usize, loading: bool, from: f32) -> Self {
+		let mut element = track
+			.element(("page", index))
+			.container(|c| {
+				let c = c.width(palette::WIDTH.into()).clip(false).transform(slid(from));
+				if loading {
+					c.height(LOADING_HEIGHT.into())
+				} else {
+					c.height(Sizing::fit())
+						.padding(palette::INSET, palette::INSET)
+						.flow(flow::column_with_gap(palette::GAP as u32))
+				}
+			})
+			.await;
+		let search = if loading {
+			element
+				.element("loading")
+				.component(async |ctx| loading_view::loading(ctx).await)
+				.await;
+			None
+		} else {
+			Some(Search::declare(&mut element).await)
+		};
+		let id = element.id();
+		let slide = track
+			.animation(
+				Animation::new(from, crate::ui::ease_out_cubic(palette::SLIDE)),
+				move |frame, v| frame.update_container(id, |c| c.transform(slid(v.current)).opacity(1.0 - v.current.abs())),
+			)
+			.await;
+		slide.set_target(0.0).await;
+		Self { element, slide, search }
+	}
+}
+
+/// Where a page draws while it's `from` of the palette's widths from its place.
+fn slid(from: f32) -> Transform {
+	Transform::identity().translate_x(from * palette::WIDTH)
+}
+
+impl Search {
+	async fn declare(page: &mut EvaluationContext<Shell>) -> Self {
+		let width = palette::WIDTH - palette::INSET * 2.0;
+		// The scope's prompt fills in the hint with the first results.
+		let mut field = kit::SearchField::declare(page, "well", [width, palette::FIELD_HEIGHT], 10.0, 14.0, "", None).await;
+		// Declared before rows so it draws behind them, animated by transform to avoid relayout.
+		let rows_top = palette::INSET + palette::FIELD_HEIGHT + palette::GAP;
+		let marker = kit::Highlight::declare(page, Position::absolute(palette::INSET, rows_top), width, palette::ROW_HEIGHT).await;
+		field.input.request_focus().await;
+		Self {
+			field,
+			marker,
+			rows: None,
+		}
+	}
+
+	/// Shows what the open palette finds, read from the shell at once, so the rows and their pictures agree.
+	async fn show(&mut self, page: &mut EvaluationContext<Shell>) {
+		let width = palette::WIDTH - palette::INSET * 2.0;
+		let shown = page
+			.with(|shell: &mut Shell| {
+				let shown = palette_shown(&shell.layers)?;
+				let thumbnails: Vec<_> = (shown.0.iter())
+					.map(|entry| shell.thumbnails.get(&entry.label).filter(|_| entry.has_thumbnail()).cloned())
+					.collect();
+				let holds = shell.layers.import().map(|import| import.holds.clone()).unwrap_or_default();
+				Some((shown, thumbnails, holds))
+			})
+			.await;
+		let Some(((results, highlight, search, prompt), thumbnails, holds)) = shown else {
+			return;
+		};
+		self.field.set_hint(&prompt, &search).await;
+		if let Some(mut previous) = self.rows.take() {
+			previous.remove().await;
+		}
+		// Without results there's no list, so no gap opens under the field.
+		if !results.is_empty() {
+			let mut list = page
+				.element("rows")
+				.container(|c| {
+					c.width(width.into())
+						.height(Sizing::fit())
+						.flow(flow::column)
+						.role(crate::ui::Role::List)
+						.label("Results")
+				})
+				.await;
+			for (index, (entry, thumbnail)) in results.iter().zip(thumbnails).enumerate() {
+				palette_row(&mut list, index, entry, thumbnail, width).await;
+			}
+			// What's being added stays in sight under where it can go.
+			if !holds.is_empty() {
+				let mut note = list
+					.element("holds")
+					.container(|c| c.width(width.into()).height(palette::ROW_HEIGHT.into()).padding(12.0, 0.0).flow(flow::centered_row))
+					.await;
+				kit::label(&mut note, "text", &holds, TextRole::Detail).await;
+			}
+			self.rows = Some(list);
+		}
+		let offset = (!results.is_empty()).then_some(highlight as f32 * palette::ROW_HEIGHT);
+		self.marker.follow(offset).await;
+	}
+}
+
+/// Declares the palette's panel, and shows in it what the open palette does, a [`Page`] at a time, until it closes. The
+/// panel has left when this returns it, to be removed.
 async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
-	let width = palette::WIDTH - palette::INSET * 2.0;
-	// The panel grows with its results, and the shell keeps the height it grows to in `Shell::palette_height`.
-	let mut height = palette::FIELD_HEIGHT + palette::INSET * 2.0;
 	let mut frame = kit::panel(ctx, "frame", |c| {
 		c.role(crate::ui::Role::Dialog)
 			.label("Command palette")
 			.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(palette::TOP)))
-			.width(palette::WIDTH.into())
-			.height(Sizing::fit())
-			.padding(palette::INSET, palette::INSET)
-			.flow(flow::column_with_gap(palette::GAP as u32))
+			.size(Sizing::fit())
 			.opacity(0.0)
 			.transform(look(0.0, Edge::Top))
 	})
 	.await;
-	// The scope's prompt fills in the hint with the first results.
-	let mut field = kit::SearchField::declare(&mut frame, "well", [width, palette::FIELD_HEIGHT], 10.0, 14.0, "", None).await;
-	// Declared before rows so it draws behind them, animated by transform to avoid relayout.
-	let rows_top = palette::INSET + palette::FIELD_HEIGHT + palette::GAP;
-	let mut marker = kit::Highlight::declare(
-		&mut frame,
-		Position::absolute(palette::INSET, rows_top),
-		width,
-		palette::ROW_HEIGHT,
-	)
-	.await;
+	// The pages lie over each other in the track, which clips the ones on their way. It fits its page while that's in
+	// place, and moves from one page's height to the next as they slide.
+	let mut track = frame
+		.element("track")
+		.container(|c| {
+			c.width(palette::WIDTH.into())
+				.height(Sizing::fit())
+				.corner_radius(CORNER)
+				.corner_exponent(SQUIRCLE)
+				.clip(true)
+				.flow(|input: FlowInput| FlowOutput::new(input.cursor(), input.cursor()))
+		})
+		.await;
+	// The color of the window that takes the palette's place, which it takes on as it grows.
+	let mat = track
+		.element("mat")
+		.container(|c| {
+			c.absolute_position(0.0, 0.0)
+				.size(Sizing::full())
+				.opacity(0.0)
+				.style([solid(resource_panels::BASE_COLOR)])
+		})
+		.await;
 	// The panel arrives as the engine moves it, while the loop waits for the rest.
-	let frame_id = frame.id();
+	let (frame_id, track_id, mat_id) = (frame.id(), track.id(), mat.id());
 	let arrival = ctx
 		.animation(drawer::shown(0.0), move |frame, v| {
 			frame.update_container(frame_id, |c| c.opacity(v.current).transform(look(v.current, Edge::Top)))
@@ -759,65 +900,99 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	arrival
 		.update(|arrival| drawer::head(arrival, true, palette::ENTER, palette::EXIT))
 		.await;
-	field.input.request_focus().await;
-	ctx.with(move |shell: &mut Shell| shell.palette_height = height).await;
-	// The frame's extent the shell was last told.
-	let mut known = LayoutExtent::default();
+	// The panel's width, height, and place from the top, and how much of the window's color it has.
+	let rest = |height: f32| [palette::WIDTH, height, palette::TOP, 0.0];
+	let shape = ctx
+		.animation(
+			Animation::new(rest(0.0), crate::ui::ease_out_cubic(palette::SLIDE)),
+			move |frame, v| {
+				let [width, height, top, mat] = v.current;
+				frame.update_container(track_id, |c| c.width(width.into()).height(height.into()));
+				frame.update_container(frame_id, |c| {
+					c.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(top)))
+				});
+				frame.update_container(mat_id, |c| c.opacity(mat));
+			},
+		)
+		.await;
 
-	let mut rows: Option<EvaluationContext<Shell>> = None;
+	let mut pages = 0;
+	// The page that shows, by its scope's, and the one sliding out.
+	let mut current: Option<(u8, Page)> = None;
+	let mut leaving: Option<Page> = None;
+	let mut grown = false;
 	let mut shown = None;
+	// The page's extent the shell was last told.
+	let mut known = LayoutExtent::default();
 	// What the palette shows follows the scope's results and a setting typed over it; it closes once it reads `None`.
 	let mut state = ctx.proactive(|shell: &Shell| {
 		let layers = &shell.layers;
 		let setting = layers.setting().map(|setting| setting.revision);
-		layers
-			.palette()
-			.map(|palette| (palette.revision, layers.revision, setting, shell.thumbnail_revision))
+		let grows = layers.import().is_some_and(|import| matches!(import.step, palette::Step::Opening { .. }));
+		layers.palette().map(|palette| {
+			let revision = (palette.revision, layers.revision, setting, shell.thumbnail_revision);
+			(palette.scope.page(), grows, revision)
+		})
 	});
 	state.next().await;
-	while let Some(Some(revision)) = state.latest().copied() {
-		if shown != Some(revision) {
-			shown = Some(revision);
-			// Read rows and their thumbnails together so both come from the same revision.
-			let shown_now = ctx
-				.with(|shell: &mut Shell| {
-					let shown = palette_shown(&shell.layers)?;
-					let thumbnails: Vec<_> = (shown.0.iter())
-						.map(|entry| shell.thumbnails.get(&entry.label).filter(|_| entry.has_thumbnail()).cloned())
-						.collect();
-					Some((shown, thumbnails))
+	while let Some(Some((kind, grows, revision))) = state.latest().copied() {
+		if current.as_ref().is_none_or(|(shown, _)| *shown != kind) {
+			let before = current.take();
+			// Going back to pick another folder is the one step back.
+			let from = match &before {
+				None => 0.0,
+				Some((4, _)) if kind == 2 => -1.0,
+				Some(_) => 1.0,
+			};
+			if let Some((_, page)) = before {
+				if let Some(mut gone) = leaving.replace(page) {
+					gone.element.remove().await;
+				} else {
+					// The track leaves the page's height for the next one's, which its extent tells.
+					shape.snap(rest(known.size.y())).await;
+				}
+				if let Some(page) = &leaving {
+					page.slide.set_target(-from).await;
+				}
+			}
+			let loading = matches!(kind, 1 | 3);
+			current = Some((kind, Page::declare(&mut track, pages, loading, from).await));
+			pages += 1;
+			known = LayoutExtent::default();
+			shown = None;
+		}
+		let Some((_, page)) = &mut current else {
+			break;
+		};
+		if grows && !grown {
+			grown = true;
+			if leaving.is_none() {
+				shape.snap(rest(known.size.y())).await;
+			}
+			page.element.update_container(|c| c.size(Sizing::full())).await;
+			let viewport = ctx.with(|shell: &mut Shell| shell.viewport).await;
+			let [width, height] = crate::editor::RESOURCE_WINDOW.map(|side| side as f32);
+			let (width, height) = (width.min(viewport.x()), height.min(viewport.y()));
+			shape
+				.update(|shape| {
+					shape.set_motion(crate::ui::ease_in_out(palette::GROW.as_secs_f32()));
+					shape.set_target([width, height, (viewport.y() - height) * 0.5, 1.0]);
 				})
 				.await;
-			let Some(((results, highlight, search, prompt), thumbnails)) = shown_now else {
-				break;
-			};
-			field.set_hint(&prompt, &search).await;
-			if let Some(mut previous) = rows.take() {
-				previous.remove().await;
-			}
-			// Without results there's no list, so no gap opens under the field.
-			if !results.is_empty() {
-				let mut list = frame
-					.element("rows")
-					.container(|c| {
-						c.width(width.into())
-							.height(Sizing::fit())
-							.flow(flow::column)
-							.role(crate::ui::Role::List)
-							.label("Results")
-					})
-					.await;
-				for (index, (entry, thumbnail)) in results.iter().zip(thumbnails).enumerate() {
-					palette_row(&mut list, index, entry, thumbnail, width).await;
-				}
-				rows = Some(list);
-			}
-			let offset = (!results.is_empty()).then_some(highlight as f32 * palette::ROW_HEIGHT);
-			marker.follow(offset).await;
 		}
+		if shown != Some(revision) {
+			shown = Some(revision);
+			if let Some(search) = &mut page.search {
+				search.show(&mut page.element).await;
+			}
+		}
+		let (edit, unfocused) = match &mut page.search {
+			Some(Search { field, .. }) => (Some(field.input.on_text_edit()), Some(field.input.focus_change(true))),
+			None => (None, None),
+		};
 		select! {
 			_ = state.next() => {},
-			edit = field.input.on_text_edit() => {
+			edit = when(edit).fuse() => {
 				let text = ctx
 					.with(move |shell: &mut Shell| {
 						// The field holds the value of a setting being typed, or the palette's search otherwise.
@@ -830,16 +1005,31 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 					})
 					.await;
 				// A text field shows only what it's given, so it's given what was typed.
-				if let Some(text) = text {
-					field.show(&text).await;
+				if let (Some(text), Some(search)) = (text, &mut page.search) {
+					search.field.show(&text).await;
 				}
 			},
 			// The palette keeps the keyboard while it's open, so a press elsewhere that takes the focus gives it back.
-			_ = field.input.focus_change(true) => field.input.request_focus().await,
-			extent = frame.extent_change(known) => {
+			_ = when(unfocused).fuse() => {
+				if let Some(search) = &mut page.search {
+					search.field.input.request_focus().await;
+				}
+			},
+			extent = page.element.extent_change(known) => {
 				known = extent;
-				height = extent.size.y();
+				let height = extent.size.y();
+				if leaving.is_some() && !grown {
+					shape.set_target(rest(height)).await;
+				}
 				ctx.with(move |shell: &mut Shell| shell.palette_height = height).await;
+			},
+			_ = when(leaving.as_ref().map(|page| page.slide.settled())).fuse() => {
+				if let Some(mut gone) = leaving.take() {
+					gone.element.remove().await;
+				}
+				if !grown {
+					track.update_container(|c| c.height(Sizing::fit())).await;
+				}
 			},
 		}
 	}
@@ -849,6 +1039,14 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 		.await;
 	arrival.settled().await;
 	frame
+}
+
+/// Waits for `future`, or forever when there's none.
+async fn when<F: Future>(future: Option<F>) -> F::Output {
+	match future {
+		Some(future) => future.await,
+		None => std::future::pending().await,
+	}
 }
 
 /// The `Edge` enum is the side of the window a floating surface arrives from; see [`look`].
@@ -962,7 +1160,6 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		palette::Kind::Graph
 		| palette::Kind::Variant
 		| palette::Kind::Material
-		| palette::Kind::Generated
 		| palette::Kind::NewMaterial
 		| palette::Kind::NewVariant => [hex(0xF29BD4, 1.0), hex(0xD9539F, 1.0)],
 		palette::Kind::Texture => [hex(0x8CC4FF, 1.0), hex(0x3D8BE0, 1.0)],

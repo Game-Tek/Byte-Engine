@@ -31,7 +31,7 @@ pub(crate) type Typing<C> = fn(&mut C, bool);
 /// A framed field is a rounded well of its own; an unframed one is a part of a well its parent draws, such as one axis
 /// of a vector.
 pub(crate) struct Field<C: 'static> {
-	well: EvaluationContext<C>,
+	pub(super) well: EvaluationContext<C>,
 	/// The value's place in the well, which the typed text takes while there is one.
 	slot: EvaluationContext<C>,
 	value: EvaluationContext<C>,
@@ -175,7 +175,7 @@ impl<C: 'static> Field<C> {
 	}
 
 	/// Lifts the well while `hovered`.
-	async fn set_hovered(&mut self, hovered: bool) {
+	pub(super) async fn set_hovered(&mut self, hovered: bool) {
 		if self.hovered != hovered {
 			self.hovered = hovered;
 			let framed = self.framed;

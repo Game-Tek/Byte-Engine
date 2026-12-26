@@ -1,6 +1,7 @@
 //! Bringing a model from outside a project into its asset directory, and making assets of the model's parts.
 //!
-//! A tool, such as the editor when files are dropped on it, starts with [`AssetManager::import_model`]. Next, request the
+//! A tool, such as the editor when files are dropped on it, starts with [`check_model`], which says whether a file can be
+//! added before the user picks a folder for it, and continues with [`AssetManager::import_model`]. Next, request the
 //! model it added, which bakes it, and read what it holds with [`AssetManager::model`]. To place one of its nodes on
 //! its own, call [`AssetManager::create_model_parts`]. Everything here writes ordinary source files, so
 //! [`AssetManager::remove_source`] undoes it.
@@ -34,6 +35,17 @@ pub enum ModelImport {
 	Taken(Vec<String>),
 }
 
+/// The `ModelSummary` struct tells the user what a model outside the project holds, before they pick a folder for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModelSummary {
+	/// How many of its nodes draw a mesh.
+	pub meshes: usize,
+	/// How many animation clips it holds.
+	pub clips: usize,
+	/// The bytes its file takes with the buffers and images it names.
+	pub bytes: u64,
+}
+
 /// The `ModelPart` struct names an asset made of one node of a model, for a tool that lists or creates them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelPart {
@@ -56,6 +68,24 @@ pub fn free_stem(folder: &str, base: &str, taken: impl Fn(&str) -> bool) -> Stri
 		.expect("An unbounded count always finds a free name.")
 }
 
+/// Reads the `.glb` or `.gltf` at `file`, from outside a project, and checks that the files it names are there. Writes
+/// nothing, and fails for a model [`AssetManager::import_model`] couldn't add to any folder, which is what to call next.
+pub async fn check_model(file: &Path) -> Result<ModelSummary, String> {
+	let bytes = read_file(file).await?;
+	let id = model_id(file, "/")?;
+	let (gltf, references) = model_references(file, &id, &bytes)?;
+	let mut summary = ModelSummary {
+		meshes: gltf.nodes().filter(|node| node.mesh().is_some()).count(),
+		clips: gltf.animations().count(),
+		bytes: bytes.len() as u64,
+	};
+	for (_, path) in references {
+		let size = offloaded(&path, |path| std::fs::metadata(path).map(|metadata| metadata.len()));
+		summary.bytes += size.await?;
+	}
+	Ok(summary)
+}
+
 impl AssetManager {
 	/// Copies the `.glb` or `.gltf` at `file` into `folder`, as `/` or a folder ID such as `props/`, with the buffers
 	/// and images it names, which keep their places beside it.
@@ -74,7 +104,7 @@ impl AssetManager {
 
 		// The model goes last, so a bake that starts as soon as it appears finds the rest.
 		let mut files = Vec::new();
-		for (target, path) in model_references(file, &id, &bytes)? {
+		for (target, path) in model_references(file, &id, &bytes)?.1 {
 			let bytes = read_file(&path).await?;
 			files.push((target, bytes));
 		}
@@ -235,9 +265,9 @@ fn model_id(file: &Path, folder: &str) -> Result<String, String> {
 	Ok(format!("{}{stem}.{extension}", folder.strip_prefix('/').unwrap_or(folder)))
 }
 
-/// Returns the files the model at `file`, whose contents are `bytes`, reads, each once: the asset ID each gets, so the
-/// model finds it as the asset `id`, and its path.
-fn model_references(file: &Path, id: &str, bytes: &[u8]) -> Result<Vec<(String, PathBuf)>, String> {
+/// Returns the model at `file`, whose contents are `bytes`, and the files it reads, each once: the asset ID each gets, so
+/// the model finds it as the asset `id`, and its path.
+fn model_references(file: &Path, id: &str, bytes: &[u8]) -> Result<(gltf::Gltf, Vec<(String, PathBuf)>), String> {
 	let url = ResourceId::new(id);
 	let (gltf, _) = parse_gltf(url, bytes).map_err(|_| {
 		format!(
@@ -271,20 +301,25 @@ fn model_references(file: &Path, id: &str, bytes: &[u8]) -> Result<Vec<(String, 
 			references.push((target, file.with_file_name("").join(&*relative)));
 		}
 	}
-	Ok(references)
+	Ok((gltf, references))
 }
 
 /// Reads the file at `path`, outside the asset directory, without blocking the runtime.
 async fn read_file(path: &Path) -> Result<Vec<u8>, String> {
+	offloaded(path, std::fs::read).await
+}
+
+/// Runs `work` on the file at `path`, which is a model's or one a model names, without blocking the runtime.
+async fn offloaded<T: Send + 'static>(path: &Path, work: fn(PathBuf) -> std::io::Result<T>) -> Result<T, String> {
 	let owned = path.to_path_buf();
-	let read = match crate::r#async::offload(move || std::fs::read(owned)).await {
-		Ok(read) => read,
+	let done = match crate::r#async::offload(move || work(owned)).await {
+		Ok(done) => done,
 		Err(error) => {
 			error.resume_unwind();
 			Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
 		}
 	};
-	read.map_err(|error| {
+	done.map_err(|error| {
 		format!(
 			"'{}' could not be read ({error}). The most likely cause is a file that was moved, or that the model names but wasn't exported with it. Export the model again, then add it.",
 			path.display()
@@ -405,6 +440,28 @@ mod tests {
 				created: vec!["kit.bin".into(), "kit.gltf".into()]
 			}
 		);
+	}
+
+	#[crate::r#async::test]
+	async fn a_checked_model_says_what_it_holds_or_what_is_missing() {
+		let project = Project::new("checked");
+		let file = project.export("kit.gltf", model("kit.bin", "textures/wood.png", &["Chair", "Table"]));
+		let missing = check_model(&file).await.unwrap_err();
+		assert!(missing.contains("kit.bin"), "{missing}");
+
+		project.export("kit.bin", [0; 36]);
+		project.export("textures/wood.png", "wood");
+		let summary = check_model(&file).await.unwrap();
+		let bytes = std::fs::metadata(&file).unwrap().len() + 36 + 4;
+		assert_eq!(
+			summary,
+			ModelSummary {
+				meshes: 2,
+				clips: 0,
+				bytes
+			}
+		);
+		assert!(project.sources().await.is_empty(), "checking adds nothing");
 	}
 
 	#[crate::r#async::test]

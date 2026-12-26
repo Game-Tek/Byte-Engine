@@ -33,6 +33,8 @@ pub(crate) enum Layer {
 	Variant(Variant),
 	/// A stored mesh on the preview stage, at the bottom of the layers of its own window.
 	Mesh(Mesh),
+	/// What a window that opened before its asset was ready says until it is, at the bottom of its layers.
+	Loading(Loading),
 	/// A mesh, prefab, or light following the pointer until a click places it.
 	Carry(Carry),
 	/// A level browsed in a large panel over the scene, to pick an asset to place from.
@@ -65,6 +67,27 @@ pub(crate) struct Mesh {
 	pub(crate) model: Option<Model>,
 	/// Advanced by every [`Layers::mesh_mut`], so the drawers read the mesh again only when it may have changed.
 	pub(crate) revision: u64,
+}
+
+/// The `Loading` struct is what the editor says in the place an asset is about to show in: that it's on its way, or how
+/// that ended when there's nothing to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Loading {
+	pub(crate) title: String,
+	pub(crate) detail: String,
+	/// Whether the asset is still on its way.
+	pub(crate) busy: bool,
+}
+
+impl Loading {
+	/// The wait for the mesh or model `id`, which bakes when it's missing or stale.
+	pub(crate) fn baking(id: &str) -> Self {
+		Self {
+			title: format!("Preparing {}", id.rsplit('/').next().unwrap_or(id)),
+			detail: "The first time can take a while".to_owned(),
+			busy: true,
+		}
+	}
 }
 
 /// The `Layers` struct is the editor's stack of layers; empty while the editor is closed.
@@ -232,6 +255,36 @@ impl Layers {
 			}
 			_ => None,
 		})
+	}
+
+	/// What the window or the palette says while it waits for an asset.
+	pub(crate) fn loading(&self) -> Option<Loading> {
+		self.stack.iter().rev().find_map(|layer| match layer {
+			Layer::Loading(loading) => Some(loading.clone()),
+			Layer::Palette(palette) => match &palette.scope {
+				palette::Scope::Import(import) => import.loading(),
+				_ => None,
+			},
+			_ => None,
+		})
+	}
+
+	/// Puts `layer` in the place of the [`Layer::Loading`] at the bottom, and returns whether there was one.
+	pub(crate) fn finish_loading(&mut self, layer: Layer) -> bool {
+		let Some(loading) = self.stack.iter_mut().find(|layer| matches!(layer, Layer::Loading(_))) else {
+			return false;
+		};
+		*loading = layer;
+		self.revision += 1;
+		true
+	}
+
+	/// The import the palette shows the steps of.
+	pub(crate) fn import(&self) -> Option<&palette::Import> {
+		match &self.palette()?.scope {
+			palette::Scope::Import(import) => Some(import),
+			_ => None,
+		}
 	}
 
 	/// The carried load, while it's the top layer.

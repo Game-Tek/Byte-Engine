@@ -1,9 +1,9 @@
-//! The kit's physical controls: a switch and a stepped slider, each a domed knob in a channel cut into the panel.
+//! The kit's physical controls: a switch and a stepped slider, each a knob of white glass that slides along a track.
 
 use std::fmt::Display;
 
 use super::surfaces::glass;
-use super::theme::{self, ACCENT_RGB, MUTED, TEXT, cap, channel, darker, hex, solid, top_highlight, vertical};
+use super::theme::{ACCENT_RGB, MUTED, TEXT, channel, darker, hex, knob, solid, top_highlight, track, vertical};
 use crate::editor::views::drawer::arriving;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
@@ -14,18 +14,25 @@ use crate::ui::{
 use crate::utils::r#async::{FusedFuture, FutureExt as _, select};
 
 /// A switch's width and height.
-pub(crate) const SWITCH: [f32; 2] = [34.0, 18.0];
-/// The gap between a switch's knob and the edge of its channel.
+pub(crate) const SWITCH: [f32; 2] = [40.0, 20.0];
+/// The width of a switch's knob, a pill lying along the track.
+const SWITCH_KNOB: f32 = 23.0;
+/// How much larger the knob shows while it's pressed.
+const SWELL: f32 = 0.14;
+/// The gap between a switch's knob and the edge of its track.
 const KNOB_GAP: f32 = 2.0;
 /// How long a switch's knob takes to slide across, in seconds.
-const SLIDE: f32 = 0.16;
+const SLIDE: f32 = 0.24;
 
-/// The `Switch` struct is a control for a setting that's on or off, such as a texture's mipmaps, made like a physical
-/// one: a knob that slides across a channel, filling it with the accent behind it while the setting is on.
+/// The `Switch` struct is a control for a setting that's on or off, such as a texture's mipmaps: a pill
+/// with a knob of white glass that slides across it, filling it with the accent while the setting is on. The knob swells
+/// and clears while it's pressed.
 pub(crate) struct Switch<C: 'static> {
 	track: EvaluationContext<C>,
 	/// Where the knob stands, from 0 off to 1 on, which the engine slides.
 	motion: AnimationHandle<C, f32, Easing>,
+	/// How far the knob is pressed, from 0 to 1.
+	press: AnimationHandle<C, f32, Easing>,
 	/// Whether the knob was placed, so it starts on its side instead of sliding there.
 	placed: bool,
 }
@@ -33,55 +40,71 @@ pub(crate) struct Switch<C: 'static> {
 impl<C: 'static> Switch<C> {
 	/// Declares a switch under `parent`, off; `setup` places it.
 	pub(crate) async fn declare(parent: &mut EvaluationContext<C>, key: impl Into<ElementKey>, setup: impl Setup<Container>) -> Self {
-		let knob = SWITCH[1] - KNOB_GAP * 2.0;
-		let travel = SWITCH[0] - knob - KNOB_GAP * 2.0;
-		let mut track = parent
+		let height = SWITCH[1] - KNOB_GAP * 2.0;
+		let travel = SWITCH[0] - SWITCH_KNOB - KNOB_GAP * 2.0;
+		let mut element = parent
 			.element(key)
 			.container(move |c| {
 				setup(
 					c.width(SWITCH[0].into())
 						.height(SWITCH[1].into())
 						.corner_radius(SWITCH[1] * 0.5)
-						.corner_exponent(theme::SQUIRCLE)
 						.hit_testable(true)
 						// The caller names the setting in `setup`.
 						.role(crate::ui::Role::Switch)
 						.toggled(false)
 						.pointer(crate::rendering::Pointer::Hand)
-						.style(channel(0.0)),
+						.style(track(0.0)),
 				)
 			})
 			.await;
-		let handle = track
+		let handle = element
 			.element("knob")
 			.container(|c| {
 				c.absolute_position(KNOB_GAP, KNOB_GAP)
-					.width(knob.into())
-					.height(knob.into())
-					.corner_radius(knob * 0.5)
-					.corner_exponent(theme::SQUIRCLE)
-					.style(cap())
+					.width(SWITCH_KNOB.into())
+					.height(height.into())
+					.corner_radius(height * 0.5)
+					.style(knob(0.0))
 			})
 			.await;
-		let (track_id, handle_id) = (track.id(), handle.id());
+		let (track_id, handle_id) = (element.id(), handle.id());
 		let motion = parent
 			.animation(Animation::new(0.0, arriving(SLIDE)), move |frame, v| {
-				frame.update_container(track_id, |c| c.style(channel(v.current)));
+				frame.update_container(track_id, |c| c.style(track(v.current)));
 				frame.update_container(handle_id, |c| c.absolute_position(KNOB_GAP + travel * v.current, KNOB_GAP));
 			})
 			.await;
+		let press = parent
+			.animation(Animation::new(0.0, arriving(SLIDE)), move |frame, v| {
+				frame.update_container(handle_id, |c| {
+					c.style(knob(v.current)).transform(Transform::identity().scale(1.0 + SWELL * v.current))
+				})
+			})
+			.await;
 		Self {
-			track,
+			track: element,
 			motion,
+			press,
 			placed: false,
 		}
 	}
 
 	/// Waits for the next click, which asks to turn the setting over.
 	pub(crate) fn clicked(&mut self) -> impl FusedFuture<Output = ()> + '_ {
-		let click = self.track.on(Events::Actuated);
 		async move {
-			click.await;
+			loop {
+				let pressed = self.press.target().await > 0.0;
+				select! {
+					_ = self.track.on(Events::Actuated) => {
+						self.press.set_target(0.0).await;
+						return;
+					},
+					pressed = self.track.press_change(pressed) => {
+						self.press.set_target(if pressed { 1.0 } else { 0.0 }).await;
+					},
+				}
+			}
 		}
 		.fuse()
 	}
@@ -130,7 +153,7 @@ fn nearest_stop(x: f32, count: usize) -> usize {
 }
 
 /// The `StepSlider` struct is a control that picks one of a few labelled stops, such as a mesh's detail level: a pill
-/// with a domed knob in a channel over the stops.
+/// with a knob of white glass in a channel over the stops.
 ///
 /// The knob follows a drag, and glides to the nearest stop when let go or when a stop is clicked, lifted while held.
 /// The owner places the pill through [`Self::pill`], waits on [`Self::input`], and reads the picked stop with
@@ -193,7 +216,6 @@ impl<C: 'static> StepSlider<C> {
 					.width((last - first + TRACK_HEIGHT).into())
 					.height(TRACK_HEIGHT.into())
 					.corner_radius(TRACK_HEIGHT * 0.5)
-					.corner_exponent(theme::SQUIRCLE)
 					.style(channel(0.0))
 			})
 			.await;
@@ -205,7 +227,6 @@ impl<C: 'static> StepSlider<C> {
 					.width(TRACK_HEIGHT.into())
 					.height(TRACK_HEIGHT.into())
 					.corner_radius(TRACK_HEIGHT * 0.5)
-					.corner_exponent(theme::SQUIRCLE)
 					.style([
 						solid(hex(0x000000, 0.0)),
 						ConcreteLayer::default().color(vertical(hex(darker(ACCENT_RGB), 1.0), hex(ACCENT_RGB, 1.0))),
@@ -222,7 +243,6 @@ impl<C: 'static> StepSlider<C> {
 						.width(TICK.into())
 						.height(TICK.into())
 						.corner_radius(TICK * 0.5)
-						.corner_exponent(theme::SQUIRCLE)
 						.style([solid(hex(0xFFFFFF, 0.22))])
 				})
 				.await;
@@ -243,19 +263,18 @@ impl<C: 'static> StepSlider<C> {
 					.await,
 			);
 		}
-		let knob = pill
+		let handle = pill
 			.element("knob")
 			.container(|c| {
 				c.absolute_position(stop_x(chosen) - KNOB * 0.5, center_y - KNOB * 0.5)
 					.width(KNOB.into())
 					.height(KNOB.into())
 					.corner_radius(KNOB * 0.5)
-					.corner_exponent(theme::SQUIRCLE)
-					.style(theme::cap())
+					.style(knob(0.0))
 			})
 			.await;
 		// The engine moves the knob, the fill, and the lift while they glide.
-		let (knob_id, fill_id) = (knob.id(), fill.id());
+		let (knob_id, fill_id) = (handle.id(), fill.id());
 		let motion = parent
 			.animation(Animation::new(first, arriving(GLIDE)), move |frame, v| {
 				frame.update_container(knob_id, |c| {
@@ -268,7 +287,7 @@ impl<C: 'static> StepSlider<C> {
 		motion.snap(stop_x(chosen)).await;
 		let lift = parent
 			.animation(Animation::new(0.0, arriving(GLIDE)), move |frame, v| {
-				frame.update_container(knob_id, |c| c.transform(Transform::identity().scale(1.0 + LIFT * v.current)))
+				frame.update_container(knob_id, |c| c.style(knob(v.current)).transform(Transform::identity().scale(1.0 + LIFT * v.current)))
 			})
 			.await;
 		Self {

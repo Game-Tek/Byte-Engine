@@ -122,6 +122,8 @@ pub(crate) enum OverlayCommand {
 		window: Handle,
 		title: String,
 		extent: [u32; 2],
+		/// Whether it opens over the middle of the main window.
+		over: bool,
 	},
 	/// Closes a previously opened resource window.
 	CloseWindow(Handle),
@@ -590,10 +592,18 @@ impl OverlayHost {
 						log::warn!("{error}");
 					}
 				}
-				OverlayCommand::OpenWindow { window, title, extent } => {
+				OverlayCommand::OpenWindow {
+					window,
+					title,
+					extent,
+					over,
+				} => {
 					let rect = utils::Extent::rectangle(extent[0], extent[1]);
-					app.window_factory()
-						.derive(window, Window::new(&title, rect).with_feature(Features::DECORATIONS));
+					let mut opened = Window::new(&title, rect).with_feature(Features::DECORATIONS);
+					if let Some((main, _)) = self.main_window.filter(|_| over) {
+						opened = opened.opening_over(main);
+					}
+					app.window_factory().derive(window, opened);
 					let renders = crate::core::standalone::factory();
 					let overlay = app.setup_ui_render_pass(Some(window), "editor window", &renders, &self.fonts);
 					self.resource_windows.push(HostResourceWindow {

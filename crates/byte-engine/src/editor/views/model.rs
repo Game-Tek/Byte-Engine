@@ -6,6 +6,7 @@
 
 use resource_management::asset::import::ModelPart;
 use resource_management::asset::settings::with_setting;
+use crate::editor::kit::Choice;
 use resource_management::asset::{ModelMaterialBinding, ModelNode, ModelSource};
 use serde_json::Value;
 
@@ -16,9 +17,9 @@ use super::palette::entity_name;
 pub(crate) enum Control {
 	/// On or off.
 	Switch,
-	/// On, off, or left to the bake, which this says how it decides. A click steps through them.
+	/// On, off, or left to the bake, which this says how it decides.
 	Decided(&'static str),
-	/// One of these, or, for a setting without a default, left out, which the first says. A click steps through them.
+	/// One of these, or, for a setting without a default, left out, which the first says.
 	Choice(Option<&'static str>, &'static [&'static str]),
 	Number,
 	Text,
@@ -30,7 +31,7 @@ pub(crate) enum Control {
 	Hull,
 	/// The name of a hull set to generate.
 	NewHull,
-	/// The variant the material this row names draws with, which the palette picks.
+	/// The variant the material this row names draws with, or the one the bake generates.
 	Material,
 	/// Something the model's file says, which the row only shows.
 	Fixed(&'static str),
@@ -92,6 +93,9 @@ const IMPOSTOR: &[(&str, &str, Control)] = &[
 	("switch_size", "Switch size", Control::Number),
 	("material", "Material", Control::Text),
 ];
+
+/// What a material without a variant says it draws with.
+const GENERATED: &str = "Generated";
 
 /// The rows of the settings `key` holds.
 fn rows(key: &str, settings: &[(&str, &str, Control)]) -> Vec<Row> {
@@ -227,6 +231,8 @@ pub(crate) struct Model {
 	/// The files the drop that opened the window created, and those the window created since, oldest first. Empty when
 	/// removing them wouldn't bring back what was there before.
 	pub(crate) created: Vec<String>,
+	/// The IDs of the variants its materials can draw with, once they're listed; `None` until then.
+	pub(crate) variants: Option<Vec<String>>,
 	/// Whether a change is baking.
 	pub(crate) baking: bool,
 	/// Whether parts are being made.
@@ -241,6 +247,7 @@ impl Model {
 			parts,
 			picked: Vec::new(),
 			created,
+			variants: None,
 			baking: false,
 			creating: false,
 		}
@@ -318,13 +325,10 @@ impl Model {
 				value => plain(value),
 			},
 			Control::NewHull => "name".to_owned(),
-			Control::Material => {
-				let named = |material: &&resource_management::asset::ModelMaterial| material.name.as_ref() == row.path.last();
-				match self.source.materials.iter().find(named).map(|material| &material.binding) {
-					Some(ModelMaterialBinding::Variant(id)) => entity_name(id).to_owned(),
-					_ => "Generated".to_owned(),
-				}
-			}
+			Control::Material => match self.binding(row) {
+				Some(ModelMaterialBinding::Variant(id)) => entity_name(id).to_owned(),
+				_ => GENERATED.to_owned(),
+			},
 			Control::Fixed(text) => text.to_owned(),
 			Control::Choice(..) | Control::Number | Control::Text => plain(value),
 		}
@@ -336,7 +340,7 @@ impl Model {
 		(path.to_vec(), value)
 	}
 
-	/// The change a click on `row` makes, or `None` for a row that takes a typed or a picked value.
+	/// The change a click on `row`'s switch makes, or `None` for a row without one.
 	pub(crate) fn clicked(&self, row: &Row) -> Option<Edit> {
 		let value = at(&self.source.settings, &row.path);
 		let set = |value: Value| Some((row.path.clone(), Some(value)));
@@ -344,21 +348,57 @@ impl Model {
 			Control::Switch => set((!value.as_bool().unwrap_or(false)).into()),
 			Control::Block if value.is_null() => set(Value::Object(serde_json::Map::new())),
 			Control::Block | Control::Hull => Some(self.drop_setting(&row.path)),
-			Control::Decided(_) => match value.as_bool() {
-				None => set(true.into()),
-				Some(true) => set(false.into()),
-				Some(false) => Some(self.drop_setting(&row.path)),
-			},
-			Control::Choice(unset, values) => {
-				let next = values.iter().position(|of| value == of).map_or(0, |index| index + 1);
-				match values.get(next) {
-					Some(next) => set((*next).into()),
-					None if unset.is_some() => Some((row.path.clone(), None)),
-					None => set(values[0].into()),
-				}
-			}
 			_ => None,
 		}
+	}
+
+	/// The values `row` offers, and which one it has; none for a row that takes another kind of value. A material offers
+	/// the [`Self::variants`] listed so far.
+	pub(crate) fn choices(&self, row: &Row) -> (Vec<Choice>, Option<usize>) {
+		let named = |label: &str| Choice {
+			label: label.to_owned(),
+			detail: String::new(),
+		};
+		let choices: Vec<_> = match row.control {
+			Control::Decided(by) => [by, "on", "off"].map(named).into(),
+			Control::Choice(unset, values) => unset.iter().chain(values).map(|value| named(value)).collect(),
+			Control::Material => {
+				let variants = self.variants.iter().flatten();
+				let chosen = match self.binding(row) {
+					Some(ModelMaterialBinding::Variant(id)) => variants.clone().position(|of| of.as_str() == &**id).map(|at| at + 1),
+					_ => Some(0),
+				};
+				let variants = variants.map(|id| Choice {
+					label: entity_name(id).to_owned(),
+					detail: id.rsplit_once('/').map_or("", |(folder, _)| folder).to_owned(),
+				});
+				return (std::iter::once(named(GENERATED)).chain(variants).collect(), chosen);
+			}
+			_ => Vec::new(),
+		};
+		let text = self.text(row);
+		let chosen = choices.iter().position(|choice| choice.label == text);
+		(choices, chosen)
+	}
+
+	/// The change that gives `row` the value `index` of its [`Self::choices`].
+	pub(crate) fn choose(&self, row: &Row, index: usize) -> Option<Edit> {
+		let set = |value: Value| Some((row.path.clone(), Some(value)));
+		match row.control {
+			Control::Decided(_) if index == 0 => Some(self.drop_setting(&row.path)),
+			Control::Decided(_) => set((index == 1).into()),
+			Control::Choice(Some(_), _) if index == 0 => Some((row.path.clone(), None)),
+			Control::Choice(unset, values) => set((*values.get(index - unset.iter().len())?).into()),
+			Control::Material if index == 0 => Some(self.drop_setting(&row.path)),
+			Control::Material => set(serde_json::json!({ "asset": self.variants.as_ref()?.get(index - 1)? })),
+			_ => None,
+		}
+	}
+
+	/// What the material `row` names draws with.
+	fn binding(&self, row: &Row) -> Option<&ModelMaterialBinding> {
+		let named = |material: &&resource_management::asset::ModelMaterial| material.name.as_ref() == row.path.last();
+		self.source.materials.iter().find(named).map(|material| &material.binding)
 	}
 
 	/// The node's part, if there's one already.
@@ -464,27 +504,48 @@ mod tests {
 	}
 
 	#[test]
-	fn a_click_steps_through_a_settings_values_and_shows_each() {
+	fn a_choice_offers_its_values_and_a_picked_one_shows() {
 		let mut model = model(
 			json!({ "images": { "mips": null }, "precision": { "normals": "full" } }),
 			None,
 		);
+		let labels = |choices: &[Choice]| choices.iter().map(|choice| choice.label.clone()).collect::<Vec<_>>();
 		let mips = row(&model, "Images", "Mips").clone();
-		for shown in ["on", "off"] {
-			let edit = model.clicked(&mips).unwrap();
+		let (choices, chosen) = model.choices(&mips);
+		assert_eq!((labels(&choices), chosen), (["per image", "on", "off"].map(str::to_owned).into(), Some(0)));
+		for (index, choice) in choices.iter().enumerate().skip(1) {
+			let edit = model.choose(&mips, index).unwrap();
 			model.edit("a.glb", &edit);
-			assert_eq!(model.text(&mips), shown);
+			assert_eq!(model.text(&mips), choice.label);
+			assert_eq!(model.choices(&mips).1, Some(index));
 		}
-		let left_out = model.clicked(&mips).unwrap();
-		assert_eq!(left_out.1, None, "after off, the setting goes back to the bake");
+		assert_eq!(model.choose(&mips, 0).unwrap().1, None, "the first value leaves it to the bake");
 
 		let normals = row(&model, "Precision", "Normals");
-		let first = Some("octahedral".into());
-		assert_eq!(
-			model.clicked(normals).unwrap().1,
-			first,
-			"after the last value comes the first"
-		);
+		let (choices, chosen) = model.choices(normals);
+		assert_eq!((labels(&choices), chosen), (["octahedral", "full"].map(str::to_owned).into(), Some(1)));
+		assert_eq!(model.choose(normals, 0).unwrap().1, Some("octahedral".into()));
+
+		let bakes_as = row(&model, "Skeleton", "Bakes as");
+		assert_eq!(model.choices(bakes_as).1, Some(0));
+		assert_eq!(model.choose(bakes_as, 2).unwrap().1, Some("animation".into()));
+	}
+
+	#[test]
+	fn a_material_offers_the_listed_variants_with_their_folders() {
+		let mut model = model(json!({}), None);
+		model.source.materials.push(resource_management::asset::ModelMaterial {
+			name: Some("Seat".to_owned()),
+			binding: ModelMaterialBinding::Variant("materials/red/Leather.bema".into()),
+		});
+		model.describe(model.source.clone());
+		model.variants = Some(vec!["materials/Oak.bema".to_owned(), "materials/red/Leather.bema".to_owned()]);
+		let seat = row(&model, "Materials", "Seat");
+		let (choices, chosen) = model.choices(seat);
+		let shown: Vec<_> = choices.iter().map(|of| (of.label.as_str(), of.detail.as_str())).collect();
+		assert_eq!(shown, [("Generated", ""), ("Oak", "materials"), ("Leather", "materials/red")]);
+		assert_eq!(chosen, Some(2));
+		assert_eq!(model.choose(seat, 1).unwrap().1, Some(json!({ "asset": "materials/Oak.bema" })));
 	}
 
 	#[test]

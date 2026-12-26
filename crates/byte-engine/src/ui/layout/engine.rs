@@ -65,6 +65,8 @@ struct InputState {
 	/// Sources released as clicks since the last evaluation, each actuated when it routes input.
 	clicks: Vec<Id>,
 	scrolls: Vec<UiVector>,
+	/// The scrolls that change a value instead of scrolling; see [`Engine::adjust`].
+	adjustments: Vec<UiVector>,
 	/// The surface under the pointer after the last evaluation, for enter and exit events.
 	hovered: Option<Id>,
 	/// The ancestor chains of the previous and the new hover target, reused by every hover change.
@@ -73,7 +75,7 @@ struct InputState {
 	pointer: Pointer,
 	/// Whether [`Self::pointer`] changed since [`Engine::take_pointer_change`] last reported it.
 	pointer_changed: bool,
-	key_states: [bool; 3],
+	key_states: [bool; Key::COUNT],
 	key_presses: VecDeque<Key>,
 	/// Whether input arrived since the last evaluation, which the next one delivers; see [`Engine::next_tick`].
 	pending: bool,
@@ -710,7 +712,7 @@ impl<C: 'static> Engine<C> {
 		let snapshot = snapshot_of(retained);
 		let hovered = snapshot.hit(position, held);
 		// Every scroll this frame lands on the same position.
-		let target = if self.input.scrolls.is_empty() {
+		let target = if self.input.scrolls.is_empty() && self.input.adjustments.is_empty() {
 			None
 		} else {
 			snapshot.hit(position, None)
@@ -725,6 +727,11 @@ impl<C: 'static> Engine<C> {
 		while let Some(delta) = self.input.scrolls.pop() {
 			if let Some(target) = target {
 				self.route_bubbling_event(target, Events::Scrolled, Some(delta), None);
+			}
+		}
+		while let Some(delta) = self.input.adjustments.pop() {
+			if let Some(target) = target {
+				self.route_bubbling_event(target, Events::Adjusted, Some(delta), None);
 			}
 		}
 	}
@@ -1067,6 +1074,14 @@ impl<C: 'static> Engine<C> {
 		self.input.scrolls.push(delta);
 	}
 
+	/// Queues a scroll by `delta` that changes the value under the pointer instead of scrolling, sent as
+	/// [`Events::Adjusted`]. Call it instead of [`Self::update_scroll_state`] while the user holds the modifier the
+	/// application picked for that, such as Alt.
+	pub fn adjust(&mut self, delta: UiVector) {
+		self.input.pending = true;
+		self.input.adjustments.push(delta);
+	}
+
 	/// Updates `key` state for focused [`on_key`](crate::ui::EvaluationContext::on_key) waits; [`Key::Enter`] also actuates via [`Events::Actuated`] on release.
 	pub fn update_key_state(&mut self, key: Key, pressed: bool) {
 		self.input.pending = true;
@@ -1312,7 +1327,8 @@ impl<C: 'static> Engine<C> {
 		self.input.is_clicking = false;
 		self.input.clicks.clear();
 		self.input.scrolls.clear();
-		self.input.key_states = [false; 3];
+		self.input.adjustments.clear();
+		self.input.key_states = [false; Key::COUNT];
 		self.input.key_presses.clear();
 		self.focus.text_edits.clear();
 		self.focus.accepts.clear();
@@ -2272,7 +2288,7 @@ impl Render {
 pub struct UiEvent {
 	pub target: Id,
 	pub kind: Events,
-	/// Scroll delta for [`Events::Scrolled`], or parent-space drag offset for [`Events::Dragged`].
+	/// Scroll delta for [`Events::Scrolled`] and [`Events::Adjusted`], or parent-space drag offset for [`Events::Dragged`].
 	pub delta: Option<UiVector>,
 	/// Drag source for [`Events::Dropped`], or drop target for [`Events::DragEnded`].
 	pub source: Option<Id>,

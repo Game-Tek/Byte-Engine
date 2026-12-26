@@ -42,6 +42,10 @@ pub enum Events {
 	/// can answer every blocked move in one place, such as with a short sound. See
 	/// [Directional moves](/docs/reference/gui/focus#directional-moves).
 	FocusBlocked,
+	/// The user asked to close the window the interface fills, such as with its close button; see
+	/// [`Engine::request_close`](crate::ui::Engine::request_close). Delivered to the root component's own element, which
+	/// decides whether the window closes, such as after asking about unsaved work.
+	CloseRequested,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

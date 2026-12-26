@@ -7,8 +7,11 @@
 //! This module holds the stack and what each layer is. The editor pushes and pops layers as it answers input, and the
 //! shell draws each one from the stack.
 
+use resource_management::asset::{ResolvedImageSettings, settings::SettingChange};
+
 use crate::editor::gym::Gym;
 use crate::editor::interaction::carry::Carry;
+use crate::editor::views::changes::Changes;
 use crate::editor::views::graph::Graph;
 use crate::editor::views::model::Model;
 use crate::editor::views::palette;
@@ -39,6 +42,8 @@ pub(crate) enum Layer {
 	Carry(Carry),
 	/// A level browsed in a large panel over the scene, to pick an asset to place from.
 	Gym(Gym),
+	/// The question what becomes of the changes a window would lose, asked over its view as the user closes it.
+	Unsaved,
 	/// Text being typed into a field, a property or the scene search, which answers Enter and Escape itself and keeps the
 	/// keys from flying the camera.
 	Typing,
@@ -51,7 +56,10 @@ pub(crate) struct Texture {
 	/// The picture the panel shows, scaled down to fit it.
 	pub(crate) preview: resource_management::processing::processors::Preview,
 	/// What the texture bakes with, which its properties panel shows and changes; `None` when it couldn't be read.
-	pub(crate) settings: Option<resource_management::asset::ResolvedImageSettings>,
+	pub(crate) settings: Option<ResolvedImageSettings>,
+	/// The settings as the texture's files have them, without the [`Self::changes`].
+	pub(crate) saved: Option<ResolvedImageSettings>,
+	pub(crate) changes: Changes,
 	/// The files the drop that opened the window created, as [`Model::created`].
 	pub(crate) created: Vec<String>,
 }
@@ -93,12 +101,44 @@ impl Loading {
 }
 
 impl Texture {
-	/// Counts the texture's settings file, which its first change creates, among the files to remove with it.
-	pub(crate) fn own_settings(&mut self) {
-		let sidecar = format!("{}.bead", self.id);
-		let creates = self.settings.is_some_and(|settings| !settings.sidecar);
-		if creates && !self.created.is_empty() && !self.created.contains(&sidecar) {
-			self.created.push(sidecar);
+	/// Adds a change to a setting and shows it. One that leaves the settings as they're saved leaves none to bake.
+	pub(crate) fn edit(&mut self, (path, value): SettingChange) {
+		if let (Some(resolved), Some(key), Some(value)) = (&mut self.settings, path.last(), &value) {
+			let settings = &mut resolved.settings;
+			let on = value.as_bool().unwrap_or(false);
+			match key.as_str() {
+				"mips" => settings.mips = on,
+				"compression" => settings.compression = on,
+				"cpu_readable" => settings.cpu_readable = on,
+				"coverage" => settings.coverage = value.as_f64().map(|cutoff| cutoff as f32),
+				_ => {}
+			}
+		}
+		self.changes.add((path, value));
+		// The panel only offers values the bake takes.
+		self.changes.accept();
+		if !self.changes.writing() && self.settings == self.saved {
+			self.changes.clear();
+		}
+	}
+
+	/// Goes back to the settings the texture's files have.
+	pub(crate) fn undo(&mut self) {
+		self.changes.clear();
+		self.settings = self.saved;
+	}
+
+	/// Takes the changes that were being written as saved, now that the settings were read with them, and shows those
+	/// when no other changes were made since.
+	pub(crate) fn finish_writing(&mut self, saved: ResolvedImageSettings) {
+		// The first change of a texture without settings of its own created its sidecar.
+		if self.saved.is_some_and(|settings| !settings.sidecar) && !self.created.is_empty() {
+			self.created.push(format!("{}.bead", self.id));
+		}
+		self.saved = Some(saved);
+		self.changes.written();
+		if self.changes.waiting().is_empty() {
+			self.settings = self.saved;
 		}
 	}
 }
@@ -159,6 +199,51 @@ impl Layers {
 			self.stack.truncate(index);
 			self.revision += 1;
 		}
+	}
+
+	/// Takes out the layer of a field that stopped taking text, whatever opened over it since.
+	pub(crate) fn stop_typing(&mut self) {
+		self.stack.retain(|layer| !matches!(layer, Layer::Typing));
+		self.revision += 1;
+	}
+
+	/// The changes that wait in the window of a texture or a model, and the asset's ID.
+	pub(crate) fn changes(&self) -> Option<(&str, &Changes)> {
+		match (self.texture(), self.mesh()) {
+			(Some(texture), _) => Some((&texture.id, &texture.changes)),
+			(None, Some(mesh)) => Some((&mesh.id, &mesh.model.as_ref()?.changes)),
+			(None, None) => None,
+		}
+	}
+
+	pub(crate) fn changes_mut(&mut self) -> Option<&mut Changes> {
+		if self.texture().is_some() {
+			return self.texture_mut().map(|texture| &mut texture.changes);
+		}
+		self.mesh_mut()?.model.as_mut().map(|model| &mut model.changes)
+	}
+
+	/// Whether closing the window would lose changes: settings that weren't baked, or a graph that wasn't saved.
+	pub(crate) fn unsaved(&self) -> bool {
+		self.graph().is_some_and(|graph| graph.unsaved)
+			|| self.changes().is_some_and(|(_, changes)| !changes.waiting().is_empty())
+	}
+
+	/// Whether the window asks what becomes of its changes.
+	pub(crate) fn asks_to_close(&self) -> bool {
+		self.stack.iter().any(|layer| matches!(layer, Layer::Unsaved))
+	}
+
+	/// Asks what becomes of the window's changes before it closes.
+	pub(crate) fn ask_to_close(&mut self) {
+		if !self.asks_to_close() {
+			self.push(Layer::Unsaved);
+		}
+	}
+
+	/// Goes back to the window's view, which keeps its changes.
+	pub(crate) fn keep_open(&mut self) {
+		self.close(|layer| matches!(layer, Layer::Unsaved));
 	}
 
 	/// Closes the palette with what it asks over it, such as a setting's value.

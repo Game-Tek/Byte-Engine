@@ -156,7 +156,8 @@ pub enum Events {
 	VisibilityChanged(bool),
 	/// The window was maximized.
 	Maximize,
-	/// The window was closed.
+	/// The user asked to close the window, such as with its close button. The window stays open until
+	/// [`App::destroy_window`] closes it.
 	Close,
 	/// A keyboard key changed state, or a held key repeated.
 	///

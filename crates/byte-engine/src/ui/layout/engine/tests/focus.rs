@@ -272,6 +272,26 @@ fn a_move_with_nowhere_to_go_sends_focus_blocked_up_the_tree() {
 	eval(&mut engine, Size::new(1000, 400));
 	assert_eq!(engine.ctx()[engine.ctx().len() - 2..], ["blocked", "blocked"], "one event per blocked move");
 }
+
+#[test]
+fn a_close_request_reaches_the_root_component() {
+	let mut engine = mount(0, async move |ctx| {
+		loop {
+			ctx.on(Events::CloseRequested).await;
+			ctx.with(|requests: &mut u32| *requests += 1).await;
+		}
+	});
+	eval(&mut engine, Size::new(100, 100));
+	assert_eq!(*engine.ctx(), 0);
+	engine.request_close();
+	assert!(
+		engine.next_tick().is_some(),
+		"the interface asks for the evaluation that answers it"
+	);
+	eval(&mut engine, Size::new(100, 100));
+	assert_eq!(*engine.ctx(), 1);
+}
+
 #[test]
 fn directional_moves_stay_in_the_focused_layer() {
 	let mut engine = mount(Vec::<&'static str>::new(), async move |ctx| {

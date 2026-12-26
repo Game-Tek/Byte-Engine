@@ -29,6 +29,7 @@ use resource_management::{
 		Asset, ModelSource, ResolvedImageSettings,
 		handler::implementations::models::level::bake_level,
 		import::{FileCheck, FileImport, ModelPart},
+		settings::SettingChange,
 	},
 	processing::processors::{Preview, preview_rgba8},
 	resource::storage_backend::Query,
@@ -663,21 +664,22 @@ impl DefaultInspector {
 		self.remove_source_assets_async(ids).recv()
 	}
 
-	/// Non-blocking version of [`Self::model`] executed on the interactive asset lane.
-	pub fn model_async(&self, id: &str) -> AsyncRequest<ModelSource> {
+	/// Non-blocking version of [`Self::model`] executed on the interactive asset lane, which describes the model as it would
+	/// be with `changes` made.
+	pub fn model_async(&self, id: &str, changes: Vec<SettingChange>) -> AsyncRequest<ModelSource> {
 		let id = id.to_owned();
 		self.submit_assets(
 			AssetPriority::Interactive,
 			"The model could not be read.",
-			async move |assets| assets.model(&id).await,
+			async move |assets| assets.model(&id, &changes).await,
 		)
 	}
 
 	/// Returns what the glTF, FBX, or mesh part `id` holds and the settings it bakes with, without baking it.
 	///
-	/// Change one of the settings with [`Self::set_setting`].
+	/// Change its settings with [`Self::set_settings_async`].
 	pub fn model(&self, id: &str) -> Result<ModelSource, String> {
-		self.model_async(id).recv()
+		self.model_async(id, Vec::new()).recv()
 	}
 
 	/// Lists the extensions of the files [`Self::import_file_async`] takes on the interactive asset lane, in lowercase; see
@@ -776,24 +778,17 @@ impl DefaultInspector {
 		self.image_settings_async(id).recv()
 	}
 
-	/// Non-blocking version of [`Self::set_setting`] executed on the interactive asset lane.
-	pub fn set_setting_async(&self, id: &str, path: Vec<String>, value: Option<serde_json::Value>) -> AsyncRequest<()> {
+	/// Makes `changes` to the settings of the image, model, or mesh part `id`, in one write on the interactive asset lane;
+	/// see [`set_settings`](resource_management::asset::manager::AssetManager::set_settings).
+	///
+	/// Read the settings back with [`Self::image_settings_async`] or [`Self::model_async`].
+	pub fn set_settings_async(&self, id: &str, changes: Vec<SettingChange>) -> AsyncRequest<()> {
 		let id = id.to_owned();
 		self.submit_assets(
 			AssetPriority::Interactive,
-			"The setting could not be changed.",
-			async move |assets| {
-				let path = path.iter().map(String::as_str).collect::<Vec<_>>();
-				assets.set_setting(&id, &path, value).await
-			},
+			"The settings could not be changed.",
+			async move |assets| assets.set_settings(&id, &changes).await,
 		)
-	}
-
-	/// Sets the key at `path` in the settings of the image, model, or mesh part `id`, or removes it for `None`.
-	///
-	/// Read the settings back with [`Self::image_settings`] or [`Self::model`].
-	pub fn set_setting(&self, id: &str, path: Vec<String>, value: Option<serde_json::Value>) -> Result<(), String> {
-		self.set_setting_async(id, path, value).recv()
 	}
 
 	/// Lists `.bema` material headers (root graph vs. variant) off-thread so palettes never parse source files on a UI thread.

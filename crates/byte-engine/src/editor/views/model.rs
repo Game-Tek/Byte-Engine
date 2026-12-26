@@ -1,15 +1,16 @@
 //! What a model's window shows beside its picture: the settings a glTF, an FBX, or a mesh part bakes with, as rows to change,
 //! and the nodes to make parts of.
 //!
-//! A change shows at once and is written behind it. Once it's written, the editor reads the model again, which settles
-//! what the rows say; see [`Model::describe`].
+//! A change shows at once and waits in [`Model::changes`] until the user bakes it. The editor reads the model as it would
+//! be with the changes, which settles what the rows say; see [`Model::describe`].
 
 use resource_management::asset::import::ModelPart;
-use resource_management::asset::settings::{is_ignored, with_setting};
+use resource_management::asset::settings::{SettingChange, is_ignored, with_setting};
 use crate::editor::kit::Choice;
 use resource_management::asset::{ModelMaterialBinding, ModelNode, ModelSource};
 use serde_json::Value;
 
+use super::changes::Changes;
 use super::palette::entity_name;
 
 /// The `Control` enum is how a setting's row changes it.
@@ -81,9 +82,6 @@ pub(crate) struct Group {
 	pub(crate) switch: Option<Row>,
 	pub(crate) rows: Vec<Row>,
 }
-
-/// A change to one key of a model's own settings: its path, and its value, or `None` to remove it.
-pub(crate) type Edit = (Vec<String>, Option<Value>);
 
 /// A setting a group lists: its key, its name, and how its row changes it.
 type Listed = (&'static str, &'static str, Control);
@@ -263,9 +261,21 @@ fn at<'a>(settings: &'a Value, path: &[String]) -> &'a Value {
 	path.iter().fold(settings, |value, key| &value[key.as_str()])
 }
 
+/// Whether the own settings `source` holds have the key at `path`.
+fn owns(source: &ModelSource, path: &[String]) -> bool {
+	source.own.as_ref().is_some_and(|own| {
+		let parent = path.split_last().map(|(key, parent)| (at(own, parent), key));
+		parent.is_some_and(|(parent, key)| parent.get(key.as_str()).is_some())
+	})
+}
+
 /// The `Model` struct is a glTF, an FBX, or a mesh part, as its window shows it, with what the user picked there.
 pub(crate) struct Model {
+	/// The model with the [`Self::changes`] made.
 	pub(crate) source: ModelSource,
+	/// The model as its files have it.
+	saved: ModelSource,
+	pub(crate) changes: Changes,
 	/// The rows of [`Self::source`]'s settings.
 	pub(crate) groups: Vec<Group>,
 	/// The assets already made of its nodes.
@@ -277,8 +287,6 @@ pub(crate) struct Model {
 	pub(crate) created: Vec<String>,
 	/// The IDs of the variants its materials can draw with, once they're listed; `None` until then.
 	pub(crate) variants: Option<Vec<String>>,
-	/// Whether a change is baking.
-	pub(crate) baking: bool,
 	/// Whether parts are being made.
 	pub(crate) creating: bool,
 }
@@ -287,32 +295,32 @@ impl Model {
 	pub(crate) fn new(source: ModelSource, parts: Vec<ModelPart>, created: Vec<String>) -> Self {
 		Self {
 			groups: groups(&source),
+			saved: source.clone(),
 			source,
+			changes: Changes::default(),
 			parts,
 			picked: Vec::new(),
 			created,
 			variants: None,
-			baking: false,
 			creating: false,
 		}
 	}
 
-	/// Shows the model as it was read again.
+	/// Shows the model as it was read again, with the changes made.
 	pub(crate) fn describe(&mut self, source: ModelSource) {
 		self.groups = groups(&source);
 		self.source = source;
 	}
 
-	/// Shows a change to the settings of the model `id` before it's written. A removed key keeps its value until the
-	/// model is read again, which finds the default.
-	pub(crate) fn edit(&mut self, id: &str, (path, value): &Edit) {
-		// The first change of a model without settings of its own creates its sidecar.
-		if self.source.own.is_none() && !self.created.is_empty() {
-			self.created.push(format!("{id}.bead"));
-		}
+	/// Adds a change to a setting and shows it. A removed key keeps its value until the model is read again, which finds
+	/// the default. A change that leaves the settings as they're saved leaves none to bake.
+	pub(crate) fn edit(&mut self, (path, value): SettingChange) {
 		let keys: Vec<_> = path.iter().map(String::as_str).collect();
-		// A file that can't take the change fails the write too, which says why.
-		if let Ok(own) = with_setting(self.source.own.clone(), &keys, value.clone()) {
+		// Turned back to what the model inherits, a setting needs no key of its own.
+		let inherited = |value: &Value| !owns(&self.saved, &path) && at(&self.saved.settings, &path) == value;
+		let own_value = value.clone().filter(|value| !inherited(value));
+		// A file that can't take the change fails the check too, which says why.
+		if let Ok(own) = with_setting(self.source.own.clone(), &keys, own_value.clone()) {
 			self.source.own = Some(own);
 		}
 		if value.is_some()
@@ -320,22 +328,50 @@ impl Model {
 		{
 			self.source.settings = settings;
 		}
-		if let ([group, name], Some(binding)) = (&path[..], value)
+		if let ([group, name], Some(binding)) = (&path[..], &value)
 			&& group == "asset"
 			&& let Some(material) = (self.source.materials.iter_mut()).find(|material| material.name.as_ref() == Some(name))
 			&& let Some(variant) = binding["asset"].as_str()
 		{
 			material.binding = ModelMaterialBinding::Variant(variant.to_owned());
 		}
-		self.groups = groups(&self.source);
+		self.changes.add((path, own_value));
+		let held = |source: &ModelSource| {
+			source
+				.own
+				.clone()
+				.filter(|own| own.as_object().is_none_or(|own| !own.is_empty()))
+		};
+		if !self.changes.writing() && held(&self.source) == held(&self.saved) {
+			self.undo();
+		} else {
+			self.groups = groups(&self.source);
+		}
+	}
+
+	/// Goes back to the settings the model's files have.
+	pub(crate) fn undo(&mut self) {
+		self.changes.clear();
+		self.describe(self.saved.clone());
+	}
+
+	/// Takes the changes that were being written as saved, now that the model `id` was read with them, and shows it when
+	/// no other changes were made since.
+	pub(crate) fn finish_writing(&mut self, id: &str, saved: ModelSource) {
+		// The first change of a model without settings of its own created its sidecar.
+		if self.saved.own.is_none() && !self.created.is_empty() {
+			self.created.push(format!("{id}.bead"));
+		}
+		self.saved = saved;
+		self.changes.written();
+		if self.changes.waiting().is_empty() {
+			self.describe(self.saved.clone());
+		}
 	}
 
 	/// Whether the model's own settings hold the key at `path`, rather than a default or an inherited value.
 	pub(crate) fn owns(&self, path: &[String]) -> bool {
-		self.source.own.as_ref().is_some_and(|own| {
-			let parent = path.split_last().map(|(key, parent)| (at(own, parent), key));
-			parent.is_some_and(|(parent, key)| parent.get(key.as_str()).is_some())
-		})
+		owns(&self.source, path)
 	}
 
 	/// Whether `row`'s switch is on, or `None` for a row without one.
@@ -385,13 +421,13 @@ impl Model {
 	}
 
 	/// The change that takes `path` out of effect: out of the model's own settings, or, when it's inherited, `null` over it.
-	pub(crate) fn drop_setting(&self, path: &[String]) -> Edit {
+	pub(crate) fn drop_setting(&self, path: &[String]) -> SettingChange {
 		let value = if self.owns(path) { None } else { Some(Value::Null) };
 		(path.to_vec(), value)
 	}
 
 	/// The change a click on `row`'s switch makes, or `None` for a row without one.
-	pub(crate) fn clicked(&self, row: &Row) -> Option<Edit> {
+	pub(crate) fn clicked(&self, row: &Row) -> Option<SettingChange> {
 		let value = at(&self.source.settings, &row.path);
 		let set = |value: Value| Some((row.path.clone(), Some(value)));
 		match row.control {
@@ -432,7 +468,7 @@ impl Model {
 	}
 
 	/// The change that gives `row` the value `index` of its [`Self::choices`].
-	pub(crate) fn choose(&self, row: &Row, index: usize) -> Option<Edit> {
+	pub(crate) fn choose(&self, row: &Row, index: usize) -> Option<SettingChange> {
 		let set = |value: Value| Some((row.path.clone(), Some(value)));
 		match row.control {
 			Control::Decided(_) if index == 0 => Some(self.drop_setting(&row.path)),
@@ -482,7 +518,7 @@ impl Model {
 }
 
 /// The change `typed` into `row` makes, or `None` for text its setting can't take. Nothing typed brings back the default.
-pub(crate) fn typed(row: &Row, typed: &str) -> Option<Edit> {
+pub(crate) fn typed(row: &Row, typed: &str) -> Option<SettingChange> {
 	let typed = typed.trim();
 	let set = |value: Value| Some((row.path.clone(), Some(value)));
 	match row.control {
@@ -559,12 +595,42 @@ mod tests {
 		for expanded in [false, true] {
 			let edit = model.clicked(switch(&model, "Detail levels")).unwrap();
 			assert_eq!(edit.0, ["lods", "enabled"]);
-			model.edit("a.glb", &edit);
+			model.edit(edit);
 			assert_eq!(model.expanded("Detail levels"), expanded);
 		}
 		let edit = model.clicked(switch(&model, "Impostor")).unwrap();
-		model.edit("a.glb", &edit);
+		model.edit(edit);
 		assert!(model.expanded("Impostor"));
+	}
+
+	#[test]
+	fn a_setting_turned_back_leaves_nothing_to_bake() {
+		let mut model = model(json!({ "lods": { "enabled": true, "lock_borders": false } }), None);
+		let borders = row(&model, "Detail levels", "Lock borders").clone();
+		for change in [model.clicked(switch(&model, "Detail levels")), model.clicked(&borders)] {
+			model.edit(change.unwrap());
+		}
+		assert_eq!(model.changes.waiting().len(), 2);
+		model.edit(model.clicked(switch(&model, "Detail levels")).unwrap());
+		assert!(!model.changes.waiting().is_empty(), "the other change still waits");
+		assert!(
+			!model.owns(&["lods".to_owned(), "enabled".to_owned()]),
+			"it goes back to the default"
+		);
+		model.edit(model.clicked(&borders).unwrap());
+		assert!(model.changes.waiting().is_empty());
+	}
+
+	#[test]
+	fn undoing_brings_back_the_saved_settings() {
+		let own = json!({ "lods": { "max_levels": 3 } });
+		let mut model = model(own.clone(), Some(own));
+		let levels = row(&model, "Detail levels", "Most levels").clone();
+		model.edit(typed(&levels, "5").unwrap());
+		assert_eq!(model.text(&levels), "5");
+		model.undo();
+		assert_eq!(model.text(&levels), "3");
+		assert!(model.changes.waiting().is_empty());
 	}
 
 	#[test]
@@ -606,7 +672,7 @@ mod tests {
 		std::fs::write(directory.join("a.gltf.bead"), b"{ impostor: {} }").unwrap();
 		let mut assets = AssetManager::new(FileStorageBackend::new(directory.clone()), MemoryStorageBackend::new());
 		assets.add_asset_handler(GLTFAssetHandler::default());
-		let settings = assets.model("a.gltf").await.map(|model| model.settings);
+		let settings = assets.model("a.gltf", &[]).await.map(|model| model.settings);
 		std::fs::remove_dir_all(&directory).unwrap();
 
 		let schema: Value = serde_json::from_str(include_str!("../../../assets/schemas/model.bead.schema.json")).unwrap();
@@ -636,7 +702,7 @@ mod tests {
 		assert_eq!((labels(&choices), chosen), (["per image", "on", "off"].map(str::to_owned).into(), Some(0)));
 		for (index, choice) in choices.iter().enumerate().skip(1) {
 			let edit = model.choose(&mips, index).unwrap();
-			model.edit("a.glb", &edit);
+			model.edit(edit);
 			assert_eq!(model.text(&mips), choice.label);
 			assert_eq!(model.choices(&mips).1, Some(index));
 		}

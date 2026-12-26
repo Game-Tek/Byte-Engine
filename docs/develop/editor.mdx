@@ -218,9 +218,15 @@ A mesh's or texture's window opens before what it shows is read, on `Layer::Load
 
 A model's window (`shell/mesh_view.rs`, `shell/model_settings.rs`, `shell/model_parts.rs`) draws what
 `views/model.rs` holds: the rows, and the edit that a click or a typed value makes. A setting shows as soon as it's
-picked, while `Job::EditModel` writes it, and `Job::BakeModel` reads the mesh again once it's baked. Only the last
-change's answers are kept, so quick changes don't flicker back. A refused one puts the stored settings back and says why
-in the same window. Rows whose setting `is_ignored` finds in the model's `ignored` list are dropped, as the texture's
+picked and waits in `views/changes.rs::Changes`, which a texture's window uses too, while `Job::CheckModel` reads the
+model as it would be with the changes. Only the last change's answer is kept, so quick changes don't flicker back. A
+refused one goes back to the last accepted settings and says why in the same window. **Bake** runs `Job::WriteSettings`,
+which writes every change at once, then `Job::BakeModel` or `Job::BakeTexture`. `shell/changes_view.rs` blurs the preview
+until it shows the window's settings again.
+
+The system's close button reaches the window's root component as `Events::CloseRequested`; see
+[the GUI's rules](/docs/develop/gui). It and Escape both end in `EditorState::leave_window`, which asks about changes
+that would be lost. Rows whose setting `is_ignored` finds in the model's `ignored` list are dropped, as the texture's
 window (`shell/texture_view.rs`) does with its own; see
 [Ignored settings](/docs/develop/resource-management/assets#ignored-settings). Each lists the files that a drop and its window created, which is all that **Remove import**
 deletes.
@@ -237,6 +243,8 @@ A change must keep these rules:
 | Animate from one step of a task to the next in one panel, and never a copy of it that fades into another. | Two panels have to agree on every frame, and any difference shows as a glitch. |
 | List what can be used through `assets_async`, in one call for all its classes. | Keeps palette opening instant and avoids blocking the editor or game thread. |
 | Never ask for the thumbnail of an unbaked asset. | A thumbnail bakes its source, so browsing would start bakes. |
+| Never write or bake a setting before the user asks for it. | A bake can take seconds, so one per change stalls every edit. |
+| Close a resource window only through `EditorState::leave_window`, and count what it would lose in `Layers::unsaved`. | A window that closes another way loses the user's changes without a word. |
 | Never delete a file the drop or its window didn't create. | Removing an import can't be undone, and the folder may hold the user's own files. |
 | Never block on asset I/O from the editor or game thread. | Baking can take seconds; submit through `DefaultInspector`'s async worker and poll in `preparing.rs`. |
 

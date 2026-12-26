@@ -1117,6 +1117,17 @@ impl<C: 'static> Engine<C> {
 		self.focus.moves.push_back(direction);
 	}
 
+	/// Tells the interface that the user asked to close its window, sent to the root component as
+	/// [`Events::CloseRequested`]. Call it when the window reports
+	/// [`Events::Close`](crate::ghi::platform::window::Events::Close).
+	///
+	/// The engine closes nothing. A window with [`Features::ASKS_TO_CLOSE`](crate::rendering::Features::ASKS_TO_CLOSE)
+	/// stays open until the application sends [`CloseWindow`](crate::rendering::CloseWindow).
+	pub fn request_close(&mut self) {
+		self.core.runtime.push_event(bare_event(Id::MIN, Events::CloseRequested));
+		self.input.pending = true;
+	}
+
 	pub fn input_character(&mut self, character: char) {
 		self.input.pending = true;
 		if character != '\0' {

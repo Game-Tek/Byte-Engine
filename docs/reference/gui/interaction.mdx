@@ -18,6 +18,7 @@ icon: MousePointerClick
 | Pointer entered | When the surface under the pointer changes, skipping a held source | The new surface, then each ancestor that didn't already contain the pointer | |
 | Pointer exited | Before the entries of the same evaluation | The previous surface, then each ancestor that no longer contains the pointer | |
 | Focus blocked | Once per directional move that has a source and leaves focus in place, repeats included; see [Directional moves](/docs/reference/gui/focus#directional-moves) | The move's source, then each ancestor | |
+| Close requested | Once per request to close the window the interface fills, such as a click on its close button. Nothing closes by itself. | The root component, at once | |
 
 Key events carry a key, one of escape, backspace, enter, up, and down, and fire only on a press.
 Text edit events carry one inserted or one deleted character; a deletion is

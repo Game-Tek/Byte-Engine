@@ -388,12 +388,13 @@ async fn value(ctx: &mut EvaluationContext<Shell>, row: &Row) -> Option<(String,
 	.await
 }
 
-/// The line that says where the settings are saved, or that a change is baking.
+/// The line that says where the settings are saved, or that changes wait to be.
 async fn footer(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	let mut text = kit::footer(ctx, "", width).await;
-	let mut state = ctx.proactive(|shell: &Shell| model(shell).map(|model| (model.baking, model.source.own.is_some())));
+	let mut state = ctx
+		.proactive(|shell: &Shell| model(shell).map(|model| (!model.changes.waiting().is_empty(), model.source.own.is_some())));
 	loop {
-		let Some((baking, saved)) = *state.next().await else {
+		let Some((waiting, saved)) = *state.next().await else {
 			continue;
 		};
 		let file = ctx
@@ -405,8 +406,8 @@ async fn footer(ctx: &mut EvaluationContext<Shell>, width: f32) {
 				format!("{file}{}", if part { "" } else { ".bead" })
 			})
 			.await;
-		let line = match (baking, saved) {
-			(true, _) => "Baking…".to_owned(),
+		let line = match (waiting, saved) {
+			(true, _) => format!("Not saved in {file} yet"),
 			(false, true) => format!("Saved in {file}"),
 			(false, false) => format!("Defaults; a change creates {file}"),
 		};

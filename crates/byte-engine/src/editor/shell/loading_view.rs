@@ -21,7 +21,7 @@ use crate::ui::{Sector, Sizing, Transform, flow};
 use crate::utils::r#async::select;
 
 /// The side of the square the spinner turns in.
-const SPINNER: f32 = 36.0;
+pub(super) const SPINNER: f32 = 36.0;
 /// The side of the icon that stands in the spinner's place while files are dragged over the window.
 const ICON: f32 = 56.0;
 /// The room between the spinner or the icon and the words.
@@ -75,17 +75,7 @@ pub(super) async fn loading(ctx: &mut EvaluationContext<Shell>) {
 		.element("picture")
 		.container(|c| c.width(ICON.into()).height((ICON + GAP).into()))
 		.await;
-	let inset = (ICON - SPINNER) * 0.5;
-	let mut spinner = picture
-		.element("spinner")
-		.container(|c| {
-			c.absolute_position(inset, inset)
-				.width(SPINNER.into())
-				.height(SPINNER.into())
-				.role(crate::ui::Role::ProgressIndicator)
-				.label("Loading")
-		})
-		.await;
+	let (mut spinner, mut arc) = spinner(&mut picture, (ICON - SPINNER) * 0.5).await;
 	let mut icon = picture
 		.element("icon")
 		.container(|c| {
@@ -98,26 +88,6 @@ pub(super) async fn loading(ctx: &mut EvaluationContext<Shell>) {
 	// The built-in one, in the editor's own green: an icon the game brings may be too dark to see on the glass.
 	let mark = icons::own(icons::PLACE_MESH);
 	kit::badge(&mut icon, &mark, ICON, [ACCENT_LIGHT, ACCENT]).await;
-	spinner
-		.element("ring")
-		.container(|c| {
-			c.absolute_position(0.0, 0.0)
-				.width(SPINNER.into())
-				.height(SPINNER.into())
-				.sector(Sector::new(0.0, Sector::FULL_TURN, 0.82))
-				.style([solid(hex(0xFFFFFF, 0.1))])
-		})
-		.await;
-	let mut arc = spinner
-		.element("arc")
-		.container(|c| {
-			c.absolute_position(0.0, 0.0)
-				.width(SPINNER.into())
-				.height(SPINNER.into())
-				.sector(Sector::new(-TAU * 0.25, TAU * 0.3, 0.82))
-				.style([solid(ACCENT)])
-		})
-		.await;
 	let mut title = kit::label(&mut column, "title", "", TextRole::Headline).await;
 	column.element("gap").container(|c| c.width(1.into()).height(8.into())).await;
 	let mut detail = kit::label(&mut column, "detail", "", TextRole::Label).await;
@@ -162,12 +132,54 @@ pub(super) async fn loading(ctx: &mut EvaluationContext<Shell>) {
 		}
 		select! {
 			_ = state.next() => {},
-			_ = ctx.render() => {
-				// The wall clock turns every spinner alike, so the window's goes on where the palette's was.
-				let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-				let angle = (now / TURN).fract() as f32 * TAU;
-				arc.update_container(|c| c.transform(Transform::identity().rotate(angle))).await;
-			},
+			_ = ctx.render() => turn(&mut arc).await,
 		}
 	}
+}
+
+/// Declares the spinner, `inset` units into `parent`. Returns it and the arc that [`turn`] turns each frame.
+pub(super) async fn spinner(
+	parent: &mut EvaluationContext<Shell>,
+	inset: f32,
+) -> (EvaluationContext<Shell>, EvaluationContext<Shell>) {
+	let mut spinner = parent
+		.element("spinner")
+		.container(|c| {
+			c.absolute_position(inset, inset)
+				.width(SPINNER.into())
+				.height(SPINNER.into())
+				.role(crate::ui::Role::ProgressIndicator)
+				.label("Loading")
+		})
+		.await;
+	spinner
+		.element("ring")
+		.container(|c| {
+			c.absolute_position(0.0, 0.0)
+				.width(SPINNER.into())
+				.height(SPINNER.into())
+				.sector(Sector::new(0.0, Sector::FULL_TURN, 0.82))
+				.style([solid(hex(0xFFFFFF, 0.1))])
+		})
+		.await;
+	let arc = spinner
+		.element("arc")
+		.container(|c| {
+			c.absolute_position(0.0, 0.0)
+				.width(SPINNER.into())
+				.height(SPINNER.into())
+				.sector(Sector::new(-TAU * 0.25, TAU * 0.3, 0.82))
+				.style([solid(ACCENT)])
+		})
+		.await;
+	(spinner, arc)
+}
+
+/// Turns a spinner's `arc` to where it stands now. The wall clock turns every spinner alike, so one that takes over from
+/// another goes on where that was.
+pub(super) async fn turn(arc: &mut EvaluationContext<Shell>) {
+	let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+	let angle = (now / TURN).fract() as f32 * TAU;
+	arc.update_container(|c| c.transform(Transform::identity().rotate(angle)))
+		.await;
 }

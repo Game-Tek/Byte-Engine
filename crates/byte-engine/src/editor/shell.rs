@@ -5,6 +5,7 @@
 	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
 )]
 
+mod changes_view;
 mod graph_view;
 mod docs;
 mod gym_view;
@@ -63,8 +64,20 @@ pub(crate) enum ShellAction {
 	PostMessage(Handle, &'static str, String),
 	PlaceGym,
 	SaveGraph,
-	/// Changes the settings of the window's texture or mesh.
-	EditSetting(crate::editor::views::model::Edit),
+	/// Changes the settings of the window's texture or mesh, once they're baked.
+	EditSetting(resource_management::asset::settings::SettingChange),
+	/// Writes the changes to the window's settings and bakes its asset with them.
+	BakeSettings,
+	/// Drops the changes to the window's settings.
+	UndoSettings,
+	/// Closes the resource window, after asking about changes it would lose.
+	Close,
+	/// Goes back to the window instead of closing it.
+	KeepOpen,
+	/// Closes the window without its changes.
+	DiscardChanges,
+	/// Bakes the window's settings, or saves its graph, and closes it once that's written.
+	SaveAndClose,
 	/// Makes an asset of each node ticked in the window's model.
 	CreateParts,
 	/// Lists the material variants the window's model can draw with, into its `variants`.
@@ -479,12 +492,18 @@ pub(crate) async fn window(root: &mut EvaluationContext<Shell>) {
 		.component(async |ctx| loading_view::loading_view(ctx).await)
 		.await;
 	root.element("palette").component(async |ctx| palette_view(ctx).await).await;
+	root.element("unsaved")
+		.component(async |ctx| changes_view::unsaved_view(ctx).await)
+		.await;
 	// What the window's own changes run into is said here, not behind it.
 	root.element("toasts")
 		.component(async |ctx| toasts::toasts(ctx).await)
 		.await;
-	// The views run on their own; the root only keeps them mounted.
-	std::future::pending::<()>().await;
+	// The views run on their own; the root answers what the user asks of the window itself.
+	loop {
+		root.on(Events::CloseRequested).await;
+		root.with(|shell: &mut Shell| shell.queue(ShellAction::Close)).await;
+	}
 }
 
 /// Declares the left scene drawer (starts hidden) and returns it with its content, which [`scene_list`] fills
@@ -801,7 +820,7 @@ pub(crate) fn typing(shell: &mut Shell, on: bool) {
 	if on {
 		shell.layers.push(Layer::Typing);
 	} else {
-		shell.layers.close(|layer| matches!(layer, Layer::Typing));
+		shell.layers.stop_typing();
 	}
 }
 

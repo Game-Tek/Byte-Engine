@@ -256,6 +256,11 @@ pub(crate) fn drop_area(area: f32, accent: RGBA) -> [ConcreteLayer; 9] {
 	]
 }
 
+/// What covers a picture that's out of date: it blurs and darkens the picture, so the words over it read on any.
+pub(crate) fn frost() -> [ConcreteLayer; 2] {
+	[ConcreteLayer::default().backdrop_blur(GLASS_BLUR), solid(hex(0x141518, 0.55))]
+}
+
 /// The end of a [`glass`] bar that names it: a darker stretch of the glass, tinted with Byte Engine's green.
 pub(crate) fn glass_name() -> [ConcreteLayer; 2] {
 	[

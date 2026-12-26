@@ -484,7 +484,14 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 	),
 	// A resource window's own view.
 	&runs(&[Key::Escape], "Close the window", resource_view, |editor, engine| {
-		editor.pop(engine)
+		editor.leave_window(engine)
+	}),
+	// The question what becomes of its changes.
+	&runs(&[Key::Enter], "Save and close", asks_to_close, |_, engine| {
+		engine.ctx_mut().queue(ShellAction::SaveAndClose)
+	}),
+	&runs(&[Key::Escape], "Keep editing", asks_to_close, |_, engine| {
+		engine.ctx_mut().queue(ShellAction::KeepOpen)
 	}),
 ];
 
@@ -512,7 +519,11 @@ fn grabs(s: &Situation, tool: Tool) -> bool {
 /// Whether a Cmd shortcut can open the palette: over anything but a field taking text, a carried load, or a gym, and
 /// not during a drag, whose held Cmd snaps.
 fn palette_opens(s: &Situation) -> bool {
-	!s.dragging && !matches!(s.top(), None | Some(Layer::Carry(_) | Layer::Typing | Layer::Gym(_)))
+	!s.dragging
+		&& !matches!(
+			s.top(),
+			None | Some(Layer::Carry(_) | Layer::Typing | Layer::Gym(_) | Layer::Unsaved)
+		)
 }
 
 /// Whether the palette, or the setting it found, shows rows to choose between.
@@ -546,6 +557,11 @@ fn undoes(s: &Situation) -> bool {
 /// Whether the main screen takes the keys.
 fn at_home(s: &Situation) -> bool {
 	matches!(s.top(), Some(Layer::Home))
+}
+
+/// Whether a resource window asks what becomes of its changes.
+fn asks_to_close(s: &Situation) -> bool {
+	matches!(s.top(), Some(Layer::Unsaved))
 }
 
 /// Whether a resource window shows its own view, at the bottom of its layers.

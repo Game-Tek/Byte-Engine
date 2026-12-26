@@ -698,6 +698,9 @@ impl GraphicsApplication {
 		if self.renderer.main_window() == Some(window) {
 			self.application.events().send(Events::Close);
 		} else {
+			if let Some(id) = self.renderer.window_id(window) {
+				self.window_scales.retain(|(window, ..)| *window != id);
+			}
 			self.renderer.remove_window(window);
 		}
 	}
@@ -782,9 +785,15 @@ impl GraphicsApplication {
 				&ghi::platform::window::Event::Window { window: id, event } => {
 					let window = self.renderer.window_handle(id);
 					if matches!(event, ghi::platform::window::Events::Close) {
-						// The main window's close button quits; another window's closes that window alone.
+						// The main window's close button quits; another window's closes that window alone, unless its owner
+						// wants to be asked.
 						match window {
-							Some(window) if self.renderer.main_window() != Some(window) => self.renderer.remove_window(window),
+							Some(window) if self.renderer.main_window() != Some(window) => {
+								let features = self.renderer.window_features(window);
+								if !features.contains(rendering::Features::ASKS_TO_CLOSE) {
+									self.close_window(window);
+								}
+							}
 							_ => close = true,
 						}
 					}
@@ -796,7 +805,6 @@ impl GraphicsApplication {
 								None => self.window_scales.push((id, pixels, scale)),
 							}
 						}
-						ghi::platform::window::Events::Close => self.window_scales.retain(|(window, ..)| *window != id),
 						_ => {}
 					}
 					display_changed |= matches!(event, ghi::platform::window::Events::DisplayChanged { .. });

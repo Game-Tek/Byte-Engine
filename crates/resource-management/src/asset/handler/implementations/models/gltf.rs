@@ -35,7 +35,10 @@ mod tests {
 	};
 	use crate::{
 		Link,
-		asset::{ResourceId, manager::AssetManager, storage_backend::tests::TestStorageBackend as AssetTestStorageBackend},
+		asset::{
+			ResourceId, manager::AssetManager, settings::SettingChange,
+			storage_backend::tests::TestStorageBackend as AssetTestStorageBackend,
+		},
 		r#async,
 		formats::bemx::{self, import::ImportedMaterial},
 		processing::processors::image::Semantic,
@@ -1184,7 +1187,7 @@ mod tests {
 	#[r#async::test]
 	async fn a_model_lists_its_nodes_and_which_can_be_parts() {
 		let asset_manager = kit_asset_manager(&[("props/kit.glb.bead", b"{ asset: { '*': { asset: 'oak.bema' } } }")]);
-		let model = asset_manager.model("props/kit.glb").await.unwrap();
+		let model = asset_manager.model("props/kit.glb", &[]).await.unwrap();
 
 		let nodes = model
 			.nodes
@@ -1208,9 +1211,44 @@ mod tests {
 		assert!(!model.skeletal);
 		assert!(asset_manager.memory_storage().get_resources().is_empty(), "describing bakes nothing");
 
-		let rig = gltf_asset_manager(&[("rig.glb", &generated_skeletal_glb())]).model("rig.glb").await.unwrap();
+		let rig = gltf_asset_manager(&[("rig.glb", &generated_skeletal_glb())])
+			.model("rig.glb", &[])
+			.await
+			.unwrap();
 		assert!(rig.skeletal);
 		assert!(rig.nodes.iter().any(|node| node.problem == Some(PartProblem::Skinned)));
+	}
+
+	fn change(path: &[&str], value: Option<Value>) -> SettingChange {
+		(path.iter().map(|key| (*key).to_string()).collect(), value)
+	}
+
+	#[r#async::test]
+	async fn changes_show_what_a_model_would_bake_with_before_they_are_written() {
+		let asset_manager = kit_asset_manager(&[("props/kit.glb.bead", b"{ lods: { max_levels: 3 } }")]);
+		let id = "props/kit.glb";
+		let changes = [
+			change(&["precision", "normals"], Some(json!("full"))),
+			change(&["lods", "max_levels"], None),
+		];
+
+		let model = asset_manager.model(id, &changes).await.unwrap();
+		assert_eq!(model.settings["precision"]["normals"], "full");
+		assert_eq!(model.settings["lods"]["max_levels"], 8, "the default is back");
+		assert!(
+			asset_manager
+				.model(id, &[change(&["lods", "max_levels"], Some(json!(99)))])
+				.await
+				.is_err()
+		);
+		assert_eq!(
+			asset_manager.model(id, &[]).await.unwrap().settings["lods"]["max_levels"],
+			3,
+			"nothing is written"
+		);
+
+		asset_manager.set_settings(id, &changes).await.unwrap();
+		assert_eq!(asset_manager.model(id, &[]).await.unwrap(), model);
 	}
 
 	#[r#async::test]
@@ -1220,9 +1258,9 @@ mod tests {
 			("props/kit.glb.bead", b"{ precision: { normals: 'full' } }"),
 		]);
 		let id = "props/kit.glb";
-		let set = async |path: &[&str], value: Option<Value>| asset_manager.set_setting(id, path, value).await;
+		let set = async |path: &[&str], value: Option<Value>| asset_manager.set_settings(id, &[change(path, value)]).await;
 
-		let model = asset_manager.model(id).await.unwrap();
+		let model = asset_manager.model(id, &[]).await.unwrap();
 		assert_eq!(model.settings["lods"]["max_levels"], 3);
 		assert_eq!(model.settings["lods"]["max_error"], 0.25);
 		assert_eq!(model.settings["precision"], json!({ "position_step": 0.0005, "normals": "full" }));
@@ -1230,16 +1268,16 @@ mod tests {
 
 		set(&["lods", "max_levels"], Some(json!(5))).await.unwrap();
 		set(&["impostor", "frames"], Some(json!(8))).await.unwrap();
-		let model = asset_manager.model(id).await.unwrap();
+		let model = asset_manager.model(id, &[]).await.unwrap();
 		assert_eq!(model.settings["lods"]["max_levels"], 5);
 		assert_eq!(model.settings["impostor"]["resolution"], 2048);
 		assert_eq!(model.own.unwrap()["precision"]["normals"], "full", "other keys stay");
 
 		set(&["lods", "max_levels"], None).await.unwrap();
-		assert_eq!(asset_manager.model(id).await.unwrap().settings["lods"]["max_levels"], 3);
+		assert_eq!(asset_manager.model(id, &[]).await.unwrap().settings["lods"]["max_levels"], 3);
 
 		// What a bake would reject isn't written.
-		let before = asset_manager.model(id).await.unwrap().own;
+		let before = asset_manager.model(id, &[]).await.unwrap().own;
 		for (path, value) in [
 			(&["lods", "max_levels"][..], json!(9)),
 			(&["lods", "levels"], json!(2)),
@@ -1251,7 +1289,7 @@ mod tests {
 		] {
 			assert!(set(path, Some(value)).await.is_err(), "{path:?}");
 		}
-		assert_eq!(asset_manager.model(id).await.unwrap().own, before);
+		assert_eq!(asset_manager.model(id, &[]).await.unwrap().own, before);
 	}
 
 	#[r#async::test]
@@ -1264,13 +1302,19 @@ mod tests {
 		for lightmaps in [false, true] {
 			let asset_manager = model_asset_manager(files, GLTFAssetHandler::default().with_lightmap_uvs(lightmaps));
 			for id in ["kit.glb", "Chair.mesh.bead"] {
-				let ignored = asset_manager.model(id).await.unwrap().ignored;
+				let ignored = asset_manager.model(id, &[]).await.unwrap().ignored;
 				assert_eq!(ignored.contains(&"lightmap_uvs"), !lightmaps, "{id}");
 			}
 
 			// A change to another setting leaves the ignored one as it was.
-			asset_manager.set_setting("kit.glb", &["lods", "max_levels"], Some(json!(2))).await.unwrap();
-			assert_eq!(asset_manager.model("kit.glb").await.unwrap().own.unwrap()["lightmap_uvs"]["resolution"], 128);
+			asset_manager
+				.set_settings("kit.glb", &[change(&["lods", "max_levels"], Some(json!(2)))])
+				.await
+				.unwrap();
+			assert_eq!(
+				asset_manager.model("kit.glb", &[]).await.unwrap().own.unwrap()["lightmap_uvs"]["resolution"],
+				128
+			);
 		}
 	}
 
@@ -1278,16 +1322,24 @@ mod tests {
 	async fn a_parts_settings_go_to_its_own_file() {
 		let asset_manager = kit_asset_manager(&[CHAIR, ("props/kit.glb.bead", b"{ lods: { max_levels: 3 } }")]);
 
-		asset_manager.set_setting(CHAIR.0, &["lods", "max_error"], Some(json!(0.1))).await.unwrap();
-		let part = asset_manager.model(CHAIR.0).await.unwrap();
+		asset_manager
+			.set_settings(CHAIR.0, &[change(&["lods", "max_error"], Some(json!(0.1)))])
+			.await
+			.unwrap();
+		let part = asset_manager.model(CHAIR.0, &[]).await.unwrap();
 		assert_eq!(part.part.as_deref(), Some("Chair"));
 		assert_eq!(part.settings["lods"]["max_levels"], 3, "the model's setting still applies");
 		assert_eq!(part.settings["lods"]["max_error"], 0.1);
 		asset_manager.bake(CHAIR.0).await.unwrap();
 
 		// The model's materials aren't the part's to change, and a part needs its node.
-		assert!(asset_manager.set_setting(CHAIR.0, &["images", "mips"], Some(json!(false))).await.is_err());
-		assert!(asset_manager.set_setting(CHAIR.0, &["node"], None).await.is_err());
+		assert!(
+			asset_manager
+				.set_settings(CHAIR.0, &[change(&["images", "mips"], Some(json!(false)))])
+				.await
+				.is_err()
+		);
+		assert!(asset_manager.set_settings(CHAIR.0, &[change(&["node"], None)]).await.is_err());
 	}
 
 	#[r#async::test]

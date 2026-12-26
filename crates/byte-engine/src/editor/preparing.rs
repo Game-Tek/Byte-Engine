@@ -9,6 +9,7 @@ use std::sync::mpsc::TryRecvError;
 
 use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
 use resource_management::asset::import::{FileCheck, FileImport, ModelPart};
+use resource_management::asset::settings::SettingChange;
 use resource_management::asset::{Asset, ModelSource, ResolvedImageSettings};
 use resource_management::processing::processors::Preview;
 use resource_management::resources::geometry::mesh::Mesh;
@@ -199,19 +200,29 @@ enum Job {
 		is_graph: bool,
 		req: AsyncRequest<()>,
 	},
-	/// Updates a texture sidecar setting and reads back resolved settings asynchronously.
-	EditTextureSetting {
+	/// Reads a model as it would be with the changes that wait in its window, which finds one the bake can't take.
+	CheckModel {
+		window: Option<Handle>,
+		model: Option<AsyncRequest<ModelSource>>,
+		model_done: Option<Result<ModelSource, String>>,
+	},
+	/// Writes the changes that waited in an asset's window, then reads its settings again, as a texture's or a model's.
+	WriteSettings {
 		window: Option<Handle>,
 		id: String,
 		write: Option<AsyncRequest<()>>,
-		read_back: Option<AsyncRequest<ResolvedImageSettings>>,
-	},
-	/// Writes the changes made to a model's settings in its window, in order, then reads the model again.
-	EditModel {
-		window: Option<Handle>,
-		writes: Vec<Awaited<(), ()>>,
+		write_done: Option<Result<(), String>>,
+		texture: Option<AsyncRequest<ResolvedImageSettings>>,
+		texture_done: Option<Result<ResolvedImageSettings, String>>,
 		model: Option<AsyncRequest<ModelSource>>,
 		model_done: Option<Result<ModelSource, String>>,
+	},
+	/// Bakes a texture again after its settings changed.
+	BakeTexture {
+		window: Option<Handle>,
+		id: String,
+		class: Option<AsyncRequest<String>>,
+		class_done: Option<Result<String, String>>,
 	},
 	/// Bakes a model again after its settings changed, for its window's counts.
 	BakeModel {
@@ -312,7 +323,7 @@ impl Preparing {
 		self.jobs.push(Job::OpenMesh {
 			id: id.to_owned(),
 			imported,
-			model: is_model.then(|| inspector.model_async(id)),
+			model: is_model.then(|| inspector.model_async(id, Vec::new())),
 			model_done: None,
 			parts: is_model.then(|| inspector.model_parts_async(id)),
 			parts_done: None,
@@ -530,55 +541,46 @@ impl Preparing {
 		});
 	}
 
-	/// Queues an async texture sidecar setting update followed by reading back resolved settings.
-	pub(super) fn edit_texture_setting(
+	/// Queues reading the model `id` as it would be with the `changes` that wait in `window`, in place of an earlier read,
+	/// so quick changes don't flicker back. Without any, there's nothing to read.
+	pub(super) fn check_model(
 		&mut self,
 		inspector: &DefaultInspector,
 		window: Option<Handle>,
 		id: &str,
-		path: Vec<String>,
-		value: Option<serde_json::Value>,
+		changes: &[SettingChange],
 	) {
-		self.jobs.push(Job::EditTextureSetting {
-			window,
-			id: id.to_owned(),
-			write: Some(inspector.set_setting_async(id, path, value)),
-			read_back: None,
-		});
+		self.jobs
+			.retain(|job| !matches!(job, Job::CheckModel { window: of, .. } if *of == window));
+		if !changes.is_empty() {
+			self.jobs.push(Job::CheckModel {
+				window,
+				model: Some(inspector.model_async(id, changes.to_vec())),
+				model_done: None,
+			});
+		}
 	}
 
-	/// Queues `edit` of the settings of the model `id`, which `window` shows, then reading and baking it again.
-	///
-	/// Requests run in order, so every change is written before the reads that follow the last one. The reads an earlier
-	/// change asked for are given up, so changes made one after another bake once.
-	pub(super) fn edit_model(
+	/// Queues writing `changes` to the settings of the asset `id`, which `window` shows, and reading them again, before
+	/// the asset bakes with them.
+	pub(super) fn write_settings(
 		&mut self,
 		inspector: &DefaultInspector,
 		window: Option<Handle>,
 		id: &str,
-		(path, value): views::model::Edit,
+		texture: bool,
+		changes: Vec<SettingChange>,
 	) {
-		let mut waiting = Vec::new();
-		self.jobs.retain_mut(|job| match job {
-			Job::EditModel { window: of, writes, .. } if *of == window => {
-				waiting.append(writes);
-				false
-			}
-			Job::BakeModel { window: of, .. } => *of != window,
-			_ => true,
-		});
-		waiting.push(((), Some(inspector.set_setting_async(id, path, value)), None));
-		self.jobs.push(Job::EditModel {
-			window,
-			writes: waiting,
-			model: Some(inspector.model_async(id)),
-			model_done: None,
-		});
-		self.jobs.push(Job::BakeModel {
+		// Requests run in order, so the read finds what was written.
+		self.jobs.push(Job::WriteSettings {
 			window,
 			id: id.to_owned(),
-			mesh: Some(inspector.mesh_async(id)),
-			mesh_done: None,
+			write: Some(inspector.set_settings_async(id, changes)),
+			write_done: None,
+			texture: texture.then(|| inspector.image_settings_async(id)),
+			texture_done: None,
+			model: (!texture).then(|| inspector.model_async(id, Vec::new())),
+			model_done: None,
 		});
 	}
 
@@ -612,7 +614,7 @@ impl Preparing {
 		created: &[String],
 	) {
 		self.jobs.retain(|job| {
-			!matches!(job, Job::EditModel { window: of, .. } | Job::EditTextureSetting { window: of, .. } | Job::BakeModel { window: of, .. } | Job::RemoveImport { window: of, .. } if *of == window)
+			!matches!(job, Job::CheckModel { window: of, .. } | Job::WriteSettings { window: of, .. } | Job::BakeTexture { window: of, .. } | Job::BakeModel { window: of, .. } | Job::RemoveImport { window: of, .. } if *of == window)
 		});
 		self.jobs.push(Job::RemoveImport {
 			window,
@@ -741,58 +743,23 @@ impl EditorRuntime {
 						continue;
 					}
 				},
-				Job::EditTextureSetting {
-					id,
+				Job::WriteSettings {
 					write,
-					read_back,
+					write_done,
+					texture,
+					texture_done,
+					model,
+					model_done,
 					..
 				} => {
-					if let Some(pending_write) = write.as_ref() {
-						match pending_write.try_recv() {
-							Ok(Ok(())) => {
-								*write = None;
-								*read_back = Some(self.state.inspector.image_settings_async(id));
-								false
-							}
-							Ok(Err(error)) => {
-								let id = id.clone();
-								self.state.preparing.jobs.remove(index);
-								log::warn!("The editor couldn't change the settings of '{id}'. {error}");
-								continue;
-							}
-							Err(TryRecvError::Empty) => false,
-							Err(TryRecvError::Disconnected) => {
-								self.state.preparing.jobs.remove(index);
-								continue;
-							}
-						}
-					} else if let Some(pending_read) = read_back.as_ref() {
-						match pending_read.try_recv() {
-							Ok(result) => {
-								let Job::EditTextureSetting { window, id, .. } = self.state.preparing.jobs.remove(index) else {
-									unreachable!()
-								};
-								match result {
-									Ok(resolved) => {
-										if let Some(engine) = self.engine_for_window(window)
-											&& let Some(texture) = engine.ctx_mut().layers.texture_mut()
-										{
-											texture.settings = Some(resolved);
-										}
-									}
-									Err(error) => log::warn!("The editor couldn't read the settings of '{id}'. {error}"),
-								}
-								continue;
-							}
-							Err(TryRecvError::Empty) => false,
-							Err(TryRecvError::Disconnected) => {
-								self.state.preparing.jobs.remove(index);
-								continue;
-							}
-						}
-					} else {
-						true
-					}
+					poll_opt(write, write_done);
+					poll_opt(texture, texture_done);
+					poll_opt(model, model_done);
+					write.is_none() && texture.is_none() && model.is_none()
+				}
+				Job::BakeTexture { class, class_done, .. } => {
+					poll_opt(class, class_done);
+					class.is_none()
 				}
 				Job::OpenMesh {
 					id,
@@ -809,14 +776,9 @@ impl EditorRuntime {
 					poll_opt(mesh, mesh_done);
 					model.is_none() && parts.is_none() && mesh.is_none() && growing.as_ref() != Some(id)
 				}
-				Job::EditModel {
-					writes,
-					model,
-					model_done,
-					..
-				} => {
+				Job::CheckModel { model, model_done, .. } => {
 					poll_opt(model, model_done);
-					poll_all(writes) && model.is_none()
+					model.is_none()
 				}
 				Job::BakeModel { mesh, mesh_done, .. } => {
 					poll_opt(mesh, mesh_done);
@@ -1076,23 +1038,98 @@ impl EditorRuntime {
 					let parts = parts_done.and_then(Result::ok).unwrap_or_default();
 					self.show_mesh(&id, imported, model.map(|model| (model, parts)), mesh);
 				}
-				Job::EditModel {
+				Job::CheckModel {
 					window,
-					writes,
-					model_done,
+					model_done: Some(read),
 					..
 				} => {
 					let Some(engine) = self.engine_for_window(window) else {
 						continue;
 					};
-					let refused = answers(writes).into_iter().filter_map(|((), result)| result.err());
-					for error in refused.chain(model_done.as_ref().and_then(|read| read.as_ref().err().cloned())) {
-						toast_failure(engine, &error);
+					let Some(mesh) = engine.ctx_mut().layers.mesh_mut() else {
+						continue;
+					};
+					let Some(model) = mesh.model.as_mut() else {
+						continue;
+					};
+					match read {
+						Ok(source) => {
+							model.changes.accept();
+							model.describe(source);
+						}
+						// The write finds the same problem, and says so.
+						Err(_) if model.changes.writing() => {}
+						Err(error) => {
+							toast_failure(engine, &error);
+							self.refuse_changes(window);
+						}
 					}
-					if let Some(Ok(source)) = model_done
-						&& let Some(model) = engine.ctx_mut().layers.mesh_mut().and_then(|mesh| mesh.model.as_mut())
-					{
-						model.describe(source);
+				}
+				Job::WriteSettings {
+					window,
+					id,
+					write_done: Some(written),
+					texture_done,
+					model_done,
+					..
+				} => {
+					let Some(engine) = self.engine_for_window(window) else {
+						if let Err(error) = written {
+							toast_failure(&mut self.ui.engine, &error);
+						}
+						continue;
+					};
+					let layers = &mut engine.ctx_mut().layers;
+					let read = written.and_then(|()| {
+						if let (Some(read), Some(texture)) = (texture_done, layers.texture_mut()) {
+							texture.finish_writing(read?);
+						}
+						if let (Some(read), Some(model)) = (model_done, layers.mesh_mut().and_then(|mesh| mesh.model.as_mut()))
+						{
+							model.finish_writing(&id, read?);
+						}
+						Ok(())
+					});
+					if let Err(error) = read {
+						layers.keep_open();
+						toast_failure(engine, &error);
+						self.refuse_changes(window);
+						continue;
+					}
+					let is_texture = layers.texture().is_some();
+					let inspector = &self.state.inspector;
+					if is_texture {
+						self.state.preparing.jobs.push(Job::BakeTexture {
+							window,
+							class: Some(inspector.class_async(&id)),
+							class_done: None,
+							id,
+						});
+					} else {
+						// A bake that still runs has the settings of before.
+						(self.state.preparing.jobs)
+							.retain(|job| !matches!(job, Job::BakeModel { window: of, .. } if *of == window));
+						self.state.preparing.jobs.push(Job::BakeModel {
+							window,
+							mesh: Some(inspector.mesh_async(&id)),
+							mesh_done: None,
+							id,
+						});
+						self.check_changes(window);
+					}
+				}
+				Job::BakeTexture {
+					window,
+					id,
+					class_done: Some(baked),
+					..
+				} => {
+					let mut engine = self.engine_for_window(window);
+					if let Some(texture) = engine.as_mut().and_then(|engine| engine.ctx_mut().layers.texture_mut()) {
+						texture.changes.baking = false;
+					}
+					if let Err(error) = baked {
+						self.say_bake_failed(window, &id, &error);
 					}
 				}
 				Job::BakeModel {
@@ -1101,19 +1138,15 @@ impl EditorRuntime {
 					mesh_done: Some(baked),
 					..
 				} => {
-					let Some(engine) = self.engine_for_window(window) else {
-						continue;
-					};
-					if let Some(mesh) = engine.ctx_mut().layers.mesh_mut() {
-						if let Some(model) = &mut mesh.model {
-							model.baking = false;
-						}
-						match baked {
-							Ok(baked) => mesh.resource = baked,
-							Err(error) => {
-								toast_failure(engine, &format!("'{id}' couldn't be baked with its new settings. {error}"));
-							}
-						}
+					let mut engine = self.engine_for_window(window);
+					let mut mesh = engine.as_mut().and_then(|engine| engine.ctx_mut().layers.mesh_mut());
+					if let Some(model) = mesh.as_mut().and_then(|mesh| mesh.model.as_mut()) {
+						model.changes.baking = false;
+					}
+					match (baked, mesh) {
+						(Ok(baked), Some(mesh)) => mesh.resource = baked,
+						(Ok(_), None) => {}
+						(Err(error), _) => self.say_bake_failed(window, &id, &error),
 					}
 				}
 				Job::CreateParts {
@@ -1385,8 +1418,50 @@ impl EditorRuntime {
 					&& let Some(graph) = engine.ctx_mut().layers.graph_mut()
 				{
 					graph.fail(error);
+					engine.ctx_mut().layers.keep_open();
 				}
 			}
+		}
+	}
+
+	/// Says that the asset `id` didn't bake with its new settings: in `window`, which shows it, or in the main one once
+	/// that closed.
+	fn say_bake_failed(&mut self, window: Option<Handle>, id: &str, error: &str) {
+		let message = format!("'{id}' couldn't be baked with its new settings. {error}");
+		let shown = window.filter(|window| self.resources.iter().any(|resource| resource.window == *window));
+		if let Some(engine) = self.engine_for_window(shown) {
+			toast_failure(engine, &message);
+		}
+	}
+
+	/// Drops the changes in `window` that its asset can't bake with, and shows what's left.
+	fn refuse_changes(&mut self, window: Option<Handle>) {
+		let Some(engine) = self.engine_for_window(window) else {
+			return;
+		};
+		let layers = &mut engine.ctx_mut().layers;
+		if let Some(changes) = layers.changes_mut() {
+			changes.refuse();
+		}
+		if let Some(model) = layers.mesh_mut().and_then(|mesh| mesh.model.as_mut())
+			&& model.changes.waiting().is_empty()
+		{
+			model.undo();
+		}
+		self.check_changes(window);
+	}
+
+	/// Reads the model in `window` with the changes that wait there.
+	fn check_changes(&mut self, window: Option<Handle>) {
+		// Not through `engine_for_window`, which would borrow the requests too.
+		let resource = self.resources.iter().find(|resource| Some(resource.window) == window);
+		if let Some(layers) = resource.map(|resource| &resource.ui.engine.ctx().layers)
+			&& layers.mesh().is_some()
+			&& let Some((id, changes)) = layers.changes()
+		{
+			self.state
+				.preparing
+				.check_model(&self.state.inspector, window, id, changes.waiting());
 		}
 	}
 

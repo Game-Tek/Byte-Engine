@@ -5,7 +5,7 @@ use crate::asset::{MODEL_IMAGE_SETTINGS_KEY, SourceError, StorageBackend, storag
 ///
 /// Read one with [`AssetManager::model`](crate::asset::manager::AssetManager::model). To make a mesh of one of its
 /// [`nodes`](Self::nodes), write a `.mesh.bead` file that names it; to change a setting, call
-/// [`AssetManager::set_setting`](crate::asset::manager::AssetManager::set_setting).
+/// [`AssetManager::set_settings`](crate::asset::manager::AssetManager::set_settings).
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct ModelSource {
 	/// The node a mesh part is made of, or `None` for a whole model. A part lists no nodes, materials, or clips, which

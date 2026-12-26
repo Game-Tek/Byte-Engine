@@ -9,12 +9,12 @@
 use resource_management::resources::geometry::mesh::{Mesh, Primitive};
 use resource_management::types::{IndexStreamTypes, Stream, Streams};
 
-use super::Shell;
 use super::level_slider::{level_slider, stops};
 use super::model_parts::{create_button, listed, node_rows};
 use super::model_settings::{revision, settings};
 use super::preview_view::preview;
 use super::resource_panels::{Drawer, Side, base, hold};
+use super::{Shell, changes_view};
 use crate::editor::kit;
 use crate::editor::kit::theme::{
 	CONTROL_CORNER, INSET, MUTED, ROW_GAP, ROW_HEIGHT, SQUIRCLE, TEXT, TextRole, VALUE_FONT, hairline, hex, solid,
@@ -70,6 +70,7 @@ pub(super) async fn mesh_view(ctx: &mut EvaluationContext<Shell>) {
 				.await
 			})
 			.await;
+		changes_view::cover(&mut picture).await;
 		let drawers = [contents_drawer(ctx).await, summary_drawer(ctx).await];
 		hold(ctx, &drawers, |shell| shell.layers.mesh().is_some()).await;
 		for drawer in drawers {

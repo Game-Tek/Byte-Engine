@@ -557,6 +557,7 @@ impl EditorRuntime {
 		self.actions_buf = actions;
 
 		self.open_pending_resources();
+		self.stay_open_for_changes();
 		self.state.sync_open(&mut self.ui.engine);
 		self.state.sync_personal(&mut self.ui.engine);
 		self.state.find_shown(&mut self.ui.engine, false);
@@ -578,6 +579,27 @@ impl EditorRuntime {
 		self.state.remember_gizmo(&self.ui.engine);
 		self.step_resources();
 		self.show_thumbnails();
+	}
+
+	/// Keeps an editor that's closing open while a resource window has changes, which would close with it, and has those
+	/// windows ask about them.
+	fn stay_open_for_changes(&mut self) {
+		if self.ui.engine.ctx().layers.open() || !self.state.host.is_open() {
+			return;
+		}
+		let mut unsaved = Vec::new();
+		for resource in &mut self.resources {
+			if resource.ui.engine.ctx().layers.unsaved() {
+				resource.ui.engine.ctx_mut().layers.ask_to_close();
+				unsaved.push(resource.asset.rsplit('/').next().unwrap_or(&resource.asset).to_owned());
+			}
+		}
+		if !unsaved.is_empty() {
+			let shell = self.ui.engine.ctx_mut();
+			shell.layers.push(Layer::Scene);
+			let message = format!("The editor stays open. {} has unsaved changes.", unsaved.join(", "));
+			shell.toasts.post(log::Level::Warn, &message);
+		}
 	}
 
 	/// Looks up the UI engine for `window` (`None` = main overlay, `Some` = resource window).
@@ -622,10 +644,9 @@ impl EditorRuntime {
 						(shell.viewport, shell.scale) = (viewport, scale);
 					}
 				}
-				HostEvent::WindowClosed(window) => {
-					if let Some(index) = self.resources.iter().position(|r| r.window == window) {
-						let resource = self.resources.remove(index);
-						self.release(&resource);
+				HostEvent::CloseRequested(window) => {
+					if let Some(resource) = self.resources.iter_mut().find(|r| r.window == window) {
+						resource.ui.engine.request_close();
 					}
 				}
 				HostEvent::UiAdopted { window: None } => self.ui.in_flight = false,
@@ -916,15 +937,17 @@ impl EditorRuntime {
 		let open = self.ui.engine.ctx().layers.open();
 		let mut index = 0;
 		while index < self.resources.len() {
-			if !open || !self.resources[index].ui.engine.ctx().layers.open() {
-				self.close_window(index);
-				continue;
-			}
 			let resource = &mut self.resources[index];
 			self.state.active_window = Some(resource.window);
 			self.state
 				.drain_actions(&mut resource.ui.engine, Some(resource.window), resource.preview.as_mut());
-
+			let layers = &resource.ui.engine.ctx().layers;
+			// A window that asked about its changes closes once they're saved.
+			if !open || !layers.open() || (layers.asks_to_close() && !layers.unsaved()) {
+				self.close_window(index);
+				continue;
+			}
+			let resource = &mut self.resources[index];
 			if let Some(preview) = resource.preview.as_mut() {
 				let shell = resource.ui.engine.ctx();
 				let viewport = [shell.viewport.x(), shell.viewport.y()];
@@ -2170,16 +2193,34 @@ impl EditorState {
 				shell::ShellAction::SaveGraph => self.save_graph(engine, window),
 				shell::ShellAction::EditSetting(edit) => {
 					if let Some(texture) = engine.ctx_mut().layers.texture_mut() {
-						let (path, value) = edit;
-						texture.own_settings();
-						self.preparing
-							.edit_texture_setting(&self.inspector, window, &texture.id, path, value);
+						texture.edit(edit);
 					} else if let Some(mesh) = engine.ctx_mut().layers.mesh_mut()
 						&& let Some(model) = &mut mesh.model
 					{
-						model.edit(&mesh.id, &edit);
-						model.baking = true;
-						self.preparing.edit_model(&self.inspector, window, &mesh.id, edit);
+						model.edit(edit);
+						self.preparing
+							.check_model(&self.inspector, window, &mesh.id, model.changes.waiting());
+					}
+				}
+				shell::ShellAction::BakeSettings => self.bake_settings(engine, window),
+				shell::ShellAction::UndoSettings => {
+					if let Some(texture) = engine.ctx_mut().layers.texture_mut() {
+						texture.undo();
+					} else if let Some(mesh) = engine.ctx_mut().layers.mesh_mut()
+						&& let Some(model) = &mut mesh.model
+					{
+						model.undo();
+						self.preparing.check_model(&self.inspector, window, &mesh.id, &[]);
+					}
+				}
+				shell::ShellAction::KeepOpen => engine.ctx_mut().layers.keep_open(),
+				shell::ShellAction::Close => self.leave_window(engine),
+				shell::ShellAction::DiscardChanges => while engine.ctx_mut().layers.pop().is_some() {},
+				shell::ShellAction::SaveAndClose => {
+					if engine.ctx().layers.graph().is_some() {
+						self.save_graph(engine, window);
+					} else {
+						self.bake_settings(engine, window);
 					}
 				}
 				shell::ShellAction::CreateParts => {
@@ -2263,7 +2304,30 @@ impl EditorState {
 			Err(error) => {
 				log::warn!("The editor couldn't save material graph '{}'. {error}", graph.id);
 				graph.fail(error);
+				engine.ctx_mut().layers.keep_open();
 			}
+		}
+	}
+
+	/// Writes the changes that wait in the window's texture or model, and bakes it with them.
+	fn bake_settings(&mut self, engine: &mut Engine<Shell>, window: Option<Handle>) {
+		let layers = &mut engine.ctx_mut().layers;
+		if let Some(changes) = layers.changes_mut().and_then(views::changes::Changes::write)
+			&& let Some((id, _)) = layers.changes()
+		{
+			self.preparing
+				.write_settings(&self.inspector, window, id, layers.texture().is_some(), changes);
+		}
+	}
+
+	/// Closes the resource window `engine` draws, or asks about the changes that would be lost with it.
+	fn leave_window(&mut self, engine: &mut Engine<Shell>) {
+		let layers = &mut engine.ctx_mut().layers;
+		if layers.unsaved() {
+			layers.ask_to_close();
+		} else {
+			// A window without layers closes; see `step_resources`.
+			while layers.pop().is_some() {}
 		}
 	}
 

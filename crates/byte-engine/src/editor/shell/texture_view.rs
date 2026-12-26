@@ -2,8 +2,8 @@
 //! the texture and its size in pixels, holds its image settings.
 //!
 //! The drawer shows what the texture bakes with: its semantic and color space, which its file name sets, and the
-//! settings it takes, as switches and a typed coverage cutoff. A change goes to the editor, which writes it to the
-//! texture's sidecar. A scroll over the picture zooms it; zoomed wider than the room beside the drawer, the drawer
+//! settings it takes, as switches and a typed coverage cutoff. Changes wait until the user bakes them, which writes them
+//! to the texture's sidecar. A scroll over the picture zooms it; zoomed wider than the room beside the drawer, the drawer
 //! slides away, and it comes back once the picture fits again. Both layers are declared each time a texture opens and
 //! when the window resizes, and removed when it closes, by Escape or by closing the window.
 
@@ -13,7 +13,7 @@ use resource_management::processing::processors::image::{Semantic, gamma_from_se
 use resource_management::types::Gamma;
 
 use super::resource_panels::{Drawer, Side, base};
-use super::{Shell, docs, fits, open_room, typing};
+use super::{Shell, changes_view, docs, fits, open_room, typing};
 use crate::editor::kit::{self, theme::TextRole};
 use crate::editor::kit::theme::{FIELD_HEIGHT, TEXT, VALUE_FONT, solid};
 use crate::editor::views::model::parse_coverage;
@@ -89,6 +89,7 @@ async fn show_texture(ctx: &mut EvaluationContext<Shell>, base: &mut EvaluationC
 			i.width(fit[0].into()).height(fit[1].into())
 		})
 		.await;
+	changes_view::cover(base).await;
 	let mut placed = None;
 	let mut asked = None;
 	// The picture shows until the texture closes, another opens, or the window resizes.
@@ -397,7 +398,7 @@ async fn footer(ctx: &mut EvaluationContext<Shell>, width: f32) {
 		shell
 			.layers
 			.texture()
-			.map(|texture| texture.settings.map(|settings| settings.sidecar))
+			.map(|texture| (!texture.changes.waiting().is_empty(), texture.settings.map(|settings| settings.sidecar)))
 	});
 	loop {
 		let state = *saved.next().await;
@@ -407,7 +408,9 @@ async fn footer(ctx: &mut EvaluationContext<Shell>, width: f32) {
 				.with(move |shell: &mut Shell| {
 					let texture = shell.layers.texture()?;
 					let file = texture.id.rsplit('/').next().unwrap_or(&texture.id);
-					Some(match state? {
+					let (waiting, sidecar) = state?;
+					Some(match sidecar {
+						Some(_) if waiting => format!("Not saved in {file}.bead yet"),
 						Some(true) => format!("Saved in {file}.bead"),
 						Some(false) => format!("Defaults; a change creates {file}.bead"),
 						None => "The settings couldn't be read".to_owned(),

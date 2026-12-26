@@ -10,12 +10,17 @@ use super::{
 };
 use crate::{ResourceId, processing::processors::image::Semantic};
 
+/// A change to one key of an asset's own settings: its path, and its value, or `None` to remove the key, which brings
+/// back what the asset inherits. Make some with
+/// [`AssetManager::set_settings`](super::manager::AssetManager::set_settings).
+pub type SettingChange = (Vec<String>, Option<Value>);
+
 /// Returns `settings`, a parsed BEAD file or `None` for a missing one, with the key at `path` set to `value`, or
 /// removed for `None`. Every other key keeps its value.
 ///
 /// Missing objects along the path are created, and objects a removal empties are removed. Fails when something along the
 /// path isn't an object. A tool uses it to show a change before
-/// [`AssetManager::set_setting`](super::manager::AssetManager::set_setting) has written it.
+/// [`AssetManager::set_settings`](super::manager::AssetManager::set_settings) has written it.
 pub fn with_setting(settings: Option<BEADType>, path: &[&str], value: Option<Value>) -> Result<BEADType, String> {
 	let mut settings = settings.unwrap_or_else(|| Value::Object(JsonObject::new()));
 	set(&mut settings, path, value)?;

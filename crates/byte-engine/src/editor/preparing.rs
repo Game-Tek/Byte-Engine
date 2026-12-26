@@ -31,8 +31,9 @@ pub(super) struct PaletteLoad {
 	pub(super) headers_done: Option<Result<Vec<MaterialHeader>, String>>,
 	pub(super) graphs: Option<AsyncRequest<Vec<String>>>,
 	pub(super) graphs_done: Option<Result<Vec<String>, String>>,
-	pub(super) levels: Option<AsyncRequest<Vec<String>>>,
-	pub(super) levels_done: Option<Result<Vec<String>, String>>,
+	/// The IDs of the sources of one type, such as every level.
+	pub(super) sources: Option<AsyncRequest<Vec<String>>>,
+	pub(super) sources_done: Option<Result<Vec<String>, String>>,
 	pub(super) folders: Option<AsyncRequest<Vec<String>>>,
 	pub(super) folders_done: Option<Result<Vec<String>, String>>,
 }
@@ -42,12 +43,12 @@ impl PaletteLoad {
 		poll_opt(&mut self.assets, &mut self.assets_done);
 		poll_opt(&mut self.headers, &mut self.headers_done);
 		poll_opt(&mut self.graphs, &mut self.graphs_done);
-		poll_opt(&mut self.levels, &mut self.levels_done);
+		poll_opt(&mut self.sources, &mut self.sources_done);
 		poll_opt(&mut self.folders, &mut self.folders_done);
 		self.assets.is_none()
 			&& self.headers.is_none()
 			&& self.graphs.is_none()
-			&& self.levels.is_none()
+			&& self.sources.is_none()
 			&& self.folders.is_none()
 	}
 }

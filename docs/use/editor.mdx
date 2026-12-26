@@ -269,17 +269,20 @@ says Cmd+K.
 
 9. To start a new level, press Cmd+K, pick **New level**, and pick the folder it goes in; `/` is the asset folder
    itself. To put it in a folder that doesn't exist yet, type the folder's path, such as `levels/arena`, and pick
-   the **New folder** row; the editor creates the folder with the level. The editor writes an empty level there,
-   named `untitled.level`, or a numbered name, such as `untitled 2.level`, when that name is taken. The level isn't
-   loaded into the running game.
+   the **New folder** row; the editor creates the folder with the level. Then type the level's name, such as `cave`,
+   and press Enter. The row under the field shows the file you get: `levels/cave.level`. When that name is taken, the
+   row says so and adds a number, such as `cave 2`, so a new level never replaces another. Without a name, the level is
+   `untitled.level`. The editor writes an empty level, and doesn't load it into the running game.
 
-10. To start a new material, press Cmd+K, pick **New material**, and pick its folder as for a level. The editor
-    writes a [root material](/docs/reference/assets/bema#material-files) with no parameters, `untitled.bema`, and its graph,
-    `untitled.bemx`, which holds only a surface node, and opens the graph so you can build the surface.
+10. To start a new material, press Cmd+K, pick **New material**, and pick its folder and type its name as for a level.
+    For the name `wood`, the editor writes a [root material](/docs/reference/assets/bema#material-files) with no
+    parameters, `wood.bema`, and its graph, `wood.bemx`, which holds only a surface node, and opens the graph so you
+    can build the surface.
 
-    To start a variant, pick **New variant**, then the root material it specializes, then its folder. The editor
-    writes a [variant](/docs/reference/assets/bema#variant-files), such as `paint variant.bema`, that gives every parameter
-    the material's own value, so it looks like the material until you change one. While a material's graph is open,
+    To start a variant, pick **New variant**, then the root material it specializes, then its folder, and type its
+    name; without one, a variant of `paint.bema` is `paint variant.bema`. The editor writes a
+    [variant](/docs/reference/assets/bema#variant-files) that gives every parameter the material's own value, so it looks
+    like the material until you change one. While a material's graph is open,
     the palette lists **New variant** rows first, one for each root material that uses the graph, so you can skip
     picking the material. The new variant opens to change its parameters.
 

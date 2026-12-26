@@ -13,10 +13,10 @@ impl EditorState {
 	/// Answers Enter, or a click, on the palette's `entry`: opens a setting's value over the palette to type a new one,
 	/// or closes the palette and [`Self::choose`]s the entry.
 	pub(super) fn pick_entry(&mut self, engine: &mut Engine<Shell>, entry: &views::palette::Entry) {
-		// What an import asks is about its own files, so the answer is no guide to the next one.
+		// What an import asks is about its own files, and a name is used once, so neither is a guide to the next answer.
 		if !matches!(
 			entry.kind,
-			views::palette::Kind::Replace | views::palette::Kind::OtherFolder
+			views::palette::Kind::Replace | views::palette::Kind::OtherFolder | views::palette::Kind::Create(_)
 		) {
 			self.remember(entry);
 		}
@@ -30,22 +30,31 @@ impl EditorState {
 			Some(Layer::Palette(palette)) => Some(palette.scope),
 			_ => None,
 		};
-		// The textures palette answers the parameter that opened it.
-		if let Some(views::palette::Scope::Textures(parameter)) = palette {
-			engine.ctx_mut().queue(shell::ShellAction::EditVariant(
-				parameter,
-				serde_json::Value::String(entry.label.clone()),
-			));
-			return;
-		}
-		if let Some(views::palette::Scope::Folders(what)) = &palette {
-			// Creating a new asset runs on the dedicated editor thread via the inspector's async asset worker.
-			if let Some(next) = create::create(&self.inspector, &entry.label, what) {
-				self.choose(engine, &next, false);
-			}
-			return;
-		}
 		match palette {
+			// The textures palette answers the parameter that opened it.
+			Some(views::palette::Scope::Textures(parameter)) => {
+				engine.ctx_mut().queue(shell::ShellAction::EditVariant(
+					parameter,
+					serde_json::Value::String(entry.label.clone()),
+				));
+			}
+			Some(views::palette::Scope::Folders(what)) => {
+				let folder = entry.label.clone();
+				self.open_palette(engine, self.active_window, views::palette::Scope::Name { what, folder });
+			}
+			// Creating a new asset runs on the dedicated editor thread via the inspector's async asset worker.
+			Some(views::palette::Scope::Name { what, folder }) => {
+				match create::create(&self.inspector, &what, &folder, entry.name()) {
+					Ok((id, next)) => {
+						let created = format!("Created {id}.");
+						engine.ctx_mut().toasts.post(views::toasts::Tone::Done, &created);
+						if let Some(next) = next {
+							self.choose(engine, &next, false);
+						}
+					}
+					Err(error) => log::warn!("The editor couldn't create the asset. {error}"),
+				}
+			}
 			Some(views::palette::Scope::Import(import)) => self.answer_import(engine, import, entry),
 			_ => self.choose(engine, entry, false),
 		}
@@ -203,6 +212,7 @@ impl EditorState {
 				engine.ctx_mut().snap.grid = engine.ctx().snap.grid.toggled();
 			}
 			views::palette::Kind::Folder
+			| views::palette::Kind::Create(_)
 			| views::palette::Kind::Replace
 			| views::palette::Kind::OtherFolder => {}
 			_ => self.spawn_carry(engine, entry, held),
@@ -350,5 +360,47 @@ impl EditorRuntime {
 				}
 			}
 		}
+	}
+}
+
+// Creating an asset needs an asset directory, which only a development build writes.
+#[cfg(all(test, debug_assertions))]
+mod tests {
+	use super::views::palette::{Create, Scope};
+	use crate::editor::import::tests::Project;
+
+	/// Opens the New command for `what`, picks `props/`, types `name`, and returns what the palette then offers.
+	fn name(project: &mut Project, what: Create, name: &str) -> Vec<String> {
+		let engine = &mut project.runtime.ui.engine;
+		project.runtime.state.open_palette(engine, None, Scope::Folders(what));
+		project.settle();
+		project.pick("props/");
+		let palette = project.runtime.ui.engine.ctx_mut().layers.palette_mut().unwrap();
+		for character in name.chars() {
+			palette.edit_search(crate::ui::TextEdit::Inserted(character));
+		}
+		project.listed()
+	}
+
+	#[test]
+	fn a_new_asset_asks_for_its_name_and_never_replaces_another() {
+		let mut project = Project::new("name");
+		assert_eq!(name(&mut project, Create::Level, "Cave"), ["props/Cave.level"]);
+		project.pick("props/Cave.level");
+		assert!(project.asset("props/Cave.level").is_some());
+		assert!(project.toasts().iter().any(|toast| toast.contains("Cave.level")));
+
+		assert_eq!(name(&mut project, Create::Level, "cave"), ["props/cave 2.level"]);
+		project.pick("props/cave 2.level");
+		assert!(project.asset("props/cave 2.level").is_some());
+
+		name(&mut project, Create::Material, "Wood");
+		project.pick("props/Wood.bema");
+		assert!(project.asset("props/Wood.bema").unwrap().contains("props/Wood.bemx"));
+		assert_eq!(project.windows(), ["props/Wood.bemx"], "the graph opens");
+
+		name(&mut project, Create::Variant("props/Wood.bema".to_owned()), "Oak");
+		project.pick("props/Oak.bema");
+		assert!(project.asset("props/Oak.bema").unwrap().contains("props/Wood.bema"));
 	}
 }

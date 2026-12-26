@@ -532,13 +532,13 @@ pub(super) mod tests {
 		}
 
 		/// What the open palette lists, best first.
-		fn listed(&self) -> Vec<String> {
+		pub(in crate::editor) fn listed(&self) -> Vec<String> {
 			let palette = self.runtime.ui.engine.ctx().layers.palette().expect("no palette is open");
 			palette.results.iter().map(|entry| entry.label.clone()).collect()
 		}
 
 		/// Picks the row `label` of the open palette.
-		fn pick(&mut self, label: &str) {
+		pub(in crate::editor) fn pick(&mut self, label: &str) {
 			let palette = self.runtime.ui.engine.ctx().layers.palette().expect("no palette is open");
 			let entry: Entry = (palette.results.iter().find(|entry| entry.label == label))
 				.unwrap_or_else(|| panic!("the palette doesn't list '{label}'"))

@@ -24,6 +24,7 @@ use crate::core::handle::Handle;
 use crate::editor::import;
 use crate::editor::interaction::carry::Light;
 use crate::editor::interaction::gizmo::SnapGrid;
+use crate::editor::views::icons;
 use crate::editor::views::layers::Loading;
 use crate::inspector::fuzzy_find;
 use crate::ui::Size;
@@ -62,6 +63,8 @@ pub(crate) enum Scope {
 	Materials,
 	/// The folders what's being created can go in, opened by the New level, New material, and New variant commands.
 	Folders(Create),
+	/// The name of what's being created in the folder picked for it, which the search field holds.
+	Name { what: Create, folder: String },
 	/// The steps of adding dropped files, which the palette slides through.
 	Import(Import),
 	/// The textures the open variant's `Texture2D` parameter this names can show, opened by clicking its value.
@@ -74,7 +77,7 @@ pub(crate) enum Scope {
 	Entities,
 }
 
-/// The `Create` enum is what the folders palette creates in the folder it finds.
+/// The `Create` enum is what the palette creates, once it knows the folder and the name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Create {
 	/// An empty level.
@@ -114,6 +117,27 @@ pub(crate) enum Step {
 	Opening { id: String, since: Instant },
 }
 
+impl Create {
+	/// What choosing the entry that creates it does.
+	pub(crate) fn kind(&self) -> Kind {
+		Kind::Create(match self {
+			Self::Level => icons::NEW_LEVEL,
+			Self::Material => icons::NEW_MATERIAL,
+			Self::Variant(_) => icons::NEW_VARIANT,
+		})
+	}
+
+	/// The entry that creates it in `folder` under the typed `name`, which gets a number when one of `taken` has it.
+	fn entry(&self, folder: &str, name: &str, taken: &[Entry]) -> Entry {
+		let id = self.id(folder, name, taken.iter().map(|entry| entry.label.as_str()));
+		let numbered = !name.trim().is_empty() && id != self.id(folder, name, std::iter::empty());
+		Entry {
+			detail: if numbered { "That name is taken" } else { "" }.to_owned(),
+			..Entry::new(id, self.kind())
+		}
+	}
+}
+
 impl Import {
 	/// What the palette says while it has nothing to ask, or `None` while it asks.
 	pub(crate) fn loading(&self) -> Option<Loading> {
@@ -146,6 +170,7 @@ impl Scope {
 				Step::Adding(_) | Step::Baking(_) | Step::Opening { .. } => 3,
 				Step::Taken { .. } => 4,
 			},
+			Self::Name { .. } => 5,
 			_ => 0,
 		}
 	}
@@ -168,6 +193,9 @@ impl Scope {
 			Self::Folders(Create::Level) => "Find the folder the new level goes in, or type a new one",
 			Self::Folders(Create::Material) => "Find the folder the new material goes in, or type a new one",
 			Self::Folders(Create::Variant(_)) => "Find the folder the new variant goes in, or type a new one",
+			Self::Name { what: Create::Level, .. } => "Name the new level",
+			Self::Name { what: Create::Material, .. } => "Name the new material",
+			Self::Name { what: Create::Variant(_), .. } => "Name the new variant",
 			Self::Textures(_) => "Find the texture the parameter shows",
 			Self::Gyms => "Find the level to pick an asset from",
 			Self::Waypoints => "Find the waypoint to go to",
@@ -283,9 +311,11 @@ pub(crate) enum Kind {
 	NewVariant,
 	/// Lists the folders a new variant of the root material the label names can go in.
 	Material,
-	/// Writes what the folders palette creates into the folder the label names, creating the folder when it doesn't
-	/// exist.
+	/// Puts what's being created, or the dropped files, into the folder the label names, creating the folder when it
+	/// doesn't exist.
 	Folder,
+	/// Creates the asset the label names, whose icon is drawn for this purpose.
+	Create(&'static str),
 	/// Replaces the files that are taken with the dropped ones.
 	Replace,
 	/// Lists the folders again for dropped files that are taken in the one picked.
@@ -334,6 +364,7 @@ impl Kind {
 			Self::NewVariant => NEW_VARIANT,
 			Self::Material => PICK_ROOT_MATERIAL,
 			Self::Folder | Self::OtherFolder => PICK_FOLDER,
+			Self::Create(icon) => icon,
 			Self::Replace => REPLACE_MODEL,
 			Self::BrowseGym => BROWSE_GYMS,
 			Self::Gym => OPEN_GYM,
@@ -466,6 +497,7 @@ impl Entry {
 			| Kind::Texture
 			| Kind::Variant
 			| Kind::Material
+			| Kind::Create(_)
 			| Kind::Gym => entity_name(&self.label),
 			Kind::Light(_)
 			| Kind::Node
@@ -567,6 +599,13 @@ impl State {
 	/// Finds the results for the search, as the console finds entities by name, and highlights the best one. An
 	/// empty search lists the recently used entries first, then the rest in order.
 	pub(crate) fn find(&mut self) {
+		self.highlight = 0;
+		self.revision += 1;
+		if let Scope::Name { what, folder } = &self.scope {
+			// The entries are the sources whose names are taken, and the one result is what the typed name creates.
+			self.results = vec![what.entry(folder, &self.search, &self.entries)];
+			return;
+		}
 		let found: Vec<usize> = if self.search.trim().is_empty() {
 			let rest = (0..self.entries.len()).filter(|index| !self.recent.contains(index));
 			self.recent.iter().copied().chain(rest).collect()
@@ -597,8 +636,6 @@ impl State {
 			let at = if leads { 0 } else { self.results.len() };
 			self.results.insert(at, entry);
 		}
-		self.highlight = 0;
-		self.revision += 1;
 	}
 
 	/// Moves the highlight by `step` results, turning around past the first and the last.

@@ -288,7 +288,7 @@ impl AssetManager {
 				continue;
 			}
 			let part = |stem: &str| format!("{stem}.{MESH_PART_ASSET_TYPE}");
-			let stem = free_stem(&folder, &file_stem(node), |stem| {
+			let stem = free_stem(&folder, &file_stem(node, "part"), |stem| {
 				let id = part(stem);
 				sources.iter().any(|source| source.eq_ignore_ascii_case(&id))
 			});
@@ -306,8 +306,9 @@ impl AssetManager {
 	}
 }
 
-/// The file name for the node `name`, without characters that file names or asset IDs reserve.
-fn file_stem(name: &str) -> String {
+/// The file name, without an extension, for what a user or a file calls `name`: without the characters that file names or
+/// asset IDs reserve, or `unnamed` when that leaves nothing. Pass it to [`free_stem`] to keep it from replacing a file.
+pub fn file_stem(name: &str, unnamed: &str) -> String {
 	let name: String = name
 		.chars()
 		.map(|character| {
@@ -320,11 +321,7 @@ fn file_stem(name: &str) -> String {
 		.collect();
 	// A leading dot hides a file, and Windows drops a trailing dot or space.
 	let name = name.trim().trim_matches('.').trim();
-	if name.is_empty() {
-		"part".to_string()
-	} else {
-		name.to_string()
-	}
+	if name.is_empty() { unnamed } else { name }.to_string()
 }
 
 /// Where the file that `namer` names as `named` lies. Both paths are relative to the folder of the file being added, and

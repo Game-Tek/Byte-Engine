@@ -2764,8 +2764,8 @@ fn start_palette_load(
 		headers_done: None,
 		graphs: None,
 		graphs_done: None,
-		levels: None,
-		levels_done: None,
+		sources: None,
+		sources_done: None,
 		folders: None,
 		folders_done: None,
 	};
@@ -2789,10 +2789,15 @@ fn start_palette_load(
 			load.assets = Some(inspector.assets_async(&["Image", "Flipbook"]));
 		}
 		Scope::Gyms => {
-			load.levels = Some(inspector.source_assets_async("level"));
+			load.sources = Some(inspector.source_assets_async("level"));
 		}
 		Scope::Folders(_) => {
 			load.folders = Some(inspector.source_folders_async());
+		}
+		Scope::Name { what, .. } => {
+			let mut lists = what.extensions().iter().map(|extension| inspector.source_assets_async(extension));
+			load.sources = lists.next();
+			load.graphs = lists.next();
 		}
 		Scope::All => {
 			load.assets = Some(inspector.assets_async(&["Mesh", "Prefab", "Image", "Flipbook", "Material", "Variant"]));
@@ -2805,6 +2810,19 @@ fn start_palette_load(
 		Scope::Configure | Scope::Waypoints | Scope::Entities | Scope::Import(_) => {}
 	}
 	load
+}
+
+/// The entries of `kind` for the IDs in `done`, or none, with a warning that names `what` they are, when listing them
+/// failed.
+fn listed(done: &Option<Result<Vec<String>, String>>, what: &str, kind: views::palette::Kind) -> Vec<views::palette::Entry> {
+	match done {
+		Some(Ok(ids)) => ids.iter().map(|id| views::palette::Entry::new(id, kind)).collect(),
+		Some(Err(error)) => {
+			log::warn!("The palette couldn't list the game's {what}. {error}");
+			Vec::new()
+		}
+		None => Vec::new(),
+	}
 }
 
 /// Builds the full palette entry list once a [`preparing::PaletteLoad`] completes.
@@ -2866,22 +2884,15 @@ fn build_loaded_palette(
 		}
 		Scope::Textures(_) => return textures(assets).collect(),
 		Scope::Gyms => {
-			if let Some(result) = &load.levels_done {
-				match result {
-					Ok(items) => entries.extend(items.iter().cloned().map(|id| Entry::new(id, Kind::Gym))),
-					Err(error) => log::warn!("The palette couldn't list the game's levels. {error}"),
-				}
-			}
-			return entries;
+			return listed(&load.sources_done, "levels", Kind::Gym);
 		}
 		Scope::Folders(_) => {
-			if let Some(result) = &load.folders_done {
-				match result {
-					Ok(items) => entries.extend(items.iter().cloned().map(|id| Entry::new(id, Kind::Folder))),
-					Err(error) => log::warn!("The palette couldn't list the game's folders. {error}"),
-				}
-			}
-			return entries;
+			return listed(&load.folders_done, "folders", Kind::Folder);
+		}
+		Scope::Name { what, .. } => {
+			let mut taken = listed(&load.sources_done, "assets", what.kind());
+			taken.extend(listed(&load.graphs_done, "graphs", what.kind()));
+			return taken;
 		}
 		Scope::Waypoints | Scope::Entities | Scope::Import(_) => return entries,
 		Scope::All | Scope::Place => {}

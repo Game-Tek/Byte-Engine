@@ -1,64 +1,83 @@
-//! What the palette's New level, New material, and New variant commands write into the folder picked for them.
+//! What the palette's New level, New material, and New variant commands write into the folder picked for them, under the
+//! name typed.
 //!
 //! The pure functions here build the IDs and source text; [`create`] reads what it needs from the application's
 //! sources and writes the result through the inspector, which creates the folder when it doesn't exist.
 
-use resource_management::asset::{Asset, import::free_stem};
+use resource_management::asset::{
+	Asset,
+	import::{file_stem, free_stem},
+};
 use serde_json::{Value, json};
 
 use super::views::palette::{self, Create};
 use crate::inspector::{DefaultInspector, MaterialHeader};
 
-/// Writes what `what` names into `folder`, as `/` or a folder ID such as `levels/`, under the first name no source
-/// there has: `untitled.level`, `untitled.bema` with its graph `untitled.bemx`, or `<material> variant.bema`. Returns
-/// what's edited next: a new material's graph, or the new variant.
-pub(super) fn create(inspector: &DefaultInspector, folder: &str, what: &Create) -> Option<palette::Entry> {
-	let created = match what {
-		Create::Level => inspector.source_assets("level").and_then(|levels| {
-			let id = format!("{}.level", free_stem(folder, "untitled", |stem| has(&levels, stem, "level")));
-			inspector.write_source_asset(&id, EMPTY_LEVEL).map(|()| (id, None))
-		}),
-		Create::Material => inspector.source_assets("bema").and_then(|materials| {
-			let graphs = inspector.source_assets("bemx")?;
-			// The material and its graph share a name, so both must be free.
-			let stem = free_stem(folder, "untitled", |stem| {
-				has(&materials, stem, "bema") || has(&graphs, stem, "bemx")
-			});
-			let (id, graph) = (format!("{stem}.bema"), format!("{stem}.bemx"));
-			// The graph goes first, so the material's bake finds it.
-			inspector.write_source_asset(&graph, EMPTY_GRAPH)?;
-			let graph = palette::Entry::new(graph, palette::Kind::Graph);
-			inspector
-				.write_source_asset(&id, material_source(&graph.label))
-				.map(|()| (id, Some(graph)))
-		}),
-		Create::Variant(parent) => inspector.source_assets("bema").and_then(|materials| {
-			let source = variant_source(parent, &read_material(inspector, parent)?)?;
-			let base = format!("{} variant", palette::entity_name(parent));
-			let id = format!("{}.bema", free_stem(folder, &base, |stem| has(&materials, stem, "bema")));
-			let variant = palette::Entry::new(id.clone(), palette::Kind::Variant);
-			inspector.write_source_asset(&id, source).map(|()| (id, Some(variant)))
-		}),
-	};
-	match created {
-		Ok((id, next)) => {
-			log::info!("The editor created '{id}'.");
-			next
+impl Create {
+	/// The extensions of the files it writes, which share a name; the first is the asset's.
+	pub(super) fn extensions(&self) -> &'static [&'static str] {
+		match self {
+			Self::Level => &["level"],
+			Self::Material => &["bema", "bemx"],
+			Self::Variant(_) => &["bema"],
 		}
-		Err(error) => {
-			log::warn!("The editor couldn't create the asset. {error}");
-			None
-		}
+	}
+
+	/// The ID it gets in `folder`, as `/` or a folder ID such as `levels/`, for the typed `name`, without the characters
+	/// a file name can't have. An empty name gives `untitled` or `<material> variant`, and a name one of the `sources`
+	/// has gets a number.
+	pub(super) fn id<'a>(&self, folder: &str, name: &str, sources: impl Iterator<Item = &'a str> + Clone) -> String {
+		let extension = self.extensions()[0];
+		let unnamed = match self {
+			Self::Level | Self::Material => "untitled".to_owned(),
+			Self::Variant(parent) => format!("{} variant", palette::entity_name(parent)),
+		};
+		// A name typed with its extension means the same file.
+		let name = name.trim();
+		let name = name.strip_suffix(extension).and_then(|name| name.strip_suffix('.')).unwrap_or(name);
+		let stem = free_stem(folder, &file_stem(name, &unnamed), |stem| {
+			self.extensions().iter().any(|extension| {
+				// Names that differ only in case are one file on macOS and Windows.
+				let id = format!("{stem}.{extension}").to_lowercase();
+				sources.clone().any(|source| source.to_lowercase() == id)
+			})
+		});
+		format!("{stem}.{extension}")
 	}
 }
 
-/// Whether `ids` has `stem` with the `extension`.
-fn has(ids: &[String], stem: &str, extension: &str) -> bool {
-	ids.iter().any(|id| {
-		id.strip_suffix(extension)
-			.and_then(|id| id.strip_suffix('.'))
-			.is_some_and(|id| id == stem)
-	})
+/// Writes what `what` names into `folder`, as `/` or a folder ID such as `levels/`, under `name`; see [`Create::id`]. It
+/// never replaces a source. Returns its ID and what's edited next: a new material's graph, or the new variant.
+pub(super) fn create(
+	inspector: &DefaultInspector,
+	what: &Create,
+	folder: &str,
+	name: &str,
+) -> Result<(String, Option<palette::Entry>), String> {
+	let mut sources = Vec::new();
+	for extension in what.extensions() {
+		sources.extend(inspector.source_assets(extension)?);
+	}
+	let id = what.id(folder, name, sources.iter().map(String::as_str));
+	let next = match what {
+		Create::Level => {
+			inspector.write_source_asset(&id, EMPTY_LEVEL)?;
+			None
+		}
+		Create::Material => {
+			let graph = format!("{}.bemx", id.strip_suffix(".bema").unwrap_or(&id));
+			// The graph goes first, so the material's bake finds it.
+			inspector.write_source_asset(&graph, EMPTY_GRAPH)?;
+			inspector.write_source_asset(&id, material_source(&graph))?;
+			Some(palette::Entry::new(graph, palette::Kind::Graph))
+		}
+		Create::Variant(parent) => {
+			let source = variant_source(parent, &read_material(inspector, parent)?)?;
+			inspector.write_source_asset(&id, source)?;
+			Some(palette::Entry::new(id.clone(), palette::Kind::Variant))
+		}
+	};
+	Ok((id, next))
 }
 
 /// The root materials among `assets` matching pre-parsed `headers`, with the IDs of their graphs.
@@ -150,6 +169,22 @@ pub(super) fn pretty(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_typed_name_becomes_a_free_file_name() {
+		let sources = ["levels/cave.level", "wood.bemx", "untitled.level"];
+		let id = |what: &Create, folder: &str, name: &str| what.id(folder, name, sources.into_iter());
+		assert_eq!(id(&Create::Level, "levels/", " Arena "), "levels/Arena.level");
+		assert_eq!(id(&Create::Level, "levels/", "arena.level"), "levels/arena.level");
+		assert_eq!(id(&Create::Level, "/", "cave"), "cave.level", "the other folder has the name");
+		assert_eq!(id(&Create::Level, "levels/", "Cave"), "levels/Cave 2.level");
+		assert_eq!(id(&Create::Level, "/", ""), "untitled 2.level");
+		assert_eq!(id(&Create::Level, "/", "../a:b"), "_a_b.level");
+		assert_eq!(id(&Create::Material, "/", "wood"), "wood 2.bema", "its graph's name is taken");
+		let variant = Create::Variant("props/paint.bema".to_owned());
+		assert_eq!(id(&variant, "/", "wood"), "wood.bema");
+		assert_eq!(id(&variant, "/", ""), "paint variant.bema");
+	}
 
 	#[test]
 	fn a_new_material_names_its_graph_and_declares_no_parameters() {

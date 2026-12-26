@@ -1245,7 +1245,9 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		| palette::Kind::ToggleSnapGrid => [hex(0x7FE3E0, 1.0), hex(0x2BA8A4, 1.0)],
 		palette::Kind::MainScreen => [ACCENT_LIGHT, ACCENT],
 		palette::Kind::Replace => [hex(0xFF9BA0, 1.0), DANGER],
+		palette::Kind::Create(icons::NEW_MATERIAL | icons::NEW_VARIANT) => [hex(0xF29BD4, 1.0), hex(0xD9539F, 1.0)],
 		palette::Kind::NewLevel
+		| palette::Kind::Create(_)
 		| palette::Kind::Folder
 		| palette::Kind::OtherFolder
 		| palette::Kind::BrowseGym

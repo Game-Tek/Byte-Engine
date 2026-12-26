@@ -167,8 +167,10 @@ whether it holds a mesh, so an unbaked one also reads its class, and one that
 holds no mesh is removed again.
 
 Files dropped on the main window arrive as `HostEvent::Files` (`editor/import.rs`). The window takes drops only while the
-editor is open, so a running game never receives one. One palette scope, `Scope::Import`, holds how far the import has
-come as a `Step`, and `shell.rs::palette_panel` slides from one step's page to the next. The drop area is one of its
+editor is open, so a running game never receives one. The palette's **Import asset from disk** command sends
+`OverlayCommand::PickFile`, which opens the [system's file dialog](/docs/use/ghi/dialogs), and the file the user picks
+arrives as a drop, so both take the same steps from there. One palette scope, `Scope::Import`, holds how far the
+import has come as a `Step`, and `shell.rs::palette_panel` slides from one step's page to the next. The drop area is one of its
 pages too, so a single panel resizes all the way, from the area over the window to the size of the model's window. Each
 step's work starts with the motion to it, such as listing the folders once files are dragged over the window, and the palette skips a
 step whose work ends within `loading_view::GRACE`. The last step grows the palette

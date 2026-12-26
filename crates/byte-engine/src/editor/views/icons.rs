@@ -61,6 +61,8 @@ pub const ADD_NODE: &str = "add-node";
 pub const OPEN_SETTING: &str = "open-setting";
 /// The palette entry that opens the main screen.
 pub const MAIN_SCREEN: &str = "main-screen";
+/// The palette entry that picks a file to add to the project.
+pub const IMPORT_ASSET: &str = "import-asset";
 /// The palette entry that starts a new level.
 pub const NEW_LEVEL: &str = "new-level";
 /// The palette entry that starts a new material.
@@ -85,7 +87,7 @@ pub const SAVE_WAYPOINT: &str = "save-waypoint";
 pub const FIND_ENTITY: &str = "find-entity";
 
 /// Every purpose the editor draws an icon for.
-pub const PURPOSES: [&str; 35] = [
+pub const PURPOSES: [&str; 36] = [
 	DELETE_ENTITY,
 	CLOSE_TOAST,
 	REMOVE_NODE,
@@ -110,6 +112,7 @@ pub const PURPOSES: [&str; 35] = [
 	ADD_NODE,
 	OPEN_SETTING,
 	MAIN_SCREEN,
+	IMPORT_ASSET,
 	NEW_LEVEL,
 	NEW_MATERIAL,
 	NEW_VARIANT,

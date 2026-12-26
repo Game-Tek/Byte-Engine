@@ -186,6 +186,7 @@ impl EditorState {
 			views::palette::Kind::Texture => self.open_texture(id),
 			views::palette::Kind::Variant => self.preparing.open_variant(&self.inspector, id),
 			views::palette::Kind::MeshPreview => self.open_mesh(id),
+			views::palette::Kind::ImportAsset => self.pick_file(engine),
 			views::palette::Kind::NewLevel
 			| views::palette::Kind::NewMaterial
 			| views::palette::Kind::NewVariant

@@ -2722,6 +2722,7 @@ fn immediate_palette_entries(
 				entries.push(Entry::toggle_snap_grid(snap.grid));
 				entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint));
 				entries.push(Entry::new("Save view as camera", Kind::SaveCamera));
+				entries.push(Entry::new("Import asset from disk", Kind::ImportAsset));
 				entries.push(Entry::new("New level", Kind::NewLevel));
 				entries.push(Entry::new("New material", Kind::NewMaterial));
 				entries.push(Entry::new("New variant", Kind::NewVariant));
@@ -2909,6 +2910,7 @@ fn build_loaded_palette(
 		entries.push(Entry::toggle_snap_grid(snap.grid));
 		entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint));
 		entries.push(Entry::new("Save view as camera", Kind::SaveCamera));
+		entries.push(Entry::new("Import asset from disk", Kind::ImportAsset));
 		entries.push(Entry::new("New level", Kind::NewLevel));
 		entries.push(Entry::new("New material", Kind::NewMaterial));
 		entries.push(Entry::new("New variant", Kind::NewVariant));
@@ -3472,11 +3474,11 @@ mod tests {
 	}
 
 	/// Starts an editor over `inspector` that keeps its state at `path`, skipping the main screen, and returns it with
-	/// what opens and closes it.
+	/// what opens and closes it, which returns what the editor asked its host for until then.
 	pub(super) fn editor_at(
 		inspector: &EntityHandle<DefaultInspector>,
 		path: &std::path::Path,
-	) -> (EditorRuntime, Sender<HostEvent>, impl Fn(&mut EditorRuntime) + use<>) {
+	) -> (EditorRuntime, Sender<HostEvent>, impl Fn(&mut EditorRuntime) -> Vec<OverlayCommand> + use<>) {
 		let (client, events, actions, commands) = OverlayClient::mock(inspector.event_signal());
 		let toggle = client.actions.toggle;
 		let mut runtime = EditorRuntime::new(
@@ -3498,7 +3500,7 @@ mod tests {
 				})
 				.expect("toggle");
 			runtime.step();
-			commands.try_iter().for_each(drop);
+			commands.try_iter().collect()
 		};
 		(runtime, events, press)
 	}

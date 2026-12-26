@@ -1208,8 +1208,19 @@ impl PipelineManager {
 		)
 	}
 
-	/// Interns completed pipelines into a frame snapshot, dropping superseded revisions and keeping prior pipelines on rebuild failure.
-	pub(crate) fn publish(&mut self, frame: &mut ghi::implementation::Frame) {
+	/// Reports whether any requested pipeline is still compiling.
+	pub(crate) fn has_pending(&self) -> bool {
+		self.shared
+			.entries
+			.read()
+			.values()
+			.any(|entry| matches!(entry.state, PipelineState::Pending))
+	}
+
+	/// Interns completed pipelines into a frame snapshot, dropping superseded revisions and keeping prior pipelines on
+	/// rebuild failure. Returns whether any pipeline finished publishing this frame.
+	pub(crate) fn publish(&mut self, frame: &mut ghi::implementation::Frame) -> bool {
+		let mut published = false;
 		while let Ok(Some(completion)) = self.completions.try_recv() {
 			let mut entries = self.shared.entries.write();
 			let Some(entry) = entries
@@ -1265,7 +1276,9 @@ impl PipelineManager {
 			entry.sets = Some(sets);
 			entry.state = PipelineState::Ready(handle);
 			entry.published_revision = completion.revision;
+			published = true;
 		}
+		published
 	}
 }
 

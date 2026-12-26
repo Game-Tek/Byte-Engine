@@ -28,19 +28,39 @@ impl ImageBypassPass {
 		source: impl Into<ghi::BaseImageHandle>,
 		destination: MainRenderTarget,
 	) -> Self {
-		let pipeline = simple_tile::Pipeline::compile(
+		Self::copy(
 			pipeline_manager,
 			"Render Pass Bypass",
-			Self::TILE_PIPELINE,
-			&[destination.format()],
-		);
+			source.into(),
+			destination,
+			destination.format(),
+		)
+	}
+
+	/// Creates a labeled tile copy between any image or swapchain source and destination of `destination_format`.
+	///
+	/// The source must carry [`ghi::Uses::Image`] (or [`ghi::Uses::Storage`] on compute-fallback platforms) and the
+	/// destination must carry [`simple_tile::output_uses`].
+	pub(crate) fn copy(
+		pipeline_manager: &crate::rendering::PipelineManagerClient,
+		label: &'static str,
+		source: impl Into<ghi::ImageOrSwapchain>,
+		destination: impl Into<ghi::ImageOrSwapchain>,
+		destination_format: ghi::Formats,
+	) -> Self {
+		let pipeline = simple_tile::Pipeline::compile(pipeline_manager, label, Self::TILE_PIPELINE, &[destination_format]);
 		let render_pass = pipeline.bind(
-			"Render Pass Bypass Descriptor Set",
-			&[simple_tile::Resource::image("source", source.into())],
+			label,
+			&[simple_tile::Resource::image("source", source)],
 			&[simple_tile::Output::new("result", destination)],
 		);
 
 		Self { render_pass }
+	}
+
+	/// Reports whether the copy pipeline and descriptor sets are published and ready to record.
+	pub(crate) fn is_ready(&mut self, frame: &mut ghi::implementation::Frame) -> bool {
+		self.render_pass.ready(frame).is_some()
 	}
 
 	/// Prepares the forwarding copy for the current sink.

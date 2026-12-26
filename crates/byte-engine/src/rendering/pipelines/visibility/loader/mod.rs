@@ -785,15 +785,30 @@ impl VisibilityLoaderClient {
 		}
 	}
 
+	/// Reports whether any assembled shader or per-material pipeline is still waiting to finish publishing.
+	pub(crate) fn has_pending_publications(&self) -> bool {
+		self.uber_shaders.iter().any(|slot| slot.pending.is_some())
+			|| self.coverage_shaders.pending.is_some()
+			|| self.displacement_shader.pending.is_some()
+			|| self.lighting_shader.pending.is_some()
+			|| self.materials.values().any(|entry| {
+				entry.published.is_none() && matches!(entry.material.evaluation, MaterialEvaluator::Pipeline(_))
+			})
+	}
+
 	/// Polls loader/pipeline completions, interns images, reclaims completed geometry ranges, and appends to `events`.
-	pub(crate) fn update(&mut self, frame: &mut ghi::implementation::Frame, events: &mut Vec<VisibilityLoaderEvent>) {
+	/// Returns whether any loader or shader completion was observed.
+	pub(crate) fn update(&mut self, frame: &mut ghi::implementation::Frame, events: &mut Vec<VisibilityLoaderEvent>) -> bool {
 		// `frame` started after the fence of the frame that last used its resources, so older frames finished.
 		let frame_index = frame.key().frame_index();
 		self.retired_ranges.give_back_completed(frame_index, &self.geometry_ranges);
 		self.next_frame = frame_index + 1;
+		let before_events = events.len();
 		self.follow_rebakes(events);
+		let mut polled_any = false;
 
 		while let Some(event) = self.client.poll() {
+			polled_any = true;
 			events.push(match event {
 				LoaderEvent::Ready { resident, .. } => match resident {
 					VisibilityResident::Routed => continue,
@@ -1032,6 +1047,7 @@ impl VisibilityLoaderClient {
 				}
 			}
 		}
+		polled_any || events.len() > before_events
 	}
 
 	/// Reloads resident materials whose variants were rebaked, flags in-flight loads to reload once resident, and

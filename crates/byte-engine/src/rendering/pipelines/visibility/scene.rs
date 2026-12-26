@@ -413,13 +413,18 @@ impl VisibilityScene {
 		table.count
 	}
 
-	/// Retains one global transform per skeleton node for the renderable identified by `handle`.
+	/// Retains one global transform per skeleton node for the renderable identified by `handle`, returning whether the
+	/// pose changed.
 	///
 	/// A pose remains active until it is replaced or the renderable is removed.
-	pub fn write_skinned_pose(&mut self, handle: Handle, global_matrices: &[math::AffineMatrix]) {
+	pub fn write_skinned_pose(&mut self, handle: Handle, global_matrices: &[math::AffineMatrix]) -> bool {
 		let pose = self.skinning_poses.entry(handle).or_default();
+		if pose.as_slice() == global_matrices {
+			return false;
+		}
 		pose.clear();
 		pose.extend_from_slice(global_matrices);
+		true
 	}
 
 	/// Removes all scene state owned by the renderable identified by `handle`, handing each deformed instance's vertex

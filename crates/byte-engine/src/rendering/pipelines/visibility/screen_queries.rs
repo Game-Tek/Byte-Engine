@@ -75,6 +75,11 @@ impl ScreenQueries {
 		self.in_flight[sequence].push((sink, taken.iter().map(|&(handle, _)| handle).collect()));
 	}
 
+	/// Whether any waiting screen query has not been recorded yet.
+	pub(crate) fn has_pending(&self) -> bool {
+		!self.pending.is_empty()
+	}
+
 	/// Whether a frame of `sequence` recorded any reads that still wait for their answers.
 	pub(crate) fn has_recorded(&self, sequence: usize) -> bool {
 		!self.in_flight[sequence].is_empty()

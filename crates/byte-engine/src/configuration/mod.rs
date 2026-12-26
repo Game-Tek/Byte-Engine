@@ -648,19 +648,23 @@ impl ConfigurationPort {
 		self.state.lock().routes[self.route].parameters = parameters;
 	}
 
-	/// Drains queued updates into `settings` using `table` and reports each as set or not set.
+	/// Drains queued updates into `settings` using `table`, reports each as set or not set, and returns whether any
+	/// setting was applied.
 	// Only render settings use setting tables today, and they exist only in headed builds.
 	#[cfg(feature = "headed")]
-	pub(crate) fn drain<S: Copy>(&self, settings: &mut S, table: &[Setting<S>]) {
+	pub(crate) fn drain<S: Copy>(&self, settings: &mut S, table: &[Setting<S>]) -> bool {
+		let mut changed = false;
 		while let Some(update) = self.read() {
 			match apply_setting(*settings, table, &self.prefix, update.parameter(), update.value()) {
 				Ok((updated, effective_value)) => {
 					*settings = updated;
 					self.set(update.id(), effective_value);
+					changed = true;
 				}
 				Err(reason) => self.not_set(update.id(), reason),
 			}
 		}
+		changed
 	}
 }
 

@@ -1,3 +1,17 @@
+/// How [`DebugMeshRenderPass`] reaches the sink's `main` color target.
+enum DebugMeshTarget {
+	/// Draws directly onto `main` in place (intermediate render target or final swapchain) without extra copies.
+	Over(ghi::ImageOrSwapchain),
+	/// Fallback when `main` cannot be drawn over in place: copies `main` into a scratch target, draws, then copies out.
+	Copy {
+		working_color: ghi::BaseImageHandle,
+		source_copy: ImageBypassPass,
+		output_copy: ImageBypassPass,
+	},
+	/// Sink has no scene color target to overlay (e.g. a camera-less window).
+	None,
+}
+
 /// The `DebugMeshRenderPass` struct composites wireframe diagnostic meshes over one sink's current color image.
 ///
 /// Register it through `crate::application::graphics::GraphicsApplication::setup_debug_mesh_render_pass`.
@@ -9,50 +23,77 @@ pub struct DebugMeshRenderPass {
 	pipeline_manager: crate::rendering::PipelineManagerClient,
 	depth_pipeline: crate::rendering::PipelineRef,
 	overlay_pipeline: crate::rendering::PipelineRef,
-	working_color: ghi::BaseImageHandle,
-	depth: ghi::BaseImageHandle,
-	source_copy: ImageBypassPass,
-	output_copy: ImageBypassPass,
+	target: DebugMeshTarget,
+	depth: Option<ghi::BaseImageHandle>,
 }
 
 impl DebugMeshRenderPass {
+	const DEPTH_PIPELINE: &'static str = "byte_engine/rendering/debug/depth.pipeline";
+	const OVERLAY_PIPELINE: &'static str = "byte_engine/rendering/debug/overlay.pipeline";
+	const OVER_FORMATS: [ghi::Formats; 6] = [
+		crate::rendering::SCENE_COLOR_FORMAT,
+		ghi::Formats::RGBA16F,
+		ghi::Formats::BGRAu8,
+		ghi::Formats::RGBA8UNORM,
+		ghi::Formats::BGRAsRGB,
+		ghi::Formats::RGBA8sRGB,
+	];
+
 	/// Creates one sink's compositing pass, which draws the debug scene its [`DebugSceneManager`] holds.
 	pub fn new(render_pass_builder: &mut RenderPassBuilder<'_>) -> Self {
-		let source = render_pass_builder.read_from("main");
-		let depth = render_pass_builder.read_from("depth");
-		// Raster into a sampleable image even when this pass is terminal because a
-		// swapchain cannot be both a raster attachment and the generic copy output.
-		let working_color = render_pass_builder.create_render_target(
-			ghi::resources::image::Builder::new(
-				crate::rendering::SCENE_COLOR_FORMAT,
-				ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::Storage,
-			)
-			.name("Debug Mesh Working"),
-		);
-		let output = render_pass_builder.create_main_render_target(
-			ghi::resources::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, ghi::Uses::Storage | ghi::Uses::Image)
-				.name("Debug Meshes"),
-		);
-
 		let pipeline_manager = render_pass_builder.pipeline_manager().clone();
-		let depth_pipeline = pipeline_manager.request_pipeline("byte_engine/rendering/debug/depth.pipeline");
-		let overlay_pipeline = pipeline_manager.request_pipeline("byte_engine/rendering/debug/overlay.pipeline");
-		let working_color_handle = ghi::BaseImageHandle::from(working_color);
-		let working_color_target = crate::rendering::render_pass::MainRenderTarget::new(
-			working_color_handle.into(),
-			crate::rendering::SCENE_COLOR_FORMAT,
-		);
-		let source_copy = render_pass_builder.bypass_copy(source, working_color_target);
-		let output_copy = render_pass_builder.bypass_copy(working_color_handle, output);
+		let depth = render_pass_builder.try_read_from("depth").map(Into::into);
+		let request = |path: &str, format: ghi::Formats| {
+			if format == crate::rendering::SCENE_COLOR_FORMAT {
+				pipeline_manager.request_pipeline(path)
+			} else {
+				pipeline_manager.request_pipeline_for_target(path, format)
+			}
+		};
+
+		let (target, format) = if let Some(main) = render_pass_builder.draw_over_main(&Self::OVER_FORMATS) {
+			(DebugMeshTarget::Over(main.into()), main.format())
+		} else if let Some(source) = render_pass_builder.try_read_from("main") {
+			// Fallback when `main` cannot be rendered onto in place.
+			let working_color = render_pass_builder.create_render_target(
+				ghi::resources::image::Builder::new(
+					crate::rendering::SCENE_COLOR_FORMAT,
+					ghi::Uses::RenderTarget | ghi::Uses::Image | ghi::Uses::Storage,
+				)
+				.name("Debug Mesh Working"),
+			);
+			let output = render_pass_builder.create_main_render_target(
+				ghi::resources::image::Builder::new(crate::rendering::SCENE_COLOR_FORMAT, ghi::Uses::Storage | ghi::Uses::Image)
+					.name("Debug Meshes"),
+			);
+			let working_color_handle = ghi::BaseImageHandle::from(working_color);
+			let working_color_target = crate::rendering::render_pass::MainRenderTarget::new(
+				working_color_handle.into(),
+				crate::rendering::SCENE_COLOR_FORMAT,
+			);
+			let source_copy = render_pass_builder.bypass_copy(source, working_color_target);
+			let output_copy = render_pass_builder.bypass_copy(working_color_handle, output);
+			(
+				DebugMeshTarget::Copy {
+					working_color: working_color_handle,
+					source_copy,
+					output_copy,
+				},
+				crate::rendering::SCENE_COLOR_FORMAT,
+			)
+		} else {
+			(DebugMeshTarget::None, crate::rendering::SCENE_COLOR_FORMAT)
+		};
+
+		let depth_pipeline = request(Self::DEPTH_PIPELINE, format);
+		let overlay_pipeline = request(Self::OVERLAY_PIPELINE, format);
 
 		Self {
 			pipeline_manager,
 			depth_pipeline,
 			overlay_pipeline,
-			working_color: working_color_handle,
-			depth: depth.into(),
-			source_copy,
-			output_copy,
+			target,
+			depth,
 		}
 	}
 
@@ -111,7 +152,7 @@ impl DebugMeshRenderPass {
 }
 
 impl RenderPass<DebugSceneManager> for DebugMeshRenderPass {
-	/// Prepares copies and wireframe draws while preserving the incoming color and scene depth images.
+	/// Prepares wireframe draws directly onto `main` (or via scratch copies on fallback) while preserving scene depth.
 	fn prepare<'a>(
 		&mut self,
 		scene: &mut DebugSceneManager,
@@ -123,7 +164,11 @@ impl RenderPass<DebugSceneManager> for DebugMeshRenderPass {
 		if sink.scene() != crate::rendering::SceneId::WORLD {
 			return None;
 		}
+		if matches!(self.target, DebugMeshTarget::None) {
+			return None;
+		}
 		let (depth_draws, overlay_draws) = self.prepare_draws(scene, frame, sink, frame_allocator);
+		let depth_draws = if self.depth.is_some() { depth_draws } else { &[] };
 		if depth_draws.is_empty() && overlay_draws.is_empty() {
 			return None;
 		}
@@ -142,53 +187,64 @@ impl RenderPass<DebugSceneManager> for DebugMeshRenderPass {
 		) else {
 			return None;
 		};
-		let source_copy = self.source_copy.prepare(frame, sink, frame_allocator)?;
-		let output_copy = self.output_copy.prepare(frame, sink, frame_allocator)?;
+		let (color_target, copies) = match &mut self.target {
+			DebugMeshTarget::Over(color) => (*color, None),
+			DebugMeshTarget::Copy {
+				working_color,
+				source_copy,
+				output_copy,
+			} => (
+				ghi::ImageOrSwapchain::Image(*working_color),
+				Some((
+					source_copy.prepare(frame, sink, frame_allocator)?,
+					output_copy.prepare(frame, sink, frame_allocator)?,
+				)),
+			),
+			DebugMeshTarget::None => return None,
+		};
 		let extent = sink.extent();
-		let attachments = [
-			ghi::AttachmentInformation::color(
-				self.working_color,
-				ghi::Layouts::RenderTarget,
-				ghi::LoadOp::Load,
-				ghi::StoreOp::Store,
-			),
-			// Load scene depth for testing but never store it: depth-aware debug
-			// geometry reads the scene pipeline's `depth` image without modifying it.
-			ghi::AttachmentInformation::depth(
-				self.depth,
-				ghi::Layouts::RenderTarget,
-				ghi::LoadOp::Load,
-				ghi::StoreOp::Discard,
-			),
-		];
+		let color_attachment = ghi::AttachmentInformation::color(
+			color_target,
+			ghi::Layouts::RenderTarget,
+			ghi::LoadOp::Load,
+			ghi::StoreOp::Store,
+		);
+		let depth_attachments = self.depth.map(|depth| {
+			[
+				color_attachment,
+				// Load scene depth for testing but never store it: depth-aware debug
+				// geometry reads the scene pipeline's `depth` image without modifying it.
+				ghi::AttachmentInformation::depth(
+					depth,
+					ghi::Layouts::RenderTarget,
+					ghi::LoadOp::Load,
+					ghi::StoreOp::Discard,
+				),
+			]
+		});
+		let overlay_attachments = [color_attachment];
 
 		Some(allocate_render_command(frame_allocator, move |command_buffer| {
 			command_buffer.region(
 				|label| label.write_str("Debug Meshes"),
 				|command_buffer| {
-					source_copy(command_buffer);
+					let output_copy = if let Some((source_copy, output_copy)) = copies {
+						source_copy(command_buffer);
+						Some(output_copy)
+					} else {
+						None
+					};
 					// Depth-ignored geometry is recorded last, without the depth attachment, so it also overlays
 					// depth-aware diagnostics.
-					for (pipeline, draws, attachments) in [
-						(depth_pipeline, depth_draws, &attachments[..]),
-						(overlay_pipeline, overlay_draws, &attachments[..1]),
-					] {
-						let Some(pipeline) = pipeline else {
-							continue;
-						};
-						let command_buffer = command_buffer.start_render_pass(extent, attachments);
-						let command_buffer = command_buffer.bind_raster_pipeline(pipeline);
-						for draw in draws {
-							command_buffer.write_push_constant(0, draw.push_constants);
-							command_buffer.bind_vertex_buffers(&[ghi::BufferDescriptor::from(draw.mesh.vertices)]);
-							command_buffer.bind_index_buffer(
-								&ghi::BufferDescriptor::from(draw.mesh.indices).index_type(ghi::DataTypes::U16),
-							);
-							command_buffer.draw_indexed(draw.mesh.index_count, 1, 0, 0, 0);
-						}
-						command_buffer.end_render_pass();
+					if let (Some(pipeline), Some(attachments)) = (depth_pipeline, depth_attachments.as_ref()) {
+						record_debug_draws(command_buffer, extent, attachments, pipeline, depth_draws);
 					}
-					output_copy(command_buffer);
+					if let Some(pipeline) = overlay_pipeline {
+						record_debug_draws(command_buffer, extent, &overlay_attachments, pipeline, overlay_draws);
+					}
+					if let Some(output_copy) = output_copy {
+						output_copy(command_buffer);
+					}
 				},
 			);
 		}))
@@ -207,6 +263,27 @@ impl RenderPass<DebugSceneManager> for DebugMeshRenderPass {
 	}
 }
 
+/// Records one wireframe pass (`depth` or `overlay`) onto `attachments`.
+fn record_debug_draws(
+	command_buffer: &mut ghi::implementation::CommandBufferRecording,
+	extent: utils::Extent,
+	attachments: &[ghi::AttachmentInformation],
+	pipeline: ghi::PipelineHandle,
+	draws: &[PreparedDraw],
+) {
+	let command_buffer = command_buffer.start_render_pass(extent, attachments);
+	let command_buffer = command_buffer.bind_raster_pipeline(pipeline);
+	for draw in draws {
+		command_buffer.write_push_constant(0, draw.push_constants);
+		command_buffer.bind_vertex_buffers(&[ghi::BufferDescriptor::from(draw.mesh.vertices)]);
+		command_buffer.bind_index_buffer(
+			&ghi::BufferDescriptor::from(draw.mesh.indices).index_type(ghi::DataTypes::U16),
+		);
+		command_buffer.draw_indexed(draw.mesh.index_count, 1, 0, 0, 0);
+	}
+	command_buffer.end_render_pass();
+}
+
 /// The debug scene is the feature every sink's [`DebugMeshRenderPass`] draws, so its meshes are adopted once and shown
 /// on every sink.
 impl RenderFeature for DebugSceneManager {
@@ -220,12 +297,24 @@ impl RenderFeature for DebugSceneManager {
 		DebugMeshRenderPass::new(builder)
 	}
 
+	fn draws_over(&self) -> bool {
+		true
+	}
+
 	fn update_with_transforms(&mut self, transforms: &crate::rendering::ShownTransforms) {
 		self.update_helpers(transforms);
 	}
 
 	fn needs_frame(&mut self) -> bool {
 		self.poll_helper_changes()
+	}
+
+	fn take_scene_dirty(&mut self) -> crate::rendering::render_pass::SceneDirty {
+		if self.take_dirty() {
+			crate::rendering::render_pass::SceneDirty::Shallow
+		} else {
+			crate::rendering::render_pass::SceneDirty::None
+		}
 	}
 }
 

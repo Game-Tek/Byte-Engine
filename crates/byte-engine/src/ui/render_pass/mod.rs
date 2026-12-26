@@ -227,26 +227,47 @@ struct UiGeometryState {
 	/// Whether `built` holds geometry that no frame applied yet.
 	built_pending: bool,
 	/// The extent the work of [`RenderPass::build`] staged this frame for, so [`UiRenderPass::prepare_ui`] doesn't stage again.
-	staged: Option<Extent>,
+	staged: Option<(Extent, bool)>,
+}
+
+/// Computes pixel damage for one UI frame: incremental when the retained layer matches `adopted.damage_base`, full on
+/// revision/extent mismatch, plus GPU images and backdrop blurs (skipping per-frame scene blur damage when the scene
+/// beneath was restored unchanged from cache).
+fn compute_frame_damage(
+	adopted: &AdoptedRender,
+	layer_revision: Option<engine::RenderRevision>,
+	layer_extent: Option<Extent>,
+	extent: Extent,
+	follows_scene: bool,
+	scene_changed: bool,
+	damage: &mut Vec<UiPixelRegion>,
+) {
+	damage.clear();
+	let relative = layer_revision.is_some() && layer_revision == adopted.damage_base && layer_extent == Some(extent);
+	if relative {
+		pixel_damage(&adopted.damage_rects, adopted.data.layout_size, extent, damage);
+	} else if layer_revision != adopted.revision || layer_extent != Some(extent) {
+		damage.push(UiPixelRegion::full(extent));
+	}
+	// GPU images first, since a blur over one reads the picture it changes.
+	gpu_image_footprints(&adopted.data, extent, damage);
+	let scene_coverage = (follows_scene && scene_changed).then_some(&adopted.coverage);
+	blur_footprints(&adopted.data, extent, scene_coverage, damage);
+	merge_damage(damage, extent);
 }
 
 impl UiGeometryState {
 	/// Computes pixel damage (incremental when layer matches `damage_base`, else full; always includes active blurs/GPU images).
-	fn frame_damage(&mut self, extent: Extent) {
-		self.damage.clear();
-		let relative = self.layer_revision.is_some()
-			&& self.layer_revision == self.adopted.damage_base
-			&& self.layer_extent == Some(extent);
-		if relative {
-			pixel_damage(&self.adopted.damage_rects, self.adopted.data.layout_size, extent, &mut self.damage);
-		} else if self.layer_revision != self.adopted.revision || self.layer_extent != Some(extent) {
-			self.damage.push(UiPixelRegion::full(extent));
-		}
-		// GPU images first, since a blur over one reads the picture it changes.
-		gpu_image_footprints(&self.adopted.data, extent, &mut self.damage);
-		let scene_coverage = self.follows_scene.then_some(&self.adopted.coverage);
-		blur_footprints(&self.adopted.data, extent, scene_coverage, &mut self.damage);
-		merge_damage(&mut self.damage, extent);
+	fn frame_damage(&mut self, extent: Extent, scene_changed: bool) {
+		compute_frame_damage(
+			&self.adopted,
+			self.layer_revision,
+			self.layer_extent,
+			extent,
+			self.follows_scene,
+			scene_changed,
+			&mut self.damage,
+		);
 	}
 
 	/// Does the part of a frame's preparation that needs no frame: works out the frame's damage and, when the adopted
@@ -256,10 +277,11 @@ impl UiGeometryState {
 	fn stage(
 		&mut self,
 		extent: Extent,
+		scene_changed: bool,
 		motion_blur: Option<crate::rendering::render_passes::camera_effects::motion_blur::MotionBlurPassSettings>,
 		allocator: &bumpalo::Bump,
 	) {
-		self.frame_damage(extent);
+		self.frame_damage(extent, scene_changed);
 		let glyph_generation = self.text.generation();
 		let path_generation = self.paths.generation();
 		if !self.damage.is_empty()
@@ -1654,6 +1676,7 @@ impl RenderPass<UiOverlay> for UiRenderPass {
 		let adopted = feature.adopted();
 		let motion_blur = feature.motion_blur_settings(sink);
 		let extent = sink.extent();
+		let scene_changed = sink.scene_changed();
 		let pipelines_ready = self.pipelines_ready();
 		let geometry = &mut self.geometry;
 		Some(frame_allocator.alloc(move |allocator: &bumpalo::Bump| {
@@ -1664,8 +1687,8 @@ impl RenderPass<UiOverlay> for UiRenderPass {
 			if (geometry.adopted.data.is_empty() && geometry.layer_revision.is_none()) || !pipelines_ready {
 				return;
 			}
-			geometry.stage(extent, motion_blur, allocator);
-			geometry.staged = Some(extent);
+			geometry.stage(extent, scene_changed, motion_blur, allocator);
+			geometry.staged = Some((extent, scene_changed));
 		}))
 	}
 
@@ -1686,6 +1709,16 @@ impl RenderPass<UiOverlay> for UiRenderPass {
 		self.sync_fonts(&feature.fonts, feature.font_revision);
 		self.update(feature.adopted());
 		self.layer_lags()
+	}
+
+	fn scene_dirty(&mut self, feature: &mut UiOverlay) -> crate::rendering::render_pass::SceneDirty {
+		self.sync_fonts(&feature.fonts, feature.font_revision);
+		self.update(feature.adopted());
+		if self.layer_lags() {
+			crate::rendering::render_pass::SceneDirty::Shallow
+		} else {
+			crate::rendering::render_pass::SceneDirty::None
+		}
 	}
 }
 
@@ -1757,9 +1790,10 @@ impl UiRenderPass {
 			return None;
 		}
 		let extent = sink.extent();
+		let scene_changed = sink.scene_changed();
 
-		if staged != Some(extent) {
-			self.geometry.stage(extent, motion_blur, frame_allocator);
+		if staged != Some((extent, scene_changed)) {
+			self.geometry.stage(extent, scene_changed, motion_blur, frame_allocator);
 		}
 		if std::mem::take(&mut self.geometry.built_pending) {
 			self.apply_geometry(frame, extent, frame_allocator);
@@ -1863,6 +1897,9 @@ impl UiRenderPass {
 
 							// Separate pass per draw so intervening compute blurs read the layer; first pass clears damage.
 							let clears = index == 0;
+							if !clears && count == 0 {
+								continue;
+							}
 							let attachments = [ghi::AttachmentInformation::color(
 								layer,
 								ghi::Layouts::RenderTarget,

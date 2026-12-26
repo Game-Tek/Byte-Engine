@@ -252,25 +252,33 @@ impl<M: Clone + Send + Sync + 'static, T> TrackedSet<M, T> {
 		}
 	}
 
-	fn adopt(&mut self, transforms: &ShownTransforms, map: impl Fn(M) -> T) {
+	fn adopt(&mut self, transforms: &ShownTransforms, map: impl Fn(M) -> T) -> bool {
+		let mut changed = false;
 		while let Some(message) = self.listener.read() {
 			let handle = message.handle();
 			let data = map(message.into_data());
 			let transform = transforms.get(handle).cloned().unwrap_or_default();
 			self.entries.insert(handle, Tracked { data, transform });
+			changed = true;
 		}
+		changed
 	}
 
-	fn remove(&mut self, handle: Handle) {
-		self.entries.remove(&handle);
+	fn remove(&mut self, handle: Handle) -> bool {
+		self.entries.remove(&handle).is_some()
 	}
 
-	fn sync_transforms(&mut self, transforms: &ShownTransforms) {
+	fn sync_transforms(&mut self, transforms: &ShownTransforms) -> bool {
+		let mut changed = false;
 		for (&handle, entry) in &mut self.entries {
-			if let Some(transform) = transforms.get(handle) {
+			if let Some(transform) = transforms.get(handle)
+				&& entry.transform != *transform
+			{
 				entry.transform = transform.clone();
+				changed = true;
 			}
 		}
+		changed
 	}
 }
 
@@ -364,60 +372,66 @@ impl HelperStore {
 		}
 	}
 
-	/// Adopts entity creations, updates, deletions, and resolved world transforms for the current frame.
-	pub(crate) fn update(&mut self, transforms: &ShownTransforms) {
-		self.poll_changes();
+	/// Adopts entity creations, updates, deletions, and resolved world transforms for the current frame, returning
+	/// whether any visible helper state changed.
+	pub(crate) fn update(&mut self, transforms: &ShownTransforms) -> bool {
+		let mut changed = self.poll_changes();
 
-		self.cameras.adopt(transforms, |v| v);
-		self.point_lights.adopt(transforms, |v| v);
-		self.cone_lights.adopt(transforms, |v| v);
-		self.directional_lights.adopt(transforms, |v| v);
-		self.decals.adopt(transforms, |_| ());
-		self.particles.adopt(transforms, |_| ());
-		self.fields.adopt(transforms, |_| ());
-		self.waypoints.adopt(transforms, |_| ());
+		changed |= self.cameras.adopt(transforms, |v| v);
+		changed |= self.point_lights.adopt(transforms, |v| v);
+		changed |= self.cone_lights.adopt(transforms, |v| v);
+		changed |= self.directional_lights.adopt(transforms, |v| v);
+		changed |= self.decals.adopt(transforms, |_| ());
+		changed |= self.particles.adopt(transforms, |_| ());
+		changed |= self.fields.adopt(transforms, |_| ());
+		changed |= self.waypoints.adopt(transforms, |_| ());
 
 		while let Some(deletion) = self.delete_listener.read() {
 			let handle = deletion.into_handle();
-			self.cameras.remove(handle);
-			self.point_lights.remove(handle);
-			self.cone_lights.remove(handle);
-			self.directional_lights.remove(handle);
-			self.decals.remove(handle);
-			self.particles.remove(handle);
-			self.fields.remove(handle);
-			self.waypoints.remove(handle);
+			changed |= self.cameras.remove(handle);
+			changed |= self.point_lights.remove(handle);
+			changed |= self.cone_lights.remove(handle);
+			changed |= self.directional_lights.remove(handle);
+			changed |= self.decals.remove(handle);
+			changed |= self.particles.remove(handle);
+			changed |= self.fields.remove(handle);
+			changed |= self.waypoints.remove(handle);
 		}
 
 		let settings = self.effective_settings();
 		if settings.show_cameras() {
-			self.cameras.sync_transforms(transforms);
+			changed |= self.cameras.sync_transforms(transforms);
 		}
 		if settings.show_point_lights() {
-			self.point_lights.sync_transforms(transforms);
+			changed |= self.point_lights.sync_transforms(transforms);
 		}
 		if settings.show_cone_lights() {
-			self.cone_lights.sync_transforms(transforms);
+			changed |= self.cone_lights.sync_transforms(transforms);
 		}
 		if settings.show_directional_lights() {
-			self.directional_lights.sync_transforms(transforms);
+			changed |= self.directional_lights.sync_transforms(transforms);
 		}
 		if settings.show_decals() {
-			self.decals.sync_transforms(transforms);
+			changed |= self.decals.sync_transforms(transforms);
 		}
 		if settings.show_particles() {
-			self.particles.sync_transforms(transforms);
+			changed |= self.particles.sync_transforms(transforms);
 		}
 		if settings.show_fields() {
-			self.fields.sync_transforms(transforms);
+			changed |= self.fields.sync_transforms(transforms);
 		}
 		if settings.show_waypoints() {
-			self.waypoints.sync_transforms(transforms);
+			changed |= self.waypoints.sync_transforms(transforms);
 		}
-		self.selected_transform = self
+		let selected_transform = self
 			.overlay
 			.selected
 			.and_then(|handle| transforms.get(handle).cloned().map(|transform| (handle, transform)));
+		if self.selected_transform != selected_transform {
+			self.selected_transform = selected_transform;
+			changed = true;
+		}
+		changed
 	}
 
 	/// Returns whether `handle` is already rendered by an enabled intangible helper category.

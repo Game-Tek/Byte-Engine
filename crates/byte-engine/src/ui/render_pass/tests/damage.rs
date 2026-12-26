@@ -42,9 +42,23 @@ fn overlapping_damage_merges_and_large_damage_becomes_full() {
 	merge_damage(&mut damage, viewport);
 	assert_eq!(damage, [region(0, 0, 15, 15), region(50, 50, 5, 5)]);
 
-	let mut damage: Vec<_> = (0..MAX_UI_DAMAGE_REGIONS as u32 + 1).map(|i| region(i * 10, 0, 5, 5)).collect();
+	let inputs: Vec<_> = (0..MAX_UI_DAMAGE_REGIONS as u32 + 1).map(|i| region(i * 10, 0, 5, 5)).collect();
+	let mut damage = inputs.clone();
 	merge_damage(&mut damage, viewport);
-	assert_eq!(damage, [region(0, 0, MAX_UI_DAMAGE_REGIONS as u32 * 10 + 5, 5)]);
+	assert_eq!(damage.len(), MAX_UI_DAMAGE_REGIONS);
+	assert!(inputs.iter().all(|input| damage.iter().any(|merged| merged.contains(*input))), "{damage:?}");
+
+	// Distant corners stay separate when only a local pair needs to merge to stay under MAX_UI_DAMAGE_REGIONS.
+	let mut spread = vec![
+		region(0, 0, 5, 5),
+		region(0, 8, 5, 5),
+		region(90, 0, 5, 5),
+		region(50, 0, 5, 5),
+		region(90, 90, 5, 5),
+	];
+	merge_damage(&mut spread, viewport);
+	assert_eq!(spread.len(), MAX_UI_DAMAGE_REGIONS);
+	assert!(spread.iter().map(|r| r.area()).sum::<u64>() < 200, "distant corners collapsed: {spread:?}");
 
 	let mut damage = vec![region(0, 0, 80, 80)];
 	merge_damage(&mut damage, viewport);
@@ -99,6 +113,41 @@ fn a_blur_whose_whole_footprint_is_over_opaque_ui_does_not_follow_the_scene() {
 	// Damage to the panel itself still redoes the blur.
 	let touch = region(120, 120, 1, 1);
 	assert_eq!(damage([0.0, 0.0, 300.0, 300.0], &[touch]), [touch, footprint]);
+
+	// Two overlapping opaque bands (as a rounded drawer emits) also hide the scene together.
+	let mut split = Vec::new();
+	let two_bands = crate::rendering::ScreenCoverage::default()
+		.with_opaque([0.0, 0.0, 130.0 / 400.0, 300.0 / 400.0])
+		.with_opaque([120.0 / 400.0, 0.0, 300.0 / 400.0, 300.0 / 400.0]);
+	blur_footprints(&draw_list, viewport, Some(&two_bands), &mut split);
+	assert!(split.is_empty(), "two overlapping opaque rects should cover footprint: {split:?}");
+}
+
+#[test]
+fn undamaged_backdrop_blurs_do_not_emit_blur_steps_or_primitives() {
+	let arena = bumpalo::Bump::new();
+	let draw_list = blur_list(vec![
+		blur_element([10.0, 10.0], [30.0, 30.0], 8.0),
+		blur_element([300.0, 300.0], [30.0, 30.0], 8.0),
+	]);
+	let mut output = UiBuilt::default();
+	let damage = [region(290, 290, 50, 50)];
+	build_ui_primitives(
+		&draw_list,
+		Extent::square(400),
+		&arena,
+		&mut output,
+		None,
+		&mut UiMaskTable::default(),
+		&mut UiPaintTable::default(),
+		None,
+		None,
+		Some(&damage),
+	);
+	let blur_steps = output.steps.iter().filter(|step| matches!(step, UiStep::Blur(_))).count();
+	assert_eq!(blur_steps, 1, "only the damaged blur should emit a blur step");
+	assert_eq!(output.primitives.len(), 2, "clear quad + 1 damaged blur primitive");
+	assert_eq!(output.primitives[1].bounds[0], 300.0);
 }
 
 #[test]
@@ -257,4 +306,33 @@ fn a_blur_window_starts_even_and_ends_on_the_far_edge_it_reaches() {
 	let window = blur_window(corner, viewport, image);
 	assert_eq!([window[0] + image.width(), window[1] + image.height()], [400, 301]);
 	assert!(window.iter().all(|origin| origin % 2 == 0));
+}
+
+#[test]
+fn cached_static_scene_skips_follows_scene_blur_redamage_until_scene_or_ui_changes() {
+	let viewport = Extent::square(400);
+	let mut engine = engine::Engine::new();
+	let allocator = bumpalo::Bump::new();
+	engine.evaluate(Size::new(400.0, 400.0), &allocator);
+	let revision = Some(engine.render().revision());
+	let mut adopted = AdoptedRender {
+		data: blur_list(vec![blur_element([40.0, 40.0], [80.0, 50.0], 10.0)]),
+		revision,
+		damage_base: revision,
+		..AdoptedRender::default()
+	};
+	let mut damage = Vec::new();
+
+	// When the underlying scene changed, the floating blur over the scene is re-damaged every frame.
+	compute_frame_damage(&adopted, revision, Some(viewport), viewport, true, true, &mut damage);
+	assert!(!damage.is_empty());
+
+	// When the renderer restored an unchanged cached scene, the idle floating blur produces zero damage.
+	compute_frame_damage(&adopted, revision, Some(viewport), viewport, true, false, &mut damage);
+	assert!(damage.is_empty());
+
+	// UI damage overlapping the blur still re-damages its footprint even while the scene is cached.
+	adopted.damage_rects = vec![Geometry::new(Location3::new(50.0, 50.0, 0), Size::new(10.0, 10.0))];
+	compute_frame_damage(&adopted, revision, Some(viewport), viewport, true, false, &mut damage);
+	assert!(!damage.is_empty());
 }

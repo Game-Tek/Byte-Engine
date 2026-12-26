@@ -10,7 +10,7 @@ use crate::{rendering::DirectionalLight, simulation::space::Transform};
 ///
 /// The renderer takes the newest [`DirectionalLight`] as the sun, whenever it was created, and places it with the
 /// transform the frame shows. Passes keep no light or transform listener of their own.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sun {
 	/// The RGB illuminance, in lux, that the sunlight delivers where it reaches the camera.
 	pub illuminance: Vec3f,

@@ -64,7 +64,31 @@ fn moved_and_transformed_elements_damage_their_old_and_new_bounds_only() {
 	assert!(!damage_covers(&damage, 0.0, 0.0, 100.0, 100.0), "{damage:?}");
 	let painted = engine.render().painted().unwrap();
 	assert_eq!([painted.x(), painted.y(), painted.right(), painted.bottom()], [50.0, 50.0, 60.0, 60.0]);
+}
 
+#[test]
+fn transparent_and_offscreen_elements_do_not_expand_painted_bounds() {
+	let mut engine = mount((), async move |ctx| {
+		let mut root = ctx.element("root").container(|c| c.clip(false)).await;
+		let fill = ConcreteLayer::default().color(RGBA::white().into());
+		root.element("visible")
+			.container(|c| c.size(10.into()).absolute_position(40, 40).style(fill.clone()))
+			.await;
+		root.element("hidden")
+			.container(|c| c.size(20.into()).absolute_position(80, 80).opacity(0.0).style(fill.clone()))
+			.await;
+		root.element("offscreen")
+			.container(|c| c.size(20.into()).absolute_position(-40, 0).style(fill))
+			.await;
+		std::future::pending::<()>().await;
+	});
+	damage_frame(&mut engine, Size::new(100, 100));
+	let painted = engine.render().painted().unwrap();
+	assert_eq!([painted.x(), painted.y(), painted.right(), painted.bottom()], [40.0, 40.0, 50.0, 50.0]);
+}
+
+#[test]
+fn moved_subtree_damages_old_and_new_bounds() {
 	let mut engine = mount(0.0f32, async move |ctx| {
 		let mut root = ctx.element("root").container(|c| c).await;
 		for slot in 0..12 {

@@ -241,6 +241,16 @@ fn scene_of(sinks: &[Option<SinkEntry>], sink_id: SinkId) -> SceneId {
 	sinks[sink_id].as_ref().map_or(SceneId::WORLD, |entry| entry.target.scene())
 }
 
+/// Where sink `sink_id` of `sinks` sorts among a frame's sinks: by the scene its camera sees, and after every scene for a
+/// window with its own graph. Such a window has no camera, so no scene pipeline may take it for one, not even while
+/// every window that shows the scene is covered.
+fn scene_order(sinks: &[Option<SinkEntry>], sink_id: SinkId) -> usize {
+	match sinks[sink_id].as_ref().map(|entry| &entry.mode) {
+		Some(SinkMode::WindowGraph { .. }) => usize::MAX,
+		_ => scene_of(sinks, sink_id).index(),
+	}
+}
+
 /// The `NodeWork` enum is what one post-scene node of a sink records.
 enum NodeWork {
 	/// The sink's pass of the pass registration at this index.
@@ -1104,12 +1114,7 @@ impl Renderer {
 					}
 				}
 				// Group sinks by scene in creation order so each scene pipeline gets a contiguous slice led by its first sink.
-				sinks.sort_by_key(|sink| {
-					let entry = self.graph.sinks[sink.index()].as_ref();
-					let scene = entry.map_or(SceneId::WORLD, |entry| entry.target.scene()).index();
-					let window_graph = entry.is_some_and(|entry| matches!(entry.mode, SinkMode::WindowGraph { .. }));
-					(scene, window_graph)
-				});
+				sinks.sort_by_key(|sink| scene_order(&self.graph.sinks, sink.index()));
 
 				{
 					let _span = debug_span!("Renderer::resize_render_targets", sinks = sinks.len()).entered();
@@ -1181,8 +1186,8 @@ impl Renderer {
 						.iter_mut()
 						.enumerate()
 						.map(|(pipeline_manager_id, (scene, pipeline_manager))| {
-							let start = sinks.partition_point(|sink| scene_of(renderer_sinks, sink.index()).index() < scene.index());
-							let end = sinks.partition_point(|sink| scene_of(renderer_sinks, sink.index()).index() <= scene.index());
+							let start = sinks.partition_point(|sink| scene_order(renderer_sinks, sink.index()) < scene.index());
+							let end = sinks.partition_point(|sink| scene_order(renderer_sinks, sink.index()) <= scene.index());
 							// The scene background is lent to the manager, which prepares it where it chooses.
 							let (installed, state) = match background_registration.as_deref_mut() {
 								Some(registration) => {

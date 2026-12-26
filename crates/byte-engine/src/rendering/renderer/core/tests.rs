@@ -1,4 +1,4 @@
-use super::{MainPlace, gpu_metric_name, jitter_offset, main_places};
+use super::{MainPlace, SceneId, SinkEntry, SinkMode, SinkTarget, gpu_metric_name, jitter_offset, main_places, scene_order};
 
 /// The last pass that replaces `main` writes the final target and the overlays after it draw over it, as the
 /// [terminal pass](/docs/reference/rendering#pipelines-and-passes) rule gives it.
@@ -77,4 +77,37 @@ fn gpu_metrics_are_named_by_kind_and_sink() {
 	);
 	assert_eq!(gpu_metric_name("stage", "shadow-maps", 0), "stage.shadow-maps");
 	assert_eq!(gpu_metric_name("pass", "Bloom", 2), "pass.Bloom@2");
+}
+
+/// A window with its own graph has no camera, so it sorts after every scene, the world included: a scene pipeline that
+/// took it for its first camera fitted shadows to a view that sees nothing.
+#[test]
+#[allow(unsafe_code, reason = "The test makes up an opaque GHI handle, which nothing uses.")]
+fn a_window_without_a_camera_belongs_to_no_scene() {
+	let handle = crate::core::handle::Handle::from_id(1);
+	// SAFETY: The value is nonzero, and both handles are transparent over the same opaque representation.
+	let image = unsafe { std::mem::transmute::<u64, crate::ghi::ImageHandle>(1) };
+	let sink = |mode| {
+		Some(SinkEntry {
+			target: SinkTarget::Image {
+				handle,
+				scene: SceneId::WORLD,
+				image,
+				extent: utils::Extent::square(1),
+			},
+			mode,
+			tails: Default::default(),
+		})
+	};
+	let sinks = [
+		sink(SinkMode::WindowGraph { built: true }),
+		sink(SinkMode::Scene {
+			camera: handle,
+			last_shown: None,
+			last_view: None,
+			pending_init: false,
+		}),
+	];
+	assert_eq!(scene_order(&sinks, 1), SceneId::WORLD.index());
+	assert_eq!(scene_order(&sinks, 0), usize::MAX);
 }

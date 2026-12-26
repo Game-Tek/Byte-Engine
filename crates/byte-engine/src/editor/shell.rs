@@ -288,6 +288,8 @@ pub(crate) const CONTENT_WIDTH: f32 = PANEL_WIDTH - INSET * 2.0;
 const ROWS_WIDTH: f32 = kit::rows_width(CONTENT_WIDTH);
 /// How far down the scene drawer its list starts, level with the name at the top of the entity's drawer.
 const LIST_TOP: f32 = INSET;
+/// The height of the sheet at the bottom of the scene drawer that holds its search field.
+const SEARCH_HEIGHT: f32 = FIELD_HEIGHT + INSET * 2.0;
 /// The size of the button that deletes the selected entity.
 const DELETE_SIZE: f32 = 24.0;
 /// The width of the name before each row of the transform block.
@@ -323,8 +325,11 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	let (entity, mut fields) = entity_drawer(root).await;
 	let (mut sidebar, mut content) = sidebar(root).await;
 	let (mut list, mut empty) = scene_list(&mut content).await;
-	let well = scene_search(&mut content).await;
-	let (mut seam, seam_line, seam_recess) = seam(&mut sidebar.frame).await;
+	// Declared after the list and before the lines where the drawers meet, so it lies over the one and under the others.
+	let search = search_sheet(&mut sidebar.frame).await;
+	kit::shade_end(&mut list, search.shadow).await;
+	let (mut recess, mut seam, seam_line) = seam(&mut sidebar.frame).await;
+	let recess_id = recess.id();
 	// The line where the drawers meet while the list shows no selected entity, and so no seam is drawn.
 	let mut divider = sidebar
 		.frame
@@ -350,12 +355,15 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 			frame.update_container(frame_id, |c| {
 				c.display_width((kit::TUCK + width).into()).style(theme::shelf(v.current))
 			});
-			for id in [content_id, well] {
+			for id in [content_id, search.well] {
 				frame.update_container(id, |c| c.display_width(inner.into()));
 			}
 			frame.update_curve(seam_line, |c| seam_outline(c, width));
-			frame.update_container(seam_recess, |c| seam_recess_place(c, width, v.current));
+			frame.update_container(recess_id, |c| seam_recess_place(c, width, v.current));
 			frame.update_container(divider_id, |c| c.transform(Transform::identity().translate_x(width)));
+			for id in [search.room, search.shadow, search.sheet] {
+				frame.update_container(id, |c| c.display_width(width.into()));
+			}
 		})
 		.await;
 	root.element("toolbar").component(async |ctx| toolbar(ctx).await).await;
@@ -402,7 +410,9 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 			sidebar.follow(open).await;
 			entity.follow(open).await;
 			divider.update_container(|c| c.opacity(if listed { 0.0 } else { 1.0 })).await;
-			seam.update_container(|c| c.opacity(if listed { 1.0 } else { 0.0 })).await;
+			for part in [&mut recess, &mut seam] {
+				part.update_container(|c| c.opacity(if listed { 1.0 } else { 0.0 })).await;
+			}
 			whole
 				.update(|whole| drawer::head(whole, !slim, drawer::GROW, drawer::SHRINK))
 				.await;
@@ -455,15 +465,15 @@ pub(crate) async fn window(root: &mut EvaluationContext<Shell>) {
 	std::future::pending::<()>().await;
 }
 
-/// Declares the left scene drawer (starts hidden) and returns it with its content, which [`scene_list`] and
-/// [`scene_search`] fill in.
+/// Declares the left scene drawer (starts hidden) and returns it with its content, which [`scene_list`] fills
+/// in.
 async fn sidebar(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shell>, EvaluationContext<Shell>) {
 	let (mut sidebar, mut content) =
 		kit::Drawer::declare(root, "sidebar", kit::Side::Left, PANEL_WIDTH, Sizing::full(), 0.0).await;
 	sidebar.frame.update_container(|c| c.style(theme::shelf(1.0))).await;
 	// The clip cuts the rows off where the slim drawer ends.
 	content
-		.update_container(|c| c.clip(true).flow(flow::column_with_gap(6)))
+		.update_container(|c| c.clip(true).flow(flow::column))
 		.await;
 	(sidebar, content)
 }
@@ -555,41 +565,38 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (EvaluationContex
 	list.each(|shell: &Shell| &shell.shown, async |ctx, handle| row(ctx, handle).await)
 		.await;
 	kit::scroll_bar(&mut list, |shell: &mut Shell, bar| shell.scene_bar = bar).await;
+	// The list ends where the search's sheet begins.
+	content
+		.element("search room")
+		.container(|c| c.width(width.into()).height((SEARCH_HEIGHT - INSET).into()))
+		.await;
 	(list, empty)
 }
 
 /// How tall the seam is: beyond any window, so it never follows the window's height.
 const SEAM_HEIGHT: f32 = 8192.0;
 
-/// Declares the line where the entity's drawer meets the scene drawer `frame`, around the selected row over the
-/// list, and returns it with the ids of its curve and of the row's recess; see [`seam_outline`] and
-/// [`seam_recess_place`].
-async fn seam(frame: &mut EvaluationContext<Shell>) -> (EvaluationContext<Shell>, Id, Id) {
-	let mut seam = frame
-		.element("seam")
-		.container(|c| {
-			c.absolute_position(kit::TUCK + INSET, 0.0)
-				.width((PANEL_WIDTH - INSET).into())
-				.height(SEAM_HEIGHT.into())
-				.clip(false)
-				.hit_testable(false)
-				.opacity(0.0)
-				// Under the drawer's content, so the row's icon and name draw over the recess.
-				.depth(crate::ui::Depth::Relative(-1))
-		})
-		.await;
-	let mut recess = seam
+/// Declares the line where the entity's drawer meets the scene drawer `frame`, around the selected row over the list.
+/// Returns the row's recess, the line's container, and the id of its curve; see [`seam_recess_place`] and
+/// [`seam_outline`].
+///
+/// The two are apart because the list paints between them: over the recess, and under the line.
+async fn seam(frame: &mut EvaluationContext<Shell>) -> (EvaluationContext<Shell>, EvaluationContext<Shell>, Id) {
+	let mut recess = frame
 		.element("recess")
 		.container(|c| {
 			let c = c
-				.absolute_position(0.0, LIST_TOP)
+				.absolute_position(kit::TUCK + INSET, LIST_TOP)
 				.width((PANEL_WIDTH - INSET).into())
 				.height(ROW_HEIGHT.into())
 				.clip(true)
 				// Square on the right, where it opens.
 				.corner_radii([CONTROL_CORNER, 0.0, 0.0, CONTROL_CORNER])
 				.corner_exponent(SQUIRCLE)
-				.hit_testable(false);
+				.hit_testable(false)
+				.opacity(0.0)
+				// Under the drawer's content, so the row's icon and name draw over it.
+				.depth(crate::ui::Depth::Relative(-1));
 			seam_recess_place(c, PANEL_WIDTH, 1.0)
 		})
 		.await;
@@ -606,13 +613,23 @@ async fn seam(frame: &mut EvaluationContext<Shell>) -> (EvaluationContext<Shell>
 				.style(theme::recess())
 		})
 		.await;
-	let recess = recess.id();
+	let mut seam = frame
+		.element("seam")
+		.container(|c| {
+			c.absolute_position(kit::TUCK + INSET, 0.0)
+				.width((PANEL_WIDTH - INSET).into())
+				.height(SEAM_HEIGHT.into())
+				.clip(false)
+				.hit_testable(false)
+				.opacity(0.0)
+		})
+		.await;
 	let line = seam
 		.element("line")
 		.curve(|c| seam_outline(c.style([theme::selection_edge()]), PANEL_WIDTH))
 		.await
 		.id();
-	(seam, line, recess)
+	(recess, seam, line)
 }
 
 /// Fits the selected row's recess inside the seam of a scene drawer that shows `width` of itself, `over` of the way
@@ -651,19 +668,65 @@ fn seam_outline(curve: Properties<Curve>, width: f32) -> Properties<Curve> {
 		.line((edge, BOTTOM + R), (edge, SEAM_HEIGHT))
 }
 
-/// Declares the scene's search field under the list in `content`, and returns the id of its well.
-async fn scene_search(content: &mut EvaluationContext<Shell>) -> Id {
+/// The `SearchSheet` struct names the parts of the scene drawer's search that narrow with the drawer.
+struct SearchSheet {
+	/// The drawer's box, which cuts the shadow off at the drawer's sides.
+	room: Id,
+	/// What the sheet throws on the list, which shows while the list goes on under it.
+	shadow: Id,
+	sheet: Id,
+	/// The well of the search field.
+	well: Id,
+}
+
+/// Declares the scene's search field on a sheet that lies over the end of the list, across the bottom of the scene drawer
+/// `frame`.
+async fn search_sheet(frame: &mut EvaluationContext<Shell>) -> SearchSheet {
 	const HINT: &str = "Search by name, or type:Camera";
+	/// The box of the sheet and of its shadow. Its top corners go around the field's, and its bottom right one is the
+	/// drawer's.
+	fn place(c: Properties<crate::ui::Container>) -> Properties<crate::ui::Container> {
+		c.position(Position::anchored(Anchor::Start(0.0), Anchor::End(0.0)))
+			.width(PANEL_WIDTH.into())
+			.height(SEARCH_HEIGHT.into())
+			.corner_radii([CORNER, CORNER, CORNER, 0.0])
+			.corner_exponent(SQUIRCLE)
+	}
+
+	let mut room = frame
+		.element("search")
+		.container(|c| c.absolute_position(kit::TUCK, 0.0).width(PANEL_WIDTH.into()).height(Sizing::full()))
+		.await;
+	let shadow = room
+		.element("shadow")
+		.container(|c| place(c).opacity(0.0).style(theme::sheet_shadow()))
+		.await
+		.id();
+	let mut sheet = room
+		.element("sheet")
+		.container(|c| {
+			place(c)
+				.padding(INSET, INSET)
+				.flow(flow::column)
+				.hit_testable(true)
+				.style(theme::sheet())
+		})
+		.await;
 	let size = [CONTENT_WIDTH, FIELD_HEIGHT];
-	let magnifier = find_icon(content, icons::SEARCH_SCENE).await;
+	let magnifier = find_icon(&mut sheet, icons::SEARCH_SCENE).await;
 	let mark = Some((&magnifier, ICON_SIZE));
-	let field = kit::SearchField::declare(content, "search", size, ROW_PADDING, 12.0, HINT, mark).await;
+	let field = kit::SearchField::declare(&mut sheet, "search", size, ROW_PADDING, 12.0, HINT, mark).await;
 	let well = field.well.id();
-	content
+	sheet
 		.element("searching")
 		.component(async move |ctx| search_field(ctx, field).await)
 		.await;
-	well
+	SearchSheet {
+		room: room.id(),
+		shadow,
+		sheet: sheet.id(),
+		well,
+	}
 }
 
 /// Scene search field for [`Shell::search`]; only grabs keyboard focus when clicked or `/` is pressed so keys fly the camera otherwise.

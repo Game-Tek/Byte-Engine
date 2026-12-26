@@ -1,8 +1,10 @@
-//! The kit's scroll bar, which shows how much of a scrolling container's content is in view, and where.
+//! What shows that a container scrolls: a bar for how much of its content is in view, and where, and a shade at its end
+//! while there's more past it.
 
 use super::theme;
+use crate::editor::views::drawer;
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::{Anchor, Depth, Events, LayoutExtent, Position, Transform, Values};
+use crate::ui::{Anchor, Depth, Events, Id, LayoutExtent, Position, Transform, Values};
 use crate::utils::r#async::select;
 
 /// How wide the bar is.
@@ -79,6 +81,41 @@ pub(super) fn way(entry: [f32; 2], visible: f32, overflow: f32, scrolled: f32) -
 	})
 }
 
+/// Fades `shade` in while `container`, which scrolls down, holds more past its end, and out once it's scrolled there.
+///
+/// The caller declares the shade with no opacity and outside the container, such as the [`theme::sheet_shadow`] of a sheet
+/// that lies over the container's end.
+pub(crate) async fn shade_end<C: 'static>(container: &mut EvaluationContext<C>, shade: Id) {
+	container
+		.element("end shade")
+		.component(async move |ctx| {
+			let shown = ctx
+				.animation(drawer::shown(0.0), move |frame, v| {
+					frame.update_container(shade, |c| c.opacity(v.current))
+				})
+				.await;
+			let mut extent = LayoutExtent::default();
+			let mut scrolled = Values::default();
+			loop {
+				select! {
+					changed = ctx.extent_change(extent) => extent = changed,
+					changed = ctx.scroll_change(scrolled) => scrolled = changed,
+				}
+				let more = continues(extent.overflow().y(), scrolled.current.y());
+				shown
+					.update(|shown| drawer::head(shown, more, drawer::ENTER, drawer::EXIT))
+					.await;
+			}
+		})
+		.await;
+}
+
+/// Whether a container whose content reaches `overflow` further holds more past its end once it's scrolled by
+/// `scrolled`. Less than a unit is none, as a scroll may settle a fraction short.
+fn continues(overflow: f32, scrolled: f32) -> bool {
+	overflow - scrolled >= 1.0
+}
+
 /// Declares the bar under `ctx`, the scrolling container, and keeps it matching the container's extent and scroll.
 async fn follow<C: 'static>(ctx: &mut EvaluationContext<C>, placed: impl Fn(&mut C, Option<[f32; 2]>) + Clone + 'static) {
 	// Out of the container's flow, so it doesn't scroll with the content.
@@ -131,7 +168,9 @@ fn place(visible: f32, overflow: f32, scrolled: f32) -> Option<(f32, f32)> {
 
 #[cfg(test)]
 mod tests {
-	use super::{ROOM, inset, place, way};
+	use super::{ROOM, inset, place, shade_end, theme, way};
+	use crate::simulation::time::MediaTime;
+	use crate::ui::{Engine, Scroll, Size, UiPoint, UiVector, flow};
 
 	#[test]
 	fn an_entry_makes_way_as_the_bar_arrives() {
@@ -149,6 +188,71 @@ mod tests {
 		assert_eq!(way([52.0, 78.0], 100.0, 300.0, 0.0), 0.0, "The third is under it.");
 		assert_eq!(way([374.0, 400.0], 100.0, 300.0, 300.0), ROOM, "At the end it's beside the last.");
 		assert_eq!(way([0.0, 26.0], 100.0, 0.0, 0.0), 0.0, "There's no bar when everything fits.");
+	}
+
+	#[test]
+	fn the_end_is_shaded_until_the_content_is_scrolled_there() {
+		/// Tells the shade from the content.
+		const SHADE: f32 = 77.0;
+
+		// Declares content `tall` in a container 100 tall.
+		let open = |tall: f32| {
+			let mut engine = Engine::with_context(());
+			engine.mount(async move |ctx| {
+				let mut list = ctx
+					.element("list")
+					.container(|c| c.width(100.into()).height(100.into()).clip(true).scroll(Scroll::y()).flow(flow::column))
+					.await;
+				list.element("content")
+					.container(|c| c.width(100.into()).height(tall.into()).style(theme::scroll_bar()))
+					.await;
+				let shade = ctx
+					.element("shade")
+					.container(|c| {
+						c.absolute_position(0.0, 80.0)
+							.width(SHADE.into())
+							.height(20.into())
+							.hit_testable(false)
+							.opacity(0.0)
+							.style(theme::scroll_bar())
+					})
+					.await
+					.id();
+				shade_end(&mut list, shade).await;
+				std::future::pending::<()>().await;
+			});
+			engine
+		};
+		// How opaque the shade is in each frame of the next second.
+		let shades = |engine: &mut Engine<()>| -> Vec<f32> {
+			(0..60)
+				.map(|_| {
+					engine.advance_clock(MediaTime::from_millis(16));
+					engine.evaluate(Size::new(100, 100), &bumpalo::Bump::new());
+					let render = engine.render();
+					render
+						.elements()
+						.filter(|element| element.placement.size.x() == SHADE)
+						.map(|element| element.placement.opacity)
+						.fold(0.0, f32::max)
+				})
+				.collect()
+		};
+		let fades = |shades: &[f32]| shades.iter().any(|shade| (0.01..0.99).contains(shade));
+
+		assert_eq!(shades(&mut open(100.0)).last(), Some(&0.0), "Everything fits.");
+
+		let mut engine = open(300.0);
+		let arriving = shades(&mut engine);
+		assert!(fades(&arriving) && arriving.last() == Some(&1.0), "{arriving:?}");
+		engine.pointer_moved(UiPoint::new(0.0, 0.0));
+		engine.update_scroll_state(UiVector::new(0.0, -100.0));
+		assert_eq!(shades(&mut engine).last(), Some(&1.0), "There's still more.");
+		engine.update_scroll_state(UiVector::new(0.0, -100.0));
+		let leaving = shades(&mut engine);
+		assert!(fades(&leaving) && leaving.last() == Some(&0.0), "{leaving:?}");
+		engine.update_scroll_state(UiVector::new(0.0, 50.0));
+		assert_eq!(shades(&mut engine).last(), Some(&1.0), "It's away from the end again.");
 	}
 
 	#[test]

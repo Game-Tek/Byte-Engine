@@ -15,6 +15,7 @@ use super::resource_panels::{Drawer, Side, base};
 use super::{Shell, fits, open_room, typing};
 use crate::editor::kit::{self, theme::TextRole};
 use crate::editor::kit::theme::{FIELD_HEIGHT, MUTED, TEXT, VALUE_FONT, solid};
+use crate::editor::views::model::parse_coverage;
 use crate::ui::flow;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
@@ -225,17 +226,6 @@ fn semantic_name(semantic: Semantic) -> &'static str {
 	}
 }
 
-/// Reads a typed coverage as the sidecar holds it: `false` for `off` or `false`, or a cutoff from 0 to 1; `None` for
-/// anything else.
-pub(super) fn parse_coverage(typed: &str) -> Option<serde_json::Value> {
-	let typed = typed.trim();
-	if typed.eq_ignore_ascii_case("off") || typed.eq_ignore_ascii_case("false") {
-		return Some(false.into());
-	}
-	let cutoff: f64 = typed.parse().ok()?;
-	(0.0..=1.0).contains(&cutoff).then(|| cutoff.into())
-}
-
 /// The open texture's settings, if they could be read.
 async fn settings(ctx: &mut EvaluationContext<Shell>) -> Option<ResolvedImageSettings> {
 	ctx.with(|shell: &mut Shell| shell.layers.texture().and_then(|texture| texture.settings))
@@ -315,7 +305,7 @@ async fn switch(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationCont
 				ctx.with(move |shell: &mut Shell| {
 					let on = shell.layers.texture().and_then(|texture| texture.settings).and_then(|settings| property.switched(&settings));
 					if let (Some(on), Some(path)) = (on, property.path()) {
-						shell.queue(super::ShellAction::EditSetting(path, Some((!on).into())));
+						shell.queue(super::ShellAction::EditSetting((path, Some((!on).into()))));
 					}
 				})
 				.await;
@@ -343,7 +333,7 @@ async fn coverage_field(ctx: &mut EvaluationContext<Shell>, control: &mut Evalua
 			if let Some(value) = field.type_text(typing).await.as_deref().and_then(parse_coverage)
 				&& let Some(path) = Property::Coverage.path()
 			{
-				ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::EditSetting(path, Some(value)))).await;
+				ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::EditSetting((path, Some(value))))).await;
 			}
 		}
 		let current = current.latest().copied().flatten();
@@ -418,19 +408,5 @@ async fn footer(ctx: &mut EvaluationContext<Shell>, width: f32) {
 				.await;
 			text.update_text(|t| t.content(line.as_deref().unwrap_or(""))).await;
 		}
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::parse_coverage;
-
-	#[test]
-	fn a_typed_coverage_is_off_or_a_cutoff_from_zero_to_one() {
-		assert_eq!(parse_coverage(" off "), Some(false.into()));
-		assert_eq!(parse_coverage("false"), Some(false.into()));
-		assert_eq!(parse_coverage("0.5"), Some(0.5.into()));
-		assert_eq!(parse_coverage("1.5"), None);
-		assert_eq!(parse_coverage("half"), None);
 	}
 }

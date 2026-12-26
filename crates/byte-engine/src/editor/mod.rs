@@ -67,6 +67,9 @@ use crate::ui::{Key, RenderRevision, Size, UiPoint, UiVector};
 /// The size a resource window opens at, in points.
 const RESOURCE_WINDOW: [u32; 2] = [1100, 720];
 
+/// How much of the width between the drawers a preview's subject takes at most when its window opens.
+const PREVIEW_FILL: f32 = 0.9;
+
 /// Idle wakeup ceiling for the editor thread (events and inputs wake it immediately via [`EventSignal`]).
 const IDLE_POLL: Duration = Duration::from_millis(250);
 /// Active animation/flight/job cadence ceiling on the editor thread.
@@ -225,6 +228,8 @@ struct ResourcePreview {
 	detail_level: Option<u32>,
 	extent: [u32; 2],
 	dirty: bool,
+	/// Whether the camera already moved back until the subject fits between the drawers, which it does once.
+	fitted: bool,
 }
 
 /// Separate window for editing one resource (material graph, variant, mesh, or texture) beside the game.
@@ -697,6 +702,7 @@ impl EditorRuntime {
 									detail_level: None,
 									extent: RESOURCE_WINDOW,
 									dirty: true,
+									fitted: false,
 								});
 							}
 							Err(error) => log::warn!("The editor couldn't open preview for '{}'. {error}", resource.asset),
@@ -903,9 +909,7 @@ impl EditorRuntime {
 		let mut index = 0;
 		while index < self.resources.len() {
 			if !open || !self.resources[index].ui.engine.ctx().layers.open() {
-				let resource = self.resources.remove(index);
-				self.state.host.send(OverlayCommand::CloseWindow(resource.window));
-				self.release(&resource);
+				self.close_window(index);
 				continue;
 			}
 			let resource = &mut self.resources[index];
@@ -920,6 +924,12 @@ impl EditorRuntime {
 				let extent = viewport.map(|side| (side * shell.scale).round().max(1.0) as u32);
 				let center = (room[0] + room[1]) * 0.5;
 				let offset = center - viewport[0] * 0.5;
+				// The drawers record their widths once they're declared.
+				if !preview.fitted && shell.drawers != [0.0; 2] {
+					let between = viewport[0] - shell.drawers[0] - shell.drawers[1];
+					preview.framing.fit(between * PREVIEW_FILL, viewport[1]);
+					(preview.fitted, preview.dirty) = (true, true);
+				}
 				let level_changed = preview.detail_level != shell.detail_level;
 				let extent_changed = preview.extent != extent;
 				let old_cam = preview.framing.camera_transform();
@@ -957,6 +967,20 @@ impl EditorRuntime {
 		self.open_pending_resources();
 	}
 
+	/// Closes the window that shows `asset`, if there's one.
+	fn close_resource(&mut self, asset: &str) {
+		if let Some(index) = self.resources.iter().position(|resource| resource.asset == asset) {
+			self.close_window(index);
+		}
+	}
+
+	/// Closes the resource window at `index`.
+	fn close_window(&mut self, index: usize) {
+		let resource = self.resources.remove(index);
+		self.state.host.send(OverlayCommand::CloseWindow(resource.window));
+		self.release(&resource);
+	}
+
 	/// Frees the stage slot a closed resource window previewed in.
 	fn release(&mut self, resource: &ResourceWindow) {
 		if let Some(preview) = &resource.preview {
@@ -967,6 +991,9 @@ impl EditorRuntime {
 	/// Opens any resource windows queued during action handling, deduplicating already-open assets.
 	fn open_pending_resources(&mut self) {
 		let pending = std::mem::take(&mut self.state.pending_resources);
+		// The window opens on the main window's display, and is sized in pixels.
+		let scale = self.ui.engine.ctx().scale;
+		let extent = RESOURCE_WINDOW.map(|side| (side as f32 * scale).round() as u32);
 		for PendingResource { id, layer, preview } in pending {
 			if self.resources.iter().any(|resource| resource.asset == id) {
 				continue;
@@ -975,7 +1002,7 @@ impl EditorRuntime {
 			self.state.host.send(OverlayCommand::OpenWindow {
 				window,
 				title: id.clone(),
-				extent: RESOURCE_WINDOW,
+				extent,
 			});
 			let mut shell = Shell::new(Size::new(RESOURCE_WINDOW[0], RESOURCE_WINDOW[1]), self.state.icons.clone());
 			shell.layers.push(layer);
@@ -994,7 +1021,7 @@ impl EditorRuntime {
 				self.state.host.send(OverlayCommand::OpenPreview {
 					token,
 					subject,
-					extent: RESOURCE_WINDOW,
+					extent,
 				});
 				token
 			});
@@ -2085,10 +2112,39 @@ impl EditorState {
 				shell::ShellAction::EditEntity(handle, change) => self.apply_entity_edit(engine, handle, change),
 				shell::ShellAction::PlaceGym => self.place_from_gym(engine),
 				shell::ShellAction::SaveGraph => self.save_graph(engine, window),
-				shell::ShellAction::EditSetting(path, value) => {
+				shell::ShellAction::EditSetting(edit) => {
 					if let Some(texture) = engine.ctx().layers.texture() {
+						let (path, value) = edit;
 						self.preparing
 							.edit_texture_setting(&self.inspector, window, &texture.id, path, value);
+					} else if let Some(mesh) = engine.ctx_mut().layers.mesh_mut()
+						&& let Some(model) = &mut mesh.model
+					{
+						model.edit(&mesh.id, &edit);
+						model.baking = true;
+						self.preparing.edit_model(&self.inspector, window, &mesh.id, edit);
+					}
+				}
+				shell::ShellAction::CreateParts => {
+					if let Some(mesh) = engine.ctx_mut().layers.mesh_mut()
+						&& let Some(model) = &mut mesh.model
+						&& !model.picked.is_empty()
+						&& !model.creating
+					{
+						model.creating = true;
+						self.preparing
+							.create_parts(&self.inspector, window, &mesh.id, model.picked.clone());
+					}
+				}
+				shell::ShellAction::RemoveImport => {
+					// What's still being made isn't among the files to delete yet.
+					if let Some(mesh) = engine.ctx().layers.mesh()
+						&& let Some(model) = &mesh.model
+						&& !model.created.is_empty()
+						&& !model.creating
+					{
+						self.preparing
+							.remove_import(&self.inspector, window, &mesh.id, &model.created);
 					}
 				}
 				shell::ShellAction::EditVariant(name, value) => {
@@ -2702,6 +2758,10 @@ fn start_palette_load(
 		Scope::Textures(_) => {
 			load.assets = Some(inspector.assets_async(&["Image", "Flipbook"]));
 		}
+		Scope::Variants(_) => {
+			load.assets = Some(inspector.assets_async(&["Variant"]));
+			load.headers = Some(inspector.material_headers_async());
+		}
 		Scope::Gyms => {
 			load.levels = Some(inspector.source_assets_async("level"));
 		}
@@ -2779,6 +2839,11 @@ fn build_loaded_palette(
 				.collect();
 		}
 		Scope::Textures(_) => return textures(assets).collect(),
+		Scope::Variants(_) => {
+			entries.push(Entry::new("Generated from the model", Kind::Generated));
+			entries.extend(create::variants(assets, headers).map(|asset| Entry::asset(asset, Kind::Variant)));
+			return entries;
+		}
 		Scope::Gyms => {
 			if let Some(result) = &load.levels_done {
 				match result {

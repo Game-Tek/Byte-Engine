@@ -123,7 +123,10 @@ pub(crate) async fn describe_gltf(
 			"'{source}' can't be described. The most likely cause is a model in another format. Pass the ID of a `.gltf` or `.glb` file, or of a mesh part."
 		));
 	}
-	let settings_in_effect = merge_bead(default_settings(settings.get("impostor").is_some()), settings.clone());
+	let settings_in_effect = merge_bead(
+		default_settings(settings.get("impostor").is_some_and(|impostor| !impostor.is_null())),
+		settings.clone(),
+	);
 	if let Some(part) = part {
 		return Ok(ModelSource {
 			part: Some(part.node),

@@ -40,7 +40,8 @@ pub(crate) enum GeneratedHull {
 	Convex,
 }
 
-/// Reads the sets a model's `hulls` sidecar object asks the bake to generate, in the object's order.
+/// Reads the sets a model's `hulls` sidecar object asks the bake to generate, in the object's order. A `null` one is left
+/// out, which drops an inherited set.
 pub(crate) fn generated_hulls(spec: Option<&BEADType>) -> Result<Vec<(&str, GeneratedHull)>, String> {
 	let Some(hulls) = spec.and_then(|spec| spec.get("hulls")) else {
 		return Ok(Vec::new());
@@ -50,6 +51,7 @@ pub(crate) fn generated_hulls(spec: Option<&BEADType>) -> Result<Vec<(&str, Gene
 	};
 	hulls
 		.iter()
+		.filter(|(_, method)| !method.is_null())
 		.map(|(set, method)| {
 			if !is_hull_set_name(set) {
 				return Err(format!(
@@ -257,6 +259,7 @@ mod tests {
 
 		assert_eq!(generated_hulls(Some(&spec)), Ok(vec![("cover", GeneratedHull::Convex)]));
 		assert_eq!(generated_hulls(None), Ok(Vec::new()));
+		assert_eq!(generated_hulls(Some(&json!({ "hulls": { "cover": null } }))), Ok(Vec::new()));
 		assert!(generated_hulls(Some(&json!({ "hulls": { "cover": "concave" } }))).is_err());
 		assert!(generated_hulls(Some(&json!({ "hulls": { "a b": "convex" } }))).is_err());
 		assert!(generated_hulls(Some(&json!({ "hulls": "convex" }))).is_err());

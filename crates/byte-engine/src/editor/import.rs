@@ -296,13 +296,35 @@ pub(super) mod tests {
 			self.settle();
 		}
 
-		/// What the toasts say, oldest first.
+		/// What the main window's toasts say, oldest first.
 		pub(in crate::editor) fn toasts(&self) -> Vec<String> {
-			let toasts = self.runtime.ui.engine.ctx().toasts.list();
-			toasts
-				.iter()
-				.map(|toast| format!("{} {}", toast.title, toast.detail))
-				.collect()
+			toasts(self.runtime.ui.engine.ctx())
+		}
+
+		/// The shell of the only open resource window.
+		fn window(&mut self) -> &mut Shell {
+			let [resource] = &mut self.runtime.resources[..] else {
+				panic!("one window should be open, but these are: {:?}", self.windows());
+			};
+			resource.ui.engine.ctx_mut()
+		}
+
+		/// The model the only open resource window shows.
+		fn model(&mut self) -> &mut views::model::Model {
+			let mesh = self.window().layers.mesh_mut().expect("the window shows a mesh");
+			mesh.model.as_mut().expect("the mesh is a model's")
+		}
+
+		/// Asks for `action` in the only open resource window, as one of its controls does.
+		fn act(&mut self, action: shell::ShellAction) {
+			self.window().queue(action);
+			self.settle();
+		}
+
+		/// Sets the key at `path` of the open model's settings, or removes it for `None`.
+		fn set(&mut self, path: &[&str], value: Option<serde_json::Value>) {
+			let path = path.iter().map(|key| (*key).to_owned()).collect();
+			self.act(shell::ShellAction::EditSetting((path, value)));
 		}
 
 		/// The assets whose windows are open.
@@ -319,6 +341,11 @@ pub(super) mod tests {
 		fn drop(&mut self) {
 			let _ = std::fs::remove_dir_all(&self.directory);
 		}
+	}
+
+	fn toasts(shell: &Shell) -> Vec<String> {
+		let toasts = shell.toasts.list().iter();
+		toasts.map(|toast| format!("{} {}", toast.title, toast.detail)).collect()
 	}
 
 	/// The `EmptyShader` struct bakes every material of a model with the same empty shader.
@@ -436,6 +463,115 @@ pub(super) mod tests {
 		assert!(project.asset("a.gltf").is_some() && project.asset("b.gltf").is_some());
 		assert!(project.windows().is_empty());
 		assert_eq!(project.toasts(), ["Added 2 models to the asset folder: a.gltf, b.gltf. "]);
+	}
+
+	#[test]
+	fn ticked_nodes_become_assets_of_their_own() {
+		let mut project = Project::new("parts");
+		let file = project.export("kit.gltf", &model(&["Chair", "Table", "Lamp"]));
+		project.drop_into(&file, "props/");
+
+		for node in ["Chair", "Table", "Lamp", "Lamp"] {
+			project.model().pick(node);
+		}
+		project.act(shell::ShellAction::CreateParts);
+		let chair = project.asset("props/Chair.mesh.bead").expect("the chair is an asset");
+		let chair: serde_json::Value = serde_json::from_str(&chair).unwrap();
+		assert_eq!(chair, serde_json::json!({ "source": "kit.gltf", "node": "Chair" }));
+		assert!(project.asset("props/Table.mesh.bead").is_some());
+		assert_eq!(project.asset("props/Lamp.mesh.bead"), None, "ticking twice clears the tick");
+		let model = project.model();
+		assert!(model.picked.is_empty() && model.part("Chair").is_some());
+		let nodes = model.source.nodes.clone();
+		assert_eq!(nodes.iter().map(|node| model.can_pick(node)).collect::<Vec<_>>(), [false, false, true]);
+
+		// A part opens in a window of its own, with the settings a part has.
+		project.runtime.close_resource("props/kit.gltf");
+		project.runtime.state.open_mesh("props/Chair.mesh.bead");
+		project.settle();
+		assert_eq!(project.windows(), ["props/Chair.mesh.bead"]);
+		assert!(project.model().groups.iter().all(|group| group.title != "Images"));
+	}
+
+	#[test]
+	fn a_setting_is_saved_beside_the_model_and_the_window_follows() {
+		let mut project = Project::new("settings");
+		let file = project.export("kit.gltf", &model(&["Chair"]));
+		project.drop_into(&file, "props/");
+		assert_eq!(project.asset("props/kit.gltf.bead"), None);
+
+		project.set(&["lods", "max_levels"], Some(3.into()));
+		let saved = |project: &Project| -> serde_json::Value {
+			serde_json::from_str(&project.asset("props/kit.gltf.bead").expect("the settings are saved")).unwrap()
+		};
+		assert_eq!(saved(&project), serde_json::json!({ "lods": { "max_levels": 3 } }));
+		let max_levels = |project: &mut Project| project.model().source.settings["lods"]["max_levels"].clone();
+		assert_eq!(max_levels(&mut project), 3);
+		assert!(!project.model().baking);
+
+		// A value the bake would refuse isn't saved, and the window says why.
+		project.set(&["lods", "max_levels"], Some(99.into()));
+		assert_eq!(saved(&project), serde_json::json!({ "lods": { "max_levels": 3 } }));
+		assert_eq!(max_levels(&mut project), 3);
+		let toasts = toasts(project.window());
+		assert!(toasts[0].contains("`lods.max_levels`"), "{toasts:?}");
+
+		project.set(&["lods", "max_levels"], None);
+		assert_eq!(saved(&project), serde_json::json!({}));
+		assert_eq!(max_levels(&mut project), 8, "the default is back");
+	}
+
+	#[test]
+	fn changes_made_at_once_are_all_saved() {
+		let mut project = Project::new("at-once");
+		let file = project.export("kit.gltf", &model(&["Chair"]));
+		project.drop_into(&file, "/");
+		let edits = [("max_levels", 2.into()), ("lock_borders", true.into()), ("max_levels", 4.into())];
+		for (key, value) in edits {
+			let path = vec!["lods".to_owned(), key.to_owned()];
+			project
+				.window()
+				.queue(shell::ShellAction::EditSetting((path, Some(value))));
+			project.runtime.step();
+		}
+		project.settle();
+		let saved: serde_json::Value = serde_json::from_str(&project.asset("kit.gltf.bead").unwrap()).unwrap();
+		assert_eq!(saved, serde_json::json!({ "lods": { "max_levels": 4, "lock_borders": true } }));
+	}
+
+	#[test]
+	fn removing_an_import_deletes_only_what_it_created() {
+		let mut project = Project::new("remove");
+		let file = project.export("kit.gltf", &model(&["Chair"]));
+		project.drop_into(&file, "props/");
+		project.set(&["lods", "enabled"], Some(false.into()));
+		project.model().pick("Chair");
+		project.act(shell::ShellAction::CreateParts);
+		assert!(project.asset("props/Chair.mesh.bead").is_some());
+
+		project.act(shell::ShellAction::RemoveImport);
+		for id in ["props/kit.gltf", "props/kit.gltf.bead", "props/Chair.mesh.bead"] {
+			assert_eq!(project.asset(id), None, "{id} is gone");
+		}
+		assert!(project.asset("props/notes.txt").is_some());
+		assert!(project.windows().is_empty(), "the window closes with its model");
+	}
+
+	#[test]
+	fn a_replaced_model_shows_again_and_cannot_be_removed() {
+		let mut project = Project::new("replaced");
+		let file = project.export("kit.gltf", &model(&["Chair"]));
+		project.drop_into(&file, "props/");
+		project.export("kit.gltf", &model(&["Chair", "Table"]));
+		project.drop_into(&file, "props/");
+		project.pick("Replace");
+
+		assert_eq!(project.model().source.nodes.len(), 2, "the window shows the new model");
+		project.model().pick("Table");
+		project.act(shell::ShellAction::CreateParts);
+		project.act(shell::ShellAction::RemoveImport);
+		assert!(project.asset("props/kit.gltf").is_some());
+		assert!(project.asset("props/Table.mesh.bead").is_some());
 	}
 
 	#[test]

@@ -2,6 +2,7 @@
 //! textures they name — all driven non-blockingly through [`DefaultInspector`].
 
 use resource_management::asset::ModelSource;
+use resource_management::asset::import::ModelPart;
 use resource_management::resources::geometry::mesh::Mesh;
 
 use super::*;
@@ -11,7 +12,10 @@ impl EditorState {
 	/// or closes the palette and [`Self::choose`]s the entry.
 	pub(super) fn pick_entry(&mut self, engine: &mut Engine<Shell>, entry: &views::palette::Entry) {
 		// What an import asks is about its own files, so the answer is no guide to the next one.
-		if !matches!(entry.kind, views::palette::Kind::Replace | views::palette::Kind::OtherFolder) {
+		if !matches!(
+			entry.kind,
+			views::palette::Kind::Replace | views::palette::Kind::OtherFolder | views::palette::Kind::Generated
+		) {
 			self.remember(entry);
 		}
 		let layers = &mut engine.ctx_mut().layers;
@@ -30,6 +34,20 @@ impl EditorState {
 				parameter,
 				serde_json::Value::String(entry.label.clone()),
 			));
+			return;
+		}
+		// The variants palette answers the material that opened it.
+		if let Some(views::palette::Scope::Variants(material)) = palette {
+			let shell = engine.ctx_mut();
+			if let Some(model) = shell.layers.mesh().and_then(|mesh| mesh.model.as_ref()) {
+				let path = vec!["asset".to_owned(), material];
+				let edit = if entry.kind == views::palette::Kind::Generated {
+					model.drop_setting(&path)
+				} else {
+					(path, Some(serde_json::json!({ "asset": entry.label })))
+				};
+				shell.queue(shell::ShellAction::EditSetting(edit));
+			}
 			return;
 		}
 		if let Some(views::palette::Scope::Folders(what)) = &palette {
@@ -210,7 +228,10 @@ impl EditorState {
 			views::palette::Kind::ToggleSnapGrid => {
 				engine.ctx_mut().snap.grid = engine.ctx().snap.grid.toggled();
 			}
-			views::palette::Kind::Folder | views::palette::Kind::Replace | views::palette::Kind::OtherFolder => {}
+			views::palette::Kind::Folder
+			| views::palette::Kind::Replace
+			| views::palette::Kind::OtherFolder
+			| views::palette::Kind::Generated => {}
 			_ => self.spawn_carry(engine, entry, held),
 		}
 	}
@@ -221,17 +242,18 @@ impl EditorState {
 	}
 
 	/// Shows the read mesh `id` in a window of its own, on the stage, framed by the box that holds it.
-	/// `model` describes what it's made of, for a glTF or a part of one, and `imported` lists the files a drop created for it.
+	/// `model` describes what it's made of, for a glTF or a part of one, with the assets already made of its nodes, and
+	/// `imported` lists the files a drop created for it.
 	pub(super) fn show_mesh(
 		&mut self,
 		engine: &mut Engine<Shell>,
 		id: &str,
 		imported: Option<Vec<String>>,
-		model: Option<ModelSource>,
+		model: Option<(ModelSource, Vec<ModelPart>)>,
 		read: Result<Mesh, String>,
 	) {
 		if imported.is_some()
-			&& let Some(model) = &model
+			&& let Some((model, _)) = &model
 			&& model.nodes.iter().all(|node| node.triangles == 0)
 		{
 			let clips = model.clips.len();
@@ -247,7 +269,14 @@ impl EditorState {
 			let bounds = resource.bounding_box().ok_or_else(|| {
 				"It has no primitives. The most likely cause is a model without geometry. Bake it again from a model that has some.".to_owned()
 			})?;
-			Ok(views::layers::Mesh { id: id.to_owned(), bounds, resource })
+			let created = imported.clone().unwrap_or_default();
+			Ok(views::layers::Mesh {
+				id: id.to_owned(),
+				bounds,
+				resource,
+				model: model.map(|(source, parts)| views::model::Model::new(source, parts, created)),
+				revision: 0,
+			})
 		});
 		match mesh {
 			Ok(mesh) => {

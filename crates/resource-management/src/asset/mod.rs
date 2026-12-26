@@ -25,7 +25,7 @@ pub mod manager;
 pub mod post_process;
 pub mod proxy;
 pub mod provenance;
-mod settings;
+pub mod settings;
 pub mod validation;
 pub mod workers;
 
@@ -182,9 +182,10 @@ pub(crate) fn mesh_precision(spec: Option<&BEADType>) -> Result<MeshPrecision, S
 	Ok(precision)
 }
 
-/// Reads the impostor an FBX or glTF BEAD manifest asks for, or `None` when it has no `impostor` object.
+/// Reads the impostor an FBX or glTF BEAD manifest asks for, or `None` when it has no `impostor` object, or a `null` one,
+/// which drops an inherited one.
 pub(crate) fn impostor_settings(spec: Option<&BEADType>) -> Result<Option<ImpostorSettings>, String> {
-	let Some(value) = spec.and_then(|spec| spec.get("impostor")) else {
+	let Some(value) = spec.and_then(|spec| spec.get("impostor")).filter(|value| !value.is_null()) else {
 		return Ok(None);
 	};
 	let settings = <ImpostorSettings as serde::Deserialize>::deserialize(value)

@@ -71,6 +71,8 @@ pub(crate) enum Scope {
 	},
 	/// The textures the open variant's `Texture2D` parameter this names can show, opened by clicking its value.
 	Textures(String),
+	/// The variants the open model's material this names can draw with, opened by clicking its value.
+	Variants(String),
 	/// The levels to browse as a gym, opened by the Browse gym command.
 	Gyms,
 	/// The waypoints of the scene, or of the gym being browsed, to go to, opened with Cmd+G.
@@ -106,6 +108,7 @@ impl Scope {
 			Self::Folders(Create::Material) => "Find the folder the new material goes in, or type a new one",
 			Self::Folders(Create::Variant(_)) => "Find the folder the new variant goes in, or type a new one",
 			Self::Textures(_) => "Find the texture the parameter shows",
+			Self::Variants(_) => "Find the variant the material draws with",
 			Self::Gyms => "Find the level to pick an asset from",
 			Self::Waypoints => "Find the waypoint to go to",
 			Self::Entities => "Find an entity to look at",
@@ -221,6 +224,8 @@ pub(crate) enum Kind {
 	Folder,
 	/// Replaces the files that are taken with those of the dropped models.
 	Replace,
+	/// Draws a model's material as the model's file describes it.
+	Generated,
 	/// Lists the folders again for dropped models whose files are taken in the one picked.
 	OtherFolder,
 	/// Lists the levels to browse as a gym.
@@ -265,7 +270,7 @@ impl Kind {
 			Self::NewLevel => NEW_LEVEL,
 			Self::NewMaterial => NEW_MATERIAL,
 			Self::NewVariant => NEW_VARIANT,
-			Self::Material => PICK_ROOT_MATERIAL,
+			Self::Material | Self::Generated => PICK_ROOT_MATERIAL,
 			Self::Folder | Self::OtherFolder => PICK_FOLDER,
 			Self::Replace => REPLACE_MODEL,
 			Self::BrowseGym => BROWSE_GYMS,
@@ -410,6 +415,7 @@ impl Entry {
 			| Kind::Folder
 			| Kind::OtherFolder
 			| Kind::Replace
+			| Kind::Generated
 			| Kind::BrowseGym
 			| Kind::Waypoint(_)
 			| Kind::SaveWaypoint

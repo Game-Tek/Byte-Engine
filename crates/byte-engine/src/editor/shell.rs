@@ -12,6 +12,8 @@ mod hint_bar;
 pub(crate) mod home;
 mod level_slider;
 mod mesh_view;
+mod model_parts;
+mod model_settings;
 mod panels;
 mod preview_view;
 mod resource_panels;
@@ -57,8 +59,12 @@ pub(crate) enum ShellAction {
 	PostMessage(Handle, &'static str, String),
 	PlaceGym,
 	SaveGraph,
-	/// Sets the key at the path in the settings of the window's texture or mesh, or removes it for `None`.
-	EditSetting(Vec<String>, Option<serde_json::Value>),
+	/// Changes the settings of the window's texture or mesh.
+	EditSetting(crate::editor::views::model::Edit),
+	/// Makes an asset of each node ticked in the window's model.
+	CreateParts,
+	/// Deletes the files the drop that opened the window created, and those the window created since.
+	RemoveImport,
 	EditVariant(String, serde_json::Value),
 	OpenPalette(crate::editor::views::palette::Scope),
 	CopyText(String),
@@ -433,6 +439,10 @@ pub(crate) async fn window(root: &mut EvaluationContext<Shell>) {
 		.component(async |ctx| mesh_view::mesh_view(ctx).await)
 		.await;
 	root.element("palette").component(async |ctx| palette_view(ctx).await).await;
+	// What the window's own changes run into is said here, not behind it.
+	root.element("toasts")
+		.component(async |ctx| toasts::toasts(ctx).await)
+		.await;
 	// The views run on their own; the root only keeps them mounted.
 	std::future::pending::<()>().await;
 }
@@ -952,6 +962,7 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		palette::Kind::Graph
 		| palette::Kind::Variant
 		| palette::Kind::Material
+		| palette::Kind::Generated
 		| palette::Kind::NewMaterial
 		| palette::Kind::NewVariant => [hex(0xF29BD4, 1.0), hex(0xD9539F, 1.0)],
 		palette::Kind::Texture => [hex(0x8CC4FF, 1.0), hex(0x3D8BE0, 1.0)],

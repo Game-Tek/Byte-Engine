@@ -197,6 +197,15 @@ impl Framing {
 		self.distance = (self.distance * ZOOM_STEP.powf(steps)).clamp(nearest, farthest);
 	}
 
+	/// Moves the camera back until the subject shows at most `width` pixels wide in a picture `height` pixels high, as far
+	/// as a zoom goes, so a wide subject starts out between the drawers.
+	pub(crate) fn fit(&mut self, width: f32, height: f32) {
+		let farthest = ZOOM_RANGE[1] * self.radius;
+		while self.width(height) > width && self.distance < farthest {
+			self.distance = (self.distance * 1.02).min(farthest);
+		}
+	}
+
 	/// Where the camera stands, looking along its heading past the target, moved sideways by the shift.
 	pub(crate) fn camera_transform(&self) -> Transform {
 		let view: UnitVector = heading(VIEW[0], VIEW[1]);
@@ -497,6 +506,22 @@ mod tests {
 		);
 		let view = direction_from_orientation(transform.get_orientation()).into_vector();
 		assert!((view - toward.normalized().unwrap().into_vector()).length() < 1e-4);
+	}
+
+	#[test]
+	fn a_wide_subject_starts_out_as_narrow_as_asked() {
+		let framed = |half_width: f32| {
+			let half_extents = Vector::new(half_width, 0.5, half_width);
+			Framing::new(Point::new(0.0, 0.0, 0.0), Vector::new(0.0, 0.0, 0.0), half_extents.length(), half_extents)
+		};
+		let mut wide = framed(2.0);
+		assert!(wide.width(720.0) > 450.0);
+		wide.fit(450.0, 720.0);
+		assert!((430.0..=450.0).contains(&wide.width(720.0)), "{}", wide.width(720.0));
+
+		let mut narrow = framed(2.0);
+		narrow.fit(5000.0, 720.0);
+		assert_eq!(narrow, framed(2.0), "one that fits keeps its distance");
 	}
 
 	#[test]

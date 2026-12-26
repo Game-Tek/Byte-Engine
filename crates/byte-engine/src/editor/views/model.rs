@@ -1,0 +1,517 @@
+//! What a model's window shows beside its picture: the settings a glTF, or a part of one, bakes with, as rows to change,
+//! and the nodes to make parts of.
+//!
+//! A change shows at once and is written behind it. Once it's written, the editor reads the model again, which settles
+//! what the rows say; see [`Model::describe`].
+
+use resource_management::asset::import::ModelPart;
+use resource_management::asset::settings::with_setting;
+use resource_management::asset::{ModelMaterialBinding, ModelNode, ModelSource};
+use serde_json::Value;
+
+use super::palette::entity_name;
+
+/// The `Control` enum is how a setting's row changes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Control {
+	/// On or off.
+	Switch,
+	/// On, off, or left to the bake, which this says how it decides. A click steps through them.
+	Decided(&'static str),
+	/// One of these, or, for a setting without a default, left out, which the first says. A click steps through them.
+	Choice(Option<&'static str>, &'static [&'static str]),
+	Number,
+	Text,
+	/// A cutoff from 0 to 1, or `off`.
+	Coverage,
+	/// An object that's there, with settings of its own, or not, such as an impostor.
+	Block,
+	/// A hull set the bake generates, which its switch drops.
+	Hull,
+	/// The name of a hull set to generate.
+	NewHull,
+	/// The variant the material this row names draws with, which the palette picks.
+	Material,
+	/// Something the model's file says, which the row only shows.
+	Fixed(&'static str),
+}
+
+/// The `Row` struct is one line of a model's settings.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Row {
+	pub(crate) label: String,
+	/// Where the settings hold it.
+	pub(crate) path: Vec<String>,
+	pub(crate) control: Control,
+}
+
+/// The `Group` struct is a titled block of a model's settings.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Group {
+	pub(crate) title: &'static str,
+	/// The key a reset removes, which brings back all the group's defaults; `None` for a group that holds more than
+	/// settings with defaults.
+	pub(crate) reset: Option<&'static str>,
+	pub(crate) rows: Vec<Row>,
+}
+
+/// A change to one key of a model's own settings: its path, and its value, or `None` to remove it.
+pub(crate) type Edit = (Vec<String>, Option<Value>);
+
+const LODS: &[(&str, &str, Control)] = &[
+	("enabled", "Enabled", Control::Switch),
+	("max_levels", "Most levels", Control::Number),
+	("max_error", "Largest error", Control::Number),
+	("lock_borders", "Lock borders", Control::Switch),
+	("preserve_area", "Keep area", Control::Decided("per material")),
+];
+const PRECISION: &[(&str, &str, Control)] = &[
+	("position_step", "Position step (m)", Control::Number),
+	("normals", "Normals", Control::Choice(None, &["octahedral", "full"])),
+];
+const LIGHTMAP_UVS: &[(&str, &str, Control)] = &[
+	("enabled", "Enabled", Control::Switch),
+	("source", "Source", Control::Choice(None, &["generated", "texture"])),
+	("resolution", "Resolution", Control::Number),
+];
+const IMAGES: &[(&str, &str, Control)] = &[
+	("mips", "Mips", Control::Decided("per image")),
+	("compression", "Compression", Control::Decided("per image")),
+	("coverage", "Coverage", Control::Coverage),
+	("cpu_readable", "CPU readable", Control::Decided("per image")),
+];
+const IMPOSTOR: &[(&str, &str, Control)] = &[
+	(
+		"projection",
+		"Projection",
+		Control::Choice(None, &["hemi_octahedral", "octahedral"]),
+	),
+	("frames", "Frames", Control::Number),
+	("resolution", "Resolution", Control::Number),
+	("alpha_cutoff", "Alpha cutoff", Control::Number),
+	("switch_size", "Switch size", Control::Number),
+	("material", "Material", Control::Text),
+];
+
+/// The rows of the settings `key` holds.
+fn rows(key: &str, settings: &[(&str, &str, Control)]) -> Vec<Row> {
+	let row = |&(name, label, control): &(&str, &str, Control)| Row {
+		label: label.to_owned(),
+		path: vec![key.to_owned(), name.to_owned()],
+		control,
+	};
+	settings.iter().map(row).collect()
+}
+
+/// The settings of `source`, in the order its window lists them. A part leaves out what's its model's.
+fn groups(source: &ModelSource) -> Vec<Group> {
+	let group = |title, key, settings| Group {
+		title,
+		reset: Some(key),
+		rows: rows(key, settings),
+	};
+	let mut groups = vec![
+		group("Detail levels", "lods", LODS),
+		group("Precision", "precision", PRECISION),
+		group("Lightmap UVs", "lightmap_uvs", LIGHTMAP_UVS),
+	];
+	let whole = source.part.is_none();
+	if whole {
+		groups.push(group("Images", "images", IMAGES));
+	}
+
+	let mut impostor = vec![Row {
+		label: "Enabled".to_owned(),
+		path: vec!["impostor".to_owned()],
+		control: Control::Block,
+	}];
+	if !source.settings["impostor"].is_null() {
+		impostor.extend(rows("impostor", IMPOSTOR));
+	}
+	groups.push(Group {
+		title: "Impostor",
+		reset: None,
+		rows: impostor,
+	});
+
+	let hull = |set: &str, control| Row {
+		label: set.to_owned(),
+		path: vec!["hulls".to_owned(), set.to_owned()],
+		control,
+	};
+	let generated = source.settings["hulls"].as_object().into_iter().flatten();
+	let mut hulls: Vec<_> = source
+		.hulls
+		.iter()
+		.map(|set| hull(set, Control::Fixed("In the file")))
+		.collect();
+	hulls.extend(
+		generated
+			.filter(|(_, how)| !how.is_null())
+			.map(|(set, _)| hull(set, Control::Hull)),
+	);
+	hulls.push(Row {
+		label: "New hull set".to_owned(),
+		path: vec!["hulls".to_owned()],
+		control: Control::NewHull,
+	});
+	groups.push(Group {
+		title: "Hulls",
+		reset: None,
+		rows: hulls,
+	});
+
+	if !source.materials.is_empty() {
+		let material = |material: &resource_management::asset::ModelMaterial| {
+			let name = material.name.as_deref();
+			Row {
+				label: name.unwrap_or("Unnamed").to_owned(),
+				path: vec!["asset".to_owned(), name.unwrap_or_default().to_owned()],
+				// A variant written out in the settings holds more than a row can show, and picking another would lose it.
+				control: match (name, &material.binding) {
+					(_, ModelMaterialBinding::Inline) => Control::Fixed("Written in the file"),
+					(None, _) => Control::Fixed("Generated"),
+					(Some(_), _) => Control::Material,
+				},
+			}
+		};
+		// The settings know a material by its name, so those that share one, or have none, share a row.
+		let mut rows: Vec<Row> = Vec::with_capacity(source.materials.len());
+		for row in source.materials.iter().map(material) {
+			if !rows.iter().any(|listed| listed.path == row.path) {
+				rows.push(row);
+			}
+		}
+		groups.push(Group {
+			title: "Materials",
+			reset: None,
+			rows,
+		});
+	}
+	if source.skeletal {
+		let row = |key: &str, label: &str, control| Row {
+			label: label.to_owned(),
+			path: vec![key.to_owned()],
+			control,
+		};
+		groups.push(Group {
+			title: "Skeleton",
+			reset: None,
+			rows: vec![
+				row(
+					"default_resource",
+					"Bakes as",
+					Control::Choice(Some("automatic"), &["mesh", "animation"]),
+				),
+				row("root_bone", "Root bone", Control::Text),
+			],
+		});
+	}
+	groups
+}
+
+/// The value at `path` in `settings`, or `null` when there's none.
+fn at<'a>(settings: &'a Value, path: &[String]) -> &'a Value {
+	path.iter().fold(settings, |value, key| &value[key.as_str()])
+}
+
+/// The `Model` struct is a glTF, or a part of one, as its window shows it, with what the user picked there.
+pub(crate) struct Model {
+	pub(crate) source: ModelSource,
+	/// The rows of [`Self::source`]'s settings.
+	pub(crate) groups: Vec<Group>,
+	/// The assets already made of its nodes.
+	pub(crate) parts: Vec<ModelPart>,
+	/// The names of the nodes ticked to make parts of.
+	pub(crate) picked: Vec<String>,
+	/// The files the drop that opened the window created, and those the window created since, oldest first. Empty when
+	/// removing them wouldn't bring back what was there before.
+	pub(crate) created: Vec<String>,
+	/// Whether a change is baking.
+	pub(crate) baking: bool,
+	/// Whether parts are being made.
+	pub(crate) creating: bool,
+}
+
+impl Model {
+	pub(crate) fn new(source: ModelSource, parts: Vec<ModelPart>, created: Vec<String>) -> Self {
+		Self {
+			groups: groups(&source),
+			source,
+			parts,
+			picked: Vec::new(),
+			created,
+			baking: false,
+			creating: false,
+		}
+	}
+
+	/// Shows the model as it was read again.
+	pub(crate) fn describe(&mut self, source: ModelSource) {
+		self.groups = groups(&source);
+		self.source = source;
+	}
+
+	/// Shows a change to the settings of the model `id` before it's written. A removed key keeps its value until the
+	/// model is read again, which finds the default.
+	pub(crate) fn edit(&mut self, id: &str, (path, value): &Edit) {
+		// The first change of a model without settings of its own creates its sidecar.
+		if self.source.own.is_none() && !self.created.is_empty() {
+			self.created.push(format!("{id}.bead"));
+		}
+		let keys: Vec<_> = path.iter().map(String::as_str).collect();
+		// A file that can't take the change fails the write too, which says why.
+		if let Ok(own) = with_setting(self.source.own.clone(), &keys, value.clone()) {
+			self.source.own = Some(own);
+		}
+		if value.is_some()
+			&& let Ok(settings) = with_setting(Some(self.source.settings.clone()), &keys, value.clone())
+		{
+			self.source.settings = settings;
+		}
+		if let ([group, name], Some(binding)) = (&path[..], value)
+			&& group == "asset"
+			&& let Some(material) = (self.source.materials.iter_mut()).find(|material| material.name.as_ref() == Some(name))
+			&& let Some(variant) = binding["asset"].as_str()
+		{
+			material.binding = ModelMaterialBinding::Variant(variant.to_owned());
+		}
+		self.groups = groups(&self.source);
+	}
+
+	/// Whether the model's own settings hold the key at `path`, rather than a default or an inherited value.
+	pub(crate) fn owns(&self, path: &[String]) -> bool {
+		self.source.own.as_ref().is_some_and(|own| {
+			let parent = path.split_last().map(|(key, parent)| (at(own, parent), key));
+			parent.is_some_and(|(parent, key)| parent.get(key.as_str()).is_some())
+		})
+	}
+
+	/// Whether `row`'s switch is on, or `None` for a row without one.
+	pub(crate) fn switched(&self, row: &Row) -> Option<bool> {
+		let value = at(&self.source.settings, &row.path);
+		match row.control {
+			Control::Switch => Some(value.as_bool().unwrap_or(false)),
+			Control::Block | Control::Hull => Some(!value.is_null()),
+			_ => None,
+		}
+	}
+
+	/// What `row` says its setting is; empty for a switch, which shows it.
+	pub(crate) fn text(&self, row: &Row) -> String {
+		let value = at(&self.source.settings, &row.path);
+		let plain = |value: &Value| match value {
+			Value::Null => "–".to_owned(),
+			Value::String(text) => text.clone(),
+			value => value.to_string(),
+		};
+		match row.control {
+			Control::Switch | Control::Block | Control::Hull => String::new(),
+			Control::Decided(by) => match value.as_bool() {
+				Some(on) => if on { "on" } else { "off" }.to_owned(),
+				None => by.to_owned(),
+			},
+			Control::Choice(Some(unset), _) if value.is_null() => unset.to_owned(),
+			Control::Coverage => match value {
+				Value::Null => "per image".to_owned(),
+				Value::Bool(false) => "off".to_owned(),
+				value => plain(value),
+			},
+			Control::NewHull => "name".to_owned(),
+			Control::Material => {
+				let named = |material: &&resource_management::asset::ModelMaterial| material.name.as_ref() == row.path.last();
+				match self.source.materials.iter().find(named).map(|material| &material.binding) {
+					Some(ModelMaterialBinding::Variant(id)) => entity_name(id).to_owned(),
+					_ => "Generated".to_owned(),
+				}
+			}
+			Control::Fixed(text) => text.to_owned(),
+			Control::Choice(..) | Control::Number | Control::Text => plain(value),
+		}
+	}
+
+	/// The change that takes `path` out of effect: out of the model's own settings, or, when it's inherited, `null` over it.
+	pub(crate) fn drop_setting(&self, path: &[String]) -> Edit {
+		let value = if self.owns(path) { None } else { Some(Value::Null) };
+		(path.to_vec(), value)
+	}
+
+	/// The change a click on `row` makes, or `None` for a row that takes a typed or a picked value.
+	pub(crate) fn clicked(&self, row: &Row) -> Option<Edit> {
+		let value = at(&self.source.settings, &row.path);
+		let set = |value: Value| Some((row.path.clone(), Some(value)));
+		match row.control {
+			Control::Switch => set((!value.as_bool().unwrap_or(false)).into()),
+			Control::Block if value.is_null() => set(Value::Object(serde_json::Map::new())),
+			Control::Block | Control::Hull => Some(self.drop_setting(&row.path)),
+			Control::Decided(_) => match value.as_bool() {
+				None => set(true.into()),
+				Some(true) => set(false.into()),
+				Some(false) => Some(self.drop_setting(&row.path)),
+			},
+			Control::Choice(unset, values) => {
+				let next = values.iter().position(|of| value == of).map_or(0, |index| index + 1);
+				match values.get(next) {
+					Some(next) => set((*next).into()),
+					None if unset.is_some() => Some((row.path.clone(), None)),
+					None => set(values[0].into()),
+				}
+			}
+			_ => None,
+		}
+	}
+
+	/// The node's part, if there's one already.
+	pub(crate) fn part(&self, node: &str) -> Option<&ModelPart> {
+		self.parts.iter().find(|part| part.node == node)
+	}
+
+	/// Whether `node` can be ticked: it can be a part, and isn't one yet.
+	pub(crate) fn can_pick(&self, node: &ModelNode) -> bool {
+		node.problem.is_none() && self.part(&node.name).is_none()
+	}
+
+	/// Ticks the node named `name`, or clears its tick.
+	pub(crate) fn pick(&mut self, name: &str) {
+		match self.picked.iter().position(|picked| picked == name) {
+			Some(index) => drop(self.picked.remove(index)),
+			None => self.picked.push(name.to_owned()),
+		}
+	}
+
+	/// Takes the parts made of the picked nodes.
+	pub(crate) fn finish_creating(&mut self, parts: &[ModelPart]) {
+		self.creating = false;
+		if !self.created.is_empty() {
+			self.created.extend(parts.iter().map(|part| part.id.clone()));
+		}
+		self.parts.extend_from_slice(parts);
+		let made = &self.parts;
+		self.picked.retain(|node| !made.iter().any(|part| part.node == *node));
+	}
+}
+
+/// The change `typed` into `row` makes, or `None` for text its setting can't take. Nothing typed brings back the default.
+pub(crate) fn typed(row: &Row, typed: &str) -> Option<Edit> {
+	let typed = typed.trim();
+	let set = |value: Value| Some((row.path.clone(), Some(value)));
+	match row.control {
+		Control::NewHull if typed.is_empty() => None,
+		Control::NewHull => {
+			let mut path = row.path.clone();
+			path.push(typed.to_owned());
+			Some((path, Some("convex".into())))
+		}
+		_ if typed.is_empty() => Some((row.path.clone(), None)),
+		Control::Number => {
+			// A whole number stays one, which counts need.
+			let whole = typed.parse::<i64>().ok().map(Value::from);
+			whole.or_else(|| typed.parse::<f64>().ok().and_then(finite)).and_then(set)
+		}
+		Control::Coverage => parse_coverage(typed).and_then(set),
+		Control::Text => set(typed.into()),
+		_ => None,
+	}
+}
+
+fn finite(value: f64) -> Option<Value> {
+	serde_json::Number::from_f64(value).map(Value::Number)
+}
+
+/// Reads a typed coverage as a sidecar holds it: `false` for `off` or `false`, or a cutoff from 0 to 1; `None` for
+/// anything else.
+pub(crate) fn parse_coverage(typed: &str) -> Option<Value> {
+	let typed = typed.trim();
+	if typed.eq_ignore_ascii_case("off") || typed.eq_ignore_ascii_case("false") {
+		return Some(false.into());
+	}
+	let cutoff: f64 = typed.parse().ok()?;
+	(0.0..=1.0).contains(&cutoff).then(|| cutoff.into())
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::json;
+
+	use super::*;
+
+	fn model(settings: Value, own: Option<Value>) -> Model {
+		let source = ModelSource {
+			part: None,
+			nodes: Vec::new(),
+			materials: Vec::new(),
+			clips: Vec::new(),
+			skeletal: true,
+			hulls: vec!["cover".to_owned()],
+			settings,
+			own,
+		};
+		Model::new(source, Vec::new(), Vec::new())
+	}
+
+	fn row<'a>(model: &'a Model, group: &str, label: &str) -> &'a Row {
+		let group = model.groups.iter().find(|of| of.title == group).expect("the group shows");
+		group.rows.iter().find(|row| row.label == label).expect("the row shows")
+	}
+
+	#[test]
+	fn a_typed_coverage_is_off_or_a_cutoff_from_zero_to_one() {
+		assert_eq!(parse_coverage(" off "), Some(false.into()));
+		assert_eq!(parse_coverage("false"), Some(false.into()));
+		assert_eq!(parse_coverage("0.5"), Some(0.5.into()));
+		assert_eq!(parse_coverage("1.5"), None);
+		assert_eq!(parse_coverage("half"), None);
+	}
+
+	#[test]
+	fn a_click_steps_through_a_settings_values_and_shows_each() {
+		let mut model = model(
+			json!({ "images": { "mips": null }, "precision": { "normals": "full" } }),
+			None,
+		);
+		let mips = row(&model, "Images", "Mips").clone();
+		for shown in ["on", "off"] {
+			let edit = model.clicked(&mips).unwrap();
+			model.edit("a.glb", &edit);
+			assert_eq!(model.text(&mips), shown);
+		}
+		let left_out = model.clicked(&mips).unwrap();
+		assert_eq!(left_out.1, None, "after off, the setting goes back to the bake");
+
+		let normals = row(&model, "Precision", "Normals");
+		let first = Some("octahedral".into());
+		assert_eq!(
+			model.clicked(normals).unwrap().1,
+			first,
+			"after the last value comes the first"
+		);
+	}
+
+	#[test]
+	fn typed_text_reads_as_its_setting_does() {
+		let model = model(json!({}), None);
+		let levels = row(&model, "Detail levels", "Most levels");
+		assert_eq!(typed(levels, "3").unwrap().1, Some(json!(3)));
+		assert_eq!(typed(levels, "").unwrap().1, None, "nothing typed brings back the default");
+		assert_eq!(typed(levels, "many"), None);
+		let set = row(&model, "Hulls", "New hull set");
+		assert_eq!(
+			typed(set, "body"),
+			Some((vec!["hulls".to_owned(), "body".to_owned()], Some("convex".into())))
+		);
+		assert_eq!(typed(set, " "), None);
+	}
+
+	#[test]
+	fn an_inherited_impostor_is_dropped_with_null() {
+		let settings = json!({ "impostor": { "frames": 8 } });
+		let inherited = model(settings.clone(), Some(json!({})));
+		let enabled = row(&inherited, "Impostor", "Enabled");
+		assert_eq!(inherited.switched(enabled), Some(true));
+		assert_eq!(inherited.text(row(&inherited, "Impostor", "Frames")), "8");
+		assert_eq!(inherited.clicked(enabled).unwrap().1, Some(Value::Null));
+
+		let own = model(settings.clone(), Some(settings));
+		assert_eq!(own.clicked(row(&own, "Impostor", "Enabled")).unwrap().1, None);
+	}
+}

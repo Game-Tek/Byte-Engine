@@ -8,7 +8,7 @@
 use std::sync::mpsc::TryRecvError;
 
 use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
-use resource_management::asset::import::{IMPORTED_EXTENSIONS, ModelImport};
+use resource_management::asset::import::{IMPORTED_EXTENSIONS, ModelImport, ModelPart};
 use resource_management::asset::{Asset, ModelSource, ResolvedImageSettings};
 use resource_management::resources::geometry::mesh::Mesh;
 
@@ -92,6 +92,9 @@ enum Job {
 		imported: Option<Vec<String>>,
 		model: Option<AsyncRequest<ModelSource>>,
 		model_done: Option<Result<ModelSource, String>>,
+		/// The assets already made of the model's nodes.
+		parts: Option<AsyncRequest<Vec<ModelPart>>>,
+		parts_done: Option<Result<Vec<ModelPart>, String>>,
 		mesh: Option<AsyncRequest<Mesh>>,
 		mesh_done: Option<Result<Mesh, String>>,
 	},
@@ -181,6 +184,33 @@ enum Job {
 		write: Option<AsyncRequest<()>>,
 		read_back: Option<AsyncRequest<ResolvedImageSettings>>,
 	},
+	/// Writes the changes made to a model's settings in its window, in order, then reads the model again.
+	EditModel {
+		window: Option<Handle>,
+		writes: Vec<Awaited<(), ()>>,
+		model: Option<AsyncRequest<ModelSource>>,
+		model_done: Option<Result<ModelSource, String>>,
+	},
+	/// Bakes a model again after its settings changed, for its window's counts.
+	BakeModel {
+		window: Option<Handle>,
+		id: String,
+		mesh: Option<AsyncRequest<Mesh>>,
+		mesh_done: Option<Result<Mesh, String>>,
+	},
+	/// Makes assets of a model's nodes.
+	CreateParts {
+		window: Option<Handle>,
+		parts: Option<AsyncRequest<Vec<ModelPart>>>,
+		parts_done: Option<Result<Vec<ModelPart>, String>>,
+	},
+	/// Deletes the files an import created, then closes its window.
+	RemoveImport {
+		window: Option<Handle>,
+		id: String,
+		removed: Option<AsyncRequest<()>>,
+		removed_done: Option<Result<(), String>>,
+	},
 	/// Loads palette entries asynchronously so opening the palette never blocks.
 	Palette(PaletteLoad),
 }
@@ -249,6 +279,8 @@ impl Preparing {
 			imported,
 			model: is_model.then(|| inspector.model_async(id)),
 			model_done: None,
+			parts: is_model.then(|| inspector.model_parts_async(id)),
+			parts_done: None,
 			mesh: Some(inspector.mesh_async(id)),
 			mesh_done: None,
 		});
@@ -436,6 +468,70 @@ impl Preparing {
 		});
 	}
 
+	/// Queues `edit` of the settings of the model `id`, which `window` shows, then reading and baking it again.
+	///
+	/// Requests run in order, so every change is written before the reads that follow the last one. The reads an earlier
+	/// change asked for are given up, so changes made one after another bake once.
+	pub(super) fn edit_model(
+		&mut self,
+		inspector: &DefaultInspector,
+		window: Option<Handle>,
+		id: &str,
+		(path, value): views::model::Edit,
+	) {
+		let mut waiting = Vec::new();
+		self.jobs.retain_mut(|job| match job {
+			Job::EditModel { window: of, writes, .. } if *of == window => {
+				waiting.append(writes);
+				false
+			}
+			Job::BakeModel { window: of, .. } => *of != window,
+			_ => true,
+		});
+		waiting.push(((), Some(inspector.set_setting_async(id, path, value)), None));
+		self.jobs.push(Job::EditModel {
+			window,
+			writes: waiting,
+			model: Some(inspector.model_async(id)),
+			model_done: None,
+		});
+		self.jobs.push(Job::BakeModel {
+			window,
+			id: id.to_owned(),
+			mesh: Some(inspector.mesh_async(id)),
+			mesh_done: None,
+		});
+	}
+
+	/// Queues making an asset of each of the `nodes` of the model `id`, which `window` shows.
+	pub(super) fn create_parts(&mut self, inspector: &DefaultInspector, window: Option<Handle>, id: &str, nodes: Vec<String>) {
+		self.jobs.push(Job::CreateParts {
+			window,
+			parts: Some(inspector.create_model_parts_async(id, nodes)),
+			parts_done: None,
+		});
+	}
+
+	/// Queues deleting the files `created` for the model `id`, the newest first, so nothing is left that names a file
+	/// that's gone. What `window` still waited for is given up.
+	pub(super) fn remove_import(
+		&mut self,
+		inspector: &DefaultInspector,
+		window: Option<Handle>,
+		id: &str,
+		created: &[String],
+	) {
+		self.jobs.retain(|job| {
+			!matches!(job, Job::EditModel { window: of, .. } | Job::BakeModel { window: of, .. } | Job::RemoveImport { window: of, .. } if *of == window)
+		});
+		self.jobs.push(Job::RemoveImport {
+			window,
+			id: id.to_owned(),
+			removed: Some(inspector.remove_source_assets_async(created.iter().rev().cloned().collect())),
+			removed_done: None,
+		});
+	}
+
 	/// Queues an async palette load, replacing any previous in-flight load for the same window.
 	pub(super) fn load_palette(&mut self, load: PaletteLoad) {
 		let window = load.window;
@@ -602,13 +698,37 @@ impl EditorRuntime {
 				Job::OpenMesh {
 					model,
 					model_done,
+					parts,
+					parts_done,
 					mesh,
 					mesh_done,
 					..
 				} => {
 					poll_opt(model, model_done);
+					poll_opt(parts, parts_done);
 					poll_opt(mesh, mesh_done);
-					model.is_none() && mesh.is_none()
+					model.is_none() && parts.is_none() && mesh.is_none()
+				}
+				Job::EditModel {
+					writes,
+					model,
+					model_done,
+					..
+				} => {
+					poll_opt(model, model_done);
+					poll_all(writes) && model.is_none()
+				}
+				Job::BakeModel { mesh, mesh_done, .. } => {
+					poll_opt(mesh, mesh_done);
+					mesh.is_none()
+				}
+				Job::CreateParts { parts, parts_done, .. } => {
+					poll_opt(parts, parts_done);
+					parts.is_none()
+				}
+				Job::RemoveImport { removed, removed_done, .. } => {
+					poll_opt(removed, removed_done);
+					removed.is_none()
 				}
 				Job::Import { files, .. } => poll_all(files),
 				Job::BakeImported { models, .. } => poll_all(models),
@@ -828,13 +948,98 @@ impl EditorRuntime {
 					id,
 					imported,
 					model_done,
+					parts_done,
 					mesh_done: Some(mesh),
 					..
 				} => {
 					// A model that can't be read can't be baked either, and the mesh's error says why.
 					let model = model_done.and_then(Result::ok);
-					self.state.show_mesh(&mut self.ui.engine, &id, imported, model, mesh);
+					let parts = parts_done.and_then(Result::ok).unwrap_or_default();
+					// A window open on the model shows what a drop has just replaced.
+					if imported.is_some() {
+						self.close_resource(&id);
+					}
+					self.state
+						.show_mesh(&mut self.ui.engine, &id, imported, model.map(|model| (model, parts)), mesh);
 				}
+				Job::EditModel {
+					window,
+					writes,
+					model_done,
+					..
+				} => {
+					let Some(engine) = self.engine_for_window(window) else {
+						continue;
+					};
+					let refused = answers(writes).into_iter().filter_map(|((), result)| result.err());
+					for error in refused.chain(model_done.as_ref().and_then(|read| read.as_ref().err().cloned())) {
+						toast_failure(engine, &error);
+					}
+					if let Some(Ok(source)) = model_done
+						&& let Some(model) = engine.ctx_mut().layers.mesh_mut().and_then(|mesh| mesh.model.as_mut())
+					{
+						model.describe(source);
+					}
+				}
+				Job::BakeModel {
+					window,
+					id,
+					mesh_done: Some(baked),
+					..
+				} => {
+					let Some(engine) = self.engine_for_window(window) else {
+						continue;
+					};
+					if let Some(mesh) = engine.ctx_mut().layers.mesh_mut() {
+						if let Some(model) = &mut mesh.model {
+							model.baking = false;
+						}
+						match baked {
+							Ok(baked) => mesh.resource = baked,
+							Err(error) => {
+								toast_failure(engine, &format!("'{id}' couldn't be baked with its new settings. {error}"));
+							}
+						}
+					}
+				}
+				Job::CreateParts {
+					window,
+					parts_done: Some(parts),
+					..
+				} => {
+					let Some(engine) = self.engine_for_window(window) else {
+						continue;
+					};
+					let made = parts.as_deref().unwrap_or_default();
+					if let Some(model) = engine.ctx_mut().layers.mesh_mut().and_then(|mesh| mesh.model.as_mut()) {
+						model.finish_creating(made);
+					}
+					match &parts {
+						Ok(parts) => {
+							let names: Vec<_> = parts.iter().map(|part| views::palette::entity_name(&part.id)).collect();
+							let message = format!("Created {}. Place them from the palette.", names.join(", "));
+							engine.ctx_mut().toasts.post(log::Level::Info, &message);
+						}
+						Err(error) => toast_failure(engine, error),
+					}
+				}
+				Job::RemoveImport {
+					window,
+					id,
+					removed_done: Some(removed),
+					..
+				} => match removed {
+					Ok(()) => {
+						self.close_resource(&id);
+						let message = format!("Removed '{id}' and the files created with it.");
+						self.ui.engine.ctx_mut().toasts.post(log::Level::Info, &message);
+					}
+					Err(error) => {
+						if let Some(engine) = self.engine_for_window(window) {
+							toast_failure(engine, &error);
+						}
+					}
+				},
 				Job::Import { folder, replace, files } => {
 					self.state.finish_import(&mut self.ui.engine, &folder, replace, answers(files));
 				}

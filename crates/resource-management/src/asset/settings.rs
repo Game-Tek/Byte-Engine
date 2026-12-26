@@ -13,9 +13,10 @@ use crate::{ResourceId, processing::processors::image::Semantic};
 /// Returns `settings`, a parsed BEAD file or `None` for a missing one, with the key at `path` set to `value`, or
 /// removed for `None`. Every other key keeps its value.
 ///
-/// Missing objects along the path are created, and objects a removal empties are removed. Fails, changing nothing, when
-/// something along the path isn't an object.
-pub(super) fn with_setting(settings: Option<BEADType>, path: &[&str], value: Option<Value>) -> Result<BEADType, String> {
+/// Missing objects along the path are created, and objects a removal empties are removed. Fails when something along the
+/// path isn't an object. A tool uses it to show a change before
+/// [`AssetManager::set_setting`](super::manager::AssetManager::set_setting) has written it.
+pub fn with_setting(settings: Option<BEADType>, path: &[&str], value: Option<Value>) -> Result<BEADType, String> {
 	let mut settings = settings.unwrap_or_else(|| Value::Object(JsonObject::new()));
 	set(&mut settings, path, value)?;
 	Ok(settings)

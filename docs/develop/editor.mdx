@@ -166,6 +166,13 @@ editor is open, so a running game never receives one. The folder question and th
 `Scope::Import` and `Scope::Replace`. The copying is `AssetManager::import_model`'s, which checks every target before it
 writes and writes the model last, so a bake that starts as soon as the model appears finds the files it names.
 
+A model's window (`shell/mesh_view.rs`, `shell/model_settings.rs`, `shell/model_parts.rs`) draws what
+`views/model.rs` holds: the rows, and the edit that a click or a typed value makes. A setting shows as soon as it's
+picked, while `Job::EditModel` writes it, and `Job::BakeModel` reads the mesh again once it's baked. Only the last
+change's answers are kept, so quick changes don't flicker back. A refused one puts the stored settings back and says why
+in the same window. The model lists the files that a drop and its window created, which is all that **Remove import**
+deletes.
+
 A change must keep these rules:
 
 | Rule | Why |
@@ -173,6 +180,7 @@ A change must keep these rules:
 | Never replace a file in the asset folder without asking. | Nothing keeps the old contents, so the user couldn't get them back. |
 | List what can be used through `assets_async`, in one call for all its classes. | Keeps palette opening instant and avoids blocking the editor or game thread. |
 | Never ask for the thumbnail of an unbaked asset. | A thumbnail bakes its source, so browsing would start bakes. |
+| Never delete a file the drop or its window didn't create. | Removing an import can't be undone, and the folder may hold the user's own files. |
 | Never block on asset I/O from the editor or game thread. | Baking can take seconds; submit through `DefaultInspector`'s async worker and poll in `preparing.rs`. |
 
 `assets_lists_each_source_and_stored_resource_once_and_says_whether_it_is_baked`

@@ -10,6 +10,7 @@
 use crate::editor::gym::Gym;
 use crate::editor::interaction::carry::Carry;
 use crate::editor::views::graph::Graph;
+use crate::editor::views::model::Model;
 use crate::editor::views::palette;
 use crate::editor::views::variant::Variant;
 
@@ -60,6 +61,10 @@ pub(crate) struct Mesh {
 	pub(crate) bounds: crate::math::AABB<resource_management::resources::ModelSpace>,
 	/// The stored mesh without its geometry: its primitives, materials, and vertex components.
 	pub(crate) resource: resource_management::resources::geometry::mesh::Mesh,
+	/// What the mesh is made of and bakes with, for a glTF or a part of one.
+	pub(crate) model: Option<Model>,
+	/// Advanced by every [`Layers::mesh_mut`], so the drawers read the mesh again only when it may have changed.
+	pub(crate) revision: u64,
 }
 
 /// The `Layers` struct is the editor's stack of layers; empty while the editor is closed.
@@ -214,6 +219,17 @@ impl Layers {
 	pub(crate) fn mesh(&self) -> Option<&Mesh> {
 		self.stack.iter().rev().find_map(|layer| match layer {
 			Layer::Mesh(mesh) => Some(mesh),
+			_ => None,
+		})
+	}
+
+	/// Lends the mesh being previewed to change it, which its drawers then show.
+	pub(crate) fn mesh_mut(&mut self) -> Option<&mut Mesh> {
+		self.stack.iter_mut().rev().find_map(|layer| match layer {
+			Layer::Mesh(mesh) => {
+				mesh.revision += 1;
+				Some(mesh)
+			}
 			_ => None,
 		})
 	}

@@ -1,6 +1,7 @@
 //! A stored mesh's window: the mesh, on the editor's stage, fills it; a drawer on the right, titled with the mesh and
-//! its folder, holds its size and totals, and a drawer on the left lists its primitives, each with its material and
-//! counts.
+//! its folder, holds its size and totals over its settings, and a drawer on the left lists the nodes to make assets of
+//! and the mesh's primitives, each with its material and counts. The settings and nodes are a glTF's; see
+//! [`super::model_settings`] and [`super::model_parts`].
 //!
 //! The layers are declared each time a mesh opens and when the window resizes, to fill it again, and removed when it
 //! closes, by Escape or by closing the window. See [`crate::editor::views::preview`].
@@ -8,15 +9,22 @@
 use resource_management::resources::geometry::mesh::{Mesh, Primitive};
 use resource_management::types::{IndexStreamTypes, Stream, Streams};
 
+use super::Shell;
 use super::level_slider::level_slider;
+use super::model_parts::{create_button, listed, node_rows};
+use super::model_settings::{revision, settings};
 use super::preview_view::preview;
 use super::resource_panels::{Drawer, Side, base, hold};
-use super::Shell;
 use crate::editor::kit;
-use crate::editor::kit::theme::{CONTROL_CORNER, FIELD_HEIGHT, MUTED, ROW_GAP, SQUIRCLE, TEXT, VALUE_FONT, hairline, hex, solid, top_highlight};
-use crate::ui::flow;
+use crate::editor::kit::theme::{
+	CONTROL_CORNER, INSET, MUTED, ROW_GAP, ROW_HEIGHT, SQUIRCLE, TEXT, TextRole, VALUE_FONT, hairline, hex, solid,
+	top_highlight,
+};
+use crate::editor::views::layers;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
+use crate::ui::{Scroll, Sizing, flow};
+use crate::utils::r#async::select;
 
 /// The height of one line of a primitive's card: its title, or two of its counts.
 const CARD_LINE: f32 = 16.0;
@@ -37,18 +45,31 @@ pub(super) async fn mesh_view(ctx: &mut EvaluationContext<Shell>) {
 		while !*open.next().await {}
 		let mut picture = base(ctx).await;
 		preview(&mut picture).await;
-		// The slider sits over the picture, in the base, which removes it with itself; a mesh with one detail level has
-		// nothing to choose between.
-		let levels = ctx
-			.with(|shell: &mut Shell| shell.layers.mesh().map_or(0, |mesh| mesh.resource.level_count() as usize))
+		// The slider sits over the picture, in the base, which removes it with itself.
+		picture
+			.element("levels")
+			.component(async |ctx| {
+				redrawn(
+					ctx,
+					|mesh| mesh.resource.level_count() as usize,
+					async |holder, &levels| {
+						// A mesh with one detail level has nothing to choose between.
+						if levels > 1 {
+							// The slider places itself in the whole picture.
+							holder
+								.update_container(|c| c.absolute_position(0.0, 0.0).size(Sizing::full()))
+								.await;
+							holder
+								.element("slider")
+								.component(async move |ctx| level_slider(ctx, levels).await)
+								.await;
+						}
+					},
+				)
+				.await
+			})
 			.await;
-		if levels > 1 {
-			picture
-				.element("levels")
-				.component(async move |ctx| level_slider(ctx, levels).await)
-				.await;
-		}
-		let drawers = [primitives_drawer(ctx).await, summary_drawer(ctx).await];
+		let drawers = [contents_drawer(ctx).await, summary_drawer(ctx).await];
 		hold(ctx, &drawers, |shell| shell.layers.mesh().is_some()).await;
 		for drawer in drawers {
 			drawer.remove().await;
@@ -66,7 +87,7 @@ fn index_count(primitive: &Primitive) -> usize {
 }
 
 /// `count` with its digits grouped in threes, such as `12,345`, so large counts read at a glance.
-fn grouped(count: usize) -> String {
+pub(super) fn grouped(count: usize) -> String {
 	let digits = count.to_string();
 	let mut text = String::with_capacity(digits.len() + digits.len() / 3);
 	for (index, digit) in digits.chars().enumerate() {
@@ -86,7 +107,7 @@ fn short_name(id: &str) -> &str {
 
 /// The mesh's totals, as labels and values: its size's sides, the box that holds it, then its counts summed over its
 /// primitives at full detail.
-fn summary(mesh: &crate::editor::views::layers::Mesh) -> [(&'static str, String); 10] {
+fn summary(mesh: &layers::Mesh) -> [(&'static str, String); 10] {
 	let half = mesh.bounds.half_extents();
 	let resource = &mesh.resource;
 	let vertices = resource.primitives().map(|primitive| primitive.vertex_count as usize).sum();
@@ -106,53 +127,99 @@ fn summary(mesh: &crate::editor::views::layers::Mesh) -> [(&'static str, String)
 	]
 }
 
-/// Declares the right drawer, titled with the mesh's file name and its folder, with the mesh's size, the sides of the
-/// box that holds it, and its totals.
+/// Declares the right drawer, titled with the mesh's file name and its folder: its size and totals, which stay in place,
+/// over its settings, for a glTF or a part of one.
 async fn summary_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
-	let (id, facts) = ctx
+	let (id, has_settings) = ctx
 		.with(|shell: &mut Shell| {
 			let mesh = shell
 				.layers
 				.mesh()
 				.expect("The mesh's drawers show only while a mesh is open.");
-			(mesh.id.clone(), summary(mesh))
+			(mesh.id.clone(), mesh.model.is_some())
 		})
 		.await;
 	let (name, folder) = id.rsplit_once('/').map_or((id.as_str(), ""), |(folder, name)| (name, folder));
 	let mut drawer = Drawer::declare(ctx, Side::Right, name, folder).await;
 	let width = drawer.width;
-	let (size, totals) = facts.split_at(3);
-	for (key, title, facts) in [("size", "Size", size), ("totals", "Mesh", totals)] {
-		let (mut rows, _) = kit::block(&mut drawer.content, key, title, width).await;
-		for (label, value) in facts {
-			let mut line = rows
-				.element(*label)
-				.container(|c| {
-					c.width(width.into())
-						.height(FIELD_HEIGHT.into())
-						.padding(2.0, 0.0)
-						.flow(flow::centered_row)
-				})
-				.await;
-			line.element("label")
-				.container(|c| {
-					c.width((width * 0.4).into())
-						.height(FIELD_HEIGHT.into())
-						.flow(flow::centered_row)
-				})
-				.await
-				.element("text")
-				.text(label, |t| t.font_size(12.0).style([solid(MUTED)]))
-				.await;
-			line.element("value")
-				.text(value, |t| t.font_size(12.0).font(VALUE_FONT).style([solid(TEXT)]))
-				.await;
-		}
+	// The component declares its lines later, so a container keeps their place over the settings.
+	let mut facts = drawer
+		.content
+		.element("facts")
+		.container(|c| c.width(width.into()).height(Sizing::fit()).flow(flow::column))
+		.await;
+	facts
+		.element("lines")
+		.component(async move |ctx| {
+			redrawn(ctx, summary, async move |lines, facts| {
+				lines
+					.update_container(|c| c.padding(CARD_PADDING, 0.0).flow(flow::column))
+					.await;
+				fact_lines(lines, facts, width - CARD_PADDING * 2.0).await;
+			})
+			.await
+		})
+		.await;
+	if has_settings {
+		settings(&mut drawer.content, width).await;
 	}
 	drawer
 }
 
+/// Declares `facts` under `parent`, two to a line, each a muted label and its value in half of `width`.
+async fn fact_lines(parent: &mut EvaluationContext<Shell>, facts: &[(&'static str, String)], width: f32) {
+	for (index, pair) in facts.chunks(2).enumerate() {
+		let mut line = parent
+			.element(("facts", index))
+			.container(|c| c.width(width.into()).height(CARD_LINE.into()).flow(flow::centered_row))
+			.await;
+		for (label, value) in pair {
+			let mut fact = line
+				.element(*label)
+				.container(|c| {
+					c.width((width * 0.5).into())
+						.height(CARD_LINE.into())
+						.flow(flow::centered_row_with_gap(6))
+				})
+				.await;
+			kit::label(&mut fact, "label", *label, TextRole::Detail).await;
+			fact.element("value")
+				.text(value, |t| t.font_size(11.0).font(VALUE_FONT).style([solid(TEXT)]))
+				.await;
+		}
+	}
+}
+
+/// Shows what `show` declares of what `read` takes from the open mesh, and declares it again each time that changed, such
+/// as the counts once the mesh baked with other settings.
+pub(super) async fn redrawn<T: PartialEq + 'static>(
+	ctx: &mut EvaluationContext<Shell>,
+	read: impl Fn(&layers::Mesh) -> T + Clone + 'static,
+	show: impl AsyncFn(&mut EvaluationContext<Shell>, &T),
+) {
+	let mut changed = ctx.proactive(revision);
+	let mut shown: Option<(T, EvaluationContext<Shell>)> = None;
+	loop {
+		changed.next().await;
+		let read = read.clone();
+		let now = ctx.with(move |shell: &mut Shell| shell.layers.mesh().map(read)).await;
+		let Some(now) = now.filter(|now| shown.as_ref().is_none_or(|(shown, _)| shown != now)) else {
+			continue;
+		};
+		if let Some((_, mut old)) = shown.take() {
+			old.remove().await;
+		}
+		let mut holder = ctx
+			.element("shown")
+			.container(|c| c.width(Sizing::fit()).height(Sizing::fit()))
+			.await;
+		show(&mut holder, &now).await;
+		shown = Some((now, holder));
+	}
+}
+
 /// The `Card` struct is what a primitive's card shows: its title and material, and its counts, two to a line.
+#[derive(PartialEq)]
 struct Card {
 	/// The material's resource id, whose short name the card shows and an Alt-click on it copies, for code that names
 	/// the material.
@@ -179,70 +246,125 @@ impl Card {
 	}
 }
 
-/// Declares the left drawer, titled with how many primitives the mesh has, with a card for each, in order. The UI has
-/// no scroll container, so the cards that don't fit the drawer's height are counted in its last line instead.
-async fn primitives_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
-	let cards = ctx
+/// Declares the left drawer: the mesh's primitives, and, for a model with nodes to make assets of, those first, with tabs
+/// to go between the two.
+async fn contents_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
+	let has_nodes = ctx
 		.with(|shell: &mut Shell| {
-			let mesh = &shell
-				.layers
-				.mesh()
-				.expect("The mesh's drawers show only while a mesh is open.")
-				.resource;
-			mesh.primitives()
-				.map(|primitive| Card::new(mesh, primitive))
-				.collect::<Vec<_>>()
+			let model = shell.layers.mesh().and_then(|mesh| mesh.model.as_ref());
+			model.is_some_and(|model| model.source.nodes.iter().any(listed))
 		})
 		.await;
-	let count = cards.len();
-	let detail = if count == 1 {
-		"1 primitive".to_owned()
-	} else {
-		format!("{} primitives", grouped(count))
-	};
-	let mut drawer = Drawer::declare(ctx, Side::Left, "Primitives", &detail).await;
-	let (width, room) = (drawer.width, drawer.room);
-	let fit = shown_cards(count, room);
-	let mut list = drawer
-		.content
-		.element("list")
-		.container(|c| {
-			c.width(width.into())
-				.height(room.max(0.0).into())
-				.clip(true)
-				.flow(flow::column_with_gap(ROW_GAP))
-		})
-		.await;
-	for (index, card) in cards.iter().enumerate().take(fit) {
-		primitive_card(&mut list, index, card, width).await;
-	}
-	if fit < count {
-		let more = count - fit;
-		let text = if more == 1 {
-			"1 more primitive".to_owned()
-		} else {
-			format!("{} more primitives", grouped(more))
-		};
-		list.element("more")
-			.container(|c| c.width(width.into()).height(CARD_LINE.into()).flow(flow::centered_row))
-			.await
-			.element("text")
-			.text(&text, |t| t.font_size(11.0).style([solid(MUTED)]))
+	let title = if has_nodes { "Contents" } else { "Primitives" };
+	let mut drawer = Drawer::declare(ctx, Side::Left, title, "").await;
+	let width = drawer.width;
+	if has_nodes {
+		drawer
+			.content
+			.element("tabbed")
+			.component(async move |ctx| tabbed(ctx, width).await)
 			.await;
+	} else {
+		let mut list = list(&mut drawer.content, width).await;
+		primitive_cards(&mut list, width).await;
 	}
 	drawer
 }
 
-/// How many of `count` cards show in a column `room` pixels high: all that fit, or, when some don't, those that fit
-/// over the line that counts the rest.
-fn shown_cards(count: usize, room: f32) -> usize {
-	let step = CARD_HEIGHT + ROW_GAP as f32;
-	let all = ((room + ROW_GAP as f32) / step).floor().max(0.0) as usize;
-	if count <= all {
-		count
-	} else {
-		((room + ROW_GAP as f32 - CARD_LINE - ROW_GAP as f32) / step).floor().max(0.0) as usize
+/// Declares the scrolling column a tab lists its rows in, in the height left under `parent`.
+async fn list(parent: &mut EvaluationContext<Shell>, width: f32) -> EvaluationContext<Shell> {
+	let mut list = parent
+		.element("list")
+		.container(|c| {
+			// Over the inset on the right too, which holds the scroll bar.
+			c.width((width + INSET).into())
+				.height(Sizing::fill())
+				.clip(true)
+				.scroll(Scroll::y())
+				.flow(flow::column)
+		})
+		.await;
+	kit::scroll_bar(&mut list, |_, _| {}).await;
+	list
+}
+
+/// Shows the tab picked of the model's nodes and its primitives.
+async fn tabbed(ctx: &mut EvaluationContext<Shell>, width: f32) {
+	let mut frame = ctx
+		.element("frame")
+		.container(|c| {
+			c.width((width + INSET).into())
+				.height(Sizing::fill())
+				.flow(flow::column_with_gap(6))
+		})
+		.await;
+	let mut tabs = frame
+		.element("tabs")
+		.container(|c| {
+			c.width(width.into())
+				.height(ROW_HEIGHT.into())
+				.flow(flow::row_with_gap(ROW_GAP))
+		})
+		.await;
+	let half = (width - ROW_GAP as f32) * 0.5;
+	let mut nodes = tab(&mut tabs, "Parts", half).await;
+	let mut primitives = tab(&mut tabs, "Primitives", half).await;
+	let mut on_nodes = true;
+	loop {
+		nodes.set_chosen(on_nodes).await;
+		primitives.set_chosen(!on_nodes).await;
+		let mut body = frame
+			.element("body")
+			.container(|c| {
+				c.width((width + INSET).into())
+					.height(Sizing::fill())
+					.flow(flow::column_with_gap(6))
+			})
+			.await;
+		let mut list = list(&mut body, width).await;
+		if on_nodes {
+			node_rows(&mut list, width).await;
+			body.element("create")
+				.component(async move |ctx| create_button(ctx, width).await)
+				.await;
+		} else {
+			primitive_cards(&mut list, width).await;
+		}
+		let shown = on_nodes;
+		while on_nodes == shown {
+			on_nodes = select! {
+				_ = nodes.clicked() => true,
+				_ = primitives.clicked() => false,
+			};
+		}
+		body.remove().await;
 	}
+}
+
+async fn tab(tabs: &mut EvaluationContext<Shell>, name: &'static str, width: f32) -> kit::Button<Shell> {
+	kit::Button::declare(tabs, name, kit::Look::Toggle, kit::Face::Label(name), |c| {
+		c.width(width.into()).height(Sizing::full())
+	})
+	.await
+}
+
+/// Declares a card for each of the mesh's primitives under `list`, in order.
+async fn primitive_cards(list: &mut EvaluationContext<Shell>, width: f32) {
+	let cards = |mesh: &layers::Mesh| {
+		let card = |primitive: &Primitive| Card::new(&mesh.resource, primitive);
+		mesh.resource.primitives().map(card).collect::<Vec<_>>()
+	};
+	list.element("cards")
+		.component(async move |ctx| {
+			redrawn(ctx, cards, async move |list, cards| {
+				list.update_container(|c| c.flow(flow::column_with_gap(ROW_GAP))).await;
+				for (index, card) in cards.iter().enumerate() {
+					primitive_card(list, index, card, width).await;
+				}
+			})
+			.await
+		})
+		.await;
 }
 
 /// Declares the card of the primitive at `index` in `list`: its number and material over its counts, two to a line.
@@ -285,30 +407,7 @@ async fn primitive_card(list: &mut EvaluationContext<Shell>, index: usize, card:
 		.element("material")
 		.component(async move |ctx| material_name(ctx, &id, width).await)
 		.await;
-	// Each pair is a muted label and its value, in half the card's width.
-	let half = inner * 0.5;
-	for (line_index, pair) in card.facts.chunks(2).enumerate() {
-		let mut line = lines
-			.element(("facts", line_index))
-			.container(|c| c.width(inner.into()).height(CARD_LINE.into()).flow(flow::centered_row))
-			.await;
-		for (label, value) in pair {
-			let mut fact = line
-				.element(*label)
-				.container(|c| {
-					c.width(half.into())
-						.height(CARD_LINE.into())
-						.flow(flow::centered_row_with_gap(6))
-				})
-				.await;
-			fact.element("label")
-				.text(label, |t| t.font_size(11.0).style([solid(MUTED)]))
-				.await;
-			fact.element("value")
-				.text(value, |t| t.font_size(11.0).font(VALUE_FONT).style([solid(TEXT)]))
-				.await;
-		}
-	}
+	fact_lines(&mut lines, &card.facts, inner).await;
 }
 
 /// Shows the short name of the material `id` names in a card's title, `width` pixels wide, and copies the whole `id`
@@ -335,19 +434,5 @@ async fn material_name(ctx: &mut EvaluationContext<Shell>, id: &str, width: f32)
 			}
 		})
 		.await;
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn cards_that_do_not_fit_leave_a_line_that_counts_them() {
-		let step = CARD_HEIGHT + ROW_GAP as f32;
-		let room = step * 3.0 - ROW_GAP as f32;
-		assert_eq!(shown_cards(3, room), 3, "three fit exactly");
-		assert_eq!(shown_cards(4, room), 2, "one gives way to the line that counts the other two");
-		assert_eq!(shown_cards(0, room), 0);
 	}
 }

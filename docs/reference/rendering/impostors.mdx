@@ -35,7 +35,8 @@ The `impostor` block of a model's sidecar accepts these keys:
 | `material` | asset ID | `byte_engine/rendering/impostor.bema` | The [Impostor domain](/docs/reference/rendering/visibility/impostors#impostor-domain) material the impostor's variant specializes. |
 
 Every key is optional. Unknown keys, or values outside these ranges, fail the bake.
-A model without an `impostor` block has no impostor.
+A model without an `impostor` block has no impostor. `impostor = null` counts as
+left out, which drops a block a directory default or a part's model has.
 
 The block can't be used with:
 

@@ -60,8 +60,6 @@ pub(super) struct Drawer {
 	pub(super) content: EvaluationContext<Shell>,
 	/// The column's width.
 	pub(super) width: f32,
-	/// The column's height under the title, for a view that fits what it lists to it.
-	pub(super) room: f32,
 }
 
 impl Drawer {
@@ -96,8 +94,6 @@ impl Drawer {
 			slide,
 			content,
 			width,
-			// The column's gap separates the title from what's under it.
-			room: height - INSET * 2.0 - TITLE_HEIGHT - 6.0,
 		}
 	}
 

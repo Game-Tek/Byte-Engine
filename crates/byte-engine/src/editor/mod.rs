@@ -15,6 +15,7 @@ mod choosing;
 mod create;
 mod gym;
 mod host;
+mod import;
 mod interaction;
 mod kit;
 pub(crate) mod persistence;
@@ -639,6 +640,7 @@ impl EditorRuntime {
 						self.ui.answer_accessibility(window, event, &self.state.host);
 					}
 				}
+				HostEvent::Files(event) => self.state.follow_files(&mut self.ui.engine, event),
 				HostEvent::FontsLoaded(fonts) => {
 					self.state.fonts = fonts;
 					self.ui.engine.set_fonts(&self.state.fonts);
@@ -1154,6 +1156,7 @@ impl EditorState {
 		while engine.ctx_mut().layers.open() {
 			self.pop(engine);
 		}
+		engine.ctx_mut().dropping = None;
 	}
 
 	/// Pops the top layer and undoes what it left in the game: a carried mesh or light is removed.
@@ -2702,7 +2705,7 @@ fn start_palette_load(
 		Scope::Gyms => {
 			load.levels = Some(inspector.source_assets_async("level"));
 		}
-		Scope::Folders(_) => {
+		Scope::Folders(_) | Scope::Import(_) => {
 			load.folders = Some(inspector.source_folders_async());
 		}
 		Scope::All => {
@@ -2713,7 +2716,7 @@ fn start_palette_load(
 		Scope::Place => {
 			load.assets = Some(inspector.assets_async(&["Mesh", "Prefab"]));
 		}
-		Scope::Configure | Scope::Waypoints | Scope::Entities => {}
+		Scope::Configure | Scope::Waypoints | Scope::Entities | Scope::Replace { .. } => {}
 	}
 	load
 }
@@ -2785,7 +2788,7 @@ fn build_loaded_palette(
 			}
 			return entries;
 		}
-		Scope::Folders(_) => {
+		Scope::Folders(_) | Scope::Import(_) => {
 			if let Some(result) = &load.folders_done {
 				match result {
 					Ok(items) => entries.extend(items.iter().cloned().map(|id| Entry::new(id, Kind::Folder))),
@@ -2794,7 +2797,7 @@ fn build_loaded_palette(
 			}
 			return entries;
 		}
-		Scope::Waypoints | Scope::Entities => return entries,
+		Scope::Waypoints | Scope::Entities | Scope::Replace { .. } => return entries,
 		Scope::All | Scope::Place => {}
 	}
 	entries.extend(of_class(assets, "Mesh").map(|asset| Entry::asset(asset, Kind::Mesh)));
@@ -3376,7 +3379,7 @@ mod tests {
 
 	/// Starts an editor over `inspector` that keeps its state at `path`, skipping the main screen, and returns it with
 	/// what opens and closes it.
-	fn editor_at(
+	pub(super) fn editor_at(
 		inspector: &EntityHandle<DefaultInspector>,
 		path: &std::path::Path,
 	) -> (EditorRuntime, Sender<HostEvent>, impl Fn(&mut EditorRuntime) + use<>) {

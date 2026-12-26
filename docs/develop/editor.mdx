@@ -161,16 +161,23 @@ and the renderer draws it when its bake ends. A model file's format doesn't say
 whether it holds a mesh, so an unbaked one also reads its class, and one that
 holds no mesh is removed again.
 
+Files dropped on the main window arrive as `HostEvent::Files` (`editor/import.rs`). The window takes drops only while the
+editor is open, so a running game never receives one. The folder question and the replace question are palette scopes,
+`Scope::Import` and `Scope::Replace`. The copying is `AssetManager::import_model`'s, which checks every target before it
+writes and writes the model last, so a bake that starts as soon as the model appears finds the files it names.
+
 A change must keep these rules:
 
 | Rule | Why |
 | --- | --- |
+| Never replace a file in the asset folder without asking. | Nothing keeps the old contents, so the user couldn't get them back. |
 | List what can be used through `assets_async`, in one call for all its classes. | Keeps palette opening instant and avoids blocking the editor or game thread. |
 | Never ask for the thumbnail of an unbaked asset. | A thumbnail bakes its source, so browsing would start bakes. |
 | Never block on asset I/O from the editor or game thread. | Baking can take seconds; submit through `DefaultInspector`'s async worker and poll in `preparing.rs`. |
 
 `assets_lists_each_source_and_stored_resource_once_and_says_whether_it_is_baked`
-in `crates/resource-management/src/asset/manager/tests.rs` guards the list.
+in `crates/resource-management/src/asset/manager/tests.rs` guards the list. The tests in `editor/import.rs` guard what a
+drop asks, and those in `crates/resource-management/src/asset/import.rs` guard what it writes.
 
 ## Saving levels
 

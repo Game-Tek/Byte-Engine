@@ -13,8 +13,14 @@
 //! [`Layers`](crate::editor::views::layers::Layers), which the shell draws it from; the editor turns presses, keys, and
 //! typing into changes of it, and acting on the chosen entry is the editor's job.
 
+use std::borrow::Cow;
+use std::path::PathBuf;
+
+use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
+
 use crate::configuration::{Accepts, Parameter};
 use crate::core::handle::Handle;
+use crate::editor::import;
 use crate::editor::interaction::carry::Light;
 use crate::editor::interaction::gizmo::SnapGrid;
 use crate::inspector::fuzzy_find;
@@ -54,6 +60,15 @@ pub(crate) enum Scope {
 	Materials,
 	/// The folders what's being created can go in, opened by the New level, New material, and New variant commands.
 	Folders(Create),
+	/// The folders the dropped models go in.
+	Import(Vec<PathBuf>),
+	/// What to do with the dropped models whose files are taken in the folder picked for them.
+	Replace {
+		files: Vec<PathBuf>,
+		folder: String,
+		/// The assets that are there with other contents.
+		taken: Vec<String>,
+	},
 	/// The textures the open variant's `Texture2D` parameter this names can show, opened by clicking its value.
 	Textures(String),
 	/// The levels to browse as a gym, opened by the Browse gym command.
@@ -77,8 +92,10 @@ pub(crate) enum Create {
 
 impl Scope {
 	/// What the search field says while it's empty.
-	pub(crate) fn prompt(&self) -> &'static str {
-		match self {
+	pub(crate) fn prompt(&self) -> Cow<'static, str> {
+		Cow::Borrowed(match self {
+			Self::Import(files) => return Cow::Owned(import::folder_prompt(files)),
+			Self::Replace { taken, folder, .. } => return Cow::Owned(import::taken_prompt(taken, folder)),
 			Self::All => "Find something to place, a resource to open, or a setting",
 			Self::Place => "Find a mesh, prefab, or light to place",
 			Self::Explore => "Find a material, variant, or texture to open",
@@ -92,7 +109,12 @@ impl Scope {
 			Self::Gyms => "Find the level to pick an asset from",
 			Self::Waypoints => "Find the waypoint to go to",
 			Self::Entities => "Find an entity to look at",
-		}
+		})
+	}
+
+	/// Whether the scope finds folders, which a search can also name a new one of.
+	fn finds_folders(&self) -> bool {
+		matches!(self, Self::Folders(_) | Self::Import(_))
 	}
 }
 
@@ -197,6 +219,10 @@ pub(crate) enum Kind {
 	/// Writes what the folders palette creates into the folder the label names, creating the folder when it doesn't
 	/// exist.
 	Folder,
+	/// Replaces the files that are taken with those of the dropped models.
+	Replace,
+	/// Lists the folders again for dropped models whose files are taken in the one picked.
+	OtherFolder,
 	/// Lists the levels to browse as a gym.
 	BrowseGym,
 	/// Opens the level the label names as a gym, to pick an asset from.
@@ -240,7 +266,8 @@ impl Kind {
 			Self::NewMaterial => NEW_MATERIAL,
 			Self::NewVariant => NEW_VARIANT,
 			Self::Material => PICK_ROOT_MATERIAL,
-			Self::Folder => PICK_FOLDER,
+			Self::Folder | Self::OtherFolder => PICK_FOLDER,
+			Self::Replace => REPLACE_MODEL,
 			Self::BrowseGym => BROWSE_GYMS,
 			Self::Gym => OPEN_GYM,
 			Self::Waypoint(_) => GO_TO_WAYPOINT,
@@ -381,6 +408,8 @@ impl Entry {
 			| Kind::NewMaterial
 			| Kind::NewVariant
 			| Kind::Folder
+			| Kind::OtherFolder
+			| Kind::Replace
 			| Kind::BrowseGym
 			| Kind::Waypoint(_)
 			| Kind::SaveWaypoint
@@ -415,7 +444,7 @@ pub(crate) struct State {
 }
 
 /// What the palette shows: its rows, the highlighted one, the field's text, and what the field says while it's empty.
-pub(crate) type Shown = (Vec<Entry>, usize, String, &'static str);
+pub(crate) type Shown = (Vec<Entry>, usize, String, Cow<'static, str>);
 
 impl State {
 	/// Returns what the palette shows; see [`Shown`].
@@ -483,7 +512,7 @@ impl State {
 			.take(MAX_ROWS)
 			.map(|index| self.entries[index].clone())
 			.collect();
-		if matches!(self.scope, Scope::Folders(_))
+		if self.scope.finds_folders()
 			&& let Some(folder) = typed_folder(&self.search)
 			&& !self.entries.iter().any(|entry| entry.label == folder)
 		{
@@ -567,7 +596,7 @@ impl Setting {
 		} else {
 			"Type a new value"
 		};
-		(self.rows.clone(), self.highlight.unwrap_or(0), self.value.clone(), prompt)
+		(self.rows.clone(), self.highlight.unwrap_or(0), self.value.clone(), prompt.into())
 	}
 
 	/// Returns the row at `row`, or `None` past the last one.
@@ -705,10 +734,13 @@ pub(crate) fn row_at(viewport: Size, rows: usize, point: [f32; 2]) -> Option<usi
 	(row < rows.min(MAX_ROWS)).then_some(row)
 }
 
-/// The name a resource's entity gets: its file name without its extension, such as `MotusMan_v55`.
+/// The name a resource's entity gets: its file name without its extension, such as `MotusMan_v55` or, for a mesh part,
+/// `Chair`.
 pub(crate) fn entity_name(resource: &str) -> &str {
 	let file = resource.rsplit('/').next().unwrap_or(resource);
-	file.rsplit_once('.').map_or(file, |(stem, _)| stem)
+	// A mesh part's extension is two words, and its name is its node's.
+	let stem = file.strip_suffix(MESH_PART_ASSET_TYPE).and_then(|file| file.strip_suffix('.'));
+	stem.unwrap_or_else(|| file.rsplit_once('.').map_or(file, |(stem, _)| stem))
 }
 
 #[cfg(test)]

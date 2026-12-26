@@ -9,7 +9,7 @@ mod skeleton;
 pub(crate) use describe::*;
 pub use describe::{ModelMaterial, ModelMaterialBinding, ModelNode, ModelSource};
 pub use handler::GLTFAssetHandler;
-pub use part::PartProblem;
+pub use part::{MESH_PART_ASSET_TYPE, PartProblem};
 pub(crate) use handler::*;
 pub(crate) use io::*;
 pub(crate) use material::*;

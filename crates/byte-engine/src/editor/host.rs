@@ -31,7 +31,7 @@ use crate::editor::kit::theme::VALUE_FONT;
 use crate::editor::shell;
 use crate::editor::views::icons::{self, Icons};
 use crate::editor::views::preview::{Framing, Stage, Subject};
-use crate::ghi::platform::window::{AccessibilityEvents, Event as WindowEvent, Events as WindowEvents, WindowId};
+use crate::ghi::platform::window::{AccessibilityEvents, Event as WindowEvent, Events as WindowEvents, FileEvents, WindowId};
 use crate::input::{ResolvedAction, SeatHandle};
 use crate::inspector::{EventSignal, Spawned};
 use crate::math::Point;
@@ -78,6 +78,8 @@ pub(crate) enum HostEvent {
 		window: Handle,
 		event: AccessibilityEvents,
 	},
+	/// Files dragged from another application moved over the main window, left it, or were dropped on it.
+	Files(FileEvents),
 	/// Assembled fonts updated after async font loading completed.
 	FontsLoaded(Vec<(&'static str, Arc<[u8]>)>),
 	/// Custom SVG icons updated after async vector loading completed.
@@ -479,6 +481,10 @@ impl OverlayHost {
 						sent = true;
 					}
 				}
+				WindowEvent::Files { window: id, event } if main_window.is_some_and(|(_, main)| main == id) => {
+					let _ = self.events_tx.send(HostEvent::Files(event));
+					sent = true;
+				}
 				WindowEvent::Window {
 					window: id,
 					event: WindowEvents::Close,
@@ -542,7 +548,12 @@ impl OverlayHost {
 			match command {
 				OverlayCommand::SetOpen(open) => {
 					if let Some((window, features)) = self.main_window {
-						let features = if open { features - Features::CAPTURE_CURSOR } else { features };
+						// Files are only taken while the editor is open, so a game that runs never gets one.
+						let features = if open {
+							(features - Features::CAPTURE_CURSOR) | Features::FILE_DROPS
+						} else {
+							features
+						};
 						self.window_features.send(SetWindowFeatures::new(window, features));
 					}
 					if open {

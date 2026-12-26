@@ -6,6 +6,7 @@
 )]
 
 mod graph_view;
+mod drop_zone;
 mod gym_view;
 mod hint_bar;
 pub(crate) mod home;
@@ -21,6 +22,7 @@ mod variant_view;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(crate) use drop_zone::Dropping;
 pub use panels::{Button, Label, Panel};
 pub(crate) use panels::{Mount, Registration};
 pub(crate) use resource_panels::{fits, open_room};
@@ -131,6 +133,8 @@ pub struct Shell {
 	pub(crate) dragged: Option<[f32; 2]>,
 	/// The name of the asset picked last that still loads or bakes, which the shell says it waits for.
 	pub(crate) preparing: Option<String>,
+	/// What dropping the files dragged over the window does, while there are any.
+	pub(crate) dropping: Option<Dropping>,
 	/// Whether a press ran a binding since the last modifiers went down, which finished what they started.
 	pub(crate) finished: bool,
 	/// Last fitted palette height used for hit-testing; see [`palette::contains`].
@@ -183,6 +187,7 @@ impl Shell {
 			panels: Vec::new(),
 			dragged: None,
 			preparing: None,
+			dropping: None,
 			finished: false,
 			palette_height: 0.0,
 			drawer_gone: true,
@@ -355,6 +360,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	root.element("hints")
 		.component(async |ctx| hint_bar::hint_bar(ctx).await)
 		.await;
+	root.element("drop").component(async |ctx| drop_zone::drop_zone(ctx).await).await;
 
 	// The editor starts closed, with the drawer hidden; the engine moves it whenever the editor opens or closes.
 	let mut gone = true;
@@ -775,7 +781,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			let Some(((results, highlight, search, prompt), thumbnails)) = shown_now else {
 				break;
 			};
-			field.set_hint(prompt, &search).await;
+			field.set_hint(&prompt, &search).await;
 			if let Some(mut previous) = rows.take() {
 				previous.remove().await;
 			}
@@ -957,8 +963,10 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		| palette::Kind::ToggleSnap
 		| palette::Kind::ToggleSnapGrid => [hex(0x7FE3E0, 1.0), hex(0x2BA8A4, 1.0)],
 		palette::Kind::MainScreen => [ACCENT_LIGHT, ACCENT],
+		palette::Kind::Replace => [hex(0xFF9BA0, 1.0), DANGER],
 		palette::Kind::NewLevel
 		| palette::Kind::Folder
+		| palette::Kind::OtherFolder
 		| palette::Kind::BrowseGym
 		| palette::Kind::Gym
 		| palette::Kind::Waypoint(_)

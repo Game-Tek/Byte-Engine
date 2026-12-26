@@ -7,7 +7,9 @@
 
 use std::sync::mpsc::TryRecvError;
 
-use resource_management::asset::{Asset, ResolvedImageSettings};
+use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
+use resource_management::asset::import::{IMPORTED_EXTENSIONS, ModelImport};
+use resource_management::asset::{Asset, ModelSource, ResolvedImageSettings};
 use resource_management::resources::geometry::mesh::Mesh;
 
 use super::host::{OverlayCommand, PreviewSubject};
@@ -65,10 +67,45 @@ fn poll_opt<T>(req: &mut Option<AsyncRequest<T>>, done: &mut Option<Result<T, St
 	}
 }
 
+/// One of the requests a [`Job`] makes for several things: what it's for, the request, and its result once it answered.
+type Awaited<K, T> = (K, Option<AsyncRequest<T>>, Option<Result<T, String>>);
+
+/// Polls `requests`, and returns whether all of them answered.
+fn poll_all<K, T>(requests: &mut [Awaited<K, T>]) -> bool {
+	for (_, request, done) in requests.iter_mut() {
+		poll_opt(request, done);
+	}
+	requests.iter().all(|(_, request, _)| request.is_none())
+}
+
+/// Returns the results of `requests` that [`poll_all`] found answered.
+fn answers<K, T>(requests: Vec<Awaited<K, T>>) -> Vec<(K, Result<T, String>)> {
+	requests.into_iter().filter_map(|(key, _, done)| Some((key, done?))).collect()
+}
+
 /// One in-flight background editor operation driven through [`DefaultInspector`].
 enum Job {
-	/// Opens the mesh in a dedicated resource window.
-	OpenMesh { id: String, req: AsyncRequest<Mesh> },
+	/// Reads what the model is made of, when `id` is one, then the mesh, which bakes it, to open its window.
+	OpenMesh {
+		id: String,
+		/// The files a drop created for the model; `None` when no drop opened it.
+		imported: Option<Vec<String>>,
+		model: Option<AsyncRequest<ModelSource>>,
+		model_done: Option<Result<ModelSource, String>>,
+		mesh: Option<AsyncRequest<Mesh>>,
+		mesh_done: Option<Result<Mesh, String>>,
+	},
+	/// Copies dropped models into a folder, in order.
+	Import {
+		folder: String,
+		replace: bool,
+		files: Vec<Awaited<PathBuf, ModelImport>>,
+	},
+	/// Bakes the models a drop of several added.
+	BakeImported {
+		folder: String,
+		models: Vec<Awaited<String, String>>,
+	},
 	/// Verifies whether an unbaked placed asset actually holds a `Mesh` resource.
 	PlaceMesh {
 		id: String,
@@ -160,6 +197,14 @@ impl Job {
 			| Self::OpenVariantParent { id, .. }
 			| Self::OpenTexture { id, .. }
 			| Self::OpenGym { id, .. } => Some(id.as_str()),
+			Self::Import { files, .. } => {
+				let (file, ..) = files.iter().find(|(_, request, _)| request.is_some())?;
+				file.file_name()?.to_str()
+			}
+			Self::BakeImported { models, .. } => {
+				let (id, ..) = models.iter().find(|(_, request, _)| request.is_some())?;
+				Some(id.as_str())
+			}
 			_ => None,
 		}
 	}
@@ -186,9 +231,44 @@ impl Preparing {
 		{
 			return;
 		}
+		self.read_mesh(inspector, id, None);
+	}
+
+	/// Opens the model `id`, which a drop added by creating the files `created`, as [`Self::open_mesh`] does.
+	pub(super) fn open_imported(&mut self, inspector: &DefaultInspector, id: &str, created: Vec<String>) {
+		self.read_mesh(inspector, id, Some(created));
+	}
+
+	fn read_mesh(&mut self, inspector: &DefaultInspector, id: &str, imported: Option<Vec<String>>) {
+		let url = resource_management::ResourceId::new(id);
+		// A fragment, such as an impostor's, is baked from a model but isn't one.
+		let is_model = url.get_fragment().is_none()
+			&& (IMPORTED_EXTENSIONS.contains(&url.get_asset_type()) || url.get_asset_type() == MESH_PART_ASSET_TYPE);
 		self.jobs.push(Job::OpenMesh {
 			id: id.to_owned(),
-			req: inspector.mesh_async(id),
+			imported,
+			model: is_model.then(|| inspector.model_async(id)),
+			model_done: None,
+			mesh: Some(inspector.mesh_async(id)),
+			mesh_done: None,
+		});
+	}
+
+	/// Starts copying the dropped `files` into `folder`.
+	pub(super) fn import(&mut self, inspector: &DefaultInspector, files: &[PathBuf], folder: &str, replace: bool) {
+		let request = |file: &PathBuf| (file.clone(), Some(inspector.import_model_async(file, folder, replace)), None);
+		self.jobs.push(Job::Import {
+			folder: folder.to_owned(),
+			replace,
+			files: files.iter().map(request).collect(),
+		});
+	}
+
+	/// Starts baking the models `ids`, which a drop added to `folder`.
+	pub(super) fn bake_imported(&mut self, inspector: &DefaultInspector, ids: impl Iterator<Item = String>, folder: &str) {
+		self.jobs.push(Job::BakeImported {
+			folder: folder.to_owned(),
+			models: ids.map(|id| (id.clone(), Some(inspector.class_async(&id)), None)).collect(),
 		});
 	}
 
@@ -376,8 +456,7 @@ impl EditorRuntime {
 		let mut index = 0;
 		while index < self.state.preparing.jobs.len() {
 			let done = match &mut self.state.preparing.jobs[index] {
-				Job::OpenMesh { .. }
-				| Job::PlaceMesh { .. }
+				Job::PlaceMesh { .. }
 				| Job::FrameEntity { .. }
 				| Job::SelectionBounds { .. }
 				| Job::OpenGraph { .. }
@@ -520,25 +599,24 @@ impl EditorRuntime {
 						true
 					}
 				}
+				Job::OpenMesh {
+					model,
+					model_done,
+					mesh,
+					mesh_done,
+					..
+				} => {
+					poll_opt(model, model_done);
+					poll_opt(mesh, mesh_done);
+					model.is_none() && mesh.is_none()
+				}
+				Job::Import { files, .. } => poll_all(files),
+				Job::BakeImported { models, .. } => poll_all(models),
 				Job::Palette(load) => load.poll(),
 			};
 
 			// Poll single-shot request variants directly so we consume their Result once ready.
 			let ready_single = match &self.state.preparing.jobs[index] {
-				Job::OpenMesh { req, .. } => match req.try_recv() {
-					Ok(res) => {
-						let Job::OpenMesh { id, .. } = self.state.preparing.jobs.remove(index) else {
-							unreachable!()
-						};
-						self.state.show_mesh(&mut self.ui.engine, &id, res);
-						true
-					}
-					Err(TryRecvError::Disconnected) => {
-						self.state.preparing.jobs.remove(index);
-						true
-					}
-					Err(TryRecvError::Empty) => false,
-				},
 				Job::PlaceMesh { req, .. } => match req.try_recv() {
 					Ok(res) => {
 						let Job::PlaceMesh { id, root, .. } = self.state.preparing.jobs.remove(index) else {
@@ -746,6 +824,24 @@ impl EditorRuntime {
 					),
 				},
 				Job::PlacePrefab { .. } => {}
+				Job::OpenMesh {
+					id,
+					imported,
+					model_done,
+					mesh_done: Some(mesh),
+					..
+				} => {
+					// A model that can't be read can't be baked either, and the mesh's error says why.
+					let model = model_done.and_then(Result::ok);
+					self.state.show_mesh(&mut self.ui.engine, &id, imported, model, mesh);
+				}
+				Job::Import { folder, replace, files } => {
+					self.state.finish_import(&mut self.ui.engine, &folder, replace, answers(files));
+				}
+				Job::BakeImported { folder, models } => {
+					self.state
+						.finish_baking_imported(&mut self.ui.engine, &folder, answers(models));
+				}
 				Job::OpenTexture {
 					id,
 					bytes_done,

@@ -25,7 +25,11 @@ use std::{
 
 use resource_management::{
 	ResourceManager,
-	asset::{Asset, ModelSource, ResolvedImageSettings, handler::implementations::models::level::bake_level},
+	asset::{
+		Asset, ModelSource, ResolvedImageSettings,
+		handler::implementations::models::level::bake_level,
+		import::{ModelImport, ModelPart},
+	},
 	resource::storage_backend::Query,
 	resources::geometry::mesh::Mesh,
 };
@@ -673,6 +677,55 @@ impl DefaultInspector {
 	/// Change one of the settings with [`Self::set_setting`].
 	pub fn model(&self, id: &str) -> Result<ModelSource, String> {
 		self.model_async(id).recv()
+	}
+
+	/// Non-blocking version of [`Self::import_model`] executed on the interactive asset lane.
+	pub fn import_model_async(&self, file: &std::path::Path, folder: &str, replace: bool) -> AsyncRequest<ModelImport> {
+		let (file, folder) = (file.to_owned(), folder.to_owned());
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"The model could not be added.",
+			async move |assets| assets.import_model(&file, &folder, replace).await,
+		)
+	}
+
+	/// Copies the glTF at `file`, from outside the project, and the files it names into `folder` in a development build.
+	///
+	/// Files that exist with other contents are replaced only with `replace`; see [`ModelImport::Taken`]. Next, read what
+	/// the model holds with [`Self::model`], or bake it with [`Self::mesh`].
+	pub fn import_model(&self, file: &std::path::Path, folder: &str, replace: bool) -> Result<ModelImport, String> {
+		self.import_model_async(file, folder, replace).recv()
+	}
+
+	/// Non-blocking version of [`Self::model_parts`] executed on the interactive asset lane.
+	pub fn model_parts_async(&self, id: &str) -> AsyncRequest<Vec<ModelPart>> {
+		let id = id.to_owned();
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"The model's parts could not be listed.",
+			async move |assets| assets.model_parts(&id).await,
+		)
+	}
+
+	/// Returns the [mesh parts](/docs/reference/assets/mesh-parts) made of nodes of the model `id`, in ID order.
+	pub fn model_parts(&self, id: &str) -> Result<Vec<ModelPart>, String> {
+		self.model_parts_async(id).recv()
+	}
+
+	/// Non-blocking version of [`Self::create_model_parts`] executed on the interactive asset lane.
+	pub fn create_model_parts_async(&self, id: &str, nodes: Vec<String>) -> AsyncRequest<Vec<ModelPart>> {
+		let id = id.to_owned();
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"The model's parts could not be created.",
+			async move |assets| assets.create_model_parts(&id, &nodes).await,
+		)
+	}
+
+	/// Makes a [mesh part](/docs/reference/assets/mesh-parts) of each of the `nodes`, by name, of the model `id`, and
+	/// returns those it created. Next, bake one with [`Self::mesh`].
+	pub fn create_model_parts(&self, id: &str, nodes: Vec<String>) -> Result<Vec<ModelPart>, String> {
+		self.create_model_parts_async(id, nodes).recv()
 	}
 
 	/// Non-blocking version of [`Self::image_settings`] executed on the interactive asset lane.

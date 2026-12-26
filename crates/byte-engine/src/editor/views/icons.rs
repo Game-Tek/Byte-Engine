@@ -69,6 +69,8 @@ pub const NEW_VARIANT: &str = "new-variant";
 pub const PICK_ROOT_MATERIAL: &str = "pick-root-material";
 /// The palette entry that picks the folder what's being created goes in.
 pub const PICK_FOLDER: &str = "pick-folder";
+/// The palette entry that replaces the files of a model that was dropped again.
+pub const REPLACE_MODEL: &str = "replace-model";
 /// The palette entry that lists the levels to browse as a gym.
 pub const BROWSE_GYMS: &str = "browse-gyms";
 /// The palette entry that opens a level as a gym.
@@ -81,7 +83,7 @@ pub const SAVE_WAYPOINT: &str = "save-waypoint";
 pub const FIND_ENTITY: &str = "find-entity";
 
 /// Every purpose the editor draws an icon for.
-pub const PURPOSES: [&str; 33] = [
+pub const PURPOSES: [&str; 34] = [
 	DELETE_ENTITY,
 	CLOSE_TOAST,
 	REMOVE_NODE,
@@ -110,6 +112,7 @@ pub const PURPOSES: [&str; 33] = [
 	NEW_VARIANT,
 	PICK_ROOT_MATERIAL,
 	PICK_FOLDER,
+	REPLACE_MODEL,
 	BROWSE_GYMS,
 	OPEN_GYM,
 	GO_TO_WAYPOINT,

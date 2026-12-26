@@ -293,6 +293,24 @@ says Cmd+K.
     drag a wire, its plug pulls into the nearest socket that takes its type, and letting go plugs it in there. Press Escape in the window, or close it, when you're done. Undo and redo apply
     to the scene, in the game's window.
 
+## Add a model to your project
+
+Bring a glTF model into your asset folder without leaving the editor. This works in development builds, on macOS,
+Windows, and Wayland.
+
+1. Drag one or more `.glb` or `.gltf` files from your file manager over the game's window while the editor is open. A
+   green frame shows that the editor can take them. A red one means that none of the files is a model.
+2. Drop the files, then pick the folder they go in; `/` is the asset folder itself. To put them in a folder that doesn't
+   exist yet, type its path, such as `props/kitchen`, and pick the **New folder** row.
+
+   The editor copies each model with the buffers and textures it names, and bakes it. One model opens in a window of its
+   own, and several are listed in a message once they're ready.
+3. If the folder already has one of the files with other contents, choose what to do. **Pick another folder** leaves the
+   old file alone. **Replace** writes over it, which you can't undo. The settings you gave the old model stay.
+
+A `.gltf` that reads a file from outside its own folder isn't added. Export that model as `.glb`, which holds everything
+in one file.
+
 ## Add a panel for your entities
 
 Give an entity's drawer controls of your own, such as a button that makes a character stumble, or a readout of what

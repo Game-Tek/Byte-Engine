@@ -1,6 +1,7 @@
 //! Choosing what the palette offers: picking and remembering entries, settings, and opening the variants, meshes, and
 //! textures they name — all driven non-blockingly through [`DefaultInspector`].
 
+use resource_management::asset::ModelSource;
 use resource_management::resources::geometry::mesh::Mesh;
 
 use super::*;
@@ -9,7 +10,10 @@ impl EditorState {
 	/// Answers Enter, or a click, on the palette's `entry`: opens a setting's value over the palette to type a new one,
 	/// or closes the palette and [`Self::choose`]s the entry.
 	pub(super) fn pick_entry(&mut self, engine: &mut Engine<Shell>, entry: &views::palette::Entry) {
-		self.remember(entry);
+		// What an import asks is about its own files, so the answer is no guide to the next one.
+		if !matches!(entry.kind, views::palette::Kind::Replace | views::palette::Kind::OtherFolder) {
+			self.remember(entry);
+		}
 		let layers = &mut engine.ctx_mut().layers;
 		if let Some(setting) = views::palette::Setting::new(entry) {
 			layers.push(Layer::Setting(setting));
@@ -35,7 +39,17 @@ impl EditorState {
 			}
 			return;
 		}
-		self.choose(engine, entry, false);
+		match palette {
+			Some(views::palette::Scope::Import(files)) => self.import(&files, &entry.label, false),
+			Some(views::palette::Scope::Replace { files, folder, .. }) => {
+				if entry.kind == views::palette::Kind::Replace {
+					self.import(&files, &folder, true);
+				} else {
+					self.open_palette(engine, None, views::palette::Scope::Import(files));
+				}
+			}
+			_ => self.choose(engine, entry, false),
+		}
 	}
 
 	/// Opens the palette on `scope` immediately with local entries, and populates asset-backed entries asynchronously
@@ -64,6 +78,14 @@ impl EditorState {
 					)
 				})
 				.collect(),
+			// The answer that loses nothing comes first, so Enter alone replaces no file.
+			views::palette::Scope::Replace { .. } => vec![
+				views::palette::Entry::new("Pick another folder", views::palette::Kind::OtherFolder),
+				views::palette::Entry {
+					detail: "Can't be undone".to_owned(),
+					..views::palette::Entry::new("Replace", views::palette::Kind::Replace)
+				},
+			],
 			views::palette::Scope::Configure => self
 				.inspector
 				.configuration_parameters()
@@ -188,7 +210,7 @@ impl EditorState {
 			views::palette::Kind::ToggleSnapGrid => {
 				engine.ctx_mut().snap.grid = engine.ctx().snap.grid.toggled();
 			}
-			views::palette::Kind::Folder => {}
+			views::palette::Kind::Folder | views::palette::Kind::Replace | views::palette::Kind::OtherFolder => {}
 			_ => self.spawn_carry(engine, entry, held),
 		}
 	}
@@ -199,7 +221,28 @@ impl EditorState {
 	}
 
 	/// Shows the read mesh `id` in a window of its own, on the stage, framed by the box that holds it.
-	pub(super) fn show_mesh(&mut self, engine: &mut Engine<Shell>, id: &str, read: Result<Mesh, String>) {
+	/// `model` describes what it's made of, for a glTF or a part of one, and `imported` lists the files a drop created for it.
+	pub(super) fn show_mesh(
+		&mut self,
+		engine: &mut Engine<Shell>,
+		id: &str,
+		imported: Option<Vec<String>>,
+		model: Option<ModelSource>,
+		read: Result<Mesh, String>,
+	) {
+		if imported.is_some()
+			&& let Some(model) = &model
+			&& model.nodes.iter().all(|node| node.triangles == 0)
+		{
+			let clips = model.clips.len();
+			let holds = match clips {
+				0 => "It holds no mesh and no animation.".to_owned(),
+				1 => "It holds 1 animation clip and no mesh.".to_owned(),
+				_ => format!("It holds {clips} animation clips and no mesh."),
+			};
+			engine.ctx_mut().toasts.post(log::Level::Info, &format!("Added '{id}'. {holds}"));
+			return;
+		}
 		let mesh = read.and_then(|resource| {
 			let bounds = resource.bounding_box().ok_or_else(|| {
 				"It has no primitives. The most likely cause is a model without geometry. Bake it again from a model that has some.".to_owned()
@@ -210,6 +253,9 @@ impl EditorState {
 			Ok(mesh) => {
 				let bounds = mesh.bounds;
 				self.queue_resource(id, Layer::Mesh(mesh), Some(PendingPreview::Mesh(bounds)));
+			}
+			Err(error) if imported.is_some() => {
+				toast_failure(engine, &format!("'{id}' was added, but it couldn't be baked. {error}"));
 			}
 			Err(error) => toast_failure(engine, &format!("The editor couldn't preview '{id}'. {error}")),
 		}

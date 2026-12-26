@@ -18,6 +18,7 @@ mod bake_memory;
 pub mod bake_state;
 pub mod handler;
 pub(crate) mod hull;
+pub mod import;
 pub mod impostor;
 pub mod intercept;
 pub mod manager;

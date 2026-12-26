@@ -3,7 +3,7 @@
 //! The pure functions here build the IDs and source text; [`create`] reads what it needs from the application's
 //! sources and writes the result through the inspector, which creates the folder when it doesn't exist.
 
-use resource_management::asset::Asset;
+use resource_management::asset::{Asset, import::free_stem};
 use serde_json::{Value, json};
 
 use super::views::palette::{self, Create};
@@ -110,19 +110,6 @@ fn root_graph(material: &Value) -> Option<String> {
 	material.get("graph")?.as_str().map(str::to_owned)
 }
 
-/// The first of `base`, `base 2`, `base 3`, and so on, in `folder`, for which `taken` is false. The asset directory's
-/// own folder, `/`, adds nothing to the ID.
-fn free_stem(folder: &str, base: &str, taken: impl Fn(&str) -> bool) -> String {
-	let folder = folder.strip_prefix('/').unwrap_or(folder);
-	(1..)
-		.map(|n| match n {
-			1 => format!("{folder}{base}"),
-			n => format!("{folder}{base} {n}"),
-		})
-		.find(|stem| !taken(stem))
-		.expect("An unbounded count always finds a free name.")
-}
-
 /// The source of a level with no entities, which a new level starts as.
 const EMPTY_LEVEL: &str = "{\n\t\"entities\": []\n}\n";
 
@@ -163,16 +150,6 @@ pub(super) fn pretty(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn a_new_asset_takes_the_first_name_free_in_its_folder() {
-		assert_eq!(free_stem("/", "untitled", |_| false), "untitled");
-		let taken = ["levels/untitled", "levels/untitled 2", "untitled 3"];
-		assert_eq!(
-			free_stem("levels/", "untitled", |stem| taken.contains(&stem)),
-			"levels/untitled 3"
-		);
-	}
 
 	#[test]
 	fn a_new_material_names_its_graph_and_declares_no_parameters() {

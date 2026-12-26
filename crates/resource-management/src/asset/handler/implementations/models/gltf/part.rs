@@ -4,7 +4,7 @@ use super::*;
 const MESH_PARTS_DOCS_PATH: &str = "reference/assets/mesh-parts";
 
 /// The asset type of a mesh part: a file that names one node of a model.
-pub(crate) const MESH_PART_ASSET_TYPE: &str = "mesh.bead";
+pub const MESH_PART_ASSET_TYPE: &str = "mesh.bead";
 
 /// The model settings a part may replace. The others, such as `asset` and `images`, belong to the model, whose
 /// materials and images every part shares.

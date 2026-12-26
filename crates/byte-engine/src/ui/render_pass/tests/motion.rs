@@ -97,6 +97,38 @@ fn ui_fragment_besl_vm_a_translating_rounded_card_matches_still_cards_along_its_
 }
 
 #[test]
+fn ui_fragment_besl_vm_a_moving_stroked_panel_matches_still_along_its_path_and_skips_interior() {
+	let stroked = UiPrimitive {
+		bounds: [20.0, 20.0, 120.0, 100.0],
+		color: [0.8, 0.8, 0.9, 1.0],
+		a: [20.0, 20.0, 100.0, 80.0],
+		data0: shape_bits(4.0, true, true),
+		radii: [12.0; 4],
+		sides: [1.0; 4],
+		header: UI_KIND_RECT,
+	};
+	let mut table = UiMaskTable::default();
+	let mask = moving_mask(
+		&mut table,
+		draw_motion([1.0, 0.0, 0.0, 1.0], [10.0, 0.0], [20.0; 2], [100.0, 80.0]),
+		FULL_SHUTTER,
+	);
+	let record = table.motion_of(mask).unwrap();
+	let mut moving = UiFragmentVm::moving(&[masked(stroked, mask)], table.entries(), None);
+	let mut still = UiFragmentVm::new(&[stroked], &[UiClipMaskEntry::NONE], None);
+	// Deep interior stays completely transparent across the shutter.
+	assert_eq!(moving.at(0, [70.5, 60.5])[3], 0.0);
+	let mut worst = 0.0f32;
+	for y in (18..102).step_by(4) {
+		for x in (18..134).step_by(4) {
+			let p = [x as f32 + 0.5, y as f32 + 0.5];
+			worst = worst.max((moving.at(0, p)[3] - still_average(&mut still, 0, p, record.translation, 64)).abs());
+		}
+	}
+	assert!(worst < 0.08, "worst={worst}");
+}
+
+#[test]
 fn ui_fragment_besl_vm_a_moving_glyph_matches_still_glyphs_along_its_path() {
 	if !TextSystem::new().has_font() {
 		return;

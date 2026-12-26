@@ -75,6 +75,7 @@ impl MotionBlurPassSettings {
 /// moving elements.
 pub struct MotionBlur {
 	configured: Configured<MotionBlurPassSettings>,
+	dirty: bool,
 }
 
 impl MotionBlur {
@@ -82,12 +83,13 @@ impl MotionBlur {
 	pub fn new(settings: MotionBlurPassSettings, configuration: ConfigurationPort) -> Self {
 		Self {
 			configured: Configured::new(configuration, MotionBlurPassSettings::SETTINGS, settings),
+			dirty: false,
 		}
 	}
 
 	/// Applies the runtime updates queued on the configuration port.
 	pub fn drain(&mut self) {
-		self.configured.drain();
+		self.dirty |= self.configured.drain();
 	}
 
 	/// Returns the settings every pass draws with this frame under the player's `motion` preference. Under reduced
@@ -118,6 +120,14 @@ impl RenderFeature for MotionBlur {
 
 	fn update(&mut self) {
 		self.drain();
+	}
+
+	fn take_scene_dirty(&mut self) -> crate::rendering::render_pass::SceneDirty {
+		if std::mem::take(&mut self.dirty) {
+			crate::rendering::render_pass::SceneDirty::Full
+		} else {
+			crate::rendering::render_pass::SceneDirty::None
+		}
 	}
 }
 

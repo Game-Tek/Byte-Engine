@@ -1443,6 +1443,7 @@ impl RenderCache {
 		contents.motion_interval =
 			std::mem::replace(&mut self.motion_interval, crate::simulation::time::MediaTime::ZERO).as_seconds_f32();
 		self.settle_motion = false;
+		let frame_bounds = Geometry::new(Location3::new(0, 0, 0), size);
 		let RenderContents {
 			elements,
 			curve_elements,
@@ -1539,8 +1540,8 @@ impl RenderCache {
 			if incremental && local_unchanged && self.dirty_stamps[index] != stamp {
 				// Neither its geometry nor its content changed: the retained entry and footprint hold.
 				next_footprints[index] = previous_footprint;
-				if paints {
-					join(painted, previous_footprint.and_then(|footprint| footprint.rect));
+				if paints && let Some(footprint) = previous_footprint.filter(|footprint| footprint.opacity > 0.0) {
+					join(painted, footprint.rect.and_then(|rect| rect.intersect(frame_bounds)));
 				}
 				counts.advance(&retained_element.primitive);
 				continue;
@@ -1605,7 +1606,9 @@ impl RenderCache {
 				Some((motion, swept)) => {
 					// Motion blur spans both endpoints, so `swept` covers both damage and painted area.
 					damage.extend(swept);
-					join(painted, swept);
+					if paints && (footprint.opacity > 0.0 || previous_footprint.is_some_and(|previous| previous.opacity > 0.0)) {
+						join(painted, swept.and_then(|rect| rect.intersect(frame_bounds)));
+					}
 					self.moving.push((index, swept));
 					motions.push(motion);
 					motions.len() as u32
@@ -1622,8 +1625,8 @@ impl RenderCache {
 					0
 				}
 			};
-			if paints {
-				join(painted, footprint.rect);
+			if paints && footprint.opacity > 0.0 {
+				join(painted, footprint.rect.and_then(|rect| rect.intersect(frame_bounds)));
 			}
 			next_footprints[index] = Some(footprint);
 			let clip_mask_index = clip_mask.and_then(|mask| {

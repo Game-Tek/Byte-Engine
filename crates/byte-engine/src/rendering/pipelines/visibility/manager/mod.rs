@@ -477,21 +477,24 @@ impl VisibilityRuntimeSettings {
 	}
 
 	/// Drains every runtime configuration port, constraining features left out of the baked shaders.
-	fn drain(&mut self, features: VisibilityFeatures) {
-		self.lod.drain();
-		self.ambient_occlusion.drain();
-		self.gtao.drain();
-		self.cortao.drain();
-		self.gi.drain();
-		self.surfel_gi.drain();
-		self.probe_gi.drain();
-		self.reflections.drain();
-		self.shading_rate.drain();
+	/// Returns whether any runtime setting was applied.
+	fn drain(&mut self, features: VisibilityFeatures) -> bool {
+		let mut changed = false;
+		changed |= self.lod.drain();
+		changed |= self.ambient_occlusion.drain();
+		changed |= self.gtao.drain();
+		changed |= self.cortao.drain();
+		changed |= self.gi.drain();
+		changed |= self.surfel_gi.drain();
+		changed |= self.probe_gi.drain();
+		changed |= self.reflections.drain();
+		changed |= self.shading_rate.drain();
 		// A feature left out of the shaders stays off, whatever the runtime asks for.
-		self.contact_shadow.drain_constrained(|mut settings| {
+		changed |= self.contact_shadow.drain_constrained(|mut settings| {
 			settings.enabled = built_in_or_off(settings.enabled, features.contact_shadows, CONTACT_SHADOWS_ENABLED_PARAMETER);
 			settings
 		});
+		changed
 	}
 }
 
@@ -1068,6 +1071,10 @@ struct VisibilityWorld {
 	/// Instance range and prior count changed since the last VSM update so removals also invalidate pages.
 	virtual_shadow_changes: std::ops::Range<usize>,
 	virtual_shadow_records: usize,
+	/// Set whenever world creation messages arrive in [`Self::update`] so static scene caching invalidates.
+	scene_dirty: bool,
+	/// Frame key already adopted by [`Self::adopt_and_check_dirty`] so [`Self::prepare`] avoids double-adopting it.
+	adopted_frame: Option<ghi::FrameKey>,
 	/// Runtime-configurable pass settings drained before sink recording.
 	runtime_settings: VisibilityRuntimeSettings,
 	/// Whether the device traces rays, which surfel GI and probe GI need to light a frame.
@@ -1391,6 +1398,8 @@ impl VisibilityPipelineManager {
 				surfel_exposure: 1.0,
 				recorded_indirect_diffuse: None,
 				warnings: ReportedWarnings::default(),
+				scene_dirty: true,
+				adopted_frame: None,
 				scene: VisibilityScene {
 					scene_mesh_instances: StableVec::new(),
 					deform_states: DeformStates::default(),
@@ -1426,13 +1435,16 @@ impl VisibilityPipelineManager {
 impl VisibilityWorld {
 	/* Scene changes */
 
-	/// Applies per-frame scene edits (poses, transforms, deletions) before drawing.
-	fn adopt_scene_updates(&mut self, transforms: &ShownTransforms) {
+	/// Applies per-frame scene edits (poses, transforms, deletions) before drawing, returning whether anything changed.
+	fn adopt_scene_updates(&mut self, transforms: &ShownTransforms) -> bool {
 		// Whether anything the instances are rebuilt from changed.
 		let mut changed = false;
+		let mut pose_changed = false;
 		// Skinned poses are read each frame in `deform_instances`, so pose updates do not stale instance lists.
 		while let Some(message) = self.pose_listener.read() {
-			self.scene.write_skinned_pose(message.handle(), message.global_matrices());
+			pose_changed |= self
+				.scene
+				.write_skinned_pose(message.handle(), message.global_matrices());
 		}
 		while let Some(message) = self.material_parameter_listener.read() {
 			self.material_parameters.receive(message);
@@ -1467,10 +1479,12 @@ impl VisibilityWorld {
 				self.refresh_instance_lightmaps();
 			}
 		}
+		let terrain_changed = !self.terrain_changes.is_empty();
 		self.flush_terrain_changes(transforms);
 		if changed {
 			self.instances_changed();
 		}
+		changed || pose_changed || moved || terrain_changed
 	}
 
 	/// Marks instance lists stale for full rebuild next frame (call on entity/resource/material changes).
@@ -1817,9 +1831,9 @@ impl VisibilityWorld {
 		}
 	}
 
-	/// Drains runtime AO/GI/shadow/LOD configuration ports before sink recording.
-	fn apply_runtime_settings(&mut self) {
-		self.runtime_settings.drain(self.settings.features());
+	/// Drains runtime AO/GI/shadow/LOD configuration ports before sink recording, returning whether any setting changed.
+	fn apply_runtime_settings(&mut self) -> bool {
+		let changed = self.runtime_settings.drain(self.settings.features());
 		let gi = self.runtime_settings.gi.settings();
 		crate::rendering::warn_once(
 			&mut self.warnings.surfel_gi_fallback,
@@ -1835,6 +1849,7 @@ impl VisibilityWorld {
 				)
 			},
 		);
+		changed
 	}
 
 	/// Rebuilds or incrementally follows active instance lists from ready renderables across `alley` lanes ([`super::geometry::instance_rebuild`]),

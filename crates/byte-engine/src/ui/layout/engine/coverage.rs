@@ -31,8 +31,8 @@ pub(super) fn cover(
 	blurred.clear();
 	let frame = Geometry::new(Location3::new(0, 0, 0), viewport);
 	for element in elements {
-		let (solid, blur) = element_coverage(element, clip_masks);
-		if let Some(rect) = solid.and_then(|rect| rect.intersect(frame)) {
+		let (solids, blur) = element_coverage(element, clip_masks);
+		for rect in solids.into_iter().flatten().filter_map(|rect| rect.intersect(frame)) {
 			insert_opaque(opaque, rect);
 		}
 		if let Some(rect) = blur.and_then(|rect| rect.intersect(frame)) {
@@ -41,21 +41,22 @@ pub(super) fn cover(
 	}
 }
 
-/// Returns the rectangle `element` covers opaquely and the one it covers with a backdrop blur, each `None` when it
-/// covers none.
-fn element_coverage(element: &RenderElement, clip_masks: &[ClipMask]) -> (Option<Geometry>, Option<Geometry>) {
+/// Returns up to two axis-aligned interior rectangles `element` covers opaquely (the wide and tall inner bands of a
+/// rounded box) and the rectangle it covers with a backdrop blur.
+fn element_coverage(element: &RenderElement, clip_masks: &[ClipMask]) -> ([Option<Geometry>; 2], Option<Geometry>) {
 	let placement = &element.placement;
 	// Motion blur averages a moving element over its path, and a faded one lets the backdrop through, so neither
 	// covers anything whole.
 	if placement.motion != 0 || placement.opacity < 1.0 {
-		return (None, None);
+		return ([None, None], None);
 	}
 	let scale = placement.scale;
 	let display = Geometry::new(placement.position, placement.size);
 	// Only an unturned rectangle keeps an axis-aligned interior; a sector or trapezoid has none of the box's corners.
 	let solid_shape = placement.rotation.is_none() && element.shape.is_none();
 	let mut corners: Option<[[f32; 2]; 4]> = None;
-	let mut solid: Option<Geometry> = None;
+	let mut solid = [None, None];
+	let mut solid_area = 0.0f32;
 	let mut blur = None;
 	let mut blur_seen = false;
 	for layer in element.style.layers() {
@@ -95,36 +96,47 @@ fn element_coverage(element: &RenderElement, clip_masks: &[ClipMask]) -> (Option
 			.clip_mask
 			.and_then(|index| clip_masks.get(index.get() as usize - 1).copied());
 		let candidate = opaque_interior(display, feather, corners, placement.clip, mask);
-		if candidate.is_some_and(|candidate| solid.is_none_or(|solid| area(candidate) > area(solid))) {
+		let candidate_area = union_area(candidate);
+		if candidate_area > solid_area {
 			solid = candidate;
+			solid_area = candidate_area;
 		}
 	}
 	(solid, blur)
 }
 
-/// Returns the largest rectangle inside the rounded `display` box, faded in by `feather`, that `clip` and `mask` leave
-/// whole, or `None` when nothing is left.
+/// Returns the wide and tall interior rectangles inside the rounded `display` box, faded in by `feather`, that `clip`
+/// and `mask` leave whole. Keeping both bands preserves opaque coverage up to the full edges of tall drawers and wide
+/// bars without over-reporting their rounded corners.
 fn opaque_interior(
 	display: Geometry,
 	feather: EdgeFeather,
 	corners: [[f32; 2]; 4],
 	clip: Option<Geometry>,
 	mask: Option<ClipMask>,
-) -> Option<Geometry> {
+) -> [Option<Geometry>; 2] {
 	let own = bands(display, feather, corners);
 	let Some(mask) = mask else {
-		return own
-			.into_iter()
-			.flatten()
-			.filter_map(|band| clipped(band, clip))
-			.max_by(|a, b| area(*a).total_cmp(&area(*b)));
+		return own.map(|band| band.and_then(|rect| clipped(rect, clip)));
 	};
 	let masked = bands(mask.geometry, mask.feather, mask.corners);
-	own.into_iter()
-		.flatten()
-		.flat_map(|band| masked.into_iter().flatten().filter_map(move |limit| band.intersect(limit)))
-		.filter_map(|rect| clipped(rect, clip))
-		.max_by(|a, b| area(*a).total_cmp(&area(*b)))
+	own.map(|band| {
+		let band = band?;
+		masked
+			.into_iter()
+			.flatten()
+			.filter_map(|limit| band.intersect(limit).and_then(|rect| clipped(rect, clip)))
+			.max_by(|a, b| area(*a).total_cmp(&area(*b)))
+	})
+}
+
+/// Returns the combined area of up to two rectangles (subtracting their overlap when both exist).
+fn union_area(rects: [Option<Geometry>; 2]) -> f32 {
+	match rects {
+		[Some(a), Some(b)] => area(a) + area(b) - a.intersect(b).map_or(0.0, area),
+		[Some(a), None] | [None, Some(a)] => area(a),
+		[None, None] => 0.0,
+	}
 }
 
 /// Returns the two bands of `rect` that leave out its rounded corners, after insetting it by `feather`: one spans the

@@ -90,6 +90,10 @@ impl<F: RenderFeature> InstalledFeature for InstalledStep<F> {
 		self.0.feature_needs_frame()
 	}
 
+	fn take_scene_dirty(&mut self) -> super::SceneDirty {
+		self.0.take_feature_scene_dirty()
+	}
+
 	fn feature_mut(&mut self) -> &mut dyn std::any::Any {
 		self.0.feature_any()
 	}

@@ -8,6 +8,7 @@ pub struct DebugSceneManager {
 	debug_meshes: DebugMeshStore,
 	helpers: Option<super::helpers::HelperStore>,
 	meshes: DebugMeshes,
+	dirty: bool,
 }
 
 impl DebugSceneManager {
@@ -22,6 +23,7 @@ impl DebugSceneManager {
 			debug_meshes: DebugMeshStore::new(listener, delete_listener),
 			helpers: None,
 			meshes: DebugMeshes::new(context),
+			dirty: false,
 		}
 	}
 
@@ -42,16 +44,25 @@ impl DebugSceneManager {
 
 	/// Polls helper configuration and overlay updates for render-on-demand wakeup.
 	pub(crate) fn poll_helper_changes(&mut self) -> bool {
-		self.helpers
+		let changed = self
+			.helpers
 			.as_mut()
-			.is_some_and(super::helpers::HelperStore::poll_changes)
+			.is_some_and(super::helpers::HelperStore::poll_changes);
+		self.dirty |= changed;
+		changed
 	}
 
-	/// Adopts scene helper creations, updates, deletions, and resolved transforms for the current frame.
+	/// Adopts debug mesh and scene helper creations, updates, deletions, and resolved transforms for the current frame.
 	pub(crate) fn update_helpers(&mut self, transforms: &crate::rendering::ShownTransforms) {
+		self.dirty |= self.debug_meshes.update();
 		if let Some(helpers) = &mut self.helpers {
-			helpers.update(transforms);
+			self.dirty |= helpers.update(transforms);
 		}
+	}
+
+	/// Reports and clears whether retained debug meshes or scene helpers changed since the last check.
+	pub(crate) fn take_dirty(&mut self) -> bool {
+		std::mem::take(&mut self.dirty)
 	}
 
 	/// Visits all enabled scene-helper meshes visible to `sink`.
@@ -64,7 +75,7 @@ impl DebugSceneManager {
 	/// Applies pending lifecycle messages once and reuses the retained scene for every later sink in that frame.
 	pub(crate) fn debug_meshes(&mut self, frame: ghi::FrameKey) -> impl Iterator<Item = DebugMesh> + '_ {
 		if self.frame != Some(frame) {
-			self.debug_meshes.update();
+			self.dirty |= self.debug_meshes.update();
 			self.frame = Some(frame);
 		}
 
@@ -107,8 +118,9 @@ impl DebugMeshStore {
 		}
 	}
 
-	/// Applies valid creations and replacements before terminal deletions.
-	fn update(&mut self) {
+	/// Applies valid creations and replacements before terminal deletions, returning whether retained meshes changed.
+	fn update(&mut self) -> bool {
+		let mut changed = false;
 		while let Some(message) = self.listener.read() {
 			let handle = message.handle();
 			let debug_mesh = message.into_data();
@@ -116,12 +128,16 @@ impl DebugMeshStore {
 				match self.creations.get(&handle) {
 					Some(&creation) => {
 						let index = self.index_of(creation);
-						self.meshes[index].1 = debug_mesh;
+						if self.meshes[index].1 != debug_mesh {
+							self.meshes[index].1 = debug_mesh;
+							changed = true;
+						}
 					}
 					None => {
 						self.creations.insert(handle, self.next_creation);
 						self.meshes.push((self.next_creation, debug_mesh));
 						self.next_creation += 1;
+						changed = true;
 					}
 				}
 			} else {
@@ -134,8 +150,10 @@ impl DebugMeshStore {
 			if let Some(creation) = self.creations.remove(message.handle()) {
 				let index = self.index_of(creation);
 				self.meshes.remove(index);
+				changed = true;
 			}
 		}
+		changed
 	}
 
 	/// Finds a retained mesh by its creation number. Meshes stay sorted by it, because new ones are only appended.

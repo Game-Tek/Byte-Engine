@@ -76,6 +76,25 @@ texture_coordinate: fn (ui: Ui, index: u32, pixel: vec2f) -> vec2f {
 	);
 }
 
+// Reports whether the axis-aligned box spanning `p0` and `p1` lies strictly inside either the tall or wide inner band
+// of `rect` (inset by `pad` and corner `radii`). Under rotation-free motion (`angle == 0`, no shear), `point(t)` is
+// monotone along each axis, so any shutter path whose endpoints lie in one band stays inside that band for all `t`.
+both_in_rounded_bands: fn (rect: vec4f, radii: vec4f, pad: f32, p0: vec2f, p1: vec2f) -> bool {
+	let lo: vec2f = min(p0, p1);
+	let hi: vec2f = max(p0, p1);
+	let left: f32 = rect.x + pad;
+	let right: f32 = rect.x + rect.z - pad;
+	let top: f32 = rect.y + pad;
+	let bottom: f32 = rect.y + rect.w - pad;
+	let r_left: f32 = max(radii.x, radii.w);
+	let r_right: f32 = max(radii.y, radii.z);
+	let r_top: f32 = max(radii.x, radii.y);
+	let r_bottom: f32 = max(radii.z, radii.w);
+	let in_tall: bool = lo.x >= left + r_left && hi.x <= right - r_right && lo.y >= top && hi.y <= bottom;
+	let in_wide: bool = lo.x >= left && hi.x <= right && lo.y >= top + r_top && hi.y <= bottom - r_bottom;
+	return in_tall || in_wide;
+}
+
 // Whether a translating rectangle fill or backdrop blur covers `pixel` whole all through the shutter.
 // The shape is convex, so a pixel it covers at both ends of a straight path it covers all along it.
 covers_through_shutter: fn (ui: Ui, index: u32, pixel: vec2f, translation: vec2f) -> bool {
@@ -116,7 +135,7 @@ main: fn(input: StageInput, pipeline_input: interface {
 
 	// One sample per unit of the primitive's softness along the farthest any of its points travels, up to
 	// the record's sample count, at the middle of equal shares of the shutter. A shadow is as soft as its
-	// sigma. A fill a translation keeps covering needs one sample, at mid shutter.
+	// sigma. A fill a translation or resize keeps covering needs one sample; a stroke's empty interior returns 0.
 	let softness: f32 = 1.0;
 	when kind == 10 || kind == 11 {
 		true => {
@@ -127,14 +146,66 @@ main: fn(input: StageInput, pipeline_input: interface {
 	let samples: u32 = u32(clamp(ceil(record.y / softness), 1.0, max(record.z, 1.0)));
 	let first: f32 = 0.5 / f32(samples);
 	let translates: bool = record.x == 0.0 && scale.x == 0.0 && scale.y == 0.0 && scale.z == 0.0 && scale.w == 0.0;
-	when translates {
+	let axis_aligned: bool = record.x == 0.0 && scale.y == 0.0 && scale.z == 0.0
+		&& (1.0 + scale.x) > 0.0001 && (1.0 + scale.w) > 0.0001;
+	when axis_aligned && kind <= 1 {
 		true => {
-			when covers_through_shutter(ui, index, pixel, vec2f(placement.z, placement.w)) {
-				true => {
-					samples = 1;
-					first = 0.5;
+			let shape: u32 = ui.primitives[index].data0;
+			let rect: vec4f = ui.primitives[index].a;
+			let radii: vec4f = when has_radii(shape) {
+				true => { vec4f(ui.primitives[index].radii) }
+				false => { vec4f(0.0, 0.0, 0.0, 0.0) }
+			};
+			let end_point: vec2f = when translates {
+				true => { pixel - vec2f(placement.z, placement.w) }
+				false => {
+					vec2f(
+						placement.x + (pixel.x - placement.z - placement.x) / (1.0 + scale.x),
+						placement.y + (pixel.y - placement.w - placement.y) / (1.0 + scale.w)
+					)
 				}
-				false => {}
+			};
+			when kind == 0 && has_stroke(shape) {
+				true => {
+					// Pixels strictly inside a stroked rectangle's hole across the whole shutter have zero coverage.
+					let sides: vec4f = vec4f(ui.primitives[index].sides);
+					let inner_rect: vec4f = vec4f(
+						rect.x + sides.w,
+						rect.y + sides.x,
+						rect.z - sides.y - sides.w,
+						rect.w - sides.x - sides.z
+					);
+					when inner_rect.z > 0.0 && inner_rect.w > 0.0
+						&& both_in_rounded_bands(inner_rect, radii, 2.0, pixel, end_point)
+					{
+						true => {
+							samples = 0;
+						}
+						false => {}
+					}
+				}
+				false => {
+					let static_clip: bool = edges.x == 0.0 && edges.y == 0.0 && edges.z == 0.0 && edges.w == 0.0;
+					when static_clip && fade_mask(shape) == 0
+						&& both_in_rounded_bands(rect, radii, 2.0, pixel, end_point)
+					{
+						true => {
+							samples = 1;
+							first = 0.5;
+						}
+						false => {
+							when translates && static_clip && fade_mask(shape) == 0
+								&& covers_through_shutter(ui, index, pixel, vec2f(placement.z, placement.w))
+							{
+								true => {
+									samples = 1;
+									first = 0.5;
+								}
+								false => {}
+							}
+						}
+					}
+				}
 			}
 		}
 		false => {}
@@ -146,12 +217,22 @@ main: fn(input: StageInput, pipeline_input: interface {
 	let coverage: f32 = 0.0;
 	for (let sample: u32 = 0; sample < samples; sample = sample + 1) {
 		let t: f32 = first + f32(sample) / f32(samples);
-		// A translation, which is what scrolling and sliding are, is undone by one subtraction. Only a turn or a
-		// change of size pays for the warp's sine, cosine, and inverse.
+		// A translation is undone by one subtraction; an axis-aligned resize divides without trig; only a turn or shear
+		// pays for the full warp's sine, cosine, and matrix inverse.
 		let point: vec2f = pixel - vec2f(placement.z, placement.w) * t;
 		when !translates {
 			true => {
-				point = motion_warp(ui, motion, pixel, t);
+				when axis_aligned {
+					true => {
+						point = vec2f(
+							placement.x + (pixel.x - placement.z * t - placement.x) / (1.0 + scale.x * t),
+							placement.y + (pixel.y - placement.w * t - placement.y) / (1.0 + scale.w * t)
+						);
+					}
+					false => {
+						point = motion_warp(ui, motion, pixel, t);
+					}
+				}
 			}
 			false => {}
 		}

@@ -57,6 +57,8 @@ pub struct ParticleManager {
 	simulated_time: f64,
 	last_frame_time: Option<MediaTime>,
 	seed: u32,
+	scene_dirty: bool,
+	adopted_frame: Option<ghi::FrameKey>,
 }
 
 /// The `EmitterState` struct is one live emitter's CPU state.
@@ -215,13 +217,17 @@ impl ParticleManager {
 			simulated_time: 0.0,
 			last_frame_time: None,
 			seed: 0,
+			scene_dirty: true,
+			adopted_frame: None,
 		}
 	}
 
-	/// Applies emitter creations, replacements, and deletions published since the last call. A new emitter starts
-	/// where `transforms` shows its handle.
-	fn adopt_messages(&mut self, transforms: &ShownTransforms) {
+	/// Applies emitter creations, replacements, and deletions published since the last call, returning whether any
+	/// emitter changed. A new emitter starts where `transforms` shows its handle.
+	fn adopt_messages(&mut self, transforms: &ShownTransforms) -> bool {
+		let mut changed = false;
 		while let Some(message) = self.emitter_listener.read() {
+			changed = true;
 			let handle = message.handle();
 			let emitter = message.into_data();
 			let system = self.system_index(&emitter.system);
@@ -266,6 +272,7 @@ impl ParticleManager {
 		while let Some(message) = self.deletions_listener.read() {
 			let handle = message.into_handle();
 			if let Some(state) = self.emitters.remove(&handle) {
+				changed = true;
 				remove_system_emitter(&mut self.systems[state.system as usize].emitters, handle);
 				if state.slot.is_none() {
 					self.unassigned_emitters -= 1;
@@ -273,6 +280,7 @@ impl ParticleManager {
 				release(&mut self.systems, state, self.simulated_time);
 			}
 		}
+		changed
 	}
 
 	/// Returns the index of the system `id`, requesting it from the loader the first time an emitter names it, and
@@ -295,9 +303,11 @@ impl ParticleManager {
 		(self.systems.len() - 1) as u32
 	}
 
-	/// Creates the GPU pools of systems that finished loading.
-	fn adopt_loaded_systems(&mut self, frame: &mut ghi::implementation::Frame) {
+	/// Creates the GPU pools of systems that finished loading, returning whether any system completed.
+	fn adopt_loaded_systems(&mut self, frame: &mut ghi::implementation::Frame) -> bool {
+		let mut changed = false;
 		while let Some(event) = self.systems_loader.poll() {
+			changed = true;
 			match event {
 				Event::Ready { key, resident } => {
 					if let Some(entry) = self.systems.iter_mut().find(|entry| entry.id == key) {
@@ -314,6 +324,7 @@ impl ParticleManager {
 				}
 			}
 		}
+		changed
 	}
 
 	/// Frees slots whose last particle has died, then gives slots to emitters whose system is ready.
@@ -578,11 +589,43 @@ fn write_frame_data(
 impl PipelineManager for ParticleManager {
 	/// Drains world messages every tick, so a window that draws no frames never holds back the world's channels.
 	fn update(&mut self, transforms: &ShownTransforms) {
-		self.adopt_messages(transforms);
+		self.scene_dirty |= self.adopt_messages(transforms);
 	}
 
 	fn has_in_place_motion(&self) -> bool {
 		!self.emitters.is_empty()
+	}
+
+	fn adopt_and_check_dirty(
+		&mut self,
+		frame: &mut ghi::implementation::Frame,
+		_sinks: &[Sink],
+		transforms: &ShownTransforms,
+		_background: &mut crate::rendering::SceneBackgroundFrame<'_>,
+		_fields: &crate::rendering::fields::Fields,
+	) -> crate::rendering::render_pass::SceneDirty {
+		let mut changed = std::mem::take(&mut self.scene_dirty);
+		changed |= self.adopt_messages(transforms);
+		for (handle, transform) in transforms.changed() {
+			if let Some(state) = self.emitters.get_mut(handle) {
+				state.model = transform.get_matrix().into();
+				changed = true;
+			}
+		}
+		changed |= self.adopt_loaded_systems(frame);
+		self.adopted_frame = Some(frame.key());
+
+		let loading = self
+			.systems
+			.iter()
+			.any(|entry| matches!(entry.load, SystemLoad::Loading));
+		let waiting_pipeline =
+			!self.emitters.is_empty() && self.pipeline_manager.pipeline(self.prepare_pipeline).is_none();
+		if changed || loading || waiting_pipeline {
+			crate::rendering::render_pass::SceneDirty::Full
+		} else {
+			crate::rendering::render_pass::SceneDirty::None
+		}
 	}
 
 	/// Advances the simulation clock, then records every system's simulation once and its draw for every sink.
@@ -598,14 +641,16 @@ impl PipelineManager for ParticleManager {
 		_fields: &crate::rendering::fields::Fields,
 	) -> SmallVec<[(usize, crate::rendering::render_pass::FrameSchedule<'a>); 16]> {
 		let mut commands = SmallVec::new();
-		self.adopt_messages(transforms);
-		// Emitters move with the meshes and cameras of the frame.
-		for (handle, transform) in transforms.changed() {
-			if let Some(state) = self.emitters.get_mut(handle) {
-				state.model = transform.get_matrix().into();
+		if self.adopted_frame.take() != Some(frame.key()) {
+			self.adopt_messages(transforms);
+			// Emitters move with the meshes and cameras of the frame.
+			for (handle, transform) in transforms.changed() {
+				if let Some(state) = self.emitters.get_mut(handle) {
+					state.model = transform.get_matrix().into();
+				}
 			}
+			self.adopt_loaded_systems(frame);
 		}
-		self.adopt_loaded_systems(frame);
 
 		let delta_time = self.last_frame_time.map_or(0.0, |last| {
 			(time.as_seconds_f32() - last.as_seconds_f32()).clamp(0.0, LONGEST_STEP)

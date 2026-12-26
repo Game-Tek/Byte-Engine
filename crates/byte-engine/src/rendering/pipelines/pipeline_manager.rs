@@ -92,4 +92,21 @@ pub trait PipelineManager {
 	fn has_in_place_motion(&self) -> bool {
 		false
 	}
+
+	/// Adopts pending per-frame updates, resource completions, and queries without recording GPU work, and reports
+	/// whether scene state changed or still requires rendering this frame (such as active queries, resource loading,
+	/// or unready pipelines).
+	///
+	/// The default conservatively returns [`crate::rendering::render_pass::SceneDirty::Full`] so custom managers never
+	/// reuse stale cached frames.
+	fn adopt_and_check_dirty(
+		&mut self,
+		_frame: &mut ghi::implementation::Frame,
+		_sinks: &[Sink],
+		_transforms: &ShownTransforms,
+		_background: &mut SceneBackgroundFrame<'_>,
+		_fields: &Fields,
+	) -> crate::rendering::render_pass::SceneDirty {
+		crate::rendering::render_pass::SceneDirty::Full
+	}
 }

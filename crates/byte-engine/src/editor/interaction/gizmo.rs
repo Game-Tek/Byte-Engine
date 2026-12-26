@@ -1029,12 +1029,23 @@ struct Parameters {
 #[derive(Default)]
 pub(crate) struct Gizmo {
 	state: State,
+	dirty: bool,
 }
 
 impl Gizmo {
 	/// Shows `state` from the next frame on, and returns the view the gizmo was last drawn through, which the pass wrote.
 	pub(crate) fn show(&mut self, state: &State) -> Option<(View, Extent)> {
 		let view = self.state.view;
+		if self.state.target != state.target
+			|| self.state.tool != state.tool
+			|| self.state.local != state.local
+			|| self.state.camera != state.camera
+			|| self.state.hovered != state.hovered
+			|| self.state.active != state.active
+			|| self.state.stretch != state.stretch
+		{
+			self.dirty = true;
+		}
 		self.state = State { view, ..state.clone() };
 		view
 	}
@@ -1049,6 +1060,14 @@ impl RenderFeature for Gizmo {
 
 	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> GizmoStep {
 		GizmoStep::new(builder)
+	}
+
+	fn take_scene_dirty(&mut self) -> crate::rendering::render_pass::SceneDirty {
+		if std::mem::take(&mut self.dirty) {
+			crate::rendering::render_pass::SceneDirty::Shallow
+		} else {
+			crate::rendering::render_pass::SceneDirty::None
+		}
 	}
 }
 

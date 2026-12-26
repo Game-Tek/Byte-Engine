@@ -48,7 +48,7 @@ fn a_rounded_panel_covers_its_inner_band() {
 			c.width(100.into()).height(60.into()).absolute_position(0, 0).corner_radii([10.0, 4.0, 10.0, 6.0]).style(opaque_fill())
 		}).await;
 	});
-	assert_eq!(opaque, [[10.0, 0.0, 90.0, 60.0]]);
+	assert_eq!(opaque, [[0.0, 10.0, 100.0, 50.0], [10.0, 0.0, 90.0, 60.0]]);
 
 	let (opaque, _) = coverage(async |root| {
 		root.element("feathered").container(|c| {

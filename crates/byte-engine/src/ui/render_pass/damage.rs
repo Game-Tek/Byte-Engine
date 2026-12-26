@@ -55,14 +55,55 @@ pub(super) fn blur_footprint(blur: &UiBlurDrawElement, viewport: Extent, sx: f32
 	UiPixelRegion::from_bounds(bounds, blur_read_margin(sigma_pixels) as f32, viewport)
 }
 
+/// Reports whether `footprint` lies completely inside the union of `opaque` normalized rectangles at `width` by `height`.
+fn covered_by_opaque(footprint: UiPixelRegion, opaque: &[[f32; 4]], width: f32, height: f32) -> bool {
+	let (origin, end) = (footprint.origin, footprint.end());
+	let mut remaining = smallvec::SmallVec::<[[f32; 4]; 16]>::new();
+	remaining.push([origin[0] as f32, origin[1] as f32, end[0] as f32, end[1] as f32]);
+	let mut next = smallvec::SmallVec::<[[f32; 4]; 16]>::new();
+	for &[x0, y0, x1, y1] in opaque {
+		let cut = [x0 * width, y0 * height, x1 * width, y1 * height];
+		next.clear();
+		for rect in &remaining {
+			if cut[2] <= rect[0] || cut[0] >= rect[2] || cut[3] <= rect[1] || cut[1] >= rect[3] {
+				next.push(*rect);
+				continue;
+			}
+			let cx0 = cut[0].max(rect[0]);
+			let cx1 = cut[2].min(rect[2]);
+			if rect[1] < cut[1] {
+				next.push([rect[0], rect[1], rect[2], cut[1]]);
+			}
+			if cut[3] < rect[3] {
+				next.push([rect[0], cut[3], rect[2], rect[3]]);
+			}
+			let sy0 = cut[1].max(rect[1]);
+			let sy1 = cut[3].min(rect[3]);
+			if sy0 < sy1 {
+				if rect[0] < cx0 {
+					next.push([rect[0], sy0, cx0, sy1]);
+				}
+				if cx1 < rect[2] {
+					next.push([cx1, sy0, rect[2], sy1]);
+				}
+			}
+		}
+		std::mem::swap(&mut remaining, &mut next);
+		if remaining.is_empty() {
+			return true;
+		}
+	}
+	false
+}
+
 /// Adds the footprint of every backdrop blur whose result may change this frame, so the blur runs again and the UI
 /// over it is redrawn.
 ///
 /// `scene_coverage` is what the UI covers of the scene drawn under it, or `None` without a scene. A blur over a scene
-/// follows it, so it is damaged every frame, unless one opaque rectangle holds its whole footprint: whether that paint
-/// is under the blur or over it, no scene shows in the result. A blur that doesn't follow the scene reads only the
-/// layer, so its result changes only where damage reaches its footprint; one it reaches is damaged whole, and its
-/// footprint may reach another blur, so this repeats until no footprint is added. Pass the damage the frame has so far.
+/// follows it, so it is damaged every frame, unless opaque rectangles cover its whole footprint: whether that paint is
+/// under the blur or over it, no scene shows in the result. A blur that doesn't follow the scene reads only the layer,
+/// so its result changes only where damage reaches its footprint; one it reaches is damaged whole, and its footprint
+/// may reach another blur, so this repeats until no footprint is added. Pass the damage the frame has so far.
 pub(super) fn blur_footprints(
 	draw_list: &UiDrawList,
 	viewport: Extent,
@@ -78,16 +119,8 @@ pub(super) fn blur_footprints(
 	};
 	if let Some(coverage) = scene_coverage {
 		let [width, height] = viewport_size(viewport);
-		let hides_scene = |footprint: UiPixelRegion| {
-			let (origin, end) = (footprint.origin, footprint.end());
-			coverage.opaque().iter().any(|[x0, y0, x1, y1]| {
-				x0 * width <= origin[0] as f32
-					&& y0 * height <= origin[1] as f32
-					&& end[0] as f32 <= x1 * width
-					&& end[1] as f32 <= y1 * height
-			})
-		};
-		damage.extend(footprints().filter(|&footprint| !hides_scene(footprint)));
+		let opaque = coverage.opaque();
+		damage.extend(footprints().filter(|&footprint| !covered_by_opaque(footprint, opaque, width, height)));
 	}
 	// Each footprint is added at most once, so the loop ends after at most one pass per blur.
 	loop {
@@ -139,10 +172,35 @@ pub(super) fn merge_damage(damage: &mut Vec<UiPixelRegion>, viewport: Extent) {
 			}
 		}
 	}
-	if damage.len() > MAX_UI_DAMAGE_REGIONS {
-		let union = damage.iter().copied().reduce(UiPixelRegion::union).unwrap();
-		damage.clear();
-		damage.push(union);
+	// When more than MAX_UI_DAMAGE_REGIONS remain, greedily merge the closest pair (least wasted area) so distant
+	// corners do not collapse into one full-screen bounding box.
+	while damage.len() > MAX_UI_DAMAGE_REGIONS {
+		let mut best = (0, 1, u64::MAX);
+		for index in 0..damage.len() {
+			for other in index + 1..damage.len() {
+				let union_area = damage[index].union(damage[other]).area();
+				let added = union_area.saturating_sub(damage[index].area() + damage[other].area());
+				if added < best.2 {
+					best = (index, other, added);
+				}
+			}
+		}
+		damage[best.0] = damage[best.0].union(damage[best.1]);
+		damage.swap_remove(best.1);
+		// Absorbing a pair can cause the new union to overlap another region; coalesce any newly overlapping pair.
+		let mut index = 0;
+		while index < damage.len() {
+			if index != best.0 && damage[best.0].intersects(damage[index]) {
+				damage[best.0] = damage[best.0].union(damage[index]);
+				damage.swap_remove(index);
+				if best.0 == damage.len() {
+					best.0 = index;
+				}
+				index = 0;
+			} else {
+				index += 1;
+			}
+		}
 	}
 	let full = UiPixelRegion::full(viewport);
 	let area: u64 = damage.iter().map(|region| region.area()).sum();

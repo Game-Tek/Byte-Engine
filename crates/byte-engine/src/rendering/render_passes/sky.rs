@@ -89,6 +89,7 @@ impl AtmosphereSkyRenderPassSettings {
 /// Scene-background feature sharing [`AtmosphereSkyRenderPassSettings`] across every sink's sky pass and scene environment.
 pub struct AtmosphereSky {
 	configured: Configured<AtmosphereSkyRenderPassSettings>,
+	dirty: bool,
 }
 
 impl AtmosphereSky {
@@ -96,6 +97,7 @@ impl AtmosphereSky {
 	pub fn new(settings: AtmosphereSkyRenderPassSettings, configuration: ConfigurationPort) -> Self {
 		Self {
 			configured: Configured::new(configuration, AtmosphereSkyRenderPassSettings::SETTINGS, settings),
+			dirty: false,
 		}
 	}
 
@@ -113,7 +115,15 @@ impl RenderFeature for AtmosphereSky {
 	}
 
 	fn update(&mut self) {
-		self.configured.drain();
+		self.dirty |= self.configured.drain();
+	}
+
+	fn take_scene_dirty(&mut self) -> crate::rendering::render_pass::SceneDirty {
+		if std::mem::take(&mut self.dirty) {
+			crate::rendering::render_pass::SceneDirty::Full
+		} else {
+			crate::rendering::render_pass::SceneDirty::None
+		}
 	}
 
 	fn create_pass(&mut self, builder: &mut RenderPassBuilder) -> AtmosphereSkyRenderPass {

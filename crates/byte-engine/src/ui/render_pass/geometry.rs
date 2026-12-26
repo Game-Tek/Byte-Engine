@@ -128,11 +128,34 @@ impl PrimitiveBuilder<'_, '_> {
 		let Some(mut primitive) = primitive else {
 			return;
 		};
+		let clip_mask = resolve_clip_mask(self.clip_masks, blur.place.clip_mask);
+		let margin = UI_DAMAGE_MARGIN_PIXELS;
+		let has_motion = clip_mask.is_some_and(|mask| mask.motion != 0);
+		// Skip still blurs whose quad lies completely outside damage; their blurred pixels already live in the layer.
+		if !has_motion {
+			let bounds = primitive.bounds;
+			let damaged = [bounds[0] - margin, bounds[1] - margin, bounds[2] + margin, bounds[3] + margin];
+			if !damage_intersects(self.damage, turned_bounds(damaged, clip_mask, self.sx, self.sy)) {
+				return;
+			}
+		}
 		if !self.has_room(1) {
 			return;
 		}
-		let clip_mask = resolve_clip_mask(self.clip_masks, blur.place.clip_mask);
-		primitive.set_mask(self.masks.index(None, clip_mask, self.sx, self.sy));
+		let mask = self.masks.index(None, clip_mask, self.sx, self.sy);
+		// A moving blur's quad sweeps past its bounds, and the blurred backdrop must cover all of it.
+		let reach = match self.masks.motion_of(mask) {
+			Some(motion) => {
+				let swept = intersect_bounds(motion.swept(primitive.bounds), self.viewport_bounds);
+				let damaged = [swept[0] - margin, swept[1] - margin, swept[2] + margin, swept[3] + margin];
+				if !damage_intersects(self.damage, turned_bounds(damaged, clip_mask, self.sx, self.sy)) {
+					return;
+				}
+				swept
+			}
+			None => primitive.bounds,
+		};
+		primitive.set_mask(mask);
 		// The draw list gives a path blur no fade, so its band location in `data0` stays.
 		if let Some(fade) = layer_fade_mask(
 			blur.place.position,
@@ -143,11 +166,6 @@ impl PrimitiveBuilder<'_, '_> {
 		) {
 			primitive.set_fade(self.masks.index(None, Some(fade), self.sx, self.sy));
 		}
-		// A moving blur's quad sweeps past its bounds, and the blurred backdrop must cover all of it.
-		let reach = match self.masks.motion_of(primitive.mask()) {
-			Some(motion) => intersect_bounds(motion.swept(primitive.bounds), self.viewport_bounds),
-			None => primitive.bounds,
-		};
 		// The blur reads the layer below it, so the primitives so far are drawn first.
 		blur_step(
 			&mut self.output.steps,

@@ -107,6 +107,12 @@ pub trait RenderFeature: Sized + 'static {
 	fn needs_frame(&mut self) -> bool {
 		false
 	}
+
+	/// Reports whether shared state changed in a way that invalidates cached scene frames since the last check,
+	/// clearing any pending dirty state.
+	fn take_scene_dirty(&mut self) -> SceneDirty {
+		SceneDirty::None
+	}
 }
 
 /// Per-sink post-scene stage owning its targets and history, built via [`RenderPassBuilder`] in [`RenderFeature::create_pass`] and recording in [`Self::prepare`].
@@ -151,6 +157,11 @@ pub trait RenderPass<F> {
 		false
 	}
 
+	/// Reports whether this pass's output changed for its sink, invalidating cached scene frames.
+	fn scene_dirty(&mut self, _feature: &mut F) -> SceneDirty {
+		SceneDirty::None
+	}
+
 	/// Per-frame [`PassHints`] requested by this pass.
 	fn hints(&self, _feature: &F) -> PassHints {
 		PassHints::default()
@@ -188,6 +199,21 @@ impl Default for PassHints {
 			metered_exposure: None,
 		}
 	}
+}
+
+/// The `SceneDirty` enum classifies how scene or pre-overlay pass state changed for automatic static scene caching.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SceneDirty {
+	/// Nothing changed; a converged cached frame can be restored directly.
+	#[default]
+	None,
+	/// A read-only query or non-temporal pre-overlay pass (such as the gizmo, debug wireframes, or a pre-overlay HUD)
+	/// changed while the underlying 3D scene stayed still. Re-render this frame and refresh the cache immediately if
+	/// the scene had already settled.
+	Shallow,
+	/// Scene geometry, transforms, camera, lighting, time, resources, or temporal/shader settings changed. Reset
+	/// convergence and render full frames until settled again.
+	Full,
 }
 
 /// Selects [`RenderPass::prepare`] or [`RenderPass::bypass`] for a registration's passes.
@@ -257,6 +283,8 @@ pub(crate) trait InstalledFeature {
 	fn update(&mut self, transforms: &crate::rendering::ShownTransforms);
 	/// Asks the feature and then every pass whether they need a frame, so each adopts its inputs.
 	fn needs_frame(&mut self) -> bool;
+	/// Reports and clears shared feature dirty state for static scene caching.
+	fn take_scene_dirty(&mut self) -> SceneDirty;
 	/// Returns the feature for `crate::rendering::Renderer::render_feature_mut` to downcast.
 	fn feature_mut(&mut self) -> &mut dyn std::any::Any;
 }
@@ -267,6 +295,8 @@ pub(crate) trait InstalledPasses: InstalledFeature {
 	fn create_pass(&mut self, sink: usize, builder: &mut RenderPassBuilder);
 	/// Reports whether the registration's passes are overlays; see [`RenderFeature::draws_over`].
 	fn draws_over(&self) -> bool;
+	/// Reports whether the pass of `sink` changed in a way that invalidates cached scene frames.
+	fn pass_scene_dirty(&mut self, sink: usize) -> SceneDirty;
 	/// Prepares the pass of `sink` on the path `state` selects.
 	fn prepare<'a>(
 		&mut self,
@@ -326,6 +356,11 @@ impl<F: RenderFeature> Installed<F> {
 		self.feature.needs_frame()
 	}
 
+	/// Reports and clears shared feature dirty state for static scene caching.
+	pub(super) fn take_feature_scene_dirty(&mut self) -> SceneDirty {
+		self.feature.take_scene_dirty()
+	}
+
 	/// Returns the feature for the application to change, as the renderer hands it out by type.
 	pub(super) fn feature_any(&mut self) -> &mut dyn std::any::Any {
 		&mut self.feature
@@ -374,6 +409,10 @@ where
 			.fold(feature_needs, |needs, (_, pass)| pass.needs_frame(&mut self.feature) | needs)
 	}
 
+	fn take_scene_dirty(&mut self) -> SceneDirty {
+		self.take_feature_scene_dirty()
+	}
+
 	fn feature_mut(&mut self) -> &mut dyn std::any::Any {
 		self.feature_any()
 	}
@@ -389,6 +428,11 @@ where
 
 	fn draws_over(&self) -> bool {
 		self.feature.draws_over()
+	}
+
+	fn pass_scene_dirty(&mut self, sink: usize) -> SceneDirty {
+		self.pass_mut(sink)
+			.map_or(SceneDirty::None, |(feature, pass)| pass.scene_dirty(feature))
 	}
 
 	fn prepare<'a>(
@@ -609,6 +653,17 @@ impl<B: SceneBackground> InstalledFeature for InstalledSceneBackground<B> {
 			needs |= environment.pass.needs_frame(&mut self.feature);
 		}
 		needs
+	}
+
+	fn take_scene_dirty(&mut self) -> SceneDirty {
+		let mut dirty = self.feature.take_scene_dirty();
+		for (_, _, pass) in &mut self.passes {
+			dirty = dirty.max(pass.scene_dirty(&mut self.feature));
+		}
+		for environment in &mut self.environments {
+			dirty = dirty.max(environment.pass.scene_dirty(&mut self.feature));
+		}
+		dirty
 	}
 
 	fn feature_mut(&mut self) -> &mut dyn std::any::Any {

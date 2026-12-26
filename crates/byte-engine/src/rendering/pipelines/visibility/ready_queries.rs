@@ -16,6 +16,11 @@ pub(crate) struct ReadyQueries {
 }
 
 impl ReadyQueries {
+	/// Reports whether no draw-ready queries are waiting.
+	pub(crate) fn is_empty(&self) -> bool {
+		self.pending.is_empty()
+	}
+
 	/// Keeps `query`, created with `handle`, until it's answered.
 	pub(crate) fn push(&mut self, handle: Handle, query: DrawReadyQuery) {
 		let first = query.first().id();

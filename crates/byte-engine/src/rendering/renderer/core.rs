@@ -141,6 +141,8 @@ enum SinkMode {
 		last_view: Option<(View, Extent)>,
 		/// Whether scene pipelines and post-scene passes have not yet been built for this sink.
 		pending_init: bool,
+		/// Automatic static 3D scene cache, lazily allocated once this sink's scene converges.
+		cache: scene_cache::SceneFrameCache,
 	},
 	/// A window without a camera whose own passes render directly over black.
 	WindowGraph {
@@ -232,6 +234,16 @@ impl SinkTarget {
 	fn scene(&self) -> SceneId {
 		match self {
 			SinkTarget::Window { scene, .. } | SinkTarget::Image { scene, .. } | SinkTarget::XrView { scene, .. } => *scene,
+		}
+	}
+
+	/// The swapchain or render image this sink presents or writes its final output to.
+	fn final_target(&self) -> ghi::ImageOrSwapchain {
+		match self {
+			SinkTarget::Window { swapchain, .. } | SinkTarget::XrView { swapchain, .. } => {
+				ghi::ImageOrSwapchain::Swapchain(*swapchain)
+			}
+			SinkTarget::Image { image, .. } => (*image).into(),
 		}
 	}
 }
@@ -437,12 +449,11 @@ impl GraphState {
 
 	/// Final target written by `sink_id`'s terminal pass (swapchain or render image).
 	fn final_target(&self, sink_id: SinkId) -> MainRenderTarget {
-		let target = match &self.sinks[sink_id].as_ref().expect("Only open sinks build passes.").target {
-			SinkTarget::Window { swapchain, .. } | SinkTarget::XrView { swapchain, .. } => {
-				ghi::ImageOrSwapchain::Swapchain(*swapchain)
-			}
-			SinkTarget::Image { image, .. } => (*image).into(),
-		};
+		let target = self.sinks[sink_id]
+			.as_ref()
+			.expect("Only open sinks build passes.")
+			.target
+			.final_target();
 		MainRenderTarget::new(target, self.context.swapchain_format())
 	}
 
@@ -1017,18 +1028,24 @@ impl Renderer {
 		let graphics_queue_handle = self.graph.graphics_queue_handle;
 		let compute_queue_handle = self.graph.compute_queue_handle;
 		let async_compute_enabled = self.async_compute_enabled;
+		let swapchain_format = self.graph.context.swapchain_format();
+		let tile_output_uses = crate::rendering::render_pass::simple_tile::output_uses(&self.graph.context);
 		let mut completed_frame = None;
 
 		{
 			let _span = debug_span!("Renderer::queue_execute").entered();
 			self.graph.context.execute_frame(frame, graphics_queue_handle, |plan| {
 				completed_frame = plan.completed_frame();
+				let mut resource_or_pipeline_changed = false;
 				if let Some(resource_updates) = &self.resource_updates {
 					while let Some(update) = resource_updates.read() {
 						self.graph.pipeline_compilation_client.resource_updated(update.id());
+						resource_or_pipeline_changed = true;
 					}
 				}
-				self.pipeline_compilation_manager.publish(plan.frame());
+				resource_or_pipeline_changed |= self.pipeline_compilation_manager.publish(plan.frame());
+				let pipelines_pending = self.pipeline_compilation_manager.has_pending();
+				let has_pending_commands = !self.graph.pending_commands.is_empty();
 
 				let prepare_frame_work = debug_span!("Renderer::prepare_frame_work").entered();
 				let frame = plan.frame();
@@ -1050,6 +1067,7 @@ impl Renderer {
 								camera: camera_handle,
 								last_shown,
 								last_view,
+								cache,
 								..
 							} => {
 								// History continues only for the same camera without a discontinuous placement (e.g. seek cut).
@@ -1059,9 +1077,13 @@ impl Renderer {
 								let (pose, extent) = match swapchains[sink_id] {
 									SinkFrame::Acquired(_, extent, _, pose) => (pose, extent),
 									SinkFrame::Image(extent, _) => (None, extent),
-									_ => continue,
+									_ => {
+										cache.invalidate();
+										continue;
+									}
 								};
 								let Some((_, camera)) = self.cameras.iter().find(|(handle, _)| handle == camera_handle) else {
+									cache.invalidate();
 									continue;
 								};
 								*last_shown = Some(*camera_handle);
@@ -1116,12 +1138,122 @@ impl Renderer {
 				// Group sinks by scene in creation order so each scene pipeline gets a contiguous slice led by its first sink.
 				sinks.sort_by_key(|sink| scene_order(&self.graph.sinks, sink.index()));
 
+				// Bring vector fields and scene pipeline managers up to date before deciding static scene cache hits so
+				// loader queues, scene edits, runtime settings, and screen queries are always drained every frame.
+				let fields_command = self.fields.prepare(frame, transforms, time, frame_allocator);
+				let fields_dirty = fields_command.is_some();
+				let mut scene_manager_dirty: SmallVec<[SceneDirty; 4]> = SmallVec::new();
+				scene_manager_dirty.resize(self.scenes.len(), SceneDirty::None);
+				for (pipeline_manager_id, (scene, pipeline_manager)) in self.pipeline_managers.iter_mut().enumerate() {
+					let start = sinks.partition_point(|sink| scene_order(&self.graph.sinks, sink.index()) < scene.index());
+					let end = sinks.partition_point(|sink| scene_order(&self.graph.sinks, sink.index()) <= scene.index());
+					let (installed, state) = match self.scene_background {
+						Some(index) => {
+							let registration = &mut self.registrations[index];
+							let state = registration.state;
+							(Some(registration.background()), state)
+						}
+						None => (None, RenderPassState::Enabled),
+					};
+					let mut scene_background = SceneBackgroundFrame::new(installed, state, pipeline_manager_id, *scene);
+					let dirty = pipeline_manager.adopt_and_check_dirty(
+						frame,
+						&sinks[start..end],
+						transforms,
+						&mut scene_background,
+						&self.fields,
+					);
+					scene_manager_dirty[scene.index()] = scene_manager_dirty[scene.index()].max(dirty);
+				}
+
+				// Drain shared feature dirty state once per frame before inspecting per-sink pre-overlay nodes.
+				let registration_dirty: SmallVec<[SceneDirty; 16]> = self
+					.registrations
+					.iter_mut()
+					.map(|registration| registration.installed().take_scene_dirty())
+					.collect();
+
+				let transforms_changed = !transforms.changed().is_empty();
+				let global_can_cache = debug_slots_taken == 0
+					&& !pipelines_pending
+					&& !has_pending_commands
+					&& !resource_or_pipeline_changed
+					&& !fields_dirty;
+				let mut sink_cache_actions: SmallVec<[(SinkId, scene_cache::CacheAction); 16]> = SmallVec::new();
+				for sink in &mut sinks {
+					let sink_id = sink.index();
+					let Some(entry) = self.graph.sinks[sink_id].as_mut() else {
+						continue;
+					};
+					let SinkMode::Scene {
+						pending_init, cache, ..
+					} = &mut entry.mode
+					else {
+						sink_cache_actions.push((sink_id, scene_cache::CacheAction::RenderOnly));
+						continue;
+					};
+					let can_cache = global_can_cache
+						&& !*pending_init
+						&& sink.history_continues()
+						&& !matches!(entry.target, SinkTarget::XrView { .. })
+						&& !matches!(swapchains[sink_id], SinkFrame::Acquired(_, _, _, Some(_)))
+						&& self.graph.render_targets.get("main", sink_id).is_some()
+						&& !screenshot_requests
+							.iter()
+							.zip(&screenshot_captures)
+							.any(|((captured_sink, _), resolved)| {
+								*captured_sink == sink_id && matches!(resolved, Ok(resolved) if resolved.at != CapturePoint::Final)
+							})
+						&& self
+							.pipeline_managers
+							.iter()
+							.all(|(scene, manager)| *scene != sink.scene() || manager.is_ready());
+
+					let base_dirty = if transforms_changed {
+						SceneDirty::Full
+					} else {
+						scene_manager_dirty[sink.scene().index()]
+					};
+					let (dirty, pre_overlay_states) = collect_pre_overlay_state(
+						sink_id,
+						base_dirty,
+						self.scene_background,
+						&self.graph.pass_nodes,
+						&mut self.registrations,
+						&registration_dirty,
+					);
+
+					let key = scene_cache::SinkCacheKey::from_sink(sink, time, pre_overlay_states);
+					let action = cache.decide(frame, key, dirty, can_cache);
+					match action {
+						scene_cache::CacheAction::RestoreCached => {
+							*sink = sink.with_scene_changed(false);
+						}
+						scene_cache::CacheAction::RenderAndSave => {
+							// Render the saved frame without overlay VRS coarsening so panels can move/close cleanly.
+							*sink = sink.with_coverage(crate::rendering::ScreenCoverage::default());
+						}
+						scene_cache::CacheAction::RenderOnly => {}
+					}
+					sink_cache_actions.push((sink_id, action));
+				}
+				let sink_cache_action = |sink_id: SinkId| {
+					sink_cache_actions
+						.iter()
+						.find_map(|&(id, action)| (id == sink_id).then_some(action))
+						.unwrap_or(scene_cache::CacheAction::RenderOnly)
+				};
+				let is_cached_sink = |sink_id: SinkId| sink_cache_action(sink_id) == scene_cache::CacheAction::RestoreCached;
+
 				{
 					let _span = debug_span!("Renderer::resize_render_targets", sinks = sinks.len()).entered();
 					for sink in &sinks {
 						// A render image follows its sink's extent like the sink's own targets do.
 						if let SinkFrame::Image(_, image) = swapchains[sink.index()] {
 							frame.resize_image(image.into(), sink.output_extent());
+						}
+						if is_cached_sink(sink.index()) {
+							continue;
 						}
 						// Targets before the upscaling pass follow the render extent, and the rest the output extent.
 						let extents = SinkExtents { render: sink.render_extent(), output: sink.output_extent() };
@@ -1153,6 +1285,9 @@ impl Renderer {
 								.pass_nodes
 								.iter()
 								.find(|node| node.sink == sink_id && matches!(node.work, NodeWork::Pass(pass) if pass == index))?;
+							if is_cached_sink(sink_id) && !node.node.is_over() {
+								return None;
+							}
 							Some(node.sink_for(sinks.iter().find(|sink| sink.index() == sink_id)?))
 						};
 						passes.build(&sink_of, frame_allocator, &mut builds);
@@ -1169,17 +1304,15 @@ impl Renderer {
 
 				// Per-manager sink slice and prepared schedules.
 				type ManagerCommands<'a> = (std::ops::Range<usize>, SmallVec<[(SinkId, FrameSchedule<'a>); 16]>);
-				let fields = &mut self.fields;
+				let fields = &self.fields;
 				let pipeline_managers = &mut self.pipeline_managers;
 				let (debug_view_registry, scene_debug_views) = (&self.graph.debug_views, &self.graph.scene_debug_views);
 				let renderer_sinks = &self.graph.sinks;
 				let sinks_mut = &mut sinks;
 				let scene_frame = &mut *frame;
+				let cached_actions = &sink_cache_actions;
 				let prepare_scenes = move |alley: &mut crate::core::execution::alley::Alley| {
 					let frame = scene_frame;
-					// Fields come up to date first, so every scene pipeline and pass reads what this frame shows.
-					let fields_command = fields.prepare(frame, transforms, time, frame_allocator);
-					let fields = &*fields;
 					let _span = debug_span!("Renderer::prepare_pipeline_managers").entered();
 					let sinks = sinks_mut;
 					let pipeline_manager_commands: SmallVec<[ManagerCommands<'_>; 4]> = pipeline_managers
@@ -1207,9 +1340,21 @@ impl Renderer {
 									*sink = sink.with_scene_motion(true);
 								}
 							}
+							let active_sinks: SmallVec<[Sink; 16]> = sinks[start..end]
+								.iter()
+								.copied()
+								.filter(|sink| {
+									!cached_actions.iter().any(|&(id, action)| {
+										id == sink.index() && action == scene_cache::CacheAction::RestoreCached
+									})
+								})
+								.collect();
+							if active_sinks.is_empty() {
+								return (start..end, SmallVec::new());
+							}
 							let commands = pipeline_manager.prepare(
 								frame,
-								&sinks[start..end],
+								&active_sinks,
 								frame_allocator,
 								transforms,
 								alley,
@@ -1220,10 +1365,10 @@ impl Renderer {
 							(start..end, commands)
 						})
 						.collect();
-					(fields_command, pipeline_manager_commands)
+					pipeline_manager_commands
 				};
 				// Without work to overlap, the scenes prepare here and no worker wakes.
-				let (fields_command, pipeline_manager_commands) = if builds_empty {
+				let pipeline_manager_commands = if builds_empty {
 					drop(build_passes);
 					prepare_scenes(alley)
 				} else {
@@ -1245,6 +1390,9 @@ impl Renderer {
 						.iter_mut()
 						.enumerate()
 						.filter_map(|(node_id, node)| {
+							if is_cached_sink(node.sink) && !node.node.is_over() {
+								return None;
+							}
 							let sink = node
 								.sink_for(sinks.iter().find(|sink| sink.index() == node.sink)?)
 								.with_debug_views(debug_view_registry.shown(node.debug_views));
@@ -1264,6 +1412,9 @@ impl Renderer {
 				{
 					let _span = debug_span!("Renderer::place_render_targets", sinks = sinks.len()).entered();
 					for sink in &sinks {
+						if is_cached_sink(sink.index()) {
+							continue;
+						}
 						let extents = SinkExtents { render: sink.render_extent(), output: sink.output_extent() };
 						// Placement waits for pass prep so idle nodes alias incoming `main` and stand-ins redirect it.
 						let idle = render_pass_commands
@@ -1288,6 +1439,8 @@ impl Renderer {
 
 				// The tiling of the shown debug views records only while a view is shown.
 				let mut tail_commands: SmallVec<[(Option<RenderPassReturn>, SinkId, RenderNode); 16]> = SmallVec::new();
+				let mut cache_commands: SmallVec<[(RenderPassReturn, SinkId); 16]> = SmallVec::new();
+				let pipeline_compilation_client = &self.graph.pipeline_compilation_client;
 				for (sink_id, entry) in self.graph.sinks.iter_mut().enumerate() {
 					let Some(entry) = entry.as_mut() else {
 						continue;
@@ -1295,8 +1448,10 @@ impl Renderer {
 					let Some(sink) = sinks.iter().find(|sink| sink.index() == sink_id) else {
 						continue;
 					};
+					let action = sink_cache_action(sink_id);
 					for tail in &mut entry.tails {
 						let command = match tail {
+							SinkTail::Presentation(_) if action == scene_cache::CacheAction::RestoreCached => continue,
 							SinkTail::Presentation(copy) => {
 								(copy.prepare(frame, sink, frame_allocator), sink_id, RenderNode::Presentation)
 							}
@@ -1308,6 +1463,25 @@ impl Renderer {
 							),
 						};
 						tail_commands.push(command);
+					}
+					if let SinkMode::Scene { cache, .. } = &mut entry.mode {
+						let final_target = entry.target.final_target();
+						let command = match action {
+							scene_cache::CacheAction::RenderOnly => None,
+							scene_cache::CacheAction::RenderAndSave => cache.prepare_save(
+								frame,
+								pipeline_compilation_client,
+								final_target,
+								swapchain_format,
+								tile_output_uses,
+								sink,
+								frame_allocator,
+							),
+							scene_cache::CacheAction::RestoreCached => cache.prepare_restore(frame, sink, frame_allocator),
+						};
+						if let Some(command) = command {
+							cache_commands.push((command, sink_id));
+						}
 					}
 				}
 
@@ -1332,6 +1506,9 @@ impl Renderer {
 					let mut manager_terminals: SmallVec<[WorkToken; 4]> = SmallVec::new();
 					for sink in &sinks[scene_sinks] {
 						let sink_index = sink.index();
+						if is_cached_sink(sink_index) {
+							continue;
+						}
 						let node = RenderNode::Scene(pipeline_manager_id);
 						let counter = scene_counters.iter().find_map(|(manager, counter_sink, counter)| {
 							(*manager == pipeline_manager_id && *counter_sink == sink_index).then_some(counter.0)
@@ -1432,6 +1609,12 @@ impl Renderer {
 									.filter(|(_, sink, node)| in_phase(*sink, images) && (*node == RenderNode::DebugView) == over);
 								for (command, sink, node) in tails {
 									record_node(command_buffer_recording, &first_uses, *sink, *node, &[*command], None);
+								}
+								// Static scene cache saves after terminal/presentation and restores before `Over` overlays.
+								if !over {
+									for (command, _) in cache_commands.iter().filter(|(_, sink)| in_phase(*sink, images)) {
+										command(command_buffer_recording);
+									}
 								}
 							}
 						}
@@ -1765,6 +1948,7 @@ impl Renderer {
 				last_shown: None,
 				last_view: None,
 				pending_init: false,
+				cache: scene_cache::SceneFrameCache::default(),
 			},
 			None => SinkMode::WindowGraph { built: false },
 		};
@@ -1830,6 +2014,7 @@ impl Renderer {
 				last_shown: None,
 				last_view: None,
 				pending_init: false,
+				cache: scene_cache::SceneFrameCache::default(),
 			},
 			tails: SmallVec::new(),
 		}));
@@ -1875,6 +2060,7 @@ impl Renderer {
 					last_shown: None,
 					last_view: None,
 					pending_init: false,
+					cache: scene_cache::SceneFrameCache::default(),
 				},
 				tails: SmallVec::new(),
 			}));
@@ -1971,6 +2157,43 @@ impl Renderer {
 		self.redraw_requested = true;
 	}
 }
+/// Collects the combined [`SceneDirty`] level and enabled/bypassed pass states for `scene_background` and every
+/// non-`Over` node belonging to `sink_id`.
+fn collect_pre_overlay_state(
+	sink_id: SinkId,
+	mut dirty: SceneDirty,
+	scene_background: Option<usize>,
+	pass_nodes: &[PassNode],
+	registrations: &mut [Registration],
+	registration_dirty: &[SceneDirty],
+) -> (SceneDirty, SmallVec<[RenderPassState; 16]>) {
+	let mut states: SmallVec<[RenderPassState; 16]> = SmallVec::new();
+	if let Some(background) = scene_background {
+		dirty = dirty.max(registration_dirty[background]);
+		states.push(registrations[background].state);
+	}
+	for node in pass_nodes {
+		if node.sink != sink_id || node.node.is_over() {
+			continue;
+		}
+		match &node.work {
+			NodeWork::Pass(index) => {
+				states.push(registrations[*index].state);
+				dirty = dirty
+					.max(registration_dirty[*index])
+					.max(registrations[*index].passes().pass_scene_dirty(sink_id));
+			}
+			NodeWork::Run(run) => {
+				for &step in run.steps() {
+					states.push(registrations[step].state);
+					dirty = dirty.max(registration_dirty[step]);
+				}
+			}
+		}
+	}
+	(dirty, states)
+}
+
 /// Aggregates per-sink hints (jitter, blur bounds, coverage, scale, metered exposure) and read targets from post-scene pass nodes.
 fn apply_pass_node_hints(
 	sink: Sink,
@@ -2163,7 +2386,7 @@ use crate::rendering::{
 	render_pass::{
 		FrameSchedule, Installed, InstalledBackground, InstalledFeature, InstalledPasses, InstalledSceneBackground, MainPlace,
 		MainRenderTarget, PassHints, RenderFeature, RenderFeatureId, RenderPass, RenderPassBuilder, RenderPassState,
-		SceneBackground, SceneBackgroundFrame, SinkScope, WorkToken,
+		SceneBackground, SceneBackgroundFrame, SceneDirty, SinkScope, WorkToken,
 		pixel_steps::{
 			Fusion, InstalledStep, InstalledSteps, PixelRun, PixelStep, Planned, has_adjacent_steps, load_fusions, plan,
 		},
@@ -2183,6 +2406,7 @@ use crate::{
 };
 
 mod graph;
+mod scene_cache;
 #[cfg(test)]
 mod tests;
 mod windows;

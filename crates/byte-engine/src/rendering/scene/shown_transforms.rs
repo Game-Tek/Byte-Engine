@@ -178,14 +178,27 @@ impl ShownTransforms {
 				if !parented.is_empty() {
 					parented.remove(&handle);
 				}
-				let timeline = timelines
-					.entry(handle)
-					.and_modify(|timeline| match step {
-						Some(time) if !placed => timeline.sample(message.transform(), time.elapsed(), time.delta()),
-						_ => timeline.place(message.transform(), next_frame),
-					})
-					.or_insert_with(|| Timeline::new(message.transform(), step.map(|time| time.elapsed())));
-				if timeline.wake() {
+				let mut wake = true;
+				let timeline = match timelines.entry(handle) {
+					std::collections::hash_map::Entry::Occupied(entry) => {
+						let timeline = entry.into_mut();
+						match step {
+							Some(time) if !placed => timeline.sample(message.transform(), time.elapsed(), time.delta()),
+							_ => {
+								if !placed && timeline.at_rest_at(message.transform()) {
+									wake = false;
+								} else {
+									timeline.place(message.transform(), next_frame);
+								}
+							}
+						}
+						timeline
+					}
+					std::collections::hash_map::Entry::Vacant(entry) => {
+						entry.insert(Timeline::new(message.transform(), step.map(|time| time.elapsed())))
+					}
+				};
+				if wake && timeline.wake() {
 					moving.push(handle);
 				}
 			}
@@ -193,9 +206,11 @@ impl ShownTransforms {
 				let handle = message.handle();
 				// A handle already parented keeps its shown transform until the next frame resolves it.
 				if let Some(entry) = parented.get_mut(&handle) {
-					entry.parent = message.parent();
-					entry.local = message.local().clone();
-					entry.dirty = true;
+					if entry.parent != message.parent() || entry.local != *message.local() {
+						entry.parent = message.parent();
+						entry.local = message.local().clone();
+						entry.dirty = true;
+					}
 					continue;
 				}
 				// A new one is shown right away, so `get` places it before the next frame resolves.
@@ -405,6 +420,12 @@ impl Timeline {
 		self.segment = Segment::at_rest(transform);
 		self.stamp = None;
 		self.placed_at = frame;
+	}
+
+	/// Reports whether this handle is already at rest at `transform`, so re-publishing the identical transform outside
+	/// a step (e.g. while simulation time is paused) does not flag a spurious placement or change.
+	fn at_rest_at(&self, transform: &Transform) -> bool {
+		!self.moving && self.shown == *transform && self.segment.to == *transform
 	}
 }
 
@@ -810,5 +831,17 @@ mod tests {
 		family.frame(display(1, STEP * 2));
 		assert_eq!(family.shown(), Some(24.0));
 		assert_eq!(grandchild_x(&family), Some(25.0));
+	}
+
+	#[test]
+	fn republishing_an_identical_transform_at_rest_outside_a_step_neither_changes_nor_places() {
+		let mut rig = Rig::new();
+		rig.sample(1, 0.0);
+		rig.sample(2, 5.0);
+		assert!(close(rig.frame(display(2, STEP)), 5.0));
+		// Re-publishing the exact same transform while paused leaves the handle at rest and does not break history.
+		rig.place(5.0);
+		assert_eq!(rig.frame(display(2, STEP)), None);
+		assert!(!rig.shown.placed(rig.handle));
 	}
 }

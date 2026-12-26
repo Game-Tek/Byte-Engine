@@ -49,6 +49,20 @@ impl PipelineManager for VisibilityPipelineManager {
 		})
 	}
 
+	fn adopt_and_check_dirty(
+		&mut self,
+		frame: &mut ghi::implementation::Frame,
+		sinks: &[Sink],
+		transforms: &ShownTransforms,
+		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
+		fields: &Fields,
+	) -> crate::rendering::render_pass::SceneDirty {
+		let Some(world) = &mut self.world else {
+			return crate::rendering::render_pass::SceneDirty::Full;
+		};
+		world.adopt_and_check_dirty(frame, sinks, transforms, background, fields)
+	}
+
 	fn prepare<'a>(
 		&'a mut self,
 		frame: &mut ghi::implementation::Frame,
@@ -186,42 +200,100 @@ impl VisibilityWorld {
 		// below can't miss one, even while another thread creates them.
 		while let Some(message) = self.ready_query_listener.read() {
 			self.ready_queries.push(message.handle(), *message.data());
+			self.scene_dirty = true;
 		}
 		while let Some(message) = self.resource_listener.read() {
 			self.loader.request_resource(message.into_data());
+			self.scene_dirty = true;
 		}
 		// Concrete routes keep application-defined creation strongly typed. The scene erases each light only at its
 		// storage boundary.
 		while let Some(message) = self.cone_light_listener.read() {
 			self.create_light(message.handle(), message.into_data().into(), transforms);
+			self.scene_dirty = true;
 		}
 		while let Some(message) = self.directional_light_listener.read() {
 			self.create_light(message.handle(), message.into_data().into(), transforms);
+			self.scene_dirty = true;
 		}
 		while let Some(message) = self.point_light_listener.read() {
 			self.create_light(message.handle(), message.into_data().into(), transforms);
+			self.scene_dirty = true;
 		}
 		while let Some(message) = self.decal_listener.read() {
 			self.create_decal(message.handle(), message.into_data(), transforms);
+			self.scene_dirty = true;
 		}
 		while let Some(message) = self.mesh_listener.read() {
 			self.request_mesh(message.handle(), message.into_data(), transforms);
+			self.scene_dirty = true;
 		}
 		while let Some(message) = self.terrain_listener.read() {
 			self.create_terrain(message.handle(), message.into_data(), transforms);
+			self.scene_dirty = true;
 		}
 		while let Some(message) = self.fog_listener.read() {
 			self.fog = Some(*message.data());
+			self.scene_dirty = true;
 		}
 		while let Some(message) = self.environment_listener.read() {
 			self.create_environment(message.into_data());
+			self.scene_dirty = true;
 		}
 		while let Some(message) = self.lightmap_listener.read() {
 			let holder = message.handle();
 			// The ID moves into the lightmaps, and the loader gets the one copy it keeps.
 			if let Some(id) = self.lightmaps.request(holder, message.into_data().into_resource_id()) {
 				self.loader.request_lightmap(id.to_owned());
+				self.scene_dirty = true;
 			}
+		}
+	}
+
+	/// Adopts per-frame scene edits, runtime settings, resource completions, fields, and screen queries without
+	/// recording GPU work, returning how dirty this scene is for static scene caching.
+	fn adopt_and_check_dirty(
+		&mut self,
+		frame: &mut ghi::implementation::Frame,
+		sinks: &[Sink],
+		transforms: &ShownTransforms,
+		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
+		fields: &Fields,
+	) -> crate::rendering::render_pass::SceneDirty {
+		let scene_updated = debug_span!("Visibility::adopt_scene_updates").in_scope(|| self.adopt_scene_updates(transforms));
+		let settings_changed = self.apply_runtime_settings();
+		let generated_environment = background.environment_maps();
+		let resources_changed = debug_span!("Visibility::adopt_resource_completions")
+			.in_scope(|| self.adopt_resource_completions(frame, transforms, generated_environment));
+		let fields_changed = self.follow_fields(frame, fields);
+		let sequence = frame.key().sequence_index() as usize;
+		self.adopt_screen_queries(frame, sequence, sinks);
+		self.adopted_frame = Some(frame.key());
+
+		let scene_dirty = std::mem::take(&mut self.scene_dirty);
+		let pending_work = scene_dirty
+			|| scene_updated
+			|| settings_changed
+			|| resources_changed
+			|| fields_changed
+			|| self.instances_stale
+			|| self.instances_moved
+			|| !self.rebaked_meshes.is_empty()
+			|| !self.refreshed_lods.is_empty()
+			|| !self.scene.render_info.posed_uv_copies.is_empty()
+			|| !self.materials_copies_current[sequence]
+			|| self.stale_work[sequence]
+			|| !self.stale_records[sequence].is_empty()
+			|| !self.ready_queries.is_empty()
+			|| self.uber_shaders.iter().any(|shader| shader.loading)
+			|| self.coverage_arms.loading
+			|| self.displacement_arms.loading;
+		if pending_work {
+			crate::rendering::render_pass::SceneDirty::Full
+		} else if self.screen_queries.has_pending() {
+			crate::rendering::render_pass::SceneDirty::Shallow
+		} else {
+			crate::rendering::render_pass::SceneDirty::None
 		}
 	}
 
@@ -236,12 +308,15 @@ impl VisibilityWorld {
 		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
 		fields: &Fields,
 	) -> SmallVec<[(usize, crate::rendering::render_pass::FrameSchedule<'a>); 16]> {
-		debug_span!("Visibility::adopt_scene_updates").in_scope(|| self.adopt_scene_updates(transforms));
-		self.apply_runtime_settings();
-		let generated_environment = background.environment_maps();
-		debug_span!("Visibility::adopt_resource_completions")
-			.in_scope(|| self.adopt_resource_completions(frame, transforms, generated_environment));
-		self.follow_fields(frame, fields);
+		let already_adopted = self.adopted_frame.take() == Some(frame.key());
+		if !already_adopted {
+			debug_span!("Visibility::adopt_scene_updates").in_scope(|| self.adopt_scene_updates(transforms));
+			self.apply_runtime_settings();
+			let generated_environment = background.environment_maps();
+			debug_span!("Visibility::adopt_resource_completions")
+				.in_scope(|| self.adopt_resource_completions(frame, transforms, generated_environment));
+			self.follow_fields(frame, fields);
+		}
 		// A jittered frame reads textures one level finer, since the temporal blend averages away the aliasing the finer
 		// level would bring, and a scene rendered below its output extent reads them as fine as the output's pixels; see
 		// the jitter rules in the rendering reference.
@@ -278,7 +353,9 @@ impl VisibilityWorld {
 				.map(self.material_evaluations_buffer)
 				.copy_from_slice(&*self.material_evaluations);
 		}
-		self.adopt_screen_queries(frame, sequence, sinks);
+		if !already_adopted {
+			self.adopt_screen_queries(frame, sequence, sinks);
+		}
 		// Detail levels follow the first sink's camera, like the views and exposure below.
 		let lod_view = sinks
 			.first()

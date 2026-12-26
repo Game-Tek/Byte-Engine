@@ -128,16 +128,17 @@ impl<S: Copy> Configured<S> {
 		Self { port, table, settings }
 	}
 
-	/// Applies the updates the port received since the last drain.
-	pub(crate) fn drain(&mut self) {
-		self.port.drain(&mut self.settings, self.table);
+	/// Applies the updates the port received since the last drain and returns whether any setting was applied.
+	pub(crate) fn drain(&mut self) -> bool {
+		self.port.drain(&mut self.settings, self.table)
 	}
 
 	/// Applies the updates the port received since the last drain, then `constrain`, which keeps what the pipeline
-	/// cannot run turned off whatever the runtime asked for.
-	pub(crate) fn drain_constrained(&mut self, constrain: impl FnOnce(S) -> S) {
-		self.drain();
+	/// cannot run turned off whatever the runtime asked for. Returns whether any setting was applied.
+	pub(crate) fn drain_constrained(&mut self, constrain: impl FnOnce(S) -> S) -> bool {
+		let changed = self.drain();
 		self.settings = constrain(self.settings);
+		changed
 	}
 
 	/// The settings in effect since the last drain.

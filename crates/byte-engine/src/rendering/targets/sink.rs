@@ -142,6 +142,8 @@ pub struct Sink {
 	coverage: ScreenCoverage,
 	/// Whether any entity transform, XR pose, or in-place deformation/particle simulation moved this frame.
 	scene_motion: bool,
+	/// Whether the scene image under trailing overlays changed this frame (false when restored from a static scene cache).
+	scene_changed: bool,
 	index: usize,
 }
 
@@ -171,6 +173,7 @@ impl Sink {
 			motion_blur: None,
 			coverage: ScreenCoverage::default(),
 			scene_motion: true,
+			scene_changed: true,
 			index,
 		}
 	}
@@ -241,6 +244,11 @@ impl Sink {
 	pub fn with_motion_blur(mut self, reach: Option<MotionBlurReach>) -> Self {
 		self.motion_blur = reach;
 		self
+	}
+
+	/// Returns the raw motion-blur reach set with [`Self::with_motion_blur`].
+	pub(crate) fn motion_blur_reach(&self) -> Option<MotionBlurReach> {
+		self.motion_blur
 	}
 
 	/// Sets overlay coverage from [`crate::rendering::render_pass::PassHints::coverage`] so VRS can skip or coarsen hidden regions.
@@ -506,6 +514,20 @@ impl Sink {
 	/// Reports whether the scene had any transform, pose, or in-place deformation motion this frame.
 	pub fn has_scene_motion(&self) -> bool {
 		self.scene_motion
+	}
+
+	/// Marks whether the rendered scene image beneath trailing overlays changed this frame.
+	///
+	/// Set to `false` when the renderer restored an unchanged cached scene frame so trailing overlays can skip
+	/// per-frame backdrop-blur re-damage over the static scene.
+	pub fn with_scene_changed(mut self, scene_changed: bool) -> Self {
+		self.scene_changed = scene_changed;
+		self
+	}
+
+	/// Reports whether the rendered scene image beneath trailing overlays changed this frame.
+	pub fn scene_changed(&self) -> bool {
+		self.scene_changed
 	}
 }
 

@@ -106,6 +106,7 @@ fn a_window_without_a_camera_belongs_to_no_scene() {
 			last_shown: None,
 			last_view: None,
 			pending_init: false,
+			cache: super::scene_cache::SceneFrameCache::default(),
 		}),
 	];
 	assert_eq!(scene_order(&sinks, 1), SceneId::WORLD.index());

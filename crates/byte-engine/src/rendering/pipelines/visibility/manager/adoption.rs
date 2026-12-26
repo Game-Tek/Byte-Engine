@@ -21,9 +21,9 @@ impl VisibilityWorld {
 		frame: &mut ghi::implementation::Frame,
 		transforms: &ShownTransforms,
 		generated_environment: Option<crate::rendering::EnvironmentMaps>,
-	) {
+	) -> bool {
 		let mut events = std::mem::take(&mut self.resource_events);
-		self.loader.update(frame, &mut events);
+		let mut changed = self.loader.update(frame, &mut events) || !events.is_empty();
 		// Only events that change entity or material admission need an instance rebuild; texture mip refinements
 		// rewrite their bindless slot without changing any instance record.
 		let mut instances_changed = false;
@@ -245,10 +245,14 @@ impl VisibilityWorld {
 					intensity,
 				});
 			} else {
-				self.environment.bound.intensity = intensity;
+				if self.environment.bound.intensity != intensity {
+					self.environment.bound.intensity = intensity;
+					changed = true;
+				}
 			}
 		}
 		if self.environment.descriptors_dirty {
+			changed = true;
 			self.environment.descriptors_dirty = false;
 			for sink_state in &self.sink_states {
 				frame.write(
@@ -266,6 +270,7 @@ impl VisibilityWorld {
 				frame.write(&volume.environment_writes(self.environment.bound));
 			}
 		}
+		changed || self.loader.has_pending_publications()
 	}
 
 	/// Gives every resident instance the rectangle the resident lightmap holds for it, after the lightmap changed.
@@ -334,9 +339,9 @@ impl VisibilityWorld {
 	/// its names resolve to, whenever a field was created or removed or such a material loaded.
 	///
 	/// A removed field's image stays bound, which is harmless: its record in the table says no field holds the slot.
-	pub(super) fn follow_fields(&mut self, frame: &mut ghi::implementation::Frame, fields: &Fields) {
+	pub(super) fn follow_fields(&mut self, frame: &mut ghi::implementation::Frame, fields: &Fields) -> bool {
 		if self.fields_generation == Some(fields.generation()) {
-			return;
+			return false;
 		}
 		self.fields_generation = Some(fields.generation());
 
@@ -362,6 +367,7 @@ impl VisibilityWorld {
 		if !self.material_fields.is_empty() {
 			self.materials_copies_current = [false; ghi::MAX_FRAMES_IN_FLIGHT];
 		}
+		true
 	}
 
 	/// Adopts material metadata and its `evaluation` into the canonical table and wires its texture dependencies. A

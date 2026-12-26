@@ -142,6 +142,7 @@ impl TaaPassSettings {
 /// Feature sharing [`TaaPassSettings`] across every sink's [`TaaPass`] via `render.taa.`.
 pub struct Taa {
 	configured: Configured<TaaPassSettings>,
+	dirty: bool,
 }
 
 impl Taa {
@@ -149,6 +150,7 @@ impl Taa {
 	pub fn new(settings: TaaPassSettings, configuration: ConfigurationPort) -> Self {
 		Self {
 			configured: Configured::new(configuration, TaaPassSettings::SETTINGS, settings),
+			dirty: false,
 		}
 	}
 
@@ -170,7 +172,15 @@ impl RenderFeature for Taa {
 	}
 
 	fn update(&mut self) {
-		self.configured.drain();
+		self.dirty |= self.configured.drain();
+	}
+
+	fn take_scene_dirty(&mut self) -> crate::rendering::render_pass::SceneDirty {
+		if std::mem::take(&mut self.dirty) {
+			crate::rendering::render_pass::SceneDirty::Full
+		} else {
+			crate::rendering::render_pass::SceneDirty::None
+		}
 	}
 }
 

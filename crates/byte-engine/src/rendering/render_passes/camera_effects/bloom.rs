@@ -62,6 +62,7 @@ impl BloomPassSettings {
 /// Feature sharing [`BloomPassSettings`] across every sink's [`BloomPass`].
 pub struct Bloom {
 	configured: Configured<BloomPassSettings>,
+	dirty: bool,
 }
 
 impl Bloom {
@@ -69,6 +70,7 @@ impl Bloom {
 	pub fn new(settings: BloomPassSettings, configuration: ConfigurationPort) -> Self {
 		Self {
 			configured: Configured::new(configuration, BloomPassSettings::SETTINGS, settings),
+			dirty: false,
 		}
 	}
 
@@ -90,7 +92,15 @@ impl RenderFeature for Bloom {
 	}
 
 	fn update(&mut self) {
-		self.configured.drain();
+		self.dirty |= self.configured.drain();
+	}
+
+	fn take_scene_dirty(&mut self) -> crate::rendering::render_pass::SceneDirty {
+		if std::mem::take(&mut self.dirty) {
+			crate::rendering::render_pass::SceneDirty::Full
+		} else {
+			crate::rendering::render_pass::SceneDirty::None
+		}
 	}
 }
 

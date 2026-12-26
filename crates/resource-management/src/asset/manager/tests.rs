@@ -1026,6 +1026,22 @@ async fn a_query_bake_goes_stale_when_a_match_appears_changes_or_disappears() {
 }
 
 #[r#async::test]
+async fn a_query_leaves_out_a_resource_whose_source_was_deleted() {
+	let s = Scripted::with_files(&[
+		("gather.script", "query"),
+		("a.script", "variant\npayload a"),
+		("b.script", "variant\npayload b"),
+	]);
+	s.bake_if_stale("a.script").await.unwrap();
+	s.bake_if_stale("b.script").await.unwrap();
+	s.bake_if_stale("gather.script").await.unwrap();
+
+	s.remove("b.script");
+	s.bake_if_stale("gather.script").await.unwrap();
+	assert_eq!(s.bakes("gather.script"), 2);
+}
+
+#[r#async::test]
 async fn a_query_bake_goes_stale_when_a_match_appears_while_it_runs() {
 	let s = Scripted::configured(AssetManager::verify_once);
 	s.add("gather.script", "query\ntry late.script");

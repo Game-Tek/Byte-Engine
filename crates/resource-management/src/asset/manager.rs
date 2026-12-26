@@ -1103,6 +1103,9 @@ impl<'s> AssetWorkers<'s> {
 	}
 
 	/// Returns sorted non-excluded resource IDs matching `query` plus their set fingerprint after freshening each match.
+	///
+	/// A match whose source was deleted is left out. The store keeps it until something removes it, and it can't bake again,
+	/// so it would fail every bake that gathers it.
 	pub(in crate::asset) async fn query_matches(
 		&self,
 		query: &crate::resource::storage_backend::Query,
@@ -1136,7 +1139,12 @@ impl<'s> AssetWorkers<'s> {
 				match (baked, stored) {
 					(Ok(_), Some((resource, _))) => Some((id, resource_fingerprint(&resource))),
 					(Ok(_), None) => None,
-					(Err(_), _) => Some((id, MISSING_RESOURCE)),
+					(Err(_), _) => {
+						let base = ResourceId::new(&id).get_base();
+						let version = self.manager.storage_backend.version(ResourceId::new(base.as_ref())).await;
+						let deleted = version.is_ok_and(|version| version == AssetVersion::missing());
+						(!deleted).then_some((id, MISSING_RESOURCE))
+					}
 				}
 			}
 		});

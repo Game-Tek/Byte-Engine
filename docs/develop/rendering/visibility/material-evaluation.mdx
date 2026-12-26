@@ -217,7 +217,10 @@ has already replaced. The material handler answers a request for a compiled
 shader's own ID, an `.uber` ID with a fragment, with `RequestedNotStored` and
 an info log, and doesn't try to bake it, because only the bake of the whole
 `.uber` resource stores it. The newer `AssembledShader` names the shader that
-replaced it, so the renderer loads that one instead.
+replaced it, so when an assembled shader's pipelines fail, `poll_assembled_shader`
+in `loader/mod.rs` loads the shader again. It reports the shader as unavailable
+only once the same pipelines fail twice, which means that the code itself doesn't
+compile.
 
 ## Translucent materials take their own shaders
 

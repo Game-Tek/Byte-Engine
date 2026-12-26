@@ -532,13 +532,13 @@ pub(crate) struct VisibilityLoaderClient {
 	environments: HashMap<String, ResidentEnvironment>,
 	materials: HashMap<u32, MaterialPublication>,
 	/// Each variant's latest uber shader, in the order of [`UberVariant::ALL`], until its pipeline(s) compile.
-	uber_shaders: [Option<(Box<[u32]>, (PipelineRef, Option<PipelineRef>))>; 4],
+	uber_shaders: [CompilingShader<Box<[u32]>, (PipelineRef, Option<PipelineRef>)>; 4],
 	/// The latest coverage shaders' keys and masked pipelines, until every pipeline compiles.
-	coverage_shaders: Option<(Box<[u32]>, CoveragePipelines<PipelineRef>)>,
+	coverage_shaders: CompilingShader<Box<[u32]>, CoveragePipelines<PipelineRef>>,
 	/// The latest displacement shader, until its pipeline compiles.
-	displacement_shader: Option<(Box<[u32]>, PipelineRef)>,
+	displacement_shader: CompilingShader<Box<[u32]>, PipelineRef>,
 	/// The deferred lighting pipelines (full, compact, local full, local compact), until all compile.
-	lighting_shader: Option<((), [PipelineRef; 4])>,
+	lighting_shader: CompilingShader<(), [PipelineRef; 4]>,
 	/// Reports rebaked material variants, so their materials load again.
 	resource_updates: resource_management::resource::ResourceUpdateListener,
 	/// Variants rebaked mid-load so they reload once resident (avoiding stale stored data).
@@ -842,15 +842,15 @@ impl VisibilityLoaderClient {
 						pipeline,
 						compact_pipeline,
 					} => {
-						self.uber_shaders[variant.index()] = Some((keys, (pipeline, compact_pipeline)));
+						self.uber_shaders[variant.index()].pending = Some((keys, (pipeline, compact_pipeline)));
 						continue;
 					}
 					VisibilityResident::CoverageShaders { keys, pipelines } => {
-						self.coverage_shaders = Some((keys, pipelines));
+						self.coverage_shaders.pending = Some((keys, pipelines));
 						continue;
 					}
 					VisibilityResident::DisplacementShader { keys, pipeline } => {
-						self.displacement_shader = Some((keys, pipeline));
+						self.displacement_shader.pending = Some((keys, pipeline));
 						continue;
 					}
 					VisibilityResident::LightingShader {
@@ -859,7 +859,7 @@ impl VisibilityLoaderClient {
 						local_pipeline,
 						local_compact_pipeline,
 					} => {
-						self.lighting_shader = Some(((), [pipeline, compact_pipeline, local_pipeline, local_compact_pipeline]));
+						self.lighting_shader.pending = Some(((), [pipeline, compact_pipeline, local_pipeline, local_compact_pipeline]));
 						continue;
 					}
 					VisibilityResident::Texture {
@@ -944,6 +944,7 @@ impl VisibilityLoaderClient {
 		let pipelines = self.pipeline_manager.compute_pipelines();
 		for (variant, slot) in UberVariant::ALL.into_iter().zip(&mut self.uber_shaders) {
 			if let Some(event) = poll_assembled_shader(
+				&mut self.client,
 				slot,
 				AssembledShaderKind::Uber(variant),
 				|pipeline| pipelines.state(pipeline),
@@ -959,6 +960,7 @@ impl VisibilityLoaderClient {
 			}
 		}
 		if let Some(event) = poll_assembled_shader(
+			&mut self.client,
 			&mut self.displacement_shader,
 			AssembledShaderKind::Displacement,
 			|pipeline| pipelines.state(pipeline),
@@ -976,6 +978,7 @@ impl VisibilityLoaderClient {
 			events.push(event);
 		}
 		if let Some(event) = poll_assembled_shader(
+			&mut self.client,
 			&mut self.lighting_shader,
 			AssembledShaderKind::Lighting,
 			|pipeline| pipelines.state(pipeline),
@@ -995,6 +998,7 @@ impl VisibilityLoaderClient {
 			events.push(event);
 		}
 		if let Some(event) = poll_assembled_shader(
+			&mut self.client,
 			&mut self.coverage_shaders,
 			AssembledShaderKind::Coverage,
 			|pipeline| pipelines.state(pipeline),
@@ -1127,23 +1131,56 @@ impl PipelineGroup for CoveragePipelines<PipelineRef> {
 	}
 }
 
-/// Polls one pending assembled-shader slot and consumes it once all its pipelines resolve or any fails.
-fn poll_assembled_shader<M, P: PipelineGroup>(
-	slot: &mut Option<(M, P)>,
+/// The `CompilingShader` struct holds the latest loaded assembled shader until its pipelines compile, and remembers the
+/// pipelines that failed last, to tell a shader that was replaced meanwhile from one that can't compile.
+struct CompilingShader<M, P> {
+	/// The shader's keys and pipelines, while they compile.
+	pending: Option<(M, P)>,
+	/// The pipelines that failed, once the shader was loaded again because of it.
+	failed: Option<P>,
+}
+
+impl<M, P> Default for CompilingShader<M, P> {
+	fn default() -> Self {
+		Self {
+			pending: None,
+			failed: None,
+		}
+	}
+}
+
+/// Polls one compiling assembled shader and consumes it once all its pipelines resolve or any fails.
+///
+/// A bake stores an assembled shader's code under an ID of its content and removes the code it replaces. So when a new
+/// material bakes the shader again right after it loaded, its pipelines find no code. A failure therefore loads the
+/// shader again, and is reported once the same pipelines fail twice.
+fn poll_assembled_shader<M, P: PipelineGroup + PartialEq>(
+	client: &mut LoaderClient<VisibilityLoader>,
+	shader: &mut CompilingShader<M, P>,
 	kind: AssembledShaderKind,
 	mut state: impl FnMut(PipelineRef) -> PipelineState,
 	ready: impl FnOnce(M, P, P::Ready) -> CompiledAssembledShader,
 	error_message: &str,
 ) -> Option<VisibilityLoaderEvent> {
-	let (_, pipelines) = slot.as_ref()?;
+	let &(_, pipelines) = shader.pending.as_ref()?;
 	match pipelines.try_resolve(&mut state) {
 		Ok(None) => None,
 		Ok(Some(resolved)) => {
-			let (meta, refs) = slot.take()?;
-			Some(VisibilityLoaderEvent::AssembledShaderReady(ready(meta, refs, resolved)))
+			let (meta, pipelines) = shader.pending.take()?;
+			shader.failed = None;
+			Some(VisibilityLoaderEvent::AssembledShaderReady(ready(meta, pipelines, resolved)))
 		}
 		Err(()) => {
-			*slot = None;
+			shader.pending = None;
+			if shader.failed.replace(pipelines) != Some(pipelines) {
+				client.reload(match kind {
+					AssembledShaderKind::Uber(variant) => VisibilityLoadRequest::UberShader { variant },
+					AssembledShaderKind::Coverage => VisibilityLoadRequest::CoverageShaders,
+					AssembledShaderKind::Displacement => VisibilityLoadRequest::DisplacementShader,
+					AssembledShaderKind::Lighting => VisibilityLoadRequest::LightingShader,
+				});
+				return None;
+			}
 			Some(VisibilityLoaderEvent::AssembledShaderUnavailable {
 				kind,
 				error: LoadError(error_message.to_string()),
@@ -1196,10 +1233,10 @@ pub(crate) fn spawn(
 			replaced_images: Vec::new(),
 			environments: HashMap::default(),
 			materials: HashMap::default(),
-			uber_shaders: [None, None, None, None],
-			coverage_shaders: None,
-			displacement_shader: None,
-			lighting_shader: None,
+			uber_shaders: Default::default(),
+			coverage_shaders: Default::default(),
+			displacement_shader: Default::default(),
+			lighting_shader: Default::default(),
 			resource_updates,
 			rebaked_while_loading: HashSet::default(),
 			environment_sampler: render.build_sampler(material_sampler().max_lod((IBL_SPECULAR_LEVEL_COUNT - 1) as f32)),

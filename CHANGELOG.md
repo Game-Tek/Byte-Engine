@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The [editor](docs/use/editor.mdx#edit-the-scene)'s palette slides smoothly between its steps, such as from a mesh to whether to inspect or place it. The slide had no motion blur, so its first frame looked like a skip, and going back to a taller page showed its full height for a frame.
 - UI curves blur when their points move, not only when their box does. The line around the [editor](docs/use/editor.mdx)'s selection now blurs with the pane that grows beside it. See [Motion blur](docs/reference/gui/rendering.mdx#motion-blur).
 - Choose what to do with a mesh you find in the [editor](docs/use/editor.mdx#edit-the-scene)'s full palette: pick it to be asked whether to inspect or place it, or press Cmd+Enter to place it right away. Picking it used to place it.
 - Covering the main window with another of the application's windows, such as the [editor](docs/use/editor.mdx) window that shows an imported model, no longer crashes the renderer. A window without a camera was taken for the scene's.

@@ -204,6 +204,12 @@ writes and writes the dropped file last, so a bake that starts as soon as it app
 [handlers](/docs/develop/resource-management/assets#files-from-outside-a-project) decide which files can come. The
 editor asks for their extensions once, as it first opens.
 
+Between two pages that ask for something, the panel keeps fitting both, and only the
+[display height](/docs/reference/gui/layout#display-size) it's seen at moves. Animating its height instead would replay
+the layout each frame, and [a layout replay draws without motion blur](/docs/reference/gui/rendering#motion-blur), so the
+slide would look like it skips. `the_palette_blurs_from_the_first_step_between_its_pages_and_never_jumps_in_height` in
+`editor/shell.rs` guards this.
+
 Only a file that bakes to a `Mesh` or an `Image` gets a window. For the rest, and for several files at once, the palette
 stays on `Step::Baking` until they're baked.
 

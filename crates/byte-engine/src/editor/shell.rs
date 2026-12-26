@@ -998,8 +998,8 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			.transform(look(0.0, Edge::Top))
 	})
 	.await;
-	// The pages lie over each other in the track, each centered across it, and it clips the ones on their way. It fits its
-	// page while that's in place, and moves from one page's height to the next as they slide.
+	// The pages lie over each other in the track, each centered across it, and it clips the ones on their way. It fits
+	// them, and is seen at a height that moves from one page's to the next as they slide.
 	let mut track = frame
 		.element("track")
 		.container(|c| {
@@ -1053,13 +1053,26 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			},
 		)
 		.await;
+	// Only the height the panel is seen at moves between two pages that ask. Its layout stays, so the slide blurs.
+	let seen = ctx
+		.animation(
+			Animation::new(0.0, crate::ui::ease_out_cubic(palette::SLIDE)),
+			move |frame, v| {
+				for id in [frame_id, track_id] {
+					frame.update_container(id, |c| c.display_height(v.current.into()));
+				}
+			},
+		)
+		.await;
 
 	let mut pages = 0;
 	// The page that shows, by its scope's, and the one sliding out.
 	let mut current: Option<(u8, Page)> = None;
 	let mut leaving: Option<Page> = None;
-	// Whether the track fits its page on its own, rather than having the size `shape` gives it.
+	// Whether the track fits its pages on its own, rather than having the size `shape` gives it.
 	let mut fits = true;
+	// Whether the panel is seen at the height `seen` gives it, rather than at its own.
+	let mut resizes = false;
 	let mut shown = None;
 	// The page's extent the shell was last told.
 	let mut known = LayoutExtent::default();
@@ -1100,10 +1113,19 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 				Some(_) => 1.0,
 			};
 			if let Some((_, page)) = before {
+				// The panel leaves the height it's seen at for the next page's, which that page's extent tells.
 				if fits {
-					// The track leaves the page's height for the next one's, which its extent tells.
-					shape.snap(page_shape(known.size.y())).await;
-					fits = false;
+					let height = if resizes { seen.current().await } else { known.size.y() };
+					resizes = !loading && room == Room::Page;
+					if resizes {
+						// The track fits the next page too from this frame on, so the height is set before it's drawn.
+						seen.snap(height).await;
+						show_height(&mut frame, &mut track, height.into()).await;
+					} else {
+						shape.snap(page_shape(height)).await;
+						show_height(&mut frame, &mut track, Sizing::full()).await;
+						fits = false;
+					}
 				}
 				page.slide.set_target(-from).await;
 				if let Some(mut gone) = leaving.replace(page) {
@@ -1150,7 +1172,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			Some(Search { field, .. }) => (Some(field.input.on_text_edit()), Some(field.input.focus_change(true))),
 			None => (None, None),
 		};
-		let settles = !fits && leaving.is_none() && page.search.is_some() && known != LayoutExtent::default();
+		let settles = leaving.is_none() && page.search.is_some() && known != LayoutExtent::default();
 		select! {
 			_ = state.next() => {},
 			edit = when(edit).fuse() => {
@@ -1179,7 +1201,9 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			extent = page.element.extent_change(known) => {
 				known = extent;
 				let height = extent.size.y();
-				if !fits && page.search.is_some() {
+				if resizes {
+					seen.set_target(height).await;
+				} else if !fits && page.search.is_some() {
 					shape.update(|shape| reshape(shape, page_shape(height))).await;
 				}
 				ctx.with(move |shell: &mut Shell| shell.palette_height = height).await;
@@ -1190,9 +1214,13 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 				}
 			},
 			// Around a page that asks, the panel then follows what the page finds.
-			_ = when(settles.then(|| shape.settled())).fuse() => {
+			_ = when((settles && !fits).then(|| shape.settled())).fuse() => {
 				track.update_container(|c| c.height(Sizing::fit())).await;
 				fits = true;
+			},
+			_ = when((settles && resizes).then(|| seen.settled())).fuse() => {
+				show_height(&mut frame, &mut track, Sizing::full()).await;
+				resizes = false;
 			},
 		}
 	}
@@ -1202,6 +1230,13 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 		.await;
 	arrival.settled().await;
 	frame
+}
+
+/// Shows the palette's panel and the track in it at `height`, whatever they take in the layout.
+async fn show_height(frame: &mut EvaluationContext<Shell>, track: &mut EvaluationContext<Shell>, height: Sizing) {
+	for element in [frame, track] {
+		element.update_container(|c| c.display_height(height)).await;
+	}
 }
 
 /// Waits for `future`, or forever when there's none.
@@ -2945,6 +2980,74 @@ mod tests {
 		let frames = run(&mut engine);
 		steady(&frames);
 		near(frames[frames.len() - 1], [left, top, width, height]);
+	}
+
+	/// The switch resizes the panel around pages of different heights, which only blurs while no layout replays.
+	#[test]
+	fn the_palette_blurs_from_the_first_step_between_its_pages_and_never_jumps_in_height() {
+		use crate::editor::views::layers::Layer;
+		use crate::editor::views::palette::{Entry, Kind, Scope, State};
+		use crate::simulation::time::MediaTime;
+		use crate::ui::{Engine, Size};
+
+		let size = Size::new(1200, 800);
+		let allocator = bumpalo::Bump::new();
+		let mut engine = Engine::with_context(super::Shell::new(size, super::icons::defaults()));
+		engine.mount(async |ctx| super::shell(ctx).await);
+		let step = |engine: &mut Engine<super::Shell>, seconds: f32| {
+			engine.advance_clock(MediaTime::from_seconds_f32(seconds));
+			engine.evaluate(size, &allocator);
+		};
+		// The height of the palette's panel, and whether it and a page in it move. What first shows has no way to blur along.
+		let panel = |engine: &mut Engine<super::Shell>| {
+			let render = engine.render();
+			let panel = render
+				.elements()
+				.find(|element| element.placement.size.x() == super::palette::WIDTH && !element.style.layers().is_empty())
+				.expect("the palette shows");
+			let mut pages = render.texts().filter(|text| {
+				let position = text.placement.position;
+				(120.0..160.0).contains(&position.y()) && (300.0..900.0).contains(&position.x())
+			});
+			let moves = render.motion(&panel.placement).is_some() && pages.any(|text| render.motion(&text.placement).is_some());
+			(panel.placement.size.y(), moves)
+		};
+		let entries = (0..8).map(|index| Entry::new(format!("meshes/{index}.glb"), Kind::MeshPreview));
+		engine.ctx_mut().layers.push(Layer::Scene);
+		engine
+			.ctx_mut()
+			.layers
+			.push(Layer::Palette(State::new(Scope::All, entries.collect(), &[])));
+		(0..40).for_each(|_| step(&mut engine, 0.05));
+		let (tall, _) = panel(&mut engine);
+
+		let choices = vec![Entry::new("Inspect", Kind::Inspect), Entry::new("Place", Kind::Place)];
+		let scope = Scope::Mesh {
+			id: "meshes/0.glb".into(),
+			baked: true,
+		};
+		engine.ctx_mut().layers.push(Layer::Palette(State::new(scope, choices, &[])));
+		let switch = |engine: &mut Engine<super::Shell>, mut height: f32| {
+			step(engine, 0.008);
+			assert_eq!(panel(engine).0, height, "the panel starts from the height it had");
+			let shrinks = height == tall;
+			for frame in 0..10 {
+				step(engine, 0.008);
+				let (next, moves) = panel(engine);
+				assert!(moves, "frame {frame} draws still");
+				assert!(
+					(next < height) == shrinks && (next - height).abs() < 40.0,
+					"{height} to {next}"
+				);
+				height = next;
+			}
+			(0..40).for_each(|_| step(engine, 0.05));
+			panel(engine).0
+		};
+		let short = switch(&mut engine, tall);
+		assert!(short < tall);
+		engine.ctx_mut().layers.pop();
+		assert_eq!(switch(&mut engine, short), tall, "the panel fits the page it goes back to");
 	}
 
 	#[test]

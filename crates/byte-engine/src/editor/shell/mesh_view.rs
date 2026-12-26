@@ -13,7 +13,7 @@ use super::level_slider::{level_slider, stops};
 use super::model_parts::{create_button, listed, node_rows};
 use super::model_settings::{revision, settings};
 use super::preview_view::preview;
-use super::resource_panels::{Drawer, Side, base, hold};
+use super::resource_panels::{Drawer, Side, base, hold, list};
 use super::{Shell, changes_view};
 use crate::editor::kit;
 use crate::editor::kit::theme::{
@@ -23,7 +23,7 @@ use crate::editor::kit::theme::{
 use crate::editor::views::layers;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
-use crate::ui::{Scroll, Sizing, flow};
+use crate::ui::{Sizing, flow};
 use crate::utils::r#async::select;
 
 /// The height of one line of a primitive's card: its title, or two of its counts.
@@ -267,27 +267,10 @@ async fn contents_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 			.component(async move |ctx| tabbed(ctx, width).await)
 			.await;
 	} else {
-		let mut list = list(&mut drawer.content, width).await;
+		let mut list = list(&mut drawer.content, "list", width, 0).await;
 		primitive_cards(&mut list, width).await;
 	}
 	drawer
-}
-
-/// Declares the scrolling column a tab lists its rows in, in the height left under `parent`.
-async fn list(parent: &mut EvaluationContext<Shell>, width: f32) -> EvaluationContext<Shell> {
-	let mut list = parent
-		.element("list")
-		.container(|c| {
-			// Over the inset on the right too, which holds the scroll bar.
-			c.width((width + INSET).into())
-				.height(Sizing::fill())
-				.clip(true)
-				.scroll(Scroll::y())
-				.flow(flow::column)
-		})
-		.await;
-	kit::scroll_bar(&mut list, |_, _| {}).await;
-	list
 }
 
 /// Shows the tab picked of the model's nodes and its primitives.
@@ -323,7 +306,7 @@ async fn tabbed(ctx: &mut EvaluationContext<Shell>, width: f32) {
 					.flow(flow::column_with_gap(6))
 			})
 			.await;
-		let mut list = list(&mut body, width).await;
+		let mut list = list(&mut body, "list", width, 0).await;
 		if on_nodes {
 			node_rows(&mut list, width).await;
 			body.element("create")
@@ -436,5 +419,77 @@ async fn material_name(ctx: &mut EvaluationContext<Shell>, id: &str, width: f32)
 			}
 		})
 		.await;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use resource_management::asset::ModelNode;
+	use resource_management::asset::handler::implementations::models::gltf::ModelSource;
+
+	use super::*;
+	use crate::editor::views::icons;
+	use crate::editor::views::layers::Layer;
+	use crate::editor::views::model::Model;
+	use crate::math::{AABB, Point};
+	use crate::simulation::time::MediaTime;
+	use crate::ui::{Engine, Size};
+
+	#[test]
+	fn a_list_of_more_parts_than_fit_shows_its_scroll_bar_in_the_drawer() {
+		// Opens a model of `count` parts, and returns the scroll bars that show in its left drawer.
+		let bars = |count: usize| {
+			let size = Size::new(1200, 700);
+			let mut engine = Engine::with_context(Shell::new(size, icons::defaults()));
+			engine.mount(async |ctx| super::super::window(ctx).await);
+			let node = |index| ModelNode {
+				name: format!("part {index}"),
+				depth: 0,
+				triangles: 10,
+				problem: None,
+			};
+			let source = ModelSource {
+				part: None,
+				nodes: (0..count).map(node).collect(),
+				materials: Vec::new(),
+				clips: Vec::new(),
+				skeletal: false,
+				hulls: Vec::new(),
+				settings: serde_json::json!({}),
+				own: None,
+				ignored: &[],
+			};
+			engine.ctx_mut().layers.push(Layer::Mesh(layers::Mesh {
+				id: "models/chair.glb".to_owned(),
+				bounds: AABB::new(Point::new(0.0, 0.0, 0.0), Point::new(1.0, 1.0, 1.0)),
+				resource: Mesh {
+					skeleton: None,
+					skins: Vec::new(),
+					vertex_components: Vec::new(),
+					position_step: 1.0,
+					streams: Vec::new(),
+					materials: Vec::new(),
+					primitives: Vec::new(),
+				},
+				model: Some(Model::new(source, Vec::new(), Vec::new())),
+				revision: 0,
+			}));
+			for _ in 0..40 {
+				engine.advance_clock(MediaTime::from_millis(50));
+				engine.evaluate(size, &bumpalo::Bump::new());
+			}
+			let shown = |element: &&crate::ui::layout::RenderElement| {
+				let placement = &element.placement;
+				let left = placement.position.x();
+				// All of it is inside what clips it, not only a part.
+				let whole = placement.clip.is_none_or(|clip| {
+					left >= clip.position.x() && left + placement.size.x() <= clip.position.x() + clip.size.x()
+				});
+				placement.size.x() == 4.0 && placement.opacity > 0.0 && left < 300.0 && whole
+			};
+			engine.render().elements().filter(shown).count()
+		};
+		assert_eq!(bars(60), 1);
+		assert_eq!(bars(3), 0, "Everything fits.");
 	}
 }

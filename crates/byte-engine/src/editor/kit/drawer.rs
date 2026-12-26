@@ -68,6 +68,8 @@ impl<C: 'static> Drawer<C> {
 				c.width((width - INSET * 2.0).into())
 					.height(Sizing::full())
 					.padding(0.0, INSET)
+					// A list's scroll bar stands in the inset beside it.
+					.clip(false)
 					.flow(flow::column_with_gap(SECTION_GAP))
 			})
 			.await;

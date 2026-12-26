@@ -5,7 +5,7 @@
 //! variant's file; see [`crate::editor::views::variant`].
 
 use super::preview_view::preview;
-use super::resource_panels::{Drawer, Side, base, hold};
+use super::resource_panels::{Drawer, Side, base, hold, list};
 use super::{Shell, docs, typing};
 use crate::editor::kit::{self, theme::TextRole};
 use crate::editor::kit::theme::{FIELD_HEIGHT, TEXT};
@@ -51,7 +51,8 @@ async fn parameters_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 		.await;
 	let mut drawer = Drawer::declare(ctx, Side::Right, &name, &parent).await;
 	let width = drawer.width;
-	let kit::Block { mut rows, .. } = docs::section(&mut drawer.content, "parameters", "Parameters", None, width).await;
+	let mut list = list(&mut drawer.content, "list", width, 0).await;
+	let kit::Block { mut rows, .. } = docs::section(&mut list, "parameters", "Parameters", None, width).await;
 	let inner = kit::rows_width(width);
 	for index in 0..count {
 		rows.element(("parameter", index))

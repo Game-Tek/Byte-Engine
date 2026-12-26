@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A model's parts, primitives, and settings show their scroll bar in the [editor](docs/use/editor.mdx) when they don't all fit, which the drawer's edge cut off. A material variant's parameters and a texture's settings now scroll too.
+- The [editor](docs/use/editor.mdx)'s dropdowns look and move like its palette: each value's name comes first and its detail after it. The highlighted value stays over the field while the list moves under it, so the one you pick is already in place. The list has less padding.
 - On macOS, the window gets the keyboard back when a [system dialog](docs/use/ghi/dialogs.mdx) closes, such as after you pick a file to import in the editor. No window had it until you clicked one.
 - The [editor](docs/use/editor.mdx#edit-the-scene)'s palette slides smoothly between its steps, such as from a mesh to whether to inspect or place it. The slide had no motion blur, so its first frame looked like a skip, and going back to a taller page showed its full height for a frame.
 - UI curves blur when their points move, not only when their box does. The line around the [editor](docs/use/editor.mdx)'s selection now blurs with the pane that grows beside it. See [Motion blur](docs/reference/gui/rendering.mdx#motion-blur).

@@ -10,8 +10,8 @@
 use super::{PANEL_WIDTH, Shell};
 use crate::editor::kit::theme::{INSET, TextRole, hex, solid};
 use crate::editor::kit;
-use crate::ui::flow;
 use crate::ui::layout::engine::EvaluationContext;
+use crate::ui::{Scroll, Sizing, flow};
 use crate::utils::RGBA;
 use crate::utils::r#async::select;
 
@@ -105,6 +105,29 @@ impl Drawer {
 	pub(super) async fn remove(self) {
 		self.slide.remove().await;
 	}
+}
+
+/// Declares the column that lists a drawer's entries, `width` wide and `gap` apart, in the height left under `parent`.
+/// It scrolls once they don't fit.
+pub(super) async fn list(
+	parent: &mut EvaluationContext<Shell>,
+	key: &'static str,
+	width: f32,
+	gap: u32,
+) -> EvaluationContext<Shell> {
+	let mut list = parent
+		.element(key)
+		.container(|c| {
+			// Over the inset on the right too, which holds the scroll bar.
+			c.width((width + INSET).into())
+				.height(Sizing::fill())
+				.clip(true)
+				.scroll(Scroll::y())
+				.flow(flow::column_with_gap(gap))
+		})
+		.await;
+	kit::scroll_bar(&mut list, |_, _| {}).await;
+	list
 }
 
 /// Keeps `drawers`, at least one, following [`Shell::drawer_open`] while `showing` says the window shows what they were

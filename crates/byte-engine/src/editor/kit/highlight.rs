@@ -48,6 +48,11 @@ impl<C: 'static> Highlight<C> {
 		}
 	}
 
+	/// Shows the highlight `width` wide, such as narrower beside a scroll bar.
+	pub(crate) async fn set_width(&mut self, width: f32) {
+		self.frame.update_container(|c| c.display_width(width.into())).await;
+	}
+
 	/// Sends the highlight `offset` down from the first row, or hides it for `None`. One that wasn't showing appears in
 	/// place; one that was slides there.
 	pub(crate) async fn follow(&mut self, offset: Option<f32>) {

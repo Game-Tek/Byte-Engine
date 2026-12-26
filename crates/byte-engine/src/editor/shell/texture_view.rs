@@ -12,7 +12,7 @@ use resource_management::asset::settings::is_ignored;
 use resource_management::processing::processors::image::{Semantic, gamma_from_semantic};
 use resource_management::types::Gamma;
 
-use super::resource_panels::{Drawer, Side, base};
+use super::resource_panels::{Drawer, Side, base, list};
 use super::{Shell, changes_view, docs, fits, open_room, typing};
 use crate::editor::kit::{self, theme::TextRole};
 use crate::editor::kit::theme::{FIELD_HEIGHT, TEXT, VALUE_FONT, solid};
@@ -263,7 +263,8 @@ async fn properties_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 		.await;
 	let mut drawer = Drawer::declare(ctx, Side::Right, &name, &size).await;
 	let width = drawer.width;
-	let kit::Block { mut rows, .. } = docs::section(&mut drawer.content, "texture", "Texture", None, width).await;
+	let mut list = list(&mut drawer.content, "list", width, 0).await;
+	let kit::Block { mut rows, .. } = docs::section(&mut list, "texture", "Texture", None, width).await;
 	let inner = kit::rows_width(width);
 	let settings = settings(ctx).await;
 	let listed = |property: &Property| settings.is_none_or(|settings| property.listed(&settings));

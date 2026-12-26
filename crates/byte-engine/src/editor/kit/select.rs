@@ -1,4 +1,4 @@
-//! The kit's dropdown: a field for one of a few known values, which opens a list of them.
+//! The kit's dropdown: a field for one of a few known values, which opens a small palette of them.
 
 use std::future::poll_fn;
 use std::pin::Pin;
@@ -6,22 +6,26 @@ use std::task::Poll;
 use std::time::Duration;
 
 use super::fields::{Field, SearchField, Typing};
+use super::highlight::Highlight;
 use super::surfaces::{label, panel, text_style};
-use super::theme::{self, CONTROL_CORNER, FIELD_HEIGHT, MARGIN, MUTED, ROW_HEIGHT, SQUIRCLE, TEXT, TextRole, solid};
+use super::theme::{self, CONTROL_CORNER, FIELD_HEIGHT, MARGIN, MUTED, TEXT, TextRole, VALUE_FONT, solid};
 use crate::editor::views::drawer;
 use crate::editor::views::palette::{ENTER, EXIT, wrapped};
 use crate::rendering::Pointer;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key, TextEdit};
 use crate::ui::{
-	ConcreteLayer, Container, Depth, ElementKey, LayoutExtent, Offset, Scroll, Setup, Sizing, Transform, UiPoint, Values, flow,
+	Animation, AnimationHandle, ConcreteLayer, Container, Depth, ElementKey, LayoutExtent, Position, Setup, Sizing,
+	Smoothing, Transform, UiPoint, flow,
 };
 use crate::utils::r#async::{FusedFuture, FutureExt as _, select, select_biased};
 
 /// The room between the list's panel and what it holds.
-const PADDING: f32 = 4.0;
-/// The room between a row's end and its text, which puts the chosen value right over the field's own.
-const TEXT_PADDING: f32 = 8.0;
+const PADDING: f32 = 3.0;
+/// The height of a value's row.
+const ROW: f32 = 22.0;
+/// The room between a row's end and its text.
+const TEXT_PADDING: f32 = 7.0;
 /// The most rows that show at once; more scroll.
 const MOST_ROWS: usize = 10;
 /// The fewest rows that show, however close to the window's edge the field is.
@@ -189,8 +193,8 @@ impl<C: 'static> Select<C> {
 		self.chosen.filter(|_| self.chosen != from)
 	}
 
-	/// Opens the list over the darkened window, with the chosen value right over the field, until the user picks a value
-	/// or leaves.
+	/// Opens the list over the darkened window, until the user picks a value or leaves. The value Enter picks stands right
+	/// over the field and the list moves under it, so a picked one is already in its place as the list leaves.
 	async fn open(&mut self) -> Option<usize> {
 		let field = self.field.well.geometry().await?.display;
 		// Over the whole window, whatever the field is in. A press on it closes the list.
@@ -219,25 +223,33 @@ impl<C: 'static> Select<C> {
 		};
 		let width = inner + PADDING * 2.0;
 		let middle = field.y() + field.height() * 0.5;
-		let place = place(middle, window.size.y(), head, self.choices.len(), self.chosen.unwrap_or(0));
-		// The rows end where the field does, so their values stand over its own, even in a drawer at the window's edge.
+		// The rows end where the field does, so the list lies over it, even in a drawer at the window's edge.
 		let left = (field.x() + field.width() + PADDING - width)
 			.min(window.size.x() - width)
 			.max(0.0);
 		// It grows from the end of the field, where the value is, so the value stays put.
 		let origin = UiPoint::new(
-			((field.x() + field.width() - left) / width).clamp(0.0, 1.0),
-			((middle - place.top) / place.height).clamp(0.0, 1.0),
+			(field.x() + field.width()) / window.size.x().max(1.0),
+			middle / window.size.y().max(1.0),
 		);
 		let look = move |shown: f32| Transform::identity().scale(0.96 + 0.04 * shown).origin(origin);
-		let mut frame = panel(&mut cover, "panel", |c| {
-			c.absolute_position(left, place.top)
+		// The panel moves in it, so the two motions don't share a transform.
+		let mut stage = cover
+			.element("stage")
+			.container(|c| {
+				c.absolute_position(0.0, 0.0)
+					.size(Sizing::full())
+					.hit_testable(false)
+					.transform(look(0.0))
+			})
+			.await;
+		let mut frame = panel(&mut stage, "panel", |c| {
+			c.absolute_position(left, 0.0)
 				.width(width.into())
 				.height(Sizing::fit())
 				.corner_radius(CONTROL_CORNER + PADDING)
 				.padding(PADDING, PADDING)
 				.flow(flow::column_with_gap(PADDING as u32))
-				.transform(look(0.0))
 		})
 		.await;
 		let mut search = None;
@@ -255,18 +267,24 @@ impl<C: 'static> Select<C> {
 				.await,
 			);
 		}
-		let (cover_id, frame_id) = (cover.id(), frame.id());
+		let (cover_id, stage_id) = (cover.id(), stage.id());
 		let shown = cover
 			.animation(drawer::shown(0.0), move |frame, v| {
 				frame.update_container(cover_id, |c| c.opacity(v.current));
-				frame.update_container(frame_id, |c| c.transform(look(v.current)));
+				frame.update_container(stage_id, |c| c.transform(look(v.current)));
 			})
 			.await;
 		shown.update(|shown| drawer::head(shown, true, ENTER, EXIT)).await;
 
+		let room = Room {
+			middle,
+			window: window.size.y(),
+			head,
+		};
 		let mut query = String::new();
-		let mut rows = Rows::declare(&mut frame, &self.choices, self.chosen, &query, inner, place.rows).await;
-		rows.list.scroll_to(Offset::new(0.0, place.scroll)).await;
+		let mut rows = Rows::declare(&mut frame, inner, room, self.choices.len()).await;
+		rows.show(&self.choices, self.chosen, &query).await;
+		let mut turned = 0.0;
 		let mut pointer = cover.pointer().await.position;
 		let picked = loop {
 			let keys = match &mut search {
@@ -281,8 +299,7 @@ impl<C: 'static> Select<C> {
 					edit.apply_to(&mut query);
 					if let Some(search) = &mut search {
 						search.show(&query).await;
-						rows.list.remove().await;
-						rows = Rows::declare(&mut frame, &self.choices, self.chosen, &query, inner, place.rows).await;
+						rows.show(&self.choices, self.chosen, &query).await;
 					}
 				},
 				_ = keys.on_key(Key::Up) => rows.step(-1).await,
@@ -292,18 +309,21 @@ impl<C: 'static> Select<C> {
 				_ = cover.on(Events::Actuated) => break None,
 				(row, event) = rows.pointed().fuse() => {
 					if event == Events::Actuated {
-						break Some(rows.shown[row].0);
+						rows.center(row).await;
+						break rows.highlighted();
 					}
-					// Rows that scroll under a resting pointer don't take the highlight from the keys.
+					// Rows that move under a resting pointer don't take the highlight from the keys.
 					let now = cover.pointer().await.position;
 					if now != pointer {
 						pointer = now;
-						rows.highlight(row).await;
+						rows.point(row).await;
 					}
 				},
-				scrolled = rows.list.scroll_change(rows.scrolled) => {
-					rows.scrolled = scrolled;
-					rows.make_way().await;
+				event = cover.on(Events::Scrolled) => {
+					turned += event.delta.map_or(0.0, |delta| delta.y);
+					let steps = (turned / STEP).trunc();
+					turned -= steps * STEP;
+					rows.turn(-steps as isize).await;
 				},
 				// The list was placed for the window it opened in.
 				_ = cover.extent_change(window) => break None,
@@ -323,95 +343,149 @@ impl<C: 'static> Select<C> {
 }
 
 /// The `Rows` struct is the values an open list shows, those its search finds, with the one Enter picks highlighted.
+///
+/// The keys and the wheel move the list and leave the highlight over the field. Only the pointer takes the highlight to a
+/// row, since a list that moved under it would run away from it.
 struct Rows<C: 'static> {
-	list: EvaluationContext<C>,
+	/// What moves in the list, over the highlight.
+	content: EvaluationContext<C>,
+	marker: Highlight<C>,
 	/// Each value's index among the offered ones, and its row.
 	shown: Vec<(usize, EvaluationContext<C>)>,
+	/// The line that stands in for the rows when there are none.
+	none: Option<EvaluationContext<C>>,
 	highlight: usize,
-	scrolled: Values<Offset>,
-	/// How much of the rows shows at once.
-	height: f32,
+	/// The panel's top, how much of the rows shows, how far they're moved up in it, and how tall they all are. They move
+	/// on the curve the highlight slides on, so the list and the highlight stay together.
+	stand: AnimationHandle<C, [f32; 4], Smoothing>,
+	/// Whether the list stood somewhere before, so it opens in place.
+	stood: bool,
+	place: Place,
+	room: Room,
 	width: f32,
 }
 
 impl<C: 'static> Rows<C> {
-	/// Declares the rows of the `choices` that `query` finds under `frame`, `width` wide and up to `most` tall.
-	async fn declare(
-		frame: &mut EvaluationContext<C>,
-		choices: &[Choice],
-		chosen: Option<usize>,
-		query: &str,
-		width: f32,
-		most: f32,
-	) -> Self {
-		let found = found(choices, query);
-		// A line that says so stands in for no rows.
-		let height = (found.len().max(1) as f32 * ROW_HEIGHT).min(most);
+	/// Declares an empty list under `frame`, the panel, `width` wide with room for `count` rows, which [`Self::show`]
+	/// fills.
+	async fn declare(frame: &mut EvaluationContext<C>, width: f32, room: Room, count: usize) -> Self {
+		let most = count.min(MOST_ROWS) as f32 * ROW;
 		let mut list = frame
 			.element("rows")
 			.container(|c| {
 				c.width(width.into())
-					.height(height.into())
+					.height(most.into())
 					.clip(true)
-					.scroll(Scroll::y())
 					.flow(flow::column)
 					.role(crate::ui::Role::ListBox)
 					.label("Values")
 			})
 			.await;
-		super::scroll_bar(&mut list, |_, _| {}).await;
+		// Before the rows, so they draw over it.
+		let marker = Highlight::declare(&mut list, Position::absolute(0.0, 0.0), width, ROW).await;
+		let content = list
+			.element("content")
+			.container(|c| c.width(width.into()).height(Sizing::fit()).clip(false).flow(flow::column))
+			.await;
+		let bar = super::scroll::bar(&mut list).await;
+		let (panel, rows, inside, bar) = (frame.id(), list.id(), content.id(), bar.id());
+		// Only what's drawn moves, never the layout, so the motion blurs.
+		let stand = frame
+			.animation(Animation::new([0.0; 4], drawer::following()), move |frame, v| {
+				let [top, visible, scroll, height] = v.current;
+				frame.update_container(panel, |c| {
+					c.display_height((room.head + visible + PADDING).into())
+						.transform(Transform::identity().translate_y(top))
+				});
+				frame.update_container(rows, |c| c.display_height(visible.into()));
+				frame.update_container(inside, |c| c.transform(Transform::identity().translate_y(-scroll)));
+				// Less than a unit past what shows is what's left of a motion.
+				let overflow = Some(height - visible).filter(|overflow| *overflow >= 1.0);
+				let place = overflow.and_then(|overflow| super::scroll::place(visible, overflow, scroll));
+				frame.update_container(bar, |c| super::scroll::stand(c, place));
+			})
+			.await;
+		Self {
+			content,
+			marker,
+			shown: Vec::new(),
+			none: None,
+			highlight: 0,
+			stand,
+			stood: false,
+			place: room.place(count, 0),
+			room,
+			width,
+		}
+	}
+
+	/// Shows the `choices` that `query` finds in place of the rows before, with the best of them over the field.
+	async fn show(&mut self, choices: &[Choice], chosen: Option<usize>, query: &str) {
+		for (_, mut row) in self.shown.drain(..) {
+			row.remove().await;
+		}
+		if let Some(mut none) = self.none.take() {
+			none.remove().await;
+		}
+		let found = found(choices, query);
+		let width = self.width;
+		// A line that says so stands in for no rows.
 		if found.is_empty() {
-			let mut none = list
+			let mut none = self
+				.content
 				.element("none")
-				.container(|c| c.width(width.into()).height(ROW_HEIGHT.into()).flow(flow::center))
+				.container(|c| c.width(width.into()).height(ROW.into()).flow(flow::center))
 				.await;
 			label(&mut none, "text", "Nothing found", TextRole::Detail).await;
+			self.none = Some(none);
 		}
+		// Where the highlight is in what shows, which the row it goes to arrives at.
+		let at = self.highlight as f32 * ROW - self.place.scroll;
 		// A search starts from its best guess, and a whole list from the value the setting has.
-		let highlight = found
+		self.highlight = found
 			.iter()
 			.position(|&index| query.is_empty() && Some(index) == chosen)
 			.unwrap_or(0);
-		// The names keep their distance from a box that makes way for the scroll bar.
-		let room = if found.len() as f32 * ROW_HEIGHT > height {
-			super::scroll::ROOM
-		} else {
-			0.0
-		};
-		let mut shown = Vec::with_capacity(found.len());
-		for (at, index) in found.into_iter().enumerate() {
-			let row = row(
-				&mut list,
-				index,
-				&choices[index],
-				Some(index) == chosen,
-				at == highlight,
-				[width, room],
-			)
-			.await;
-			shown.push((index, row));
+		self.place = self.room.place(found.len(), self.highlight);
+		// The names keep their distance from a highlight that makes way for the scroll bar.
+		let more = found.len() as f32 * ROW > self.place.rows;
+		let room = if more { super::scroll::ROOM } else { 0.0 };
+		for index in found {
+			let row = row(&mut self.content, index, &choices[index], Some(index) == chosen, [width, room]).await;
+			self.shown.push((index, row));
 		}
-		let mut rows = Self {
-			list,
-			shown,
-			highlight,
-			scrolled: Values::default(),
-			height,
-			width,
-		};
-		rows.make_way().await;
-		rows
+		if self.stood {
+			let scroll = self.highlight as f32 * ROW - at;
+			self.stand
+				.update(|stand| {
+					let [top, rows, _, content] = stand.current();
+					stand.snap([top, rows, scroll, content]);
+				})
+				.await;
+		}
+		self.move_list().await;
 	}
 
-	/// Narrows the highlighted row while the scroll bar is beside it. No other row paints a box.
-	async fn make_way(&mut self) {
-		let overflow = self.shown.len() as f32 * ROW_HEIGHT - self.height;
-		let top = self.highlight as f32 * ROW_HEIGHT;
-		let way = super::scroll::way([top, top + ROW_HEIGHT], self.height, overflow, self.scrolled.current.y());
-		let width = self.width - way;
-		if let Some((_, row)) = self.shown.get_mut(self.highlight) {
-			row.update_container(|c| c.display_width(width.into())).await;
+	/// Moves the list to its place, and the highlight to its row.
+	async fn move_list(&mut self) {
+		let Place { top, rows, scroll } = self.place;
+		let stand = [top, rows, scroll, self.shown.len().max(1) as f32 * ROW];
+		if std::mem::replace(&mut self.stood, true) {
+			self.stand.set_target(stand).await;
+		} else {
+			self.stand.snap(stand).await;
 		}
+		self.mark().await;
+	}
+
+	/// Sends the highlight to its row, and narrows it while the scroll bar is beside it.
+	async fn mark(&mut self) {
+		let Place { rows, scroll, .. } = self.place;
+		let top = self.highlight as f32 * ROW;
+		self.marker.follow((!self.shown.is_empty()).then_some(top - scroll)).await;
+		let overflow = self.shown.len() as f32 * ROW - rows;
+		let way = super::scroll::way([top, top + ROW], rows, overflow, scroll);
+		self.marker.set_width(self.width - way).await;
 	}
 
 	/// The index of the highlighted value, unless the search found none.
@@ -419,29 +493,32 @@ impl<C: 'static> Rows<C> {
 		self.shown.get(self.highlight).map(|(index, _)| *index)
 	}
 
-	async fn highlight(&mut self, row: usize) {
-		let before = std::mem::replace(&mut self.highlight, row);
-		if before != row {
-			self.shown[before]
-				.1
-				.update_container(|c| c.style(theme::row(false, false)))
-				.await;
-			self.shown[row].1.update_container(|c| c.style(theme::row(true, false))).await;
-			self.make_way().await;
+	/// Highlights `row` where it is, as the pointer does.
+	async fn point(&mut self, row: usize) {
+		if std::mem::replace(&mut self.highlight, row) != row {
+			self.mark().await;
 		}
 	}
 
-	/// Moves the highlight by `by` rows, around the ends, and scrolls to it.
+	/// Highlights `row` and moves the list so it stands over the field.
+	async fn center(&mut self, row: usize) {
+		self.highlight = row;
+		self.place = self.room.place(self.shown.len(), row);
+		self.move_list().await;
+	}
+
+	/// Moves the list by `by` rows, around the ends.
 	async fn step(&mut self, by: isize) {
-		if self.shown.is_empty() {
-			return;
+		if !self.shown.is_empty() {
+			self.center(wrapped(self.highlight, by, self.shown.len())).await;
 		}
-		self.highlight(wrapped(self.highlight, by, self.shown.len())).await;
-		let top = self.highlight as f32 * ROW_HEIGHT;
-		let from = self.scrolled.target.y();
-		let to = from.min(top).max(top + ROW_HEIGHT - self.height);
-		if to != from {
-			self.list.scroll_to(Offset::new(0.0, to)).await;
+	}
+
+	/// Moves the list by `by` rows, up to its ends, as the wheel does.
+	async fn turn(&mut self, by: isize) {
+		if by != 0 && !self.shown.is_empty() {
+			let to = self.highlight.saturating_add_signed(by).min(self.shown.len() - 1);
+			self.center(to).await;
 		}
 	}
 
@@ -461,14 +538,13 @@ impl<C: 'static> Rows<C> {
 	}
 }
 
-/// Declares the row of `choice`: its detail at the left, and its name at the right, in the accent when it's `chosen`. The
-/// row is `width` wide, and the name leaves `room` more at its end.
+/// Declares the row of `choice` as the palette does its own: its name, in the accent when it's `chosen`, and its detail
+/// after it. The row is `width` wide, and what it holds leaves `room` more at its end.
 async fn row<C: 'static>(
 	list: &mut EvaluationContext<C>,
 	index: usize,
 	choice: &Choice,
 	chosen: bool,
-	highlighted: bool,
 	[width, room]: [f32; 2],
 ) -> EvaluationContext<C> {
 	let name = choice.label.clone();
@@ -476,35 +552,32 @@ async fn row<C: 'static>(
 		.element(("row", index))
 		.container(|c| {
 			c.width(width.into())
-				.height(ROW_HEIGHT.into())
-				.corner_radius(CONTROL_CORNER)
-				.corner_exponent(SQUIRCLE)
-				.clip(true)
+				.height(ROW.into())
 				.padding(TEXT_PADDING, 0.0)
 				.flow(flow::centered_row)
 				.hit_testable(true)
 				.role(crate::ui::Role::ListBoxOption)
 				.label(name)
 				.pointer(Pointer::Hand)
-				.style(theme::row(highlighted, false))
 		})
 		.await;
-	let mut detail = row
-		.element("detail")
+	let mut copy = row
+		.element("copy")
 		.container(|c| {
-			c.width(Sizing::fill())
+			c.width((width - TEXT_PADDING * 2.0 - room).into())
 				.height(Sizing::full())
 				.clip(true)
-				.flow(flow::centered_row)
+				.flow(flow::centered_row_with_gap(8))
 		})
 		.await;
-	label(&mut detail, "text", &choice.detail, TextRole::Detail).await;
 	let color = if chosen { theme::ACCENT } else { TEXT };
-	row.element("name")
-		.text(&choice.label, |t| text_style(TextRole::Value)(t).style([solid(color)]))
+	copy.element("name")
+		.text(&choice.label, |t| text_style(TextRole::Body)(t).style([solid(color)]))
 		.await;
-	if room > 0.0 {
-		row.element("room").container(|c| c.width(room.into()).height(1.into())).await;
+	if !choice.detail.is_empty() {
+		copy.element("detail")
+			.text(&choice.detail, |t| text_style(TextRole::Detail)(t).font(VALUE_FONT))
+			.await;
 	}
 	row
 }
@@ -523,40 +596,47 @@ fn found(choices: &[Choice], query: &str) -> Vec<usize> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Place {
 	top: f32,
-	height: f32,
 	/// How much of the rows shows at once.
 	rows: f32,
-	/// How far the rows start scrolled.
+	/// How far the rows are moved up in it.
 	scroll: f32,
 }
 
-/// Places a list of `count` rows under a `head` tall top, in a window `window` tall, so its row `chosen` stands centered
-/// at `middle`, right over the field.
-///
-/// The list ends at the window's edges and the rest of it scrolls, so its chosen row stays on the field. Only a field so
-/// close to an edge that fewer than [`FEWEST_ROWS`] would show moves the list off it, by as little as shows them.
-fn place(middle: f32, window: f32, head: f32, count: usize, chosen: usize) -> Place {
-	let content = count as f32 * ROW_HEIGHT;
-	let (above, below) = (chosen as f32 * ROW_HEIGHT, (count - 1 - chosen) as f32 * ROW_HEIGHT);
-	let room_above = (middle - ROW_HEIGHT * 0.5 - head - MARGIN).max(0.0);
-	let room_below = (window - MARGIN - PADDING - middle - ROW_HEIGHT * 0.5).max(0.0);
-	// The rows around the chosen one share what the most leaves, and a side with fewer leaves its part to the other.
-	let around = (MOST_ROWS - 1) as f32 * ROW_HEIGHT;
-	let (above_fits, below_fits) = (above.min(room_above), below.min(room_below));
-	let shown_above = above_fits.min((around * 0.5).max(around - below_fits));
-	let shown_below = below_fits.min(around - shown_above);
-	let fewest = content.min(FEWEST_ROWS as f32 * ROW_HEIGHT);
-	let rows = (shown_above + ROW_HEIGHT + shown_below).max(fewest);
-	let scroll = (above - shown_above).clamp(0.0, content - rows);
-	let height = head + rows + PADDING;
-	let top = (middle - ROW_HEIGHT * 0.5 - shown_above - head)
-		.min(window - MARGIN - height)
-		.max(MARGIN);
-	Place {
-		top,
-		height,
-		rows,
-		scroll,
+/// The `Room` struct is the window an open list has to stand in: how tall it is, and the middle of the field in it.
+#[derive(Clone, Copy, Debug)]
+struct Room {
+	middle: f32,
+	window: f32,
+	/// How tall what's over the rows in the panel is.
+	head: f32,
+}
+
+impl Room {
+	/// Places a list of `count` rows, or of the one line that stands in for none, so its row `chosen` stands right over the
+	/// field.
+	///
+	/// The list ends at the window's edges and what doesn't fit is cut off, so its chosen row stays on the field. Only a
+	/// field so close to an edge that fewer than [`FEWEST_ROWS`] would show moves the list off it, by as little as shows
+	/// them.
+	fn place(self, count: usize, chosen: usize) -> Place {
+		let Self { middle, window, head } = self;
+		let count = count.max(1);
+		let content = count as f32 * ROW;
+		let (above, below) = (chosen as f32 * ROW, (count - 1 - chosen) as f32 * ROW);
+		let room_above = (middle - ROW * 0.5 - head - MARGIN).max(0.0);
+		let room_below = (window - MARGIN - PADDING - middle - ROW * 0.5).max(0.0);
+		// The rows around the chosen one share what the most leaves, and a side with fewer leaves its part to the other.
+		let around = (MOST_ROWS - 1) as f32 * ROW;
+		let (above_fits, below_fits) = (above.min(room_above), below.min(room_below));
+		let shown_above = above_fits.min((around * 0.5).max(around - below_fits));
+		let shown_below = below_fits.min(around - shown_above);
+		let fewest = content.min(FEWEST_ROWS as f32 * ROW);
+		let rows = (shown_above + ROW + shown_below).max(fewest);
+		let scroll = (above - shown_above).clamp(0.0, content - rows);
+		let top = (middle - ROW * 0.5 - shown_above - head)
+			.min(window - MARGIN - (head + rows + PADDING))
+			.max(MARGIN);
+		Place { top, rows, scroll }
 	}
 }
 
@@ -564,7 +644,7 @@ fn place(middle: f32, window: f32, head: f32, count: usize, chosen: usize) -> Pl
 mod tests {
 	use super::*;
 	use crate::simulation::time::MediaTime;
-	use crate::ui::{Engine, Size, UiVector};
+	use crate::ui::{Engine, Scroll, Size, UiVector};
 
 	const WINDOW: [f32; 2] = [600.0, 400.0];
 	/// Where the field stands in the window.
@@ -671,7 +751,7 @@ mod tests {
 
 	/// The middle of the field, and of the row `rows` below it in an open list.
 	fn below(rows: f32) -> [f32; 2] {
-		[FIELD[0] + 60.0, FIELD[1] + FIELD_HEIGHT * 0.5 + rows * ROW_HEIGHT]
+		[FIELD[0] + 60.0, FIELD[1] + FIELD_HEIGHT * 0.5 + rows * ROW]
 	}
 
 	#[test]
@@ -719,6 +799,68 @@ mod tests {
 			.for_each(|character| panel.engine.input_character(character));
 		panel.key(Key::Enter);
 		assert_eq!(panel.picks(), [22, 7]);
+	}
+
+	#[test]
+	fn the_list_moves_under_a_highlight_that_stays_over_the_field() {
+		let mut panel = Panel::new(40, 20);
+		panel.click(below(0.0));
+		// How far below the field's middle the middle of an element of the list is drawn.
+		let off = |panel: &Panel, path: &[ElementKey]| {
+			let list = ["column", "well", "list", "stage", "panel", "rows"].map(ElementKey::from);
+			let drawn = panel.engine.find(list.into_iter().chain(path.iter().cloned()))?.display;
+			Some(drawn.y() + drawn.height() * 0.5 - below(0.0)[1])
+		};
+		let row = |index: usize| [ElementKey::from("content"), ("row", index).into()];
+		// Lets frames pass while the highlight stays put, and returns where `index`'s row was in each.
+		let watch = |panel: &mut Panel, index: usize| -> Vec<f32> {
+			let frame = |_| {
+				panel.engine.advance_clock(MediaTime::from_millis(10));
+				panel.engine.evaluate(Size::new(WINDOW[0], WINDOW[1]), &panel.allocator);
+				let highlight = off(panel, &["highlight".into()]).expect("the list is open");
+				assert!(highlight.abs() < 0.5, "the highlight is {highlight} off the field");
+				off(panel, &row(index)).expect("the row shows")
+			};
+			(0..60).map(frame).collect()
+		};
+		let arrives = |places: &[f32]| {
+			let moves = places.iter().any(|at| (1.0..ROW * 4.0).contains(&at.abs()));
+			moves && places.last().is_some_and(|at| at.abs() < 0.5)
+		};
+
+		panel.engine.update_key_state(Key::Down, true);
+		panel.engine.update_key_state(Key::Down, false);
+		let places = watch(&mut panel, 21);
+		assert!(arrives(&places), "{places:?}");
+		// The wheel moves it the same way.
+		panel.engine.update_scroll_state(UiVector::new(0.0, -STEP * 2.0));
+		let places = watch(&mut panel, 23);
+		assert!(arrives(&places), "{places:?}");
+		panel.key(Key::Enter);
+		assert_eq!(panel.picks(), [23]);
+	}
+
+	#[test]
+	fn a_clicked_row_moves_over_the_field_as_the_list_leaves() {
+		let mut panel = Panel::new(5, 1);
+		panel.click(below(0.0));
+		let at = panel.point(below(2.0));
+		let row = |panel: &Panel| {
+			let path = ["column", "well", "list", "stage", "panel", "rows", "content"].map(ElementKey::from);
+			let drawn = panel.engine.find(path.into_iter().chain([("row", 3).into()]))?.display;
+			Some(drawn.y() + drawn.height() * 0.5 - below(0.0)[1])
+		};
+		assert!((row(&panel).unwrap() - ROW * 2.0).abs() < 0.5, "the pointer leaves the list where it is");
+		panel.engine.pointer_pressed(at);
+		panel.engine.pointer_released(at);
+		let mut last = f32::MAX;
+		for _ in 0..50 {
+			panel.engine.advance_clock(MediaTime::from_millis(10));
+			panel.engine.evaluate(Size::new(WINDOW[0], WINDOW[1]), &panel.allocator);
+			last = row(&panel).unwrap_or(last);
+		}
+		assert!(last.abs() < 2.0, "it left {last} off the field");
+		assert_eq!(panel.picks(), [3]);
 	}
 
 	#[test]
@@ -788,8 +930,10 @@ mod tests {
 					ElementKey::from("column"),
 					"well".into(),
 					"list".into(),
+					"stage".into(),
 					"panel".into(),
 					"rows".into(),
+					"content".into(),
 					("row", chosen).into(),
 				]);
 				if let Some(row) = row {
@@ -797,7 +941,7 @@ mod tests {
 					let middle = row.display.y() + row.display.height() * 0.5;
 					let off = middle - (top + FIELD_HEIGHT * 0.5);
 					assert!(off.abs() < 0.5, "field at {top}, {chosen} of {count}: off by {off} in frame {frames}");
-					// The values end where the field's does. What the row paints may be narrower, beside a scroll bar.
+					// The rows end where the field does.
 					let off = row.logical.x() + row.logical.width() - (left + WIDTH);
 					assert!(off.abs() < 0.5, "field at {left}: ends {off} off in frame {frames}");
 				}
@@ -808,13 +952,18 @@ mod tests {
 
 	#[test]
 	fn a_list_ends_at_the_window_and_leaves_its_field_only_to_show_a_few_rows() {
-		let inside = |place: Place| place.top >= MARGIN && place.top + place.height <= 400.0 - MARGIN;
-		// Six rows of a list this near the bottom don't fit, so it's cut there and scrolls.
-		let cut = place(300.0, 400.0, PADDING, 12, 0);
-		assert!(inside(cut) && cut.rows < 12.0 * ROW_HEIGHT, "{cut:?}");
-		assert_eq!(cut.top + PADDING + ROW_HEIGHT * 0.5, 300.0);
-		let at_the_edge = place(385.0, 400.0, PADDING, 12, 0);
+		let room = |middle| Room {
+			middle,
+			window: 400.0,
+			head: PADDING,
+		};
+		let inside = |place: Place| place.top >= MARGIN && place.top + PADDING * 2.0 + place.rows <= 400.0 - MARGIN;
+		// A list this near the bottom doesn't fit, so it's cut there.
+		let cut = room(300.0).place(12, 0);
+		assert!(inside(cut) && cut.rows < 12.0 * ROW, "{cut:?}");
+		assert_eq!(cut.top + PADDING + ROW * 0.5, 300.0);
+		let at_the_edge = room(385.0).place(12, 0);
 		assert!(inside(at_the_edge), "{at_the_edge:?}");
-		assert_eq!(at_the_edge.rows, FEWEST_ROWS as f32 * ROW_HEIGHT);
+		assert_eq!(at_the_edge.rows, FEWEST_ROWS as f32 * ROW);
 	}
 }

@@ -58,9 +58,13 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   `TextRole`. The theme is fixed at compile time.
 - **Dropdowns.** One `Select` serves every setting with a few known values. It
   opens its list, searches it, and steps through it with Alt held, while the
-  view says what there is to pick and waits for the pick. The list opens with
-  the chosen value right over the field, and ends at the window's edges rather
-  than moving off the field to fit.
+  view says what there is to pick and waits for the pick. The value Enter
+  picks stands right over the field, and the keys and the wheel move the list
+  under it, so a picked value is already in its place as the list leaves. The
+  pointer moves the highlight instead, since a list that moved would run away
+  from it. The list ends at the window's edges rather than moving off the field
+  to fit. It's a small palette: its rows, its search, and its highlight look and
+  move like the palette's.
 - **Fields.** One `Field` serves every value the user edits in place, from an
   entity's position to an input of a graph's node, so they all look, scrub, and
   type alike. A caption stands at its left and a value at its right. Typing
@@ -86,6 +90,7 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   display width, because a layout replay would draw the scrolling content without motion blur. `shade_end` fades a shade
   in at a container's end while there's more past it. The view declares the shade outside the container, such as the
   shadow of the sheet that holds the scene's search and lies over the end of the list.
+  A resource window's drawer lists its entries in `resource_panels::list`, whose bar stands in the drawer's inset.
 - **Seam.** One curve, declared by `seam` in `shell.rs`, draws the line between
   the drawers and around the selected row, which looks cut into the scene drawer
   down to the entity's. `EditorState::find_shown` takes the selected entity

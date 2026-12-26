@@ -8,13 +8,14 @@ use std::time::Duration;
 
 use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
 
+use super::resource_panels::list;
 use super::{Shell, ShellAction, docs, typing};
 use crate::editor::kit;
-use crate::editor::kit::theme::{ERROR, FIELD_HEIGHT, INSET, MUTED, ROW_HEIGHT, SECTION_GAP, TEXT, TextRole};
+use crate::editor::kit::theme::{ERROR, FIELD_HEIGHT, MUTED, ROW_HEIGHT, SECTION_GAP, TEXT, TextRole};
 use crate::editor::views::drawer;
 use crate::editor::views::model::{Control, Group, Model, Row, typed};
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::{Anchor, Container, Position, Scroll, Setup, Sizing, flow};
+use crate::ui::{Anchor, Container, Position, Setup, Sizing, flow};
 use crate::utils::RGBA;
 use crate::utils::r#async::{FutureExt as _, select};
 
@@ -40,18 +41,7 @@ pub(super) fn revision(shell: &Shell) -> Option<u64> {
 /// Declares the open model's settings under `parent`, a drawer's content `width` wide, in the height left over what's
 /// declared there already.
 pub(super) async fn settings(parent: &mut EvaluationContext<Shell>, width: f32) {
-	let mut groups = parent
-		.element("settings")
-		.container(|c| {
-			// Over the inset on the right too, which holds the scroll bar.
-			c.width((width + INSET).into())
-				.height(Sizing::fill())
-				.clip(true)
-				.scroll(Scroll::y())
-				.flow(flow::column_with_gap(SECTION_GAP))
-		})
-		.await;
-	kit::scroll_bar(&mut groups, |_, _| {}).await;
+	let mut groups = list(parent, "settings", width, SECTION_GAP).await;
 	groups
 		.each_by(
 			|shell: &Shell| model(shell).map_or(&[], |model| model.groups.as_slice()),

@@ -4,7 +4,7 @@
 use super::theme;
 use crate::editor::views::drawer;
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::{Anchor, Depth, Events, Id, LayoutExtent, Position, Transform, Values};
+use crate::ui::{Anchor, Container, Depth, Events, Id, LayoutExtent, Position, Properties, Transform, Values};
 use crate::utils::r#async::select;
 
 /// How wide the bar is.
@@ -116,10 +116,11 @@ fn continues(overflow: f32, scrolled: f32) -> bool {
 	overflow - scrolled >= 1.0
 }
 
-/// Declares the bar under `ctx`, the scrolling container, and keeps it matching the container's extent and scroll.
-async fn follow<C: 'static>(ctx: &mut EvaluationContext<C>, placed: impl Fn(&mut C, Option<[f32; 2]>) + Clone + 'static) {
+/// Declares a bar over the right edge of `container`, hidden until [`stand`] shows it. Use it for content that moves in
+/// some other way than the container's scroll, and [`scroll_bar`] otherwise.
+pub(super) async fn bar<C: 'static>(container: &mut EvaluationContext<C>) -> EvaluationContext<C> {
 	// Out of the container's flow, so it doesn't scroll with the content.
-	let mut bar = ctx
+	container
 		.element("bar")
 		.container(|c| {
 			c.position(Position::anchored(Anchor::End(MARGIN), Anchor::Start(0.0)))
@@ -132,7 +133,23 @@ async fn follow<C: 'static>(ctx: &mut EvaluationContext<C>, placed: impl Fn(&mut
 				.depth(Depth::Relative(1))
 				.style(theme::scroll_bar())
 		})
-		.await;
+		.await
+}
+
+/// Stands a [`bar`] at `place`, as [`place`] gives it.
+pub(super) fn stand<'s>(bar: Properties<'s, Container>, place: Option<(f32, f32)>) -> Properties<'s, Container> {
+	match place {
+		Some((top, height)) => bar
+			.display_height(height.into())
+			.transform(Transform::identity().translate_y(top))
+			.opacity(1.0),
+		None => bar.opacity(0.0),
+	}
+}
+
+/// Keeps a bar under `ctx`, the scrolling container, matching its extent and scroll.
+async fn follow<C: 'static>(ctx: &mut EvaluationContext<C>, placed: impl Fn(&mut C, Option<[f32; 2]>) + Clone + 'static) {
+	let mut bar = bar(ctx).await;
 	let mut extent = LayoutExtent::default();
 	let mut scrolled = Values::default();
 	loop {
@@ -141,14 +158,7 @@ async fn follow<C: 'static>(ctx: &mut EvaluationContext<C>, placed: impl Fn(&mut
 			changed = ctx.scroll_change(scrolled) => scrolled = changed,
 		}
 		let place = place(extent.size.y(), extent.overflow().y(), scrolled.current.y());
-		bar.update_container(|c| match place {
-			Some((top, height)) => c
-				.height(height.into())
-				.transform(Transform::identity().translate_y(top))
-				.opacity(1.0),
-			None => c.opacity(0.0),
-		})
-		.await;
+		bar.update_container(|c| stand(c, place)).await;
 		let start = ctx.geometry().await.map_or(0.0, |geometry| geometry.display.y());
 		let placed = placed.clone();
 		ctx.with(move |context| placed(context, place.map(|(top, height)| [start + top, start + top + height])))
@@ -158,7 +168,7 @@ async fn follow<C: 'static>(ctx: &mut EvaluationContext<C>, placed: impl Fn(&mut
 
 /// Where the bar starts and how tall it is, in a container `visible` tall whose content reaches `overflow` further and
 /// is scrolled by `scrolled`, or `None` when everything fits. Content pulled past an end leaves the bar at that end.
-fn place(visible: f32, overflow: f32, scrolled: f32) -> Option<(f32, f32)> {
+pub(super) fn place(visible: f32, overflow: f32, scrolled: f32) -> Option<(f32, f32)> {
 	if visible <= 0.0 || overflow <= 0.0 {
 		return None;
 	}

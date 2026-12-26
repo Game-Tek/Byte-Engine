@@ -51,7 +51,7 @@ async fn parameters_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 		.await;
 	let mut drawer = Drawer::declare(ctx, Side::Right, &name, &parent).await;
 	let width = drawer.width;
-	let (mut rows, _) = docs::section(&mut drawer.content, "parameters", "Parameters", None, width).await;
+	let kit::Block { mut rows, .. } = docs::section(&mut drawer.content, "parameters", "Parameters", None, width).await;
 	let inner = kit::rows_width(width);
 	for index in 0..count {
 		rows.element(("parameter", index))

@@ -153,7 +153,7 @@ async fn summary_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 		.component(async move |ctx| {
 			redrawn(ctx, summary, async move |lines, facts| {
 				lines
-					.update_container(|c| c.padding(CARD_PADDING, CARD_PADDING).flow(flow::column))
+					.update_container(|c| c.padding(CARD_PADDING, ROW_GAP as f32).flow(flow::column))
 					.await;
 				fact_lines(lines, facts, width - CARD_PADDING * 2.0).await;
 			})

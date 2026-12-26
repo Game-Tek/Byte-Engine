@@ -262,7 +262,7 @@ async fn properties_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 		.await;
 	let mut drawer = Drawer::declare(ctx, Side::Right, &name, &size).await;
 	let width = drawer.width;
-	let (mut rows, _) = docs::section(&mut drawer.content, "texture", "Texture", None, width).await;
+	let kit::Block { mut rows, .. } = docs::section(&mut drawer.content, "texture", "Texture", None, width).await;
 	let inner = kit::rows_width(width);
 	let settings = settings(ctx).await;
 	let listed = |property: &Property| settings.is_none_or(|settings| property.listed(&settings));

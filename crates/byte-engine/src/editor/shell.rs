@@ -461,7 +461,9 @@ async fn sidebar(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shell>, Ev
 		kit::Drawer::declare(root, "sidebar", kit::Side::Left, PANEL_WIDTH, Sizing::full(), 0.0).await;
 	sidebar.frame.update_container(|c| c.style(theme::shelf(1.0))).await;
 	// The clip cuts the rows off where the slim drawer ends.
-	content.update_container(|c| c.clip(true)).await;
+	content
+		.update_container(|c| c.clip(true).flow(flow::column_with_gap(6)))
+		.await;
 	(sidebar, content)
 }
 
@@ -1486,7 +1488,6 @@ async fn entity_drawer(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shel
 		.update_container(|c| {
 			// Past the part under the scene drawer.
 			c.transform(Transform::identity().translate_x(SLIM_WIDTH))
-				.flow(flow::column_with_gap(theme::SECTION_GAP))
 		})
 		.await;
 
@@ -1541,12 +1542,13 @@ async fn title(panel: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell>
 /// The transform block: a row of three fields for each of the position, rotation, and scale.
 async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
 	let width = ROWS_WIDTH;
-	let (mut transform_block, _) = docs::section(blocks, "transform", "Transform", None, CONTENT_WIDTH).await;
+	let mut block = docs::section(blocks, "transform", "Transform", None, CONTENT_WIDTH).await;
 	// Each row is one sunken well split three ways by two one-pixel dividers.
 	let vector_width = width - ROW_LABEL_WIDTH - 6.0;
 	let field_width = vector_width / 3.0;
 	for (row, (label, settings)) in TRANSFORM.iter().enumerate() {
-		let mut line = transform_block
+		let mut line = block
+			.rows
 			.element(("row", row))
 			.container(|c| {
 				c.width(width.into())
@@ -1583,14 +1585,14 @@ async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationCon
 				.await;
 		}
 	}
-	transform_block
+	block.element
 }
 
 /// A camera's or light's settings block: the part's settings two to a row.
 async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> EvaluationContext<Shell> {
 	let width = ROWS_WIDTH;
 	let key = part.key();
-	let (mut block, _) = docs::section(blocks, key.as_str(), part.title, None, CONTENT_WIDTH).await;
+	let mut block = docs::section(blocks, key.as_str(), part.title, None, CONTENT_WIDTH).await;
 	let field_width = (width - 6.0) / 2.0;
 	let mut line = None;
 	for (index, setting) in part.settings().enumerate() {
@@ -1598,6 +1600,7 @@ async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> Ev
 		if index % 2 == 0 {
 			line = Some(
 				block
+					.rows
 					.element(("row", index / 2))
 					.container(|c| c.width(width.into()).height(FIELD_HEIGHT.into()).flow(flow::row_with_gap(6)))
 					.await,
@@ -1610,7 +1613,7 @@ async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> Ev
 			.component(async move |ctx| setting_field(ctx, setting, field_width, true).await)
 			.await;
 	}
-	block
+	block.element
 }
 
 /// Mounts a titled app-registered panel block running `mount` for `entity` until removed.
@@ -1622,20 +1625,13 @@ async fn panel_block(
 	mount: panels::Mount,
 ) -> EvaluationContext<Shell> {
 	let key = format!("panel {index} {}", entity.id());
-	let (mut block, _) = docs::section(blocks, key.as_str(), title, None, CONTENT_WIDTH).await;
-	let mut column = block
-		.element("column")
-		.container(|c| {
-			c.width(ROWS_WIDTH.into())
-				.height(Sizing::fit())
-				.flow(flow::column_with_gap(6))
-		})
-		.await;
-	column
+	let mut block = docs::section(blocks, key.as_str(), title, None, CONTENT_WIDTH).await;
+	block
+		.rows
 		.element("panel")
 		.component(async move |ctx| mount(ctx, entity).await)
 		.await;
-	block
+	block.element
 }
 
 /// Trash button deleting the selected entity; dimmed when nothing is selected.

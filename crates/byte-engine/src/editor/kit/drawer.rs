@@ -1,7 +1,7 @@
 //! The kit's drawer: a panel that runs a window's height against its left or right edge and slides out past it.
 
 use super::surfaces::panel;
-use super::theme::INSET;
+use super::theme::{INSET, SECTION_GAP};
 use crate::editor::views::drawer;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::{Anchor, AnimationHandle, ElementKey, Easing, Position, Sizing, Transform, flow};
@@ -68,7 +68,7 @@ impl<C: 'static> Drawer<C> {
 				c.width((width - INSET * 2.0).into())
 					.height(Sizing::full())
 					.padding(0.0, INSET)
-					.flow(flow::column_with_gap(6))
+					.flow(flow::column_with_gap(SECTION_GAP))
 			})
 			.await;
 		let id = frame.id();

@@ -24,7 +24,7 @@ pub(crate) use fields::{Field, Scrub, SearchField};
 pub(crate) use highlight::Highlight;
 pub(crate) use scroll::{make_way, scroll_bar};
 pub(crate) use select::{Choice, Select};
-pub(crate) use surfaces::{BLOCK_GAP, Name, badge, block, footer, glass, icon, keycap, label, panel, rows_width, rule};
+pub(crate) use surfaces::{BLOCK_GAP, Block, Name, badge, block, footer, glass, icon, keycap, label, panel, rows_width, rule};
 
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;

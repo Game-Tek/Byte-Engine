@@ -27,11 +27,12 @@ pub(crate) const SQUIRCLE: f32 = 4.0;
 /// The gap between a panel's content edges and its text and fields, so titles, names, and notes start on one line, and
 /// fields and switches end on another. Only the rules between sections take the whole width.
 pub(crate) const TEXT_INSET: f32 = 6.0;
-/// The height of a section's title row, taller than the title, so it stands farther from its rows than they do from each
-/// other.
-pub(crate) const HEADER_HEIGHT: f32 = 28.0;
-/// The gap on either side of the rule between two sections.
-pub(crate) const SECTION_GAP: u32 = 10;
+/// The height of a section's title row, as tall as the switch it can hold.
+pub(crate) const HEADER_HEIGHT: f32 = 20.0;
+/// The gap over a section's title row and over the rule between two sections. With a [`TEXT_INSET`] it makes the margin
+/// that a panel's edges leave around its text and fields, so a rule has that margin on both sides: up to the last row
+/// over it, and down to the letters of the title under it.
+pub(crate) const SECTION_GAP: u32 = INSET as u32;
 /// The height of a list's row.
 pub(crate) const ROW_HEIGHT: f32 = 26.0;
 /// The gap between a list's rows.

@@ -10,7 +10,7 @@ use resource_management::asset::handler::implementations::models::gltf::MESH_PAR
 
 use super::{Shell, ShellAction, docs, typing};
 use crate::editor::kit;
-use crate::editor::kit::theme::{ERROR, FIELD_HEIGHT, INSET, MUTED, ROW_HEIGHT, TEXT, TextRole};
+use crate::editor::kit::theme::{ERROR, FIELD_HEIGHT, INSET, MUTED, ROW_HEIGHT, SECTION_GAP, TEXT, TextRole};
 use crate::editor::views::drawer;
 use crate::editor::views::model::{Control, Group, Model, Row, typed};
 use crate::ui::layout::engine::EvaluationContext;
@@ -48,7 +48,7 @@ pub(super) async fn settings(parent: &mut EvaluationContext<Shell>, width: f32) 
 				.height(Sizing::fill())
 				.clip(true)
 				.scroll(Scroll::y())
-				.flow(flow::column_with_gap(kit::theme::SECTION_GAP))
+				.flow(flow::column_with_gap(SECTION_GAP))
 		})
 		.await;
 	kit::scroll_bar(&mut groups, |_, _| {}).await;
@@ -81,7 +81,8 @@ pub(super) async fn removal(parent: &mut EvaluationContext<Shell>, width: f32) {
 /// and, for a group that can be off, a switch, which collapses it.
 async fn group_block(ctx: &mut EvaluationContext<Shell>, group: Group, width: f32) {
 	let title = group.title;
-	let (mut rows, mut header) = docs::section(ctx, "block", title, group.switch.as_ref().map(Row::docs), width).await;
+	let page = group.switch.as_ref().map(Row::docs);
+	let kit::Block { mut rows, mut header, .. } = docs::section(ctx, "block", title, page, width).await;
 	let width = kit::rows_width(width);
 	let switched = group.switch.is_some();
 	if let Some(row) = group.switch.clone() {
@@ -95,10 +96,10 @@ async fn group_block(ctx: &mut EvaluationContext<Shell>, group: Group, width: f3
 				.await
 			})
 			.await;
-		// The gap over the rows collapses with them, so a closed group's title stands midway between two rules.
-		rows.update_container(|c| c.flow(flow::column)).await;
-		// A gap over each row, so over the first one too, below the title.
-		let height = group.rows.iter().map(|row| row_height(row) + kit::BLOCK_GAP as f32).sum();
+		// The gaps over and under the rows collapse with them, so a closed group's title stands midway between two rules.
+		rows.update_container(|c| c.padding(0.0, 0.0)).await;
+		let gap = kit::BLOCK_GAP as f32;
+		let height = gap + group.rows.iter().map(|row| row_height(row) + gap).sum::<f32>();
 		rows.element("rows")
 			.component(async move |ctx| collapsing_rows(ctx, title, height, width).await)
 			.await;
@@ -165,8 +166,8 @@ async fn group_rows(parent: &mut EvaluationContext<Shell>, title: &'static str, 
 		.await;
 }
 
-/// The rows of the group titled `title`, `height` tall with the gap over each, which slide open and closed as its switch turns. They're there only while
-/// some of them shows, so nothing reaches a hidden one.
+/// The rows of the group titled `title`, `height` tall with the gaps over and under each, which slide open and closed
+/// as its switch turns. They're there only while some of them shows, so nothing reaches a hidden one.
 async fn collapsing_rows(ctx: &mut EvaluationContext<Shell>, title: &'static str, height: f32, width: f32) {
 	let gap = kit::BLOCK_GAP as f32;
 	let mut state = ctx.proactive(move |shell: &Shell| model(shell).is_some_and(|model| model.expanded(title)));

@@ -78,17 +78,17 @@ pub(super) async fn labelled_row(
 }
 
 /// Declares a [`kit::block`] titled `title`, which links to `page` when the title names a setting, such as the one its
-/// switch turns on. Returns the block, for the rows, and the header's row.
+/// switch turns on.
 pub(super) async fn section(
 	parent: &mut EvaluationContext<Shell>,
 	key: impl Into<ElementKey>,
 	title: &str,
 	page: Option<&'static str>,
 	width: f32,
-) -> (EvaluationContext<Shell>, EvaluationContext<Shell>) {
-	let (block, mut header) = kit::block(parent, key, width).await;
-	name(&mut header, title, TextRole::Title, page).await;
-	(block, header)
+) -> kit::Block<Shell> {
+	let mut block = kit::block(parent, key, width).await;
+	name(&mut block.header, title, TextRole::Title, page).await;
+	block
 }
 
 #[cfg(test)]

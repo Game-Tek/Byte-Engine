@@ -142,25 +142,42 @@ async fn header<C: 'static>(parent: &mut EvaluationContext<C>, width: f32) -> Ev
 /// The gap between the rows of a [`block`].
 pub(crate) const BLOCK_GAP: u32 = 6;
 
+/// The `Block` struct is a section of a panel, for its owner to fill, and to remove as a whole.
+pub(crate) struct Block<C: 'static> {
+	pub(crate) element: EvaluationContext<C>,
+	/// The row that takes the title.
+	pub(crate) header: EvaluationContext<C>,
+	/// The column that takes the rows, with a [`BLOCK_GAP`] over the first and under the last too.
+	pub(crate) rows: EvaluationContext<C>,
+}
+
 /// Declares a block under `parent`: a column `width` wide, as tall as the rows the caller adds, each at most
-/// [`rows_width`] wide, under a [`header`]. Blocks go [`SECTION_GAP`] apart. Returns the block, for the rows, and the
-/// header's row, which the caller adds the title to.
+/// [`rows_width`] wide, under a [`header`]. Blocks go [`SECTION_GAP`] apart.
 pub(crate) async fn block<C: 'static>(
 	parent: &mut EvaluationContext<C>,
 	key: impl Into<ElementKey>,
 	width: f32,
-) -> (EvaluationContext<C>, EvaluationContext<C>) {
-	let mut block = parent
+) -> Block<C> {
+	let mut element = parent
 		.element(key)
 		.container(|c| {
 			c.width(width.into())
 				.height(Sizing::fit())
 				.padding(TEXT_INSET, 0.0)
+				.flow(flow::column)
+		})
+		.await;
+	let header = header(&mut element, width).await;
+	let rows = element
+		.element("rows")
+		.container(|c| {
+			c.width(rows_width(width).into())
+				.height(Sizing::fit())
+				.padding(0.0, BLOCK_GAP as f32)
 				.flow(flow::column_with_gap(BLOCK_GAP))
 		})
 		.await;
-	let header = header(&mut block, width).await;
-	(block, header)
+	Block { element, header, rows }
 }
 
 /// The `Name` struct is the name of a setting that can show as a link, which a click opens the setting's docs from.

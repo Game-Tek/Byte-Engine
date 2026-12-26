@@ -1835,15 +1835,17 @@ impl EditorState {
 		}
 	}
 
-	/// Picks the palette's highlighted entry, as a click on it does.
+	/// Picks the palette's highlighted entry.
 	fn pick_highlighted(&mut self, engine: &mut Engine<Shell>) {
-		let entry = engine
-			.ctx_mut()
-			.layers
-			.palette()
-			.and_then(|palette| palette.highlighted().cloned());
-		if let Some(entry) = entry {
+		if let Some(entry) = highlighted(engine) {
 			self.pick_entry(engine, &entry);
+		}
+	}
+
+	/// Carries what the palette's highlighted entry stands for into the scene.
+	fn place_highlighted(&mut self, engine: &mut Engine<Shell>) {
+		if let Some(entry) = highlighted(engine) {
+			self.place_entry(engine, &entry, false);
 		}
 	}
 
@@ -1913,17 +1915,8 @@ impl EditorState {
 			return;
 		}
 		let scope = layers.palette_scope(asked);
-		if matches!(layers.top(), Some(Layer::Setting(_))) {
-			layers.pop();
-		}
-		let same = match layers.top() {
-			Some(Layer::Palette(palette)) => {
-				let same = palette.scope == scope;
-				layers.pop();
-				same
-			}
-			_ => false,
-		};
+		let same = layers.palette().is_some_and(|palette| palette.scope == scope);
+		layers.close_palettes();
 		self.palette_press = None;
 		if !same {
 			let window = self.active_window;
@@ -1968,7 +1961,7 @@ impl EditorState {
 		match phase {
 			ActionPhase::Started => {
 				if !views::palette::contains(viewport, palette_height, pixel) {
-					engine.ctx_mut().layers.close(|layer| matches!(layer, Layer::Palette(_)));
+					engine.ctx_mut().layers.close_palettes();
 					if matches!(engine.ctx().layers.top(), Some(Layer::Gym(_))) {
 						self.point_in_gym(engine, phase, pointer);
 						return true;
@@ -1983,11 +1976,7 @@ impl EditorState {
 					&& let Some(entry) = entry_at(&engine.ctx().layers, row)
 				{
 					self.palette_press = None;
-					if entry.kind.places() {
-						engine.ctx_mut().layers.pop();
-						self.remember(&entry);
-						self.choose(engine, &entry, true);
-					}
+					self.place_entry(engine, &entry, true);
 				}
 			}
 			ActionPhase::Ended => {
@@ -1999,7 +1988,7 @@ impl EditorState {
 						setting.pick(row);
 						self.set_setting(engine);
 					} else {
-						self.pick_entry(engine, &entry);
+						self.click_entry(engine, &entry);
 					}
 				}
 			}
@@ -2785,6 +2774,15 @@ fn post(inspector: &DefaultInspector, entity: &mut scene::SceneEntity, action: &
 /// Screen-space click/hover radius around a scene helper's projected anchor, in logical pixels.
 const HELPER_HIT_RADIUS_PX: f32 = 18.0;
 
+/// The entry the open palette highlights.
+fn highlighted(engine: &Engine<Shell>) -> Option<views::palette::Entry> {
+	engine
+		.ctx()
+		.layers
+		.palette()
+		.and_then(|palette| palette.highlighted().cloned())
+}
+
 /// Immediate local palette entries shown at 0 ms while async asset/folder queries complete.
 /// `selected` says whether an entity of the scene is, and is `None` in a window without the scene.
 fn immediate_palette_entries(
@@ -2909,7 +2907,7 @@ fn start_palette_load(
 		Scope::Place => {
 			load.assets = Some(inspector.assets_async(&["Mesh", "Prefab"]));
 		}
-		Scope::Configure | Scope::Waypoints | Scope::Entities | Scope::Import(_) => {}
+		Scope::Configure | Scope::Waypoints | Scope::Entities | Scope::Mesh { .. } | Scope::Import(_) => {}
 	}
 	load
 }
@@ -2998,13 +2996,19 @@ fn build_loaded_palette(
 			taken.extend(listed(&load.graphs_done, "graphs", what.kind()));
 			return taken;
 		}
-		Scope::Waypoints | Scope::Entities | Scope::Import(_) => return entries,
+		Scope::Waypoints | Scope::Entities | Scope::Mesh { .. } | Scope::Import(_) => return entries,
 		Scope::All | Scope::Place => {}
 	}
 	if load.scope == Scope::All {
 		entries.extend(selected.into_iter().flat_map(Entry::focus));
 	}
-	entries.extend(of_class(assets, "Mesh").map(|asset| Entry::asset(asset, Kind::Mesh)));
+	// Among everything, a mesh opens as every other resource does, and can still be placed; see `State::placed`.
+	let mesh = if load.scope == Scope::All {
+		Kind::MeshPreview
+	} else {
+		Kind::Mesh
+	};
+	entries.extend(of_class(assets, "Mesh").map(|asset| Entry::asset(asset, mesh)));
 	entries.extend(of_class(assets, "Prefab").map(|asset| Entry::asset(asset, Kind::Prefab)));
 	entries.extend(
 		interaction::carry::LIGHTS
@@ -3808,6 +3812,82 @@ mod tests {
 		let (next, _events, _toggle) = editor_at(&inspector, &path);
 		let _ = std::fs::remove_dir_all(path.parent().unwrap());
 		assert_eq!((next.ui.engine.ctx().tool, next.ui.engine.ctx().snap), set);
+	}
+
+	#[test]
+	fn a_mesh_found_among_everything_is_inspected_or_placed() {
+		use views::palette::{Entry, Kind, Scope};
+
+		let bus = MessageBus::default();
+		bus.observe().expect("observe bus");
+		let world = bus.new_scope("editor-mesh-choice-test");
+		let inspector = EntityHandle::from(DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world,
+			Arc::new(Metrics::new()),
+		));
+		let path = persistence::test_path();
+		let (mut runtime, _events, toggle) = editor_at(&inspector, &path);
+		toggle(&mut runtime);
+		let EditorRuntime { ui, state, .. } = &mut runtime;
+		let engine = &mut ui.engine;
+		let mesh = Entry {
+			baked: false,
+			..Entry::new("props/crate.glb", Kind::MeshPreview)
+		};
+		let find = |state: &mut EditorState, engine: &mut Engine<Shell>, search: &str| {
+			state.open_palette(engine, None, Scope::All);
+			let palette = engine.ctx_mut().layers.palette_mut().unwrap();
+			palette.replace_entries(vec![mesh.clone()], &[]);
+			palette.search = search.to_owned();
+			palette.find();
+		};
+		// What the palette did: the windows that opened, and whether a mesh is on its way into the scene.
+		let done = |state: &mut EditorState, engine: &Engine<Shell>| {
+			assert!(engine.ctx().layers.palette().is_none(), "no palette stays open");
+			let opened: Vec<_> = state.pending_resources.drain(..).map(|resource| resource.id).collect();
+			let placing = state.preparing.carries();
+			state.preparing = preparing::Preparing::default();
+			(opened, placing)
+		};
+		let inspected = (vec![mesh.label.clone()], false);
+		let placed = (Vec::new(), true);
+
+		// Enter inspects, and Cmd+Enter places.
+		find(state, engine, "crate");
+		state.pick_highlighted(engine);
+		assert_eq!(done(state, engine), inspected);
+		find(state, engine, "crate");
+		state.place_highlighted(engine);
+		assert_eq!(done(state, engine), placed);
+
+		// A click asks, and backing out returns to the search.
+		find(state, engine, "crate");
+		state.click_entry(engine, &mesh);
+		let choices = engine.ctx().layers.palette().unwrap().results.clone();
+		assert_eq!([choices[0].kind, choices[1].kind], [Kind::Inspect, Kind::Place]);
+		state.pop(engine);
+		assert_eq!(engine.ctx().layers.palette().unwrap().search, "crate");
+		state.click_entry(engine, &mesh);
+		state.click_entry(engine, &choices[0]);
+		assert_eq!(done(state, engine), inspected);
+		find(state, engine, "crate");
+		state.click_entry(engine, &mesh);
+		state.click_entry(engine, &choices[1]);
+		assert_eq!(done(state, engine), placed);
+		// Cmd+Enter places from there too, whichever answer is highlighted.
+		find(state, engine, "crate");
+		state.click_entry(engine, &mesh);
+		state.place_highlighted(engine);
+		assert_eq!(done(state, engine), placed);
+
+		// The mesh is what the palette remembers, not the answer about it.
+		find(state, engine, "");
+		assert_eq!(state.persistent.recent, [views::palette::Recent::new(&mesh)]);
+		// The palette that only places lists it as used too.
+		assert!(state.persistent.recent[0].names(&Entry::new(mesh.label.as_str(), Kind::Mesh)));
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
 	}
 
 	#[test]

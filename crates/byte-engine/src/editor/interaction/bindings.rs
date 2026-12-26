@@ -388,7 +388,12 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 		"Pick",
 		|s| matches!(s.top(), Some(Layer::Palette(_))),
 		|editor, engine| editor.pick_highlighted(engine),
-	),
+	)
+	.listed_as(Kind::Inspect),
+	&runs(&[Key::Cmd, Key::Enter], "Place in the scene", can_place, |editor, engine| {
+		editor.place_highlighted(engine)
+	})
+	.listed_as(Kind::Place),
 	&runs(
 		&[Key::Enter],
 		"Set",
@@ -398,15 +403,10 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 	&runs(
 		&[Key::Escape],
 		"Close",
-		|s| matches!(s.top(), Some(Layer::Palette(_))),
+		|s| matches!(s.top(), Some(Layer::Palette(_))) && !answers(s),
 		|editor, engine| editor.pop(engine),
 	),
-	&runs(
-		&[Key::Escape],
-		"Back",
-		|s| matches!(s.top(), Some(Layer::Setting(_))),
-		|editor, engine| editor.pop(engine),
-	),
+	&runs(&[Key::Escape], "Back", answers, |editor, engine| editor.pop(engine)),
 	// A carried load, until a click places it; a field taking text answers Enter and Escape itself.
 	&runs(
 		&[Key::Escape],
@@ -453,6 +453,23 @@ fn palette_opens(s: &Situation) -> bool {
 /// Whether the palette, or the setting it found, shows rows to choose between.
 fn chooses(s: &Situation) -> bool {
 	matches!(s.top(), Some(Layer::Palette(_) | Layer::Setting(_)))
+}
+
+/// Whether the palette, in the main window, highlights something that can be placed in the scene.
+fn can_place(s: &Situation) -> bool {
+	let Some(Layer::Palette(palette)) = s.top() else {
+		return false;
+	};
+	s.scene && palette.highlighted().is_some_and(|entry| palette.placed(entry).is_some())
+}
+
+/// Whether the palette asks something about an entry it found, so going back returns to the search.
+fn answers(s: &Situation) -> bool {
+	match s.top() {
+		Some(Layer::Setting(_)) => true,
+		Some(Layer::Palette(palette)) => matches!(palette.scope, Scope::Mesh { .. }),
+		_ => false,
+	}
 }
 
 /// Whether undo, redo, and saving the levels apply: in the main window, while no field takes text and no drag is under

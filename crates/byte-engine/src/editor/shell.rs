@@ -1023,6 +1023,8 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			let from = match &before {
 				None => 0.0,
 				Some((4, _)) if kind == 2 => -1.0,
+				// So is going from what to do with a mesh back to the search.
+				Some((6, _)) => -1.0,
 				Some(_) if matches!(room, Room::DropArea { .. }) => -1.0,
 				Some(_) => 1.0,
 			};
@@ -1251,9 +1253,12 @@ async fn row_icon(parent: &mut EvaluationContext<Shell>, kind: palette::Kind) {
 /// Color-coded icon gradient per [`palette::Kind`] so entry categories read at a glance.
 fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 	match kind {
-		palette::Kind::Mesh | palette::Kind::MeshPreview | palette::Kind::Focus | palette::Kind::FindEntity => {
-			[ACCENT_LIGHT, ACCENT]
-		}
+		palette::Kind::Mesh
+		| palette::Kind::MeshPreview
+		| palette::Kind::Inspect
+		| palette::Kind::Place
+		| palette::Kind::Focus
+		| palette::Kind::FindEntity => [ACCENT_LIGHT, ACCENT],
 		palette::Kind::Entity(_, icon) => entity_tint(icon),
 		palette::Kind::Prefab => [hex(0x8A93F0, 1.0), hex(0x5E6AD2, 1.0)],
 		palette::Kind::Light(_) => [hex(0xFFD27A, 1.0), hex(0xF5A524, 1.0)],

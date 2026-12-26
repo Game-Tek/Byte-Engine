@@ -161,6 +161,13 @@ impl Layers {
 		}
 	}
 
+	/// Closes the palette with what it asks over it, such as a setting's value.
+	pub(crate) fn close_palettes(&mut self) {
+		while matches!(self.stack.last(), Some(Layer::Palette(_) | Layer::Setting(_))) {
+			self.pop();
+		}
+	}
+
 	/// The topmost palette, which shows while it's open, even under a setting being typed.
 	pub(crate) fn palette(&self) -> Option<&palette::State> {
 		self.stack.iter().rev().find_map(|layer| match layer {

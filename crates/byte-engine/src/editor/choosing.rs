@@ -13,24 +13,20 @@ impl EditorState {
 	/// Answers Enter, or a click, on the palette's `entry`: opens a setting's value over the palette to type a new one,
 	/// or closes the palette and [`Self::choose`]s the entry.
 	pub(super) fn pick_entry(&mut self, engine: &mut Engine<Shell>, entry: &views::palette::Entry) {
-		// What an import asks is about its own files, and a name is used once, so neither is a guide to the next answer.
-		if !matches!(
-			entry.kind,
-			views::palette::Kind::Replace | views::palette::Kind::OtherFolder | views::palette::Kind::Create(_)
-		) {
-			self.remember(entry);
+		if entry.kind == views::palette::Kind::Place {
+			return self.place_entry(engine, entry, false);
 		}
+		self.remember(entry);
 		let layers = &mut engine.ctx_mut().layers;
 		if let Some(setting) = views::palette::Setting::new(entry) {
 			layers.push(Layer::Setting(setting));
 			return;
 		}
 		// The palette gives way to what it opens.
-		let palette = match layers.pop() {
-			Some(Layer::Palette(palette)) => Some(palette.scope),
-			_ => None,
-		};
+		let palette = layers.palette().map(|palette| palette.scope.clone());
+		layers.close_palettes();
 		match palette {
+			Some(views::palette::Scope::Mesh { id, .. }) => self.open_mesh(&id),
 			// The textures palette answers the parameter that opened it.
 			Some(views::palette::Scope::Textures(parameter)) => {
 				engine.ctx_mut().queue(shell::ShellAction::EditVariant(
@@ -58,6 +54,45 @@ impl EditorState {
 			Some(views::palette::Scope::Import(import)) => self.answer_import(engine, import, entry),
 			_ => self.choose(engine, entry, false),
 		}
+	}
+
+	/// Answers a click on the palette's `entry`. A mesh found among everything can be inspected or placed, so a click asks
+	/// which, over the palette; any other entry is picked as Enter does.
+	pub(super) fn click_entry(&mut self, engine: &mut Engine<Shell>, entry: &views::palette::Entry) {
+		let layers = &mut engine.ctx_mut().layers;
+		let asks = entry.kind == views::palette::Kind::MeshPreview
+			&& self.active_window.is_none()
+			&& layers
+				.palette()
+				.is_some_and(|palette| palette.scope == views::palette::Scope::All);
+		if !asks {
+			return self.pick_entry(engine, entry);
+		}
+		let scope = views::palette::Scope::Mesh {
+			id: entry.label.clone(),
+			baked: entry.baked,
+		};
+		let choices = vec![
+			views::palette::Entry::new("Inspect", views::palette::Kind::Inspect),
+			views::palette::Entry::new("Place in the scene", views::palette::Kind::Place),
+		];
+		layers.push(Layer::Palette(views::palette::State::new(scope, choices, &[])));
+		self.remember(entry);
+	}
+
+	/// Closes the palette and carries what its `entry` stands for into the scene, `held` when dragged out of it. Leaves
+	/// the palette open when the entry can't be placed, as nothing can from a resource's window, which has no scene.
+	pub(super) fn place_entry(&mut self, engine: &mut Engine<Shell>, entry: &views::palette::Entry, held: bool) {
+		if self.active_window.is_some() {
+			return;
+		}
+		let layers = &mut engine.ctx_mut().layers;
+		let Some(placed) = layers.palette().and_then(|palette| palette.placed(entry)) else {
+			return;
+		};
+		layers.close_palettes();
+		self.remember(entry);
+		self.choose(engine, &placed, held);
 	}
 
 	/// Opens the palette on `scope` immediately with local entries, and populates asset-backed entries asynchronously
@@ -116,8 +151,21 @@ impl EditorState {
 			.push(Layer::Palette(views::palette::State::new(scope, immediate, &self.persistent.recent)));
 	}
 
-	/// Puts `entry` first among what the palette was used for, in this run and the next.
+	/// Puts `entry` first among what the palette was used for, in this run and the next, unless it only answers a question
+	/// about something else.
 	pub(super) fn remember(&mut self, entry: &views::palette::Entry) {
+		// What an import asks is about its own files, what a mesh asks is about that mesh, and a name is used once, so none
+		// is a guide to the next answer.
+		if matches!(
+			entry.kind,
+			views::palette::Kind::Replace
+				| views::palette::Kind::OtherFolder
+				| views::palette::Kind::Create(_)
+				| views::palette::Kind::Inspect
+				| views::palette::Kind::Place
+		) {
+			return;
+		}
 		const KEPT: usize = 32;
 		let used = views::palette::Recent::new(entry);
 		let recent = &mut self.persistent.recent;
@@ -137,7 +185,7 @@ impl EditorState {
 			return;
 		};
 		let (name, value) = setting.take_choice();
-		layers.close(|layer| matches!(layer, Layer::Palette(_)));
+		layers.close_palettes();
 		let event = self.inspector.update_configuration(&name, value);
 		self.settings.push((event.id(), name));
 	}
@@ -224,7 +272,9 @@ impl EditorState {
 			views::palette::Kind::Folder
 			| views::palette::Kind::Create(_)
 			| views::palette::Kind::Replace
-			| views::palette::Kind::OtherFolder => {}
+			| views::palette::Kind::OtherFolder
+			| views::palette::Kind::Inspect
+			| views::palette::Kind::Place => {}
 			_ => self.spawn_carry(engine, entry, held),
 		}
 	}

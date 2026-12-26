@@ -162,6 +162,7 @@ A change must keep these rules:
 | --- | --- |
 | Raise a specific command only when each typed word starts one of its words. | Fuzzy search also matches scattered letters, so typing `fen` would put **Focus selection** above `fence.glb`. |
 | List a specific command only while what it acts on exists. | It would lead the results and do nothing. |
+| Offer a second thing to do with an entry as a scope over the palette, as `Scope::Mesh` is, and close them all with `Layers::close_palettes`. | Escape then goes back to the search, and choosing leaves no palette behind. |
 | Bind every shortcut as an action, a letter included, and don't match typed text for one. | The text a press types belongs to that press, so the editor drops it when the press ran a shortcut. Otherwise K would open the palette and type in its field. |
 | Name a shortcut's palette command in its row of `BINDINGS` (`editor/interaction/bindings.rs`) with `listed_as`, and read the keys with `of_command` each time a row draws. | That table is the only place that says which keys do what, so a row can't disagree with the shortcut, even if the keys change while the editor runs. |
 

@@ -51,7 +51,7 @@ editor keeps the 32 newest items, and one item for each entry.
 | Member | Value |
 | --- | --- |
 | `label` | What the entry stands for: an asset's ID, a setting's full name, a folder, an entity's name, or a command's text. |
-| `action` | What picking the entry does, such as `"place-mesh"`, `"open-setting"`, or `"find-entity"`. |
+| `action` | What picking the entry does, such as `"open-setting"` or `"find-entity"`. A mesh has `"place-mesh"`, whether it was placed or inspected. |
 
 An item that matches no entry, such as a deleted asset's, isn't listed. Entities
 that share a name are told apart only until the application closes.

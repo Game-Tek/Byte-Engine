@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Choose what to do with a mesh you find in the [editor](docs/use/editor.mdx#edit-the-scene)'s full palette: click it to be asked, press Enter to inspect it, or press Cmd+Enter to place it. Enter used to place it.
 - Bind an action to a [typed character](docs/use/input.mdx#bind-a-typed-character), such as `/`, wherever the keyboard layout puts it. A sink that captures a key press now also captures the [text it types](docs/reference/input/actions.mdx#input-layers). Breaking: `Events::Character` names the key that typed it, and `ResolvedAction` has a `press`.
 - Press K or P, without Cmd, to open the [editor](docs/use/editor.mdx#edit-the-scene)'s palette on everything. Breaking: Cmd+K no longer opens it.
 - Press F in the [editor](docs/use/editor.mdx#edit-the-scene) to move the camera to the selected entity. The palette lists it as **Focus selection** while an entity is selected, and ranks commands on the selection above the rest, such as **Focus an entity**, which finds one first. Every palette command that has a shortcut shows its keys at the end of its row. The entities that Cmd+F finds show the scene list's icons.

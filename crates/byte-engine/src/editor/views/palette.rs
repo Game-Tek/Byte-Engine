@@ -76,6 +76,8 @@ pub(crate) enum Scope {
 	Waypoints,
 	/// The scene's entities, by name, to look at, opened with Cmd+F.
 	Entities,
+	/// What to do with the mesh `id`, opened over the palette it was clicked in.
+	Mesh { id: String, baked: bool },
 }
 
 /// The `Create` enum is what the palette creates, once it knows the folder and the name.
@@ -172,6 +174,7 @@ impl Scope {
 				Step::Taken { .. } => 4,
 			},
 			Self::Name { .. } => 5,
+			Self::Mesh { .. } => 6,
 			_ => 0,
 		}
 	}
@@ -179,6 +182,7 @@ impl Scope {
 	/// What the search field says while it's empty.
 	pub(crate) fn prompt(&self) -> Cow<'static, str> {
 		Cow::Borrowed(match self {
+			Self::Mesh { id, .. } => return Cow::Owned(format!("Inspect {0}, or place it in the scene", entity_name(id))),
 			Self::Import(import) => {
 				return Cow::Owned(match &import.step {
 					Step::Taken { folder, taken } => import::taken_prompt(taken, folder),
@@ -307,6 +311,10 @@ pub(crate) enum Kind {
 	Texture,
 	/// Previews the stored mesh the label names, which the explorer opens instead of placing it.
 	MeshPreview,
+	/// Previews the mesh a [`Scope::Mesh`] asks about.
+	Inspect,
+	/// Places the mesh a [`Scope::Mesh`] asks about.
+	Place,
 	/// Opens the material variant the label names, to change its parameters.
 	Variant,
 	/// Adds a node of the kind the label names to the open graph.
@@ -367,12 +375,12 @@ impl Kind {
 	pub(crate) fn icon(self) -> &'static str {
 		use crate::editor::views::icons::*;
 		match self {
-			Self::Mesh => PLACE_MESH,
+			Self::Mesh | Self::Place => PLACE_MESH,
 			Self::Prefab => PLACE_PREFAB,
 			Self::Light(light) => light.icon,
 			Self::Graph => OPEN_GRAPH,
 			Self::Texture => PREVIEW_TEXTURE,
-			Self::MeshPreview => PREVIEW_MESH,
+			Self::MeshPreview | Self::Inspect => PREVIEW_MESH,
 			Self::Variant => OPEN_VARIANT,
 			Self::Node => ADD_NODE,
 			Self::Setting(_) => OPEN_SETTING,
@@ -398,10 +406,12 @@ impl Kind {
 	}
 
 	/// What choosing the entry does, by the name the palette's history keeps: its icon's purpose, except that all entities
-	/// share one, so an entity that becomes a light is still the one that was used.
+	/// share one, so an entity that becomes a light is still the one that was used, and so do a mesh that's placed and one
+	/// that's inspected, so every palette that lists the mesh knows it was used.
 	fn action(self) -> &'static str {
 		match self {
 			Self::Entity(..) => icons::FIND_ENTITY,
+			Self::MeshPreview => icons::PLACE_MESH,
 			_ => self.icon(),
 		}
 	}
@@ -414,7 +424,7 @@ impl Kind {
 		}
 	}
 
-	/// Whether choosing the entry places something in the scene, so it can be dragged out of the palette.
+	/// Whether choosing the entry places something in the scene.
 	pub(crate) fn places(self) -> bool {
 		matches!(self, Self::Mesh | Self::Prefab | Self::Light(_))
 	}
@@ -560,6 +570,8 @@ impl Entry {
 			| Kind::Create(_)
 			| Kind::Gym => entity_name(&self.label),
 			Kind::Light(_)
+			| Kind::Inspect
+			| Kind::Place
 			| Kind::Node
 			| Kind::Setting(_)
 			| Kind::MainScreen
@@ -739,6 +751,20 @@ impl State {
 	pub(crate) fn move_highlight(&mut self, step: isize) {
 		self.highlight = wrapped(self.highlight, step, self.results.len());
 		self.revision += 1;
+	}
+
+	/// The entry that places what `entry` stands for in the scene, or `None` when it can't be placed. A mesh can, even
+	/// where the palette opens it instead.
+	pub(crate) fn placed(&self, entry: &Entry) -> Option<Entry> {
+		let mesh = |id: &str, baked| Entry {
+			baked,
+			..Entry::new(id, Kind::Mesh)
+		};
+		match (&self.scope, entry.kind) {
+			(Scope::Mesh { id, baked }, _) => Some(mesh(id, *baked)),
+			(_, Kind::MeshPreview) => Some(mesh(&entry.label, entry.baked)),
+			(_, kind) => kind.places().then(|| entry.clone()),
+		}
 	}
 
 	/// The highlighted result, if there is any.

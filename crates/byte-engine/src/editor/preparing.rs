@@ -279,6 +279,12 @@ impl Preparing {
 		!self.jobs.is_empty()
 	}
 
+	/// Whether a mesh or light that was picked to place is still spawning.
+	#[cfg(test)]
+	pub(super) fn carries(&self) -> bool {
+		self.jobs.iter().any(|job| matches!(job, Job::SpawnCarried { .. }))
+	}
+
 	/// Starts reading mesh `id` to open it in a resource window, deduplicating in-flight requests.
 	pub(super) fn open_mesh(&mut self, inspector: &DefaultInspector, id: &str) {
 		if self

@@ -86,7 +86,7 @@ these:
 | `lightmap` | A [resource reference](#resource-references) to a [lightmap](/docs/reference/assets#lightmaps) baked from this level. | A lightmap, which lights the meshes of the same spawn; see [lightmaps](#lightmaps). |
 | `terrain` | A [resource reference](#resource-references) to a [terrain](/docs/reference/assets/terrain) asset. | A renderable terrain; see [terrains](/docs/reference/rendering/visibility#terrains). |
 | `segment` | `proxy`, `level`, `bounds`, and `distance`. | A [segment](#segments) of the world. |
-| `body` | `type`, `shape`, and optionally `mass`, `velocity`, `elasticity`, `friction`, and `rotates`. | A [physics body](/docs/reference/physics). |
+| `body` | `type`, `shape`, and optionally `mass`, `velocity`, `elasticity`, `friction`, `rolling_friction`, and `rotates`. | A [physics body](/docs/reference/physics). |
 | `navigation_area` | `walkable` or `obstacle`, holding `half_extents` as `[x, z]` in meters. | A [navigation area](/docs/reference/navigation). |
 | `waypoint` | An empty object, `{}`. | A [waypoint](#waypoints). |
 | `hinge` | `first` and `second` as entity references, `axis` as `[x, y, z]` in the first body's space, and optionally `limit` as `[start, end]` in radians. | A hinge constraint between two bodies. |
@@ -149,6 +149,7 @@ from a level's placements; see [cells](#cells).
 | `velocity` | `[x, y, z]` in meters per second. Zero by default. |
 | `elasticity` | 0.1 by default. |
 | `friction` | 0.5 by default. |
+| `rolling_friction` | How strongly a sphere or a capsule resists rolling, as a share of its radius. 0 by default. |
 | `rotates` | Whether collisions turn the body. `true` by default. |
 
 A `hull` shape collides as the set's pieces, which the [physics reference](/docs/reference/physics#shapes) describes. The set loads with the level, before it spawns. A reference to a resource that isn't a hull set fails the spawn.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Capsules and hulls no longer sink into wide floors. The contact search gave up early on a large box, so on a floor 200 meters wide a capsule that lay at a slight angle could get no contact at all, and ragdolls never came to rest.
+- Bodies can have [rolling friction](docs/reference/physics.mdx#bodies), which slows spheres and capsules that roll. Set it with `Body::with_rolling_friction`, or with `rolling_friction` in a [level](docs/reference/assets/levels.mdx). It's 0 by default.
 - Impostors bake again. A model with a normal map failed on an undeclared derivative, and any model failed in a new resource store, on a shader that nothing bakes anymore.
 - Impostors no longer turn dark in the sun. Their shadows were drawn along wrong rays in cascades fitted to receivers, and an impostor now casts its shadow from [a little behind its surface](docs/reference/rendering/visibility/impostors.mdx#raster-passes), so it doesn't shadow itself.
 - See a model's impostor or billboard up close in the [editor](docs/use/impostors.mdx#check-the-impostor). The detail level slider of a mesh's window has a stop for it, and you can zoom out far enough to watch it take over.

@@ -124,7 +124,8 @@ fn between(start: Point, end: Point) -> Transform {
 
 Create the body, then an anchor from the body to the bone. The anchor's offset
 is where the bone is relative to the body, which `relative_to` returns, so the
-bone stays in place as physics takes over:
+bone stays in place as physics takes over. Rolling friction lets a limb that
+lies on its side come to rest instead of rolling on:
 
 ```rust
 /// Creates the body of `limb`, which poses its bone from now on.
@@ -144,6 +145,7 @@ fn create_limb(
 			Body::new(BodyTypes::Dynamic, shape)
 				.with_mass(limb.mass)
 				.with_friction(0.8)
+				.with_rolling_friction(0.1)
 				.with_velocity(velocity),
 		)
 		.with(place.clone())
@@ -158,9 +160,13 @@ fn create_limb(
 
 ## Join the limbs
 
-Use a `ball` constraint for the waist, neck, shoulders, and hips, and a `hinge`
-for the elbows and knees. A constraint takes its axis and anchors as each body
-has them, so turn them from the world into the bodies:
+Use a `constant_velocity` constraint for the waist, neck, shoulders, and hips,
+and a `hinge` for the elbows and knees. Neither lets a limb turn about its own
+length, which a `ball` does. Give each joint resistance, or the character folds
+up as it falls.
+
+A constraint takes its axis and anchors as each body has them, so turn them
+from the world into the bodies:
 
 ```rust
 /// Returns `vector` as the body at `place` has it.
@@ -168,19 +174,26 @@ fn local(place: &Transform, vector: Vector) -> Vector<LocalSpace> {
 	Vector::from_array(place.get_orientation().inverse().rotate_vector(vector).to_array())
 }
 
-/// Holds two bodies together at `point`.
-fn joined_at(joint: Constraint, first: &Transform, second: &Transform, point: Point) -> Constraint {
+/// Holds two bodies together at `point`, with a joint that gets harder to bend by `stiffness` newton-meters per radian.
+fn joined_at(joint: Constraint, first: &Transform, second: &Transform, point: Point, stiffness: f32) -> Constraint {
 	let anchor = |place: &Transform| Point::origin() + local(place, point - place.get_position());
-	joint.with_anchors(anchor(first), anchor(second))
+	joint
+		.with_anchors(anchor(first), anchor(second))
+		.with_resistance(Resistance::Linear { stiffness })
 }
 
-/// Returns a ball joint at the start of the limb `second`, which leans up to `lean` and twists up to `twist` radians.
-fn ball(first: &(Handle, Transform), second: &(Handle, Transform), point: Point, lean: f32, twist: f32) -> Constraint {
+/// Returns a joint at the start of the limb `second`, which leans up to `lean` radians any way, but doesn't twist.
+fn leaning(
+	first: &(Handle, Transform),
+	second: &(Handle, Transform),
+	point: Point,
+	lean: f32,
+	stiffness: f32,
+) -> Constraint {
 	let along = second.1.get_orientation().rotate_vector(Vector::new(0.0, 1.0, 0.0));
 	let axis = local(&first.1, along).normalized().unwrap_or(UnitVector::y_axis());
-	let twist = Radians::new(-twist)..=Radians::new(twist);
-	let joint = Constraint::ball(first.0, second.0, axis, Some(Radians::new(lean)), Some(twist));
-	joined_at(joint, &first.1, &second.1, point)
+	let joint = Constraint::constant_velocity(first.0, second.0, axis, Some(Radians::new(lean)));
+	joined_at(joint, &first.1, &second.1, point, stiffness)
 }
 ```
 
@@ -200,13 +213,14 @@ fn elbow(upper: &(Handle, Transform), lower: &(Handle, Transform), elbow: Point,
 	let pin = if bend > 0.2 { upper_along.cross(lower_along) } else { upper_along.cross(ahead) };
 	let axis = local(&upper.1, pin).normalized().unwrap_or(UnitVector::x_axis());
 	let limit = Radians::new(-bend)..=Radians::new((FOLD - bend).max(0.0));
-	joined_at(Constraint::hinge(upper.0, lower.0, axis, Some(limit)), &upper.1, &lower.1, elbow)
+	joined_at(Constraint::hinge(upper.0, lower.0, axis, Some(limit)), &upper.1, &lower.1, elbow, 10.0)
 }
 ```
 
-A knee is the same hinge with `-ahead`, because it folds backward.
+A knee is the same hinge with `-ahead`, because it folds backward, and a
+stiffness of about 120.
 
-Bodies that a ball or hinge joins don't collide with each other, so the limbs
+Bodies that these joints hold don't collide with each other, so the limbs
 can overlap at the joint.
 
 ## Let the character fall
@@ -231,8 +245,8 @@ async fn ragdoll(world: &MessageScope, character: Handle, capsule: Handle, stand
 	let start = |limb: usize| bones[limb].get_position();
 	let ahead = standing.get_orientation().rotate_vector(Vector::new(0.0, 0.0, 1.0));
 	let joints = [
-		ball(&limbs[HIPS], &limbs[CHEST], start(CHEST), 0.5, 0.4),
-		ball(&limbs[CHEST], &limbs[UPPER_ARM], start(UPPER_ARM), 1.4, 0.7),
+		leaning(&limbs[HIPS], &limbs[CHEST], start(CHEST), 0.5, 800.0),
+		leaning(&limbs[CHEST], &limbs[UPPER_ARM], start(UPPER_ARM), 1.4, 20.0),
 		elbow(&limbs[UPPER_ARM], &limbs[FOREARM], start(FOREARM), ahead),
 	];
 	for joint in joints {
@@ -268,9 +282,11 @@ To check where the limbs' shapes and joints are,
   forearm flies off.
 - **Keep each limb's own motion.** Read the bones in two consecutive ticks. Use
   how far each limb moved, divided by the tick's time, as its velocity.
-- **Stiffen loose joints.** Add `with_resistance(Resistance::Linear { stiffness })`
-  to a joint that flops. Start with about 40 newton-meters per radian at the
-  waist and 4 at a shoulder.
+- **Choose how stiff the body is.** Raise the stiffness of the waist, hips, and
+  knees for a body that falls in one piece, and lower it for one that folds up.
+  For a figure of 80 kg, start with about 800 newton-meters per radian at the
+  waist, 240 at a hip, and 80 at the neck. Leave the limits wide: narrow ones
+  pull an arm that's caught under the body out of its joint.
 - **Follow the fall.** The character's entity stays where it stood. Listen for
   the hips body's transformation updates to play a sound when it lands or to
   keep a camera on it.
@@ -278,6 +294,7 @@ To check where the limbs' shapes and joints are,
 ## Rust API
 
 - [`Anchor`](/docs/api/latest/byte_engine/gameplay/anchor/Anchor)
+- [`Body::with_rolling_friction`](/docs/api/latest/byte_engine/simulation/physics/body/Body#method.with_rolling_friction)
 - [`Bone`](/docs/api/latest/byte_engine/animation/system/Bone)
 - [`Constraint`](/docs/api/latest/byte_engine/simulation/physics/constraint/Constraint)
 - [`Resistance`](/docs/api/latest/byte_engine/simulation/physics/constraint/Resistance)

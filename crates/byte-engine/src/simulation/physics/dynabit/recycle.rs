@@ -236,6 +236,7 @@ mod tests {
 			center_of_mass: Point::origin(),
 			elasticity: 0.0,
 			friction: 0.5,
+			rolling_friction: 0.0,
 			rotates: true,
 			gravity: true,
 			handle: crate::core::standalone::factory::<()>().create(()),

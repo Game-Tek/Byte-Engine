@@ -934,6 +934,7 @@ impl World {
 			center_of_mass,
 			elasticity,
 			friction,
+			rolling_friction,
 			rotates,
 			gravity,
 		} = body;
@@ -980,6 +981,7 @@ impl World {
 			center_of_mass,
 			elasticity,
 			friction,
+			rolling_friction,
 			rotates,
 			gravity,
 			handle,

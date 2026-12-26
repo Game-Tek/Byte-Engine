@@ -17,9 +17,9 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message as _, define_class, msg_send, sel};
 use objc2_app_kit::{
 	NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApp, NSColor, NSColorPanel, NSColorSpace, NSModalResponse,
-	NSModalResponseAbort, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSWindow, NSWindowDelegate,
+	NSModalResponseAbort, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSWindow, NSWindowDelegate, NSWindowOrderingMode,
 };
-use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSString, NSURL};
+use objc2_foundation::{NSArray, NSNotification, NSPoint, NSRect, NSObject, NSObjectProtocol, NSString, NSURL};
 use objc2_uniform_type_identifiers::UTType;
 
 use super::post_wake_event;
@@ -164,7 +164,10 @@ fn configure_save_panel(panel: &NSSavePanel, title: &str, directory: Option<&std
 	}
 }
 
-/// Shows a panel as a sheet on `parent`, or on its own without one, and reports `paths()` when the user confirms.
+/// Shows a panel over `parent`, or on its own without one, and reports `paths()` when the user confirms.
+///
+/// The panel isn't a sheet: AppKit plays a sheet's slide inside the calls that open and close it, which holds up the main
+/// thread for a quarter of a second each time. As a child window it still stays over its parent and moves with it.
 fn begin(
 	panel: &NSSavePanel,
 	parent: Option<&NSWindow>,
@@ -183,10 +186,35 @@ fn begin(
 		};
 		push(&results, id, result);
 	});
-	match parent {
-		Some(window) => panel.beginSheetModalForWindow_completionHandler(window, &handler),
-		None => panel.beginWithCompletionHandler(&handler),
-	}
+	panel.beginWithCompletionHandler(&handler);
+	let Some(parent) = parent else {
+		return;
+	};
+	// SAFETY: Both are live windows of this thread. AppKit detaches the panel when it closes.
+	unsafe { parent.addChildWindow_ordered(panel, NSWindowOrderingMode::Above) };
+	let screen = parent.screen().map(|screen| screen.visibleFrame());
+	panel.setFrameOrigin(centered(panel.frame(), parent.frame(), screen));
+}
+
+/// Returns where `panel` starts to be centered over `parent`, as far as it stays on the `screen`.
+fn centered(panel: NSRect, parent: NSRect, screen: Option<NSRect>) -> NSPoint {
+	// On each axis: a start and a length of the panel's, the parent's, and the screen's.
+	let axis = |size: f64, [start, length]: [f64; 2], screen: Option<[f64; 2]>| {
+		let at = start + (length - size) * 0.5;
+		screen.map_or(at, |[start, length]| at.min(start + length - size).max(start))
+	};
+	NSPoint::new(
+		axis(
+			panel.size.width,
+			[parent.origin.x, parent.size.width],
+			screen.map(|screen| [screen.origin.x, screen.size.width]),
+		),
+		axis(
+			panel.size.height,
+			[parent.origin.y, parent.size.height],
+			screen.map(|screen| [screen.origin.y, screen.size.height]),
+		),
+	)
 }
 
 /// Lists a button set in the order the alert adds them, which is the order its responses count in.

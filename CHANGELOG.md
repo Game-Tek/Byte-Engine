@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- On macOS, opening or closing a [file dialog](docs/use/ghi/dialogs.mdx) over a window no longer freezes the application for the length of the system's slide animation. The dialog now stands over the window instead of sliding out of it.
 - A model's parts, primitives, and settings show their scroll bar in the [editor](docs/use/editor.mdx) when they don't all fit, which the drawer's edge cut off. A material variant's parameters and a texture's settings now scroll too.
 - The [editor](docs/use/editor.mdx)'s dropdowns look and move like its palette: each value's name comes first and its detail after it. The highlighted value stays over the field while the list moves under it, so the one you pick is already in place. The list has less padding.
 - On macOS, the window gets the keyboard back when a [system dialog](docs/use/ghi/dialogs.mdx) closes, such as after you pick a file to import in the editor. No window had it until you clicked one.

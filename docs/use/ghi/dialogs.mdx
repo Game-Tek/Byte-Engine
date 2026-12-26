@@ -84,7 +84,7 @@ something there right away.
 
 | Behavior | macOS | Windows | Linux |
 | --- | --- | --- | --- |
-| Open and Save | Native panels; a sheet on the parent | Native dialogs owned by the parent | The desktop portal's file chooser, on its own even with a parent |
+| Open and Save | Native panels that stay over the parent and move with it; the parent still takes input | Native dialogs owned by the parent | The desktop portal's file chooser, on its own even with a parent |
 | Color | Live color changes while the panel is open; the last color when it closes | One final color when the user presses OK | The portal's screen color picker; one final color, without alpha |
 | Message | Native alert; a sheet on the parent, or on the focused window without one. With no window at all, opening it waits until the user answers. | Native message box owned by the parent | Not supported |
 | Color dialogs open at once | One | Any number | Any number |

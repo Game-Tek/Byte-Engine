@@ -107,7 +107,7 @@ pub(crate) fn generated_material_for_id<'a>(
 ///
 /// Unnamed materials have no key of their own, so only `"*"` binds them. Their `{material}` is the name their generated
 /// resource has, such as `material_3`.
-fn gltf_material_binding(
+pub(crate) fn gltf_material_binding(
 	spec: Option<&serde_json::Value>,
 	mesh_url: ResourceId<'_>,
 	material: &gltf::Material<'_>,

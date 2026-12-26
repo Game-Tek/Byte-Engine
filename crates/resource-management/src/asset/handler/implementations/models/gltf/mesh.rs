@@ -10,9 +10,9 @@ pub(crate) fn render_nodes<'a>(gltf: &'a gltf::Gltf) -> impl Iterator<Item = glt
 	gltf.nodes().filter(|node| gltf_hull_set(node).is_none())
 }
 
-/// Returns the vertex layout of a mesh made of every primitive `gltf` draws: each component that any of them has.
-pub(crate) fn gltf_vertex_layout(gltf: &gltf::Gltf) -> Vec<VertexComponent> {
-	let primitives = || render_nodes(gltf).filter_map(|node| node.mesh()).flat_map(|mesh| mesh.primitives());
+/// Returns the vertex layout of a mesh made of every primitive `nodes` draw: each component that any of them has.
+pub(crate) fn gltf_vertex_layout(nodes: &[gltf::Node<'_>]) -> Vec<VertexComponent> {
+	let primitives = || nodes.iter().filter_map(|node| node.mesh()).flat_map(|mesh| mesh.primitives());
 	[
 		(VertexSemantics::Position, gltf::Semantic::Positions),
 		(VertexSemantics::Normal, gltf::Semantic::Normals),

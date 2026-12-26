@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://byte-engine.dev/schemas/mesh.bead.schema.json",
+  "title": "Byte Engine mesh part",
+  "description": "A mesh made of one node of a glTF or GLB model and everything under it. Settings left out are the model's.",
+  "type": "object",
+  "required": ["source", "node"],
+  "properties": {
+    "$schema": { "type": "string", "description": "The local JSON Schema reference for this asset." },
+    "source": {
+      "type": "string",
+      "pattern": "\\.(gltf|glb)$",
+      "description": "The model, relative to this file's directory."
+    },
+    "node": { "type": "string", "minLength": 1, "description": "The exact name of one node of the model." },
+    "lods": { "$ref": "model.bead.schema.json#/properties/lods" },
+    "precision": { "$ref": "model.bead.schema.json#/properties/precision" },
+    "lightmap_uvs": { "type": "object", "description": "The model settings of the same name, for this mesh." },
+    "impostor": { "type": "object", "description": "The model settings of the same name, for this mesh." },
+    "hulls": {
+      "type": "object",
+      "additionalProperties": { "enum": ["convex"] },
+      "description": "Hull sets generated from this mesh, by name."
+    }
+  },
+  "additionalProperties": false
+}

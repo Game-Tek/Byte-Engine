@@ -1,0 +1,55 @@
+---
+title: Mesh parts
+description: Look up the fields of a mesh part asset, which nodes of a model it bakes, where its origin is, and which settings and materials it takes from the model.
+icon: Puzzle
+---
+
+A mesh part is a mesh of its own made from one node of a glTF or GLB model, so
+one kit file can hold many objects that load and draw separately.
+
+## Part files
+
+A `.mesh.bead` file is a [JSON5](/docs/reference/assets#json5) object with these
+fields:
+
+| Field | Default | Value |
+| --- | --- | --- |
+| `$schema` | None | `byte_engine/schemas/mesh.bead.schema.json`, for editor completion. |
+| `source` | Required | The `.gltf` or `.glb` model, relative to the part file's directory. |
+| `node` | Required | The exact name of one node of the model. |
+| `lods`, `precision`, `lightmap_uvs`, `impostor`, `hulls` | The model's | The [model settings](/docs/reference/assets#sidecars) of the same names, for this part. |
+
+A field that isn't listed fails the bake.
+
+## Geometry
+
+| Rule | Behavior |
+| --- | --- |
+| Nodes | The named node and every node under it. [Hull nodes](/docs/reference/assets/hulls#authored-sets) are left out of the mesh, as in a model. |
+| Origin | The named node's origin. |
+| Rotation and scale | Kept as the node has them in the file, its parents' included. Only its position is dropped. |
+| Animation | None. A part has no skeleton, and the model's clips don't move it. |
+| Rejected | A name that no node or several nodes have; a node without a mesh to draw in it or under it; and a skinned node in the part. |
+
+## Settings and materials
+
+| Rule | Behavior |
+| --- | --- |
+| Settings | The model's, from its directory defaults and sidecar, with the part file's own merged over them key by key. |
+| Sidecar | A part has none of its own, and directory defaults reach it only through its model. |
+| Materials | The model's own `materials/` resources, or the variants the model's sidecar binds. Every part and the model share them, so their images bake and load once. |
+
+## Resources
+
+A part bakes into one resource of class `Mesh`, whose ID is the part file's.
+
+| Fragment | Resource |
+| --- | --- |
+| `impostor`, `impostor/<layer>` | The part's [impostor](/docs/reference/rendering/impostors#resources), baked with its mesh. |
+| `hulls/<set>` | One [hull set](/docs/reference/assets/hulls#sets), from the hull nodes under the part's node or generated from the part's mesh. It shares the part's origin. |
+
+Every other [container fragment](/docs/reference/assets#container-fragments)
+belongs to the model and fails to bake on a part.
+
+A part bakes again when its file, its model, or the model's settings change.
+Baking a part doesn't bake the model's mesh.

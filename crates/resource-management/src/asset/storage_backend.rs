@@ -204,7 +204,7 @@ pub struct WatchPath {
 }
 
 /// Merges `layer` over `base`. Objects merge key by key, recursively, and any other value replaces the one before it.
-fn merge_bead(base: BEADType, layer: BEADType) -> BEADType {
+pub(crate) fn merge_bead(base: BEADType, layer: BEADType) -> BEADType {
 	match (base, layer) {
 		(BEADType::Object(mut base), BEADType::Object(layer)) => {
 			for (key, value) in layer {

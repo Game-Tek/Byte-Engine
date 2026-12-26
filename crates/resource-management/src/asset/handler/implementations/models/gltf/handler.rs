@@ -77,7 +77,8 @@ impl GLTFAssetHandler {
 		Ok(mesh_processor)
 	}
 
-	/// Imports the mesh hierarchy, skins, materials, and primitives selected by an unfragmented glTF request.
+	/// Imports the mesh hierarchy, skins, materials, and primitives of a glTF, or of its node `part`, and stores the
+	/// mesh under `url`. `source_id` is the glTF itself.
 	async fn store_selected_mesh<'a>(
 		&self,
 		context: BakeContext<'_>,
@@ -86,6 +87,7 @@ impl GLTFAssetHandler {
 		spec: Option<&serde_json::Value>,
 		gltf: &'a gltf::Gltf,
 		buffers: &[Cow<'_, [u8]>],
+		part: Option<&str>,
 	) -> Result<(), LoadErrors> {
 		let (settings, impostor) = mesh_settings(spec, self.lightmap_uvs)
 			.and_then(|settings| Ok((settings, impostor_settings(spec)?)))
@@ -108,20 +110,16 @@ impl GLTFAssetHandler {
 			LoadErrors::FailedToProcess
 		})?;
 		declare_root_bone(&context, spec, &mut graph.skeleton)?;
-		let vertex_layout = gltf_vertex_layout(gltf);
-
-		// Preserve the existing all-scenes traversal order while sourcing transforms from the canonical node graph.
-		let mut flat_tree = Vec::with_capacity(gltf.nodes().len());
-		for scene in gltf.scenes() {
-			for node in scene.nodes() {
-				append_gltf_node_subtree(node, &mut flat_tree);
-			}
-		}
+		let GltfSelection {
+			nodes: mut flat_tree,
+			to_mesh,
+		} = select_gltf_nodes(&context, url, gltf, &graph, part)?;
 
 		let mut skin_bindings = Vec::new();
 		let mut skin_binding_by_node = HashMap::new();
 		// A hull node's geometry bakes into its hull set, never into the mesh.
 		flat_tree.retain(|node| gltf_hull_set(node).is_none());
+		let vertex_layout = gltf_vertex_layout(&flat_tree);
 		for node in &flat_tree {
 			if node.mesh().is_none() || node.skin().is_none() || skin_binding_by_node.contains_key(&node.index()) {
 				continue;
@@ -135,13 +133,13 @@ impl GLTFAssetHandler {
 			skin_binding_by_node.insert(node.index(), binding_index);
 		}
 
-		let retain_skeleton = !skin_bindings.is_empty() || gltf.animations().next().is_some();
-		let handedness = handedness_matrix();
+		// A part is a rigid mesh, which no clip of its model poses.
+		let retain_skeleton = part.is_none() && (!skin_bindings.is_empty() || gltf.animations().next().is_some());
 		let primitives_and_transform = flat_tree
 			.iter()
 			.filter_map(|node| {
 				let mesh = node.mesh()?;
-				let transform = handedness * graph.source_global_transforms[node.index()];
+				let transform = to_mesh * graph.source_global_transforms[node.index()];
 				// Retaining the dense node lets CPU animation drive both skinned and rigid primitives.
 				let transform_node = retain_skeleton.then_some(graph.source_to_dense[node.index()]);
 				let skin = skin_binding_by_node.get(&node.index()).copied();
@@ -163,7 +161,12 @@ impl GLTFAssetHandler {
 		let (unique_materials, material_slots) =
 			unique_gltf_materials(primitives_and_transform.iter().map(|(primitive, ..)| primitive.material()));
 		let (materials, mesh) = std::future::join!(
-			resolve_gltf_materials(context, spec, url, gltf, &unique_materials),
+			async {
+				match part {
+					Some(_) => bake_part_materials(context, spec, source_id, &unique_materials).await,
+					None => resolve_gltf_materials(context, spec, url, gltf, &unique_materials).await,
+				}
+			},
 			Self::process_geometry(
 				url,
 				buffers,
@@ -182,8 +185,22 @@ impl GLTFAssetHandler {
 	}
 }
 
-/// Bakes the hull set `set` of a glTF: one piece per hull node of that name, or one piece generated from the
-/// geometry the model draws when the sidecar asks for it.
+/// Selects the nodes `url` is made of: the glTF's scenes, or its node `part` and everything under it.
+fn select_gltf_nodes<'a>(
+	context: &BakeContext<'_>,
+	url: ResourceId<'_>,
+	gltf: &'a gltf::Gltf,
+	graph: &GltfNodeGraph,
+	part: Option<&str>,
+) -> Result<GltfSelection<'a>, LoadErrors> {
+	match part {
+		Some(name) => GltfSelection::part(gltf, graph, name).map_err(|problem| mesh_part_error(context, url, problem)),
+		None => Ok(GltfSelection::scenes(gltf)),
+	}
+}
+
+/// Bakes the hull set `set` of a glTF, or of its node `part`: one piece per hull node of that name, or one piece
+/// generated from the geometry the mesh draws when the sidecar asks for it.
 async fn store_gltf_hull(
 	context: BakeContext<'_>,
 	url: ResourceId<'_>,
@@ -191,14 +208,14 @@ async fn store_gltf_hull(
 	gltf: &gltf::Gltf,
 	buffers: &[Cow<'_, [u8]>],
 	set: &str,
+	part: Option<&str>,
 ) -> Result<(), LoadErrors> {
-	// Nodes in the order the mesh bake walks them, so pieces keep the file's order.
-	let mut nodes = Vec::with_capacity(gltf.nodes().len());
-	for scene in gltf.scenes() {
-		for node in scene.nodes() {
-			append_gltf_node_subtree(node, &mut nodes);
-		}
-	}
+	let graph = import_gltf_node_graph(gltf).map_err(|error| {
+		log::error!("Failed to import glTF node hierarchy '{}': {error}", url.as_ref());
+		LoadErrors::FailedToProcess
+	})?;
+	// The same nodes in the same order as the mesh bake walks them, so pieces keep the file's order.
+	let GltfSelection { nodes, to_mesh } = select_gltf_nodes(&context, url, gltf, &graph, part)?;
 	let (hull_nodes, render_nodes): (Vec<_>, Vec<_>) = nodes.iter().partition(|node| gltf_hull_set(node).is_some());
 	let described: Vec<HullNode<'_>> = hull_nodes
 		.iter()
@@ -209,15 +226,10 @@ async fn store_gltf_hull(
 		})
 		.collect();
 
-	let graph = import_gltf_node_graph(gltf).map_err(|error| {
-		log::error!("Failed to import glTF node hierarchy '{}': {error}", url.as_ref());
-		LoadErrors::FailedToProcess
-	})?;
-	let handedness = handedness_matrix();
-	// Appends every position of the node's geometry, in the model's space.
+	// Appends every position of the node's geometry, in the mesh's space.
 	let positions_of = |node: &gltf::Node<'_>, positions: &mut Vec<Point<ModelSpace>>| -> Result<(), GltfImportError> {
 		let Some(mesh) = node.mesh() else { return Ok(()) };
-		let transform = handedness * graph.source_global_transforms[node.index()];
+		let transform = to_mesh * graph.source_global_transforms[node.index()];
 		for primitive in mesh.primitives() {
 			let reader = primitive.reader(|buffer| Some(&buffers[buffer.index()]));
 			let read = reader.read_positions().ok_or(GltfImportError::MissingPositions)?;
@@ -242,10 +254,13 @@ async fn store_gltf_hull(
 
 impl AssetHandler for GLTFAssetHandler {
 	fn can_handle(&self, r#type: &str) -> bool {
-		r#type == "gltf" || r#type == "glb"
+		r#type == "gltf" || r#type == "glb" || r#type.eq_ignore_ascii_case(MESH_PART_ASSET_TYPE)
 	}
 
-	fn classes(&self, _: &str) -> &'static [&'static str] {
+	fn classes(&self, r#type: &str) -> &'static [&'static str] {
+		if r#type.eq_ignore_ascii_case(MESH_PART_ASSET_TYPE) {
+			return &["Mesh"];
+		}
 		// The file's content and its `default_resource` setting decide which.
 		&["Mesh", "Animation"]
 	}
@@ -259,10 +274,44 @@ impl AssetHandler for GLTFAssetHandler {
 		// Resolve the container base so generated skeleton and animation fragments never become part of the source filename.
 		let base = url.get_base();
 
-		let source_id = ResourceId::new(base.as_ref());
+		let asset_id = ResourceId::new(base.as_ref());
 
-		let data = context.resolve(source_id).await?;
-		let spec = context.load_sidecar(source_id).await?;
+		// A mesh part names the glTF to read. Every other asset is the glTF.
+		let part = if asset_id.get_asset_type().eq_ignore_ascii_case(MESH_PART_ASSET_TYPE) {
+			let manifest = context.resolve(asset_id).await?;
+			Some(MeshPart::parse(asset_id, &manifest).map_err(|cause| {
+				mesh_part_error(
+					&context,
+					asset_id,
+					format_args!("its file is invalid. The most likely cause is {cause}. Fix the field."),
+				)
+			})?)
+		} else {
+			None
+		};
+		let source_id = part.as_ref().map_or(asset_id, |part| ResourceId::new(&part.source));
+
+		let data = context.resolve(source_id).await.inspect_err(|error| {
+			if part.is_some() && error.blames_source() {
+				mesh_part_error(
+					&context,
+					asset_id,
+					format_args!(
+						"its model '{}' can't be read. The most likely cause is a model that was moved, renamed, or deleted. Set `source` to the model's path from the part's folder.",
+						source_id.as_ref()
+					),
+				);
+			}
+		})?;
+		let mut spec = context.load_sidecar(source_id).await?;
+		if let Some(part) = &part {
+			let settings = part.settings.clone();
+			spec = Some(match spec {
+				Some(spec) => crate::asset::storage_backend::merge_bead(spec, settings),
+				None => settings,
+			});
+		}
+		let part = part.as_ref().map(|part| part.node.as_str());
 
 		let (gltf, binary_blob) = if source_id.get_asset_type() == "glb" {
 			// Arena-backed source bytes borrow the bake allocator, so parsing stays in this task instead of crossing a thread boundary.
@@ -281,6 +330,7 @@ impl AssetHandler for GLTFAssetHandler {
 		let fragment = url.get_fragment();
 		let request = match ContainerRequest::of(fragment.as_ref().map(|fragment| fragment.as_ref())) {
 			Some(request) => request,
+			None if part.is_some() => ContainerRequest::Mesh,
 			None => ContainerRequest::unfragmented(
 				&context,
 				url,
@@ -291,6 +341,15 @@ impl AssetHandler for GLTFAssetHandler {
 				"animation clips",
 			)?,
 		};
+
+		// Everything else a model stores stays the model's.
+		if part.is_some()
+			&& !matches!(
+				request,
+				ContainerRequest::Mesh | ContainerRequest::Impostor | ContainerRequest::Hull(_)
+			) {
+			return Err(crate::asset::missing_fragment(context, url));
+		}
 
 		let animation_fragment = match request {
 			ContainerRequest::Skeleton => {
@@ -350,14 +409,14 @@ impl AssetHandler for GLTFAssetHandler {
 		.await?;
 
 		if let ContainerRequest::Hull(set) = request {
-			return store_gltf_hull(context, url, spec.as_ref(), &gltf, &buffers, set).await;
+			return store_gltf_hull(context, url, spec.as_ref(), &gltf, &buffers, set, part).await;
 		}
 
 		let Some(fragment) = animation_fragment else {
-			// An impostor bakes with its mesh, which is stored under the model's own ID.
-			let mesh_url = if request == ContainerRequest::Impostor { source_id } else { url };
+			// An impostor bakes with its mesh, which is stored under the asset's own ID.
+			let mesh_url = if request == ContainerRequest::Impostor { asset_id } else { url };
 			return self
-				.store_selected_mesh(context, mesh_url, source_id, spec.as_ref(), &gltf, &buffers)
+				.store_selected_mesh(context, mesh_url, source_id, spec.as_ref(), &gltf, &buffers, part)
 				.await;
 		};
 

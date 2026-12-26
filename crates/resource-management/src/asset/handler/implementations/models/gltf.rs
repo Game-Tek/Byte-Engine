@@ -2,6 +2,7 @@ mod handler;
 mod io;
 mod material;
 mod mesh;
+mod part;
 mod skeleton;
 
 pub use handler::GLTFAssetHandler;
@@ -9,6 +10,7 @@ pub(crate) use handler::*;
 pub(crate) use io::*;
 pub(crate) use material::*;
 pub(crate) use mesh::*;
+pub(crate) use part::*;
 pub(crate) use skeleton::*;
 // Other tests embed the same PNG fixtures through this module.
 #[cfg(test)]
@@ -1018,6 +1020,163 @@ mod tests {
 		}
 	}
 
+	/// Returns a kit GLB: a `Chair` group three metres along x, turned a quarter about y and twice as large, over a
+	/// `Seat` triangle and a box hull node for the set `collision`; a `Table` triangle; two nodes named `Copy`; and an
+	/// empty node. Every triangle draws with the textured material `Wood`.
+	fn generated_kit_glb() -> Vec<u8> {
+		let mut b = GlbBuilder::default();
+		let (pos, idx) = b.push_triangle();
+		let corners: Vec<f32> = (0..8u32)
+			.flat_map(|corner| [0, 1, 2].map(|axis| (corner >> axis & 1) as f32))
+			.collect();
+		let hull = b.push_f32(&corners, Some(34962), 8, "VEC3");
+		b.accessors[hull]["min"] = json!([0.0, 0.0, 0.0]);
+		b.accessors[hull]["max"] = json!([1.0, 1.0, 1.0]);
+		let png = b.push_view(&png_4x4([120, 80, 40, 255]), None);
+		b.finish_glb(json!({
+			"scene": 0,
+			"scenes": [{ "nodes": [0, 3, 4, 5, 6] }],
+			"nodes": [
+				{
+					"name": "Chair", "children": [1, 2], "translation": [3.0, 0.0, 0.0],
+					"rotation": [0.0, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2],
+					"scale": [2.0, 2.0, 2.0],
+				},
+				{ "name": "Seat", "mesh": 0, "translation": [0.0, 1.0, 0.0] },
+				{ "name": "hull.collision", "mesh": 1 },
+				{ "name": "Table", "mesh": 0, "translation": [-5.0, 0.0, 0.0] },
+				{ "name": "Copy", "mesh": 0 },
+				{ "name": "Copy", "mesh": 0 },
+				{ "name": "Empty" },
+			],
+			"meshes": [
+				{ "primitives": [{ "attributes": { "POSITION": pos }, "indices": idx, "material": 0 }] },
+				{ "primitives": [{ "attributes": { "POSITION": hull }, "mode": 0 }] },
+			],
+			"images": [{ "name": "Wood", "bufferView": png, "mimeType": "image/png" }],
+			"textures": [{ "source": 0 }],
+			"materials": [{ "name": "Wood", "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } }],
+		}))
+	}
+
+	fn kit_asset_manager(parts: &[(&'static str, &[u8])]) -> AssetManager {
+		let glb = generated_kit_glb();
+		let mut files: Vec<(&'static str, &[u8])> = vec![("props/kit.glb", &glb)];
+		files.extend_from_slice(parts);
+		gltf_asset_manager(&files)
+	}
+
+	const CHAIR: (&str, &[u8]) = ("props/Chair.mesh.bead", b"{ source: 'kit.glb', node: 'Chair' }");
+	const TABLE: (&str, &[u8]) = ("props/Table.mesh.bead", b"{ source: './kit.glb', node: 'Table' }");
+
+	#[r#async::test]
+	async fn a_part_holds_its_nodes_subtree_around_the_nodes_origin() {
+		let asset_manager = kit_asset_manager(&[CHAIR]);
+		asset_manager.bake(CHAIR.0).await.unwrap();
+
+		let chair: MeshModel = stored_model(&asset_manager, CHAIR.0);
+		assert_eq!(chair.primitives.len(), 1, "only the seat draws");
+		assert_eq!(chair.primitives[0].vertex_count, 3);
+		assert!(chair.skeleton.is_none());
+
+		// The seat spans x 0 to 1 and y 0 to 1, a metre above the chair's origin. The chair turns x into -z and doubles
+		// everything, the engine mirrors z, and the three metres to the chair are dropped.
+		let bounds = chair.primitives[0].bounding_box;
+		assert_near(bounds.min().to_array(), [0.0, 2.0, 0.0]);
+		assert_near(bounds.max().to_array(), [0.0, 4.0, 2.0]);
+		assert!(asset_manager.memory_storage().get_resource(ResourceId::new("props/kit.glb")).is_none());
+	}
+
+	#[r#async::test]
+	async fn parts_draw_with_their_models_own_materials() {
+		let asset_manager = kit_asset_manager(&[CHAIR, TABLE]);
+		for id in [CHAIR.0, TABLE.0, "props/kit.glb"] {
+			asset_manager.bake(id).await.unwrap();
+		}
+
+		let materials = [CHAIR.0, TABLE.0, "props/kit.glb"].map(|id| {
+			let mesh: MeshModel = stored_model(&asset_manager, id);
+			mesh.materials.iter().map(|material| material.id().as_ref().to_string()).collect::<Vec<_>>()
+		});
+		assert_eq!(materials, [const { "props/kit.glb#materials/Wood.variant" }; 3].map(|id| vec![id.to_string()]));
+	}
+
+	#[r#async::test]
+	async fn a_part_has_the_hulls_under_its_node() {
+		let asset_manager = kit_asset_manager(&[CHAIR, TABLE]);
+
+		asset_manager.bake("props/Chair.mesh.bead#hulls/collision").await.unwrap();
+		let hull: Hull = stored_model(&asset_manager, "props/Chair.mesh.bead#hulls/collision");
+		let piece = hull.pieces().next().unwrap();
+		assert_near(piece.bounding_box.min().to_array(), [0.0, 0.0, 0.0]);
+		assert_near(piece.bounding_box.max().to_array(), [2.0, 2.0, 2.0]);
+
+		assert!(asset_manager.bake("props/Table.mesh.bead#hulls/collision").await.is_err());
+		// The model's other resources stay the model's.
+		assert!(asset_manager.bake("props/Chair.mesh.bead#skeleton").await.is_err());
+	}
+
+	#[r#async::test]
+	async fn a_part_replaces_its_models_settings_with_its_own() {
+		const GENERATED: (&str, &[u8]) = (
+			"props/Table.mesh.bead",
+			b"{ source: 'kit.glb', node: 'Table', lightmap_uvs: { resolution: 1 } }",
+		);
+		// The part's bad resolution fails only the part, and the model's only the other part.
+		let asset_manager = kit_asset_manager(&[CHAIR, GENERATED]);
+		assert!(asset_manager.bake(GENERATED.0).await.is_err());
+		asset_manager.bake(CHAIR.0).await.unwrap();
+
+		let asset_manager = kit_asset_manager(&[
+			CHAIR,
+			("props/kit.glb.bead", b"{ lightmap_uvs: { resolution: 1 } }"),
+			("props/Table.mesh.bead", b"{ source: 'kit.glb', node: 'Table', lightmap_uvs: { resolution: 64 } }"),
+		]);
+		assert!(asset_manager.bake(CHAIR.0).await.is_err());
+		asset_manager.bake(TABLE.0).await.unwrap();
+	}
+
+	#[r#async::test]
+	async fn a_part_that_names_no_single_drawable_node_fails_to_bake() {
+		for manifest in [
+			"{ source: 'kit.glb', node: 'Sofa' }",
+			"{ source: 'kit.glb', node: 'Copy' }",
+			"{ source: 'kit.glb', node: 'Empty' }",
+			"{ source: 'missing.glb', node: 'Chair' }",
+			"{ source: 'kit.fbx', node: 'Chair' }",
+			"{ source: 'kit.glb' }",
+			"{ source: 'kit.glb', node: 'Chair', images: { mips: false } }",
+		] {
+			let asset_manager = kit_asset_manager(&[("props/bad.mesh.bead", manifest.as_bytes())]);
+			assert!(asset_manager.bake("props/bad.mesh.bead").await.is_err(), "{manifest}");
+		}
+
+		let glb = generated_skeletal_glb();
+		let skinned = gltf::Gltf::from_slice(&glb).unwrap();
+		let node = skinned.nodes().find(|node| node.skin().is_some()).unwrap().name().unwrap().to_string();
+		let manifest = format!("{{ source: 'rig.glb', node: '{node}' }}");
+		let asset_manager = gltf_asset_manager(&[("rig.glb", &glb), ("body.mesh.bead", manifest.as_bytes())]);
+		assert!(asset_manager.bake("body.mesh.bead").await.is_err());
+	}
+
+	#[r#async::test]
+	async fn editing_the_model_or_its_sidecar_makes_a_part_stale() {
+		let asset_manager = kit_asset_manager(&[CHAIR]);
+		asset_manager.bake(CHAIR.0).await.unwrap();
+		let stored =
+			crate::resource::ReadStorageBackend::read_provenance(asset_manager.memory_storage(), ResourceId::new(CHAIR.0))
+				.unwrap()
+				.unwrap();
+		let sources = asset_manager.test_sources();
+		assert!(crate::asset::manager::stale_sources(&stored, sources).await.is_empty());
+
+		sources.add_file("props/kit.glb.bead", b"{ lods: { enabled: false } }");
+		sources.add_file("props/kit.glb", &generated_textured_triangle_glb_named("Chair"));
+		let mut stale = crate::asset::manager::stale_sources(&stored, sources).await;
+		stale.sort();
+		assert_eq!(stale, ["props/kit.glb", "props/kit.glb.bead"]);
+	}
+
 	#[r#async::test]
 	async fn a_set_both_authored_and_generated_fails_to_bake() {
 		let glb = generated_hull_glb(None);
@@ -1033,7 +1192,7 @@ use std::{borrow::Cow, collections::HashMap};
 
 use math::{AffineMatrix, Orientation, Point, Scale, UnitVector, Vector};
 use maths_rs::{
-	mat::{MatDeterminant, MatInverse, MatScale, MatTranspose},
+	mat::{MatDeterminant, MatInverse, MatScale, MatTranslate, MatTranspose},
 	vec::Vec3,
 };
 use utils::Extent;

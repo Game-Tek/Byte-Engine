@@ -93,6 +93,7 @@ The standard graphics setup bakes these formats:
 - `.environment.bead` environment maps
 - `.motion.bead` motion databases of skeletal animation clips
 - glTF and GLB meshes, embedded images, skeletons, and skeletal animation clips
+- `.mesh.bead` [mesh parts](/docs/reference/assets/mesh-parts), which bake one node of a glTF or GLB model
 - FBX meshes, skeletons, and skeletal animation clips
 - [OpenUSD](/docs/reference/assets/usd) `.usd`, `.usda`, and `.usdc` stages, which bake into levels, meshes, and display color materials
 - `.bema` materials and variants
@@ -868,7 +869,7 @@ earlier candidate, so creating one rebakes the model.
 Every hand-written format has a JSON schema under the engine's
 `assets/schemas` directory: `bema.schema.json`, `bemx.schema.json`, `besl.bead.schema.json`,
 `environment.bead.schema.json`, `fusion.schema.json`, `image.bead.schema.json` for the image
-sidecar, `level.bead.schema.json` for the sidecar of a level or an OpenUSD stage, `lut.bead.schema.json` for the LUT sidecar, `model.bead.schema.json` for the model sidecar,
+sidecar, `level.bead.schema.json` for the sidecar of a level or an OpenUSD stage, `lut.bead.schema.json` for the LUT sidecar, `mesh.bead.schema.json`, `model.bead.schema.json` for the model sidecar,
 `motion.bead.schema.json`,
 `particles.schema.json`, and `terrain.bead.schema.json`.
 

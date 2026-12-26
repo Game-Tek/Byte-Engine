@@ -151,6 +151,12 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 			placement_clip_mask(render, &curve.placement, &mut draw_list.motions, &mut draw_list.clip_masks),
 		);
 		let size = curve.placement.size;
+		// A zoomed subtree scales its points about the curve element's origin.
+		let scaled = |segment: &CurveSegment| {
+			let [sx, sy] = curve.placement.scale;
+			segment.map(|point| CurvePoint::new(point.x * sx, point.y * sy))
+		};
+		let bends = render.motion(&curve.placement).is_some_and(|motion| motion.bend > 0.0);
 
 		for layer in curve.style.layers() {
 			// A curve has no material pipeline; the style setter warned when the layer was set.
@@ -178,17 +184,15 @@ pub(super) fn update_from_render(render: &engine::Render, draw_list: &mut UiDraw
 					paint: paint.placed([0.0, 0.0], curve.placement.scale),
 					stroke_width: stroke_width * curve.placement.scale[0].min(curve.placement.scale[1]),
 					segments: Vec::new(),
+					bends,
 				},
 				|entry| &mut entry.segments,
 			);
 			segments.clear();
-			segments.extend(
-				// A zoomed subtree scales its points about the curve element's origin.
-				curve.segments.iter().map(|segment| {
-					let [sx, sy] = curve.placement.scale;
-					segment.map(|point| CurvePoint::new(point.x * sx, point.y * sy))
-				}),
-			);
+			segments.extend(curve.segments.iter().map(scaled));
+			if bends {
+				segments.extend(curve.before.iter().map(scaled));
+			}
 		}
 	}
 	draw_list.curves.truncate(curve_count);

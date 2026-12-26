@@ -7,7 +7,8 @@
 // its documentation lists what each kind keeps in `data0`, `radii`, and `sides`.
 Primitive: struct {
 	// The pixel rectangle the quad covers. A curve piece stores its first two control points here
-	// and its third in `a`.
+	// and its third in `a`. How far they move back through the shutter is in `sides`, and in `radii.y` and `radii.z` for
+	// the third.
 	bounds: vec4f,
 	a: vec4f,
 	color: vec4f16,

@@ -3,7 +3,15 @@
 use super::*;
 
 fn draw_motion(linear: [f32; 4], offset: [f32; 2], position: [f32; 2], size: [f32; 2]) -> UiDrawMotion {
-	UiDrawMotion { linear, offset, clip_offset: [0.0; 4], position, size, clip: None }
+	UiDrawMotion {
+		linear,
+		offset,
+		clip_offset: [0.0; 4],
+		position,
+		size,
+		clip: None,
+		bend: 0.0,
+	}
 }
 
 fn moving_mask(table: &mut UiMaskTable, motion: UiDrawMotion, blur: UiMotionBlur) -> u32 {
@@ -153,6 +161,104 @@ fn ui_fragment_besl_vm_a_moving_glyph_matches_still_glyphs_along_its_path() {
 		}
 		assert!(total / (pixels as f32) < 0.01 && worst < 0.15, "{translation:?}: mean={}, worst={worst}", total / pixels as f32);
 	}
+}
+
+#[test]
+fn a_curve_with_new_points_blurs_like_still_curves_along_their_way() {
+	// A corner whose upright side slides right, as a pane's outline does while the pane widens, and whose left end stays.
+	let corner = |x: f32| {
+		let at = CurvePoint::new;
+		vec![
+			CurveSegment::Line {
+				from: at(8.0, 12.0),
+				to: at(x - 6.0, 12.0),
+			},
+			CurveSegment::Cubic {
+				from: at(x - 6.0, 12.0),
+				control0: at(x - 2.0, 12.0),
+				control1: at(x, 14.0),
+				to: at(x, 18.0),
+			},
+			CurveSegment::Line {
+				from: at(x, 18.0),
+				to: at(x, 56.0),
+			},
+		]
+	};
+	let (now, before) = (46.0, 30.0);
+	let arena = bumpalo::Bump::new();
+	let paint = |curve: UiCurveDrawElement, bend: f32| {
+		let bent = bend > 0.0;
+		let list = UiDrawList {
+			layout_size: [64.0; 2],
+			clip_masks: draw_clip_mask_from_layout(None, None, bent as u32).into_iter().collect(),
+			curves: vec![curve],
+			..Default::default()
+		};
+		let mut masks = UiMaskTable::default();
+		let still = draw_motion([1.0, 0.0, 0.0, 1.0], [0.0; 2], [0.0; 2], [64.0; 2]);
+		masks.set_motions(&[UiDrawMotion { bend, ..still }], FULL_SHUTTER);
+		let (mut output, mut paints) = (UiBuilt::default(), UiPaintTable::default());
+		super::super::geometry::build_ui_primitives(
+			&list,
+			Extent::square(64),
+			&arena,
+			&mut output,
+			None,
+			&mut masks,
+			&mut paints,
+			None,
+			None,
+			None,
+		);
+		let mut vertex = UiVertexVm::new(&output.primitives, masks.entries(), [64.0; 2]);
+		let mut fragment = match bent {
+			true => UiFragmentVm::moving(&output.primitives, masks.entries(), None),
+			false => UiFragmentVm::new(&output.primitives, masks.entries(), None),
+		};
+		let mut alpha = vec![0.0f32; 64 * 64];
+		for piece in 0..output.primitives.len() as u32 {
+			rasterize_primitive(&mut vertex, &mut fragment, piece, |[x, y], color| {
+				if (0..64).contains(&x) && (0..64).contains(&y) {
+					alpha[(y * 64 + x) as usize] += color[3];
+				}
+			});
+		}
+		alpha
+	};
+	let place = UiDrawPlace {
+		size: [64.0; 2],
+		..Default::default()
+	};
+	let moving = UiCurveDrawElement {
+		place: UiDrawPlace {
+			clip_mask: std::num::NonZeroU32::new(1),
+			..place
+		},
+		bends: true,
+		..curve_element([corner(now), corner(before)].concat())
+	};
+	let blurred = paint(moving, now - before);
+	let steps = 32;
+	let mut expected = vec![0.0f32; 64 * 64];
+	for step in 0..steps {
+		let x = now + (before - now) * (step as f32 + 0.5) / steps as f32;
+		let still = paint(
+			UiCurveDrawElement {
+				place,
+				..curve_element(corner(x))
+			},
+			0.0,
+		);
+		expected
+			.iter_mut()
+			.zip(still)
+			.for_each(|(sum, alpha)| *sum += alpha / steps as f32);
+	}
+	let worst = blurred.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+	assert!(worst < 0.08, "worst={worst}");
+	assert!(blurred[30 * 64 + 38] > 0.1, "the upright side is smeared over its way");
+	assert!(blurred[12 * 64 + 12] > 0.99, "the end that stays is sharp");
 }
 
 #[test]

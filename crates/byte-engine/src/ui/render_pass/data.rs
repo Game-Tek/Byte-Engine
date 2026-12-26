@@ -272,7 +272,10 @@ pub(super) struct UiCurveDrawElement {
 	/// The gradient axis is in layout units from the curve's origin, scaled like its points.
 	pub(super) paint: UiPaint,
 	pub(super) stroke_width: f32,
+	/// The curve's segments and, after them when `bends` is set, where each one was in the previous render.
 	pub(super) segments: Vec<CurveSegment>,
+	/// Whether the points moved since the previous render.
+	pub(super) bends: bool,
 }
 
 impl Clone for UiCurveDrawElement {
@@ -282,6 +285,7 @@ impl Clone for UiCurveDrawElement {
 			paint: self.paint,
 			stroke_width: self.stroke_width,
 			segments: self.segments.clone(),
+			bends: self.bends,
 		}
 	}
 	/// Reuses the segment storage when a surface changes.
@@ -290,6 +294,7 @@ impl Clone for UiCurveDrawElement {
 		self.paint = source.paint;
 		self.stroke_width = source.stroke_width;
 		self.segments.clone_from(&source.segments);
+		self.bends = source.bends;
 	}
 }
 
@@ -326,6 +331,8 @@ pub(super) struct UiDrawMotion {
 	pub(super) size: [f32; 2],
 	/// The current clip. The shader tests it for moving primitives, because their quads reach past it.
 	pub(super) clip: Option<DrawClip>,
+	/// The farthest any point of a curve moved beside that, or 0 when they stayed.
+	pub(super) bend: f32,
 }
 
 impl UiDrawMotion {
@@ -384,6 +391,7 @@ impl UiDrawMotion {
 			position,
 			size,
 			clip: draw_clip_from_geometry(placement.clip),
+			bend: previous.bend,
 		}
 	}
 }
@@ -691,7 +699,7 @@ pub(super) fn curve_bits(piece: usize, count: usize) -> u32 {
 }
 
 /// 64-byte (one cache line) GPU quad record matching `layouts/ui.besl`, pulled as 6 vertices without vertex/index buffers.
-/// `header` packs `UI_KIND_*`, [`UiMaskTable`] index ([`Self::set_mask`]), and [`UiPaintTable`] index; positions stay f32 while colors/radii/sides use f16 (blurs store their strength in `color.x` and resolution mix in `color.w`; `data0` carries [`shape_bits`]/[`SECTOR_FULL_TURN`]/[`curve_bits`]/band offsets; shadows use [`UI_KIND_SHADOW`]/[`UI_KIND_INSET_SHADOW`]).
+/// `header` packs `UI_KIND_*`, [`UiMaskTable`] index ([`Self::set_mask`]), and [`UiPaintTable`] index; positions stay f32 while colors/radii/sides use f16 (blurs store their strength in `color.x` and resolution mix in `color.w`; `data0` carries [`shape_bits`]/[`SECTOR_FULL_TURN`]/[`curve_bits`]/band offsets; shadows use [`UI_KIND_SHADOW`]/[`UI_KIND_INSET_SHADOW`]; a curve piece keeps how far its control points move back through the shutter in `sides`, for the first two, and `radii[1..3]`, for the last).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct UiPrimitive {
@@ -864,6 +872,8 @@ pub(super) struct UiMotionRecord {
 	pub(super) taps: u32,
 	/// The clip and mask edges' travel as `[x0, y0, x1, y1]`.
 	pub(super) clip_offset: [f32; 4],
+	/// The share of the motion the record covers, which a curve's own points follow; see [`UiPrimitive`].
+	pub(super) fraction: f32,
 }
 
 impl UiMotionRecord {
@@ -953,6 +963,7 @@ impl UiMotionRecord {
 				motion.clip_offset[2] * sx * fraction,
 				motion.clip_offset[3] * sy * fraction,
 			],
+			fraction,
 		};
 		let sweep = |record: &Self| {
 			let corners = [box_min, [box_max[0], box_min[1]], box_max, [box_min[0], box_max[1]]];
@@ -964,7 +975,7 @@ impl UiMotionRecord {
 				let [x, y] = record.at(1.0, corner);
 				reach.max((x - corner[0]).hypot(y - corner[1]))
 			});
-			travel * (1.0 + record.angle.abs() * 0.125)
+			(travel + motion.bend * sx.max(sy) * record.fraction) * (1.0 + record.angle.abs() * 0.125)
 		};
 
 		let mut fraction = blur.shutter_fraction;
@@ -984,7 +995,7 @@ impl UiMotionRecord {
 		UiClipMaskEntry {
 			clip: [self.center[0], self.center[1], self.translation[0], self.translation[1]],
 			rect: self.scale,
-			edges: [self.angle, self.sweep, self.taps as f32, 0.0],
+			edges: [self.angle, self.sweep, self.taps as f32, self.fraction],
 			corner: self.clip_offset,
 			corners_across: [0.0; 4],
 			corners_down: [0.0; 4],
@@ -1002,6 +1013,7 @@ impl UiMotionRecord {
 			sweep: entry.edges[1],
 			taps: entry.edges[2] as u32,
 			clip_offset: entry.corner,
+			fraction: entry.edges[3],
 		}
 	}
 }

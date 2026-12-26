@@ -195,6 +195,56 @@ fn visual_edits_report_where_the_element_was_drawn_and_layout_replays_draw_still
 }
 
 #[test]
+fn new_curve_points_move_the_curve_while_its_segments_match() {
+	// How far right the wire reaches, and whether it has a second segment.
+	let mut engine = mount((40.0f32, false), async move |ctx| {
+		let mut root = ctx.element("root").container(|c| c).await;
+		let mut wire = root
+			.element("wire")
+			.curve(|c| {
+				c.size(80.into())
+					.line((0.0, 0.0), (40.0, 0.0))
+					.style(ConcreteLayer::default().stroke(2.0))
+			})
+			.await;
+		let mut wanted = ctx.proactive(|w: &(f32, bool)| *w);
+		loop {
+			let (x, split) = *wanted.next().await;
+			wire.update_curve(|c| {
+				let c = c.clear_segments().line((0.0, 0.0), (x, 0.0));
+				if split { c.line((x, 0.0), (x, 40.0)) } else { c }
+			})
+			.await;
+		}
+	});
+	let mut bend = |wanted: (f32, bool), hold: bool| {
+		// A consumer that still holds the last render keeps the next one from reusing its entries.
+		let held = hold.then(|| engine.render().clone());
+		*engine.ctx_mut() = wanted;
+		engine.advance_clock(step());
+		eval100(&mut engine);
+		let render = engine.render();
+		let wire = render.curves().next().unwrap();
+		let motion = render
+			.motion(&wire.placement)
+			.map(|motion| (motion.bend, wire.before.clone()));
+		drop(held);
+		motion
+	};
+	let line = |x: f32| {
+		vec![CurveSegment::Line {
+			from: (0.0, 0.0).into(),
+			to: (x, 0.0).into(),
+		}]
+	};
+	assert_eq!(bend((40.0, false), false), None);
+	assert_eq!(bend((60.0, false), false), Some((20.0, line(40.0))));
+	assert_eq!(bend((70.0, false), true), Some((10.0, line(60.0))));
+	assert_eq!(bend((70.0, false), false), None, "it settles");
+	assert_eq!(bend((50.0, true), false), None, "another segment has nothing to match");
+}
+
+#[test]
 fn a_moving_render_asks_for_one_more_render_that_draws_still() {
 	let mut engine = motion_engine();
 	for _ in 0..5 {

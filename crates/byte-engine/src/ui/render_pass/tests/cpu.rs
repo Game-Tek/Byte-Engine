@@ -59,6 +59,7 @@ fn primitives_preserve_painter_order_for_equal_keys() {
 		paint: UiPaint::flat([color, 0.0, 0.0, 1.0]),
 		stroke_width: 1.0,
 		segments: vec![CurveSegment::Line { from: (0.0, 0.0).into(), to: (10.0, 10.0).into() }],
+		bends: false,
 	};
 	let data = UiDrawList {
 		layout_size: [100.0; 2],

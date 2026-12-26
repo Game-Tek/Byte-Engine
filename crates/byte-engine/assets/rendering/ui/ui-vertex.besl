@@ -76,6 +76,8 @@ main: fn (input: StageInput, ui: Ui) -> interface {
 		false => {}
 	}
 
+	let motion: u32 = u32(ui.masks[primitive_mask(header)].corner.z);
+
 	// A curve piece holds the three control points of its quadratic.
 	when kind == 2 {
 		true => {
@@ -100,13 +102,34 @@ main: fn (input: StageInput, ui: Ui) -> interface {
 			origin = from;
 			along_range = vec2f(min(min(along, 0.0), chord_length) - expansion, max(max(along, 0.0), chord_length) + expansion);
 			across_range = vec2f(min(across, 0.0) - expansion, max(across, 0.0) + expansion);
+
+			// While the curve's points move, the box also holds where this piece's were when the shutter opened.
+			when motion != 0 {
+				true => {
+					let moved: vec4f = vec4f(ui.primitives[primitive].sides);
+					let moved_to: vec4f = vec4f(ui.primitives[primitive].radii);
+					let from_start: vec2f = vec2f(moved.x, moved.y);
+					let control_start: vec2f = control + vec2f(moved.z, moved.w) - from;
+					let to_start: vec2f = chord + vec2f(moved_to.y, moved_to.z);
+					let along_start: vec3f = vec3f(dot(from_start, tangent), dot(control_start, tangent), dot(to_start, tangent));
+					let across_start: vec3f = vec3f(dot(from_start, normal), dot(control_start, normal), dot(to_start, normal));
+					along_range = vec2f(
+						min(along_range.x, min(min(along_start.x, along_start.y), along_start.z) - expansion),
+						max(along_range.y, max(max(along_start.x, along_start.y), along_start.z) + expansion)
+					);
+					across_range = vec2f(
+						min(across_range.x, min(min(across_start.x, across_start.y), across_start.z) - expansion),
+						max(across_range.y, max(max(across_start.x, across_start.y), across_start.z) + expansion)
+					);
+				}
+				false => {}
+			}
 		}
 		false => {}
 	}
 
 	// A moving primitive is shaded wherever it passed during the shutter, so its box grows to hold
 	// where its corners were when the shutter opened, plus the bow a turn gives their paths.
-	let motion: u32 = u32(ui.masks[primitive_mask(header)].corner.z);
 	when motion != 0 {
 		true => {
 			let reach: vec4f = vec4f(along_range.x, along_range.y, across_range.x, across_range.y);

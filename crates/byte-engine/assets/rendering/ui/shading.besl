@@ -544,7 +544,9 @@ laid_out_pixel: fn (ui: Ui, index: u32, fragment: vec2u, interpolated: vec2f) ->
 // The quads of the pieces overlap at joints, corners, and wherever the curve crosses itself, and the layer blends each
 // one. So every piece finds the closest piece of the whole curve in the same loop over the same records. They can't
 // disagree, ties included, and a pixel is painted once with the coverage of the whole stroke.
-curve_coverage: fn (ui: Ui, index: u32, pixel: vec2f) -> f32 {
+//
+// `shutter` is how far back through the shutter to put the curve's points: 0 is now, and 1 the shutter's start.
+curve_coverage: fn (ui: Ui, index: u32, pixel: vec2f, shutter: f32) -> f32 {
 	let piece: u32 = curve_piece(ui.primitives[index].data0);
 	let count: u32 = curve_piece_count(ui.primitives[index].data0);
 	let first: u32 = index - piece;
@@ -557,6 +559,16 @@ curve_coverage: fn (ui: Ui, index: u32, pixel: vec2f) -> f32 {
 		let from: vec2f = vec2f(points.x, points.y);
 		let control: vec2f = vec2f(points.z, points.w);
 		let to: vec2f = vec2f(ui.primitives[first + i].a.x, ui.primitives[first + i].a.y);
+		when shutter > 0.0 {
+			true => {
+				let moved: vec4f = vec4f(ui.primitives[first + i].sides);
+				let moved_to: vec4f = vec4f(ui.primitives[first + i].radii);
+				from = from + vec2f(moved.x, moved.y) * shutter;
+				control = control + vec2f(moved.z, moved.w) * shutter;
+				to = to + vec2f(moved_to.y, moved_to.z) * shutter;
+			}
+			false => {}
+		}
 		// A quadratic stays inside its control points' box, so most pieces are ruled out without solving for their
 		// closest point.
 		let outside: vec2f = max(min(min(from, control), to) - pixel, pixel - max(max(from, control), to));
@@ -1001,8 +1013,8 @@ paint: fn (ui: Ui, index: u32, pixel: vec2f) -> vec4f {
 //
 // The kinds that bring their own color return first. Every other kind is a coverage of its paint, and the paint is
 // resolved after the coverage, so its color and gradient aren't held across the coverage's loops and no kind pays
-// for a paint it doesn't use.
-shade: fn (ui: Ui, index: u32, pixel: vec2f, backdrop: vec2f, uv: vec2f) -> vec4f {
+// for a paint it doesn't use. `shutter` is how far back through the shutter a curve's points are; see `curve_coverage`.
+shade: fn (ui: Ui, index: u32, pixel: vec2f, backdrop: vec2f, uv: vec2f, shutter: f32) -> vec4f {
 	let kind: u32 = primitive_kind(ui.primitives[index].header);
 
 	// Image. Its color alpha holds the opacity.
@@ -1056,7 +1068,7 @@ shade: fn (ui: Ui, index: u32, pixel: vec2f, backdrop: vec2f, uv: vec2f) -> vec4
 		// Trapezoid layer.
 		13 => trapezoid_record_coverage(ui, index, pixel),
 		// Curve piece.
-		2 => curve_coverage(ui, index, pixel),
+		2 => curve_coverage(ui, index, pixel, shutter),
 		// Atlas glyph.
 		5 => sample(ui.textures[0], uv).x,
 		// Sampled shadow of a sector or a path. Its caster was drawn in white and blurred like a

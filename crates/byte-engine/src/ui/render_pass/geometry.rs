@@ -256,13 +256,16 @@ impl PrimitiveBuilder<'_, '_> {
 			[self.sx, self.sy],
 		);
 		let paint_index = self.paints.index(&paint);
+		let (segments, before) = curve.segments.split_at(if curve.bends {
+			curve.segments.len() / 2
+		} else {
+			curve.segments.len()
+		});
+		let origin = curve.place.position;
+		let (sx, sy) = (self.sx, self.sy);
 		self.cubics.clear();
-		self.cubics.extend(
-			curve
-				.segments
-				.iter()
-				.filter_map(|segment| segment_cubic(segment, curve.place.position, self.sx, self.sy)),
-		);
+		self.cubics
+			.extend(segments.iter().filter_map(|segment| segment_cubic(segment, origin, sx, sy)));
 		let count: usize = self.cubics.iter().map(|cubic| curve_piece_count(cubic) as usize).sum();
 		// Each piece reads the others' records, so a curve is written whole or not at all.
 		if count > MAX_CURVE_PIECES {
@@ -272,6 +275,7 @@ impl PrimitiveBuilder<'_, '_> {
 		if !self.has_room(count) {
 			return;
 		}
+		let first = self.output.primitives.len();
 		let mut piece = 0;
 		for cubic in &self.cubics {
 			let slices = curve_piece_count(cubic);
@@ -291,6 +295,12 @@ impl PrimitiveBuilder<'_, '_> {
 				self.output.primitives.push(primitive);
 				piece += 1;
 			}
+		}
+		if let Some(record) = self.masks.motion_of(mask).filter(|_| curve.bends) {
+			let pieces = &mut self.output.primitives[first..];
+			bend_pieces(pieces, segments, before, record.fraction, |segment| {
+				segment_points(segment, origin, sx, sy)
+			});
 		}
 	}
 
@@ -834,17 +844,62 @@ fn image_primitive(image: &UiImageDrawElement, sx: f32, sy: f32) -> Option<UiPri
 	})
 }
 
-/// Converts a segment to a cubic in viewport pixels, or `None` when it has no length.
+/// Writes into the records of a curve's `pieces` how far their control points move back toward the `before` segments
+/// over the `shutter`'s share of the way. `points` places a segment in pixels.
+// Kept out of line so the slicing stays inlined for the curves that don't bend, which are nearly all of them.
+#[inline(never)]
+fn bend_pieces(
+	pieces: &mut [UiPrimitive],
+	segments: &[CurveSegment],
+	before: &[CurveSegment],
+	shutter: f32,
+	points: impl Fn(&CurveSegment) -> [[f32; 2]; 4],
+) {
+	let cubics = segments
+		.iter()
+		.zip(before)
+		.map(|(segment, before)| (points(segment), points(before)))
+		.filter(|(cubic, _)| is_drawable(cubic));
+	let mut pieces = pieces.iter_mut();
+	for (cubic, before) in cubics {
+		let moved = [0, 1, 2, 3].map(|point| [0, 1].map(|axis| (before[point][axis] - cubic[point][axis]) * shutter));
+		let slices = curve_piece_count(&cubic);
+		for (slice, piece) in (0..slices).zip(&mut pieces) {
+			// A slice's points are a linear blend of its cubic's, so slicing the way they moved slices the motion.
+			let [from, control, to] = cubic_slice(&moved, slice as f32 / slices as f32, (slice + 1) as f32 / slices as f32);
+			let [_, _, x, y] = half([0.0, 0.0, to[0], to[1]]);
+			[piece.radii[1], piece.radii[2]] = [x, y];
+			piece.sides = half([from[0], from[1], control[0], control[1]]);
+		}
+	}
+}
+
+/// Converts a segment to a cubic in viewport pixels like [`segment_points`], or `None` when it has no length.
+fn segment_cubic(segment: &CurveSegment, origin: [f32; 2], sx: f32, sy: f32) -> Option<[[f32; 2]; 4]> {
+	let cubic = segment_points(segment, origin, sx, sy);
+	is_drawable(&cubic).then_some(cubic)
+}
+
+/// Whether a cubic is finite and long enough to draw.
+#[inline]
+fn is_drawable(cubic: &[[f32; 2]; 4]) -> bool {
+	let finite = cubic.iter().flatten().all(|value| value.is_finite());
+	let extent = cubic[1..].iter().map(|point| distance(cubic[0], *point)).fold(0.0, f32::max);
+	finite && extent > 0.0001
+}
+
+/// Returns the points of a segment as a cubic in viewport pixels.
 ///
 /// Lines and quadratics are stored as the cubic that traces the same path, so every segment is
 /// cut the same way. [`cubic_slice`] recovers both exactly.
-fn segment_cubic(segment: &CurveSegment, origin: [f32; 2], sx: f32, sy: f32) -> Option<[[f32; 2]; 4]> {
+#[inline(always)]
+fn segment_points(segment: &CurveSegment, origin: [f32; 2], sx: f32, sy: f32) -> [[f32; 2]; 4] {
 	let pixel = |point: CurvePoint| {
 		let point = scaled_curve_point(point, origin, sx, sy);
 		[point.x, point.y]
 	};
 	let toward = |from: [f32; 2], to: [f32; 2], t: f32| [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t];
-	let cubic = match *segment {
+	match *segment {
 		CurveSegment::Line { from, to } => {
 			let (from, to) = (pixel(from), pixel(to));
 			[from, toward(from, to, 1.0 / 3.0), toward(from, to, 2.0 / 3.0), to]
@@ -859,10 +914,7 @@ fn segment_cubic(segment: &CurveSegment, origin: [f32; 2], sx: f32, sy: f32) -> 
 			control1,
 			to,
 		} => [pixel(from), pixel(control0), pixel(control1), pixel(to)],
-	};
-	let finite = cubic.iter().flatten().all(|value| value.is_finite());
-	let extent = cubic[1..].iter().map(|point| distance(cubic[0], *point)).fold(0.0, f32::max);
-	(finite && extent > 0.0001).then_some(cubic)
+	}
 }
 
 /// Picks how many pieces a cubic is drawn in.
@@ -887,6 +939,7 @@ fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
 ///
 /// Its error falls with the cube of how many parts the cubic is cut in, which [`curve_piece_count`] picks, and it is
 /// exact for a line or a quadratic stored as a cubic.
+#[inline(always)]
 fn cubic_slice(cubic: &[[f32; 2]; 4], t0: f32, t1: f32) -> [[f32; 2]; 3] {
 	let mix = |a: [f32; 2], b: [f32; 2], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
 	// The cubic's blossom, which yields the control points of the part when its parameters are drawn from `t0` and `t1`.

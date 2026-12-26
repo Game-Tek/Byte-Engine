@@ -19,7 +19,8 @@ main: fn(input: StageInput, pipeline_input: interface {
 		pipeline_input.primitive,
 		laid_out_pixel(ui, pipeline_input.primitive, input.pixel, pipeline_input.pixel_position),
 		pipeline_input.backdrop_position,
-		pipeline_input.uv
+		pipeline_input.uv,
+		0.0
 	);
 	let mask: f32 = mask_coverage(ui, primitive_mask(ui.primitives[pipeline_input.primitive].header), pipeline_input.pixel_position)
 		* fade_coverage(ui, pipeline_input.primitive, pipeline_input.pixel_position)

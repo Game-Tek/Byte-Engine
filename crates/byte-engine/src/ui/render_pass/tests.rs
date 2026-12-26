@@ -310,6 +310,7 @@ fn curve_element(segments: Vec<CurveSegment>) -> UiCurveDrawElement {
 		paint: UiPaint::flat([1.0; 4]),
 		stroke_width: 4.0,
 		segments,
+		bends: false,
 	}
 }
 

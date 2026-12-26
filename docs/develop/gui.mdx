@@ -1126,7 +1126,9 @@ motion state.
 2. `Engine::build_render` reads the current record of each element. When the
    tree's placement revision is unchanged and the box, turn, clip, or mask
    differs from the previous render, it pushes a `RenderMotion` with the
-   previous values and stores its index in `RenderPlacement::motion`. The
+   previous values and stores its index in `RenderPlacement::motion`. A curve
+   with new points moves too, by `RenderMotion::bend`, and its entry keeps the
+   previous render's segments in `RenderCurveElement::before`. The
    render also carries the frame time evaluated since the previous render.
 3. `Engine::moving` lists the moving elements with the area both places span,
    which is their damage. The next build revisits them even when nothing else
@@ -1153,7 +1155,10 @@ motion state.
    pixel back to where its point lies now with `motion_warp`, shades it with
    the ordinary `shade`, and tests the clip and mask with their edges moved.
    Square edges, which the rasterizer resolves for still primitives, are
-   covered explicitly by `moving_edge_coverage`. A convex fill that a
+   covered explicitly by `moving_edge_coverage`. A curve piece's record holds
+   how far its three control points moved, and each sample puts the points of the
+   whole curve back along that before it looks for the closest piece, so the
+   pieces still agree on which of them paints the pixel. A convex fill that a
    translation keeps covering the pixel at both ends of the shutter takes one
    sample, because every sample would agree.
 
@@ -1178,16 +1183,21 @@ stay under the width of an edge and no copies show.
   the previous render's blur, never older places.
 - A still primitive draws with the still pipeline, never with the moving one,
   so motion blur costs nothing where nothing moves.
+- A curve's segments are matched by their order and kind. With another number of
+  segments or another kind, there's nothing to match, so new points draw still.
 - A backdrop blur's dispatch covers its swept quad, because its backdrop is
   sampled where the pixel is.
 - Primitives fully outside their clip now are culled before motion is
   considered, so their trail isn't drawn.
 
-`visual_edits_report_where_the_element_was_drawn_and_layout_replays_draw_still` and
+`visual_edits_report_where_the_element_was_drawn_and_layout_replays_draw_still`,
+`new_curve_points_move_the_curve_while_its_segments_match`, and
 `a_moving_render_asks_for_one_more_render_that_draws_still` in
 `ui/layout/engine/tests/damage.rs` guard the engine's rules.
 `ui_fragment_besl_vm_averages_a_moving_square_over_the_shutter` checks the shader
-against a finely integrated shutter, and the `motion_records_` tests in
+against a finely integrated shutter,
+`a_curve_with_new_points_blurs_like_still_curves_along_their_way` does the same for
+a curve's points, and the `motion_records_` tests in
 `ui/render_pass/tests/motion.rs` guard the records' shutter, radius, and turn.
 
 ## Text rendering

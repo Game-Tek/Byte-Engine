@@ -35,7 +35,8 @@ blurred coverage may report more than the blur covers.
 ## Motion blur
 
 An element moves when a render changes its display box, its turn, or its clip
-relative to the previous render, while the tree's placement is unchanged.
+relative to the previous render, while the tree's placement is unchanged. So does
+a curve whose segments change, when it keeps as many segments of the same kinds.
 Visual transform and display size edits move elements; any change that replays
 layout, a viewport resize, and an element's first render don't, so they draw
 without blur.
@@ -44,7 +45,7 @@ without blur.
 | --- | --- |
 | Interval | The time between the two renders' evaluations. |
 | Shutter | Ends at the current render and stays open for the shutter time, at most the whole interval. The blur covers that fraction of the motion. |
-| Path | A point inside the element follows a rotation about the motion's fixed point and a linear blend of its scale, or a straight line when the turn is unchanged. Clip and mask edges move along straight lines. |
+| Path | A point inside the element follows a rotation about the motion's fixed point and a linear blend of its scale, or a straight line when the turn is unchanged. Clip and mask edges move along straight lines, and so do a curve's points inside its element. |
 | Reach | No point travels more than the maximum blur radius in pixels; a longer motion is shortened along the same path. |
 | Coverage | Each pixel shows the average over the shutter of the element's coverage and paint, with the clip and mask at the same instant. A backdrop blur's coverage moves while the backdrop it shows stays where it is. |
 | Samples | Each primitive takes the motion's reach divided by its edge softness, rounded up, between 1 and the sample count. Softness is 1 pixel, or the sigma of a shadow. |

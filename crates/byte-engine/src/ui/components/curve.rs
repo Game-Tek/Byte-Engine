@@ -44,6 +44,26 @@ pub enum CurveSegment {
 }
 
 impl CurveSegment {
+	/// Returns the farthest any point is from the same point of `other`, or `None` when that's another kind of segment.
+	pub(crate) fn farthest(&self, other: &Self) -> Option<f32> {
+		// Every kind's points, the last one repeated to fill the array.
+		let points = |segment: &Self| match *segment {
+			Self::Line { from, to } => [from, to, to, to],
+			Self::Quadratic { from, control, to } => [from, control, to, to],
+			Self::Cubic {
+				from,
+				control0,
+				control1,
+				to,
+			} => [from, control0, control1, to],
+		};
+		(std::mem::discriminant(self) == std::mem::discriminant(other)).then(|| {
+			std::iter::zip(points(self), points(other))
+				.map(|(a, b)| (a.x - b.x).hypot(a.y - b.y))
+				.fold(0.0, f32::max)
+		})
+	}
+
 	/// Returns the segment with `map` applied to every point.
 	pub(crate) fn map(&self, map: impl Fn(CurvePoint) -> CurvePoint) -> Self {
 		match *self {

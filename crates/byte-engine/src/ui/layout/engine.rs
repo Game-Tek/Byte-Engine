@@ -33,7 +33,10 @@ use super::{
 use crate::rendering::Pointer;
 use crate::ui::{
 	Container, Depth, Text, Transform, UiPoint, UiVector,
-	components::{curve::Curve, image::Image},
+	components::{
+		curve::{Curve, CurveSegment},
+		image::Image,
+	},
 	drag::{Drag, DragCapture, DragDrop},
 	font::TextSystem,
 	geometry::point::normalized_to_layout,
@@ -1409,13 +1412,15 @@ impl RenderCache {
 			None => (std::sync::Arc::new(RenderContents::empty(render_revision)), Vec::new()),
 		};
 		let reclaimed = std::sync::Arc::get_mut(&mut shared).is_some();
+		// A consumer still holds the previous render, so its curves are read there and not from the slots they're in.
+		let mut held = None;
 		if !reclaimed {
 			let mut fresh = RenderContents::empty(shared.surface_revision);
 			// An unchanged placement keeps the surface list, so it is copied over; a changed one is refilled below.
 			if placement_unchanged {
 				fresh.surface_ids.clone_from(&shared.surface_ids);
 			}
-			shared = std::sync::Arc::new(fresh);
+			held = Some(std::mem::replace(&mut shared, std::sync::Arc::new(fresh)));
 		}
 		let contents = std::sync::Arc::get_mut(&mut shared).expect("The render contents were just reclaimed or made.");
 		// Track live surface IDs independent of culling so sinks retain hidden canvases.
@@ -1578,18 +1583,37 @@ impl RenderCache {
 				opacity,
 				scale: state.scale,
 			};
-			// Only elements a visual edit visited can have moved, and only while motion is measured.
+			// New points move a curve inside a box that can stay where it is.
+			let bend = match &retained_element.primitive {
+				Primitives::Curve(curve) if motion_allowed && !local_unchanged => {
+					held.as_ref()
+						.map_or(&*lists.curves, |held| &held.curve_elements)
+						.get(counts.curves)
+						.filter(|entry| entry.placement.id == retained_element.serial)
+						.map_or(0.0, |entry| bend(&entry.segments, curve.path().segments()))
+						* state.scale[0].max(state.scale[1])
+				}
+				_ => 0.0,
+			};
+			// Otherwise only elements a visual edit visited can have moved, and only while motion is measured.
 			let before = match motion_allowed {
 				true => layout
 					.moved_boxes
 					.get(index)
 					.filter(|moved| moved.generation == moved_generation)
-					.copied(),
+					.copied()
+					.or_else(|| {
+						(bend > 0.0).then(|| clipping::MovedBox {
+							generation: moved_generation,
+							geometry: element.display_geometry(),
+							rotation: rotation.unwrap_or(Rotation::IDENTITY),
+						})
+					}),
 				false => None,
 			};
 			let moved = previous_footprint
 				.zip(before)
-				.and_then(|(previous, before)| element_motion(previous, before, &footprint, element.display_geometry()));
+				.and_then(|(previous, before)| element_motion(previous, before, &footprint, element.display_geometry(), bend));
 			let motion = match moved {
 				Some((motion, swept)) => {
 					// Motion blur spans both endpoints, so `swept` covers both damage and painted area.
@@ -1643,6 +1667,7 @@ impl RenderCache {
 				style,
 				placement,
 				local_unchanged,
+				(bend > 0.0).then_some(held.as_deref()),
 				text_scale,
 				&mut counts,
 				spares,
@@ -1728,7 +1753,8 @@ impl RenderLists<'_> {
 		}
 	}
 
-	/// Writes the next slot for `primitive`, patching only placement when `local_unchanged` holds.
+	/// Writes the next slot for `primitive`, patching only placement when `local_unchanged` holds. `bent` is set for a
+	/// curve whose points moved, to the previous render when these lists don't hold it anymore.
 	#[inline]
 	#[allow(clippy::too_many_arguments)]
 	fn emit(
@@ -1737,6 +1763,7 @@ impl RenderLists<'_> {
 		style: &ConcreteStyle,
 		placement: RenderPlacement,
 		local_unchanged: bool,
+		bent: Option<Option<&RenderContents>>,
 		text_scale: f32,
 		counts: &mut RenderCounts,
 		spares: &mut Spares,
@@ -1754,17 +1781,28 @@ impl RenderLists<'_> {
 				})
 			}
 			Primitives::Curve(curve) => {
+				let slot = counts.curves;
 				write_entry(self.curves, &mut counts.curves, local_unchanged, placement, |previous| {
-					let (previous_layers, mut segments) = match previous {
-						Some(entry) => (Some(&mut entry.style.layers), std::mem::take(&mut entry.segments)),
-						None => (None, spares.segments()),
+					let (previous_layers, mut segments, mut before) = match previous {
+						Some(entry) => (
+							Some(&mut entry.style.layers),
+							std::mem::take(&mut entry.segments),
+							std::mem::take(&mut entry.before),
+						),
+						None => (None, spares.segments(), Vec::new()),
 					};
+					match bent {
+						Some(Some(held)) => before.clone_from(&held.curve_elements[slot].segments),
+						Some(None) => std::mem::swap(&mut segments, &mut before),
+						None => {}
+					}
 					segments.clear();
 					segments.extend_from_slice(curve.path().segments());
 					RenderCurveElement {
 						placement,
 						style: recycle_layers(previous_layers, style, spares),
 						segments,
+						before,
 					}
 				})
 			}
@@ -1831,6 +1869,7 @@ impl RenderLists<'_> {
 		for entry in self.curves.drain(counts.curves..) {
 			spares.keep_layers(entry.style.layers);
 			spares.keep_segments(entry.segments);
+			spares.keep_segments(entry.before);
 		}
 		for entry in self.paths.drain(counts.paths..) {
 			spares.keep_layers(entry.style.layers);
@@ -2074,7 +2113,21 @@ where
 	}
 }
 
-/// Computes previous-frame motion and swept damage bounds when an element's box, rotation, clip, or mask changed.
+/// How far the farthest point of a curve moved from `before` to `now`, or 0 when their segments don't match one to one.
+fn bend(before: &[CurveSegment], now: &[CurveSegment]) -> f32 {
+	if before.len() != now.len() {
+		return 0.0;
+	}
+	before
+		.iter()
+		.zip(now)
+		.try_fold(0.0f32, |reach, (before, now)| Some(reach.max(before.farthest(now)?)))
+		.filter(|reach| reach.is_finite())
+		.unwrap_or(0.0)
+}
+
+/// Computes previous-frame motion and swept damage bounds when an element's box, rotation, clip, or mask changed, or
+/// when the points of its curve moved by `bend`.
 // Kept out of line so `build_render` stays small enough for the compiler to inline hot helpers.
 #[inline(never)]
 fn element_motion(
@@ -2082,10 +2135,12 @@ fn element_motion(
 	before: clipping::MovedBox,
 	footprint: &Footprint,
 	display: Geometry,
+	bend: f32,
 ) -> Option<(super::RenderMotion, Option<Geometry>)> {
 	let before_rotation = Some(before.rotation).filter(|rotation| !rotation.is_identity());
 	let moved = previous.id == footprint.id
-		&& (before.geometry != display
+		&& (bend > 0.0
+			|| before.geometry != display
 			|| before_rotation != footprint.rotation
 			|| previous.clip != footprint.clip
 			|| previous.mask.map(|mask| mask.geometry) != footprint.mask.map(|mask| mask.geometry));
@@ -2098,6 +2153,7 @@ fn element_motion(
 		rotation: before_rotation,
 		clip: previous.clip,
 		mask: previous.mask.map(|mask| mask.geometry),
+		bend,
 	};
 	let swept = match (footprint.rect, previous.rect) {
 		(Some(rect), Some(before)) => Some(rect.union(before)),

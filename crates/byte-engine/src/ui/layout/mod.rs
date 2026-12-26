@@ -132,6 +132,9 @@ pub(crate) struct RenderMotion {
 	pub(crate) clip: Option<Geometry>,
 	/// The previous mask box, which the blur moves the current mask back to.
 	pub(crate) mask: Option<Geometry>,
+	/// The farthest any point of a curve moved inside the element, or 0 when its points stayed. They moved from
+	/// [`RenderCurveElement::before`].
+	pub(crate) bend: f32,
 }
 
 /// The `RenderElement` struct stores a rectangle, sector, or trapezoid prepared for rendering.
@@ -190,6 +193,9 @@ pub(crate) struct RenderCurveElement {
 	pub(crate) style: ConcreteStyle,
 	/// Segments in the curve's own units; the placement scale applies to their points and stroke width.
 	pub(crate) segments: Vec<CurveSegment>,
+	/// The segments of the previous render, one for each of these. Holds nothing to read unless the curve's
+	/// [`RenderMotion::bend`] is above 0.
+	pub(crate) before: Vec<CurveSegment>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

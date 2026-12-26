@@ -170,7 +170,8 @@ main: fn(input: StageInput, pipeline_input: interface {
 			index,
 			point,
 			point_backdrop,
-			texture_coordinate(ui, index, point)
+			texture_coordinate(ui, index, point),
+			t
 		);
 		let weight: f32 = clamp(
 			shaded.w

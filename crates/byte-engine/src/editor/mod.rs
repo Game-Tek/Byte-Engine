@@ -1988,7 +1988,7 @@ impl EditorState {
 						setting.pick(row);
 						self.set_setting(engine);
 					} else {
-						self.click_entry(engine, &entry);
+						self.pick_entry(engine, &entry);
 					}
 				}
 			}
@@ -3856,31 +3856,29 @@ mod tests {
 		let inspected = (vec![mesh.label.clone()], false);
 		let placed = (Vec::new(), true);
 
-		// Enter inspects, and Cmd+Enter places.
-		find(state, engine, "crate");
-		state.pick_highlighted(engine);
-		assert_eq!(done(state, engine), inspected);
+		// Cmd+Enter places without asking.
 		find(state, engine, "crate");
 		state.place_highlighted(engine);
 		assert_eq!(done(state, engine), placed);
 
-		// A click asks, and backing out returns to the search.
+		// Picking asks, and backing out returns to the search.
 		find(state, engine, "crate");
-		state.click_entry(engine, &mesh);
+		state.pick_highlighted(engine);
 		let choices = engine.ctx().layers.palette().unwrap().results.clone();
 		assert_eq!([choices[0].kind, choices[1].kind], [Kind::Inspect, Kind::Place]);
 		state.pop(engine);
 		assert_eq!(engine.ctx().layers.palette().unwrap().search, "crate");
-		state.click_entry(engine, &mesh);
-		state.click_entry(engine, &choices[0]);
+		// Picking again inspects, as that answer is highlighted first.
+		state.pick_highlighted(engine);
+		state.pick_highlighted(engine);
 		assert_eq!(done(state, engine), inspected);
 		find(state, engine, "crate");
-		state.click_entry(engine, &mesh);
-		state.click_entry(engine, &choices[1]);
+		state.pick_highlighted(engine);
+		state.pick_entry(engine, &choices[1]);
 		assert_eq!(done(state, engine), placed);
 		// Cmd+Enter places from there too, whichever answer is highlighted.
 		find(state, engine, "crate");
-		state.click_entry(engine, &mesh);
+		state.pick_highlighted(engine);
 		state.place_highlighted(engine);
 		assert_eq!(done(state, engine), placed);
 

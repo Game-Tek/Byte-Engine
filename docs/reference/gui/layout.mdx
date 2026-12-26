@@ -197,6 +197,7 @@ components move it, with momentum and an elastic edge.
 | Fling | Each frame of `t` milliseconds moves the position by `v × r × (1 − rᵗ) / (1 − r)` and leaves the speed at `v × rᵗ`, where `v` is the speed and `r` the deceleration. A fling's projected end is the position plus `v × r / (1 − r)`. It stops once that distance left is under half a layout unit. |
 | An end during a fling | The position stops at the end, and the drawn position springs back to it, starting at the fling's speed, so the content runs past the end and returns. |
 | A press on moving content | A press whose source is in a container whose scroll is moving, a fling or a spring, stops that scroll where it's drawn, and the gesture scrolls it from the press: the source isn't pressed, and the release doesn't actuate it. |
+| A component's scroll | The position moves to the requested offset, kept within the range, and the drawn position springs there. A request made before the container's first layout is where its content starts, with no spring. |
 | Snap after scroll deltas | A container with snap springs to the snap point nearest its position once no scroll delta has reached it for 100 ms. |
 | Scroll to | A component heads the position to an offset kept within the range. The drawn position springs there from where it's drawn, keeping its speed, and a fling stops. |
 | Focus | Focus that lands inside the container scrolls it so the focused element shows. See [Reveal](/docs/reference/gui/focus#reveal). |

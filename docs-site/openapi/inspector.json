@@ -462,7 +462,7 @@
 			"get": {
 				"operationId": "getImageSettings",
 				"summary": "Read resolved image settings",
-				"description": "Returns the effective baking settings (semantic, color space, mips, compression, coverage, CPU readability, and sidecar status) for a standalone image source asset. Development builds only.",
+				"description": "Returns the effective baking settings (semantic, color space, mips, compression, coverage, CPU readability, and sidecar status) and the settings its bake ignores, for a standalone image source asset. Development builds only.",
 				"tags": ["Inspection"],
 				"parameters": [
 					{
@@ -508,7 +508,7 @@
 			"get": {
 				"operationId": "getModel",
 				"summary": "Read a model source",
-				"description": "Returns what a glTF, a GLB, or a mesh part holds and the settings it bakes with, without baking it: its nodes and which can be mesh parts, its materials, clips, and hull sets, the settings in effect, and the settings its own file holds. Development builds only.",
+				"description": "Returns what a glTF, a GLB, or a mesh part holds and the settings it bakes with, without baking it: its nodes and which can be mesh parts, its materials, clips, and hull sets, the settings in effect, the settings its own file holds, and the settings its bake ignores. Development builds only.",
 				"tags": ["Inspection"],
 				"parameters": [
 					{

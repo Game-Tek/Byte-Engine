@@ -118,7 +118,7 @@ impl Drop for Editor {
 /// Installs the decoupled in-game editor over `app` (starts closed) and spawns its dedicated editor thread.
 ///
 /// Call after game render passes and before the first window or [`GraphicsApplication::launch_deferred_tasks_thread`].
-/// `fonts` names label/value font asset IDs and `icons` names `(purpose, asset_id)` SVG overrides; both load
+/// `fonts` names the asset IDs of the fonts for labels, values, and titles, in that order, and `icons` names `(purpose, asset_id)` SVG overrides; both load
 /// asynchronously on the loading thread.
 pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static str], icons: Icons<'_>) -> Editor {
 	let _span = tracing::debug_span!("Editor::install").entered();
@@ -2189,6 +2189,7 @@ impl EditorState {
 					}
 				}
 				shell::ShellAction::OpenPalette(scope) => self.open_palette(engine, window, scope),
+				shell::ShellAction::OpenDocs(page) => self.host.send(OverlayCommand::OpenUrl(crate::online_docs_url(page))),
 				shell::ShellAction::CopyText(text) => self.host.send(OverlayCommand::SetClipboard(text)),
 				shell::ShellAction::TurnPreview(from, to) => {
 					turn = Some((turn.map_or(from, |(start, _)| start), to));
@@ -2788,7 +2789,7 @@ fn start_palette_load(
 		Scope::Gyms => {
 			load.levels = Some(inspector.source_assets_async("level"));
 		}
-		Scope::Folders(_) | Scope::Import(_) => {
+		Scope::Folders(_) => {
 			load.folders = Some(inspector.source_folders_async());
 		}
 		Scope::All => {
@@ -2799,7 +2800,7 @@ fn start_palette_load(
 		Scope::Place => {
 			load.assets = Some(inspector.assets_async(&["Mesh", "Prefab"]));
 		}
-		Scope::Configure | Scope::Waypoints | Scope::Entities => {}
+		Scope::Configure | Scope::Waypoints | Scope::Entities | Scope::Import(_) => {}
 	}
 	load
 }
@@ -2871,7 +2872,7 @@ fn build_loaded_palette(
 			}
 			return entries;
 		}
-		Scope::Folders(_) | Scope::Import(_) => {
+		Scope::Folders(_) => {
 			if let Some(result) = &load.folders_done {
 				match result {
 					Ok(items) => entries.extend(items.iter().cloned().map(|id| Entry::new(id, Kind::Folder))),
@@ -2880,7 +2881,7 @@ fn build_loaded_palette(
 			}
 			return entries;
 		}
-		Scope::Waypoints | Scope::Entities => return entries,
+		Scope::Waypoints | Scope::Entities | Scope::Import(_) => return entries,
 		Scope::All | Scope::Place => {}
 	}
 	entries.extend(of_class(assets, "Mesh").map(|asset| Entry::asset(asset, Kind::Mesh)));

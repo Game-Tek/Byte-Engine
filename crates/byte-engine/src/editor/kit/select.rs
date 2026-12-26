@@ -14,8 +14,7 @@ use crate::rendering::Pointer;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key, TextEdit};
 use crate::ui::{
-	ConcreteLayer, Container, Depth, ElementKey, LayoutExtent, Offset, Scroll, Setup, Sizing, Spring, Transform, UiPoint,
-	Values, flow,
+	ConcreteLayer, Container, Depth, ElementKey, LayoutExtent, Offset, Scroll, Setup, Sizing, Transform, UiPoint, Values, flow,
 };
 use crate::utils::r#async::{FusedFuture, FutureExt as _, select, select_biased};
 
@@ -25,6 +24,8 @@ const PADDING: f32 = 4.0;
 const TEXT_PADDING: f32 = 8.0;
 /// The most rows that show at once; more scroll.
 const MOST_ROWS: usize = 10;
+/// The fewest rows that show, however close to the window's edge the field is.
+const FEWEST_ROWS: usize = 3;
 /// The fewest values that get a search box. Fewer are faster to see than to search.
 const SEARCHES_FROM: usize = 8;
 /// The width of a list with a search box, which has room for longer names than the field.
@@ -198,7 +199,7 @@ impl<C: 'static> Select<C> {
 			.well
 			.element("list")
 			.container(|c| {
-				c.depth(Depth::absolute(1))
+				c.depth(Depth::absolute(theme::LIST_DEPTH))
 					.absolute_position(-field.x(), -field.y())
 					.width(Sizing::full())
 					.height(Sizing::full())
@@ -219,12 +220,15 @@ impl<C: 'static> Select<C> {
 		let width = inner + PADDING * 2.0;
 		let middle = field.y() + field.height() * 0.5;
 		let place = place(middle, window.size.y(), head, self.choices.len(), self.chosen.unwrap_or(0));
-		// The rows end where the field does, so their values stand over its own.
+		// The rows end where the field does, so their values stand over its own, even in a drawer at the window's edge.
 		let left = (field.x() + field.width() + PADDING - width)
-			.min(window.size.x() - MARGIN - width)
-			.max(MARGIN);
-		// It grows from the field.
-		let origin = UiPoint::new(0.5, ((middle - place.top) / place.height).clamp(0.0, 1.0));
+			.min(window.size.x() - width)
+			.max(0.0);
+		// It grows from the end of the field, where the value is, so the value stays put.
+		let origin = UiPoint::new(
+			((field.x() + field.width() - left) / width).clamp(0.0, 1.0),
+			((middle - place.top) / place.height).clamp(0.0, 1.0),
+		);
 		let look = move |shown: f32| Transform::identity().scale(0.96 + 0.04 * shown).origin(origin);
 		let mut frame = panel(&mut cover, "panel", |c| {
 			c.absolute_position(left, place.top)
@@ -349,8 +353,7 @@ impl<C: 'static> Rows<C> {
 				c.width(width.into())
 					.height(height.into())
 					.clip(true)
-					// Quick, so a long list stands at its chosen value by the time it has faded in.
-					.scroll(Scroll::y().spring(Spring::default().stiffness(1600.0).damping(80.0)))
+					.scroll(Scroll::y())
 					.flow(flow::column)
 					.role(crate::ui::Role::ListBox)
 					.label("Values")
@@ -528,15 +531,27 @@ struct Place {
 }
 
 /// Places a list of `count` rows under a `head` tall top, in a window `window` tall, so its row `chosen` stands centered
-/// at `middle`, or as near as the window and the list's ends let it.
+/// at `middle`, right over the field.
+///
+/// The list ends at the window's edges and the rest of it scrolls, so its chosen row stays on the field. Only a field so
+/// close to an edge that fewer than [`FEWEST_ROWS`] would show moves the list off it, by as little as shows them.
 fn place(middle: f32, window: f32, head: f32, count: usize, chosen: usize) -> Place {
 	let content = count as f32 * ROW_HEIGHT;
-	let room = (window - MARGIN * 2.0 - head - PADDING).max(ROW_HEIGHT);
-	let rows = content.min(MOST_ROWS as f32 * ROW_HEIGHT).min(room);
-	let row = (chosen as f32 + 0.5) * ROW_HEIGHT;
-	let scroll = (row - rows * 0.5).clamp(0.0, content - rows);
+	let (above, below) = (chosen as f32 * ROW_HEIGHT, (count - 1 - chosen) as f32 * ROW_HEIGHT);
+	let room_above = (middle - ROW_HEIGHT * 0.5 - head - MARGIN).max(0.0);
+	let room_below = (window - MARGIN - PADDING - middle - ROW_HEIGHT * 0.5).max(0.0);
+	// The rows around the chosen one share what the most leaves, and a side with fewer leaves its part to the other.
+	let around = (MOST_ROWS - 1) as f32 * ROW_HEIGHT;
+	let (above_fits, below_fits) = (above.min(room_above), below.min(room_below));
+	let shown_above = above_fits.min((around * 0.5).max(around - below_fits));
+	let shown_below = below_fits.min(around - shown_above);
+	let fewest = content.min(FEWEST_ROWS as f32 * ROW_HEIGHT);
+	let rows = (shown_above + ROW_HEIGHT + shown_below).max(fewest);
+	let scroll = (above - shown_above).clamp(0.0, content - rows);
 	let height = head + rows + PADDING;
-	let top = (middle - head - row + scroll).min(window - MARGIN - height).max(MARGIN);
+	let top = (middle - ROW_HEIGHT * 0.5 - shown_above - head)
+		.min(window - MARGIN - height)
+		.max(MARGIN);
 	Place {
 		top,
 		height,
@@ -565,12 +580,17 @@ mod tests {
 	impl Panel {
 		/// A dropdown that offers `count` values and has the value `chosen`.
 		fn new(count: usize, chosen: usize) -> Self {
+			Self::at(FIELD, count, chosen)
+		}
+
+		/// The same, with the field at `left` and `top` in the window.
+		fn at([left, top]: [f32; 2], count: usize, chosen: usize) -> Self {
 			let mut engine = Engine::with_context(Vec::new());
 			engine.mount(async move |ctx: &mut EvaluationContext<Vec<usize>>| {
 				let mut column = ctx
 					.element("column")
 					.container(|c| {
-						c.absolute_position(FIELD[0], FIELD[1])
+						c.absolute_position(left, top)
 							.width(WIDTH.into())
 							.height(100.0.into())
 							.clip(true)
@@ -744,14 +764,57 @@ mod tests {
 	}
 
 	#[test]
-	fn a_list_near_an_edge_moves_in_and_a_long_one_centers_its_value() {
-		let head = PADDING;
-		let near_top = place(20.0, 400.0, head, 6, 5);
-		assert_eq!(near_top.top, MARGIN);
-		let near_bottom = place(390.0, 400.0, head, 6, 0);
-		assert_eq!(near_bottom.top + near_bottom.height, 400.0 - MARGIN);
-		let long = place(200.0, 400.0, head, 40, 20);
-		let row = long.top + head + 20.5 * ROW_HEIGHT - long.scroll;
-		assert_eq!((row, long.rows), (200.0, MOST_ROWS as f32 * ROW_HEIGHT));
+	fn the_chosen_value_stands_over_the_field_from_the_first_frame_wherever_the_field_is() {
+		for ([left, top], count, chosen) in [
+			([300.0, 200.0], 3, 1),
+			([300.0, 200.0], 40, 20),
+			([300.0, 200.0], 40, 39),
+			([300.0, 100.0], 6, 5),
+			([300.0, 100.0], 40, 20),
+			([300.0, 300.0], 12, 0),
+			([300.0, 300.0], 40, 20),
+			// In a drawer at the window's right edge.
+			([472.0, 200.0], 3, 1),
+		] {
+			let mut panel = Panel::at([left, top], count, chosen);
+			let at = panel.point([left + 60.0, top + FIELD_HEIGHT * 0.5]);
+			panel.engine.pointer_pressed(at);
+			panel.engine.pointer_released(at);
+			let mut frames = 0;
+			for _ in 0..30 {
+				panel.engine.advance_clock(MediaTime::from_millis(10));
+				panel.engine.evaluate(Size::new(WINDOW[0], WINDOW[1]), &panel.allocator);
+				let row = panel.engine.find([
+					ElementKey::from("column"),
+					"well".into(),
+					"list".into(),
+					"panel".into(),
+					"rows".into(),
+					("row", chosen).into(),
+				]);
+				if let Some(row) = row {
+					frames += 1;
+					let middle = row.display.y() + row.display.height() * 0.5;
+					let off = middle - (top + FIELD_HEIGHT * 0.5);
+					assert!(off.abs() < 0.5, "field at {top}, {chosen} of {count}: off by {off} in frame {frames}");
+					// The values end where the field's does. What the row paints may be narrower, beside a scroll bar.
+					let off = row.logical.x() + row.logical.width() - (left + WIDTH);
+					assert!(off.abs() < 0.5, "field at {left}: ends {off} off in frame {frames}");
+				}
+			}
+			assert!(frames > 20, "the list opened");
+		}
+	}
+
+	#[test]
+	fn a_list_ends_at_the_window_and_leaves_its_field_only_to_show_a_few_rows() {
+		let inside = |place: Place| place.top >= MARGIN && place.top + place.height <= 400.0 - MARGIN;
+		// Six rows of a list this near the bottom don't fit, so it's cut there and scrolls.
+		let cut = place(300.0, 400.0, PADDING, 12, 0);
+		assert!(inside(cut) && cut.rows < 12.0 * ROW_HEIGHT, "{cut:?}");
+		assert_eq!(cut.top + PADDING + ROW_HEIGHT * 0.5, 300.0);
+		let at_the_edge = place(385.0, 400.0, PADDING, 12, 0);
+		assert!(inside(at_the_edge), "{at_the_edge:?}");
+		assert_eq!(at_the_edge.rows, FEWEST_ROWS as f32 * ROW_HEIGHT);
 	}
 }

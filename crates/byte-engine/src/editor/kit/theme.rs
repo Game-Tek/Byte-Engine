@@ -8,6 +8,7 @@
 //! a recipe here by role and state, such as [`raised`] with whether it's hovered, and never takes raw colors. The
 //! tokens are constants, so the theme is fixed at compile time.
 
+use crate::ui::animation::Animatable;
 use crate::ui::{Color, ConcreteLayer, LinearGradient};
 use crate::utils::RGBA;
 
@@ -23,8 +24,14 @@ pub(crate) const CONTROL_CORNER: f32 = 9.0;
 /// sliders with their knobs, are fully round. A squircle fills more of its corner than a circle does, so it takes a larger radius to
 /// look as round.
 pub(crate) const SQUIRCLE: f32 = 4.0;
-/// The height of a panel's title row.
+/// The gap between a panel's content edges and its text and fields, so titles, names, and notes start on one line, and
+/// fields and switches end on another. Only the rules between sections take the whole width.
+pub(crate) const TEXT_INSET: f32 = 6.0;
+/// The height of a section's title row, taller than the title, so it stands farther from its rows than they do from each
+/// other.
 pub(crate) const HEADER_HEIGHT: f32 = 28.0;
+/// The gap on either side of the rule between two sections.
+pub(crate) const SECTION_GAP: u32 = 10;
 /// The height of a list's row.
 pub(crate) const ROW_HEIGHT: f32 = 26.0;
 /// The gap between a list's rows.
@@ -35,6 +42,8 @@ pub(crate) const FIELD_HEIGHT: f32 = 26.0;
 /// The font name values draw with, such as numbers and asset IDs, which [`crate::editor::install`] gives the font the
 /// game chose for them.
 pub(crate) const VALUE_FONT: &str = "editor-values";
+/// The font name titles draw with, which [`crate::editor::install`] gives the heavier font the game chose for them.
+pub(crate) const TITLE_FONT: &str = "editor-titles";
 
 pub(crate) const TEXT: RGBA = hex(0xE6E6E9, 1.0);
 pub(crate) const MUTED: RGBA = hex(0x8A8F98, 1.0);
@@ -63,8 +72,10 @@ pub(crate) const ON_ACCENT: RGBA = hex(0x0B2413, 1.0);
 pub(crate) enum TextRole {
 	/// The one thing a whole panel or window says, such as what a drop does.
 	Headline,
-	/// A panel's, a block's, or a button's title.
+	/// A panel's or a section's title, heavier than what's under it.
 	Title,
+	/// What a button does.
+	Action,
 	/// Ordinary copy, such as a row's name or a field's text.
 	Body,
 	/// A name that introduces a value beside it, such as a property's label.
@@ -79,8 +90,9 @@ impl TextRole {
 	/// The font size, color, and font the role draws with.
 	pub(crate) const fn look(self) -> (f32, RGBA, Option<&'static str>) {
 		match self {
-			TextRole::Headline => (22.0, TEXT, None),
-			TextRole::Title => (13.0, TEXT, None),
+			TextRole::Headline => (22.0, TEXT, Some(TITLE_FONT)),
+			TextRole::Title => (13.0, TEXT, Some(TITLE_FONT)),
+			TextRole::Action => (13.0, TEXT, None),
 			TextRole::Body => (12.0, TEXT, None),
 			TextRole::Label => (12.0, MUTED, None),
 			TextRole::Detail => (11.0, MUTED, None),
@@ -89,16 +101,68 @@ impl TextRole {
 	}
 }
 
+/// The depth of the main screen's menu: the lowest, so the drawers cover it as they arrive.
+pub(crate) const MENU_DEPTH: i32 = i32::MIN + 1;
+/// The absolute depth of an open dropdown's list, over the window's panels.
+pub(crate) const LIST_DEPTH: i32 = 1;
+/// The absolute depth of the front toast, over everything else. The ones behind it are below, by
+/// [`Placement::depth`](crate::editor::views::toasts::Placement).
+pub(crate) const TOAST_DEPTH: i32 = 100;
+
+/// The `Pane` struct holds what a raised surface is made of, so [`drop_area`] can turn a [`panel`] into [`glass`].
+struct Pane {
+	/// How dark the wide shadow under it is.
+	shadow: f32,
+	/// How dark the tight shadow around it is, which keeps its edge readable over a bright frame.
+	contact: f32,
+	/// Its color at the top and at the bottom.
+	fill: [RGBA; 2],
+	/// How bright the line of light along its top is.
+	highlight: f32,
+	/// How dark the line around it is.
+	edge: f32,
+	/// How bright the rim of light around it is.
+	rim: f32,
+}
+
+const PANEL: Pane = Pane {
+	shadow: 0.35,
+	contact: 0.0,
+	fill: [hex(0x26272D, 1.0), hex(0x1E1F24, 1.0)],
+	highlight: 0.06,
+	edge: 0.5,
+	rim: 0.0,
+};
+
+const GLASS: Pane = Pane {
+	shadow: 0.22,
+	contact: 0.2,
+	// Light enough for the scene's colors to come through, and just dense enough for light text over a bright sky.
+	fill: [hex(0x2E3037, 0.35), hex(0x1E1F24, 0.5)],
+	highlight: 0.0,
+	edge: 0.0,
+	rim: 0.5,
+};
+
+/// How far glass blurs what's behind it.
+const GLASS_BLUR: f32 = 24.0;
+
+fn soft_shadow(alpha: f32) -> ConcreteLayer {
+	solid(hex(0x000000, alpha)).drop_shadow([0.0, 6.0], 12.0)
+}
+
+fn tight_shadow(alpha: f32) -> ConcreteLayer {
+	solid(hex(0x000000, alpha)).drop_shadow([0.0, 0.5], 1.0)
+}
+
+fn pane_fill([top, bottom]: [RGBA; 2]) -> ConcreteLayer {
+	ConcreteLayer::default().color(vertical(top, bottom))
+}
+
 /// A raised surface lit from above, for the panels that dock beside the scene.
 pub(crate) fn panel() -> [ConcreteLayer; 4] {
-	[
-		ConcreteLayer::default()
-			.color(hex(0x000000, 0.35).into())
-			.drop_shadow([0.0, 6.0], 12.0),
-		ConcreteLayer::default().color(vertical(hex(0x26272D, 1.0), hex(0x1E1F24, 1.0))),
-		top_highlight(0.06),
-		hairline(0.5),
-	]
+	let Pane { shadow, fill, highlight, edge, .. } = PANEL;
+	[soft_shadow(shadow), pane_fill(fill), top_highlight(highlight), hairline(edge)]
 }
 
 /// A [`panel`] against the window's left edge that covers another as far as `over`, from 0, level with it, to 1, above
@@ -140,19 +204,40 @@ pub(crate) fn selection_edge() -> ConcreteLayer {
 /// A pane of dark glass, for the bars that float over the scene: it blurs what's behind it, and its edge is a thin
 /// rim of light instead of a dark line, so it blends into the frame around it.
 pub(crate) fn glass() -> [ConcreteLayer; 5] {
+	let Pane { shadow, contact, fill, rim: light, .. } = GLASS;
 	[
-		ConcreteLayer::default()
-			.color(hex(0x000000, 0.22).into())
-			.drop_shadow([0.0, 6.0], 12.0),
-		// A tight shadow, which keeps the edge readable over a bright frame.
-		ConcreteLayer::default()
-			.color(hex(0x000000, 0.2).into())
-			.drop_shadow([0.0, 0.5], 1.0),
+		soft_shadow(shadow),
+		tight_shadow(contact),
 		// A layer that blurs paints no color of its own, so the glass's tint is the layer over it.
-		ConcreteLayer::default().backdrop_blur(24.0),
-		// Light enough for the scene's colors to come through, and just dense enough for light text over a bright sky.
-		ConcreteLayer::default().color(vertical(hex(0x2E3037, 0.35), hex(0x1E1F24, 0.5))),
-		rim(0.5),
+		ConcreteLayer::default().backdrop_blur(GLASS_BLUR),
+		pane_fill(fill),
+		rim(light),
+	]
+}
+
+/// A [`panel`] that turns into the drop area as `area` goes from 0 to 1: a pane of [`glass`] tinted and edged in `accent`,
+/// which says what a drop does. It's one surface all the way, so nothing shows through where the two would cross.
+pub(crate) fn drop_area(area: f32, accent: RGBA) -> [ConcreteLayer; 9] {
+	let mix = |side: fn(&Pane) -> f32| side(&PANEL) + (side(&GLASS) - side(&PANEL)) * area;
+	let fill = |end: usize| {
+		let (panel, glass) = (PANEL.fill[end], GLASS.fill[end]);
+		<RGBA as Animatable>::from_lanes(|lane| panel.lane(lane) + (glass.lane(lane) - panel.lane(lane)) * area)
+	};
+	let accent = |alpha: f32| RGBA {
+		a: alpha * area,
+		..accent
+	};
+	[
+		soft_shadow(mix(|pane| pane.shadow)),
+		tight_shadow(mix(|pane| pane.contact)),
+		// The full blur all the way: a weaker one costs more, and the fill hides it as it turns solid.
+		ConcreteLayer::default().backdrop_blur(GLASS_BLUR),
+		pane_fill([fill(0), fill(1)]),
+		solid(accent(0.08)),
+		top_highlight(mix(|pane| pane.highlight)),
+		hairline(mix(|pane| pane.edge)),
+		rim(mix(|pane| pane.rim)),
+		solid(accent(0.8)).stroke(2.0),
 	]
 }
 

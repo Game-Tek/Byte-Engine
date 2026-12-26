@@ -17,6 +17,11 @@ impl AssetHandler for EXRAssetHandler {
 		&["Image"]
 	}
 
+	fn ignored_settings(&self) -> &'static [&'static str] {
+		// Half-float images are never block-compressed.
+		&["image.compression"]
+	}
+
 	/// Decodes one EXR and stores its linear image without environment lighting maps.
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let source = context.resolve(url).await?;
@@ -156,6 +161,21 @@ mod tests {
 		assert_eq!((streams[0].offset(), streams[0].size()), (0, 16));
 		assert_eq!((streams[1].offset(), streams[1].size()), (16, 8));
 		assert_eq!(data.len(), 24);
+	}
+
+	#[r#async::test]
+	async fn an_exr_ignores_compression() {
+		let sources = TestStorageBackend::new();
+		sources.add_file("studio.exr", &hdr_fixture());
+		sources.add_file("studio.exr.bead", b"{ image: { compression: true } }");
+		let mut asset_manager = AssetManager::new(sources, MemoryStorageBackend::new());
+		asset_manager.add_asset_handler(EXRAssetHandler);
+
+		assert_eq!(asset_manager.image_settings("studio.exr").await.unwrap().ignored, ["image.compression"]);
+		asset_manager.bake("studio.exr").await.unwrap();
+		let (stored, _) = asset_manager.memory_storage().read(ResourceId::new("studio.exr")).await.unwrap();
+		let image: Image = crate::from_slice(stored.resource()).unwrap();
+		assert_eq!(image.format, Formats::RGBA16F);
 	}
 
 	#[r#async::test]

@@ -2,9 +2,10 @@
 
 use std::fmt::Display;
 
-use super::theme::{self, CONTROL_CORNER, CORNER, FIELD_HEIGHT, HEADER_HEIGHT, SQUIRCLE, TextRole, solid, vertical};
+use super::theme::{self, CONTROL_CORNER, CORNER, HEADER_HEIGHT, SECTION_GAP, SQUIRCLE, TEXT_INSET, TextRole, solid, vertical};
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::{ConcreteLayer, Container, ElementKey, Setup};
+use crate::rendering::Pointer;
+use crate::ui::{Anchor, ConcreteLayer, Container, ElementKey, Position, Setup};
 use crate::ui::{Sizing, Vector, VectorView, draw_vector, flow};
 use crate::utils::RGBA;
 
@@ -72,65 +73,161 @@ pub(crate) async fn label<C: 'static>(
 	parent.element(key).text(content, text_style(role)).await
 }
 
-/// Declares an engraved rule `width` wide under `parent`, which separates a title from what's under it.
-async fn rule<C: 'static>(parent: &mut EvaluationContext<C>, width: f32) -> EvaluationContext<C> {
+/// The thickness of the line between two sections.
+const RULE: f32 = 2.0;
+
+/// Declares an engraved line `width` wide under `parent`, which separates what's over it from what's under it.
+pub(crate) async fn rule<C: 'static>(parent: &mut EvaluationContext<C>, width: f32) {
+	rule_at(parent, width, |c| c).await;
+}
+
+async fn rule_at<C: 'static>(parent: &mut EvaluationContext<C>, width: f32, place: impl Setup<Container>) {
 	parent
 		.element("rule")
-		.container(|c| c.width(width.into()).height(2.into()).style(theme::groove()))
+		.container(move |c| place(c.width(width.into()).height(RULE.into()).style(theme::groove())))
+		.await;
+}
+
+/// Declares the line at the end of a settings panel, `width` wide, that says where changes go. Returns its text, for the
+/// caller to change.
+pub(crate) async fn footer<C: 'static>(
+	parent: &mut EvaluationContext<C>,
+	content: impl Display,
+	width: f32,
+) -> EvaluationContext<C> {
+	let mut line = parent
+		.element("line")
+		.container(|c| {
+			c.width(width.into())
+				.height(16.0.into())
+				.padding(TEXT_INSET, 0.0)
+				.flow(flow::centered_row)
+		})
+		.await;
+	label(&mut line, "text", content, TextRole::Detail).await
+}
+
+/// How wide the rows of a [`block`] `width` wide are, inset from both ends of the rule over it.
+pub(crate) const fn rows_width(width: f32) -> f32 {
+	width - TEXT_INSET * 2.0
+}
+
+/// Declares the room for a section's title, `width` wide, under `parent`, below a rule that separates it from the section before.
+/// Returns the title's row, for the title, and for a button at its end.
+///
+/// The rule goes over the title and never under it, where it would cut the title off from its own rows.
+async fn header<C: 'static>(parent: &mut EvaluationContext<C>, width: f32) -> EvaluationContext<C> {
+	let top = RULE + SECTION_GAP as f32;
+	let mut header = parent
+		.element("header")
+		.container(|c| {
+			c.width(rows_width(width).into())
+				.height((top + HEADER_HEIGHT).into())
+				// The rule reaches past the rows.
+				.clip(false)
+		})
+		.await;
+	rule_at(&mut header, width, |c| c.absolute_position(-TEXT_INSET, 0.0)).await;
+	header
+		.element("title")
+		.container(|c| {
+			c.absolute_position(0.0, top)
+				.width(rows_width(width).into())
+				.height(HEADER_HEIGHT.into())
+				.flow(flow::centered_row)
+		})
 		.await
 }
 
-/// Declares a panel's title over a rule that separates it from the content, `width` wide, under `parent`. Returns the
-/// title's row, which can hold a button at its end.
-async fn header<C: 'static>(parent: &mut EvaluationContext<C>, title: &str, width: f32) -> EvaluationContext<C> {
-	let mut header = parent
-		.element("header")
-		.container(|c| c.width(width.into()).height(HEADER_HEIGHT.into()).flow(flow::centered_row))
-		.await;
-	label(&mut header, "title", title, TextRole::Title).await;
-	rule(parent, width).await;
-	header
-}
+/// The gap between the rows of a [`block`].
+pub(crate) const BLOCK_GAP: u32 = 6;
 
-/// Declares a block under `parent`: a column `width` wide, as tall as the rows the caller adds, under a [`header`] that
-/// names it. Returns the block, for the rows, and the header's row.
+/// Declares a block under `parent`: a column `width` wide, as tall as the rows the caller adds, each at most
+/// [`rows_width`] wide, under a [`header`]. Blocks go [`SECTION_GAP`] apart. Returns the block, for the rows, and the
+/// header's row, which the caller adds the title to.
 pub(crate) async fn block<C: 'static>(
 	parent: &mut EvaluationContext<C>,
 	key: impl Into<ElementKey>,
-	title: &str,
 	width: f32,
 ) -> (EvaluationContext<C>, EvaluationContext<C>) {
 	let mut block = parent
 		.element(key)
-		.container(|c| c.width(width.into()).height(Sizing::fit()).flow(flow::column_with_gap(6)))
+		.container(|c| {
+			c.width(width.into())
+				.height(Sizing::fit())
+				.padding(TEXT_INSET, 0.0)
+				.flow(flow::column_with_gap(BLOCK_GAP))
+		})
 		.await;
-	let header = header(&mut block, title, width).await;
+	let header = header(&mut block, width).await;
 	(block, header)
 }
 
-/// Declares a line `width` wide under `parent` with `name` in its first `label_width`, and returns the line, so the
-/// caller adds the line's control after the name.
-pub(crate) async fn labelled_row<C: 'static>(
-	parent: &mut EvaluationContext<C>,
-	name: &str,
-	width: f32,
-	label_width: f32,
-) -> EvaluationContext<C> {
-	let mut line = parent
-		.element("line")
-		.container(|c| c.width(width.into()).height(FIELD_HEIGHT.into()).flow(flow::centered_row))
-		.await;
-	let mut name_box = line
-		.element("label")
-		.container(|c| {
-			c.width(label_width.into())
-				.height(FIELD_HEIGHT.into())
-				.padding(2.0, 0.0)
-				.flow(flow::centered_row)
-		})
-		.await;
-	label(&mut name_box, "text", name, TextRole::Label).await;
-	line
+/// The `Name` struct is the name of a setting that can show as a link, which a click opens the setting's docs from.
+///
+/// It takes no presses by itself: whether a click on it is one on the link depends on what's held, which its owner
+/// knows. The owner calls [`Self::set_linked`] as that changes.
+pub(crate) struct Name<C: 'static> {
+	pub(crate) element: EvaluationContext<C>,
+	text: EvaluationContext<C>,
+	underline: EvaluationContext<C>,
+	color: RGBA,
+	linked: bool,
+}
+
+impl<C: 'static> Name<C> {
+	/// Declares `text` in `role` and `color` under `parent`, as tall as its row. `setup` can change its box.
+	pub(crate) async fn declare(
+		parent: &mut EvaluationContext<C>,
+		text: &str,
+		role: TextRole,
+		color: RGBA,
+		setup: impl Setup<Container>,
+	) -> Self {
+		let mut element = parent
+			.element("name")
+			.container(|c| {
+				setup(c.width(Sizing::fit()).height(Sizing::full()).flow(flow::centered_row))
+			})
+			.await;
+		let text = element
+			.element("text")
+			.text(text, |t| text_style(role)(t).style([solid(color)]))
+			.await;
+		let (size, ..) = role.look();
+		// Just under the text, which is centered.
+		let place = Position::anchored(Anchor::Start(0.0), Anchor::Center((size * 0.65).round()));
+		let underline = element
+			.element("underline")
+			.container(|c| {
+				c.position(place)
+					.width(Sizing::full())
+					.height(1.0.into())
+					.opacity(0.0)
+					.style([solid(theme::ACCENT)])
+			})
+			.await;
+		Self {
+			element,
+			text,
+			underline,
+			color,
+			linked: false,
+		}
+	}
+
+	/// Shows the name as a link, in the accent with a line under it, while `linked`.
+	pub(crate) async fn set_linked(&mut self, linked: bool) {
+		if self.linked == linked {
+			return;
+		}
+		self.linked = linked;
+		let color = if linked { theme::ACCENT } else { self.color };
+		let pointer = if linked { Pointer::Hand } else { Pointer::Default };
+		self.text.update_text(|t| t.style([solid(color)])).await;
+		self.underline.update_container(|c| c.opacity(if linked { 1.0 } else { 0.0 })).await;
+		self.element.update_container(|c| c.pointer(pointer)).await;
+	}
 }
 
 /// Declares a badge `size` wide under `parent` that says what something is at a glance: `icon`, whose layers without a

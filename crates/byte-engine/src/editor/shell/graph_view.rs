@@ -576,7 +576,7 @@ async fn value_field(ctx: &mut EvaluationContext<Shell>, node: usize, row: usize
 					}
 				}
 			}
-			None => {}
+			Some(kit::Scrub::Linked) | None => {}
 		}
 		// The value is shown again only when the graph's values changed.
 		let revision = revision.latest().copied().flatten();

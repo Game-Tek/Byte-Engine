@@ -94,7 +94,7 @@ impl<C: 'static> Button<C> {
 			Face::Label(label) => Shown::Label(
 				element
 					.element("label")
-					.text(label, |t| text_style(TextRole::Title)(t).style([solid(color)]))
+					.text(label, |t| text_style(TextRole::Action)(t).style([solid(color)]))
 					.await,
 			),
 			Face::Icon(vector, size) => Shown::Icon(icon(&mut element, vector, size, color).await),

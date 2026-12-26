@@ -778,6 +778,7 @@ Only these handlers read sidecars:
 | glTF, GLB, FBX | `default_resource` | `mesh` or `animation`, which the bare ID bakes as. Skeletons always need the `#skeleton` fragment. |
 | glTF, GLB, FBX | `lods` | The detail level settings listed under [Detail levels](#detail-levels). Unknown keys fail the bake. |
 | glTF, GLB, FBX, `.level`, `.usd`, `.usda`, `.usdc` | `precision` | The rounding settings listed under [Precision](#precision). Unknown keys fail the bake. |
+| glTF, GLB, FBX | `lightmap_uvs` | The lightmap UV settings listed under [Lightmap UVs](#lightmap-uvs). They have no effect without `render.baked-gi.enabled = true`. Unknown keys fail the bake. |
 | glTF, GLB, FBX | `impostor` | The mesh's [impostor](/docs/reference/rendering/impostors#asset-description) settings. Unknown keys fail the bake. |
 | glTF, GLB, FBX | `hulls` | The hull sets to generate from the mesh, as listed under [Generated sets](/docs/reference/assets/hulls#generated-sets). Unknown values fail the bake. |
 | glTF, GLB, FBX | `images` | The [image settings](#image-settings) for every image the model contains. Unknown keys fail the bake. |

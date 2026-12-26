@@ -272,6 +272,10 @@ impl AssetHandler for GLTFAssetHandler {
 		u64::from(self.lightmap_uvs)
 	}
 
+	fn ignored_settings(&self) -> &'static [&'static str] {
+		ignored_mesh_settings(self.lightmap_uvs)
+	}
+
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		// Resolve the container base so generated skeleton and animation fragments never become part of the source filename.
 		let base = url.get_base();

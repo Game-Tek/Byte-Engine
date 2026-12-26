@@ -4,7 +4,7 @@
 //! the editor, not a picture: [`DELETE_ENTITY`] is the button that deletes the selected entity, whatever it shows. Two
 //! places that share a picture today still take one icon each, so a game can tell them apart later.
 
-use crate::editor::kit::theme::{ERROR, INFO, WARNING, hex, vertical};
+use crate::editor::kit::theme::{ACCENT, ERROR, INFO, WARNING, hex, vertical};
 use crate::ui::{CurvePoint, CurveSegment, FillRule, LinearGradient, Vector, VectorLayer};
 use crate::utils::RGBA;
 
@@ -19,6 +19,8 @@ pub const DELETE_ENTITY: &str = "delete-entity";
 pub const CLOSE_TOAST: &str = "close-toast";
 /// The button on a graph node that removes the node.
 pub const REMOVE_NODE: &str = "remove-node";
+/// The badge of a toast that says that what the user asked for is done.
+pub const TOAST_DONE: &str = "toast-done";
 /// The badge of a toast that reports a note.
 pub const TOAST_NOTE: &str = "toast-note";
 /// The badge of a toast that reports a warning.
@@ -83,10 +85,11 @@ pub const SAVE_WAYPOINT: &str = "save-waypoint";
 pub const FIND_ENTITY: &str = "find-entity";
 
 /// Every purpose the editor draws an icon for.
-pub const PURPOSES: [&str; 34] = [
+pub const PURPOSES: [&str; 35] = [
 	DELETE_ENTITY,
 	CLOSE_TOAST,
 	REMOVE_NODE,
+	TOAST_DONE,
 	TOAST_NOTE,
 	TOAST_WARNING,
 	TOAST_ERROR,
@@ -150,18 +153,31 @@ pub(crate) fn find<'a>(icons: &'a [(&'static str, Vector)], purpose: &str) -> &'
 /// The icons are drawn in a 24 by 24 box in a frosted glass style: a solid shape at the back, and a translucent one
 /// with a lit rim in front, which blurs the part of the back shape it covers. A back shape without a paint takes the
 /// place's color, such as red for a delete button under the pointer, and the glass picks that color up.
-fn own(purpose: &str) -> Vector {
+pub(crate) fn own(purpose: &str) -> Vector {
 	match purpose {
 		DELETE_ENTITY => trash_can(),
 		CLOSE_TOAST | REMOVE_NODE => cross(),
+		TOAST_DONE => badge(
+			&rectangle([1.0, 1.0, 23.0, 23.0], 11.0),
+			// A check mark. The radius of its inner corner cancels the copy's growth there, which keeps it sharp.
+			&[&[
+				Corner(6.82, 10.38, 1.3),
+				Corner(10.4, 13.96, -0.75),
+				Corner(17.38, 6.98, 1.3),
+				Corner(19.22, 8.82, 1.3),
+				Corner(10.4, 17.64, 1.3),
+				Corner(4.98, 12.22, 1.3),
+			]],
+			ACCENT,
+		),
 		TOAST_NOTE => badge(
 			&rectangle([1.0, 1.0, 23.0, 23.0], 11.0),
-			&[pill([10.5, 5.2, 13.5, 8.2]), pill([10.7, 10.2, 13.3, 18.6])],
+			&[&pill([10.5, 5.2, 13.5, 8.2]), &pill([10.7, 10.2, 13.3, 18.6])],
 			INFO,
 		),
 		TOAST_WARNING => badge(
 			&[Corner(12.0, -1.6, 3.2), Corner(25.2, 21.5, 3.2), Corner(-1.2, 21.5, 3.2)],
-			&[pill([10.7, 6.8, 13.3, 14.2]), pill([10.5, 15.8, 13.5, 18.8])],
+			&[&pill([10.7, 6.8, 13.3, 14.2]), &pill([10.5, 15.8, 13.5, 18.8])],
 			WARNING,
 		),
 		TOAST_ERROR => badge(
@@ -175,7 +191,7 @@ fn own(purpose: &str) -> Vector {
 				Corner(1.0, 16.56, 7.0),
 				Corner(1.0, 7.44, 7.0),
 			],
-			&[pill([10.7, 5.4, 13.3, 13.6]), pill([10.5, 15.6, 13.5, 18.6])],
+			&[&pill([10.7, 5.4, 13.3, 13.6]), &pill([10.5, 15.6, 13.5, 18.6])],
 			ERROR,
 		),
 		CAMERA_ENTITY => camera(),
@@ -197,7 +213,7 @@ fn trash_can() -> Vector {
 		Corner(18.4, 23.0, 3.5),
 		Corner(5.6, 23.0, 3.5),
 	];
-	let slats = [pill([8.7, 11.0, 10.5, 18.5]), pill([13.5, 11.0, 15.3, 18.5])];
+	let slats: [&[Corner]; 2] = [&pill([8.7, 11.0, 10.5, 18.5]), &pill([13.5, 11.0, 15.3, 18.5])];
 	picture(VectorLayer::plain(lid, FillRule::NonZero), glass(&can, &slats, CLEAR))
 }
 
@@ -228,7 +244,7 @@ fn cross() -> Vector {
 }
 
 /// A toast's badge: `shape` in glass of a `color`, with `marks` cut out of it that show a white copy of them behind.
-fn badge(shape: &[Corner], marks: &[[Corner; 4]], color: RGBA) -> Vector {
+fn badge(shape: &[Corner], marks: &[&[Corner]], color: RGBA) -> Vector {
 	let mut copy = Vec::new();
 	for mark in marks {
 		// The copy reaches past the cuts, so the glass blurs its edge into a glow around them.
@@ -323,7 +339,7 @@ fn picture(back: VectorLayer, glass: [VectorLayer; 2]) -> Vector {
 
 /// A pane of glass in `shape` with `cuts` through it, shaded from the first `tint` at its top to the second at its
 /// bottom, which blurs what's behind it, and the rim of light around its edge, which fades out below its middle.
-fn glass(shape: &[Corner], cuts: &[[Corner; 4]], tint: [RGBA; 2]) -> [VectorLayer; 2] {
+fn glass(shape: &[Corner], cuts: &[&[Corner]], tint: [RGBA; 2]) -> [VectorLayer; 2] {
 	const RIM: f32 = 0.75;
 	let mut pane = Vec::new();
 	outline(&mut pane, shape, 0.0);

@@ -567,6 +567,7 @@ fn image_settings_response(inspector: &DefaultInspector, query: Option<&str>) ->
 			"compression": resolved.settings.compression,
 			"coverage": resolved.settings.coverage,
 			"cpu_readable": resolved.settings.cpu_readable,
+			"ignored": resolved.ignored,
 		})),
 		Err(error) => response(StatusCode::NOT_FOUND, error),
 	}

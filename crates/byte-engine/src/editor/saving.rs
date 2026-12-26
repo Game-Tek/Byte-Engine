@@ -769,7 +769,7 @@ impl EditorRuntime {
 		}
 		if !saved.is_empty() {
 			let saved = format!("Saved {}.", saved.join(", "));
-			self.ui.engine.ctx_mut().toasts.post(log::Level::Info, &saved);
+			self.ui.engine.ctx_mut().toasts.post(views::toasts::Tone::Done, &saved);
 		} else if failed.is_empty() && unsavable.is_empty() {
 			self.ui.engine.ctx_mut().toasts.post(log::Level::Info, "Nothing to save.");
 		}

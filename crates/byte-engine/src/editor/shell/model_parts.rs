@@ -181,7 +181,7 @@ pub(super) async fn create_button(ctx: &mut EvaluationContext<Shell>, width: f32
 		let (picked, creating) = state.latest().copied().unwrap_or_default();
 		let label = match (creating, picked) {
 			(true, _) => "Creating…".to_owned(),
-			(false, 0) => "Tick nodes to make assets of".to_owned(),
+			(false, 0) => "Select parts to create assets".to_owned(),
 			(false, 1) => "Create 1 asset".to_owned(),
 			(false, picked) => format!("Create {picked} assets"),
 		};

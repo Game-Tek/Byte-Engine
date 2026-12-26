@@ -27,7 +27,7 @@ use crate::core::messaging::channel::{Channel as _, DefaultChannel};
 use crate::core::messaging::listener::{DefaultListener, Listener as _};
 use crate::editor::ascii;
 use crate::editor::interaction::{gizmo, input};
-use crate::editor::kit::theme::VALUE_FONT;
+use crate::editor::kit::theme::{TITLE_FONT, VALUE_FONT};
 use crate::editor::shell;
 use crate::editor::views::icons::{self, Icons};
 use crate::editor::views::preview::{Framing, Stage, Subject};
@@ -117,6 +117,8 @@ pub(crate) enum OverlayCommand {
 	},
 	/// Copies `text` to the system clipboard.
 	SetClipboard(String),
+	/// Opens a web page in the user's browser.
+	OpenUrl(String),
 	/// Opens a dedicated resource window with pre-allocated handle `window`.
 	OpenWindow {
 		window: Handle,
@@ -587,6 +589,11 @@ impl OverlayHost {
 					self.window_accessibility
 						.send(SetWindowAccessibility::new(window, update));
 				}
+				OverlayCommand::OpenUrl(url) => {
+					if let Err(error) = crate::ghi::platform::open_url(&url) {
+						log::warn!("{error}");
+					}
+				}
 				OverlayCommand::SetClipboard(text) => {
 					if let Err(error) = app.renderer_mut().set_clipboard_text(&text) {
 						log::warn!("{error}");
@@ -712,7 +719,8 @@ impl OverlayHost {
 	}
 }
 
-/// Assembles loaded font bytes in `slots` order and appends the [`VALUE_FONT`] alias (slot 1 or slot 0).
+/// Assembles loaded font bytes in `slots` order, followed by the names the editor asks for them by: [`VALUE_FONT`] for
+/// the second and [`TITLE_FONT`] for the third, or for the first where the game gives no such font.
 fn assemble_fonts(slots: &[&'static str], loaded: &[(&'static str, Arc<[u8]>)]) -> Vec<(&'static str, Arc<[u8]>)> {
 	let mut typefaces: Vec<(&'static str, Arc<[u8]>)> = slots
 		.iter()
@@ -723,11 +731,13 @@ fn assemble_fonts(slots: &[&'static str], loaded: &[(&'static str, Arc<[u8]>)]) 
 				.map(|(_, data)| (*slot, data.clone()))
 		})
 		.collect();
-	let value_slot = slots.get(1).or(slots.first());
-	if let Some(value_slot) = value_slot
-		&& let Some((_, values)) = loaded.iter().find(|(id, _)| id == value_slot)
-	{
-		typefaces.push((VALUE_FONT, values.clone()));
+	for (index, name) in [(1, VALUE_FONT), (2, TITLE_FONT)] {
+		let slot = slots.get(index).or(slots.first());
+		if let Some(slot) = slot
+			&& let Some((_, data)) = loaded.iter().find(|(id, _)| id == slot)
+		{
+			typefaces.push((name, data.clone()));
+		}
 	}
 	typefaces
 }

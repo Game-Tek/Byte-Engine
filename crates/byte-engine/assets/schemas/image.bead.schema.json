@@ -2,22 +2,23 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://byte-engine.dev/schemas/image.bead.schema.json",
   "title": "Byte Engine image import settings",
-  "description": "Optional source-image settings for .png and .exr assets.",
+  "description": "Optional source-image settings for .png, .jpg, .jpeg, and .exr assets.",
   "type": "object",
   "properties": {
     "$schema": { "type": "string", "description": "The local JSON Schema reference for this asset." },
     "image": {
+      "$ref": "model.bead.schema.json#/properties/images",
+      "description": "The processing the image gets. A key left out or null keeps the default for its semantic."
+    },
+    "spritesheet": {
       "type": "object",
-      "description": "Which optional processing steps the image gets. A key left out keeps the default for the image's semantic.",
+      "description": "PNG and JPEG only. The grid that makes the image a flipbook. The image key has no effect with it.",
+      "required": ["columns", "rows", "frames_per_second"],
       "properties": {
-        "mips": {
-          "type": "boolean",
-          "description": "Whether the image stores a full mip chain. Defaults to true. Set false for images drawn at their authored size, such as UI art."
-        },
-        "compression": {
-          "type": "boolean",
-          "description": "Whether the image is block-compressed: BC5 for normal maps, BC7 otherwise. Defaults to true for albedo and normal maps and false for every other semantic. Packed metallic-roughness maps and half-float images are never compressed."
-        }
+        "columns": { "type": "integer", "minimum": 1, "description": "The number of cells across the image." },
+        "rows": { "type": "integer", "minimum": 1, "description": "The number of cells down the image." },
+        "frames_per_second": { "type": "integer", "minimum": 1, "description": "The playback rate." },
+        "count": { "type": "integer", "minimum": 1, "description": "The number of frames to keep, when the last row isn't full. Defaults to every cell." }
       },
       "additionalProperties": false
     }

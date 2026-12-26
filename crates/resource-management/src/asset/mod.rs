@@ -151,6 +151,11 @@ pub(crate) fn mesh_settings(spec: Option<&BEADType>, lightmap_uvs: bool) -> Resu
 	})
 }
 
+/// Names the settings [`mesh_settings`] reads without using them, given the same `lightmap_uvs`.
+pub(crate) fn ignored_mesh_settings(lightmap_uvs: bool) -> &'static [&'static str] {
+	if lightmap_uvs { &[] } else { &["lightmap_uvs"] }
+}
+
 /// Returns the mesh settings a model has when no BEAD file sets any, as a BEAD file would hold them.
 pub(crate) fn default_mesh_settings() -> BEADType {
 	#[derive(Default, serde::Serialize)]
@@ -267,6 +272,8 @@ pub struct ResolvedImageSettings {
 	pub settings: ImageProcessorSettings,
 	/// Whether the image has a sidecar of its own, which a change goes to.
 	pub sidecar: bool,
+	/// The settings its bake [ignores](handler::AssetHandler::ignored_settings), which a tool leaves out.
+	pub ignored: &'static [&'static str],
 }
 
 /// The BEAD key that holds the settings of every image a model contains.

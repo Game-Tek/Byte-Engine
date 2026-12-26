@@ -970,7 +970,7 @@ use super::super::{
 	ANIMATION_FRAGMENT_PREFIX, ContainerRequest, DEFAULT_ANIMATION_FRAGMENT, MATERIAL_FRAGMENT_PREFIX, ResourceId,
 	SKELETON_FRAGMENT, commit_mesh, declare_clip_events, declare_root_bone, generated_skeleton_id,
 	handler::{AssetHandler, BakeContext, LoadErrors},
-	mesh_settings, missing_generated_material, names_generated_material, sanitize_material_name, store_imported_image,
+	ignored_mesh_settings, mesh_settings, missing_generated_material, names_generated_material, sanitize_material_name, store_imported_image,
 	store_model,
 };
 use super::super::{commit_model_mesh, impostor_settings};

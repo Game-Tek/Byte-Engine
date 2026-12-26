@@ -22,6 +22,16 @@ pub trait AssetHandler {
 		0
 	}
 
+	/// Names the settings this handler's bakes ignore, such as for the options it was built with, as paths such as `lightmap_uvs` or `image.compression`.
+	///
+	/// A tool leaves them out, so declare a setting here wherever the bake skips it. The asset manager hands them on in
+	/// [`ModelSource::ignored`](crate::asset::ModelSource::ignored) and
+	/// [`ResolvedImageSettings::ignored`](crate::asset::ResolvedImageSettings::ignored), and
+	/// [`is_ignored`](crate::asset::settings::is_ignored) checks a setting against them. The default ignores none.
+	fn ignored_settings(&self) -> &'static [&'static str] {
+		&[]
+	}
+
 	/// Names the ID whose bake stores `id`, for a resource that is cheaper to store along with others than to bake
 	/// alone, such as one of the many meshes of a USD layer.
 	///
@@ -44,6 +54,8 @@ pub trait DynAssetHandler: Send + Sync {
 	fn should_discover(&self, id: ResourceId<'_>, has_sidecar: bool) -> bool;
 
 	fn identity(&self) -> u64;
+
+	fn ignored_settings(&self) -> &'static [&'static str];
 
 	fn producer(&self, id: ResourceId<'_>) -> Option<String>;
 
@@ -72,6 +84,10 @@ impl<T: AssetHandler + Send + Sync + 'static> DynAssetHandler for T {
 
 	fn identity(&self) -> u64 {
 		AssetHandler::identity(self)
+	}
+
+	fn ignored_settings(&self) -> &'static [&'static str] {
+		AssetHandler::ignored_settings(self)
 	}
 
 	fn producer(&self, id: ResourceId<'_>) -> Option<String> {

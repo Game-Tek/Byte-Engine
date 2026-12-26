@@ -273,7 +273,8 @@ impl<C: 'static> EvaluationContext<C> {
 		ChangeFuture::state(self.id, known, |runtime, _| Some(runtime.focus_box()))
 	}
 
-	/// Springs this container's scroll to `offset` (clamped to its scrollable range).
+	/// Springs this container's scroll to `offset` (clamped to its scrollable range). Called before the container is first
+	/// laid out, it's where the content starts, such as a list that opens at its chosen row.
 	pub fn scroll_to(&mut self, offset: Offset) -> impl Future<Output = ()> {
 		let target = self.id;
 		direct(move |poll: &mut UiPoll<C>| poll.runtime.scroll.scroll_to(target, offset))

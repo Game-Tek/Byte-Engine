@@ -55,6 +55,17 @@ fn set(settings: &mut Value, path: &[&str], value: Option<Value>) -> Result<(), 
 	Ok(())
 }
 
+/// Returns whether `ignored`, the settings a bake [ignores](super::handler::AssetHandler::ignored_settings), holds the
+/// setting at `path`, or an object `path` leads through.
+///
+/// A tool that lists settings leaves out each one this returns `true` for. The files that set them keep them.
+pub fn is_ignored(ignored: &[&str], path: &[String]) -> bool {
+	ignored.iter().any(|setting| {
+		let mut path = path.iter();
+		setting.split('.').all(|key| path.next().is_some_and(|of| of == key))
+	})
+}
+
 /// Checks the settings an image bakes with the way its bake does. The error is the problem.
 pub(super) fn check_image_settings(settings: &BEADType) -> Result<(), String> {
 	parse_image_settings(Some(settings), IMAGE_SETTINGS_KEY, Semantic::Other).map(drop)
@@ -86,7 +97,7 @@ pub(super) fn check_model_settings(id: ResourceId<'_>, settings: &BEADType) -> R
 mod tests {
 	use serde_json::json;
 
-	use super::with_setting;
+	use super::{is_ignored, with_setting};
 
 	#[test]
 	fn a_setting_keeps_every_other_key() {
@@ -98,6 +109,19 @@ mod tests {
 		// Names hold dots, so a path is a list.
 		let settings = with_setting(Some(settings), &["asset", "Wood.001", "asset"], Some(json!("a.bema"))).unwrap();
 		assert_eq!(settings["asset"]["Wood.001"]["asset"], "a.bema");
+	}
+
+	#[test]
+	fn an_ignored_setting_takes_everything_under_it_along() {
+		let path = |path: &[&str]| path.iter().map(|key| (*key).to_string()).collect::<Vec<_>>();
+		let ignored = ["lightmap_uvs", "image.compression"];
+		assert!(is_ignored(&ignored, &path(&["lightmap_uvs"])));
+		assert!(is_ignored(&ignored, &path(&["lightmap_uvs", "resolution"])));
+		assert!(is_ignored(&ignored, &path(&["image", "compression"])));
+		// An object that holds more than what's ignored stays.
+		assert!(!is_ignored(&ignored, &path(&["image"])));
+		assert!(!is_ignored(&ignored, &path(&["image", "mips"])));
+		assert!(!is_ignored(&[], &path(&["lods"])));
 	}
 
 	#[test]

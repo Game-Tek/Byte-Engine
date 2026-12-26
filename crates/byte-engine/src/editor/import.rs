@@ -1,4 +1,4 @@
-//! Adding models dropped on the main window: what the drop zone says, the steps the palette slides through, and what
+//! Adding models dropped on the main window: what the palette says over dragged files, the steps the palette slides through, and what
 //! opens once the files are in the project.
 //!
 //! The palette goes from [`Step`] to [`Step`]: it reads the files, asks for a folder, copies them, and grows to the size
@@ -15,16 +15,18 @@ use super::views::palette::{Entry, GROW, Import, Kind, Scope, Step};
 use super::*;
 use crate::ghi::platform::window::FileEvents;
 
-/// How long the palette says that it reads the files, at least.
-pub(super) const READING_SHOWS: Duration = Duration::from_millis(600);
-
 impl EditorState {
-	/// Follows files dragged over the main window: the zone shows until they leave or are dropped, and a drop starts
-	/// adding the models among them.
+	/// Follows files dragged over the main window: the palette opens over all of it until they leave or are dropped, and
+	/// a drop starts adding the models among them.
+	///
+	/// What a step needs is asked for as the palette starts to slide or resize to it, so the motion covers the wait.
 	pub(super) fn follow_files(&mut self, engine: &mut Engine<Shell>, event: FileEvents) {
 		let open = engine.ctx().layers.open();
 		engine.ctx_mut().dropping = match &event {
-			FileEvents::Entered(files) if open => Some(dropping(&models(files))),
+			FileEvents::Entered(files) if open => {
+				self.preparing.list_folders(&self.inspector);
+				Some(dropping(&models(files)))
+			}
 			_ => None,
 		};
 		let FileEvents::Dropped(files) = event else {
@@ -42,13 +44,26 @@ impl EditorState {
 			);
 		} else {
 			self.preparing.check(&self.inspector, &models);
-			self.ask(engine, models, String::new(), Step::Reading);
+			self.ask(
+				engine,
+				Import {
+					files: models,
+					holds: String::new(),
+					folders: Vec::new(),
+					step: Step::Reading,
+				},
+			);
 		}
 	}
 
 	/// Asks for a folder for the models that can be added, and says why the others can't. Does nothing once the user left
 	/// the palette that waited for them.
-	pub(super) fn finish_check(&mut self, engine: &mut Engine<Shell>, results: Vec<(PathBuf, Result<ModelSummary, String>)>) {
+	pub(super) fn finish_check(
+		&mut self,
+		engine: &mut Engine<Shell>,
+		results: Vec<(PathBuf, Result<ModelSummary, String>)>,
+		folders: Vec<String>,
+	) {
 		let waits = engine.ctx().layers.import().is_some_and(|import| {
 			import.step == Step::Reading && import.files.iter().eq(results.iter().map(|(file, _)| file))
 		});
@@ -71,36 +86,57 @@ impl EditorState {
 		if files.is_empty() {
 			self.pop(engine);
 		} else {
-			self.ask(engine, files, holds(&whole), Step::Folder);
+			self.ask(
+				engine,
+				Import {
+					files,
+					holds: holds(&whole),
+					folders,
+					step: Step::Folder,
+				},
+			);
 		}
 	}
 
 	/// Goes on with `import` as the user's answer, the palette's `entry`, says.
 	pub(super) fn answer_import(&mut self, engine: &mut Engine<Shell>, import: Import, entry: &Entry) {
-		let Import { files, holds, step } = import;
-		let (folder, replace) = match step {
+		let (folder, replace) = match &import.step {
 			Step::Folder => (entry.label.clone(), false),
-			Step::Taken { folder, .. } if entry.kind == Kind::Replace => (folder, true),
-			_ => return self.ask(engine, files, holds, Step::Folder),
+			Step::Taken { folder, .. } if entry.kind == Kind::Replace => (folder.clone(), true),
+			_ => {
+				return self.ask(
+					engine,
+					Import {
+						step: Step::Folder,
+						..import
+					},
+				);
+			}
+		};
+		let import = Import {
+			step: Step::Adding(folder.clone()),
+			..import
 		};
 		// `finish_import` ends the copying.
-		self.preparing.import(&self.inspector, &files, &folder, replace);
-		self.ask(engine, files, holds, Step::Adding(folder));
+		self.preparing.import(&self.inspector, &import, &folder, replace);
+		self.ask(engine, import);
 	}
 
 	/// Opens the one model that was added, or bakes several. Asks about those whose files are taken, and reports the rest.
 	pub(super) fn finish_import(
 		&mut self,
 		engine: &mut Engine<Shell>,
-		folder: &str,
+		import: Import,
 		replaced: bool,
 		results: Vec<(PathBuf, Result<ModelImport, String>)>,
 	) {
+		let Step::Adding(folder) = import.step.clone() else {
+			return;
+		};
 		// The palette waited for this, unless the user left it.
 		let waited = (engine.ctx().layers.import())
-			.filter(|import| matches!(import.step, Step::Adding(_)))
-			.map(|import| import.holds.clone());
-		if waited.is_some() {
+			.is_some_and(|import| matches!(import.step, Step::Adding(_)));
+		if waited {
 			self.pop(engine);
 		}
 		let alone = results.len() == 1;
@@ -119,21 +155,36 @@ impl EditorState {
 		}
 		if alone && let Some((id, created)) = added.pop() {
 			self.preparing.open_imported(&self.inspector, &id, created);
-			if waited.is_some() {
+			if waited {
 				// The palette grows, and `open_grown` opens the window in its place.
 				let since = Instant::now();
-				self.ask(engine, Vec::new(), String::new(), Step::Opening { id, since });
+				self.ask(
+					engine,
+					Import {
+						files: Vec::new(),
+						step: Step::Opening { id, since },
+						..import
+					},
+				);
 			} else {
 				self.queue_loading(&id, false);
 			}
-		} else if !added.is_empty() {
+			return;
+		}
+		if !added.is_empty() {
 			let ids = added.into_iter().map(|(id, _)| id);
-			self.preparing.bake_imported(&self.inspector, ids, folder);
+			self.preparing.bake_imported(&self.inspector, ids, &folder);
 		}
 		// The editor may have closed while the files were read, and asking would open it again.
 		if !waiting.is_empty() && engine.ctx().layers.open() {
-			let folder = folder.to_owned();
-			self.ask(engine, waiting, waited.unwrap_or_default(), Step::Taken { folder, taken });
+			self.ask(
+				engine,
+				Import {
+					files: waiting,
+					step: Step::Taken { folder, taken },
+					..import
+				},
+			);
 		}
 	}
 
@@ -147,7 +198,7 @@ impl EditorState {
 		let names: Vec<_> = results.iter().map(|(id, _)| file_name(Path::new(id))).collect();
 		let count = names.len();
 		engine.ctx_mut().toasts.post(
-			log::Level::Info,
+			views::toasts::Tone::Done,
 			&format!(
 				"Added {count} {} to {}: {}.",
 				if count == 1 { "model" } else { "models" },
@@ -162,15 +213,15 @@ impl EditorState {
 		}
 	}
 
-	/// Opens the palette on an import's `step` in the main window, in place of whatever took its input.
-	fn ask(&mut self, engine: &mut Engine<Shell>, files: Vec<PathBuf>, holds: String, step: Step) {
+	/// Opens the palette on the step `import` is at in the main window, in place of whatever took its input.
+	fn ask(&mut self, engine: &mut Engine<Shell>, import: Import) {
 		while matches!(
 			engine.ctx().layers.top(),
 			Some(Layer::Palette(_) | Layer::Setting(_) | Layer::Typing | Layer::Carry(_))
 		) {
 			self.pop(engine);
 		}
-		self.open_palette(engine, None, Scope::Import(Import { files, holds, step }));
+		self.open_palette(engine, None, Scope::Import(import));
 	}
 }
 
@@ -211,9 +262,12 @@ pub(super) fn take_over(engine: &mut Engine<Shell>, asset: &str) {
 	}
 }
 
-/// What the user can answer at `step`; the folders are listed as they're found.
-pub(super) fn choices(step: &Step) -> Vec<Entry> {
-	match step {
+/// What the user can answer at the step `import` is at.
+pub(super) fn choices(import: &Import) -> Vec<Entry> {
+	match &import.step {
+		Step::Folder => (import.folders.iter())
+			.map(|folder| Entry::new(folder.clone(), Kind::Folder))
+			.collect(),
 		// The answer that loses nothing comes first, so Enter alone replaces no file.
 		Step::Taken { .. } => vec![
 			Entry::new("Pick another folder", Kind::OtherFolder),
@@ -286,8 +340,8 @@ fn models(files: &[PathBuf]) -> Vec<PathBuf> {
 	files.iter().filter(takes).cloned().collect()
 }
 
-/// What the drop zone says over `models`, those among the dragged files.
-fn dropping(models: &[PathBuf]) -> Dropping {
+/// What the palette says over `models`, those among the dragged files.
+pub(super) fn dropping(models: &[PathBuf]) -> Dropping {
 	if models.is_empty() {
 		return Dropping {
 			title: "Can't add this file type".to_owned(),
@@ -326,6 +380,7 @@ pub(super) mod tests {
 
 	use besl::parser::Node;
 	use resource_management::ResourceManager;
+	use crate::ghi::platform::window::input::SHORTCUT_NAME;
 	use resource_management::asset::FileStorageBackend;
 	use resource_management::asset::handler::implementations::models::gltf::GLTFAssetHandler;
 	use resource_management::formats::bemx;
@@ -583,7 +638,8 @@ pub(super) mod tests {
 		let mut project = Project::new("left");
 		let file = project.export("kit.gltf", &model(&["Chair"]));
 		project.events.send(HostEvent::Files(FileEvents::Dropped(vec![file]))).unwrap();
-		project.runtime.step();
+		// A whole step may already find the file read.
+		project.runtime.drain_host_events();
 		let loading = project.runtime.ui.engine.ctx().layers.loading().expect("the palette says it reads the file");
 		assert!(loading.busy && loading.title.contains("kit.gltf"), "{loading:?}");
 		project.runtime.state.pop(&mut project.runtime.ui.engine);
@@ -667,6 +723,13 @@ pub(super) mod tests {
 		assert_eq!(chair, serde_json::json!({ "source": "kit.gltf", "node": "Chair" }));
 		assert!(project.asset("props/Table.mesh.bead").is_some());
 		assert_eq!(project.asset("props/Lamp.mesh.bead"), None, "ticking twice clears the tick");
+		assert_eq!(
+			toasts(project.window()),
+			[format!(
+				"Created Chair, Table. Press {SHORTCUT_NAME}+A in the game's window to place them."
+			)],
+			"the window they were made in says so"
+		);
 		let model = project.model();
 		assert!(model.picked.is_empty() && model.part("Chair").is_some());
 		let nodes = model.source.nodes.clone();

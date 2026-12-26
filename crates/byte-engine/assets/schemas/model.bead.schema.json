@@ -61,6 +61,10 @@
           "default": false,
           "description": "Whether open borders keep their vertices. Set it when primitives that meet along a border show gaps at a distance."
         },
+        "preserve_area": {
+          "type": ["boolean", "null"],
+          "description": "Whether coarser levels scale their pieces back to their full-detail area. Left out or null, only primitives with a Mask material do."
+        },
         "authored": {
           "type": "string",
           "pattern": "\\{level\\}",
@@ -88,25 +92,104 @@
       },
       "additionalProperties": false
     },
+    "lightmap_uvs": {
+      "type": "object",
+      "description": "The lightmap UVs of the model's meshes. Has no effect in a project without render.baked-gi.enabled = true. Skinned primitives never have any.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether meshes get lightmap UVs. When false, lightmaps skip the model."
+        },
+        "source": {
+          "enum": ["generated", "texture"],
+          "default": "generated",
+          "description": "generated lays the UVs out anew. texture copies the texture UVs, which must map every surface once, without overlaps."
+        },
+        "resolution": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 4096,
+          "default": 64,
+          "description": "The texels per side of the square generated UVs pack into. Set it near the texels a lightmap gives the primitive."
+        }
+      },
+      "additionalProperties": false
+    },
+    "impostor": {
+      "type": ["object", "null"],
+      "description": "The impostor that replaces the mesh once it's small on screen. Left out or null, the mesh has none; null drops an inherited one.",
+      "properties": {
+        "projection": {
+          "enum": ["hemi_octahedral", "octahedral"],
+          "default": "hemi_octahedral",
+          "description": "hemi_octahedral covers views from above, for objects that stand on the ground. octahedral covers every side."
+        },
+        "frames": {
+          "enum": [2, 4, 8, 16, 32, 64],
+          "default": 16,
+          "description": "Views per side of the atlas."
+        },
+        "resolution": {
+          "enum": [32, 64, 128, 256, 512, 1024, 2048, 4096, 8192],
+          "default": 2048,
+          "description": "Texels per side of the atlas. Each view needs at least 16 per side."
+        },
+        "alpha_cutoff": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.5,
+          "description": "Coverage below this is left out."
+        },
+        "switch_size": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "default": 0.1,
+          "description": "The mesh's size on screen, as a fraction of the view's shorter side, below which the impostor replaces it."
+        },
+        "material": {
+          "type": "string",
+          "default": "byte_engine/rendering/impostor.bema",
+          "description": "The ID of the Impostor domain material that draws it."
+        }
+      },
+      "additionalProperties": false
+    },
+    "hulls": {
+      "type": "object",
+      "description": "Hull sets to generate from the model's mesh, by name. null drops an inherited one.",
+      "propertyNames": { "pattern": "^[\\p{L}\\p{N}_-]+$" },
+      "additionalProperties": { "enum": ["convex", null] }
+    },
     "images": {
       "type": "object",
-      "description": "Which optional processing steps every image the model contains gets. A key left out keeps the default for each image's semantic.",
+      "description": "The processing every image the model contains gets. A key left out or null keeps the default for each image's semantic.",
       "properties": {
         "mips": {
-          "type": "boolean",
+          "type": ["boolean", "null"],
           "description": "Whether the image stores a full mip chain. Defaults to true. Set false for images drawn at their authored size, such as UI art."
         },
         "compression": {
-          "type": "boolean",
-          "description": "Whether the image is block-compressed: BC5 for normal maps, BC7 otherwise. Defaults to true for albedo and normal maps and false for every other semantic. Packed metallic-roughness maps and half-float images are never compressed."
+          "type": ["boolean", "null"],
+          "description": "Whether the image is block-compressed: BC5 for normal maps, BC7 otherwise. Defaults to false for height maps, displacement maps, and images without a semantic, and true for the others. Has no effect on packed metallic-roughness maps and half-float images, such as EXR, which are never compressed."
+        },
+        "coverage": {
+          "oneOf": [{ "type": "number", "minimum": 0, "maximum": 1 }, { "enum": [false, null] }],
+          "description": "The alpha cutoff whose coverage every smaller level keeps, or false to average the levels without scaling them. Defaults to 0.5 for opacity maps and false for the others."
+        },
+        "cpu_readable": {
+          "type": ["boolean", "null"],
+          "description": "Whether the application can read the stored texels. Defaults to false."
         }
       },
       "additionalProperties": false
     },
     "asset": {
       "type": "object",
-      "description": "Material bindings, keyed by the model's material name. Unnamed FBX materials use the key default; \"*\" binds every material without a key of its own.",
-      "additionalProperties": { "$ref": "#/$defs/materialBinding" }
+      "description": "Material bindings, keyed by the model's material name. Unnamed FBX materials use the key default; \"*\" binds every material without a key of its own. null drops an inherited binding.",
+      "additionalProperties": { "oneOf": [{ "$ref": "#/$defs/materialBinding" }, { "type": "null" }] }
     }
   },
   "additionalProperties": false,

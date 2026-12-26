@@ -92,6 +92,8 @@ pub(crate) struct Import {
 	pub(crate) files: Vec<PathBuf>,
 	/// What the models hold, once they're read.
 	pub(crate) holds: String,
+	/// The folders they can go in, which are listed while the models are read, so the step that asks waits for nothing.
+	pub(crate) folders: Vec<String>,
 	pub(crate) step: Step,
 }
 
@@ -122,9 +124,12 @@ impl Import {
 	}
 }
 
+/// The [pages](Scope::page) that only say what's going on. The first also says what a drop does, while files are dragged
+/// over the window.
+pub(crate) const LOADING_PAGES: [u8; 2] = [1, 3];
 /// How long the palette takes to slide from one step of an import to the next, in seconds.
 pub(crate) const SLIDE: f32 = 0.32;
-/// How long it takes to grow to the size of the window that takes its place.
+/// How long it takes to grow to the size of the window that takes its place, or to shrink from the drop area.
 pub(crate) const GROW: Duration = Duration::from_millis(450);
 
 impl Scope {

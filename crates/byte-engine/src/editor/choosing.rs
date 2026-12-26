@@ -76,9 +76,7 @@ impl EditorState {
 					)
 				})
 				.collect(),
-			views::palette::Scope::Import(views::palette::Import { step, .. }) if *step != views::palette::Step::Folder => {
-				import::choices(step)
-			}
+			views::palette::Scope::Import(import) => import::choices(import),
 			views::palette::Scope::Configure => self
 				.inspector
 				.configuration_parameters()
@@ -286,7 +284,7 @@ impl EditorRuntime {
 					}
 					None if added => {
 						let toasts = &mut self.ui.engine.ctx_mut().toasts;
-						toasts.post(log::Level::Info, &format!("Added '{id}'. It's ready to place."));
+						toasts.post(views::toasts::Tone::Done, &format!("Added '{id}'. It's ready to place."));
 					}
 					None => {}
 				}

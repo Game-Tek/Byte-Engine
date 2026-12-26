@@ -58,7 +58,9 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   `TextRole`. The theme is fixed at compile time.
 - **Dropdowns.** One `Select` serves every setting with a few known values. It
   opens its list, searches it, and steps through it with Alt held, while the
-  view says what there is to pick and waits for the pick.
+  view says what there is to pick and waits for the pick. The list opens with
+  the chosen value right over the field, and ends at the window's edges rather
+  than moving off the field to fit.
 - **Fields.** One `Field` serves every value the user edits in place, from an
   entity's position to an input of a graph's node, so they all look, scrub, and
   type alike. A caption stands at its left and a value at its right. Typing
@@ -166,7 +168,10 @@ holds no mesh is removed again.
 
 Files dropped on the main window arrive as `HostEvent::Files` (`editor/import.rs`). The window takes drops only while the
 editor is open, so a running game never receives one. One palette scope, `Scope::Import`, holds how far the import has
-come as a `Step`, and `shell.rs::palette_panel` slides from one step's page to the next. The last step grows the palette
+come as a `Step`, and `shell.rs::palette_panel` slides from one step's page to the next. The drop area is one of its
+pages too, so a single panel resizes all the way, from the area over the window to the size of the model's window. Each
+step's work starts with the motion to it, such as listing the folders once files are dragged over the window, and the palette skips a
+step whose work ends within `loading_view::GRACE`. The last step grows the palette
 to the size of the model's window, which `EditorRuntime::open_grown` then opens over the middle of the main one. The
 palette closes when that window's first picture is on screen, so nothing shows between the two. The copying is `AssetManager::import_model`'s, which checks every target before it
 writes and writes the model last, so a bake that starts as soon as the model appears finds the files it names.
@@ -178,7 +183,9 @@ A model's window (`shell/mesh_view.rs`, `shell/model_settings.rs`, `shell/model_
 `views/model.rs` holds: the rows, and the edit that a click or a typed value makes. A setting shows as soon as it's
 picked, while `Job::EditModel` writes it, and `Job::BakeModel` reads the mesh again once it's baked. Only the last
 change's answers are kept, so quick changes don't flicker back. A refused one puts the stored settings back and says why
-in the same window. The model lists the files that a drop and its window created, which is all that **Remove import**
+in the same window. Rows whose setting `is_ignored` finds in the model's `ignored` list are dropped, as the texture's
+window (`shell/texture_view.rs`) does with its own; see
+[Ignored settings](/docs/develop/resource-management/assets#ignored-settings). The model lists the files that a drop and its window created, which is all that **Remove import**
 deletes.
 
 A change must keep these rules:
@@ -186,7 +193,11 @@ A change must keep these rules:
 | Rule | Why |
 | --- | --- |
 | Never replace a file in the asset folder without asking. | Nothing keeps the old contents, so the user couldn't get them back. |
+| Leave out the settings the bake ignores, in every window that lists an asset's settings. | A control that changes nothing looks broken. |
 | Say on screen what every wait is for, where its result shows. | A wait that shows somewhere else is easy to miss. |
+| Put the line between two sections over the next title, never under it, and keep a title closer to its own rows than to that line. | A line under a title cuts it off from its rows, and an empty gap under it makes a collapsed section look broken. |
+| Make a row as tall as its control, and leave the space between rows to the list. | A switch is shorter than a field, so centering it in a field's height puts more space around it than around the fields. |
+| Animate from one step of a task to the next in one panel, and never a copy of it that fades into another. | Two panels have to agree on every frame, and any difference shows as a glitch. |
 | List what can be used through `assets_async`, in one call for all its classes. | Keeps palette opening instant and avoids blocking the editor or game thread. |
 | Never ask for the thumbnail of an unbaked asset. | A thumbnail bakes its source, so browsing would start bakes. |
 | Never delete a file the drop or its window didn't create. | Removing an import can't be undone, and the folder may hold the user's own files. |
@@ -204,6 +215,9 @@ only caches it. `editor/saving.rs` keeps the sum of every operation that
 [Saving](/docs/reference/editor/history-management#saving) defines what a save
 writes.
 
+- Give every setting a row lists the section of the online docs that defines it, as a path for `online_docs_url`, and
+  declare the row's name with `shell/docs.rs`, so Cmd+click opens it. A new setting without a section needs one in the
+  reference first.
 - **Finding the file.** `Spawner::spawn` publishes a `LevelOrigin` on each
   spawn's root, which `DefaultInspector` watches under the `level_origin`
   property. `Saving::sync_origins` reads `DefaultInspector::level_origins()`,

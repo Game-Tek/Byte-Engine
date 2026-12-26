@@ -8,23 +8,22 @@ use std::time::Duration;
 
 use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
 
-use super::{Shell, ShellAction, typing};
+use super::{Shell, ShellAction, docs, typing};
 use crate::editor::kit;
 use crate::editor::kit::theme::{ERROR, FIELD_HEIGHT, INSET, MUTED, ROW_HEIGHT, TEXT, TextRole};
+use crate::editor::views::drawer;
 use crate::editor::views::model::{Control, Group, Model, Row, typed};
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::{Anchor, Position, Scroll, Sizing, flow};
+use crate::ui::{Anchor, Container, Position, Scroll, Setup, Sizing, flow};
 use crate::utils::RGBA;
-use crate::utils::r#async::select;
+use crate::utils::r#async::{FutureExt as _, select};
 
 /// The width of a setting's control at the end of its row.
 const CONTROL_WIDTH: f32 = 132.0;
-/// The gap between two groups.
-const GROUP_GAP: u32 = 12;
-/// The height of the line that says where the settings are saved.
-const FOOTER_HEIGHT: f32 = 16.0;
 /// The width of the button that brings back a group's defaults.
 const RESET_WIDTH: f32 = 48.0;
+/// The gap between that button and the group's switch.
+const SWITCH_GAP: f32 = 4.0;
 /// How long the button that removes an import waits for the click that confirms it.
 const CONFIRMS_WITHIN: Duration = Duration::from_secs(4);
 
@@ -49,7 +48,7 @@ pub(super) async fn settings(parent: &mut EvaluationContext<Shell>, width: f32) 
 				.height(Sizing::fill())
 				.clip(true)
 				.scroll(Scroll::y())
-				.flow(flow::column_with_gap(GROUP_GAP))
+				.flow(flow::column_with_gap(kit::theme::SECTION_GAP))
 		})
 		.await;
 	kit::scroll_bar(&mut groups, |_, _| {}).await;
@@ -60,6 +59,7 @@ pub(super) async fn settings(parent: &mut EvaluationContext<Shell>, width: f32) 
 			async move |ctx, group| group_block(ctx, group, width).await,
 		)
 		.await;
+	kit::rule(parent, width).await;
 	parent
 		.element("footer")
 		.component(async move |ctx| footer(ctx, width).await)
@@ -75,20 +75,34 @@ pub(super) async fn settings(parent: &mut EvaluationContext<Shell>, width: f32) 
 	}
 }
 
-/// One group's block: its rows under its title, with a button that brings back its defaults while the model sets any.
+/// One group's block: its rows under its title, with a button that brings back its defaults while the model sets any,
+/// and, for a group that can be off, a switch, which collapses it.
 async fn group_block(ctx: &mut EvaluationContext<Shell>, group: Group, width: f32) {
 	let title = group.title;
-	let (mut rows, mut header) = kit::block(ctx, "block", title, width).await;
-	rows.each_by(
-		move |shell: &Shell| {
-			let group = model(shell).and_then(|model| model.groups.iter().find(|group| group.title == title));
-			group.map_or(&[], |group| group.rows.as_slice())
-		},
-		// A row whose setting takes another kind of control is another row.
-		|row: &Row| (row.path.clone(), row.control),
-		async move |ctx, row| setting_row(ctx, row, width).await,
-	)
-	.await;
+	let (mut rows, mut header) = docs::section(ctx, "block", title, group.switch.as_ref().map(Row::docs), width).await;
+	let width = kit::rows_width(width);
+	let switched = group.switch.is_some();
+	if let Some(row) = group.switch.clone() {
+		header
+			.element("switch")
+			.component(async move |ctx| {
+				let label = format!("{} {title}", row.label);
+				switch(ctx, &row, move |c| {
+					c.position(Position::anchored(Anchor::End(0.0), Anchor::Center(0.0))).label(label)
+				})
+				.await
+			})
+			.await;
+		// The gap over the rows collapses with them, so a closed group's title stands midway between two rules.
+		rows.update_container(|c| c.flow(flow::column)).await;
+		// A gap over each row, so over the first one too, below the title.
+		let height = group.rows.iter().map(|row| row_height(row) + kit::BLOCK_GAP as f32).sum();
+		rows.element("rows")
+			.component(async move |ctx| collapsing_rows(ctx, title, height, width).await)
+			.await;
+	} else {
+		group_rows(&mut rows, title, width).await;
+	}
 	let Some(key) = group.reset else {
 		return;
 	};
@@ -116,7 +130,9 @@ async fn group_block(ctx: &mut EvaluationContext<Shell>, group: Group, width: f3
 			(None, true) => {
 				let face = kit::Face::Label("Reset");
 				let button = kit::Button::declare(&mut header, "reset", kit::Look::Quiet(TEXT), face, |c| {
-					c.position(Position::anchored(Anchor::End(0.0), Anchor::Start(0.0)))
+					// Beside the group's switch, if it has one.
+					let end = if switched { kit::SWITCH[0] + SWITCH_GAP } else { 0.0 };
+					c.position(Position::anchored(Anchor::End(end), Anchor::Start(0.0)))
 						.width(RESET_WIDTH.into())
 						.height(Sizing::full())
 						.label(format!("Reset {title}"))
@@ -132,20 +148,91 @@ async fn group_block(ctx: &mut EvaluationContext<Shell>, group: Group, width: f3
 	}
 }
 
+/// Declares the rows of the group titled `title` under `parent`.
+async fn group_rows(parent: &mut EvaluationContext<Shell>, title: &'static str, width: f32) {
+	parent
+		.each_by(
+			move |shell: &Shell| {
+				let group = model(shell).and_then(|model| model.groups.iter().find(|group| group.title == title));
+				group.map_or(&[], |group| group.rows.as_slice())
+			},
+			// A row whose setting takes another kind of control is another row.
+			|row: &Row| (row.path.clone(), row.control),
+			async move |ctx, row| setting_row(ctx, row, width).await,
+		)
+		.await;
+}
+
+/// The rows of the group titled `title`, `height` tall with the gap over each, which slide open and closed as its switch turns. They're there only while
+/// some of them shows, so nothing reaches a hidden one.
+async fn collapsing_rows(ctx: &mut EvaluationContext<Shell>, title: &'static str, height: f32, width: f32) {
+	let gap = kit::BLOCK_GAP as f32;
+	let mut state = ctx.proactive(move |shell: &Shell| model(shell).is_some_and(|model| model.expanded(title)));
+	// A group that's on as the window opens is open already.
+	let mut expanded = *state.next().await;
+	let placed = if expanded { 1.0 } else { 0.0 };
+	let mut frame = ctx
+		.element("frame")
+		.container(|c| c.width(width.into()).height((height * placed).into()).clip(true))
+		.await;
+	let id = frame.id();
+	let shown = ctx
+		.animation(drawer::shown(placed), move |frame, v| {
+			frame.update_container(id, |c| c.height((height * v.current).into()));
+		})
+		.await;
+	let mut rows: Option<EvaluationContext<Shell>> = None;
+	loop {
+		if expanded && rows.is_none() {
+			let mut column = frame
+				.element("column")
+				.container(|c| {
+					c.absolute_position(0.0, gap)
+						.width(width.into())
+						.height((height - gap).into())
+						.flow(flow::column_with_gap(kit::BLOCK_GAP))
+				})
+				.await;
+			group_rows(&mut column, title, width).await;
+			rows = Some(column);
+		}
+		shown
+			.update(|shown| drawer::head(shown, expanded, drawer::ENTER, drawer::EXIT))
+			.await;
+		select! {
+			now = state.next() => expanded = *now,
+			_ = super::when((!expanded && rows.is_some()).then(|| shown.settled())).fuse() => {
+				if let Some(mut rows) = rows.take() {
+					rows.remove().await;
+				}
+			},
+		}
+	}
+}
+
+/// How tall `row` is: as tall as its control, so the gaps between the controls of stacked rows are all alike.
+fn row_height(row: &Row) -> f32 {
+	match row.control {
+		Control::Switch | Control::Block | Control::Hull => kit::SWITCH[1],
+		_ => FIELD_HEIGHT,
+	}
+}
+
 /// One setting's row: its name, and a switch, a dropdown, a field, or, for what the model's file says, its text.
 async fn setting_row(ctx: &mut EvaluationContext<Shell>, row: Row, width: f32) {
-	let mut line = kit::labelled_row(ctx, &row.label, width, width - CONTROL_WIDTH).await;
+	let mut line = docs::labelled_row(ctx, &row.label, row.docs(), [width, row_height(&row)], width - CONTROL_WIDTH).await;
 	match row.control {
 		Control::Switch | Control::Block | Control::Hull => {
 			let mut control = line
 				.element("control")
 				.container(|c| {
 					c.width(CONTROL_WIDTH.into())
-						.height(FIELD_HEIGHT.into())
+						.height(kit::SWITCH[1].into())
 						.flow(flow::centered_end_row)
 				})
 				.await;
-			switch(ctx, &mut control, &row).await;
+			let label = row.label.clone();
+			switch(&mut control, &row, move |c| c.label(label)).await;
 		}
 		Control::Fixed(text) => {
 			let mut control = line
@@ -177,9 +264,9 @@ async fn click(ctx: &mut EvaluationContext<Shell>, row: &Row) {
 	.await;
 }
 
-async fn switch(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationContext<Shell>, row: &Row) {
-	let label = row.label.clone();
-	let mut switch = kit::Switch::declare(control, "switch", move |c| c.label(label)).await;
+/// The switch of `row`'s setting, which `setup` places and names.
+async fn switch(ctx: &mut EvaluationContext<Shell>, row: &Row, setup: impl Setup<Container>) {
+	let mut switch = kit::Switch::declare(ctx, "switch", setup).await;
 	let mut changed = ctx.proactive(revision);
 	loop {
 		let clicked = select! {
@@ -300,16 +387,7 @@ async fn value(ctx: &mut EvaluationContext<Shell>, row: &Row) -> Option<(String,
 
 /// The line that says where the settings are saved, or that a change is baking.
 async fn footer(ctx: &mut EvaluationContext<Shell>, width: f32) {
-	let mut line = ctx
-		.element("line")
-		.container(|c| {
-			c.width(width.into())
-				.height(FOOTER_HEIGHT.into())
-				.padding(2.0, 0.0)
-				.flow(flow::centered_row)
-		})
-		.await;
-	let mut text = kit::label(&mut line, "text", "", TextRole::Detail).await;
+	let mut text = kit::footer(ctx, "", width).await;
 	let mut state = ctx.proactive(|shell: &Shell| model(shell).map(|model| (model.baking, model.source.own.is_some())));
 	loop {
 		let Some((baking, saved)) = *state.next().await else {

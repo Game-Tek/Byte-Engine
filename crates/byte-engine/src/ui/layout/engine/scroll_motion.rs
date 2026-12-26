@@ -153,7 +153,8 @@ impl ScrollMotion {
 		self.states.get(&id).map_or_else(Values::default, |state| state.drawn.values())
 	}
 
-	/// Asks the container `id` to head to `offset`, which the next step keeps within its range.
+	/// Asks the container `id` to head to `offset`, which the next step keeps within its range. A container no layout has
+	/// placed yet starts there instead; see [`Self::fit`].
 	pub(super) fn scroll_to(&mut self, id: Id, offset: Offset) {
 		if !offset.x().is_finite() || !offset.y().is_finite() {
 			return;
@@ -395,6 +396,9 @@ impl ScrollMotion {
 
 	/// Keeps every position within the range the last layout gave it, and forgets the scroll of every container that
 	/// left the layout or lost its scroll. Returns whether any scroll-change wait may see a new value.
+	///
+	/// A request still waiting here is for a container this layout placed first, as the step before it takes every other
+	/// one. Nobody has seen its content yet, so it starts at the requested position rather than springing there.
 	pub(super) fn fit(&mut self, tree: &mut RetainedTree, layout: &ScrollLayout) -> bool {
 		let held = self.gesture.as_ref().map(|gesture| gesture.owner);
 		self.states.retain(|&id, state| {
@@ -404,6 +408,9 @@ impl ScrollMotion {
 				return false;
 			};
 			if Some(id) != held {
+				if let Some(requested) = state.requested.take() {
+					state.place([0, 1].map(|axis| requested.lane(axis).clamp(0.0, range.end[axis])));
+				}
 				let position = state.position();
 				// The drawn content heads to the kept position from where it stands.
 				state.drawn

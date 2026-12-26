@@ -1255,6 +1255,25 @@ mod tests {
 	}
 
 	#[r#async::test]
+	async fn a_bake_without_lightmaps_ignores_lightmap_uvs_and_keeps_them_in_the_file() {
+		let files: &[(&'static str, &[u8])] = &[
+			("kit.glb", &generated_kit_glb()),
+			("kit.glb.bead", b"{ lightmap_uvs: { resolution: 128 } }"),
+			("Chair.mesh.bead", b"{ source: 'kit.glb', node: 'Chair' }"),
+		];
+		for (lightmaps, ignored) in [(false, &["lightmap_uvs"][..]), (true, &[])] {
+			let asset_manager = model_asset_manager(files, GLTFAssetHandler::default().with_lightmap_uvs(lightmaps));
+			for id in ["kit.glb", "Chair.mesh.bead"] {
+				assert_eq!(asset_manager.model(id).await.unwrap().ignored, ignored, "{id}");
+			}
+
+			// A change to another setting leaves the ignored one as it was.
+			asset_manager.set_setting("kit.glb", &["lods", "max_levels"], Some(json!(2))).await.unwrap();
+			assert_eq!(asset_manager.model("kit.glb").await.unwrap().own.unwrap()["lightmap_uvs"]["resolution"], 128);
+		}
+	}
+
+	#[r#async::test]
 	async fn a_parts_settings_go_to_its_own_file() {
 		let asset_manager = kit_asset_manager(&[CHAIR, ("props/kit.glb.bead", b"{ lods: { max_levels: 3 } }")]);
 
@@ -1294,7 +1313,7 @@ use super::super::{
 	ANIMATION_FRAGMENT_PREFIX, ContainerRequest, DEFAULT_ANIMATION_FRAGMENT, MATERIAL_FRAGMENT_PREFIX, ResourceId,
 	SKELETON_FRAGMENT, commit_mesh, declare_clip_events, declare_root_bone, generated_skeleton_id,
 	handler::{AssetHandler, BakeContext, LoadErrors},
-	mesh_settings, missing_generated_material, names_generated_material, sanitize_material_name, store_imported_image,
+	ignored_mesh_settings, mesh_settings, missing_generated_material, names_generated_material, sanitize_material_name, store_imported_image,
 	store_model,
 };
 use super::super::{commit_model_mesh, impostor_settings};

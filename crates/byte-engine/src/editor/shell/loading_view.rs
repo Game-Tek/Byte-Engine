@@ -3,21 +3,32 @@
 //! The palette shows it between the questions of an import and a mesh's window until its mesh is read, in the same place
 //! and size, so the window takes over from the palette without a seam. Both read [`Layers::loading`].
 //!
+//! Before that, while files are dragged over the window, it says what a drop does, from [`Shell::dropping`]. The drop only
+//! changes the words, so the palette goes on from the one to the other as a single panel.
+//!
 //! [`Layers::loading`]: crate::editor::views::layers::Layers::loading
 
 use std::f32::consts::TAU;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::Shell;
 use super::resource_panels::base;
 use crate::editor::kit;
-use crate::editor::kit::theme::{ACCENT, TextRole, hex, solid};
+use crate::editor::kit::theme::{ACCENT, ACCENT_LIGHT, DANGER, TEXT, TextRole, hex, solid};
+use crate::editor::views::icons;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::{Sector, Sizing, Transform, flow};
 use crate::utils::r#async::select;
 
 /// The side of the square the spinner turns in.
 const SPINNER: f32 = 36.0;
+/// The side of the icon that stands in the spinner's place while files are dragged over the window.
+const ICON: f32 = 56.0;
+/// The room between the spinner or the icon and the words.
+const GAP: f32 = 14.0;
+/// How long a wait lasts before anything says so. What answers sooner goes straight to what comes next, since words that
+/// only flash by read as a glitch.
+pub(super) const GRACE: Duration = Duration::from_millis(100);
 /// How long the spinner takes to turn around, in seconds.
 const TURN: f64 = 0.9;
 /// The widest a line gets before it wraps, for the reasons a bake can fail, which take several.
@@ -40,6 +51,15 @@ pub(super) async fn loading_view(ctx: &mut EvaluationContext<Shell>) {
 	}
 }
 
+/// The `Dropping` struct is what the palette says about the files dragged over the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Dropping {
+	pub(crate) title: String,
+	pub(crate) detail: String,
+	/// Whether dropping them adds something.
+	pub(crate) taken: bool,
+}
+
 /// Declares what's on its way in the middle of its parent, and keeps it up to date. Once nothing is, the last of it
 /// stays, for a page that slides out.
 pub(super) async fn loading(ctx: &mut EvaluationContext<Shell>) {
@@ -51,15 +71,33 @@ pub(super) async fn loading(ctx: &mut EvaluationContext<Shell>) {
 		.element("column")
 		.container(|c| c.width(LINE.into()).height(Sizing::fit()).flow(flow::centered_column))
 		.await;
-	let mut spinner = column
+	let mut picture = column
+		.element("picture")
+		.container(|c| c.width(ICON.into()).height((ICON + GAP).into()))
+		.await;
+	let inset = (ICON - SPINNER) * 0.5;
+	let mut spinner = picture
 		.element("spinner")
 		.container(|c| {
-			c.width(SPINNER.into())
-				.height((SPINNER + 18.0).into())
+			c.absolute_position(inset, inset)
+				.width(SPINNER.into())
+				.height(SPINNER.into())
 				.role(crate::ui::Role::ProgressIndicator)
 				.label("Loading")
 		})
 		.await;
+	let mut icon = picture
+		.element("icon")
+		.container(|c| {
+			c.absolute_position(0.0, 0.0)
+				.width(ICON.into())
+				.height(ICON.into())
+				.opacity(0.0)
+		})
+		.await;
+	// The built-in one, in the editor's own green: an icon the game brings may be too dark to see on the glass.
+	let mark = icons::own(icons::PLACE_MESH);
+	kit::badge(&mut icon, &mark, ICON, [ACCENT_LIGHT, ACCENT]).await;
 	spinner
 		.element("ring")
 		.container(|c| {
@@ -84,20 +122,39 @@ pub(super) async fn loading(ctx: &mut EvaluationContext<Shell>) {
 	column.element("gap").container(|c| c.width(1.into()).height(8.into())).await;
 	let mut detail = kit::label(&mut column, "detail", "", TextRole::Label).await;
 
-	let mut state = ctx.proactive(|shell: &Shell| shell.layers.loading());
+	let mut state = ctx.proactive(|shell: &Shell| (shell.dropping.clone(), shell.layers.loading()));
 	let mut busy = true;
+	let mut dropping = false;
 	loop {
-		if let Some(Some(now)) = state.latest().cloned() {
-			busy = now.busy;
-			title.update_text(|t| t.content(now.title)).await;
+		let now = state.latest().cloned().unwrap_or_default();
+		if dropping && now.0.is_none() {
+			// The files were just dropped, or taken away. Reading them is often done before it could be said.
+			select! {
+				_ = state.next() => continue,
+				_ = ctx.wait(GRACE) => {},
+			}
+		}
+		let says = match now {
+			(Some(drop), _) => {
+				(dropping, busy) = (true, false);
+				Some((drop.title, drop.detail, if drop.taken { TEXT } else { DANGER }))
+			}
+			(None, Some(now)) => {
+				(dropping, busy) = (false, now.busy);
+				Some((now.title, now.detail, TEXT))
+			}
+			(None, None) => None,
+		};
+		if let Some((says, more, color)) = says {
+			title.update_text(|t| t.content(says).style([solid(color)])).await;
 			// A short line stays centered, which one that may wrap doesn't, since it takes the whole width.
-			detail.update_text(|t| t.content(now.detail).wrap(!busy)).await;
-			spinner
-				.update_container(|c| {
-					let height = if busy { SPINNER + 18.0 } else { 0.0 };
-					c.height(height.into()).opacity(if busy { 1.0 } else { 0.0 })
-				})
+			detail.update_text(|t| t.content(more).wrap(!busy && !dropping)).await;
+			let seen = |shows: bool| if shows { 1.0 } else { 0.0 };
+			picture
+				.update_container(|c| c.height(if busy || dropping { ICON + GAP } else { 0.0 }.into()))
 				.await;
+			spinner.update_container(|c| c.opacity(seen(busy))).await;
+			icon.update_container(|c| c.opacity(seen(dropping))).await;
 		}
 		if !busy {
 			state.next().await;

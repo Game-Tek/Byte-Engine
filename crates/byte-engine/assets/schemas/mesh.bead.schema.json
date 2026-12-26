@@ -15,13 +15,9 @@
     "node": { "type": "string", "minLength": 1, "description": "The exact name of one node of the model." },
     "lods": { "$ref": "model.bead.schema.json#/properties/lods" },
     "precision": { "$ref": "model.bead.schema.json#/properties/precision" },
-    "lightmap_uvs": { "type": "object", "description": "The model settings of the same name, for this mesh." },
-    "impostor": { "type": "object", "description": "The model settings of the same name, for this mesh." },
-    "hulls": {
-      "type": "object",
-      "additionalProperties": { "enum": ["convex"] },
-      "description": "Hull sets generated from this mesh, by name."
-    }
+    "lightmap_uvs": { "$ref": "model.bead.schema.json#/properties/lightmap_uvs" },
+    "impostor": { "$ref": "model.bead.schema.json#/properties/impostor" },
+    "hulls": { "$ref": "model.bead.schema.json#/properties/hulls" }
   },
   "additionalProperties": false
 }

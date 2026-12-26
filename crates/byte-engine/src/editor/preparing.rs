@@ -15,6 +15,7 @@ use resource_management::resources::geometry::mesh::Mesh;
 use super::host::{OverlayCommand, PreviewSubject};
 use super::*;
 use crate::gameplay::level::Loaded;
+use crate::ghi::platform::window::input::SHORTCUT_NAME;
 use crate::inspector::{AsyncRequest, DefaultInspector, LevelResponse, MaterialHeader};
 
 /// One in-flight palette listing request for a specific window (None = main window, Some = resource window).
@@ -98,15 +99,15 @@ enum Job {
 		mesh: Option<AsyncRequest<Mesh>>,
 		mesh_done: Option<Result<Mesh, String>>,
 	},
-	/// Reads and checks dropped models, before the user picks a folder for them.
+	/// Reads and checks dropped models, and lists the folders they can go in, before the user picks one.
 	Check {
 		files: Vec<Awaited<PathBuf, ModelSummary>>,
-		/// When the palette began to say so.
-		since: Instant,
+		folders: Option<AsyncRequest<Vec<String>>>,
+		folders_done: Option<Result<Vec<String>, String>>,
 	},
 	/// Copies dropped models into a folder, in order.
 	Import {
-		folder: String,
+		import: views::palette::Import,
 		replace: bool,
 		files: Vec<Awaited<PathBuf, ModelImport>>,
 	},
@@ -254,6 +255,8 @@ impl Job {
 #[derive(Default)]
 pub(super) struct Preparing {
 	jobs: Vec<Job>,
+	/// The folders that the files dragged over the window can go in, listed before they're dropped.
+	folders: Option<AsyncRequest<Vec<String>>>,
 }
 
 impl Preparing {
@@ -298,21 +301,33 @@ impl Preparing {
 		});
 	}
 
-	/// Starts reading the dropped `files` to check them.
+	/// Starts listing the folders dragged files can go in, which [`Self::check`] then waits for.
+	pub(super) fn list_folders(&mut self, inspector: &DefaultInspector) {
+		self.folders = Some(inspector.source_folders_async());
+	}
+
+	/// Starts reading the dropped `files` to check them, and listing the folders they can go in unless that began already.
 	pub(super) fn check(&mut self, inspector: &DefaultInspector, files: &[PathBuf]) {
 		self.jobs.push(Job::Check {
 			files: files.iter().map(|file| (file.clone(), Some(inspector.check_model_async(file)), None)).collect(),
-			since: Instant::now(),
+			folders: Some(self.folders.take().unwrap_or_else(|| inspector.source_folders_async())),
+			folders_done: None,
 		});
 	}
 
-	/// Starts copying the dropped `files` into `folder`.
-	pub(super) fn import(&mut self, inspector: &DefaultInspector, files: &[PathBuf], folder: &str, replace: bool) {
+	/// Starts copying the files of `import` into `folder`.
+	pub(super) fn import(
+		&mut self,
+		inspector: &DefaultInspector,
+		import: &views::palette::Import,
+		folder: &str,
+		replace: bool,
+	) {
 		let request = |file: &PathBuf| (file.clone(), Some(inspector.import_model_async(file, folder, replace)), None);
 		self.jobs.push(Job::Import {
-			folder: folder.to_owned(),
+			import: import.clone(),
 			replace,
-			files: files.iter().map(request).collect(),
+			files: import.files.iter().map(request).collect(),
 		});
 	}
 
@@ -775,8 +790,14 @@ impl EditorRuntime {
 					poll_opt(removed, removed_done);
 					removed.is_none()
 				}
-				// A small file is read in no time, and the step has to be seen to be followed.
-				Job::Check { files, since } => poll_all(files) && since.elapsed() >= import::READING_SHOWS,
+				Job::Check {
+					files,
+					folders,
+					folders_done,
+				} => {
+					poll_opt(folders, folders_done);
+					poll_all(files) && folders.is_none()
+				}
 				Job::Import { files, .. } => poll_all(files),
 				Job::BakeImported { models, .. } => poll_all(models),
 				Job::Palette(load) => load.poll(),
@@ -1059,8 +1080,15 @@ impl EditorRuntime {
 					match &parts {
 						Ok(parts) => {
 							let names: Vec<_> = parts.iter().map(|part| views::palette::entity_name(&part.id)).collect();
-							let message = format!("Created {}. Place them from the palette.", names.join(", "));
-							engine.ctx_mut().toasts.post(log::Level::Info, &message);
+							let (made, them) = match names.as_slice() {
+								[one] => (one.to_string(), "it"),
+								[_, _] | [_, _, _] => (names.join(", "), "them"),
+								_ => (format!("{} assets", names.len()), "them"),
+							};
+							let message = format!(
+								"Created {made}. Press {SHORTCUT_NAME}+A in the game's window to place {them}."
+							);
+							engine.ctx_mut().toasts.post(views::toasts::Tone::Done, &message);
 						}
 						Err(error) => toast_failure(engine, error),
 					}
@@ -1095,7 +1123,7 @@ impl EditorRuntime {
 					Ok(()) => {
 						self.close_resource(&id);
 						let message = format!("Removed '{id}' and the files created with it.");
-						self.ui.engine.ctx_mut().toasts.post(log::Level::Info, &message);
+						self.ui.engine.ctx_mut().toasts.post(views::toasts::Tone::Done, &message);
 					}
 					Err(error) => {
 						if let Some(engine) = self.engine_for_window(window) {
@@ -1103,8 +1131,18 @@ impl EditorRuntime {
 						}
 					}
 				},
-				Job::Check { files, .. } => self.state.finish_check(&mut self.ui.engine, answers(files)),
-				Job::Import { folder, replace, files } => {
+				Job::Check { files, folders_done, .. } => {
+					let folders = folders_done.unwrap_or_else(|| Ok(Vec::new())).unwrap_or_else(|error| {
+						log::warn!("The palette couldn't list the game's folders. {error}");
+						Vec::new()
+					});
+					self.state.finish_check(&mut self.ui.engine, answers(files), folders);
+				}
+				Job::Import {
+					import,
+					replace,
+					files,
+				} => {
 					let files = answers(files);
 					// A window open on a model that was replaced shows the old one.
 					for (_, result) in &files {
@@ -1112,7 +1150,7 @@ impl EditorRuntime {
 							self.close_resource(id);
 						}
 					}
-					self.state.finish_import(&mut self.ui.engine, &folder, replace, files);
+					self.state.finish_import(&mut self.ui.engine, import, replace, files);
 				}
 				Job::BakeImported { folder, models } => {
 					self.state
@@ -1222,7 +1260,7 @@ impl EditorRuntime {
 					self.state
 						.adopt_placed(root, level_entity_handle_from_root(root, 0), source);
 					self.ui.engine.ctx_mut().toasts.post(
-						log::Level::Info,
+						views::toasts::Tone::Done,
 						&format!("Marked the view as {name}. Save the level to keep it."),
 					);
 				}

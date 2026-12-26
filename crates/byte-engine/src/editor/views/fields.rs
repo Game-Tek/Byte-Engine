@@ -70,7 +70,7 @@ pub(crate) struct Setting {
 
 /// The transform's settings, a row each for position, rotation, and scale, X, Y, and Z in order.
 pub(crate) const TRANSFORM: [(&str, [Setting; 3]); 3] = [
-	("Position", axes(Row::Position, " m", 2, Scrub::Linear(0.01))),
+	("Position", axes(Row::Position, "m", 2, Scrub::Linear(0.01))),
 	("Rotation", axes(Row::Rotation, "°", 1, Scrub::Linear(0.5))),
 	("Scale", axes(Row::Scale, "", 2, Scrub::Exponential(150.0))),
 ];
@@ -223,6 +223,24 @@ const fn camera(
 }
 
 impl Setting {
+	/// The section of the online docs that defines the setting, for [`crate::online_docs_url`].
+	pub(crate) fn docs(&self) -> &'static str {
+		match self.target {
+			Target::Position(_) | Target::Rotation(_) | Target::Scale(_) => "reference/world#transforms",
+			Target::Camera(_) => "reference/rendering#camera",
+			Target::Light(pointer) => match pointer {
+				"/intensity/ies/dimmer" => "reference/rendering/lighting#ies-profiles",
+				"/blinds" => "reference/rendering/lighting#blinds",
+				"/shadow_near" | "/shadow_far" => "reference/rendering/lighting#shadow-range",
+				// The light's disk softens its shadows' edges.
+				"/angular_radius" => "reference/rendering/visibility/lights-and-shadows#directional-shadows",
+				_ if pointer.starts_with("/color") => "reference/rendering/lighting#color",
+				// The quantities, and the angles their conversions read.
+				_ => "reference/rendering/lighting#intensity-conversions",
+			},
+		}
+	}
+
 	/// The world axis, 0 to 2, a transform setting is along, which its label is colored by; `None` for a camera's.
 	pub(crate) fn axis(&self) -> Option<usize> {
 		match self.target {

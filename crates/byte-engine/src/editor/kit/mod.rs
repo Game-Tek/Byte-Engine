@@ -24,24 +24,27 @@ pub(crate) use fields::{Field, Scrub, SearchField};
 pub(crate) use highlight::Highlight;
 pub(crate) use scroll::{make_way, scroll_bar};
 pub(crate) use select::{Choice, Select};
-pub(crate) use surfaces::{badge, block, glass, icon, keycap, label, labelled_row, panel};
+pub(crate) use surfaces::{BLOCK_GAP, Name, badge, block, footer, glass, icon, keycap, label, panel, rows_width, rule};
 
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
-use crate::utils::r#async::select;
+use crate::utils::r#async::{FusedFuture, FutureExt as _, select};
 
 /// What the pointer did to a pressable surface.
-enum Press {
+pub(crate) enum Press {
 	Clicked,
 	/// It entered the surface, or left it.
 	Hovered(bool),
 }
 
 /// Waits for the pointer to click `element`, enter it, or leave it.
-async fn press<C: 'static>(element: &mut EvaluationContext<C>) -> Press {
-	select! {
-		_ = element.on(Events::Actuated) => Press::Clicked,
-		_ = element.on(Events::PointerEntered) => Press::Hovered(true),
-		_ = element.on(Events::PointerExited) => Press::Hovered(false),
+pub(crate) fn press<C: 'static>(element: &mut EvaluationContext<C>) -> impl FusedFuture<Output = Press> + '_ {
+	async move {
+		select! {
+			_ = element.on(Events::Actuated) => Press::Clicked,
+			_ = element.on(Events::PointerEntered) => Press::Hovered(true),
+			_ = element.on(Events::PointerExited) => Press::Hovered(false),
+		}
 	}
+	.fuse()
 }

@@ -92,6 +92,24 @@ It records each file's ID as an input, including its absence, so creating, editi
 A sidecar that your handler doesn't request has no effect on baking or freshness.
 Custom source backends provide the same utility through `StorageBackend::load_sidecar`, which reads each file with `StorageBackend::load_bead`; implement `version` for individual files and return `AssetVersion::missing()` only when a file doesn't exist.
 
+### Ignored settings
+
+Some settings do nothing for some assets, such as `lightmap_uvs` in a project that doesn't build baked lighting in. The
+handler is what knows, so it says so in `AssetHandler::ignored_settings`, as paths such as `lightmap_uvs` or
+`image.compression`. `AssetManager::model` and `AssetManager::image_settings` hand the list on, and tools such as the
+editor leave those settings out.
+
+- When you make a bake skip a setting because of a handler option or of the asset's ID, name the setting in
+  `ignored_settings`, decided by the same condition.
+- When you add a description of another kind of asset for a tool to show, give it the handler's list too.
+- Don't remove an ignored setting from the BEAD file, and keep checking its value. It applies again once the feature is
+  on.
+- Add a new setting to the schema of its BEAD file in `crates/byte-engine/assets/schemas`, with the same default, or code
+  editors mark it as an error. The tests of the editor's `views/model.rs` compare the model schema with the bake's
+  defaults.
+
+A JSON schema can't express this. It checks one file, and the feature is set in another.
+
 ### Directory defaults
 
 A `.bead` file in a directory gives sidecar keys to every asset below it, so a folder of animation clips names its skeleton once instead of repeating it in a sidecar per clip.

@@ -83,7 +83,7 @@ impl Drawer {
 			.container(|c| {
 				c.width(width.into())
 					.height(TITLE_HEIGHT.into())
-					.padding(10.0, 0.0)
+					.padding(kit::theme::TEXT_INSET, 0.0)
 					.flow(flow::centered_row_with_gap(8))
 			})
 			.await;

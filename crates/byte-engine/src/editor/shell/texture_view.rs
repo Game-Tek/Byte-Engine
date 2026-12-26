@@ -8,13 +8,14 @@
 //! when the window resizes, and removed when it closes, by Escape or by closing the window.
 
 use resource_management::asset::ResolvedImageSettings;
+use resource_management::asset::settings::is_ignored;
 use resource_management::processing::processors::image::{Semantic, gamma_from_semantic};
 use resource_management::types::Gamma;
 
 use super::resource_panels::{Drawer, Side, base};
-use super::{Shell, fits, open_room, typing};
+use super::{Shell, docs, fits, open_room, typing};
 use crate::editor::kit::{self, theme::TextRole};
-use crate::editor::kit::theme::{FIELD_HEIGHT, MUTED, TEXT, VALUE_FONT, solid};
+use crate::editor::kit::theme::{FIELD_HEIGHT, TEXT, VALUE_FONT, solid};
 use crate::editor::views::model::parse_coverage;
 use crate::ui::flow;
 use crate::ui::layout::engine::EvaluationContext;
@@ -23,8 +24,6 @@ use crate::utils::r#async::select;
 
 /// The width of a property's control at the end of its row: a switch, a field, or a value.
 const CONTROL_WIDTH: f32 = 110.0;
-/// The height of the line under the properties that says where they're saved.
-const FOOTER_HEIGHT: f32 = 16.0;
 /// How much one scroll step zooms the picture in, as a factor of its size.
 const ZOOM_STEP: f32 = 1.25;
 /// The most screen pixels a texel of the texture's source takes, zoomed in all the way.
@@ -165,6 +164,16 @@ impl Property {
 		}
 	}
 
+	/// The section of the online docs that defines the row, for [`crate::online_docs_url`].
+	fn docs(self) -> &'static str {
+		match self {
+			Self::Semantic => "reference/assets#semantics-from-file-names",
+			Self::ColorSpace => "reference/assets#semantic-defaults",
+			Self::Coverage => "reference/assets#coverage",
+			Self::Mips | Self::Compression | Self::CpuReadable => "reference/assets#settings",
+		}
+	}
+
 	/// The switch's state, for a setting that's on or off, or `None` for any other row.
 	fn switched(self, settings: &ResolvedImageSettings) -> Option<bool> {
 		match self {
@@ -185,6 +194,11 @@ impl Property {
 			Self::Semantic | Self::ColorSpace => return None,
 		};
 		Some(vec!["image".to_owned(), key.to_owned()])
+	}
+
+	/// Whether the texture's panel lists the row: its bake ignores some settings of some textures.
+	fn listed(self, settings: &ResolvedImageSettings) -> bool {
+		self.path().is_none_or(|path| !is_ignored(settings.ignored, &path))
 	}
 
 	/// What a row without a switch shows.
@@ -248,12 +262,16 @@ async fn properties_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 		.await;
 	let mut drawer = Drawer::declare(ctx, Side::Right, &name, &size).await;
 	let width = drawer.width;
-	let (mut rows, _) = kit::block(&mut drawer.content, "texture", "Texture", width).await;
-	for property in Property::ALL {
+	let (mut rows, _) = docs::section(&mut drawer.content, "texture", "Texture", None, width).await;
+	let inner = kit::rows_width(width);
+	let settings = settings(ctx).await;
+	let listed = |property: &Property| settings.is_none_or(|settings| property.listed(&settings));
+	for property in Property::ALL.into_iter().filter(listed) {
 		rows.element(property.label())
-			.component(async move |ctx| property_row(ctx, property, width).await)
+			.component(async move |ctx| property_row(ctx, property, inner).await)
 			.await;
 	}
+	kit::rule(&mut drawer.content, width).await;
 	drawer
 		.content
 		.element("footer")
@@ -264,13 +282,14 @@ async fn properties_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 
 /// One property's row: its label, and its value, its switch, or, for the coverage, a field that takes a typed cutoff.
 async fn property_row(ctx: &mut EvaluationContext<Shell>, property: Property, width: f32) {
-	let mut line = kit::labelled_row(ctx, property.label(), width, width - CONTROL_WIDTH).await;
+	let switched = settings(ctx).await.is_some_and(|settings| property.switched(&settings).is_some());
+	let height = if switched { kit::SWITCH[1] } else { FIELD_HEIGHT };
+	let mut line = docs::labelled_row(ctx, property.label(), property.docs(), [width, height], width - CONTROL_WIDTH).await;
 	let mut control = line
 		.element("control")
-		.container(|c| c.width(CONTROL_WIDTH.into()).height(FIELD_HEIGHT.into()))
+		.container(|c| c.width(CONTROL_WIDTH.into()).height(height.into()))
 		.await;
-	let switched = settings(ctx).await.and_then(|settings| property.switched(&settings));
-	if switched.is_some() {
+	if switched {
 		switch(ctx, &mut control, property).await;
 	} else if property == Property::Coverage {
 		coverage_field(ctx, &mut control).await;
@@ -282,7 +301,7 @@ async fn property_row(ctx: &mut EvaluationContext<Shell>, property: Property, wi
 /// A switch at the end of the row, which a click turns the setting over with.
 async fn switch(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationContext<Shell>, property: Property) {
 	let mut switch = kit::Switch::declare(control, "switch", |c| {
-		c.absolute_position(CONTROL_WIDTH - kit::SWITCH[0], (FIELD_HEIGHT - kit::SWITCH[1]) * 0.5)
+		c.absolute_position(CONTROL_WIDTH - kit::SWITCH[0], 0.0)
 			.label(property.label())
 	})
 	.await;
@@ -369,19 +388,7 @@ async fn value_text(ctx: &mut EvaluationContext<Shell>, control: &mut Evaluation
 /// The line under the properties that says where they're saved: the texture's sidecar, or, while it has none, that a
 /// change creates it.
 async fn footer(ctx: &mut EvaluationContext<Shell>, width: f32) {
-	let mut line = ctx
-		.element("line")
-		.container(|c| {
-			c.width(width.into())
-				.height(FOOTER_HEIGHT.into())
-				.padding(2.0, 0.0)
-				.flow(flow::centered_row)
-		})
-		.await;
-	let mut text = line
-		.element("text")
-		.text("", |t| t.font_size(11.0).style([solid(MUTED)]))
-		.await;
+	let mut text = kit::footer(ctx, "", width).await;
 	// Whether the settings were read and the texture has a sidecar, as last shown; `None` before the first read.
 	let mut shown = None;
 	// Only the state is compared as the shell changes; the line is formatted when it changes.

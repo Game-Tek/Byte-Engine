@@ -28,14 +28,15 @@ The editor picks what you click with a screen scene query, so it needs the visib
    ```
 
    To draw the editor in your own fonts, pass their asset IDs. The first font draws names and labels, and the second,
-   when you give one, draws values, such as numbers and asset IDs; without it, values use the first font. The editor
+   when you give one, draws values, such as numbers and asset IDs. The third draws titles, so give it a heavier weight
+   of the first. Without a second or a third, the first font draws those too. The editor
    loads them asynchronously on the loading thread, and the windows it opens use the same fonts:
 
    ```rust
    let _editor = byte_engine::editor::install(
        &mut app,
        Size::new(1920, 1080),
-       &["Geist-Regular.ttf", "GeistMono-Regular.ttf"],
+       &["Geist-Regular.ttf", "GeistMono-Regular.ttf", "Geist-SemiBold.ttf"],
        &[],
    );
    ```
@@ -56,7 +57,7 @@ The editor picks what you click with a screen scene query, so it needs the visib
    let mut editor = byte_engine::editor::install(
        &mut app,
        Size::new(1920, 1080),
-       &["Geist-Regular.ttf", "GeistMono-Regular.ttf"],
+       &["Geist-Regular.ttf", "GeistMono-Regular.ttf", "Geist-SemiBold.ttf"],
        &icons,
    );
    ```
@@ -132,6 +133,9 @@ says Cmd+K.
    Scroll over the list or the panel to reach what doesn't fit the window. A bar on the
    right shows how far you've scrolled. The selected entity's row stays at the top while the rest of the list scrolls,
    and its name stays in place while its settings scroll. Typing in the search brings the list back to its top.
+
+   To read what a setting does, hold Cmd and click its name. The online docs open at the section that defines it. This
+   works in every window with settings, such as a model's or a texture's.
 
    While an entity is selected, the scene list shrinks to a strip of icons to make room for the panel: a camera, a
    light bulb, a cube for a mesh, and two tiles for anything else. Point at the strip, or search the scene, and the list
@@ -257,7 +261,8 @@ says Cmd+K.
    The drawer of a texture shows the texture's [image settings](/docs/reference/assets#image-settings): its semantic
    and color space, which come from its file name, and the settings you can change: mips, compression, coverage, and
    CPU readable. It shows the values the texture bakes with, from its BEAD sidecar and directory defaults, or the
-   defaults for its semantic when nothing sets them. Click a switch, or click the coverage field and type a cutoff
+   defaults for its semantic when nothing sets them. Compression is left out for EXR images, which are
+   never compressed. Click a switch, or click the coverage field and type a cutoff
    from 0 to 1 or `off`, and the editor writes the change to the texture's sidecar, such as `rock_albedo.jpg.bead`,
    creating it when it doesn't exist. Your application then bakes the texture again. The editor writes the sidecar
    as plain JSON, so comments in it don't survive a change.
@@ -300,10 +305,11 @@ says Cmd+K.
 Bring a glTF model into your asset folder without leaving the editor. This works in development builds, on macOS,
 Windows, and Wayland.
 
-1. Drag one or more `.glb` or `.gltf` files from your file manager over the game's window while the editor is open. The
-   window dims, and a card in its middle says what a drop does. Its frame is green when the editor can take the files,
-   and red when none of them is a model.
-2. Drop the files. The palette opens and reads them. A model that can't be added says why here, before you pick anything.
+1. Drag one or more `.glb` or `.gltf` files from your file manager over the game's window while the editor is open. A
+   pane of glass covers the window and says what a drop does. It's green when the editor can take the files, and red
+   when none of them is a model.
+2. Drop the files. The pane shrinks into the palette, which asks for a folder once it has read them. A model that can't
+   be added says why here, before you pick anything.
 3. Pick the folder they go in; `/` is the asset folder itself. To put them in a folder that doesn't exist yet, type its
    path, such as `props/kitchen`, and pick the **New folder** row. The line under the folders says what the files hold.
 
@@ -327,8 +333,9 @@ button, and not one that replaced a file. Closing the window keeps everything.
 A glTF model's window lists its settings in the drawer on the right: detail levels, precision, lightmap UVs, images,
 impostor, hulls, and materials. To open the window again later, press Cmd+E and type the model's name.
 
-1. Click a switch to turn a setting on or off, or a field to change its value. A field with an
-   arrow opens a list of what it can be, with the current choice under the pointer. Type to search a long list. To step
+1. Click a switch to turn a setting on or off, or a field to change its value. The switch beside a group's title turns
+   the whole group on or off, and its settings are hidden while it's off. A field with an
+   arrow opens a list of what it can be, with the current choice right over the field. Type to search a long list. To step
    through the choices without opening the list, hold Alt and scroll over the field. A field for a number or a name takes
    what you type once you press Enter.
 2. To draw a material of the model with one of your variants, click its field under **Materials** and pick the variant.
@@ -339,7 +346,11 @@ Bright text is a value the model sets itself, and muted text is a default. The e
 sidecar, such as `kit.glb.bead`, and your application bakes the model again, so its counts and picture follow. The line
 at the bottom of the drawer names the file. It's written as plain JSON, so comments in it don't survive a change.
 
-For what each setting does, see [Sidecars](/docs/reference/assets#sidecars).
+Settings that your project's bake ignores aren't listed. For example, lightmap UVs show only while
+`render.baked-gi.enabled = true` is in your configuration. A sidecar that already sets one keeps it, so it applies again
+once you turn the feature on.
+
+To read what a setting does, hold Cmd and click its name, or see [Sidecars](/docs/reference/assets#sidecars).
 
 ### Make assets from a model's parts
 
@@ -350,7 +361,7 @@ When one file holds many objects, make each an asset of its own, so you can plac
 2. Tick the nodes you want. A part holds the node and everything under it. The position of the node in the file is
    dropped, so the part lands where you place it.
 3. Click **Create assets**. The editor writes a small file for each beside the model, such as `Chair.mesh.bead`, which
-   names the model and the node. Those nodes now say **asset**.
+   names the model and the node. Those nodes now say **asset**, and a toast names what was created.
 4. In the game's window, press Cmd+A, type the part's name, and pick it. Then click where it goes.
 
 Export the model again and its parts follow, as long as their nodes keep their names. A node without a name, one that

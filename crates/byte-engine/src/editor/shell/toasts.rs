@@ -4,13 +4,13 @@
 
 use super::{Shell, find_icon};
 use crate::editor::kit;
-use crate::editor::kit::theme::{CORNER, ERROR, INFO, MARGIN, MUTED, SQUIRCLE, TEXT, WARNING, panel, solid};
+use crate::editor::kit::theme::{ACCENT, CORNER, ERROR, INFO, MARGIN, MUTED, SQUIRCLE, TEXT, WARNING, panel, solid};
 use crate::editor::views::icons;
-use crate::editor::views::toasts::{Corner, WIDTH};
+use crate::editor::views::toasts::{Corner, Tone, WIDTH};
 use crate::ui::animation::{Animation, Smoothing};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
-use crate::ui::{Anchor, LayoutExtent, Position, Sizing, Transform, UiPoint, flow};
+use crate::ui::{Anchor, Depth, LayoutExtent, Position, Sizing, Transform, UiPoint, flow};
 use crate::utils::r#async::select;
 
 /// How far past its place a new card starts, on the side its stack doesn't run toward, so it slides in.
@@ -62,7 +62,8 @@ async fn holder_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 		.element("holder")
 		.container(move |c| {
 			// Anchored at the window's edge, the holder grows away from it with its card's wrapped lines.
-			c.position(Position::anchored(BOTTOM.0, BOTTOM.1).or(TOP.0, TOP.1).clear_of(pointer))
+			c.depth(Depth::absolute(kit::theme::TOAST_DEPTH))
+				.position(Position::anchored(BOTTOM.0, BOTTOM.1).or(TOP.0, TOP.1).clear_of(pointer))
 				.width(WIDTH.into())
 				.height(Sizing::fit())
 				.clip(false)
@@ -89,12 +90,12 @@ async fn holder_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 	let mut depth = ctx.proactive(move |shell: &Shell| shell.toasts.placement(id).map(|placement| placement.depth));
 	loop {
 		if let Some(depth) = *depth.next().await {
-			holder.update_container(move |c| c.depth(depth)).await;
+			holder.update_container(move |c| c.depth(Depth::absolute(kit::theme::TOAST_DEPTH + depth))).await;
 		}
 	}
 }
 
-/// One toast's card: an icon in the level's color, the title over the detail, a count once the message repeats, and a
+/// One toast's card: an icon in its tone's color, the title over the detail, a count once the message repeats, and a
 /// close button. It follows the pointer, so the stack spreads out, and eases toward its placement.
 async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 	let Some(toast) = ctx
@@ -103,10 +104,11 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 	else {
 		return;
 	};
-	let (color, badge) = match toast.level {
-		log::Level::Error => (ERROR, icons::TOAST_ERROR),
-		log::Level::Warn => (WARNING, icons::TOAST_WARNING),
-		_ => (INFO, icons::TOAST_NOTE),
+	let (color, badge) = match toast.tone {
+		Tone::Done => (ACCENT, icons::TOAST_DONE),
+		Tone::Note => (INFO, icons::TOAST_NOTE),
+		Tone::Warning => (WARNING, icons::TOAST_WARNING),
+		Tone::Error => (ERROR, icons::TOAST_ERROR),
 	};
 	let mut card = ctx
 		.element("card")
@@ -297,5 +299,27 @@ mod tests {
 		assert_eq!(post_with_pointer_at(&mut engine, (100.0, 100.0), "Clear."), Some(Corner::Bottom));
 		let first = &engine.ctx().toasts.list()[0];
 		assert_eq!(first.corner, Some(Corner::Top), "a toast left its corner after the pointer moved away");
+	}
+
+	#[test]
+	fn a_toast_shows_over_a_panel_in_its_corner() {
+		let mut engine = Engine::with_context(Shell::new(Size::new(800, 600), icons::defaults()));
+		engine.mount(async |ctx| {
+			ctx.element("panel")
+				.container(|c| c.size(Sizing::full()).style([solid(MUTED)]))
+				.await;
+			toasts(ctx).await
+		});
+		for message in ["Behind.", "Front."] {
+			post_with_pointer_at(&mut engine, (100.0, 100.0), message);
+		}
+		let render = engine.render();
+		let depth = |text: &str| {
+			let text = render.texts().find(|shown| shown.content == text);
+			text.expect("the toast shows its message").placement.position.z()
+		};
+		let panel = render.elements().find(|element| element.placement.size == Size::new(800, 600));
+		assert!(depth("Behind.") > panel.expect("the panel shows").placement.position.z());
+		assert!(depth("Front.") > depth("Behind."), "the newest toast is in front");
 	}
 }

@@ -22,8 +22,6 @@ pub(crate) const HEIGHT: f32 = ROW_HEIGHT * 3.0 + GAP * 2.0;
 const ITEM_PADDING: f32 = 8.0;
 /// How far below its place the menu starts as it arrives.
 const RISE: f32 = 16.0;
-/// The depth of the menu: lowest among UI layers so drawers cover it as they arrive and toasts cover both.
-const MENU_DEPTH: i32 = i32::MIN + 1;
 
 /// Shows the menu while the main screen is the top layer, for as long as the shell runs.
 pub(super) async fn home(ctx: &mut EvaluationContext<Shell>) {
@@ -49,7 +47,7 @@ async fn menu(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
 		.container(|c| {
 			c.role(crate::ui::Role::Group)
 				.label("Main screen")
-				.depth(MENU_DEPTH)
+				.depth(kit::theme::MENU_DEPTH)
 				.width(WIDTH.into())
 				.height(HEIGHT.into())
 				.flow(flow::column_with_gap(GAP))

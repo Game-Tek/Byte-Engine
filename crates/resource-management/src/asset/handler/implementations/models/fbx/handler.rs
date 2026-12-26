@@ -224,6 +224,10 @@ impl AssetHandler for FBXAssetHandler {
 		u64::from(self.lightmap_uvs)
 	}
 
+	fn ignored_settings(&self) -> &'static [&'static str] {
+		ignored_mesh_settings(self.lightmap_uvs)
+	}
+
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let allocator = context.allocator();
 

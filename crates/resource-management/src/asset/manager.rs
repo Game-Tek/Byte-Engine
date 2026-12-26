@@ -560,6 +560,15 @@ impl AssetManager {
 			.map_or(&[], |handler| handler.classes(asset_type))
 	}
 
+	/// Returns the settings the bake of `id` ignores, as its handler names them; none when no handler bakes it.
+	fn ignored_settings(&self, id: &str) -> &'static [&'static str] {
+		let id = ResourceId::new(id);
+		self.asset_handlers
+			.iter()
+			.find(|handler| handler.can_handle(id.get_asset_type()))
+			.map_or(&[], |handler| handler.ignored_settings())
+	}
+
 	/// Reads raw source bytes for `id` (pair with [`Self::write_source`]).
 	pub async fn read_source(&self, id: &str) -> Result<Vec<u8>, String> {
 		let url = ResourceId::new(id);
@@ -609,6 +618,7 @@ impl AssetManager {
 			semantic,
 			settings,
 			sidecar,
+			ignored: self.ignored_settings(id),
 		})
 	}
 
@@ -617,7 +627,7 @@ impl AssetManager {
 	/// Change one of the settings with [`Self::set_setting`].
 	pub async fn model(&self, id: &str) -> Result<asset::ModelSource, String> {
 		let own = self.own_settings(id).await?;
-		gltf::describe_gltf(self.storage_backend.as_ref(), ResourceId::new(id), own).await
+		gltf::describe_gltf(self.storage_backend.as_ref(), ResourceId::new(id), own, self.ignored_settings(id)).await
 	}
 
 	/// Sets the key at `path` in the settings of the image, model, or mesh part `id`, or removes it for `None`, which

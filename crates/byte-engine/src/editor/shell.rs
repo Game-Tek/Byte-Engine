@@ -6,7 +6,7 @@
 )]
 
 mod graph_view;
-mod drop_zone;
+mod docs;
 mod gym_view;
 mod hint_bar;
 pub(crate) mod home;
@@ -25,7 +25,7 @@ mod variant_view;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub(crate) use drop_zone::Dropping;
+pub(crate) use loading_view::Dropping;
 pub use panels::{Button, Label, Panel};
 pub(crate) use panels::{Mount, Registration};
 pub(crate) use resource_panels::{fits, open_room};
@@ -70,6 +70,8 @@ pub(crate) enum ShellAction {
 	RemoveImport,
 	EditVariant(String, serde_json::Value),
 	OpenPalette(crate::editor::views::palette::Scope),
+	/// Opens a section of the online docs, by its path for [`crate::online_docs_url`].
+	OpenDocs(&'static str),
 	CopyText(String),
 	TurnPreview([f32; 2], [f32; 2]),
 	ZoomPreview(f32),
@@ -281,14 +283,14 @@ const ICON_GAP: u32 = ROW_PADDING as u32;
 pub(crate) const DRAWERS_WIDTH: f32 = SLIM_WIDTH + PANEL_WIDTH;
 /// The width of what either drawer holds, inside its insets.
 pub(crate) const CONTENT_WIDTH: f32 = PANEL_WIDTH - INSET * 2.0;
+/// The width of the rows in the blocks of the entity's drawer.
+const ROWS_WIDTH: f32 = kit::rows_width(CONTENT_WIDTH);
 /// How far down the scene drawer its list starts, level with the name at the top of the entity's drawer.
 const LIST_TOP: f32 = INSET;
 /// The size of the button that deletes the selected entity.
 const DELETE_SIZE: f32 = 24.0;
-/// The gap between the blocks of the entity's drawer.
-const BLOCK_GAP: f32 = 12.0;
 /// The width of the name before each row of the transform block.
-const ROW_LABEL_WIDTH: f32 = 54.0;
+const ROW_LABEL_WIDTH: f32 = 48.0;
 /// The size of the icon on a list's row.
 const ICON_SIZE: f32 = 14.0;
 const TOOL_WIDTH: f32 = 64.0;
@@ -359,9 +361,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	root.element("playback").component(async |ctx| playback(ctx).await).await;
 	root.element("home").component(async |ctx| home::home(ctx).await).await;
 
-	// The gym's panel goes under the palette, which finds the gym's waypoints over it.
 	root.element("gym").component(async |ctx| gym_view::gym_view(ctx).await).await;
-	root.element("palette").component(async |ctx| palette_view(ctx).await).await;
 	root.element("toasts").component(async |ctx| toasts::toasts(ctx).await).await;
 	root.element("preparing")
 		.component(async |ctx| hint_bar::preparing(ctx).await)
@@ -369,7 +369,8 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	root.element("hints")
 		.component(async |ctx| hint_bar::hint_bar(ctx).await)
 		.await;
-	root.element("drop").component(async |ctx| drop_zone::drop_zone(ctx).await).await;
+	// Over everything but the toasts, which it covers while files are dragged over the window.
+	root.element("palette").component(async |ctx| palette_view(ctx).await).await;
 
 	// The editor starts closed, with the drawer hidden; the engine moves it whenever the editor opens or closes.
 	let mut gone = true;
@@ -716,11 +717,12 @@ pub(crate) fn typing(shell: &mut Shell, on: bool) {
 	}
 }
 
-/// Command palette overlay; mounted fresh on open and removed on close so search and focus reset cleanly.
+/// Command palette overlay, which files dragged over the window open too; mounted fresh on open and removed on close so
+/// search and focus reset cleanly.
 async fn palette_view(ctx: &mut EvaluationContext<Shell>) {
 	loop {
 		// Waiting on the layer reads it only when the shell changed, so a closed view asks for no frames.
-		let mut open = ctx.proactive(|shell: &Shell| shell.layers.palette().is_some());
+		let mut open = ctx.proactive(|shell: &Shell| shell.dropping.is_some() || shell.layers.palette().is_some());
 		while !*open.next().await {}
 		let mut frame = palette_panel(ctx).await;
 		frame.remove().await;
@@ -749,6 +751,8 @@ struct Search {
 
 impl Page {
 	/// Declares page number `index` in `track`, which slides in `from` that many of its widths away.
+	///
+	/// A `loading` page stands in the track's middle, whatever its size, and takes no part in how tall it fits.
 	async fn declare(track: &mut EvaluationContext<Shell>, index: usize, loading: bool, from: f32) -> Self {
 		let mut element = track
 			.element(("page", index))
@@ -756,6 +760,7 @@ impl Page {
 				let c = c.width(palette::WIDTH.into()).clip(false).transform(slid(from));
 				if loading {
 					c.height(LOADING_HEIGHT.into())
+						.position(Position::anchored(Anchor::Center(0.0), Anchor::Center(0.0)))
 				} else {
 					c.height(Sizing::fit())
 						.padding(palette::INSET, palette::INSET)
@@ -782,6 +787,41 @@ impl Page {
 		slide.set_target(0.0).await;
 		Self { element, slide, search }
 	}
+}
+
+/// The `Room` enum is how much of the window the palette's one panel takes. It resizes from the one to the other.
+#[derive(Clone, Copy, PartialEq)]
+enum Room {
+	/// As much as its page needs.
+	Page,
+	/// All of it, as the area to drop the files on that are dragged over it; `taken` says whether a drop adds something.
+	DropArea { taken: bool },
+	/// As much as the window that takes the palette's place, in that window's color.
+	ResourceWindow,
+}
+
+/// How the palette's panel stands: its width, height, and place from the top, and from 0 to 1 how much it has of the
+/// color of the window that takes its place, and how much it's the drop area; and that area's color.
+type Shape = ([f32; 5], RGBA);
+
+/// The panel around a page `height` tall.
+fn page_shape(height: f32) -> Shape {
+	([palette::WIDTH, height, palette::TOP, 0.0, 0.0], ACCENT)
+}
+
+/// Heads `shape` to `target`: over the time of a slide between pages, or, to or from filling the window, over a longer one.
+fn reshape(shape: &mut Animation<Shape, Easing>, target: Shape) {
+	if shape.target() == target {
+		return;
+	}
+	let across = [shape.current(), target].iter().any(|([.., mat, area], _)| mat + area > 0.0);
+	shape.set_motion(match across {
+		// From rest it gathers speed. Turned to another target on its way, it goes on without stopping first.
+		true if shape.is_settled() => crate::ui::ease_in_out(palette::GROW.as_secs_f32()),
+		true => crate::ui::ease_out_cubic(palette::GROW.as_secs_f32()),
+		false => crate::ui::ease_out_cubic(palette::SLIDE),
+	});
+	shape.set_target(target);
 }
 
 /// Where a page draws while it's `from` of the palette's widths from its place.
@@ -857,6 +897,9 @@ impl Search {
 
 /// Declares the palette's panel, and shows in it what the open palette does, a [`Page`] at a time, until it closes. The
 /// panel has left when this returns it, to be removed.
+///
+/// Files dragged over the window are one of its pages, for which it fills the window as the area to drop them on. So a drop
+/// is a step like the others, which the same panel resizes and slides to.
 async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
 	let mut frame = kit::panel(ctx, "frame", |c| {
 		c.role(crate::ui::Role::Dialog)
@@ -867,8 +910,8 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			.transform(look(0.0, Edge::Top))
 	})
 	.await;
-	// The pages lie over each other in the track, which clips the ones on their way. It fits its page while that's in
-	// place, and moves from one page's height to the next as they slide.
+	// The pages lie over each other in the track, each centered across it, and it clips the ones on their way. It fits its
+	// page while that's in place, and moves from one page's height to the next as they slide.
 	let mut track = frame
 		.element("track")
 		.container(|c| {
@@ -877,7 +920,10 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 				.corner_radius(CORNER)
 				.corner_exponent(SQUIRCLE)
 				.clip(true)
-				.flow(|input: FlowInput| FlowOutput::new(input.cursor(), input.cursor()))
+				.flow(|input: FlowInput| {
+					let left = input.cursor().x() + (input.parent_size().x() - input.child_size().x()) * 0.5;
+					FlowOutput::new(Offset::new(left, input.cursor().y()), input.cursor())
+				})
 		})
 		.await;
 	// The color of the window that takes the palette's place, which it takes on as it grows.
@@ -900,16 +946,20 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	arrival
 		.update(|arrival| drawer::head(arrival, true, palette::ENTER, palette::EXIT))
 		.await;
-	// The panel's width, height, and place from the top, and how much of the window's color it has.
-	let rest = |height: f32| [palette::WIDTH, height, palette::TOP, 0.0];
 	let shape = ctx
 		.animation(
-			Animation::new(rest(0.0), crate::ui::ease_out_cubic(palette::SLIDE)),
+			Animation::new(page_shape(0.0), crate::ui::ease_out_cubic(palette::SLIDE)),
 			move |frame, v| {
-				let [width, height, top, mat] = v.current;
+				let ([width, height, top, mat, area], accent) = v.current;
 				frame.update_container(track_id, |c| c.width(width.into()).height(height.into()));
 				frame.update_container(frame_id, |c| {
-					c.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(top)))
+					let c = c.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(top)));
+					// At rest it blurs nothing behind it.
+					if area > 0.0 {
+						c.style(theme::drop_area(area, accent))
+					} else {
+						c.style(theme::panel())
+					}
 				});
 				frame.update_container(mat_id, |c| c.opacity(mat));
 			},
@@ -920,7 +970,8 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	// The page that shows, by its scope's, and the one sliding out.
 	let mut current: Option<(u8, Page)> = None;
 	let mut leaving: Option<Page> = None;
-	let mut grown = false;
+	// Whether the track fits its page on its own, rather than having the size `shape` gives it.
+	let mut fits = true;
 	let mut shown = None;
 	// The page's extent the shell was last told.
 	let mut known = LayoutExtent::default();
@@ -928,34 +979,47 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	let mut state = ctx.proactive(|shell: &Shell| {
 		let layers = &shell.layers;
 		let setting = layers.setting().map(|setting| setting.revision);
+		let palette = layers.palette();
+		let revision = (palette.map(|palette| palette.revision), layers.revision, setting, shell.thumbnail_revision);
+		if let Some(dropping) = &shell.dropping {
+			return Some((palette::LOADING_PAGES[0], Room::DropArea { taken: dropping.taken }, revision, shell.viewport));
+		}
 		let grows = layers.import().is_some_and(|import| matches!(import.step, palette::Step::Opening { .. }));
-		layers.palette().map(|palette| {
-			let revision = (palette.revision, layers.revision, setting, shell.thumbnail_revision);
-			(palette.scope.page(), grows, revision)
-		})
+		let room = if grows { Room::ResourceWindow } else { Room::Page };
+		palette.map(|palette| (palette.scope.page(), room, revision, shell.viewport))
 	});
 	state.next().await;
-	while let Some(Some((kind, grows, revision))) = state.latest().copied() {
+	while let Some(Some((kind, room, revision, viewport))) = state.latest().copied() {
+		let opens = current.is_none();
+		let loading = palette::LOADING_PAGES.contains(&kind);
 		if current.as_ref().is_none_or(|(shown, _)| *shown != kind) {
+			if loading && room == Room::Page && current.is_some() {
+				// The next step waits for work that started already. When that ends before the slide to it would begin,
+				// the palette goes straight on to what it was for.
+				select! {
+					_ = state.next() => continue,
+					_ = ctx.wait(loading_view::GRACE) => {},
+				}
+			}
 			let before = current.take();
-			// Going back to pick another folder is the one step back.
+			// Going back to pick another folder is a step back, and so is dragging other files over an open palette.
 			let from = match &before {
 				None => 0.0,
 				Some((4, _)) if kind == 2 => -1.0,
+				Some(_) if matches!(room, Room::DropArea { .. }) => -1.0,
 				Some(_) => 1.0,
 			};
 			if let Some((_, page)) = before {
+				if fits {
+					// The track leaves the page's height for the next one's, which its extent tells.
+					shape.snap(page_shape(known.size.y())).await;
+					fits = false;
+				}
+				page.slide.set_target(-from).await;
 				if let Some(mut gone) = leaving.replace(page) {
 					gone.element.remove().await;
-				} else {
-					// The track leaves the page's height for the next one's, which its extent tells.
-					shape.snap(rest(known.size.y())).await;
-				}
-				if let Some(page) = &leaving {
-					page.slide.set_target(-from).await;
 				}
 			}
-			let loading = matches!(kind, 1 | 3);
 			current = Some((kind, Page::declare(&mut track, pages, loading, from).await));
 			pages += 1;
 			known = LayoutExtent::default();
@@ -964,21 +1028,27 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 		let Some((_, page)) = &mut current else {
 			break;
 		};
-		if grows && !grown {
-			grown = true;
-			if leaving.is_none() {
-				shape.snap(rest(known.size.y())).await;
+		// Where the panel heads at once; around a page that asks, it waits for the page's extent.
+		let target = match room {
+			Room::DropArea { taken } => {
+				let [width, height] = [viewport.x(), viewport.y()].map(|side| side - MARGIN * 2.0);
+				Some(([width, height, MARGIN, 0.0, 1.0], if taken { ACCENT } else { DANGER }))
 			}
-			page.element.update_container(|c| c.size(Sizing::full())).await;
-			let viewport = ctx.with(|shell: &mut Shell| shell.viewport).await;
-			let [width, height] = crate::editor::RESOURCE_WINDOW.map(|side| side as f32);
-			let (width, height) = (width.min(viewport.x()), height.min(viewport.y()));
-			shape
-				.update(|shape| {
-					shape.set_motion(crate::ui::ease_in_out(palette::GROW.as_secs_f32()));
-					shape.set_target([width, height, (viewport.y() - height) * 0.5, 1.0]);
-				})
-				.await;
+			Room::ResourceWindow => {
+				let [width, height] = crate::editor::RESOURCE_WINDOW.map(|side| side as f32);
+				let (width, height) = (width.min(viewport.x()), height.min(viewport.y()));
+				Some(([width, height, (viewport.y() - height) * 0.5, 1.0, 0.0], ACCENT))
+			}
+			Room::Page if loading => Some(page_shape(LOADING_HEIGHT)),
+			Room::Page => None,
+		};
+		if let Some(target) = target {
+			if opens {
+				shape.snap(target).await;
+			} else {
+				shape.update(|shape| reshape(shape, target)).await;
+			}
+			fits = false;
 		}
 		if shown != Some(revision) {
 			shown = Some(revision);
@@ -990,6 +1060,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			Some(Search { field, .. }) => (Some(field.input.on_text_edit()), Some(field.input.focus_change(true))),
 			None => (None, None),
 		};
+		let settles = !fits && leaving.is_none() && page.search.is_some() && known != LayoutExtent::default();
 		select! {
 			_ = state.next() => {},
 			edit = when(edit).fuse() => {
@@ -1018,8 +1089,8 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			extent = page.element.extent_change(known) => {
 				known = extent;
 				let height = extent.size.y();
-				if leaving.is_some() && !grown {
-					shape.set_target(rest(height)).await;
+				if !fits && page.search.is_some() {
+					shape.update(|shape| reshape(shape, page_shape(height))).await;
 				}
 				ctx.with(move |shell: &mut Shell| shell.palette_height = height).await;
 			},
@@ -1027,9 +1098,11 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 				if let Some(mut gone) = leaving.take() {
 					gone.element.remove().await;
 				}
-				if !grown {
-					track.update_container(|c| c.height(Sizing::fit())).await;
-				}
+			},
+			// Around a page that asks, the panel then follows what the page finds.
+			_ = when(settles.then(|| shape.settled())).fuse() => {
+				track.update_container(|c| c.height(Sizing::fit())).await;
+				fits = true;
 			},
 		}
 	}
@@ -1411,7 +1484,7 @@ async fn entity_drawer(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shel
 		.update_container(|c| {
 			// Past the part under the scene drawer.
 			c.transform(Transform::identity().translate_x(SLIM_WIDTH))
-				.flow(flow::column_with_gap(BLOCK_GAP as u32))
+				.flow(flow::column_with_gap(theme::SECTION_GAP))
 		})
 		.await;
 
@@ -1428,7 +1501,7 @@ async fn entity_drawer(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shel
 				.height(Sizing::fill())
 				.clip(true)
 				.scroll(Scroll::y())
-				.flow(flow::column_with_gap(BLOCK_GAP as u32))
+				.flow(flow::column_with_gap(theme::SECTION_GAP))
 		})
 		.await;
 	// The bar fits in the inset, beside the blocks, so none makes way.
@@ -1465,8 +1538,8 @@ async fn title(panel: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell>
 
 /// The transform block: a row of three fields for each of the position, rotation, and scale.
 async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
-	let width = CONTENT_WIDTH;
-	let (mut transform_block, _) = kit::block(blocks, "transform", "Transform", width).await;
+	let width = ROWS_WIDTH;
+	let (mut transform_block, _) = docs::section(blocks, "transform", "Transform", None, CONTENT_WIDTH).await;
 	// Each row is one sunken well split three ways by two one-pixel dividers.
 	let vector_width = width - ROW_LABEL_WIDTH - 6.0;
 	let field_width = vector_width / 3.0;
@@ -1487,7 +1560,7 @@ async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationCon
 					.flow(flow::centered_row)
 			})
 			.await;
-		kit::label(&mut name, "text", *label, TextRole::Detail).await;
+		docs::name(&mut name, label, TextRole::Detail, Some(settings[0].docs())).await;
 		let mut vector = line
 			.element("vector")
 			.container(|c| {
@@ -1513,9 +1586,9 @@ async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationCon
 
 /// A camera's or light's settings block: the part's settings two to a row.
 async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> EvaluationContext<Shell> {
-	let width = CONTENT_WIDTH;
+	let width = ROWS_WIDTH;
 	let key = part.key();
-	let (mut block, _) = kit::block(blocks, key.as_str(), part.title, width).await;
+	let (mut block, _) = docs::section(blocks, key.as_str(), part.title, None, CONTENT_WIDTH).await;
 	let field_width = (width - 6.0) / 2.0;
 	let mut line = None;
 	for (index, setting) in part.settings().enumerate() {
@@ -1547,11 +1620,11 @@ async fn panel_block(
 	mount: panels::Mount,
 ) -> EvaluationContext<Shell> {
 	let key = format!("panel {index} {}", entity.id());
-	let (mut block, _) = kit::block(blocks, key.as_str(), title, CONTENT_WIDTH).await;
+	let (mut block, _) = docs::section(blocks, key.as_str(), title, None, CONTENT_WIDTH).await;
 	let mut column = block
 		.element("column")
 		.container(|c| {
-			c.width(CONTENT_WIDTH.into())
+			c.width(ROWS_WIDTH.into())
 				.height(Sizing::fit())
 				.flow(flow::column_with_gap(6))
 		})
@@ -1640,12 +1713,20 @@ async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Set
 	let mut shown: Option<Option<Option<f32>>> = None;
 	let mut text = String::new();
 	let mut current = ctx.proactive(move |shell: &Shell| shell.selection().map(|entity| setting.value(entity)));
+	let mut linking = ctx.proactive(docs::linking);
 	loop {
 		let event = select! {
 			event = field.scrub() => Some(event),
 			_ = current.next() => None,
+			linking = linking.next() => {
+				field.set_linking(*linking).await;
+				None
+			},
 		};
 		match event {
+			Some(kit::Scrub::Linked) => {
+				ctx.with(|shell: &mut Shell| shell.queue(ShellAction::OpenDocs(setting.docs()))).await;
+			}
 			Some(kit::Scrub::Pressed) => {
 				pressed = ctx
 					.with(move |shell: &mut Shell| shell.selection().map(|entity| (entity.clone(), setting.value(entity))))
@@ -2620,6 +2701,89 @@ mod tests {
 		assert_ne!(hit(&engine), before, "The wheel moves the properties.");
 		assert_eq!(top(&mut engine, "Delete entity"), Some(delete), "The title stays.");
 		assert_eq!(top(&mut engine, "camera 2"), Some(first), "The selected row stays.");
+	}
+
+	#[test]
+	fn one_panel_goes_from_the_drop_area_through_the_steps_of_an_import_without_a_jump() {
+		use crate::editor::views::layers::Layer;
+		use crate::editor::views::palette::{Import, Scope, State, Step};
+		use crate::simulation::time::MediaTime;
+		use crate::ui::{Engine, Size};
+
+		let size = Size::new(1280, 800);
+		let allocator = bumpalo::Bump::new();
+		let mut engine = Engine::with_context(super::Shell::new(size, super::icons::defaults()));
+		engine.mount(async |ctx| super::shell(ctx).await);
+		engine.ctx_mut().layers.push(Layer::Scene);
+		let files = vec![std::path::PathBuf::from("kit.glb")];
+		// Runs a second, and returns the panel's place and size in every frame of it.
+		let run = |engine: &mut Engine<super::Shell>| -> Vec<[f32; 4]> {
+			let mut frames = Vec::new();
+			for _ in 0..100 {
+				engine.advance_clock(MediaTime::from_millis(10));
+				engine.evaluate(size, &allocator);
+				if let Some(panel) = engine.find(["palette", "frame"]) {
+					let panel = panel.display;
+					frames.push([panel.x(), panel.y(), panel.width(), panel.height()]);
+				}
+			}
+			frames
+		};
+		let ask = |engine: &mut Engine<super::Shell>, step: Step| {
+			let folders = vec!["/".to_owned(), "props/".to_owned()];
+			let import = Import {
+				files: files.clone(),
+				holds: String::new(),
+				folders,
+				step,
+			};
+			let entries = crate::editor::import::choices(&import);
+			let layers = &mut engine.ctx_mut().layers;
+			layers.close(|layer| matches!(layer, Layer::Palette(_)));
+			layers.push(Layer::Palette(State::new(Scope::Import(import), entries, &[])));
+		};
+		let steady = |frames: &[[f32; 4]]| {
+			for pair in frames.windows(2) {
+				let most = (0..4).map(|side| (pair[1][side] - pair[0][side]).abs()).fold(0.0, f32::max);
+				assert!(most < 60.0, "the panel jumps by {most}: {pair:?}");
+			}
+		};
+		let near = |panel: [f32; 4], place: [f32; 4]| {
+			let off = (0..4).map(|side| (panel[side] - place[side]).abs()).fold(0.0, f32::max);
+			assert!(off < 0.5, "{panel:?} isn't at {place:?}");
+		};
+
+		engine.ctx_mut().dropping = Some(crate::editor::import::dropping(&files));
+		let area = *run(&mut engine).last().expect("files over the window open the panel");
+		let margin = super::MARGIN;
+		near(area, [margin, margin, 1280.0 - margin * 2.0, 800.0 - margin * 2.0]);
+
+		// The files are read before the panel has moved far, so it heads to the question with the reading skipped.
+		engine.ctx_mut().dropping = None;
+		ask(&mut engine, Step::Reading);
+		let mut frames = vec![area];
+		engine.advance_clock(MediaTime::from_millis(10));
+		engine.evaluate(size, &allocator);
+		ask(&mut engine, Step::Folder);
+		frames.extend(run(&mut engine));
+		steady(&frames);
+		let [left, top, width, height] = frames[frames.len() - 1];
+		let left_of = |width: f32| (1280.0 - width) * 0.5;
+		near([left, top, width, 0.0], [left_of(super::palette::WIDTH), super::palette::TOP, super::palette::WIDTH, 0.0]);
+		assert!(height > super::palette::FIELD_HEIGHT + super::palette::ROW_HEIGHT * 2.0, "both folders show");
+		let page: [crate::ui::ElementKey; 4] = ["palette".into(), "frame".into(), "track".into(), ("page", 1usize).into()];
+		let page = engine.find(page).expect("the second page asks for the folder").display;
+		near([page.x(), page.y(), page.width(), page.height()], [left, top, width, height]);
+
+		// Other files dragged over it take the same panel back to the area, and it returns once they leave.
+		engine.ctx_mut().dropping = Some(crate::editor::import::dropping(&[]));
+		let frames = run(&mut engine);
+		steady(&frames);
+		near(frames[frames.len() - 1], area);
+		engine.ctx_mut().dropping = None;
+		let frames = run(&mut engine);
+		steady(&frames);
+		near(frames[frames.len() - 1], [left, top, width, height]);
 	}
 
 	#[test]

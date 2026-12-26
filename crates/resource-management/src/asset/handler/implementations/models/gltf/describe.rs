@@ -27,6 +27,8 @@ pub struct ModelSource {
 	/// The settings the asset's own file holds, or `None` when it has none. The rest of [`settings`](Self::settings)
 	/// comes from directory defaults and the engine.
 	pub own: Option<serde_json::Value>,
+	/// The settings its bake [ignores](crate::asset::handler::AssetHandler::ignored_settings), which a tool leaves out.
+	pub ignored: &'static [&'static str],
 }
 
 /// The `ModelNode` struct is one node of a [`ModelSource`], as a tool lists it to pick parts from.
@@ -110,11 +112,13 @@ pub(crate) async fn load_model_settings(
 	Ok((id.as_ref().to_string(), None, layered(defaults, own.cloned())))
 }
 
-/// Describes the glTF or mesh part `id`, whose own settings file holds `own`. The error is a whole message.
+/// Describes the glTF or mesh part `id`, whose own settings file holds `own` and whose bake ignores the settings
+/// `ignored`. The error is a whole message.
 pub(crate) async fn describe_gltf(
 	backend: &dyn StorageBackend,
 	id: ResourceId<'_>,
 	own: Option<serde_json::Value>,
+	ignored: &'static [&'static str],
 ) -> Result<ModelSource, String> {
 	let (source, part, settings) = load_model_settings(backend, id, own.as_ref()).await?;
 	let source_id = ResourceId::new(&source);
@@ -137,6 +141,7 @@ pub(crate) async fn describe_gltf(
 			hulls: Vec::new(),
 			settings: settings_in_effect,
 			own,
+			ignored,
 		});
 	}
 
@@ -193,6 +198,7 @@ pub(crate) async fn describe_gltf(
 		hulls,
 		settings: settings_in_effect,
 		own,
+		ignored,
 	})
 }
 

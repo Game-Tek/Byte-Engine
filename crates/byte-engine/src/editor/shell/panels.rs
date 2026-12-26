@@ -19,7 +19,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::{CONTENT_WIDTH, Shell, TOOL_HEIGHT};
+use super::{ROWS_WIDTH, Shell, TOOL_HEIGHT};
 use crate::core::handle::Handle;
 use crate::editor::kit::{self, theme::TextRole};
 use crate::ui::flow;
@@ -68,7 +68,7 @@ impl<'a> Panel<'a> {
 
 	/// The width of the panel's column, in pixels, for elements declared on [`Self::ui`].
 	pub fn width(&self) -> f32 {
-		CONTENT_WIDTH
+		ROWS_WIDTH
 	}
 
 	/// The panel's column, where its controls stack from the top, for declaring elements of your own, such as a bar
@@ -119,7 +119,7 @@ impl<'a> Panel<'a> {
 	pub async fn button(&mut self, label: &str) -> Button {
 		let key = self.next_key();
 		let button = kit::Button::declare(self.ctx, ("button", key), kit::Look::Raised, kit::Face::Label(label), |c| {
-			c.width(CONTENT_WIDTH.into()).height(TOOL_HEIGHT.into())
+			c.width(ROWS_WIDTH.into()).height(TOOL_HEIGHT.into())
 		})
 		.await;
 		Button { button }
@@ -130,7 +130,7 @@ impl<'a> Panel<'a> {
 		let mut line = self
 			.ctx
 			.element(("label", key))
-			.container(|c| c.width(CONTENT_WIDTH.into()).height(18.into()).flow(flow::centered_row))
+			.container(|c| c.width(ROWS_WIDTH.into()).height(18.into()).flow(flow::centered_row))
 			.await;
 		let text = kit::label(&mut line, "text", text, TextRole::Body).await;
 		Label { text }

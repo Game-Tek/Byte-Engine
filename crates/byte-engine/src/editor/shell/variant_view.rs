@@ -6,18 +6,15 @@
 
 use super::preview_view::preview;
 use super::resource_panels::{Drawer, Side, base, hold};
-use super::{Shell, typing};
+use super::{Shell, docs, typing};
 use crate::editor::kit::{self, theme::TextRole};
-use crate::editor::kit::theme::{MUTED, TEXT, solid};
+use crate::editor::kit::theme::{FIELD_HEIGHT, TEXT};
 use crate::editor::views::variant::{self, Kind};
-use crate::ui::flow;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::utils::r#async::select;
 
 /// How much of a parameter's row its field takes; the name takes the rest.
 const FIELD_SHARE: f32 = 0.6;
-/// The height of the line under the parameters that says where they're saved.
-const FOOTER_HEIGHT: f32 = 16.0;
 
 /// Shows the open variant's layers while a variant is open, declaring them again when the window resizes.
 pub(super) async fn variant_view(ctx: &mut EvaluationContext<Shell>) {
@@ -54,12 +51,14 @@ async fn parameters_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 		.await;
 	let mut drawer = Drawer::declare(ctx, Side::Right, &name, &parent).await;
 	let width = drawer.width;
-	let (mut rows, _) = kit::block(&mut drawer.content, "parameters", "Parameters", width).await;
+	let (mut rows, _) = docs::section(&mut drawer.content, "parameters", "Parameters", None, width).await;
+	let inner = kit::rows_width(width);
 	for index in 0..count {
 		rows.element(("parameter", index))
-			.component(async move |ctx| parameter_row(ctx, index, width).await)
+			.component(async move |ctx| parameter_row(ctx, index, inner).await)
 			.await;
 	}
+	kit::rule(&mut drawer.content, width).await;
 	drawer
 		.content
 		.element("footer")
@@ -84,7 +83,7 @@ async fn parameter_row(ctx: &mut EvaluationContext<Shell>, index: usize, width: 
 		return;
 	};
 	let field_width = (width * FIELD_SHARE).floor();
-	let mut line = kit::labelled_row(ctx, &name, width, width - field_width).await;
+	let mut line = docs::labelled_row(ctx, &name, "reference/assets/bema#values", [width, FIELD_HEIGHT], width - field_width).await;
 	let label = name.clone();
 	let mut field = kit::Field::declare(&mut line, "well", field_width, true, TextRole::Value, None, move |c| c.label(label)).await;
 	let mut shown = None;
@@ -118,20 +117,7 @@ async fn parameter_row(ctx: &mut EvaluationContext<Shell>, index: usize, width: 
 
 /// The line under the parameters that says which file, `file`, a change is saved in.
 async fn footer(ctx: &mut EvaluationContext<Shell>, file: &str, width: f32) {
-	let mut line = ctx
-		.element("line")
-		.container(|c| {
-			c.width(width.into())
-				.height(FOOTER_HEIGHT.into())
-				.padding(2.0, 0.0)
-				.flow(flow::centered_row)
-		})
-		.await;
-	line.element("text")
-		.text(&format!("A change saves to {file}"), |t| {
-			t.font_size(11.0).style([solid(MUTED)])
-		})
-		.await;
+	kit::footer(ctx, format_args!("A change saves to {file}"), width).await;
 	// The file doesn't change while the variant is open.
 	std::future::pending::<()>().await;
 }

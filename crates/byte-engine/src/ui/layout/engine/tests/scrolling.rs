@@ -191,6 +191,21 @@ fn scroll_to_moves_hits_at_once_and_a_wait_sees_the_drawing_catch_up() {
 }
 
 #[test]
+fn a_scroll_to_before_the_first_layout_starts_the_content_there() {
+	let mut engine = list(Scroll::y());
+	engine.ctx_mut().to = Some(Offset::new(0, 80));
+	frame(&mut engine, MediaTime::ZERO);
+	assert_eq!(first_row(&engine), (-80.0, -80.0));
+	assert!(settle(&mut engine, 5));
+
+	// Past the end, it starts at the end.
+	let mut engine = list(Scroll::y());
+	engine.ctx_mut().to = Some(Offset::new(0, 500));
+	frame(&mut engine, MediaTime::ZERO);
+	assert_eq!(first_row(&engine), (-140.0, -140.0));
+}
+
+#[test]
 fn reduced_motion_draws_a_scroll_to_in_place_at_once() {
 	let mut engine = list(Scroll::y());
 	engine.set_motion(MotionPreference::Reduced);

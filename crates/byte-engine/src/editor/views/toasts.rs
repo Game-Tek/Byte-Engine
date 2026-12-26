@@ -46,12 +46,33 @@ impl Corner {
 	}
 }
 
-/// The `Toast` struct is one warning or error the stack shows.
+/// The `Tone` enum is what kind of news a toast brings, which picks its color and badge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tone {
+	/// What the user asked for is done, such as a saved level.
+	Done,
+	/// Something to know, such as that there's nothing to undo.
+	Note,
+	Warning,
+	Error,
+}
+
+impl From<log::Level> for Tone {
+	fn from(level: log::Level) -> Self {
+		match level {
+			log::Level::Error => Self::Error,
+			log::Level::Warn => Self::Warning,
+			_ => Self::Note,
+		}
+	}
+}
+
+/// The `Toast` struct is one message the stack shows.
 #[derive(Clone, Debug)]
 pub(crate) struct Toast {
 	/// Names the toast's card, which stays the same while it moves through the stack.
 	pub(crate) id: u64,
-	pub(crate) level: log::Level,
+	pub(crate) tone: Tone,
 	/// The message's first sentence: what happened.
 	pub(crate) title: String,
 	/// The rest of the message's first line, such as the likely cause.
@@ -95,12 +116,13 @@ pub(crate) struct Toasts {
 }
 
 impl Toasts {
-	/// Shows `message` at `level`, or, when a showing toast already says it, counts it again and brings that toast
+	/// Shows `message` in `tone`, which a log's level stands for too, or, when a showing toast already says it, counts it again and brings that toast
 	/// back to the front with its full time.
-	pub(crate) fn post(&mut self, level: log::Level, message: &str) {
+	pub(crate) fn post(&mut self, tone: impl Into<Tone>, message: &str) {
+		let tone = tone.into();
 		let (title, detail) = split(message);
 		let repeated = self.list.iter().position(|toast| {
-			toast.leaving.is_none() && toast.level == level && toast.title == title && toast.detail == detail
+			toast.leaving.is_none() && toast.tone == tone && toast.title == title && toast.detail == detail
 		});
 		let toast = match repeated {
 			Some(index) => {
@@ -113,7 +135,7 @@ impl Toasts {
 				self.next_id += 1;
 				Toast {
 					id: self.next_id,
-					level,
+					tone,
 					title: title.to_string(),
 					detail: detail.to_string(),
 					count: 1,

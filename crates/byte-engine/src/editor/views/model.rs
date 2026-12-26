@@ -5,7 +5,7 @@
 //! what the rows say; see [`Model::describe`].
 
 use resource_management::asset::import::ModelPart;
-use resource_management::asset::settings::with_setting;
+use resource_management::asset::settings::{is_ignored, with_setting};
 use crate::editor::kit::Choice;
 use resource_management::asset::{ModelMaterialBinding, ModelNode, ModelSource};
 use serde_json::Value;
@@ -46,6 +46,28 @@ pub(crate) struct Row {
 	pub(crate) control: Control,
 }
 
+impl Row {
+	/// The section of the online docs that defines the setting, for [`crate::online_docs_url`].
+	pub(crate) fn docs(&self) -> &'static str {
+		let key = |index: usize| self.path.get(index).map_or("", String::as_str);
+		match (key(0), key(1)) {
+			("lods", "preserve_area") => "reference/assets#preserved-area",
+			("lods", _) => "reference/assets#detail-levels",
+			("precision", _) => "reference/assets#precision",
+			("lightmap_uvs", _) => "reference/assets#lightmap-uvs",
+			("images", "coverage") => "reference/assets#coverage",
+			("images", _) => "reference/assets#settings",
+			("impostor", _) => "reference/rendering/impostors#asset-description",
+			("hulls", _) if matches!(self.control, Control::Fixed(_)) => "reference/assets/hulls#authored-sets",
+			("hulls", _) => "reference/assets/hulls#generated-sets",
+			("asset", _) => "reference/assets#material-bindings",
+			("default_resource", _) => "reference/assets#skeletal-models",
+			("root_bone", _) => "reference/assets#root-bone",
+			_ => "reference/assets#sidecars",
+		}
+	}
+}
+
 /// The `Group` struct is a titled block of a model's settings.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Group {
@@ -53,35 +75,39 @@ pub(crate) struct Group {
 	/// The key a reset removes, which brings back all the group's defaults; `None` for a group that holds more than
 	/// settings with defaults.
 	pub(crate) reset: Option<&'static str>,
+	/// The setting that turns the whole group on, which its header holds as a switch. While it's off, the group shows no
+	/// rows. `None` for a group that's always on.
+	pub(crate) switch: Option<Row>,
 	pub(crate) rows: Vec<Row>,
 }
 
 /// A change to one key of a model's own settings: its path, and its value, or `None` to remove it.
 pub(crate) type Edit = (Vec<String>, Option<Value>);
 
-const LODS: &[(&str, &str, Control)] = &[
-	("enabled", "Enabled", Control::Switch),
+/// A setting a group lists: its key, its name, and how its row changes it.
+type Listed = (&'static str, &'static str, Control);
+
+const LODS: &[Listed] = &[
 	("max_levels", "Most levels", Control::Number),
 	("max_error", "Largest error", Control::Number),
 	("lock_borders", "Lock borders", Control::Switch),
 	("preserve_area", "Keep area", Control::Decided("per material")),
 ];
-const PRECISION: &[(&str, &str, Control)] = &[
+const PRECISION: &[Listed] = &[
 	("position_step", "Position step (m)", Control::Number),
 	("normals", "Normals", Control::Choice(None, &["octahedral", "full"])),
 ];
-const LIGHTMAP_UVS: &[(&str, &str, Control)] = &[
-	("enabled", "Enabled", Control::Switch),
+const LIGHTMAP_UVS: &[Listed] = &[
 	("source", "Source", Control::Choice(None, &["generated", "texture"])),
 	("resolution", "Resolution", Control::Number),
 ];
-const IMAGES: &[(&str, &str, Control)] = &[
+const IMAGES: &[Listed] = &[
 	("mips", "Mips", Control::Decided("per image")),
 	("compression", "Compression", Control::Decided("per image")),
 	("coverage", "Coverage", Control::Coverage),
 	("cpu_readable", "CPU readable", Control::Decided("per image")),
 ];
-const IMPOSTOR: &[(&str, &str, Control)] = &[
+const IMPOSTOR: &[Listed] = &[
 	(
 		"projection",
 		"Projection",
@@ -98,8 +124,8 @@ const IMPOSTOR: &[(&str, &str, Control)] = &[
 const GENERATED: &str = "Generated";
 
 /// The rows of the settings `key` holds.
-fn rows(key: &str, settings: &[(&str, &str, Control)]) -> Vec<Row> {
-	let row = |&(name, label, control): &(&str, &str, Control)| Row {
+fn rows(key: &str, settings: &[Listed]) -> Vec<Row> {
+	let row = |&(name, label, control): &Listed| Row {
 		label: label.to_owned(),
 		path: vec![key.to_owned(), name.to_owned()],
 		control,
@@ -107,35 +133,43 @@ fn rows(key: &str, settings: &[(&str, &str, Control)]) -> Vec<Row> {
 	settings.iter().map(row).collect()
 }
 
-/// The settings of `source`, in the order its window lists them. A part leaves out what's its model's.
+/// The settings of `source`, in the order its window lists them. A part leaves out what's its model's, and both leave
+/// out what the bake ignores.
 fn groups(source: &ModelSource) -> Vec<Group> {
 	let group = |title, key, settings| Group {
 		title,
 		reset: Some(key),
+		switch: None,
 		rows: rows(key, settings),
 	};
+	let switch = |path: &[&str], control| {
+		Some(Row {
+			label: "Enabled".to_owned(),
+			path: path.iter().map(|key| (*key).to_owned()).collect(),
+			control,
+		})
+	};
 	let mut groups = vec![
-		group("Detail levels", "lods", LODS),
+		Group {
+			switch: switch(&["lods", "enabled"], Control::Switch),
+			..group("Detail levels", "lods", LODS)
+		},
 		group("Precision", "precision", PRECISION),
-		group("Lightmap UVs", "lightmap_uvs", LIGHTMAP_UVS),
+		Group {
+			switch: switch(&["lightmap_uvs", "enabled"], Control::Switch),
+			..group("Lightmap UVs", "lightmap_uvs", LIGHTMAP_UVS)
+		},
 	];
 	let whole = source.part.is_none();
 	if whole {
 		groups.push(group("Images", "images", IMAGES));
 	}
 
-	let mut impostor = vec![Row {
-		label: "Enabled".to_owned(),
-		path: vec!["impostor".to_owned()],
-		control: Control::Block,
-	}];
-	if !source.settings["impostor"].is_null() {
-		impostor.extend(rows("impostor", IMPOSTOR));
-	}
 	groups.push(Group {
 		title: "Impostor",
 		reset: None,
-		rows: impostor,
+		switch: switch(&["impostor"], Control::Block),
+		rows: rows("impostor", IMPOSTOR),
 	});
 
 	let hull = |set: &str, control| Row {
@@ -162,6 +196,7 @@ fn groups(source: &ModelSource) -> Vec<Group> {
 	groups.push(Group {
 		title: "Hulls",
 		reset: None,
+		switch: None,
 		rows: hulls,
 	});
 
@@ -189,6 +224,7 @@ fn groups(source: &ModelSource) -> Vec<Group> {
 		groups.push(Group {
 			title: "Materials",
 			reset: None,
+			switch: None,
 			rows,
 		});
 	}
@@ -201,6 +237,7 @@ fn groups(source: &ModelSource) -> Vec<Group> {
 		groups.push(Group {
 			title: "Skeleton",
 			reset: None,
+			switch: None,
 			rows: vec![
 				row(
 					"default_resource",
@@ -211,6 +248,10 @@ fn groups(source: &ModelSource) -> Vec<Group> {
 			],
 		});
 	}
+	for group in &mut groups {
+		group.rows.retain(|row| !is_ignored(source.ignored, &row.path));
+	}
+	groups.retain(|group| !group.rows.is_empty());
 	groups
 }
 
@@ -302,6 +343,12 @@ impl Model {
 			Control::Block | Control::Hull => Some(!value.is_null()),
 			_ => None,
 		}
+	}
+
+	/// Whether the group titled `title` shows its rows: it's on, or has no switch.
+	pub(crate) fn expanded(&self, title: &str) -> bool {
+		let group = self.groups.iter().find(|group| group.title == title);
+		group.is_some_and(|group| group.switch.as_ref().and_then(|row| self.switched(row)).unwrap_or(true))
 	}
 
 	/// What `row` says its setting is; empty for a switch, which shows it.
@@ -485,6 +532,7 @@ mod tests {
 			hulls: vec!["cover".to_owned()],
 			settings,
 			own,
+			ignored: &[],
 		};
 		Model::new(source, Vec::new(), Vec::new())
 	}
@@ -494,6 +542,28 @@ mod tests {
 		group.rows.iter().find(|row| row.label == label).expect("the row shows")
 	}
 
+	fn switch<'a>(model: &'a Model, group: &str) -> &'a Row {
+		let group = model.groups.iter().find(|of| of.title == group).expect("the group shows");
+		group.switch.as_ref().expect("the group has a switch")
+	}
+
+	#[test]
+	fn a_group_turned_off_shows_no_rows_until_its_turned_on() {
+		let mut model = model(json!({ "lods": { "enabled": true }, "impostor": null }), None);
+		assert!(model.expanded("Precision"), "a group without a switch always shows its rows");
+		assert!(!model.expanded("Impostor"));
+
+		for expanded in [false, true] {
+			let edit = model.clicked(switch(&model, "Detail levels")).unwrap();
+			assert_eq!(edit.0, ["lods", "enabled"]);
+			model.edit("a.glb", &edit);
+			assert_eq!(model.expanded("Detail levels"), expanded);
+		}
+		let edit = model.clicked(switch(&model, "Impostor")).unwrap();
+		model.edit("a.glb", &edit);
+		assert!(model.expanded("Impostor"));
+	}
+
 	#[test]
 	fn a_typed_coverage_is_off_or_a_cutoff_from_zero_to_one() {
 		assert_eq!(parse_coverage(" off "), Some(false.into()));
@@ -501,6 +571,54 @@ mod tests {
 		assert_eq!(parse_coverage("0.5"), Some(0.5.into()));
 		assert_eq!(parse_coverage("1.5"), None);
 		assert_eq!(parse_coverage("half"), None);
+	}
+
+	#[test]
+	fn settings_the_bake_ignores_have_no_rows() {
+		let mut model = model(json!({}), Some(json!({ "lightmap_uvs": { "resolution": 128 } })));
+		row(&model, "Lightmap UVs", "Resolution");
+
+		let source = ModelSource {
+			ignored: &["lightmap_uvs", "images.compression"],
+			..model.source.clone()
+		};
+		model.describe(source);
+		assert!(!model.groups.iter().any(|group| group.title == "Lightmap UVs"));
+		let images = model.groups.iter().find(|group| group.title == "Images").unwrap();
+		let labels: Vec<_> = images.rows.iter().map(|row| row.label.as_str()).collect();
+		assert_eq!(labels, ["Mips", "Coverage", "CPU readable"]);
+	}
+
+	/// Settings that the schema leaves out are marked as errors in a code editor, though the bake takes them.
+	#[compio::test]
+	async fn the_model_schema_has_every_setting_with_its_default() {
+		use resource_management::asset::{
+			FileStorageBackend, handler::implementations::models::gltf::GLTFAssetHandler, manager::AssetManager,
+		};
+		use resource_management::resource::storage_backend::MemoryStorageBackend;
+
+		let directory = std::env::temp_dir().join(format!("byte-engine-model-schema-{}", std::process::id()));
+		std::fs::create_dir_all(&directory).unwrap();
+		std::fs::write(directory.join("a.gltf"), br#"{ "asset": { "version": "2.0" } }"#).unwrap();
+		std::fs::write(directory.join("a.gltf.bead"), b"{ impostor: {} }").unwrap();
+		let mut assets = AssetManager::new(FileStorageBackend::new(directory.clone()), MemoryStorageBackend::new());
+		assets.add_asset_handler(GLTFAssetHandler::default());
+		let settings = assets.model("a.gltf").await.map(|model| model.settings);
+		std::fs::remove_dir_all(&directory).unwrap();
+
+		let schema: Value = serde_json::from_str(include_str!("../../../assets/schemas/model.bead.schema.json")).unwrap();
+		for (group, defaults) in settings.unwrap().as_object().unwrap() {
+			let listed = &schema["properties"][group];
+			assert!(listed.is_object(), "{group}");
+			for (key, default) in defaults.as_object().unwrap() {
+				let listed = &listed["properties"][key];
+				assert!(listed.is_object(), "{group}.{key}");
+				// A setting without one default is decided per image or per material.
+				if !default.is_null() {
+					assert_eq!(&listed["default"], default, "{group}.{key}");
+				}
+			}
+		}
 	}
 
 	#[test]
@@ -567,12 +685,12 @@ mod tests {
 	fn an_inherited_impostor_is_dropped_with_null() {
 		let settings = json!({ "impostor": { "frames": 8 } });
 		let inherited = model(settings.clone(), Some(json!({})));
-		let enabled = row(&inherited, "Impostor", "Enabled");
+		let enabled = switch(&inherited, "Impostor");
 		assert_eq!(inherited.switched(enabled), Some(true));
 		assert_eq!(inherited.text(row(&inherited, "Impostor", "Frames")), "8");
 		assert_eq!(inherited.clicked(enabled).unwrap().1, Some(Value::Null));
 
 		let own = model(settings.clone(), Some(settings));
-		assert_eq!(own.clicked(row(&own, "Impostor", "Enabled")).unwrap().1, None);
+		assert_eq!(own.clicked(switch(&own, "Impostor")).unwrap().1, None);
 	}
 }

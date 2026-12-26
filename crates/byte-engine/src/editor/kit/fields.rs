@@ -4,7 +4,7 @@
 //! typed text takes a [`Typing`] hook, which it calls as the typing starts and ends, so the application can stand its
 //! shortcuts down meanwhile, such as the editor keeping Escape from closing it.
 
-use super::surfaces::{icon, text_style};
+use super::surfaces::{Name, icon, text_style};
 use super::theme::{self, CONTROL_CORNER, FIELD_HEIGHT, SQUIRCLE, TextRole, solid};
 use crate::rendering::Pointer;
 use crate::ui::layout::engine::EvaluationContext;
@@ -32,6 +32,7 @@ pub(crate) type Typing<C> = fn(&mut C, bool);
 /// of a vector.
 pub(crate) struct Field<C: 'static> {
 	pub(super) well: EvaluationContext<C>,
+	caption: Option<Name<C>>,
 	/// The value's place in the well, which the typed text takes while there is one.
 	slot: EvaluationContext<C>,
 	value: EvaluationContext<C>,
@@ -42,6 +43,10 @@ pub(crate) struct Field<C: 'static> {
 	hovered: bool,
 	/// Whether the pointer dragged since it last pressed, which tells a scrub's release from a click.
 	dragged: bool,
+	/// Whether a press on the field follows its caption's link.
+	linking: bool,
+	/// Whether the pointer pressed the field as a link, so a drag leaves the value alone.
+	link: bool,
 }
 
 impl<C: 'static> Field<C> {
@@ -79,19 +84,13 @@ impl<C: 'static> Field<C> {
 				setup(c)
 			})
 			.await;
-		if let Some((caption, color)) = caption {
-			well.element("caption")
-				.container(|c| {
-					c.width(Sizing::fit())
-						.height(Sizing::full())
-						.padding(SLOT_PADDING, 0.0)
-						.flow(flow::centered_row)
-				})
-				.await
-				.element("text")
-				.text(caption, |t| text_style(TextRole::Detail)(t).style([solid(color)]))
-				.await;
-		}
+		let caption = match caption {
+			// The value's place has room of its own beside the caption.
+			Some((caption, color)) => {
+				Some(Name::declare(&mut well, caption, TextRole::Detail, color, |c| c.padding(SLOT_PADDING * 0.5, 0.0)).await)
+			}
+			None => None,
+		};
 		// What the caption leaves of the well.
 		let mut rest = well
 			.element("rest")
@@ -118,6 +117,7 @@ impl<C: 'static> Field<C> {
 		let value = slot.element("value").text("", text_style(role)).await;
 		Self {
 			well,
+			caption,
 			slot,
 			value,
 			shown: String::new(),
@@ -125,6 +125,8 @@ impl<C: 'static> Field<C> {
 			framed,
 			hovered: false,
 			dragged: false,
+			linking: false,
+			link: false,
 		}
 	}
 
@@ -147,31 +149,57 @@ impl<C: 'static> Field<C> {
 		.fuse()
 	}
 
-	/// Waits for the pointer to press, drag, or let go of the field, lifting it while the pointer is over it.
+	/// Waits for the pointer to press, drag, or let go of the field, lifting it while the pointer is over it. A press
+	/// while its caption is a link, as [`Self::set_linking`] says, only follows the link.
 	pub(crate) fn scrub(&mut self) -> impl FusedFuture<Output = Scrub> + '_ {
 		async move {
 			loop {
 				let well = &mut self.well;
-				select! {
+				let scrub = select! {
 					_ = well.on(Events::Grabbed) => {
 						self.dragged = false;
-						return Scrub::Pressed;
+						self.link = self.linking;
+						Scrub::Pressed
 					},
 					event = well.on(Events::Dragged) => {
 						self.dragged = true;
-						if let Some(delta) = event.delta {
-							return Scrub::Dragged(delta.x);
-						}
+						Scrub::Dragged(event.delta.map_or(0.0, |delta| delta.x))
 					},
 					_ = well.on(Events::DragEnded) => {
-						return if self.dragged { Scrub::Released } else { Scrub::Clicked };
+						match (self.dragged, self.link) {
+							(true, _) => Scrub::Released,
+							(false, true) => return Scrub::Linked,
+							(false, false) => Scrub::Clicked,
+						}
 					},
-					_ = well.on(Events::PointerEntered) => self.set_hovered(true).await,
-					_ = well.on(Events::PointerExited) => self.set_hovered(false).await,
+					hovered = hovered(well) => {
+						self.set_hovered(hovered).await;
+						self.show_link().await;
+						continue;
+					},
+				};
+				if !self.link {
+					return scrub;
 				}
 			}
 		}
 		.fuse()
+	}
+
+	/// Makes the caption a link while `linking`, which a click follows: [`Self::scrub`] then returns [`Scrub::Linked`]. The
+	/// whole field takes the click, since a caption can be a single letter.
+	pub(crate) async fn set_linking(&mut self, linking: bool) {
+		self.linking = linking;
+		self.show_link().await;
+	}
+
+	async fn show_link(&mut self) {
+		let linked = self.linking && self.hovered;
+		if let Some(caption) = &mut self.caption {
+			caption.set_linked(linked).await;
+			let pointer = if linked { Pointer::Hand } else { Pointer::Text };
+			self.well.update_container(|c| c.pointer(pointer)).await;
+		}
 	}
 
 	/// Lifts the well while `hovered`.
@@ -234,6 +262,17 @@ impl<C: 'static> Field<C> {
 	}
 }
 
+/// Waits for the pointer to enter `element` or leave it, and returns whether it's over it.
+fn hovered<C: 'static>(element: &mut EvaluationContext<C>) -> impl FusedFuture<Output = bool> + '_ {
+	async move {
+		select! {
+			_ = element.on(Events::PointerEntered) => true,
+			_ = element.on(Events::PointerExited) => false,
+		}
+	}
+	.fuse()
+}
+
 /// The `Scrub` enum is what the pointer did to a [`Field`] it scrubs, which its owner turns into a change of the value.
 pub(crate) enum Scrub {
 	/// The pointer pressed the field: a drag measures from the value now.
@@ -244,6 +283,8 @@ pub(crate) enum Scrub {
 	Released,
 	/// The pointer let go without dragging: a click, which types a value.
 	Clicked,
+	/// The pointer clicked the field while its caption was a link.
+	Linked,
 }
 
 /// The `SearchField` struct is a well that shows what a search holds, with a hint in its place while it's empty, such

@@ -92,6 +92,9 @@ pub(crate) enum Action {
 	Spawn,
 	/// Takes the entity out of the scene.
 	Delete,
+	/// Moves the entity to the user's personal file, or back to the shared level; see
+	/// [personal entities](/docs/reference/editor/personal-entities).
+	Keep { personal: bool },
 }
 
 /// Changes what differs between `from` and `to` in `value`, field by field, so what else changed in it since stays.
@@ -142,6 +145,7 @@ impl Neg for Operation {
 			},
 			Action::Spawn => Action::Delete,
 			Action::Delete => Action::Spawn,
+			Action::Keep { personal } => Action::Keep { personal: !personal },
 		};
 		Self { action, ..self }
 	}

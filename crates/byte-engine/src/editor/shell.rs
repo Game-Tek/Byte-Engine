@@ -58,6 +58,8 @@ use crate::utils::r#async::{FutureExt as _, select};
 pub(crate) enum ShellAction {
 	EditEntity(Handle, Change),
 	DeleteEntity(Handle),
+	/// Moves the entity to the user's personal file, or back to the shared level.
+	KeepEntity(Handle, bool),
 	PostMessage(Handle, &'static str, String),
 	PlaceGym,
 	SaveGraph,
@@ -95,6 +97,10 @@ pub struct Shell {
 	pub(crate) scene_revision: u64,
 	/// The selected entity, which its drawer shows, chosen by clicking its row.
 	pub(crate) selected: Option<Handle>,
+	/// Whether the selected entity is personal, or `None` when it can't be, since no file holds it.
+	pub(crate) kept: Option<bool>,
+	/// The entities only the user sees, which the list marks; changes bump `scene_revision`.
+	pub(crate) personal: Vec<Handle>,
 	/// What the search field holds.
 	pub(crate) search: String,
 	/// Whether a key asked the search field to take text, as a click on it does, until the field takes the focus.
@@ -174,6 +180,8 @@ impl Shell {
 			scene: Vec::new(),
 			scene_revision: 0,
 			selected: None,
+			kept: None,
+			personal: Vec::new(),
 			search: String::new(),
 			search_scene: false,
 			searching: false,
@@ -384,7 +392,13 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 		let listed = shell.pinned.is_some();
 		// Whether the list is empty, and if so whether a search emptied it.
 		let emptied = (shell.shown.is_empty() && !listed).then(|| !shell.search.trim().is_empty());
-		(shell.layers.editing(), selection, listed, emptied, shell.slim())
+		(
+			shell.layers.editing(),
+			(selection, shell.kept.is_some()),
+			listed,
+			emptied,
+			shell.slim(),
+		)
 	});
 	// A search lists its best match first, so it brings the list's top back in view.
 	let mut searched = root.proactive(|shell: &Shell| shell.search.clone());
@@ -1256,7 +1270,7 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		| palette::Kind::BrowseGym
 		| palette::Kind::Gym
 		| palette::Kind::Waypoint(_)
-		| palette::Kind::SaveWaypoint
+		| palette::Kind::SaveWaypoint { .. }
 		| palette::Kind::SaveCamera => [hex(0xC9A4FF, 1.0), hex(0x8B5CF6, 1.0)],
 	}
 }
@@ -1309,10 +1323,11 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle) {
 				let names = ctx
 					.with(move |shell: &mut Shell| {
 						let entity = shell.scene.iter().find(|entity| entity.handle == handle)?;
-						Some((entity.label().to_string(), entity.kind.clone(), entity.icon()))
+						let personal = shell.personal.contains(&handle);
+						Some((entity.label().to_string(), entity.kind.clone(), entity.icon(), personal))
 					})
 					.await;
-				if let Some((name, type_name, purpose)) = names {
+				if let Some((name, type_name, purpose, personal)) = names {
 					if marked.as_ref().is_none_or(|(shown, _)| *shown != purpose) {
 						if let Some((_, mut old)) = marked.take() {
 							old.remove().await;
@@ -1324,7 +1339,13 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle) {
 					}
 					label.update_text(|t| t.content(&name)).await;
 					// The type shows beside the name only when it says something the name doesn't.
-					kind.update_text(|t| t.content(if type_name != name { type_name.as_str() } else { "" })).await;
+					let type_name = if type_name != name { type_name.as_str() } else { "" };
+					let detail = match (personal, type_name) {
+						(false, type_name) => type_name.to_owned(),
+						(true, "") => "Only you".to_owned(),
+						(true, type_name) => format!("Only you · {type_name}"),
+					};
+					kind.update_text(|t| t.content(&detail)).await;
 				}
 			},
 		}
@@ -1396,6 +1417,8 @@ struct Fields {
 	blocks: EvaluationContext<Shell>,
 	/// The title and the transform block, while an entity is selected. Their fields follow the selection on their own.
 	entity: Option<[EvaluationContext<Shell>; 2]>,
+	/// The block that says who sees the entity, while it's in a file; see [`Shell::kept`].
+	kept: Option<EvaluationContext<Shell>>,
 	/// The settings block and the part it shows, while the selection is a camera or a light.
 	part: Option<(Part, EvaluationContext<Shell>)>,
 	/// Mounted app panel blocks keyed by `(entity, panels_of_mask)`; see [`Shell::panels_of`].
@@ -1417,18 +1440,20 @@ impl Fields {
 					.filter(|(index, _)| shown & 1 << index != 0)
 					.map(|(_, panel)| (panel.title, Arc::clone(&panel.mount)))
 					.collect::<Vec<_>>();
-				Some((entity.label().to_string(), Part::of(entity), entity.handle, shown, panels))
+				Some((shell.kept.is_some(), Part::of(entity), entity.handle, shown, panels))
 			})
 			.await;
 		let (selection, handle, shown_panels, panels) = match selection {
-			Some((label, part, handle, shown, panels)) => (Some((label, part)), Some(handle), shown, panels),
+			Some((kept, part, handle, shown, panels)) => (Some((kept, part)), Some(handle), shown, panels),
 			None => (None, None, 0, Vec::new()),
 		};
 
 		let selected = selection.is_some();
 		// A settings block belongs to one entity, so it's declared again for another one.
-		let part = selection.and_then(|(_, part)| part);
-		let part_changed = self.part.as_ref().map(|(shown, _)| *shown) != part;
+		let (kept, part) = selection.unwrap_or_default();
+		// The settings block goes under this one, so it's declared again too.
+		let kept_changed = self.kept.is_some() != kept;
+		let part_changed = kept_changed || self.part.as_ref().map(|(shown, _)| *shown) != part;
 		let selected_changed = self.entity.is_some() != selected;
 		// A panel belongs to one entity, as a settings block does, so another selection starts it again.
 		let panels_changed = part_changed || selected_changed || self.panels.0 != (handle, shown_panels);
@@ -1457,6 +1482,14 @@ impl Fields {
 				}
 				// The scene holds only entities with a transform, so every selection has one.
 				None => self.entity = Some([title(&mut self.head).await, transform_block(&mut self.blocks).await]),
+			}
+		}
+		if kept_changed || selected_changed {
+			if let Some(mut block) = self.kept.take() {
+				block.remove().await;
+			}
+			if kept {
+				self.kept = Some(kept_block(&mut self.blocks).await);
 			}
 		}
 		if let Some(part) = part
@@ -1515,6 +1548,7 @@ async fn entity_drawer(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shel
 		head,
 		blocks,
 		entity: None,
+		kept: None,
 		part: None,
 		panels: ((None, 0), Vec::new()),
 	};
@@ -1586,6 +1620,47 @@ async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationCon
 				.await;
 		}
 	}
+	block.element
+}
+
+/// The block that says who sees the selected entity, with the switch that moves it between the shared level and the
+/// user's own file.
+async fn kept_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
+	const PAGE: &str = "reference/editor/personal-entities#moving-between-files";
+	let mut block = docs::section(blocks, "kept", "Visibility", None, CONTENT_WIDTH).await;
+	let label_width = ROWS_WIDTH - kit::SWITCH[0];
+	let mut line = docs::labelled_row(
+		&mut block.rows,
+		"Only for me",
+		PAGE,
+		[ROWS_WIDTH, kit::SWITCH[1]],
+		label_width,
+	)
+	.await;
+	line.element("kept")
+		.component(async |ctx| {
+			let mut switch = kit::Switch::declare(ctx, "switch", |c| c.label("Only for me")).await;
+			let mut kept = ctx.proactive(|shell: &Shell| shell.kept == Some(true));
+			loop {
+				// The switch turns once the entity moved, which a refused move doesn't.
+				let shown = select! {
+					_ = switch.clicked() => None,
+					kept = kept.next() => Some(*kept),
+				};
+				match shown {
+					Some(kept) => switch.set_on(kept).await,
+					None => {
+						ctx.with(|shell: &mut Shell| {
+							if let Some((entity, kept)) = shell.selected.zip(shell.kept) {
+								shell.queue(ShellAction::KeepEntity(entity, !kept));
+							}
+						})
+						.await;
+					}
+				}
+			}
+		})
+		.await;
 	block.element
 }
 

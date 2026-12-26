@@ -936,7 +936,7 @@ pub(in super::super) fn write_plain_value(writer: &mut TokenWriter, value: &Valu
 }
 
 /// The field that turns an object into a reference to another entity of the level.
-const ENTITY_REFERENCE: &str = "$entity";
+pub const ENTITY_REFERENCE: &str = "$entity";
 
 /// The field that turns an object into a reference to a resource, which the level links.
 pub(super) const RESOURCE_REFERENCE: &str = "$resource";

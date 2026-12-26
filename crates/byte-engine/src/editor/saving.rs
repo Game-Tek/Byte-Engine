@@ -4,16 +4,25 @@
 //! alike, so nothing but the editor's own changes reaches a file. A save adds each entity's sum to what its file holds,
 //! off the frame. The rules are specified in
 //! [History management](/docs/reference/editor/history-management#saving).
+//!
+//! A shared level can have a personal file beside it, whose entities only this user sees; see
+//! [Personal entities](/docs/reference/editor/personal-entities). It's one more level to save into, whose entities the
+//! editor spawns itself, with [`Saving::show`], and which all belong to groups.
 
+use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 
-use resource_management::asset::handler::implementations::models::level::edit::{ComponentEdit, LevelText};
+use resource_management::asset::handler::implementations::models::level::{
+	ENTITY_REFERENCE,
+	edit::{ComponentEdit, LevelText},
+};
 use serde::Deserialize as _;
 use serde_json::{Map, Value};
 
 use super::interaction::history::{Action, Delta, Operation, add_to_step, change, readdress};
 use super::*;
 use crate::gameplay::level::LevelOrigin;
+use crate::inspector::DefaultInspector;
 
 /// How far a number of a transform may drift from its file's before a save writes it. Adding a change and its undo
 /// leaves less than this.
@@ -22,8 +31,13 @@ const TOLERANCE: f64 = 1e-4;
 /// The `Saving` struct keeps what the editor changed since the last save, and the levels it can save it into.
 #[derive(Default)]
 pub(super) struct Saving {
-	/// Empty while a save is under way, whose thread has it.
+	/// While a save is under way, its thread changes a copy, which then takes this one's place. So everything that
+	/// changes the scene waits for the save first, with [`Self::settle`].
 	scene: SavedScene,
+	/// The directory that holds the personal files.
+	personal: PathBuf,
+	/// The roots of the spawns that showed personal files, each with how many entities it spawned, until they're deleted.
+	roots: Vec<(Handle, u32)>,
 	/// The sum of the operations applied since the last save, one per component.
 	unsaved: Vec<Operation>,
 	/// The entities with a change since the last save that no level file can take.
@@ -62,14 +76,33 @@ struct SavedScene {
 	groups: Vec<Group>,
 }
 
+/// The `LevelFile` struct names a file that the editor saves entities into.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct LevelFile {
+	/// The shared level's ID, which its personal file goes by too.
+	id: String,
+	/// Whether it's the user's own file rather than the shared one.
+	personal: bool,
+}
+
+impl std::fmt::Display for LevelFile {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(if self.personal { "your personal entities of " } else { "" })?;
+		f.write_str(&self.id)
+	}
+}
+
 /// The `EditedLevel` struct is a `.level` file that entities of the scene came from.
 ///
 /// Its entities go by *place*: their position in the file, counted as if saves only ever added entities. A place stays
 /// right when a save removes others.
 #[derive(Clone)]
 struct EditedLevel {
-	id: String,
+	file: LevelFile,
+	/// The spawns the game made of it. A personal file has none: its entities are all in groups.
 	spawns: Vec<Spawn>,
+	/// Which [`Showing`] put a personal file's entities in the scene, while they're to be there.
+	shown: Option<u64>,
 	/// How many places there are, once the file was read.
 	places: Option<usize>,
 	/// The places of the entities that saves removed, in order.
@@ -92,8 +125,10 @@ struct Spawn {
 struct Group {
 	/// The level that holds it, or that the next save adds it to; none when no level could take it.
 	level: Option<usize>,
-	/// The root of the spawn that holds only this group; none while it's part of its level's spawn.
+	/// The root of the spawn that holds only this group; none while it's part of a larger spawn.
 	root: Option<Handle>,
+	/// For a prefab the editor placed, how many entities the prefab holds, which take the handles after the root.
+	parts: u32,
 	/// The entity, then those below it, parents first.
 	members: Vec<Member>,
 	/// Which entity of which of the level's spawns it is, until the file was read for the members.
@@ -110,6 +145,21 @@ struct Member {
 	source: Value,
 	/// Its place in the file; none while the file doesn't hold it.
 	place: Option<usize>,
+	/// The levels it left for the group's, with its place in each, until a save removes it from them.
+	left: Vec<(usize, usize)>,
+}
+
+/// The `Showing` struct is a personal file's entities to spawn. Next, request a level of its `sources`, and hand the
+/// root to [`Saving::shown`].
+pub(super) struct Showing {
+	/// The shared level's ID, for messages.
+	pub(super) id: String,
+	/// Tells this request from later ones for the same file.
+	pub(super) token: u64,
+	/// The entities as a level writes them, parents first.
+	pub(super) sources: Vec<Value>,
+	/// The handle the editor knows each entity by until it spawns.
+	pub(super) entities: Vec<Handle>,
 }
 
 /// The `Found` enum says how the scene knows an entity.
@@ -123,7 +173,26 @@ enum Found {
 
 const CHANGED_OUTSIDE: &str = "The most likely cause is that the file changed outside the editor, or that its bake merges it or cuts it into cells, so its entities aren't the scene's. Undo the outside change, or restart the application to load it.";
 
+/// Why an entity can't change files on its own.
+const SPLIT: &str = "The most likely cause is that the entity and one that stays refer to each other, such as a hinge and its bodies. Take the reference out of the level first.";
+
 impl Saving {
+	/// Returns a `Saving` that keeps personal files in the directory `personal`.
+	pub(super) fn new(personal: PathBuf) -> Self {
+		let mut saving = Self::default();
+		saving.personal = personal;
+		saving
+	}
+
+	/// Returns what reads a level's file, shared ones through `inspector`, for [`Self::keep`] and [`Self::source`].
+	pub(super) fn reader<'a>(
+		&self,
+		inspector: &'a DefaultInspector,
+	) -> impl Fn(&LevelFile) -> Result<String, String> + use<'a> {
+		let personal = self.personal.clone();
+		move |file| read_level(inspector, &personal, file)
+	}
+
 	/// Reconciles live level origins reported by `DefaultInspector::level_origins`, adding newly spawned `.level`
 	/// files and marking deleted spawns as no longer live. Works even when attached mid-run.
 	pub(super) fn sync_origins(&mut self, live_origins: &[(Handle, LevelOrigin)]) {
@@ -148,6 +217,175 @@ impl Saving {
 		for spawn in self.scene.levels.iter_mut().flat_map(|level| &mut level.spawns) {
 			spawn.live = live_origins.iter().any(|(root, _)| *root == spawn.root);
 		}
+		// A prefab the editor placed goes by its root, which says how many entities it has.
+		for group in &mut self.scene.groups {
+			if let Some((_, origin)) = live_origins.iter().find(|(root, _)| *root == group.members[0].handle) {
+				group.parts = origin.entities;
+			}
+		}
+	}
+
+	/// Returns what's to spawn so that the scene shows the personal entities of a shared level that stands in it, or
+	/// `None` when none is missing. Call it again until it returns `None`, with a new `token` each time.
+	pub(super) fn show(&mut self, token: u64) -> Option<Result<Showing, String>> {
+		if self.is_saving() {
+			return None;
+		}
+		let scene = &mut self.scene;
+		let shared = (0..scene.levels.len()).find(|&level| {
+			let shown = |own: usize| scene.levels[own].shown.is_some();
+			!scene.levels[level].file.personal && scene.stands(level) && !scene.paired(level, true).is_some_and(shown)
+		})?;
+		let level = scene.pair(shared, true);
+		// A file that fails counts as shown, so it's reported once each time the editor opens.
+		scene.levels[level].shown = Some(token);
+		let read = |file: &LevelFile| read_personal(&self.personal, file);
+		Some(scene.load_personal(level, read).and_then(|()| {
+			let (mut sources, mut entities) = (Vec::new(), Vec::new());
+			for group in scene
+				.groups
+				.iter()
+				.filter(|group| group.level == Some(level) && !group.deleted)
+			{
+				sources.extend(group.sources(&self.unsaved)?);
+				entities.extend(group.members.iter().map(|member| member.handle));
+			}
+			Ok(Showing {
+				id: scene.levels[level].file.id.clone(),
+				token,
+				sources,
+				entities,
+			})
+		}))
+	}
+
+	/// Takes back a [`Showing`] that couldn't be requested, so [`Self::show`] returns it again.
+	pub(super) fn postpone(&mut self, token: u64) {
+		for level in self.scene.levels.iter_mut().filter(|level| level.shown == Some(token)) {
+			level.shown = None;
+		}
+	}
+
+	/// Notes that the `entities` of the [`Showing`] `token` spawned under `root`. Returns the old and new handle of
+	/// each. Next, delete the entities in the second list, which aren't to be in the scene anymore: those deleted
+	/// meanwhile, or all of them when the editor closed or the level left.
+	pub(super) fn shown(&mut self, token: u64, entities: &[Handle], root: Handle) -> (Vec<(Handle, Handle)>, Vec<Handle>) {
+		self.settle();
+		let new = (0..).map(|index| level_entity_handle_from_root(root, index));
+		if !self.scene.levels.iter().any(|level| level.shown == Some(token)) {
+			// An application without a scene graph keeps the entities of a deleted root, so each goes by itself.
+			return (Vec::new(), new.take(entities.len()).chain([root]).collect());
+		}
+		let moves: Vec<_> = entities.iter().copied().zip(new).collect();
+		let mut gone = Vec::new();
+		for group in &mut self.scene.groups {
+			let mut moved = false;
+			for member in &mut group.members {
+				if let Some((_, new)) = moves.iter().find(|(old, _)| *old == member.handle) {
+					member.handle = *new;
+					moved = true;
+				}
+			}
+			if moved {
+				// It's part of the larger spawn now, a prefab's instance included.
+				(group.root, group.parts) = (None, 0);
+				if group.deleted {
+					gone.push(group.members[0].handle);
+				}
+			}
+		}
+		readdress(&mut self.unsaved, &moves);
+		self.roots.push((root, entities.len() as u32));
+		(moves, gone)
+	}
+
+	/// Returns the entities to delete from the scene so that it no longer shows personal ones: those of every shared
+	/// level when `all`, otherwise only of those that left the scene. They come back with [`Self::show`]. The roots of
+	/// spawns that have no entity left in the scene are among them.
+	pub(super) fn hide(&mut self, all: bool) -> Vec<Handle> {
+		if self.is_saving() {
+			return Vec::new();
+		}
+		let scene = &mut self.scene;
+		let mut hidden = Vec::new();
+		for level in 0..scene.levels.len() {
+			let stands = scene.paired(level, false).is_some_and(|shared| scene.stands(shared));
+			if scene.levels[level].shown.is_none() || (stands && !all) {
+				continue;
+			}
+			scene.levels[level].shown = None;
+			// Each goes by itself rather than with its spawn's root: one that's shared now may be of the same spawn,
+			// and one that was shared before is of the level's.
+			let groups = scene
+				.groups
+				.iter()
+				.filter(|group| group.level == Some(level) && !group.deleted);
+			// Those below an entity go too, since an application without a scene graph keeps them.
+			for group in groups {
+				let members = group.members.iter().map(|member| member.handle);
+				hidden.extend(group.root);
+				hidden.extend(members.filter(|entity| Some(*entity) != group.root));
+			}
+		}
+		// A root goes last, once nothing that stays in the scene is of its spawn.
+		self.roots.retain(|&(root, entities)| {
+			let stays = (scene.groups.iter().filter(|group| !group.deleted))
+				.flat_map(|group| &group.members)
+				.any(|member| {
+					!hidden.contains(&member.handle)
+						&& (0..entities).any(|index| level_entity_handle_from_root(root, index) == member.handle)
+				});
+			if !stays {
+				hidden.push(root);
+			}
+			stays
+		});
+		hidden
+	}
+
+	/// The entities of the scene that are personal, those of placed prefabs included, for the list to mark.
+	pub(super) fn personal(&self) -> impl Iterator<Item = Handle> {
+		let personal =
+			|group: &&Group| !group.deleted && group.level.is_some_and(|level| self.scene.levels[level].file.personal);
+		self.scene.groups.iter().filter(personal).flat_map(|group| {
+			let parts = (0..group.parts).map(|part| level_entity_handle_from_root(group.members[0].handle, part));
+			group.members.iter().map(|member| member.handle).chain(parts)
+		})
+	}
+
+	/// Whether `entity` is personal, or `None` when it's in no file, so it can't become so.
+	pub(super) fn keeps(&self, entity: Handle) -> Option<bool> {
+		let level = match self.scene.find(self.scene.whole(entity))? {
+			Found::Member { group, .. } => self.scene.groups[group].level?,
+			Found::Spawned { level, .. } => level,
+		};
+		Some(self.scene.levels[level].file.personal)
+	}
+
+	/// The entity that changes files when `entity` does: the prefab the editor placed it with, or itself.
+	pub(super) fn whole(&self, entity: Handle) -> Handle {
+		self.scene.whole(entity)
+	}
+
+	/// Moves `entity` and those below it to the user's `personal` file, or back to the shared level. The next save
+	/// writes it. Reads the file they leave with `read`.
+	pub(super) fn keep(
+		&mut self,
+		entity: Handle,
+		personal: bool,
+		read: impl Fn(&LevelFile) -> Result<String, String>,
+	) -> Result<(), String> {
+		self.settle();
+		// A move that fails partway leaves the scene as it was.
+		let mut next = self.scene.clone();
+		next.keep(entity, personal, read)?;
+		self.scene = next;
+		Ok(())
+	}
+
+	/// Whether there's a current level, which takes what the editor places.
+	pub(super) fn has_current(&self) -> bool {
+		self.scene.current().is_some()
 	}
 
 	/// Returns whether a background save is currently running.
@@ -175,17 +413,21 @@ impl Saving {
 	}
 
 	/// Adds what the editor placed, shown by the spawn at `root`, to the current level: the first one still spawned.
-	/// `handle` is the spawned entity, or `root` for a prefab, and `source` the entity as a level file writes it.
-	pub(super) fn place(&mut self, root: Handle, handle: Handle, source: Value) {
+	/// `handle` is the spawned entity, or `root` for a prefab, and `source` the entity as a level file writes it. A
+	/// `personal` one goes into the user's file for that level.
+	pub(super) fn place(&mut self, root: Handle, handle: Handle, source: Value, personal: bool) {
 		self.settle();
-		let current = |level: &EditedLevel| level.spawns.iter().any(|spawn| spawn.live && at_origin(spawn));
+		let current = self.scene.current();
+		let level = current.map(|level| self.scene.pair(level, personal));
 		self.scene.groups.push(Group {
-			level: self.scene.levels.iter().position(current),
+			level,
 			root: Some(root),
+			parts: 0,
 			members: vec![Member {
 				handle,
 				source,
 				place: None,
+				left: Vec::new(),
 			}],
 			unread: None,
 			deleted: false,
@@ -210,7 +452,7 @@ impl Saving {
 	pub(super) fn source(
 		&mut self,
 		entity: Handle,
-		read: impl Fn(&str) -> Result<String, String>,
+		read: impl Fn(&LevelFile) -> Result<String, String>,
 	) -> Result<Vec<Value>, String> {
 		self.settle();
 		self.scene.source(entity, &self.unsaved, read)
@@ -219,6 +461,7 @@ impl Saving {
 	/// Notes that the deleted `entity` spawned again under `root`, as [`Self::source`] gave it. Returns the old and new
 	/// handle of it and of each entity below it.
 	pub(super) fn restored(&mut self, entity: Handle, root: Handle) -> Vec<(Handle, Handle)> {
+		self.settle();
 		let moves = self.scene.restored(entity, root);
 		readdress(&mut self.unsaved, &moves);
 		moves
@@ -253,17 +496,45 @@ impl Drop for Saving {
 	}
 }
 
+impl Group {
+	/// Its entities as a level that holds only them writes them, `unsaved` changes included, parents first.
+	fn sources(&self, unsaved: &[Operation]) -> Result<Vec<Value>, String> {
+		let mut sources = Vec::with_capacity(self.members.len());
+		for member in &self.members {
+			let mut source = member.source.clone();
+			for operation in unsaved.iter().filter(|operation| operation.entity == member.handle) {
+				apply(&mut source, &operation.action)?;
+			}
+			sources.push(source);
+		}
+		// It spawns on its own, so its parent isn't there. The member keeps it for the file.
+		if let Some(fields) = sources.first_mut().and_then(Value::as_object_mut) {
+			fields.remove("parent");
+		}
+		Ok(sources)
+	}
+
+	/// Whether the next save has to add this group to the file at `level`, or remove some of it from there.
+	fn differs(&self, level: usize) -> bool {
+		let held = self.members.first().is_some_and(|member| member.place.is_some());
+		(self.level == Some(level) && (self.unread.is_some() || held == self.deleted))
+			|| self.members.iter().any(|member| member.leaves(self.deleted, level))
+	}
+}
+
+impl Member {
+	/// Whether a save can remove the entity from the file at `level`, which it left. Until the file it went to holds
+	/// it, a failed save would lose it.
+	fn leaves(&self, deleted: bool, level: usize) -> bool {
+		(deleted || self.place.is_some()) && self.left.iter().any(|(left, _)| *left == level)
+	}
+}
+
 impl SavedScene {
 	fn add_spawn(&mut self, root: Handle, origin: LevelOrigin) {
-		let known = self.levels.iter().position(|level| level.id == origin.id);
-		let level = known.unwrap_or_else(|| {
-			self.levels.push(EditedLevel {
-				id: origin.id.clone(),
-				spawns: Vec::new(),
-				places: None,
-				removed: Vec::new(),
-			});
-			self.levels.len() - 1
+		let level = self.level(LevelFile {
+			id: origin.id.clone(),
+			personal: false,
 		});
 		self.levels[level].spawns.push(Spawn {
 			root,
@@ -271,6 +542,192 @@ impl SavedScene {
 			live: true,
 			order: None,
 		});
+	}
+
+	/// The level that `file` is, which this adds when nothing came from it yet.
+	fn level(&mut self, file: LevelFile) -> usize {
+		let known = self.levels.iter().position(|level| level.file == file);
+		known.unwrap_or_else(|| {
+			self.levels.push(EditedLevel {
+				file,
+				spawns: Vec::new(),
+				shown: None,
+				places: None,
+				removed: Vec::new(),
+			});
+			self.levels.len() - 1
+		})
+	}
+
+	/// The shared level that `level` is or belongs to, or its `personal` file, if anything came from it yet.
+	fn paired(&self, level: usize, personal: bool) -> Option<usize> {
+		let id = &self.levels[level].file.id;
+		(self.levels.iter()).position(|level| level.file.personal == personal && level.file.id == *id)
+	}
+
+	/// See [`Self::paired`]. Adds the level when nothing came from it yet.
+	fn pair(&mut self, level: usize, personal: bool) -> usize {
+		self.paired(level, personal).unwrap_or_else(|| {
+			let id = self.levels[level].file.id.clone();
+			self.level(LevelFile { id, personal })
+		})
+	}
+
+	/// Whether the scene holds the shared level where its file puts it.
+	fn stands(&self, level: usize) -> bool {
+		self.levels[level].spawns.iter().any(|spawn| spawn.live && at_origin(spawn))
+	}
+
+	/// The level that takes what the editor places.
+	fn current(&self) -> Option<usize> {
+		(0..self.levels.len()).find(|&level| self.stands(level))
+	}
+
+	/// See [`Saving::whole`].
+	fn whole(&self, entity: Handle) -> Handle {
+		let holds = |group: &&Group| {
+			let index = entity.id().checked_sub(group.members[0].handle.id() + 1);
+			index.is_some_and(|index| index < group.parts)
+		};
+		self.groups.iter().find(holds).map_or(entity, |group| group.members[0].handle)
+	}
+
+	/// Reads a personal file into groups, one for each entity without a parent and those below it, unless that was done
+	/// before. They have handles of their own until they spawn.
+	fn load_personal(&mut self, level: usize, read: impl Fn(&LevelFile) -> Result<String, String>) -> Result<(), String> {
+		if self.levels[level].places.is_some() {
+			return Ok(());
+		}
+		let source = read(&self.levels[level].file)?;
+		let text = LevelText::new(&source)?;
+		let mut groups = Vec::new();
+		for position in 0..text.entity_count() {
+			if text.entity(position)?.get("parent").is_some() {
+				continue;
+			}
+			let family = text.family(position)?.into_iter().map(|position| {
+				Ok(Member {
+					handle: Handle::new(),
+					source: text.entity(position)?,
+					place: Some(position),
+					left: Vec::new(),
+				})
+			});
+			groups.push(Group {
+				level: Some(level),
+				root: None,
+				parts: 0,
+				members: family.collect::<Result<_, String>>()?,
+				unread: None,
+				deleted: false,
+			});
+		}
+		self.levels[level].places = Some(text.entity_count());
+		// What was placed since the application started comes after what the file held.
+		self.groups.splice(0..0, groups);
+		Ok(())
+	}
+
+	/// See [`Saving::keep`].
+	fn keep(
+		&mut self,
+		entity: Handle,
+		personal: bool,
+		read: impl Fn(&LevelFile) -> Result<String, String>,
+	) -> Result<(), String> {
+		const HOMELESS: &str = "The most likely cause is that no level file places it, such as an entity that game code creates. Place it with the editor instead.";
+		let group = self.detach(entity).ok_or(HOMELESS)?;
+		let from = self.groups[group].level.ok_or(HOMELESS)?;
+		let to = self.pair(from, personal);
+		if from == to {
+			return Ok(());
+		}
+		// Leaving two files at once would add it back to one that still holds it.
+		if (self.groups[group].members.iter()).any(|member| member.place.is_some() && !member.left.is_empty()) {
+			return Err(
+				"The most likely cause is that the last save couldn't remove it from the file it was in. Save again first."
+					.to_owned(),
+			);
+		}
+		if self.groups[group].unread.is_some() || self.groups[group].members.iter().any(|member| member.place.is_some()) {
+			let source = read(&self.levels[from].file)?;
+			let text = LevelText::new(&source)?;
+			self.read(from, &text)?;
+			// The entities that stay must not refer to those that go, which taking them out of the text checks.
+			let removed = &self.levels[from].removed;
+			let places = self.groups[group].members.iter().filter_map(|member| member.place);
+			let positions: Vec<_> = places.map(|place| position(removed, place)).collect();
+			text.with(&[], &positions, &[]).map_err(|_| SPLIT)?;
+		}
+		let members = &self.groups[group].members;
+		// The entity went before its file was read, such as with its parent.
+		if members.is_empty() || self.groups[group].unread.is_some() {
+			return Err(HOMELESS.to_owned());
+		}
+		let ids: Vec<_> = members.iter().filter_map(|member| member.source.get("id")).collect();
+		if members.iter().any(|member| refers_outside(&member.source, &ids)) {
+			return Err(SPLIT.to_owned());
+		}
+		// Every entity of a personal file is known here. A save checks those of a shared one.
+		let mut others = (self.groups.iter()).filter(|group| group.level == Some(to) && !group.deleted);
+		if others.any(|group| (group.members.iter()).any(|member| member.source.get("id").is_some_and(|id| ids.contains(&id))))
+		{
+			return Err("The most likely cause is that another entity there has the same `id`. Change one of the two in its level file.".to_owned());
+		}
+
+		let moved = &mut self.groups[group];
+		moved.level = Some(to);
+		for member in &mut moved.members {
+			match member.place.take() {
+				Some(place) => member.left.push((from, place)),
+				// No save came since it left, so it takes its place there again.
+				None => {
+					if let Some(back) = member.left.iter().position(|(level, _)| *level == to) {
+						member.place = Some(member.left.remove(back).1);
+					}
+				}
+			}
+		}
+		self.rejoin(group);
+		Ok(())
+	}
+
+	/// Puts a `group` that came back to its level under what it was part of, so deleting that takes it along.
+	fn rejoin(&mut self, group: usize) {
+		let Group {
+			level,
+			root: None,
+			members,
+			..
+		} = &self.groups[group]
+		else {
+			return;
+		};
+		let level = *level;
+		let member = &members[0];
+		// The level's own spawn still has it at this place.
+		let spawned = level.zip(member.place).is_some_and(|(level, place)| {
+			self.levels[level].spawns.iter().any(|spawn| {
+				let index = spawn.origin.entity(spawn.root, member.handle);
+				let order = spawn.order.as_ref().zip(index);
+				spawn.live && order.is_some_and(|(order, index)| order[index as usize] == place)
+			})
+		});
+		if spawned && members.iter().all(|member| member.left.is_empty()) {
+			self.groups.remove(group);
+			return;
+		}
+		let Some(parent) = member.source.get("parent") else {
+			return;
+		};
+		let holds = |other: &Group| {
+			other.level == level && !other.deleted && other.members.iter().any(|member| member.source.get("id") == Some(parent))
+		};
+		if let Some(other) = self.groups.iter().position(holds) {
+			let members = std::mem::take(&mut self.groups[group].members);
+			self.groups[other].members.extend(members);
+			self.groups.remove(group);
+		}
 	}
 
 	fn find(&self, entity: Handle) -> Option<Found> {
@@ -295,12 +752,16 @@ impl SavedScene {
 
 	/// See [`Saving::delete`].
 	fn delete(&mut self, entity: Handle) -> Option<Handle> {
+		let group = self.detach(entity)?;
+		let group = &mut self.groups[group];
+		group.deleted = true;
+		Some(group.root.unwrap_or(entity))
+	}
+
+	/// The group that `entity` leads, which this makes of it and those below it when it's part of something larger.
+	fn detach(&mut self, entity: Handle) -> Option<usize> {
 		let (level, members, unread) = match self.find(entity)? {
-			Found::Member { group, member: 0 } => {
-				let group = &mut self.groups[group];
-				group.deleted = true;
-				return Some(group.root.unwrap_or(entity));
-			}
+			Found::Member { group, member: 0 } => return Some(group),
 			// The entity leaves its group with the entities below it.
 			Found::Member { group, member } => {
 				let Group { level, members, .. } = &mut self.groups[group];
@@ -322,6 +783,7 @@ impl SavedScene {
 					handle: entity,
 					source: Value::Null,
 					place: None,
+					left: Vec::new(),
 				};
 				(Some(level), vec![member], Some((spawn, index)))
 			}
@@ -329,11 +791,12 @@ impl SavedScene {
 		self.groups.push(Group {
 			level,
 			root: None,
+			parts: 0,
 			members,
 			unread,
-			deleted: true,
+			deleted: false,
 		});
-		Some(entity)
+		Some(self.groups.len() - 1)
 	}
 
 	/// See [`Saving::source`].
@@ -341,7 +804,7 @@ impl SavedScene {
 		&mut self,
 		entity: Handle,
 		unsaved: &[Operation],
-		read: impl Fn(&str) -> Result<String, String>,
+		read: impl Fn(&LevelFile) -> Result<String, String>,
 	) -> Result<Vec<Value>, String> {
 		const GONE: &str = "The most likely cause is that its level's file no longer holds it. Place it again.";
 		if let Some(Group {
@@ -351,23 +814,11 @@ impl SavedScene {
 		}) = self.led_by(entity)
 		{
 			let level = *level;
-			let source = read(&self.levels[level].id)?;
+			let source = read(&self.levels[level].file)?;
 			self.read(level, &LevelText::new(&source)?)?;
 		}
 		let group = self.led_by(entity).filter(|group| group.unread.is_none()).ok_or(GONE)?;
-		let mut sources = Vec::with_capacity(group.members.len());
-		for member in &group.members {
-			let mut source = member.source.clone();
-			for operation in unsaved.iter().filter(|operation| operation.entity == member.handle) {
-				apply(&mut source, &operation.action)?;
-			}
-			sources.push(source);
-		}
-		// It spawns on its own, so its parent isn't there. The member keeps it for the file.
-		if let Some(fields) = sources[0].as_object_mut() {
-			fields.remove("parent");
-		}
-		Ok(sources)
+		group.sources(unsaved)
 	}
 
 	/// See [`Saving::restored`].
@@ -417,9 +868,11 @@ impl SavedScene {
 			let entity = order[entity as usize];
 			// What an earlier deletion took, or left in a group of its own, isn't this one's.
 			let taken = |place: usize| {
-				let mut members = self.groups.iter().filter(|group| group.level == Some(level));
+				let holds = |group: &Group, member: &Member| {
+					(group.level == Some(level) && member.place == Some(place)) || member.left.contains(&(level, place))
+				};
 				edited.removed.contains(&place)
-					|| members.any(|group| group.members.iter().any(|member| member.place == Some(place)))
+					|| (self.groups.iter()).any(|group| group.members.iter().any(|member| holds(group, member)))
 			};
 			if taken(entity) {
 				continue;
@@ -433,6 +886,7 @@ impl SavedScene {
 						handle: level_entity_handle_from_root(*root, index as u32),
 						source: text.entity(position)?,
 						place: Some(place),
+						left: Vec::new(),
 					});
 				}
 			}
@@ -449,8 +903,8 @@ impl SavedScene {
 		mut self,
 		operations: Vec<Operation>,
 		mut unsavable: Vec<Handle>,
-		read: impl Fn(&str) -> Result<String, String>,
-		write: impl Fn(&str, &str) -> Result<(), String>,
+		read: impl Fn(&LevelFile) -> Result<String, String>,
+		write: impl Fn(&LevelFile, &str) -> Result<(), String>,
 	) -> Saved {
 		let mut by_level = vec![Vec::new(); self.levels.len()];
 		for operation in operations {
@@ -478,26 +932,27 @@ impl SavedScene {
 			unsavable,
 			..Outcome::default()
 		};
-		for (level, operations) in by_level.into_iter().enumerate() {
-			let differs = |group: &Group| {
-				let held = group.members[0].place.is_some();
-				group.level == Some(level) && (group.unread.is_some() || held == group.deleted)
-			};
-			if operations.is_empty() && !self.groups.iter().any(differs) {
+		// Entities that change files are added to one before they're removed from the other, so an error between the two
+		// can't lose them. The first pass adds, and the second removes what the first came too early for.
+		let mut failed = vec![false; self.levels.len()];
+		for level in (0..self.levels.len()).chain(0..self.levels.len()) {
+			let operations = std::mem::take(&mut by_level[level]);
+			if failed[level] || (operations.is_empty() && !self.groups.iter().any(|group| group.differs(level))) {
 				continue;
 			}
 			// A save that fails partway leaves the scene as it was.
 			let mut next = self.clone();
-			let id = self.levels[level].id.clone();
+			let name = self.levels[level].file.to_string();
 			match next.save_level(level, &operations, &read, &write) {
 				Ok(written) => {
 					self = next;
-					if written {
-						outcome.saved.push(id);
+					if written && !outcome.saved.contains(&name) {
+						outcome.saved.push(name);
 					}
 				}
 				Err(error) => {
-					outcome.failed.push(format!("The editor couldn't save '{id}'. {error}"));
+					outcome.failed.push(format!("The editor couldn't save {name}. {error}"));
+					failed[level] = true;
 					unsaved.extend(operations);
 				}
 			}
@@ -514,11 +969,11 @@ impl SavedScene {
 		&mut self,
 		level: usize,
 		operations: &[Operation],
-		read: impl Fn(&str) -> Result<String, String>,
-		write: impl Fn(&str, &str) -> Result<(), String>,
+		read: impl Fn(&LevelFile) -> Result<String, String>,
+		write: impl Fn(&LevelFile, &str) -> Result<(), String>,
 	) -> Result<bool, String> {
-		let id = self.levels[level].id.clone();
-		let source = read(&id)?;
+		let file = self.levels[level].file.clone();
+		let source = read(&file)?;
 		let text = LevelText::new(&source)?;
 		self.read(level, &text)?;
 
@@ -568,8 +1023,14 @@ impl SavedScene {
 
 		let (mut gone, mut added) = (Vec::new(), Vec::new());
 		let places = self.levels[level].places.get_or_insert(text.entity_count());
-		for group in self.groups.iter_mut().filter(|group| group.level == Some(level)) {
+		for group in &mut self.groups {
 			for member in &mut group.members {
+				if member.leaves(group.deleted, level) {
+					gone.extend(member.left.extract_if(.., |(left, _)| *left == level).map(|(_, place)| place));
+				}
+				if group.level != Some(level) {
+					continue;
+				}
 				if group.deleted {
 					gone.extend(member.place.take());
 				} else if member.place.is_none() {
@@ -584,6 +1045,11 @@ impl SavedScene {
 		}
 		// A parent that a save removed isn't there to belong to.
 		let parents: Vec<_> = added.iter().filter_map(|entity| entity.get("id")).cloned().collect();
+		if let Some(id) = parents.iter().filter_map(Value::as_str).find(|id| text.holds_id(id)) {
+			return Err(format!(
+				"The most likely cause is that another entity of the file has the `id` '{id}' of one that the save adds. Change one of the two."
+			));
+		}
 		for entity in added.iter_mut().filter_map(Value::as_object_mut) {
 			let held = |parent: &Value| parents.contains(parent) || parent.as_str().is_some_and(|id| text.holds_id(id));
 			if entity.get("parent").is_some_and(|parent| !held(parent)) {
@@ -591,7 +1057,7 @@ impl SavedScene {
 			}
 		}
 		let positions: Vec<_> = gone.iter().map(|&place| position(&removed, place)).collect();
-		write(&id, &text.with(&edits, &positions, &added)?)?;
+		write(&file, &text.with(&edits, &positions, &added)?)?;
 		let removed = &mut self.levels[level].removed;
 		removed.extend(gone);
 		removed.sort_unstable();
@@ -616,12 +1082,24 @@ fn at_origin(spawn: &Spawn) -> bool {
 	spawn.origin.transform == Transform::identity()
 }
 
-/// The kind of the component `action` changes, or `None` when it brings or takes an entity.
+/// Whether `value` holds an entity reference to an entity whose id isn't among `ids`, at any depth.
+fn refers_outside(value: &Value, ids: &[&Value]) -> bool {
+	match value {
+		Value::Array(values) => values.iter().any(|value| refers_outside(value, ids)),
+		Value::Object(fields) => {
+			fields.get(ENTITY_REFERENCE).is_some_and(|id| !ids.contains(&id))
+				|| fields.values().any(|value| refers_outside(value, ids))
+		}
+		_ => false,
+	}
+}
+
+/// The kind of the component `action` changes, or `None` when it changes none.
 fn component(action: &Action) -> Option<&'static str> {
 	match action {
 		Action::Transform(_) => Some("transform"),
 		Action::Setting { kind, .. } => Some(kind),
-		Action::Spawn | Action::Delete => None,
+		Action::Spawn | Action::Delete | Action::Keep { .. } => None,
 	}
 }
 
@@ -651,7 +1129,7 @@ fn changed(authored: Option<&Value>, action: &Action) -> Result<Option<Value>, S
 			}
 			Ok((from != to && Some(&payload) != authored).then_some(payload))
 		}
-		Action::Spawn | Action::Delete => Ok(None),
+		Action::Spawn | Action::Delete | Action::Keep { .. } => Ok(None),
 	}
 }
 
@@ -719,15 +1197,19 @@ impl EditorState {
 			return;
 		}
 		let inspector = self.inspector.clone();
-		let scene = std::mem::take(&mut self.saving.scene);
+		let scene = self.saving.scene.clone();
 		let operations = std::mem::take(&mut self.saving.unsaved);
 		let unsavable = std::mem::take(&mut self.saving.unsavable);
+		let personal = self.saving.personal.clone();
 		let write = move || {
 			scene.save(
 				operations,
 				unsavable,
-				|id| read_level(&inspector, id),
-				|id, text| inspector.write_source_asset(id, text),
+				|file| read_level(&inspector, &personal, file),
+				|file, text| match file.personal {
+					true => write_personal(&personal, file, text),
+					false => inspector.write_source_asset(&file.id, text),
+				},
 			)
 		};
 		let thread = std::thread::Builder::new()
@@ -776,10 +1258,50 @@ impl EditorRuntime {
 	}
 }
 
-/// Returns the text of the level source `id`.
-pub(super) fn read_level(inspector: &crate::inspector::DefaultInspector, id: &str) -> Result<String, String> {
-	String::from_utf8(inspector.read_source_asset(id)?)
+/// Returns the text of the level `file`, whose personal files are in the directory `personal`.
+fn read_level(inspector: &DefaultInspector, personal: &Path, file: &LevelFile) -> Result<String, String> {
+	if file.personal {
+		return read_personal(personal, file);
+	}
+	String::from_utf8(inspector.read_source_asset(&file.id)?)
 		.map_err(|_| "The most likely cause is that the file isn't UTF-8 text. Save it as UTF-8.".to_owned())
+}
+
+/// Returns the path of a personal file in the directory `personal`, which an ID can't lead out of.
+fn personal_path(personal: &Path, file: &LevelFile) -> Result<PathBuf, String> {
+	let inside = (Path::new(&file.id).components()).all(|part| matches!(part, std::path::Component::Normal(_)));
+	inside.then(|| personal.join(&file.id)).ok_or_else(|| {
+		format!(
+			"The most likely cause is that the level's ID '{}' isn't a path inside the assets folder. Move the level there.",
+			file.id
+		)
+	})
+}
+
+/// Returns the text of a personal file, which is an empty level until a save creates it.
+fn read_personal(personal: &Path, file: &LevelFile) -> Result<String, String> {
+	let path = personal_path(personal, file)?;
+	match std::fs::read_to_string(&path) {
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("{\n\tentities: [],\n}\n".to_owned()),
+		read => read.map_err(|error| {
+			format!(
+				"The file '{}' couldn't be read: {error}. The most likely cause is missing read permission, or text that isn't UTF-8. Give the application read access to the file, or save it as UTF-8. See {}",
+				path.display(),
+				crate::online_docs_url("reference/editor/personal-entities#invalid-files")
+			)
+		}),
+	}
+}
+
+fn write_personal(personal: &Path, file: &LevelFile, text: &str) -> Result<(), String> {
+	let path = personal_path(personal, file)?;
+	utils::file::write_atomically(&path, text.as_bytes()).map_err(|error| {
+		format!(
+			"The file '{}' couldn't be written: {error}. The most likely cause is a directory without write permission. Give the application write access to the directory. See {}",
+			path.display(),
+			crate::online_docs_url("reference/editor/personal-entities#files")
+		)
+	})
 }
 
 #[cfg(test)]
@@ -800,6 +1322,10 @@ mod tests {
 	struct Rig {
 		saving: Saving,
 		file: RefCell<String>,
+		/// The personal file of the level.
+		own: RefCell<String>,
+		/// Whether writes to the personal file fail.
+		locked: bool,
 		root: Handle,
 	}
 
@@ -817,8 +1343,31 @@ mod tests {
 			Self {
 				saving,
 				file: RefCell::new(file.to_owned()),
+				own: RefCell::new("{ entities: [] }".to_owned()),
+				locked: false,
 				root,
 			}
+		}
+
+		fn read(&self, file: &LevelFile) -> Result<String, String> {
+			Ok(if file.personal { &self.own } else { &self.file }.borrow().clone())
+		}
+
+		/// Moves `entity` to the personal file, or back.
+		fn keep(&mut self, entity: Handle, personal: bool) -> Result<(), String> {
+			let texts = [self.file.borrow().clone(), self.own.borrow().clone()];
+			self.saving
+				.keep(entity, personal, |file| Ok(texts[usize::from(file.personal)].clone()))
+		}
+
+		/// The ids of the entities in the shared file and in the personal one.
+		fn ids(&self) -> [Vec<String>; 2] {
+			[&self.file, &self.own].map(|file| {
+				let file = file.borrow();
+				let text = LevelText::new(&file).unwrap();
+				let id = |entity| text.entity(entity).unwrap()["id"].as_str().unwrap_or("-").to_owned();
+				(0..text.entity_count()).map(id).collect()
+			})
 		}
 
 		fn entity(&self, index: u32) -> Handle {
@@ -830,11 +1379,14 @@ mod tests {
 			let scene = std::mem::take(&mut self.saving.scene);
 			let operations = std::mem::take(&mut self.saving.unsaved);
 			let unsavable = std::mem::take(&mut self.saving.unsavable);
-			let write = |_: &str, text: &str| {
-				self.file.replace(text.to_owned());
+			let write = |file: &LevelFile, text: &str| {
+				if file.personal && self.locked {
+					return Err("It's locked.".to_owned());
+				}
+				if file.personal { &self.own } else { &self.file }.replace(text.to_owned());
 				Ok(())
 			};
-			let saved = scene.save(operations, unsavable, |_| Ok(self.file.borrow().clone()), write);
+			let saved = scene.save(operations, unsavable, |file| self.read(file), write);
 			self.saving.scene = saved.scene;
 			self.saving.unsaved = saved.unsaved;
 			LevelText::new(&self.file.borrow()).unwrap().spawn_order().unwrap();
@@ -996,8 +1548,12 @@ mod tests {
 		let mut rig = Rig::new(LEVEL, Transform::identity());
 		let root = Handle::run(2);
 		let entity = level_entity_handle_from_root(root, 0);
-		rig.saving
-			.place(root, entity, json!({ "components": { "name": "crate", "transform": {} } }));
+		rig.saving.place(
+			root,
+			entity,
+			json!({ "components": { "name": "crate", "transform": {} } }),
+			false,
+		);
 		rig.saving.record(moved_by(entity, [5.0, 0.0, 0.0]));
 		rig.wrote();
 		rig.saving.record(moved_by(entity, [1.0, 0.0, 0.0]));
@@ -1018,7 +1574,7 @@ mod tests {
 		let mut rig = Rig::new(LEVEL, Transform::identity());
 		let root = Handle::run(2);
 		let entity = level_entity_handle_from_root(root, 0);
-		rig.saving.place(root, entity, json!({ "components": {} }));
+		rig.saving.place(root, entity, json!({ "components": {} }), false);
 		rig.saving.record(moved_by(entity, [1.0, 0.0, 0.0]));
 		assert_eq!(rig.saving.delete(entity), Some(root));
 		assert_eq!(rig.save(), Outcome::default());
@@ -1055,10 +1611,97 @@ mod tests {
 		let root = Handle::run(2);
 		let placed = level_entity_handle_from_root(root, 0);
 		rig.saving.record(moved_by(entity, [1.0, 0.0, 0.0]));
-		rig.saving.place(root, placed, json!({}));
+		rig.saving.place(root, placed, json!({}), false);
 		assert_eq!(rig.saving.delete(entity), None);
 		let outcome = rig.save();
 		assert_eq!(outcome.unsavable, [entity, placed]);
 		assert!(outcome.saved.is_empty());
+	}
+
+	#[test]
+	fn an_entity_kept_for_oneself_changes_files_with_those_below_it() {
+		let mut rig = Rig::new(ROOM, Transform::identity());
+		let (block, switch) = (rig.entity(1), rig.entity(2));
+		rig.saving.record(moved_by(switch, [0.0, 3.0, 0.0]));
+		rig.keep(block, true).unwrap();
+		assert_eq!(
+			[block, switch, rig.entity(0)].map(|entity| rig.saving.keeps(entity)),
+			[Some(true), Some(true), Some(false)]
+		);
+		assert_eq!(rig.save().saved.len(), 2);
+		assert_eq!(rig.ids(), [vec!["-", "-"], vec!["box", "switch"]]);
+		assert!(rig.own.borrow().contains("3.0"), "unsaved changes go along");
+
+		// Changes reach the file it's in now, and it goes back the same way.
+		rig.saving.record(moved_by(block, [7.0, 0.0, 0.0]));
+		assert_eq!(rig.save().saved, ["your personal entities of test.level"]);
+		assert!(rig.own.borrow().contains("7.0"));
+		rig.keep(block, false).unwrap();
+		assert_eq!(rig.save().saved.len(), 2);
+		assert_eq!(rig.ids(), [vec!["-", "-", "box", "switch"], vec![]]);
+		assert_eq!(rig.save(), Outcome::default());
+	}
+
+	#[test]
+	fn an_entity_taken_back_before_a_save_changes_neither_file() {
+		let mut rig = Rig::new(ROOM, Transform::identity());
+		let (block, switch) = (rig.entity(1), rig.entity(2));
+		for entity in [block, switch] {
+			rig.keep(entity, true).unwrap();
+			rig.keep(entity, false).unwrap();
+			assert_eq!(rig.save(), Outcome::default());
+			assert_eq!(*rig.file.borrow(), ROOM);
+		}
+		// What it was part of still takes it along.
+		rig.saving.delete(block);
+		rig.wrote();
+		assert_eq!(rig.ids()[0], ["-", "-"]);
+	}
+
+	#[test]
+	fn a_file_that_cant_take_an_entity_leaves_it_in_the_other() {
+		let mut rig = Rig::new(ROOM, Transform::identity());
+		rig.keep(rig.entity(1), true).unwrap();
+		rig.locked = true;
+		assert_eq!(rig.save().failed.len(), 1);
+		assert_eq!(*rig.file.borrow(), ROOM);
+		rig.locked = false;
+		assert_eq!(rig.save().saved.len(), 2);
+		assert_eq!(rig.ids(), [vec!["-", "-"], vec!["box", "switch"]]);
+	}
+
+	#[test]
+	fn an_entity_deleted_after_it_changed_files_is_in_neither() {
+		let mut rig = Rig::new(ROOM, Transform::identity());
+		let block = rig.entity(1);
+		rig.keep(block, true).unwrap();
+		rig.saving.delete(block);
+		rig.wrote();
+		assert_eq!(rig.ids(), [vec!["-", "-"], vec![]]);
+	}
+
+	#[test]
+	fn a_reference_never_points_from_one_file_into_the_other() {
+		const HINGED: &str = "{ entities: [ { id: 'a' }, { id: 'b' }, { components: { hinge: { first: { $entity: 'a' }, second: { $entity: 'b' } } } } ] }";
+		let mut rig = Rig::new(HINGED, Transform::identity());
+		for index in [0, 2] {
+			assert!(rig.keep(rig.entity(index), true).is_err(), "entity {index}");
+			assert_eq!(rig.saving.keeps(rig.entity(index)), Some(false));
+		}
+		assert_eq!(rig.save(), Outcome::default());
+	}
+
+	#[test]
+	fn what_is_placed_goes_where_it_was_asked_to() {
+		let mut rig = Rig::new(LEVEL, Transform::identity());
+		for (id, personal) in [("mine", true), ("ours", false)] {
+			let root = Handle::run(2);
+			let entity = level_entity_handle_from_root(root, 0);
+			rig.saving.place(root, entity, json!({ "id": id }), personal);
+			assert_eq!(rig.saving.keeps(entity), Some(personal));
+		}
+		assert_eq!(rig.save().saved.len(), 2);
+		assert_eq!(rig.ids(), [vec!["-", "post", "ours"], vec!["mine"]]);
+		assert_eq!(rig.saving.keeps(Handle::new()), None, "no file holds what the game made");
 	}
 }

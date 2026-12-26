@@ -107,7 +107,8 @@ says Cmd+K.
    mark the view you're looking at, press Cmd+K and pick **Save view as waypoint**, which places a waypoint named
    after how many the scene has. **Save view as camera** places a camera there instead, with your game camera's
    settings, which a [sequence](/docs/use/sequences) or your code can show. Save the level, as step 6 shows, to keep
-   either.
+   either. To mark a view for yourself without adding it to the level your team shares, pick **Save view as personal
+   waypoint** instead.
 
    To find an entity, press Cmd+F and type part of its name; an entity without a name goes by its type. Press Enter
    or click one, and the editor selects it and glides the camera, without turning it, until the entity sits in the
@@ -144,6 +145,12 @@ says Cmd+K.
    To rename the entity, click its name, type the new one, and press Enter or click somewhere else; Escape keeps the old name. An entity
    without a name shows its type, which you can type over to name it. Undoing an entity's first name
    leaves it named after its type.
+
+   To keep an entity to yourself, such as a waypoint or a light to work by, turn on **Only for me** in its panel. The
+   entity moves to a file of your own when you save, together with the entities below it, and shows only while your
+   editor is open. The scene list marks it **Only you**. Turn the switch off to share it with everyone. An entity
+   that your game's code creates has no switch, because no file holds it. See
+   [Personal entities](/docs/reference/editor/personal-entities) for what can move.
 
 4. Pick Move, Rotate, or Scale in the toolbar, which shows while an entity is selected, then drag a handle of the
    gizmo. The selected mesh also shows a gold oriented bounding box with overlay corner brackets in the viewport so
@@ -209,9 +216,9 @@ says Cmd+K.
    parameters' defaults. Lights have nothing to click, so a gym can't give one.
 
 6. Press Cmd+S to save what you moved, renamed, set, placed, and deleted into your `.level` files. The rest of each
-   file keeps its text and comments. What you place goes into the first level your game spawned. A toast says which
-   files were saved, and how many entities have changes you need to write yourself, such as a camera that your game's
-   code creates. To see what else a save leaves out, see [Saving](/docs/reference/editor/history-management#saving).
+   file keeps its text and comments. What you place goes into the first level your game spawned, and what's only for you
+   into `.byte-editor/personal` in your package directory. A toast says which files were saved, and how many entities
+   have changes you need to write yourself, such as a camera that your game's code creates. To see what else a save leaves out, see [Saving](/docs/reference/editor/history-management#saving).
 
    The inspector tracks which files spawned levels came from as soon as the application starts, so saving works even
    for levels spawned before the editor opens. Saving writes source assets, so it works in development builds only.
@@ -228,7 +235,7 @@ says Cmd+K.
    setting's line from `.byte-editor/state.json` in your package directory, or delete the file to forget everything the
    editor remembers. To try another value for one run, pass it as an argument, such as `--render.lod.bias=0`. See
    [Persistent state](/docs/reference/editor/state). Add `.byte-editor` to your `.gitignore`, so your settings
-   stay out of your team's repository.
+   and personal entities stay out of your team's repository.
 
 8. To explore your resources, press Cmd+E and type part of a name. It finds your material graphs, material variants,
    meshes, and textures. Each opens in a window of its own beside the running game: what you opened fills the

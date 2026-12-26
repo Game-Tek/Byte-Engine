@@ -1,4 +1,4 @@
 {
 	"title": "Editor",
-	"pages": ["history-management", "state"]
+	"pages": ["history-management", "personal-entities", "state"]
 }

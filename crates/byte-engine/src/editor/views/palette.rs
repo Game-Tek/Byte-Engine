@@ -327,8 +327,9 @@ pub(crate) enum Kind {
 	Gym,
 	/// Moves the camera to the waypoint at this index of the waypoints the palette listed.
 	Waypoint(usize),
-	/// Places a waypoint where the camera stands, looking where it looks.
-	SaveWaypoint,
+	/// Places a waypoint where the camera stands, looking where it looks. Only the user sees a `personal` one; see
+	/// [personal entities](/docs/reference/editor/personal-entities).
+	SaveWaypoint { personal: bool },
 	/// Places a camera where the camera stands, looking where it looks.
 	SaveCamera,
 	/// Selects this entity of the scene and turns the camera's view onto it.
@@ -370,7 +371,7 @@ impl Kind {
 			Self::BrowseGym => BROWSE_GYMS,
 			Self::Gym => OPEN_GYM,
 			Self::Waypoint(_) => GO_TO_WAYPOINT,
-			Self::SaveWaypoint | Self::SaveCamera => SAVE_WAYPOINT,
+			Self::SaveWaypoint { .. } | Self::SaveCamera => SAVE_WAYPOINT,
 			Self::Entity(_) => FIND_ENTITY,
 			Self::Helper(_) | Self::TogglePause | Self::StepFrame | Self::ToggleSnap | Self::ToggleSnapGrid => {
 				OPEN_SETTING
@@ -390,7 +391,7 @@ impl Kind {
 				self,
 				Self::Gym
 					| Self::Waypoint(_)
-					| Self::SaveWaypoint
+					| Self::SaveWaypoint { .. }
 					| Self::SaveCamera
 					| Self::Entity(_)
 					| Self::TogglePause
@@ -512,7 +513,7 @@ impl Entry {
 			| Kind::Replace
 			| Kind::BrowseGym
 			| Kind::Waypoint(_)
-			| Kind::SaveWaypoint
+			| Kind::SaveWaypoint { .. }
 			| Kind::SaveCamera
 			| Kind::Entity(_)
 			| Kind::Helper(_)

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep entities to yourself in the [editor](docs/use/editor.mdx#edit-the-scene). Turn on **Only for me** for any entity a level or the editor placed, or pick **Save view as personal waypoint**, and it's saved in `.byte-editor/personal` instead of the shared `.level`. Personal entities show only while your editor is open. See [Personal entities](docs/reference/editor/personal-entities.mdx).
 - Impostors bake again. A model with a normal map failed on an undeclared derivative, and any model failed in a new resource store, on a shader that nothing bakes anymore.
 - Impostors no longer turn dark in the sun. Their shadows were drawn along wrong rays in cascades fitted to receivers, and an impostor now casts its shadow from [a little behind its surface](docs/reference/rendering/visibility/impostors.mdx#raster-passes), so it doesn't shadow itself.
 - See a model's impostor or billboard up close in the [editor](docs/use/impostors.mdx#check-the-impostor). The detail level slider of a mesh's window has a stop for it, and you can zoom out far enough to watch it take over.

@@ -1,0 +1,59 @@
+---
+title: Personal entities
+description: Look up where the editor keeps the entities only you see, when they're in the scene, and what moves between your file and the shared level.
+icon: UserRound
+---
+
+A personal entity is an entity of a level that only one person sees, such as a waypoint at the spot they work on. The
+editor keeps it in a file of theirs instead of the shared `.level`. To make one, follow
+[Edit a level in the running game](/docs/use/editor#edit-the-scene).
+
+## Files
+
+| Rule | Value |
+| --- | --- |
+| Location | `.byte-editor/personal/` followed by the shared level's ID, in the application directory, beside the [persistent state](/docs/reference/editor/state#location). The personal file of `levels/arena.level` is `.byte-editor/personal/levels/arena.level`. |
+| Format | A [level](/docs/reference/assets/levels). Its transforms are world transforms, as the shared level's are at the identity placement. |
+| Pairing | A shared level has one personal file, found by the level's ID. A renamed level doesn't find the file of its old name. |
+| Creation | The first [save](/docs/reference/editor/history-management#saving) with something to put in the file creates it. |
+| Baking | Never baked or packaged, since it isn't in the assets folder. |
+
+## Presence
+
+| Event | Effect |
+| --- | --- |
+| The editor opens | The personal entities of every shared level in the scene that stands at the identity placement spawn. |
+| Such a level spawns while the editor is open | Its personal entities spawn. |
+| The editor closes, or the shared level leaves the scene | Its personal entities are deleted from the scene. Their unsaved changes are kept until the application closes. |
+| The editor opens again | They spawn as the file and the unsaved changes describe them, with new handles. The undo and redo steps follow them. |
+
+While they're in the scene, personal entities are like any other entity: a light lights, and a body collides when the
+simulation runs.
+
+## Moving between files
+
+An entity is either shared or personal. **Only for me** moves it from one to the other.
+
+| Rule | Behavior |
+| --- | --- |
+| Applies to | Entities that a shared level at the identity placement, a personal file, or the editor placed. |
+| Children | Every entity below it, at any depth, moves with it. |
+| Parent | The entity's `parent` leaves with the next save, unless the parent is in the same file. |
+| In the scene | Nothing changes. The entity keeps its handle, its place, and its state. |
+| Undo | The move is an [operation](/docs/reference/editor/history-management#operations), so undo moves it back. Moved back before a save, it changes neither file. |
+| Prefab | An instance the editor placed moves as a whole, until the editor closes. After that, the parts of an instance can't be moved. |
+
+A move is refused when:
+
+- An [entity reference](/docs/reference/assets/levels#entity-references) would point from one file into the other, such
+  as between a hinge and its bodies.
+- Another personal entity of the level has the same `id`.
+- The entity's file can't be read, or [changed outside the editor](/docs/reference/editor/history-management#saving).
+
+A save writes the file an entity moves to first, and removes the entity from the other file only after that write
+succeeds. A save that fails in between leaves the entity in both files, and the next save removes it from the old one.
+
+## Invalid files
+
+A personal file that can't be read, or that doesn't spawn, shows none of its entities, and the editor says why. The
+editor never replaces a file it can't read.

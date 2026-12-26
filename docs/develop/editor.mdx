@@ -264,6 +264,33 @@ A change must keep these rules:
 The tests in `editor/saving.rs` and in
 `implementations/models/level/edit.rs` guard them.
 
+## Personal entities
+
+[Personal entities](/docs/reference/editor/personal-entities) are saved by the same code as shared ones. A personal file
+is one more `EditedLevel` in `SavedScene`, whose `LevelFile` says it's `personal`, so edits, deletions, and undo need
+nothing of their own.
+
+- **Always in groups.** The game doesn't spawn a personal file, so it has no `Spawn`. `SavedScene::load_personal` makes a
+  `Group` of each entity without a parent, with handles that stand in until the entities spawn.
+- **Showing.** `EditorState::sync_personal` runs on every step. While the editor is open, it requests one level of the
+  entities that `Saving::show` returns, and `Saving::shown` points the groups, the unsaved changes, and the history at
+  the new handles. A token tells a spawn that arrives after the editor closed, which is deleted at once.
+- **Moving between files.** `Saving::keep` changes the group's level and leaves the entity in the scene alone. Each
+  `Member` remembers the places it `left` until a save removes it from them.
+
+A change must keep these rules:
+
+| Rule | Why |
+| --- | --- |
+| Write the file an entity moves to before the one it leaves. | An error in between then leaves a copy too many, never a lost entity. |
+| Never count a personal file as the current level. | What the user places for everyone would reach only them. |
+| Take personal entities out of the scene one by one, never with their spawn's root. | An entity that became shared may belong to the same spawn. The root goes once none of its entities is left. |
+| Wait for a save with `Saving::settle` before changing `SavedScene`. | The save works on a copy that replaces it. |
+| Never write over a personal file that didn't read. | It's the only copy. |
+
+The tests in `editor/saving.rs`, and
+`personal_entities_are_in_the_scene_only_while_the_editor_is_open` in `editor/mod.rs`, guard them.
+
 ## Persistent state
 
 The editor remembers settings, its camera's view, and the gizmo's tool and
@@ -295,7 +322,7 @@ A change must keep these rules:
 | Give every member a default. | Files written before the member existed must still read. |
 | Save only what the user set in the editor. | A value from an argument or the console would outlive the run it was meant for. |
 | Save a setting only once its system accepts it, with the value the system reports. | A refused value would be refused again on every start. |
-| Never save what a level holds. | Levels are shared through their files, and this file belongs to one person. |
+| Never save what a level holds. | Entities belong in level files: the shared ones, or the user's [personal ones](#personal-entities). |
 
 The tests in `editor/persistence.rs`, `editor/mod.rs`, and
 `application/application.rs` guard them.

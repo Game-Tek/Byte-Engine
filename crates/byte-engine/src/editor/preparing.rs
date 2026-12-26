@@ -153,6 +153,12 @@ enum Job {
 	SpawnView {
 		name: String,
 		source: serde_json::Value,
+		personal: bool,
+		response: LevelResponse,
+	},
+	/// Waits for the personal entities of a level to spawn.
+	ShowPersonal {
+		showing: saving::Showing,
 		response: LevelResponse,
 	},
 	/// Waits for an undo-restore spawn to complete.
@@ -415,8 +421,18 @@ impl Preparing {
 	}
 
 	/// Tracks a non-blocking waypoint/camera spawn request.
-	pub(super) fn spawn_view(&mut self, name: String, source: serde_json::Value, response: LevelResponse) {
-		self.jobs.push(Job::SpawnView { name, source, response });
+	pub(super) fn spawn_view(&mut self, name: String, source: serde_json::Value, personal: bool, response: LevelResponse) {
+		self.jobs.push(Job::SpawnView {
+			name,
+			source,
+			personal,
+			response,
+		});
+	}
+
+	/// Tracks the spawn of a level's personal entities.
+	pub(super) fn show_personal(&mut self, showing: saving::Showing, response: LevelResponse) {
+		self.jobs.push(Job::ShowPersonal { showing, response });
 	}
 
 	/// Tracks a non-blocking undo-restore level spawn request.
@@ -654,6 +670,7 @@ impl EditorRuntime {
 				Job::SpawnPrefab { response, .. }
 				| Job::SpawnCarried { response, .. }
 				| Job::SpawnView { response, .. }
+				| Job::ShowPersonal { response, .. }
 				| Job::RestoreEntity { response, .. } => match response.try_recv() {
 					Ok(res) => {
 						let job = self.state.preparing.jobs.remove(index);
@@ -1250,7 +1267,7 @@ impl EditorRuntime {
 					let transform = saving::transform_payload(&Transform::from_position(at));
 					let source =
 						serde_json::json!({ "prefab": { "resource": id }, "components": { "transform": transform } });
-					self.state.adopt_placed(root, root, source);
+					self.state.adopt_placed(root, root, source, false);
 					self.ui.engine.ctx_mut().selected = Some(level_entity_handle_from_root(root, 0));
 				}
 				Err(error) => toast_failure(
@@ -1279,16 +1296,37 @@ impl EditorRuntime {
 				}
 				Err(error) => log::warn!("The editor couldn't place '{name}'. {error}"),
 			},
-			Job::SpawnView { name, source, .. } => match flattened {
+			Job::SpawnView {
+				name, source, personal, ..
+			} => match flattened {
 				Ok(root) => {
 					self.state
-						.adopt_placed(root, level_entity_handle_from_root(root, 0), source);
+						.adopt_placed(root, level_entity_handle_from_root(root, 0), source, personal);
+					let whose = if personal { " Only you see it." } else { "" };
 					self.ui.engine.ctx_mut().toasts.post(
 						views::toasts::Tone::Done,
-						&format!("Marked the view as {name}. Save the level to keep it."),
+						&format!("Marked the view as {name}.{whose} Save the level to keep it."),
 					);
 				}
 				Err(error) => log::warn!("The editor couldn't mark the view. {error}"),
+			},
+			Job::ShowPersonal { showing, .. } => match flattened {
+				Ok(root) => {
+					let (moves, gone) = self.state.saving.shown(showing.token, &showing.entities, root);
+					self.state.history.readdress(&moves);
+					interaction::history::readdress(&mut self.state.applying, &moves);
+					for entity in gone {
+						self.state.delete(entity);
+					}
+				}
+				Err(error) => toast_failure(
+					&mut self.ui.engine,
+					&format!(
+						"Your personal entities of {} couldn't be shown. {error} See {}",
+						showing.id,
+						crate::online_docs_url("reference/editor/personal-entities#invalid-files")
+					),
+				),
 			},
 			Job::RestoreEntity { old_handle, .. } => match flattened {
 				Ok(root) => {

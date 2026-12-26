@@ -54,6 +54,7 @@ An operation is one change to one entity.
 | Transform | A transform delta, added to the entity's transform, which the game receives as a `TransformationUpdate` | A transform operation on the same entity, by adding their deltas |
 | Setting | The difference between two values of one component: the entity's name, its light, or its camera | A setting operation on the same component of the same entity, by going from the first one's old value to the second one's new value |
 | Presence | The entity's arrival in the scene, or its removal. Each is the other's negation. | Nothing |
+| Keeping | The entity's move from the shared level to your [personal file](/docs/reference/editor/personal-entities), or back. Each is the other's negation. | Nothing |
 
 An operation applies relative to the entity as it's at the time it's applied.
 Undoing a move keeps whatever else moved the entity since, and undoing a
@@ -104,13 +105,14 @@ stacks last as long as the application runs.
 ## Saving
 
 A save writes what the editor changed into the `.level` files the scene's
-entities came from.
+entities came from. The [personal files](/docs/reference/editor/personal-entities)
+of those levels follow the same rules.
 
 | Term | Definition |
 | --- | --- |
 | Unsaved change | For each entity, the sum of every operation applied to it since the last save, whether an edit, an undo, or a redo applied it. |
 | Placed entity | An entity the editor added to the scene: a mesh, a light, a prefab, a waypoint, or a camera. A restored entity that its file no longer holds counts as one. |
-| Current level | The `.level` that spawned first among those the scene still holds and that stand at the identity placement. |
+| Current level | The `.level` that spawned first among those the scene still holds and that stand at the identity placement. A personal file never is. |
 
 | Rule | Behavior |
 | --- | --- |
@@ -118,7 +120,7 @@ entities came from.
 | Setting | The component's fields that the unsaved change changed. The other fields keep what the file holds. A field that has no value anymore, such as a shadow range set back to automatic, leaves the file. |
 | Deleted entity | Leaves the file with the comma after it, together with every entity that has it as a parent, at any depth. |
 | No change | An unsaved change that moves no number of the transform by 0.0001 or more writes nothing. |
-| Placed entity | Added after the last entity of the current level as it was placed, with its unsaved change. A `parent` the file doesn't hold is left out. |
+| Placed entity | Added after the last entity of the current level, or of its personal file for a [personal entity](/docs/reference/editor/personal-entities), as it was placed, with its unsaved change. A `parent` the file doesn't hold is left out. |
 | Text | Only the changed components, the deleted entities, and the added ones change. All other text keeps its bytes, comments included; a comment inside a changed component or a deleted entity is lost. |
 | Undo and redo | A save changes neither stack. Undoing past a save is an unsaved change like any other. |
 | Failure | A level that can't be saved keeps its file as it was, and its changes stay unsaved. |
@@ -134,6 +136,7 @@ A level isn't saved when:
   wrong ones.
 - An entity that stays refers to a deleted one, as its parent or through an
   [entity reference](/docs/reference/assets/levels#entity-references).
+- An entity it gains has an `id` that another entity of the file has.
 
 These changes aren't saved. The save reports how many entities have one:
 

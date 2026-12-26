@@ -433,7 +433,7 @@ impl EditorRuntime {
 				paused_before_open: false,
 				applying: Vec::new(),
 				history: interaction::history::History::default(),
-				saving: saving::Saving::default(),
+				saving: saving::Saving::new(persistent_path.with_file_name("personal")),
 				palette_press: None,
 				thumbnails: thumbnails::ThumbnailLoader::default(),
 				thumbnail_arrived: Vec::new(),
@@ -479,6 +479,8 @@ impl EditorRuntime {
 		// The application may close while the editor is open, or right after a setting changed.
 		self.state.report_settings();
 		self.state.remember_view();
+		// The editor can also end alone, and the game then goes on without what's personal.
+		self.state.hide_personal(true);
 	}
 
 	/// Computes the next wakeup deadline so idle editors sleep with ~0% CPU while active animations/flights stay smooth.
@@ -553,6 +555,7 @@ impl EditorRuntime {
 
 		self.open_pending_resources();
 		self.state.sync_open(&mut self.ui.engine);
+		self.state.sync_personal(&mut self.ui.engine);
 		self.state.find_shown(&mut self.ui.engine, false);
 		self.state.poll_pick(&mut self.ui.engine);
 		self.state.report_settings();
@@ -1316,8 +1319,15 @@ impl EditorState {
 		});
 	}
 
-	/// Spawns a numbered waypoint, or a camera with the game camera's settings, where the editor's camera stands.
-	fn save_view(&mut self, engine: &mut Engine<Shell>, as_camera: bool) {
+	/// Spawns a numbered waypoint, or a camera with the game camera's settings, where the editor's camera stands. A
+	/// `personal` one needs a level to belong to.
+	fn save_view(&mut self, engine: &mut Engine<Shell>, as_camera: bool, personal: bool) {
+		if personal && !self.saving.has_current() {
+			return toast_failure(
+				engine,
+				"The editor couldn't mark the view for you. The most likely cause is that no level file is in the scene at its own place. Load a `.level` first.",
+			);
+		}
 		self.take_over(engine);
 		let Some((fly, _)) = &self.flight else {
 			engine.ctx_mut().toasts.post(
@@ -1350,7 +1360,7 @@ impl EditorState {
 			.inspector
 			.request_level(interaction::carry::level_source(&entity))
 		{
-			Ok(response) => self.preparing.spawn_view(name, entity, response),
+			Ok(response) => self.preparing.spawn_view(name, entity, personal, response),
 			Err(_) => log::warn!("The editor couldn't mark the view. The engine spawn queue is full."),
 		}
 	}
@@ -2132,6 +2142,16 @@ impl EditorState {
 						self.delete(handle);
 					}
 				}
+				shell::ShellAction::KeepEntity(handle, personal) => {
+					let entity = self.saving.whole(handle);
+					// Only a move that happened is there to undo.
+					if self.keep(engine, entity, personal) {
+						self.history.record(Operation {
+							entity,
+							action: Action::Keep { personal },
+						});
+					}
+				}
 				shell::ShellAction::PostMessage(entity, message_type, payload) => {
 					if let Err(error) = self.inspector.queue_message(message_type, entity, &payload) {
 						log::warn!(
@@ -2292,7 +2312,7 @@ impl EditorState {
 			} => {
 				let transform = interaction::carry::placed(carry.position, carry.light);
 				source["components"]["transform"] = saving::transform_payload(&transform);
-				self.adopt_placed(root, entity, source);
+				self.adopt_placed(root, entity, source, false);
 				entity
 			}
 			interaction::carry::Load::Prefab(id) => {
@@ -2454,9 +2474,9 @@ impl EditorState {
 		self.move_camera(engine, |fly| fly.carry(offset));
 	}
 
-	/// Records a placed entity for undo and level saving.
-	fn adopt_placed(&mut self, root: Handle, handle: Handle, source: serde_json::Value) {
-		self.saving.place(root, handle, source);
+	/// Records a placed entity for undo and level saving, in the user's own file when it's `personal`.
+	fn adopt_placed(&mut self, root: Handle, handle: Handle, source: serde_json::Value, personal: bool) {
+		self.saving.place(root, handle, source, personal);
 		self.history.record(Operation {
 			entity: handle,
 			action: Action::Spawn,
@@ -2510,6 +2530,10 @@ impl EditorState {
 				}
 				return;
 			}
+			Action::Keep { personal } => {
+				self.keep(engine, handle, personal);
+				return;
+			}
 			Action::Transform(_) | Action::Setting { .. } => {}
 		}
 		let shell = engine.ctx_mut();
@@ -2527,6 +2551,65 @@ impl EditorState {
 		}
 	}
 
+	/// Moves `entity` to the user's `personal` file, or back to the shared level. Returns whether it could.
+	fn keep(&mut self, engine: &mut Engine<Shell>, entity: Handle, personal: bool) -> bool {
+		let read = self.saving.reader(&self.inspector);
+		let kept = self.saving.keep(entity, personal, read);
+		if let Err(error) = &kept {
+			toast_failure(engine, &format!("The entity couldn't change files. {error}"));
+		}
+		kept.is_ok()
+	}
+
+	/// Keeps the personal entities in the scene while the editor is open, and out of it otherwise, and tells the shell
+	/// which entities they are; see [presence](/docs/reference/editor/personal-entities#presence).
+	fn sync_personal(&mut self, engine: &mut Engine<Shell>) {
+		let open = self.host.is_open();
+		self.hide_personal(!open);
+		while open && let Some(showing) = self.saving.show(self.next_token) {
+			self.next_token += 1;
+			let showing = match showing {
+				Ok(showing) => showing,
+				Err(error) => {
+					toast_failure(engine, &format!("Your personal entities couldn't be shown. {error}"));
+					continue;
+				}
+			};
+			if showing.sources.is_empty() {
+				continue;
+			}
+			let source = serde_json::json!({ "entities": showing.sources }).to_string();
+			match self.inspector.request_level(source) {
+				Ok(response) => self.preparing.show_personal(showing, response),
+				// The queue empties as the application ticks, so the next step asks again.
+				Err(_) => {
+					self.saving.postpone(showing.token);
+					break;
+				}
+			}
+		}
+		if !open {
+			return;
+		}
+		let shell = engine.ctx();
+		let kept = shell.selected.and_then(|selected| self.saving.keeps(selected));
+		if kept != shell.kept {
+			engine.ctx_mut().kept = kept;
+		}
+		if !self.saving.personal().eq(engine.ctx().personal.iter().copied()) {
+			let shell = engine.ctx_mut();
+			shell.personal = self.saving.personal().collect();
+			shell.scene_revision += 1;
+		}
+	}
+
+	/// Takes the personal entities out of the scene: those of every level when `all`, otherwise of those that left it.
+	fn hide_personal(&mut self, all: bool) {
+		for entity in self.saving.hide(all) {
+			self.delete(entity);
+		}
+	}
+
 	/// Deletes `handle` non-blockingly via [`DefaultInspector::queue_message`].
 	fn delete(&mut self, handle: Handle) {
 		self.release_gizmo();
@@ -2537,10 +2620,10 @@ impl EditorState {
 
 	/// Spawns the deleted entity `handle` again asynchronously via [`DefaultInspector::request_level`].
 	fn restore(&mut self, engine: &mut Engine<Shell>, handle: Handle) {
-		let inspector = self.inspector.clone();
+		let read = self.saving.reader(&self.inspector);
 		let source = self
 			.saving
-			.source(handle, |id| saving::read_level(&inspector, id))
+			.source(handle, read)
 			.map(|entities| serde_json::json!({ "entities": entities }).to_string());
 		let source = match source {
 			Ok(source) => source,
@@ -2681,7 +2764,7 @@ fn post(inspector: &DefaultInspector, entity: &mut scene::SceneEntity, action: &
 			*light = light.with_payload(payload).ok_or_else(|| refused(kind))?;
 			(light.kind.update_message(), light.payload.to_string())
 		}
-		Action::Spawn | Action::Delete => return Ok(()),
+		Action::Spawn | Action::Delete | Action::Keep { .. } => return Ok(()),
 	};
 	inspector.queue_message(message_type, entity.handle, &payload)
 }
@@ -2720,7 +2803,11 @@ fn immediate_palette_entries(
 				entries.push(Entry::new("Step simulation 1 frame", Kind::StepFrame));
 				entries.push(Entry::toggle_snap(snap.enabled));
 				entries.push(Entry::toggle_snap_grid(snap.grid));
-				entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint));
+				entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint { personal: false }));
+				entries.push(Entry::new(
+					"Save view as personal waypoint",
+					Kind::SaveWaypoint { personal: true },
+				));
 				entries.push(Entry::new("Save view as camera", Kind::SaveCamera));
 				entries.push(Entry::new("New level", Kind::NewLevel));
 				entries.push(Entry::new("New material", Kind::NewMaterial));
@@ -2907,7 +2994,11 @@ fn build_loaded_palette(
 		entries.push(Entry::new("Step simulation 1 frame", Kind::StepFrame));
 		entries.push(Entry::toggle_snap(snap.enabled));
 		entries.push(Entry::toggle_snap_grid(snap.grid));
-		entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint));
+		entries.push(Entry::new("Save view as waypoint", Kind::SaveWaypoint { personal: false }));
+		entries.push(Entry::new(
+			"Save view as personal waypoint",
+			Kind::SaveWaypoint { personal: true },
+		));
 		entries.push(Entry::new("Save view as camera", Kind::SaveCamera));
 		entries.push(Entry::new("New level", Kind::NewLevel));
 		entries.push(Entry::new("New material", Kind::NewMaterial));
@@ -3549,6 +3640,106 @@ mod tests {
 		let (mut runtime, _events, toggle) = editor_at(&inspector, &path);
 		toggle(&mut runtime);
 		assert_eq!(shown(), Some(left));
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+	}
+
+	#[test]
+	fn personal_entities_are_in_the_scene_only_while_the_editor_is_open() {
+		use crate::core::execution::alley::Alley;
+		use crate::gameplay::Spawner;
+		use crate::gameplay::level::LevelOrigin;
+
+		let bus = MessageBus::default();
+		bus.observe().expect("observe bus");
+		let world = bus.new_scope("editor-personal-test");
+		let inspector = EntityHandle::from(DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		));
+		inspector.register_message(TRANSFORMATION_UPDATE_MESSAGE_TYPE, world.channel::<TransformationUpdate>());
+		inspector.register_message(DELETE_MESSAGE_TYPE, world.channel::<DeleteMessage>());
+		inspector.set_spawner(Arc::new(Spawner::with_engine_kinds()));
+		world.create(LevelOrigin {
+			id: "levels/arena.level".to_owned(),
+			entities: 0,
+			transform: Transform::identity(),
+		});
+
+		let path = persistence::test_path();
+		let file = path.with_file_name("personal").join("levels/arena.level");
+		let level = r#"{ entities: [
+			{ components: { name: "Desk", waypoint: {}, transform: { position: [1, 0, 0] } } },
+			{ components: { name: "Lamp", transform: { position: [2, 0, 0] } } },
+		] }"#;
+		utils::file::write_atomically(&file, level.as_bytes()).unwrap();
+
+		let (mut runtime, _events, toggle) = editor_at(&inspector, &path);
+		let mut alley = Alley::with_parallelism(1);
+		// The application's side of a tick, then the editor's.
+		let mut tick = |runtime: &mut EditorRuntime| {
+			inspector.deliver_queued_messages();
+			inspector.spawn_requested_levels(&mut alley);
+			runtime.step();
+			runtime.step();
+		};
+		let find = |name: &str| {
+			inspector
+				.entities(None, None)
+				.iter()
+				.find(|entity| entity.name() == name)
+				.map(|entity| entity.handle())
+		};
+		let place = |name: &str| {
+			let entities = inspector.entities(None, None);
+			let entity = entities.iter().find(|entity| entity.name() == name)?;
+			entity.property("transform")?.pointer("/position/0")?.as_f64()
+		};
+
+		tick(&mut runtime);
+		assert_eq!(find("Desk"), None, "a closed editor adds nothing to the game");
+		let before = inspector.entities(None, None).len();
+		toggle(&mut runtime);
+		tick(&mut runtime);
+		let desk = find("Desk").expect("the editor shows it");
+		let waypoints = runtime.state.waypoints(&runtime.ui.engine);
+		assert_eq!(waypoints.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Desk"]);
+		assert!(runtime.ui.engine.ctx().personal.contains(&desk));
+
+		// One moves, and the other becomes everyone's.
+		let offset = Transform::from_position(Point::new(4.0, 0.0, 0.0));
+		let action = Action::Transform(interaction::history::Delta::between(&Transform::identity(), &offset));
+		runtime.state.edit(&mut runtime.ui.engine, Operation { entity: desk, action });
+		let lamp = find("Lamp").expect("the editor shows it");
+		runtime.ui.engine.ctx_mut().queue(shell::ShellAction::KeepEntity(lamp, false));
+		tick(&mut runtime);
+		assert_eq!(place("Desk"), Some(5.0));
+
+		toggle(&mut runtime);
+		tick(&mut runtime);
+		assert_eq!((find("Desk"), find("Lamp")), (None, Some(lamp)));
+
+		// It comes back with its unsaved change, which undo still takes back, after the lamp's.
+		toggle(&mut runtime);
+		tick(&mut runtime);
+		assert_eq!(place("Desk"), Some(5.0));
+		runtime.state.step_history(&mut runtime.ui.engine, false);
+		tick(&mut runtime);
+		assert!(runtime.ui.engine.ctx().personal.contains(&lamp));
+		runtime.state.step_history(&mut runtime.ui.engine, false);
+		tick(&mut runtime);
+		assert_eq!(place("Desk"), Some(1.0));
+
+		// Closed before they spawn, they don't stay.
+		toggle(&mut runtime);
+		toggle(&mut runtime);
+		toggle(&mut runtime);
+		tick(&mut runtime);
+		tick(&mut runtime);
+		assert_eq!((find("Desk"), find("Lamp")), (None, None));
+		assert_eq!(inspector.entities(None, None).len(), before, "nothing builds up in the game");
+		assert_eq!(std::fs::read_to_string(&file).unwrap(), level, "nothing was saved");
 		let _ = std::fs::remove_dir_all(path.parent().unwrap());
 	}
 

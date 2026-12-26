@@ -204,8 +204,8 @@ impl EditorState {
 			}
 			views::palette::Kind::Gym => self.open_gym(engine, id),
 			views::palette::Kind::Waypoint(index) => self.go_to(engine, index),
-			views::palette::Kind::SaveWaypoint => self.save_view(engine, false),
-			views::palette::Kind::SaveCamera => self.save_view(engine, true),
+			views::palette::Kind::SaveWaypoint { personal } => self.save_view(engine, false, personal),
+			views::palette::Kind::SaveCamera => self.save_view(engine, true, false),
 			views::palette::Kind::Entity(entity) => self.look_at(engine, entity),
 			views::palette::Kind::Helper(toggle) => self.toggle_helper(toggle),
 			views::palette::Kind::TogglePause => self.toggle_pause(engine),

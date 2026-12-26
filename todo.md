@@ -382,7 +382,7 @@ The basic lightmap bake (`crates/byte-engine/src/rendering/lightmaps`) leaves th
 `.level` files and `gameplay::Spawner` (`crates/byte-engine/src/gameplay/level.rs`) place a flat list of entities. Left out of the first version:
 
 - Let the designer choose which level new entities are saved in. The first level spawned takes them all.
-- Move a placed prefab as one object in the editor, and save the move. Only the prefab's own entities can be selected, and moving one of them isn't saved.
+- Move a placed prefab as one object in the editor, and save the move. Only the prefab's own entities can be selected, and moving one of them isn't saved. A personal prefab has the same gap: once the editor closed and opened again, it can't be switched to shared or deleted as a whole.
 - Save edits to levels that merge placements or are cut into cells, whose entities don't match their file's one to one. The bake would have to store each entity's position in the file.
 - Notice a level file that was reordered outside the editor before saving into it. Only the entity count is compared.
 - Per-entity overrides of a prefab instance's payloads. Parameters cover the authored contract today; an override would name a prefab entity by id and replace one kind's payload.

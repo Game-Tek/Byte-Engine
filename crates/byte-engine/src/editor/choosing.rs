@@ -264,9 +264,7 @@ impl EditorState {
 			views::palette::Kind::Helper(toggle) => self.toggle_helper(toggle),
 			views::palette::Kind::TogglePause => self.toggle_pause(engine),
 			views::palette::Kind::StepFrame => self.step_frame(engine),
-			views::palette::Kind::ToggleSnap => {
-				engine.ctx_mut().snap.enabled = !engine.ctx().snap.enabled;
-			}
+			views::palette::Kind::ToggleSnap => self.toggle_snap(engine),
 			views::palette::Kind::ToggleSnapGrid => {
 				engine.ctx_mut().snap.grid = engine.ctx().snap.grid.toggled();
 			}

@@ -315,8 +315,8 @@ pub(crate) struct EditorState {
 	pictured: Option<Instant>,
 	/// Whether the main screen has shown, which it does by itself only the first time the editor opens.
 	greeted: bool,
-	/// The entity being dragged with the gizmo, and the drag.
-	drag: Option<(Handle, interaction::gizmo::Drag)>,
+	/// The entity being dragged with the gizmo or moved with G, and the drag.
+	drag: Option<interaction::grab::Dragging>,
 	/// Where the pointer last was, in normalized window coordinates.
 	pointer: UiPoint,
 	/// The keys held down, which every key's press and release updates through [`Self::press`].
@@ -567,9 +567,9 @@ impl EditorRuntime {
 		self.state.move_carry(&mut self.ui.engine);
 		self.state.fly_camera(&mut self.ui.engine);
 		self.state.show_gym(&mut self.ui.engine);
+		self.state.publish_drag(&mut self.ui.engine);
 		self.state.place_gizmo(&self.ui.engine);
 		self.state.sync_helpers(&self.ui.engine);
-		self.state.publish_drag(&mut self.ui.engine);
 		self.state.write_picture(&mut self.ui.engine);
 		self.state.flush_gizmo();
 
@@ -1087,6 +1087,9 @@ impl EditorState {
 			}
 			return;
 		}
+		if scene && self.grab_takes(engine, &action) {
+			return;
+		}
 		match action.value {
 			Value::Vector3(push) if handle == self.host.actions.fly => {
 				if matches!(action.phase, ActionPhase::Ended | ActionPhase::Cancelled) {
@@ -1135,7 +1138,7 @@ impl EditorState {
 					ActionPhase::Updated => {
 						engine.pointer_moved(pointer);
 					}
-					ActionPhase::Ended | ActionPhase::Cancelled if self.drag.is_some() => self.release_gizmo(),
+					ActionPhase::Ended | ActionPhase::Cancelled if self.drag.is_some() => self.finish_drag(engine),
 					ActionPhase::Ended => {
 						engine.pointer_released(pointer);
 					}
@@ -1418,7 +1421,7 @@ impl EditorState {
 			let state = self.inspector.set_time_paused(self.paused_before_open);
 			engine.ctx_mut().paused = state.paused;
 			engine.cancel();
-			self.release_gizmo();
+			self.finish_drag(engine);
 			self.land(engine);
 		}
 	}
@@ -1857,7 +1860,8 @@ impl EditorState {
 			layers: &shell.layers,
 			scene,
 			dragging,
-			tool: shell.tool,
+			grabbing: self.drag.as_ref().is_some_and(|dragging| dragging.grab.is_some()),
+			tool: shell.active_tool(),
 			selected: shell.selection().is_some(),
 		}
 	}
@@ -2218,9 +2222,7 @@ impl EditorState {
 				shell::ShellAction::ZoomPreview(delta) => zoom += delta,
 				shell::ShellAction::TogglePause => self.toggle_pause(engine),
 				shell::ShellAction::StepFrame => self.step_frame(engine),
-				shell::ShellAction::ToggleSnap => {
-					engine.ctx_mut().snap.enabled = !engine.ctx().snap.enabled;
-				}
+				shell::ShellAction::ToggleSnap => self.toggle_snap(engine),
 				shell::ShellAction::ToggleSnapGrid => {
 					engine.ctx_mut().snap.grid = engine.ctx().snap.grid.toggled();
 				}
@@ -2362,10 +2364,11 @@ impl EditorState {
 			.filter(|_| shell.layers.editing())
 			.map(|entity| entity.transform.clone());
 		state.camera = shell.camera();
-		if state.target.is_none() || state.tool != shell.tool {
+		let tool = shell.active_tool();
+		if state.target.is_none() || state.tool != tool {
 			state.hovered = None;
 		}
-		state.tool = shell.tool;
+		state.tool = tool;
 	}
 
 	/// Sends gizmo draw state to [`OverlayHost`] only when changed.
@@ -2373,6 +2376,7 @@ impl EditorState {
 		let changed = self.gizmo_sent.as_ref().is_none_or(|sent| {
 			sent.target != self.gizmo.target
 				|| sent.tool != self.gizmo.tool
+				|| sent.local != self.gizmo.local
 				|| sent.camera != self.gizmo.camera
 				|| sent.hovered != self.gizmo.hovered
 				|| sent.active != self.gizmo.active
@@ -2418,8 +2422,131 @@ impl EditorState {
 			return false;
 		};
 		state.active = Some(drag.part);
-		self.drag = Some((entity.handle, drag));
+		self.drag = Some(interaction::grab::Dragging {
+			entity: entity.handle,
+			drag,
+			grab: None,
+		});
 		true
+	}
+
+	/// Gives `action` to the move G started, and returns whether it took it: the pointer moves the entity, over the
+	/// panels too, a left press keeps it there and a right one puts it back, and typing sets the distance.
+	fn grab_takes(&mut self, engine: &mut Engine<Shell>, action: &ResolvedAction) -> bool {
+		let Some(grab) = self.drag.as_mut().and_then(|dragging| dragging.grab.as_mut()) else {
+			return false;
+		};
+		let actions = &self.host.actions;
+		let handle = action.action;
+		let pressed = action.phase == ActionPhase::Started;
+		match action.value {
+			Value::Vector2(_) if handle == actions.look && pressed => {
+				self.cancel_grab(engine);
+				return true;
+			}
+			// A button already down when G was pressed neither moves nor ends anything.
+			Value::Vector2(_) if handle == actions.drag && !pressed => return true,
+			Value::Vector2(v) if handle == actions.pointer || handle == actions.drag => {
+				self.pointer = UiPoint::new(v.x, v.y);
+			}
+			Value::Unicode(character) if handle == actions.character && grab.type_character(character) => {}
+			Value::Bool(true) if handle == actions.backspace => grab.erase(),
+			_ => return false,
+		}
+		let keeps = handle == actions.drag;
+		self.drag_to(engine, self.pointer);
+		if keeps {
+			self.finish_drag(engine);
+		}
+		true
+	}
+
+	/// Starts moving the selection with the pointer, as G does in Blender, whichever tool the gizmo has.
+	fn start_grab(&mut self, engine: &mut Engine<Shell>) {
+		use interaction::gizmo::{Part, Tool};
+		let Some(entity) = engine.ctx().selection() else {
+			return;
+		};
+		let (target, pointer) = (&entity.transform, self.pointer);
+		let state = &mut self.gizmo;
+		state.tool = Tool::Move;
+		let Some(placement) = state.placement(target) else {
+			return;
+		};
+		let center = placement.center();
+		let Some(drag) = placement.drag(target, center, Part::Center) else {
+			return;
+		};
+		state.active = Some(drag.part);
+		self.drag = Some(interaction::grab::Dragging {
+			entity: entity.handle,
+			drag,
+			grab: Some(interaction::grab::Grab::new(placement.pixel([pointer.x, pointer.y]), center)),
+		});
+		self.drag_to(engine, pointer);
+	}
+
+	/// Locks the move G started to the axis or plane of `asked`, or takes the lock off; see
+	/// [`interaction::grab::next_lock`]. A lock the view can't follow the pointer along changes nothing.
+	fn lock_grab(&mut self, engine: &mut Engine<Shell>, asked: interaction::gizmo::Part) {
+		let Some(interaction::grab::Dragging {
+			drag, grab: Some(grab), ..
+		}) = &mut self.drag
+		else {
+			return;
+		};
+		let state = &mut self.gizmo;
+		let unlocked = state.local;
+		let (part, local) = interaction::grab::next_lock(drag.part, state.local, asked);
+		state.local = local;
+		let locked = state.placement(drag.start()).and_then(|placement| {
+			let center = placement.center();
+			Some((center, placement.drag(drag.start(), center, part)?))
+		});
+		match locked {
+			Some((center, locked)) => {
+				grab.center = center;
+				*drag = locked;
+				state.active = Some(part);
+			}
+			None => state.local = unlocked,
+		}
+		self.drag_to(engine, self.pointer);
+	}
+
+	/// Ends the drag under way where it is. What G moved becomes one step of the history; a gizmo drag recorded its own
+	/// as it went.
+	fn finish_drag(&mut self, engine: &Engine<Shell>) {
+		if let Some(operation) = self.grab_operation(engine) {
+			self.history.record(operation);
+		}
+		self.release_gizmo();
+	}
+
+	/// Puts what G moved back where it was, and records nothing.
+	fn cancel_grab(&mut self, engine: &mut Engine<Shell>) {
+		if let Some(operation) = self.grab_operation(engine) {
+			self.apply(engine, -operation);
+		}
+		self.release_gizmo();
+	}
+
+	/// What the move G started did so far, or `None` when it moved nothing or none is under way.
+	fn grab_operation(&self, engine: &Engine<Shell>) -> Option<Operation> {
+		let dragging = self.drag.as_ref().filter(|dragging| dragging.grab.is_some())?;
+		let entity = engine.ctx().scene.iter().find(|entity| entity.handle == dragging.entity)?;
+		let start = dragging.drag.start();
+		(entity.transform.get_position() != start.get_position()).then(|| Operation {
+			entity: dragging.entity,
+			action: Action::Transform(interaction::history::Delta::between(start, &entity.transform)),
+		})
+	}
+
+	/// Turns the gizmo's snapping on or off, and has a drag under way follow it at once.
+	fn toggle_snap(&mut self, engine: &mut Engine<Shell>) {
+		let snap = &mut engine.ctx_mut().snap;
+		snap.enabled = !snap.enabled;
+		self.drag_to(engine, self.pointer);
 	}
 
 	/// Applies the active gizmo drag at `pointer` (with snap/carry modifiers) and posts the updated transform.
@@ -2433,7 +2560,7 @@ impl EditorState {
 			held.contains(interaction::bindings::Key::Shift),
 		);
 		let carry = holding(&interaction::bindings::CARRY);
-		let Some((handle, drag)) = &self.drag else {
+		let Some(interaction::grab::Dragging { entity: handle, drag, grab }) = &self.drag else {
 			return;
 		};
 		let shell = engine.ctx_mut();
@@ -2441,20 +2568,31 @@ impl EditorState {
 			return;
 		};
 		let state = &mut self.gizmo;
-		let Some(placement) = state.placement(&entity.transform) else {
+		// What moved behind the camera has no place on screen, but its start still tells where the pointer aims.
+		let Some(placement) = state
+			.placement(&entity.transform)
+			.or_else(|| state.placement(drag.start()))
+		else {
 			return;
 		};
 		let pixel = placement.pixel([pointer.x, pointer.y]);
-		let Some(transform) = drag.transform_with(&placement, pixel, snap, snap_config) else {
+		let pixel = grab.as_ref().map_or(pixel, |grab| grab.pixel(pixel));
+		let typed = grab.as_ref().and_then(|grab| drag.moved_by(grab.distance()?));
+		let Some(transform) = typed.or_else(|| drag.transform_with(&placement, pixel, snap, snap_config)) else {
 			return;
 		};
+		shell.grab = grab.as_ref().map(|grab| grab.label(drag, state.local, &transform));
 		state.stretch = drag.stretch_with(pixel, snap, snap_config);
 		let operation = Operation {
 			entity: *handle,
 			action: Action::Transform(interaction::history::Delta::between(&entity.transform, &transform)),
 		};
 		let moved = transform.get_position() - entity.transform.get_position();
-		self.edit(engine, operation);
+		// What G moves is recorded once it's kept, so cancelling leaves the history as it was.
+		if grab.is_none() {
+			self.history.record(operation.clone());
+		}
+		self.apply(engine, operation);
 		if carry {
 			self.carry_camera(engine, moved);
 		}
@@ -2465,6 +2603,9 @@ impl EditorState {
 		let dragged = self.drag.is_some().then_some([self.pointer.x, self.pointer.y]);
 		if engine.ctx().dragged != dragged {
 			engine.ctx_mut().dragged = dragged;
+		}
+		if dragged.is_none() && engine.ctx().grab.is_some() {
+			engine.ctx_mut().grab = None;
 		}
 	}
 
@@ -2646,6 +2787,7 @@ impl EditorState {
 		let state = &mut self.gizmo;
 		state.active = None;
 		state.stretch = None;
+		state.local = false;
 	}
 
 	/// Loads a full entity snapshot and level origins from [`DefaultInspector`].
@@ -3283,67 +3425,95 @@ mod tests {
 		assert_eq!(runtime.state.thrust, [0.0; 3]);
 	}
 
-	/// A Move drag with Alt held moves the camera as far as the entity, and the editor keeps showing the entity there.
-	#[test]
-	fn a_move_drag_with_alt_held_brings_the_camera_and_keeps_the_entity_where_it_was_dropped() {
-		use crate::rendering::View;
+	/// The `Stage` struct is an open editor with one selected crate, five meters in front of the camera, for tests to play
+	/// input to.
+	struct Stage {
+		runtime: EditorRuntime,
+		inspector: EntityHandle<DefaultInspector>,
+		world: crate::core::messaging::message_bus::MessageScope,
+		entity: Handle,
+		actions: interaction::input::Actions,
+		actions_tx: std::sync::mpsc::Sender<ResolvedAction>,
+		// Dropping these would close the editor's channels.
+		_events_tx: std::sync::mpsc::Sender<HostEvent>,
+		_commands_rx: std::sync::mpsc::Receiver<OverlayCommand>,
+	}
 
-		let bus = MessageBus::default();
-		bus.observe().expect("observe bus");
-		let world = bus.new_scope("editor-carry-camera-test");
-		let inspector = DefaultInspector::new(
-			crate::core::standalone::channel(),
-			Configuration::new(),
-			world.clone(),
-			Arc::new(Metrics::new()),
-		);
-		inspector.register_message(
-			TRANSFORMATION_UPDATE_MESSAGE_TYPE,
-			world.channel::<TransformationUpdate>(),
-		);
-		let inspector = EntityHandle::from(inspector);
-		let camera = world
-			.create(Name::new("main camera"))
-			.with(Transform::identity())
-			.with(Camera::new())
-			.handle();
-		let start = Point::new(0.0, 0.0, 5.0);
-		let entity = world
-			.create(Name::new("crate"))
-			.with(Transform::from_position(start))
-			.handle();
-		inspector.viewport_service().publish(crate::inspector::ViewportSnapshot {
-			window: Some(Handle::new()),
-			game_camera: Some(camera),
-			active_camera: Some(camera),
-			debug_camera_active: false,
-			extent: Some([1280, 720]),
-			view: Some(View::new_perspective(
-				math::Degrees::new(60.0),
-				1280.0 / 720.0,
-				0.1,
-				100.0,
-				Point::origin(),
-				math::UnitVector::z_axis(),
-			)),
-		});
-		let (client, _events_tx, actions_tx, _commands_rx) = OverlayClient::mock(inspector.event_signal());
-		let (toggle, drag) = (client.actions.toggle, client.actions.drag);
-		let alt = (client.actions.keys.iter())
-			.find(|(_, key)| *key == interaction::bindings::Key::Alt)
-			.expect("Alt has an action")
-			.0;
-		let mut runtime = EditorRuntime::new(
-			Size::new(1280, 720),
-			inspector.clone(),
-			client,
-			crate::core::execution::waker::LoopWaker::default(),
-			persistence::test_path(),
-		);
-		// Skip the initial home screen so we land directly on Layer::Scene.
-		runtime.state.greeted = true;
-		let play = |runtime: &mut EditorRuntime, action, value, phase| {
-			actions_tx
+	impl Stage {
+		fn start() -> Point {
+			Point::new(0.0, 0.0, 5.0)
+		}
+
+		fn new(scope: &'static str) -> Self {
+			use crate::rendering::View;
+
+			let bus = MessageBus::default();
+			bus.observe().expect("observe bus");
+			let world = bus.new_scope(scope);
+			let inspector = DefaultInspector::new(
+				crate::core::standalone::channel(),
+				Configuration::new(),
+				world.clone(),
+				Arc::new(Metrics::new()),
+			);
+			inspector.register_message(
+				TRANSFORMATION_UPDATE_MESSAGE_TYPE,
+				world.channel::<TransformationUpdate>(),
+			);
+			let inspector = EntityHandle::from(inspector);
+			let camera = world
+				.create(Name::new("main camera"))
+				.with(Transform::identity())
+				.with(Camera::new())
+				.handle();
+			let entity = world
+				.create(Name::new("crate"))
+				.with(Transform::from_position(Self::start()))
+				.handle();
+			inspector.viewport_service().publish(crate::inspector::ViewportSnapshot {
+				window: Some(Handle::new()),
+				game_camera: Some(camera),
+				active_camera: Some(camera),
+				debug_camera_active: false,
+				extent: Some([1280, 720]),
+				view: Some(View::new_perspective(
+					math::Degrees::new(60.0),
+					1280.0 / 720.0,
+					0.1,
+					100.0,
+					Point::origin(),
+					math::UnitVector::z_axis(),
+				)),
+			});
+			let (client, _events_tx, actions_tx, _commands_rx) = OverlayClient::mock(inspector.event_signal());
+			let actions = client.actions.clone();
+			let mut runtime = EditorRuntime::new(
+				Size::new(1280, 720),
+				inspector.clone(),
+				client,
+				crate::core::execution::waker::LoopWaker::default(),
+				persistence::test_path(),
+			);
+			// Skip the initial home screen so we land directly on Layer::Scene.
+			runtime.state.greeted = true;
+			let mut stage = Self {
+				actions,
+				runtime,
+				inspector,
+				world,
+				entity,
+				actions_tx,
+				_events_tx,
+				_commands_rx,
+			};
+			stage.play(stage.actions.toggle, Value::Bool(true), ActionPhase::Started);
+			stage.runtime.ui.engine.ctx_mut().selected = Some(entity);
+			stage.runtime.step();
+			stage
+		}
+
+		fn play(&mut self, action: crate::input::ActionHandle, value: Value, phase: ActionPhase) {
+			self.actions_tx
 				.send(ResolvedAction {
 					action,
 					handle: None,
@@ -3353,46 +3523,170 @@ mod tests {
 					press: None,
 				})
 				.expect("send action");
-			runtime.step();
-		};
-		play(&mut runtime, toggle, Value::Bool(true), ActionPhase::Started);
-		runtime.ui.engine.ctx_mut().selected = Some(entity);
-		runtime.step();
-
-		let at = |x: f32| Value::Vector2(crate::input::Axis2 { x, y: 0.0 });
-		play(&mut runtime, drag, at(0.0), ActionPhase::Started);
-		assert!(runtime.state.drag.is_some(), "the press didn't grab the gizmo");
-		play(&mut runtime, alt, Value::Bool(true), ActionPhase::Started);
-		for step in 1..=5 {
-			play(&mut runtime, drag, at(step as f32 * 0.05), ActionPhase::Updated);
+			self.runtime.step();
 		}
 
-		let moved = (runtime.ui.engine.ctx().scene.iter())
-			.find(|scene| scene.handle == entity)
-			.expect("the entity is listed")
-			.transform
-			.get_position()
-			- start;
+		/// Presses or releases `key`.
+		fn key(&mut self, key: interaction::bindings::Key, down: bool) {
+			let (action, _) = *(self.actions.keys.iter())
+				.find(|(_, listened)| *listened == key)
+				.expect("the key has an action");
+			let phase = if down { ActionPhase::Started } else { ActionPhase::Ended };
+			self.play(action, Value::Bool(down), phase);
+		}
+
+		/// Presses `keys` together, then releases them.
+		fn tap(&mut self, keys: &[interaction::bindings::Key]) {
+			keys.iter().for_each(|&key| self.key(key, true));
+			keys.iter().rev().for_each(|&key| self.key(key, false));
+		}
+
+		/// Moves the pointer with no button held.
+		fn point(&mut self, x: f32, y: f32) {
+			let at = Value::Vector2(crate::input::Axis2 { x, y });
+			self.play(self.actions.pointer, at, ActionPhase::Updated);
+		}
+
+		/// How far the editor shows the crate from where it started.
+		fn moved(&self) -> Vector {
+			(self.runtime.ui.engine.ctx().scene.iter())
+				.find(|scene| scene.handle == self.entity)
+				.expect("the entity is listed")
+				.transform
+				.get_position()
+				- Self::start()
+		}
+	}
+
+	fn assert_moved(stage: &Stage, [x, y, z]: [f32; 3]) {
+		let moved = stage.moved();
+		let off = moved - Vector::new(x, y, z);
+		assert!(off.dot(off).sqrt() < 1e-3, "moved {moved:?} instead of {:?}", [x, y, z]);
+	}
+
+	/// A Move drag with Alt held moves the camera as far as the entity, and the editor keeps showing the entity there.
+	#[test]
+	fn a_move_drag_with_alt_held_brings_the_camera_and_keeps_the_entity_where_it_was_dropped() {
+		let mut stage = Stage::new("editor-carry-camera-test");
+		let drag = stage.actions.drag;
+		let at = |x: f32| Value::Vector2(crate::input::Axis2 { x, y: 0.0 });
+		stage.play(drag, at(0.0), ActionPhase::Started);
+		assert!(stage.runtime.state.drag.is_some(), "the press didn't grab the gizmo");
+		stage.key(interaction::bindings::Key::Alt, true);
+		for step in 1..=5 {
+			stage.play(drag, at(step as f32 * 0.05), ActionPhase::Updated);
+		}
+
+		let moved = stage.moved();
 		assert!(moved.x().abs() > 0.1, "the drag moved nothing: {moved:?}");
-		let Some(DebugCameraCommand::Set { transform, .. }) = inspector.viewport_service().take_debug_camera() else {
+		let Some(DebugCameraCommand::Set { transform, .. }) = stage.inspector.viewport_service().take_debug_camera() else {
 			panic!("the camera stayed behind");
 		};
 		let carried = transform.get_position() - Point::origin();
 		assert!((carried.x() - moved.x()).abs() < 1e-3, "the entity moved {moved:?}, the camera {carried:?}");
 
 		// The game reports the move while the pointer still holds the entity, and something else changes after the release.
-		inspector.deliver_queued_messages();
-		runtime.step();
-		play(&mut runtime, drag, at(0.25), ActionPhase::Ended);
-		world.create(Name::new("bystander"));
-		runtime.step();
-		let kept = (runtime.ui.engine.ctx().scene.iter())
-			.find(|scene| scene.handle == entity)
-			.expect("the entity is listed")
-			.transform
-			.get_position()
-			- start;
+		stage.inspector.deliver_queued_messages();
+		stage.runtime.step();
+		stage.play(drag, at(0.25), ActionPhase::Ended);
+		stage.world.create(Name::new("bystander"));
+		stage.runtime.step();
+		let kept = stage.moved();
 		assert!((kept.x() - moved.x()).abs() < 1e-3, "the entity moved {moved:?}, but the editor shows it at {kept:?}");
+	}
+
+	#[test]
+	fn g_moves_the_selection_with_the_pointer_until_a_click_keeps_it() {
+		use interaction::bindings::Key;
+		let mut stage = Stage::new("editor-grab-test");
+		stage.runtime.ui.engine.ctx_mut().tool = interaction::gizmo::Tool::Rotate;
+		// The grab starts away from the crate, which moves by as much as the pointer instead of jumping to it.
+		stage.point(0.5, 0.5);
+		stage.tap(&[Key::G]);
+		assert_moved(&stage, [0.0; 3]);
+		stage.point(0.6, 0.6);
+		let moved = stage.moved();
+		assert!(moved.x().abs() > 0.1 && moved.y() > 0.1 && moved.z().abs() < 1e-3, "{moved:?}");
+
+		// The press that keeps it does nothing else, and the pointer lets go of it.
+		let at = Value::Vector2(crate::input::Axis2 { x: 0.6, y: 0.6 });
+		stage.play(stage.actions.drag, at, ActionPhase::Started);
+		stage.play(stage.actions.drag, at, ActionPhase::Ended);
+		stage.point(0.0, 0.0);
+		assert_moved(&stage, moved.to_array());
+		let shell = stage.runtime.ui.engine.ctx();
+		assert_eq!(shell.selected, Some(stage.entity), "the click picked something else");
+		assert_eq!(shell.active_tool(), interaction::gizmo::Tool::Rotate, "the toolbar's tool changed");
+
+		stage.tap(&[Key::Cmd, Key::Z]);
+		assert_moved(&stage, [0.0; 3]);
+	}
+
+	#[test]
+	fn a_grab_locks_to_an_axis_or_a_plane() {
+		use interaction::bindings::Key;
+		let mut stage = Stage::new("editor-grab-lock-test");
+		stage.point(0.0, 0.0);
+		stage.tap(&[Key::G]);
+		stage.point(0.2, 0.2);
+		let free = stage.moved();
+		stage.tap(&[Key::X]);
+		assert_moved(&stage, [free.x(), 0.0, 0.0]);
+		stage.tap(&[Key::Y]);
+		assert_moved(&stage, [0.0, free.y(), 0.0]);
+		stage.tap(&[Key::Shift, Key::Z]);
+		assert_moved(&stage, free.to_array());
+		// A lock works through the modifier that snaps: the crate moves whole meters along X.
+		stage.point(0.4, 0.2);
+		stage.key(Key::Cmd, true);
+		stage.tap(&[Key::X]);
+		let snapped = stage.moved();
+		assert!(snapped.x().abs() >= 1.0 && (snapped.x() - snapped.x().round()).abs() < 1e-3, "{snapped:?}");
+		assert_eq!([snapped.y(), snapped.z()], [0.0; 2]);
+		stage.key(Key::Cmd, false);
+
+		// Snapping also toggles on its own, and stays as the toolbar shows it.
+		stage.tap(&[Key::Shift, Key::Tab]);
+		assert_moved(&stage, snapped.to_array());
+		assert!(stage.runtime.ui.engine.ctx().snap.enabled);
+	}
+
+	#[test]
+	fn a_typed_distance_moves_exactly_and_escape_puts_the_selection_back() {
+		use interaction::bindings::Key;
+		let mut stage = Stage::new("editor-grab-type-test");
+		stage.point(0.0, 0.0);
+		stage.tap(&[Key::G]);
+		stage.tap(&[Key::Y]);
+		for character in "2.5".chars() {
+			stage.play(stage.actions.character, Value::Unicode(character), ActionPhase::Started);
+		}
+		stage.point(0.3, 0.3);
+		assert_moved(&stage, [0.0, 2.5, 0.0]);
+		assert_eq!(stage.runtime.ui.engine.ctx().grab.as_deref(), Some("Move 2.5 m along Y"));
+		stage.play(stage.actions.character, Value::Unicode('-'), ActionPhase::Started);
+		stage.play(stage.actions.backspace, Value::Bool(true), ActionPhase::Started);
+		stage.play(stage.actions.backspace, Value::Bool(true), ActionPhase::Started);
+		assert_moved(&stage, [0.0, -2.0, 0.0]);
+		stage.tap(&[Key::Enter]);
+		assert_moved(&stage, [0.0, -2.0, 0.0]);
+
+		// The next grab is dropped, so undo takes back the one before it.
+		stage.tap(&[Key::G]);
+		stage.point(-0.3, 0.1);
+		stage.tap(&[Key::Escape]);
+		assert_moved(&stage, [0.0, -2.0, 0.0]);
+		assert!(stage.runtime.state.host.is_open(), "Escape closed the editor too");
+		stage.tap(&[Key::G]);
+		stage.point(0.3, 0.1);
+		stage.play(
+			stage.actions.look,
+			Value::Vector2(crate::input::Axis2 { x: 0.3, y: 0.1 }),
+			ActionPhase::Started,
+		);
+		assert_moved(&stage, [0.0, -2.0, 0.0]);
+		stage.tap(&[Key::Cmd, Key::Z]);
+		assert_moved(&stage, [0.0; 3]);
 	}
 
 	#[test]

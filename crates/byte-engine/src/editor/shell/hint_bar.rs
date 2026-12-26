@@ -60,7 +60,8 @@ pub(super) async fn hint_bar(ctx: &mut EvaluationContext<Shell>) {
 					layers: &shell.layers,
 					scene: true,
 					dragging: dragged.is_some(),
-					tool: shell.tool,
+					grabbing: shell.grab.is_some(),
+					tool: shell.active_tool(),
 					selected: shell.selection().is_some(),
 				};
 				bindings::offered(&situation, held, &mut hints);
@@ -85,33 +86,40 @@ pub(super) async fn hint_bar(ctx: &mut EvaluationContext<Shell>) {
 /// How long a pick prepares before the shell says so, so an asset that's ready at once shows nothing.
 const PATIENCE: Duration = Duration::from_millis(200);
 
-/// Says which picked asset still loads or bakes, over the hint bar's place, for as long as the shell runs.
+/// Says what's under way, over the hint bar's place, for as long as the shell runs: how far G moved the selection, or
+/// which picked asset still loads or bakes.
 ///
-/// It follows [`Shell::preparing`], so it runs only when that changes or its wait ends.
-pub(super) async fn preparing(ctx: &mut EvaluationContext<Shell>) {
+/// It follows [`Shell::grab`] and [`Shell::preparing`], so it runs only when those change or its wait ends.
+pub(super) async fn status(ctx: &mut EvaluationContext<Shell>) {
 	let mut pill = Pill::declare(ctx, "pill", MARGIN * 2.0 + HEIGHT).await;
 	let mut label = pill
 		.element
 		.element("label")
 		.text("", |t| t.font_size(LABEL_SIZE).style([solid(GLASS_MUTED)]))
 		.await;
-	let mut name = ctx.proactive(|shell: &Shell| shell.preparing.clone());
-	let mut current = name.next().await.clone();
+	let mut status = ctx.proactive(|shell: &Shell| (shell.grab.clone(), shell.preparing.clone()));
+	let mut current = status.next().await.clone();
 	loop {
-		if let Some(asset) = &current {
-			select! {
-				next = name.next() => {
-					current = next.clone();
-					continue;
-				},
-				_ = ctx.wait(PATIENCE) => {},
+		let text = match &current {
+			(Some(moved), _) => Some(moved.clone()),
+			(None, Some(asset)) => {
+				select! {
+					next = status.next() => {
+						current = next.clone();
+						continue;
+					},
+					_ = ctx.wait(PATIENCE) => {},
+				}
+				Some(format!("Preparing {asset}…"))
 			}
-			label.update_text(|t| t.content(format!("Preparing {asset}…"))).await;
-			pill.show(true).await;
-		} else {
-			pill.show(false).await;
+			(None, None) => None,
+		};
+		let open = text.is_some();
+		if let Some(text) = text {
+			label.update_text(|t| t.content(text)).await;
 		}
-		current = name.next().await.clone();
+		pill.show(open).await;
+		current = status.next().await.clone();
 	}
 }
 

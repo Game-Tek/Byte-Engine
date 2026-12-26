@@ -6,15 +6,15 @@
 //! the user stops there. Adding a key is adding a row to [`BINDINGS`], and the hint bar offers it from then on.
 
 use crate::editor::EditorState;
-use crate::editor::interaction::gizmo::Tool;
+use crate::editor::interaction::gizmo::{Part, Tool};
 use crate::editor::shell::{Shell, ShellAction};
 use crate::editor::views::layers::{Layer, Layers};
 use crate::editor::views::palette::{Kind, Scope};
 use crate::input::ActionBindingDescription;
 use crate::ui::layout::engine::Engine;
 
-/// The `Key` enum names what a binding is pressed with: the keys the editor listens for, and the release that ends a
-/// drag, which the hint bar names but the pointer's path answers.
+/// The `Key` enum names what a binding is pressed with: the keys the editor listens for, and the release and the
+/// click that end a drag, which the hint bar names but the pointer's path answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Key {
 	/// The shortcut modifier, which starts shortcuts and snaps a drag: the platform's own, Command on macOS and
@@ -31,7 +31,10 @@ pub(crate) enum Key {
 	P,
 	Period,
 	S,
+	X,
+	Y,
 	Z,
+	Tab,
 	Up,
 	Down,
 	Enter,
@@ -39,11 +42,12 @@ pub(crate) enum Key {
 	/// The typed slash, which no physical key stands for: it sits on different keys in different layouts.
 	Slash,
 	Release,
+	Click,
 }
 
 impl Key {
 	/// Every key the editor makes an action for, the ones with a [`Self::binding`].
-	pub(crate) const LISTENED: [Key; 17] = [
+	pub(crate) const LISTENED: [Key; 20] = [
 		Key::Cmd,
 		Key::Shift,
 		Key::Alt,
@@ -55,7 +59,10 @@ impl Key {
 		Key::P,
 		Key::Period,
 		Key::S,
+		Key::X,
+		Key::Y,
 		Key::Z,
+		Key::Tab,
 		Key::Up,
 		Key::Down,
 		Key::Enter,
@@ -63,8 +70,8 @@ impl Key {
 		Key::Slash,
 	];
 
-	/// What the key's action binds, or `None` for the release, which the drag answers. The keys only shortcuts use bind
-	/// as combinations with [`Self::Cmd`], which keeps them from also flying the camera.
+	/// What the key's action binds, or `None` for the release and the click, which the drag answers. The keys only
+	/// shortcuts use bind as combinations with [`Self::Cmd`], which keeps them from also flying the camera.
 	pub(crate) fn binding(self) -> Option<ActionBindingDescription> {
 		let shortcut = |input: &'static str| ActionBindingDescription::new(input).with("Keyboard.Shortcut");
 		Some(match self {
@@ -77,16 +84,19 @@ impl Key {
 			Key::K => ActionBindingDescription::new("Keyboard.K"),
 			Key::P => ActionBindingDescription::new("Keyboard.P"),
 			Key::F => ActionBindingDescription::new("Keyboard.F"),
-			Key::G => shortcut("Keyboard.G"),
+			Key::G => ActionBindingDescription::new("Keyboard.G"),
+			Key::X => ActionBindingDescription::new("Keyboard.X"),
+			Key::Y => ActionBindingDescription::new("Keyboard.Y"),
+			Key::Z => ActionBindingDescription::new("Keyboard.Z"),
+			Key::Tab => ActionBindingDescription::new("Keyboard.Tab"),
 			Key::Period => shortcut("Keyboard.Period"),
 			Key::S => shortcut("Keyboard.S"),
-			Key::Z => shortcut("Keyboard.Z"),
 			Key::Up => ActionBindingDescription::new("Keyboard.Up"),
 			Key::Down => ActionBindingDescription::new("Keyboard.Down"),
 			Key::Enter => ActionBindingDescription::new("Keyboard.Enter"),
 			Key::Escape => ActionBindingDescription::new("Keyboard.Escape"),
 			Key::Slash => ActionBindingDescription::new("Keyboard.Character").mapped('/'.into()),
-			Key::Release => return None,
+			Key::Release | Key::Click => return None,
 		})
 	}
 
@@ -104,13 +114,17 @@ impl Key {
 			Key::P => "P",
 			Key::Period => ".",
 			Key::S => "S",
+			Key::X => "X",
+			Key::Y => "Y",
 			Key::Z => "Z",
+			Key::Tab => "Tab",
 			Key::Up => "Up",
 			Key::Down => "Down",
 			Key::Enter => "Enter",
 			Key::Escape => "Esc",
 			Key::Slash => "/",
 			Key::Release => "Release",
+			Key::Click => "Click",
 		}
 	}
 
@@ -165,6 +179,8 @@ pub(crate) struct Situation<'a> {
 	pub(crate) scene: bool,
 	/// Whether a gizmo drag is under way.
 	pub(crate) dragging: bool,
+	/// Whether that drag is a move G started, which follows the pointer with no button held.
+	pub(crate) grabbing: bool,
 	/// The gizmo's tool.
 	pub(crate) tool: Tool,
 	/// Whether an entity of the scene is selected.
@@ -262,10 +278,15 @@ const fn repeating(keys: &'static [Key], label: &'static str, when: fn(&Situatio
 	}
 }
 
+/// A key that locks what G moves to an axis or a plane.
+const fn locks(keys: &'static [Key], run: Run) -> Binding {
+	runs(keys, "Lock", grabbing, run)
+}
+
 /// Snaps a gizmo drag to whole steps while held, as in Unity, which snaps with the platform's shortcut modifier.
 pub(crate) const SNAP: Binding = shows(&[Key::Cmd], "Snap", dragging);
-/// Snaps a gizmo drag to steps a tenth that size while held.
-pub(crate) const SNAP_FINELY: Binding = shows(&[Key::Cmd, Key::Shift], "Snap finely", dragging);
+/// Snaps a gizmo drag to steps a tenth that size while held. A grab does too, but its own keys fill the hint bar.
+pub(crate) const SNAP_FINELY: Binding = shows(&[Key::Cmd, Key::Shift], "Snap finely", |s| dragging(s) && !s.grabbing);
 /// Moves the camera along with the entity a Move drag carries while held.
 pub(crate) const CARRY: Binding = shows(&[Key::Alt], "Bring the camera", |s| dragging(s) && s.tool == Tool::Move);
 /// Opens the palette on everything. P does too, for those used to either from other editors.
@@ -283,7 +304,31 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 	&SNAP,
 	&SNAP_FINELY,
 	&CARRY,
-	&shows(&[Key::Release], "Finish", dragging),
+	&shows(&[Key::Release], "Finish", |s| dragging(s) && !s.grabbing),
+	// A move without the gizmo, with Blender's keys. The rows that only show stand for the ones that run, so the hint bar
+	// lists the axes' keys together.
+	&runs(
+		&[Key::G],
+		"Move",
+		|s| s.on_scene() && !s.dragging && s.selected,
+		|editor, engine| editor.start_grab(engine),
+	),
+	&shows(&[Key::X, Key::Y, Key::Z], "Axis", grabbing),
+	&shows(&[Key::Shift, Key::X, Key::Y, Key::Z], "Plane", grabbing),
+	&shows(&[Key::Shift, Key::Tab], "Snap on/off", grabbing),
+	&shows(&[Key::Click], "Finish", grabbing),
+	&shows(&[Key::Escape], "Cancel", grabbing),
+	&locks(&[Key::X], |editor, engine| editor.lock_grab(engine, Part::AxisX)),
+	&locks(&[Key::Y], |editor, engine| editor.lock_grab(engine, Part::AxisY)),
+	&locks(&[Key::Z], |editor, engine| editor.lock_grab(engine, Part::AxisZ)),
+	&locks(&[Key::Shift, Key::X], |editor, engine| editor.lock_grab(engine, Part::PlaneX)),
+	&locks(&[Key::Shift, Key::Y], |editor, engine| editor.lock_grab(engine, Part::PlaneY)),
+	&locks(&[Key::Shift, Key::Z], |editor, engine| editor.lock_grab(engine, Part::PlaneZ)),
+	&runs(&[Key::Shift, Key::Tab], "Snap on/off", dragging, |editor, engine| {
+		editor.toggle_snap(engine)
+	}),
+	&runs(&[Key::Enter], "Finish", grabbing, |editor, engine| editor.finish_drag(engine)),
+	&runs(&[Key::Escape], "Cancel", grabbing, |editor, engine| editor.cancel_grab(engine)),
 	&runs(
 		&[Key::Escape],
 		"Close the editor",
@@ -353,13 +398,13 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 	&repeating(
 		&[Key::Up],
 		"Select previous",
-		|s| s.on_scene(),
+		|s| s.on_scene() && !s.dragging,
 		|editor, engine| editor.step_selection(engine, -1),
 	),
 	&repeating(
 		&[Key::Down],
 		"Select next",
-		|s| s.on_scene(),
+		|s| s.on_scene() && !s.dragging,
 		|editor, engine| editor.step_selection(engine, 1),
 	),
 	// Frames the selected entity with the camera, as F does in Unity, Unreal, and Maya.
@@ -444,6 +489,11 @@ fn dragging(s: &Situation) -> bool {
 	s.on_scene() && s.dragging
 }
 
+/// Whether a move G started is under way in the scene.
+fn grabbing(s: &Situation) -> bool {
+	dragging(s) && s.grabbing
+}
+
 /// Whether a Cmd shortcut can open the palette: over anything but a field taking text, a carried load, or a gym, and
 /// not during a drag, whose held Cmd snaps.
 fn palette_opens(s: &Situation) -> bool {
@@ -492,13 +542,18 @@ fn resource_view(s: &Situation) -> bool {
 }
 
 /// Returns what pressing `key` with `held` runs in `situation`: the first applying binding that ends in `key` and
-/// whose modifiers are exactly the ones held, so Cmd+Shift+Z never also undoes. A key `repeat` runs it only when the
-/// binding repeats.
+/// whose modifiers are exactly the ones held, so Cmd+Shift+Z never also undoes. The ones a drag under way reads don't
+/// count. A key `repeat` runs it only when the binding repeats.
 pub(crate) fn pressed(situation: &Situation, held: Held, key: Key, repeat: bool) -> Option<Run> {
 	// The modifiers held with a typed character are part of typing it, such as Shift and 7 for a slash.
-	let held = if key == Key::Slash { Held::default() } else { held };
+	let mut held = if key == Key::Slash { Held::default() } else { held.modifiers() };
+	// A drag reads these while they're held, so its keys work through them, such as X while Cmd snaps.
+	if dragging(situation) {
+		held.set(Key::Cmd, false);
+		held.set(Key::Alt, false);
+	}
 	BINDINGS.iter().find_map(|binding| {
-		let fits = binding.keys.last() == Some(&key) && binding.modifiers() == held.modifiers() && (binding.when)(situation);
+		let fits = binding.keys.last() == Some(&key) && binding.modifiers() == held && (binding.when)(situation);
 		binding.run.filter(|_| fits && (!repeat || binding.repeats))
 	})
 }
@@ -541,6 +596,7 @@ mod tests {
 			layers,
 			scene: true,
 			dragging: false,
+			grabbing: false,
 			tool: Tool::Move,
 			selected: false,
 		}
@@ -671,6 +727,14 @@ mod tests {
 		let dragging = Situation { dragging: true, ..s };
 		assert_eq!(labels(&dragging, &[]), ["Snap", "Snap finely", "Bring the camera", "Finish"]);
 		assert_eq!(labels(&dragging, &[Key::Cmd, Key::Shift]), ["Snap finely"]);
+
+		let grabbing = Situation {
+			grabbing: true,
+			..dragging
+		};
+		let keys = labels(&grabbing, &[]);
+		assert!(keys.contains(&"Axis") && keys.contains(&"Cancel"), "{keys:?}");
+		assert_eq!(keys.iter().filter(|label| **label == "Finish").count(), 1, "{keys:?}");
 	}
 
 	#[test]

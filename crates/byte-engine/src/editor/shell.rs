@@ -149,6 +149,8 @@ pub struct Shell {
 	pub(crate) panels: Vec<panels::Registration>,
 	/// Normalized pointer position while dragging the gizmo (written only on change so the hint bar stays asleep).
 	pub(crate) dragged: Option<[f32; 2]>,
+	/// What the move G started does so far, such as `Move 1.25 m along X`, while one is under way.
+	pub(crate) grab: Option<String>,
 	/// The name of the asset picked last that still loads or bakes, which the shell says it waits for.
 	pub(crate) preparing: Option<String>,
 	/// What dropping the files dragged over the window does, while there are any.
@@ -206,6 +208,7 @@ impl Shell {
 			held: Default::default(),
 			panels: Vec::new(),
 			dragged: None,
+			grab: None,
 			preparing: None,
 			dropping: None,
 			finished: false,
@@ -269,6 +272,11 @@ impl Shell {
 	/// selected, and nobody points at the list or searches it.
 	fn slim(&self) -> bool {
 		self.selection().is_some() && !self.pointed && !self.searching
+	}
+
+	/// The tool in effect: Move while G moves the selection, otherwise the one the toolbar picked.
+	pub(crate) fn active_tool(&self) -> Tool {
+		if self.grab.is_some() { Tool::Move } else { self.tool }
 	}
 
 	/// The selected entity, while it is still in the scene.
@@ -380,8 +388,8 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 
 	root.element("gym").component(async |ctx| gym_view::gym_view(ctx).await).await;
 	root.element("toasts").component(async |ctx| toasts::toasts(ctx).await).await;
-	root.element("preparing")
-		.component(async |ctx| hint_bar::preparing(ctx).await)
+	root.element("status")
+		.component(async |ctx| hint_bar::status(ctx).await)
 		.await;
 	root.element("hints")
 		.component(async |ctx| hint_bar::hint_bar(ctx).await)
@@ -2022,7 +2030,7 @@ async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 		})
 		.await;
 	let mut selected = ctx.proactive(|shell: &Shell| shell.layers.editing() && shell.selection().is_some());
-	let mut tool = ctx.proactive(|shell: &Shell| shell.tool);
+	let mut tool = ctx.proactive(Shell::active_tool);
 	loop {
 		select! {
 			// A selection that changes before the toolbar arrives turns it around from where it is.
@@ -2271,7 +2279,7 @@ async fn snap_step_button(ctx: &mut EvaluationContext<Shell>) {
 		c.width(TOOL_WIDTH.into()).height(OPTION_HEIGHT.into())
 	})
 	.await;
-	let mut label = ctx.proactive(|shell: &Shell| shell.snap.step_label(shell.tool));
+	let mut label = ctx.proactive(|shell: &Shell| shell.snap.step_label(shell.active_tool()));
 	loop {
 		let now = select! {
 			_ = button.clicked() => None,
@@ -2291,7 +2299,7 @@ async fn snap_grid_button(ctx: &mut EvaluationContext<Shell>) {
 		c.width(TOOL_WIDTH.into()).height(OPTION_HEIGHT.into())
 	})
 	.await;
-	let mut grid = ctx.proactive(|shell: &Shell| (shell.snap.grid, shell.tool == Tool::Move));
+	let mut grid = ctx.proactive(|shell: &Shell| (shell.snap.grid, shell.active_tool() == Tool::Move));
 	loop {
 		let now = select! {
 			_ = button.clicked() => None,
@@ -2321,7 +2329,7 @@ async fn tool_button(ctx: &mut EvaluationContext<Shell>, tool: Tool) {
 		c.width(TOOL_TAB_WIDTH.into()).height(TOOLBAR_HEIGHT.into())
 	})
 	.await;
-	let mut chosen = ctx.proactive(move |shell: &Shell| shell.tool == tool);
+	let mut chosen = ctx.proactive(move |shell: &Shell| shell.active_tool() == tool);
 	loop {
 		// The click is handled after the wait, which holds the button.
 		let now = select! {

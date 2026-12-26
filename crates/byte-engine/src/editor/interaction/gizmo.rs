@@ -224,16 +224,16 @@ impl Tool {
 		}
 	}
 
-	/// World-space gizmo axes: world axes for move/rotate, and the entity's local axes for scale (matching `Transform` scale).
-	fn axes(self, orientation: Orientation) -> [Vec3f; 3] {
-		match self {
-			Tool::Move | Tool::Rotate => [
-				Vec3f::new(1.0, 0.0, 0.0),
-				Vec3f::new(0.0, 1.0, 0.0),
-				Vec3f::new(0.0, 0.0, 1.0),
-			],
-			Tool::Scale => orientation.axes::<math::WorldSpace>().map(|axis| axis.into_maths()),
+	/// World-space gizmo axes: the entity's own when `local` or for scale (matching `Transform` scale), else the world's.
+	fn axes(self, orientation: Orientation, local: bool) -> [Vec3f; 3] {
+		if local || self == Tool::Scale {
+			return orientation.axes::<math::WorldSpace>().map(|axis| axis.into_maths());
 		}
+		[
+			Vec3f::new(1.0, 0.0, 0.0),
+			Vec3f::new(0.0, 1.0, 0.0),
+			Vec3f::new(0.0, 0.0, 1.0),
+		]
 	}
 }
 
@@ -285,6 +285,8 @@ pub(crate) struct State {
 	pub(crate) target: Option<Transform>,
 	/// What the gizmo does to the selection.
 	pub(crate) tool: Tool,
+	/// Whether the axes are the selection's own instead of the world's.
+	pub(crate) local: bool,
 	/// The camera whose view shows the gizmo, or `None` for every view.
 	pub(crate) camera: Option<Handle>,
 	/// The part under the pointer.
@@ -301,7 +303,7 @@ impl State {
 	/// Projects the gizmo at `target` in the last-drawn view, or `None` if undrawn or behind the camera.
 	pub(crate) fn placement(&self, target: &Transform) -> Option<Placement> {
 		let (view, extent) = self.view?;
-		Placement::new(view, extent, target, self.tool)
+		Placement::new(view, extent, target, self.tool, self.local)
 	}
 }
 
@@ -341,8 +343,9 @@ pub(crate) struct Placement {
 }
 
 impl Placement {
-	/// Computes screen-space gizmo placement of `tool` at `target` ([`ARROW_PIXELS`] across the view), or `None` behind the camera.
-	pub(crate) fn new(view: View, extent: Extent, target: &Transform, tool: Tool) -> Option<Self> {
+	/// Computes screen-space gizmo placement of `tool` at `target` ([`ARROW_PIXELS`] across the view), along the target's
+	/// own axes when `local`, or `None` behind the camera.
+	pub(crate) fn new(view: View, extent: Extent, target: &Transform, tool: Tool, local: bool) -> Option<Self> {
 		let height = extent.height() as f32;
 		let target_maths = target.get_position().into_maths();
 		let center = to_pixel(view, extent, target_maths)?;
@@ -364,7 +367,7 @@ impl Placement {
 		let pixel_to_offset = math::inverse(view.projection() * rotation) * pixel_to_ndc(extent.width() as f32, height);
 
 		// Fade plane handles edge-on and arrows only when pointing nearly straight down the view.
-		let axes = tool.axes(target.get_orientation());
+		let axes = tool.axes(target.get_orientation(), local);
 		let view_direction = offset / distance;
 		let facing = axes.map(|axis| maths_rs::dot(view_direction, axis));
 		let mut visibility = [0.0; 6];
@@ -418,6 +421,11 @@ impl Placement {
 	/// Converts normalized window coordinates (`[-1, 1]`, y-up) to image pixels for [`Self::pick`] and [`Self::grab`].
 	pub(crate) fn pixel(&self, pointer: [f32; 2]) -> [f32; 2] {
 		pixel(pointer, self.extent)
+	}
+
+	/// Returns the pixel the gizmo's center shows at.
+	pub(crate) fn center(&self) -> [f32; 2] {
+		[self.center.x, self.center.y]
 	}
 
 	/// Returns the world direction from the camera through `pixel`, which may fall anywhere within a pixel.
@@ -687,6 +695,8 @@ enum Motion {
 		normal: Vec3f,
 		grab: Vec3f,
 		camera: Vec3f,
+		/// The gizmo's axes, which a snapped drag steps along.
+		axes: [Vec3f; 3],
 	},
 	/// Screen-space tangent drag around `axis`, staying well-behaved even when the ring is viewed edge-on.
 	Turn {
@@ -744,6 +754,15 @@ impl Drag {
 		let move_step = config.step(Tool::Move);
 		let turn_step = config.step(Tool::Rotate).to_radians();
 		let scale_step = config.step(Tool::Scale);
+		// How far a move of `moved` along `axis` goes once snapped, on the grid's steps from its origin or the drag's start.
+		let step_along = |axis: Vec3f, moved: f32| {
+			let from = match config.grid {
+				SnapGrid::World => maths_rs::dot(start, axis),
+				SnapGrid::Relative => 0.0,
+			};
+			snap.step(move_step)
+				.map_or(moved, |step| ((from + moved) / step).round() * step - from)
+		};
 		match self.motion {
 			Motion::Axis {
 				axis,
@@ -751,60 +770,29 @@ impl Drag {
 				direction,
 				world_per_pixel,
 			} => {
-				let raw = maths_rs::dot(p - grabbed, direction) * world_per_pixel;
-				let position = if config.grid == SnapGrid::World {
-					if let Some(step) = snap.step(move_step) {
-						let target = start + axis * raw;
-						let projected = maths_rs::dot(target, axis);
-						let snapped = (projected / step).round() * step;
-						target + axis * (snapped - projected)
-					} else {
-						start + axis * raw
-					}
-				} else {
-					start + axis * snap.round(raw, move_step)
-				};
-				transform.set_position(Point::from_maths(position));
+				let moved = maths_rs::dot(p - grabbed, direction) * world_per_pixel;
+				let moved = axis * step_along(axis, moved);
+				transform.set_position(Point::from_maths(start + moved));
 			}
 			Motion::Plane {
 				origin,
 				normal,
 				grab,
 				camera,
+				axes,
 			} => {
-				let moved = plane_hit(origin, normal, camera, placement.direction(pixel))? - grab;
-				let position = if config.grid == SnapGrid::World {
-					if let Some(step) = snap.step(move_step) {
-						let target = start + moved;
-						Vec3f::new(
-							if normal.x.abs() < 0.5 {
-								(target.x / step).round() * step
-							} else {
-								start.x
-							},
-							if normal.y.abs() < 0.5 {
-								(target.y / step).round() * step
-							} else {
-								start.y
-							},
-							if normal.z.abs() < 0.5 {
-								(target.z / step).round() * step
-							} else {
-								start.z
-							},
-						)
-					} else {
-						start + moved
+				let mut moved = plane_hit(origin, normal, camera, placement.direction(pixel))? - grab;
+				if snap != Snap::Free {
+					let free = moved;
+					moved = Vec3f::new(0.0, 0.0, 0.0);
+					for axis in axes {
+						// The world's grid is stepped over only along the plane, so the entity keeps its distance from it.
+						if config.grid == SnapGrid::Relative || maths_rs::dot(normal, axis).abs() < 0.5 {
+							moved = moved + axis * step_along(axis, maths_rs::dot(free, axis));
+						}
 					}
-				} else {
-					start
-						+ Vec3f::new(
-							snap.round(moved.x, move_step),
-							snap.round(moved.y, move_step),
-							snap.round(moved.z, move_step),
-						)
-				};
-				transform.set_position(Point::from_maths(position));
+				}
+				transform.set_position(Point::from_maths(start + moved));
 			}
 			Motion::Turn {
 				axis,
@@ -824,6 +812,38 @@ impl Drag {
 			}
 		}
 		Some(transform)
+	}
+
+	/// The selection's transform when the drag began.
+	pub(crate) fn start(&self) -> &Transform {
+		&self.start
+	}
+
+	/// The selection moved `distance` meters along the drag's first free axis: its own for an axis handle, X for the
+	/// center, or `None` for a drag that doesn't move it.
+	pub(crate) fn moved_by(&self, distance: f32) -> Option<Transform> {
+		let mut transform = self.start.clone();
+		let position = self.start.get_position().into_maths() + self.free_axis()? * distance;
+		transform.set_position(Point::from_maths(position));
+		Some(transform)
+	}
+
+	/// How far `to` is from where the drag began, in meters: signed along an axis handle's axis, and in a straight line
+	/// for a plane or the center.
+	pub(crate) fn distance(&self, to: &Transform) -> f32 {
+		let moved = to.get_position().into_maths() - self.start.get_position().into_maths();
+		match self.motion {
+			Motion::Axis { axis, .. } => maths_rs::dot(moved, axis),
+			_ => maths_rs::length(moved),
+		}
+	}
+
+	fn free_axis(&self) -> Option<Vec3f> {
+		match self.motion {
+			Motion::Axis { axis, .. } => Some(axis),
+			Motion::Plane { axes, .. } => Some(axes[usize::from(self.part == Part::PlaneX)]),
+			Motion::Turn { .. } | Motion::Stretch { .. } => None,
+		}
 	}
 
 	/// Per-axis handle stretch for [`State::stretch`] while scaling with default step size, or `None` for other tools.
@@ -858,8 +878,12 @@ impl Drag {
 impl Placement {
 	/// Starts a [`Drag`] on the gizmo part under `pixel`, or `None` if nothing is hit.
 	pub(crate) fn grab(&self, target: &Transform, pixel: [f32; 2]) -> Option<Drag> {
+		self.drag(target, pixel, self.pick(pixel)?)
+	}
+
+	/// Starts a [`Drag`] of `part` from `pixel`, wherever the part is, or `None` if the view can't drag it from there.
+	pub(crate) fn drag(&self, target: &Transform, pixel: [f32; 2], part: Part) -> Option<Drag> {
 		let placement = self;
-		let part = placement.pick(pixel)?;
 		let origin = target.get_position().into_maths();
 		let ray = placement.direction(pixel);
 		let p = Vec2f::new(pixel[0], pixel[1]);
@@ -871,6 +895,7 @@ impl Placement {
 				normal,
 				grab,
 				camera,
+				axes: placement.axes,
 			})
 		};
 		let axis = part.axis();
@@ -1037,7 +1062,7 @@ impl PixelStep<Gizmo> for GizmoStep {
 		let Some(placement) = state
 			.target
 			.as_ref()
-			.and_then(|target| Placement::new(sink.view(), sink.extent(), target, state.tool))
+			.and_then(|target| Placement::new(sink.view(), sink.extent(), target, state.tool, state.local))
 		else {
 			return false;
 		};
@@ -1111,7 +1136,7 @@ mod tests {
 
 	fn placement_for(target: Point, tool: Tool) -> Placement {
 		let (view, extent) = view();
-		Placement::new(view, extent, &at(target), tool).unwrap()
+		Placement::new(view, extent, &at(target), tool, false).unwrap()
 	}
 
 	fn placement(target: Point) -> Placement {
@@ -1122,7 +1147,7 @@ mod tests {
 	fn plane_handles_sit_on_the_side_facing_the_camera() {
 		// From the left, above, and behind, the handles sit to the left of, above, and behind the center.
 		let (view, extent) = view_from(Point::new(-4.0, 3.0, -5.0));
-		let placement = Placement::new(view, extent, &at(Point::origin()), Tool::Move).unwrap();
+		let placement = Placement::new(view, extent, &at(Point::origin()), Tool::Move, false).unwrap();
 		let handle = PLANE_CENTER * placement.size;
 		let at = |x: f32, y: f32| pixel(view.project(Point::new(x, y, 0.0)).unwrap(), extent);
 
@@ -1138,7 +1163,7 @@ mod tests {
 				for z in [-5.0, 5.0] {
 					let (view, extent) = view_from(Point::new(x, y, z));
 					for tool in [Tool::Move, Tool::Scale, Tool::Rotate] {
-						let placement = Placement::new(view, extent, &at(Point::origin()), tool).unwrap();
+						let placement = Placement::new(view, extent, &at(Point::origin()), tool, false).unwrap();
 						// Pad rect by `GRAB_PIXELS` since picking extends that far outside the drawn shape.
 						let [left, top, right, bottom] = placement.rect;
 						let [left, top, right, bottom] = [
@@ -1172,7 +1197,7 @@ mod tests {
 	fn an_arrow_pointing_nearly_at_the_camera_can_be_grabbed_and_dragged() {
 		// ~14° off Z makes the Z arrow's true projection ~26 px, exercising foreshortened grabs.
 		let (view, extent) = view_from(Point::new(0.0, 3.0, -12.0));
-		let placement = Placement::new(view, extent, &at(Point::origin()), Tool::Move).unwrap();
+		let placement = Placement::new(view, extent, &at(Point::origin()), Tool::Move, false).unwrap();
 		assert!(maths_rs::length(placement.screen_axes[2]) < 30.0);
 		let projected = placement.tips[2] - placement.center;
 		let on_arrow = placement.center + projected * 0.75;
@@ -1298,7 +1323,7 @@ mod tests {
 				.unwrap();
 		let target = at(Point::origin()).rotation(turned);
 		let (view, extent) = view();
-		let placement = Placement::new(view, extent, &target, Tool::Scale).unwrap();
+		let placement = Placement::new(view, extent, &target, Tool::Scale, false).unwrap();
 		let tip = placement.tips[0];
 		assert!(tip.y < placement.center.y - ARROW_PIXELS * 0.9, "{tip:?}");
 		let on_cap = tip - (tip - placement.center) * (CAP_HALF / ARROW_PIXELS);
@@ -1402,7 +1427,7 @@ mod tests {
 		let (target, camera) = (Point::new(2.0, 1.0, 0.0), Point::new(2.0, 1.0, -5.0));
 		let direction = (target - camera).normalized().unwrap();
 		let view = View::new_perspective(Degrees::new(60.0), 800.0 / 600.0, 0.1, 100.0, camera, direction);
-		let followed = Placement::new(view, Extent::rectangle(800, 600), &at(target), Tool::Move).unwrap();
+		let followed = Placement::new(view, Extent::rectangle(800, 600), &at(target), Tool::Move, false).unwrap();
 		let carried = drag.transform(&followed, pixel, Snap::Free).unwrap().get_position();
 		let (carried, still) = (carried.into_maths(), still.into_maths());
 		assert!(maths_rs::length(carried - still) < 1e-4, "{still:?} became {carried:?}");

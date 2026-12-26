@@ -809,6 +809,29 @@ fn jointed_bodies_overlap_freely_and_collide_again_once_let_go() {
 }
 
 #[test]
+fn a_joint_keeps_a_fast_turning_bar_attached_without_speeding_it_up() {
+	let spin = 12.0;
+	let joints: [fn(Handle, Handle, UnitVector<LocalSpace>) -> Constraint; 3] = [
+		|post, bar, _| Constraint::hinge(post, bar, UnitVector::z_axis(), None),
+		|post, bar, axis| Constraint::constant_velocity(post, bar, axis, None),
+		|post, bar, axis| Constraint::ball(post, bar, axis, None, None),
+	];
+	for joint in joints {
+		let (mut scene, bar, pivot) =
+			make_jointed_bar(Orientation::identity(), v(0.0, spin * 0.5, 0.0), v(0.0, 0.0, spin), joint);
+		scene.world.gravity = Vector::zero();
+		for _ in 0..120 {
+			scene.run(1);
+			let body = scene.body(bar);
+			let apart = (body.to_world(bar_end(-1.0)) - pivot).length();
+			assert!(apart <= 0.003, "apart={apart}");
+		}
+		let turning = scene.body(bar).angular_velocity.length();
+		assert!(turning <= spin, "turning={turning}");
+	}
+}
+
+#[test]
 fn a_hinge_stops_at_either_end_of_its_limit() {
 	for (toward, stop) in [(1.0, -0.5), (-1.0, 0.5)] {
 		let mut scene = Scene::new(1);

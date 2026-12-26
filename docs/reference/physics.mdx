@@ -130,7 +130,7 @@ count counterclockwise for someone the axis points at.
 | Rest pose | Captured in the first step both bodies are present and awake. |
 | Collisions | Two bodies joined by a hinge, constant velocity, or ball constraint don't collide with each other. Bodies held only by a distance constraint do. |
 | Sleep | Bodies joined by constraints, transitively, sleep and wake as one island. |
-| Correction | 5 percent of the positional error per step, with a slack of 5 mm for anchors and 5 mrad for turns. |
+| Correction | Each step moves the bodies, then puts them back where their constraints hold them, to within 1 mm along each axis for anchors and 1 mrad for turns. This doesn't change their velocities. A body that a contact stops can stay further off. |
 
 ## Contacts
 

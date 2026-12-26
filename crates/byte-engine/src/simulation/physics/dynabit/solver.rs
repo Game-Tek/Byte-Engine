@@ -129,7 +129,7 @@ pub(super) struct BodyState {
 impl BodyState {
 	/// Computes world-space `BodyState`; forced inline so per-body setup loops stay fast.
 	#[inline(always)]
-	fn of(body: &PhysicsBody) -> Self {
+	pub(super) fn of(body: &PhysicsBody) -> Self {
 		let inverse_moments = body.inverse_moments();
 		let offset = body.center_of_mass.to_array();
 		// Fast path for isotropic inertia (spheres, non-rotating bodies) with zero CoM offset.
@@ -196,6 +196,19 @@ impl BodyState {
 			moments: with(moments, elasticity),
 			products: with(products, friction),
 			linear_velocity: with(body.linear_velocity.to_array(), lever),
+		}
+	}
+
+	/// Returns the state of `body` as one that nothing moves, such as while it sleeps.
+	pub(super) fn fixed(body: &PhysicsBody) -> Self {
+		let state = Self::of(body);
+		// Zero inertia/mass/velocity while preserving elasticity and friction for awake bodies contacting it.
+		let keep_last = |vector: f32x4| vector * f32x4::from_array([0.0, 0.0, 0.0, 1.0]);
+		Self {
+			center: state.center * f32x4::from_array([1.0, 1.0, 1.0, 0.0]),
+			moments: keep_last(state.moments),
+			products: keep_last(state.products),
+			linear_velocity: f32x4::splat(0.0),
 		}
 	}
 
@@ -386,7 +399,7 @@ const BOUNCE_SPEED: f32 = 1.0;
 const OVERLAP_SHARE: f32 = 0.2;
 
 /// The overlap, in meters, that contacts leave alone, so that resting bodies stay in contact from step to step.
-const OVERLAP_SLACK: f32 = 0.005;
+pub(super) const OVERLAP_SLACK: f32 = 0.005;
 
 /// Max positional shift (meters) per contact per step so deep overlaps separate smoothly.
 const MAX_SHIFT: f32 = 0.05;
@@ -897,17 +910,9 @@ impl ContactSolver {
 
 	/// Snapshots a sleeping `body` as infinite-mass (keeping elasticity/friction) until it wakes.
 	pub(crate) fn fix(&mut self, slot: usize, body: &PhysicsBody) {
-		let state = BodyState::of(body);
-		// Zero inertia/mass/velocity while preserving elasticity and friction for awake bodies contacting it.
-		let keep_last = |vector: f32x4| vector * f32x4::from_array([0.0, 0.0, 0.0, 1.0]);
-		let fixed = BodyState {
-			center: state.center * f32x4::from_array([1.0, 1.0, 1.0, 0.0]),
-			moments: keep_last(state.moments),
-			products: keep_last(state.products),
-			linear_velocity: f32x4::splat(0.0),
-		};
 		let still = f32x4::splat(0.0);
-		(self.states.get_mut()[slot], self.motions.get_mut()[slot]) = (fixed, BodyMotion::starting(still, still));
+		(self.states.get_mut()[slot], self.motions.get_mut()[slot]) =
+			(BodyState::fixed(body), BodyMotion::starting(still, still));
 	}
 
 	/// Rotates warm-start impulses, builds parallel contact batches, and switches `states` to read-only / `motions` to batch-owned.

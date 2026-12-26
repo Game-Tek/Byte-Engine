@@ -407,7 +407,16 @@ impl World {
 				world.solver.end_passes();
 				world.constraints.post_solve();
 			});
-			let _ = lane.each_ref(world, |world, lane| world.finish_share(lane, step, transforms_tx));
+			if constrained {
+				let _ = lane.each_ref(world, |world, lane| world.move_share(lane, step));
+				lane.broadcast_mut(world, |world| world.correct_constrained());
+			}
+			let _ = lane.each_ref(world, |world, lane| {
+				if !constrained {
+					world.move_share(lane, step);
+				}
+				world.finish_share(lane, transforms_tx);
+			});
 		});
 		// Between steps the bodies are read as a whole.
 		self.bodies.join();
@@ -866,12 +875,10 @@ impl World {
 	/// Gets the constraints ready for the step, once [`Self::batch_contacts`] has begun the solver's.
 	fn pre_solve_constraints(&mut self, dt: MediaTime) {
 		// Constraints name their bodies by handle, so they hold whichever body has the handle in this step.
-		let (bodies, slots) = (&*self.bodies.get_mut(), &self.handles_to_bodies);
-		let body = |handle| {
-			let index = *slots.get(&handle)?;
-			Some((index.index(), bodies.get(index)?))
-		};
-		self.constraints.pre_solve(body, &mut self.solver, dt.as_seconds_f32());
+		let slots = &self.handles_to_bodies;
+		let slot = |handle| slots.get(&handle).map(|body| body.index());
+		self.constraints
+			.pre_solve(self.bodies.get_mut(), slot, &self.contacts, &mut self.solver, dt.as_seconds_f32());
 	}
 
 	/// Prepares the contacts that follow the first `shared_batches` batches, which one lane then passes over in turn.
@@ -888,8 +895,30 @@ impl World {
 		self.solver.solve(stage, &share.groups[start..share.batch_ends[batch]]);
 	}
 
-	/// Per-lane post-step: saves warm-start impulses, applies solved velocities, integrates dynamic bodies, and batch-publishes transforms.
-	fn finish_share(&self, lane: &ConcreteLane<'_>, dt: MediaTime, transforms_tx: &impl Channel<TransformationUpdate>) {
+	/// Per-lane post-step: applies solved velocities, and integrates dynamic bodies.
+	fn move_share(&self, lane: &ConcreteLane<'_>, dt: MediaTime) {
+		let solved = self.solver.solved();
+		for (slot, body) in self.bodies.own(lane).items() {
+			// Nothing moved a sleeping body, and what the solver has of it is from before it fell asleep.
+			if body.is_asleep() {
+				continue;
+			}
+			solved.give(slot, body);
+			if body.body_type == BodyTypes::Dynamic {
+				body.update(dt);
+			}
+		}
+	}
+
+	/// Puts the bodies that constraints hold back where they hold them, once [`Self::move_share`] has moved every body.
+	fn correct_constrained(&mut self) {
+		let slots = &self.handles_to_bodies;
+		self.constraints
+			.correct(self.bodies.get_mut(), |handle| slots.get(&handle).map(|body| body.index()));
+	}
+
+	/// Per-lane end of the step: saves warm-start impulses, watches which bodies stray, and batch-publishes transforms.
+	fn finish_share(&self, lane: &ConcreteLane<'_>, transforms_tx: &impl Channel<TransformationUpdate>) {
 		let mut share = self.shares.own(lane);
 		self.solver.keep_pushes(&share.groups);
 		share.groups.clear();
@@ -899,15 +928,11 @@ impl World {
 			self.solver.keep_rest_pushes();
 		}
 
-		let solved = self.solver.solved();
 		for (slot, body) in self.bodies.own(lane).items() {
-			// Nothing moved a sleeping body, and what the solver has of it is from before it fell asleep.
 			let Rest::Awake { strayed, .. } = body.rest else {
 				continue;
 			};
-			solved.give(slot, body);
 			if body.body_type == BodyTypes::Dynamic {
-				body.update(dt);
 				let transform = Transform::new(body.position, body.scale, body.orientation);
 				share.transforms.push(TransformationUpdate::new(body.handle, transform));
 				// While bodies may not sleep, none is watched.

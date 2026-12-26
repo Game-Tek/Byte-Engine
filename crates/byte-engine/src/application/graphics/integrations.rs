@@ -205,8 +205,8 @@ pub fn xr_output_value(value: input::Value) -> Option<ghi::platform::xr::Control
 /// Records one XR display event into the devices [`register_xr_input`] created.
 ///
 /// When the display takes focus away or stops being shown, the seat's queued and retained records are discarded and the
-/// function returns `true`, as [`process_default_window_input`] does for a window that loses focus. Cancel your sinks'
-/// held actions when it does.
+/// function returns `true`, as [`process_default_window_input`] does for a window that loses focus. Every
+/// sink cancels its held actions at its next pull.
 pub fn process_default_xr_input<A: std::alloc::Allocator + Clone>(
 	collector: &mut input::InputCollector<A>,
 	event: ghi::platform::xr::Event,
@@ -243,7 +243,7 @@ pub fn process_default_xr_input<A: std::alloc::Allocator + Clone>(
 ///
 /// Focus loss, minimizing, closing, and resizing interrupt the interaction, so
 /// the seat's queued and retained records are discarded and the function
-/// returns `true`. Cancel your sinks' held actions when it does.
+/// returns `true`. Every sink cancels its held actions at its next pull.
 pub fn process_default_window_input<A: std::alloc::Allocator + Clone>(
 	collector: &mut input::InputCollector<A>,
 	event: ghi::platform::window::Events,

@@ -379,12 +379,13 @@ fn resetting_a_seat_discards_interrupted_input_and_allows_a_new_press_without_a_
 	f.record("Pointer.Position", Axis2::new(0.5, 0.5));
 	f.record_on(SeatHandle::from_index(1), f.mouse, "Pointer.LeftButton", true);
 	f.collector.reset_seat(SeatHandle::stub());
-	sink.sink.cancel_seat(SeatHandle::stub());
-	assert!(sink.published()[0].is_cancelled());
 
 	f.record("Pointer.LeftButton", true);
-	assert_eq!(f.pull(&mut sink, handles(button)).len(), 2);
-	let published = sink.published();
+	let resolved = f.pull(&mut sink, handles(button));
+	assert_eq!(resolved.len(), 3);
+	assert!(resolved[0].phase == ActionPhase::Cancelled && resolved[0].value == Value::Bool(false));
+	let mut published = sink.published();
+	assert!(published.remove(0).is_cancelled());
 	assert_eq!((published[0].seat_handle(), published[1].seat_handle()), (SeatHandle::from_index(1), SeatHandle::stub()));
 	assert!(published.iter().all(|e| e.value() == Value::Bool(true)));
 	assert_eq!(f.value("Pointer.Position"), Value::Vector2(Axis2::zero()));
@@ -1459,7 +1460,7 @@ fn a_key_whose_release_was_lost_is_free_again_on_its_next_press() {
 	f.play(&mut game, &[("Keyboard.Shortcut", true), ("Keyboard.S", true)]);
 
 	f.collector.reset_seat(SeatHandle::stub());
-	game.sink.cancel_seat(SeatHandle::stub());
+	f.play(&mut game, &[]);
 	assert_eq!(f.play(&mut game, &[("Keyboard.S", true)]), [(fly, Value::Float(-1.0))]);
 }
 

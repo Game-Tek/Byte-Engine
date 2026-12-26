@@ -809,9 +809,7 @@ impl GraphicsApplication {
 							| ghi::platform::window::Events::DisplayChanged { .. }
 							| ghi::platform::window::Events::VisibilityChanged(true)
 					);
-					if process_default_window_input(&mut self.input.collector, event, window) {
-						self.input.actions.cancel_seat(input::SeatHandle::stub());
-					}
+					process_default_window_input(&mut self.input.collector, event, window);
 				}
 			}
 			self.targets.window_events.send(event);
@@ -940,9 +938,7 @@ impl GraphicsApplication {
 		self.renderer.poll_xr(&mut events);
 		let mut close = false;
 		for event in events.drain(..) {
-			if integrations::process_default_xr_input(&mut self.input.collector, event) {
-				self.input.actions.cancel_seat(input::SeatHandle::stub());
-			}
+			integrations::process_default_xr_input(&mut self.input.collector, event);
 			if event == ghi::platform::xr::Event::Closed
 				&& let Some(display) = self.xr_display.take()
 			{

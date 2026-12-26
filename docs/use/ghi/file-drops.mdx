@@ -72,6 +72,7 @@ drag that holds no files, such as selected text, sends no events.
 | --- | --- | --- | --- |
 | Drop without `Entered` | Never | Never | When the user drops before the source sends the file list |
 | Pointer while over the window | Shows a copy | Shows a copy | Shows a copy, when the source allows one |
+| Keyboard after a drop | The window takes it | The window takes it, unless Windows refuses | Stays where it was until the user clicks the window |
 
 Outside a Byte Engine application, turn drops on with `App::set_file_drops`,
 and read the events from `App::poll`.

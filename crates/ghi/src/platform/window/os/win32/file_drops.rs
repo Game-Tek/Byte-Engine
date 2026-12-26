@@ -15,7 +15,10 @@ use windows::Win32::{
 		},
 		SystemServices::MODIFIERKEYS_FLAGS,
 	},
-	UI::Shell::{DragQueryFileW, HDROP},
+	UI::{
+		Shell::{DragQueryFileW, HDROP},
+		WindowsAndMessaging::SetForegroundWindow,
+	},
 };
 use windows_core::{Ref, implement};
 
@@ -132,6 +135,12 @@ impl IDropTarget_Impl for DropTarget_Impl {
 	) -> windows_core::Result<()> {
 		let files = data.as_ref().map(files).unwrap_or_default();
 		answer(effect, !files.is_empty());
+		if !files.is_empty() {
+			// A drop leaves the application the files came from in front, so whatever this one asks next would get no
+			// keys. Windows may refuse, and then the user clicks the window.
+			// SAFETY: The window is open while OLE calls its drop target.
+			let _ = unsafe { SetForegroundWindow(window_handle(self.window)) };
+		}
 		self.push(false, (!files.is_empty()).then_some(FileEvents::Dropped(files)));
 		Ok(())
 	}

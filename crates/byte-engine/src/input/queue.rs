@@ -107,6 +107,8 @@ pub(super) struct Queue<A: Allocator + Clone> {
 	triggers: u32,
 	/// The sequence each sink has pulled through; records every sink passed are retained.
 	cursors: Vec<u64, A>,
+	/// How many times each seat was reset, so a sink can tell that what it holds for one was interrupted.
+	resets: Vec<u32, A>,
 	sequence: u64,
 }
 
@@ -118,7 +120,8 @@ impl<A: Allocator + Clone> Queue<A> {
 			seats: 0,
 			devices: 0,
 			triggers: 0,
-			cursors: Vec::new_in(allocator),
+			cursors: Vec::new_in(allocator.clone()),
+			resets: Vec::new_in(allocator),
 			sequence: 0,
 		}
 	}
@@ -150,6 +153,7 @@ impl<A: Allocator + Clone> Queue<A> {
 		table.resize(cells, Record::EMPTY);
 		let previous = std::mem::replace(&mut self.retained, table);
 		(self.seats, self.devices, self.triggers) = (seats, devices, triggers);
+		self.resets.resize(seats as usize, 0);
 		for record in previous.iter().filter(|record| record.sequence != 0) {
 			let cell = self.cell(&record.source());
 			self.retained[cell] = *record;
@@ -324,7 +328,13 @@ impl<A: Allocator + Clone> Queue<A> {
 			let block = self.devices as usize * self.triggers as usize;
 			let start = seat as usize * block;
 			self.retained[start..start + block].fill(Record::EMPTY);
+			self.resets[seat as usize] = self.resets[seat as usize].wrapping_add(1);
 		}
+	}
+
+	/// How many times each seat was reset, by seat index.
+	pub(super) fn resets(&self) -> &[u32] {
+		&self.resets
 	}
 
 	/// Reads backwards so a snapshot only sees records up to its own position.

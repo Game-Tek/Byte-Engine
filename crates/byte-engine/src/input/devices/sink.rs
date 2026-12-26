@@ -87,6 +87,8 @@ pub struct InputSink<A: Allocator + Clone = Global> {
 	combinations: Vec<Combination, A>,
 	/// The held keys a combination claimed.
 	claims: Vec<Claim, A>,
+	/// The resets of each seat this sink has answered, by seat index.
+	resets: Vec<u32, A>,
 	/// What rebinding reads, kept apart from `actions` so the record loop doesn't stride over it.
 	rebinding: Rebinding<A>,
 }
@@ -132,6 +134,7 @@ impl<A: Allocator + Clone> InputSink<A> {
 			interest: Vec::new_in(allocator.clone()),
 			combinations: Vec::new_in(allocator.clone()),
 			claims: Vec::new_in(allocator.clone()),
+			resets: Vec::new_in(allocator.clone()),
 			rebinding: Rebinding {
 				declared: Vec::new_in(allocator),
 				overrides: Vec::new(),
@@ -311,7 +314,7 @@ impl<A: Allocator + Clone> InputSink<A> {
 		let allocator = self.actions.allocator().clone();
 		let declared = &self.rebinding.declared[id as usize];
 		let action = &mut self.actions[id as usize];
-		action.cancel(&self.channel, |_, _| true);
+		action.cancel(&self.channel, |_, _| true, |_| {});
 		let mut mappings = Vec::with_capacity_in(bindings.len(), allocator.clone());
 		for binding in bindings {
 			match collector.resolve_binding(binding) {
@@ -363,6 +366,9 @@ impl<A: Allocator + Clone> InputSink<A> {
 	/// captured it. Capturing an action captures the record behind it, so no
 	/// later sink turns the same input into another action; capturing a press
 	/// keeps its control until release.
+	///
+	/// When a seat was reset since the last pull, such as by a window that lost focus, what the sink holds for it ends
+	/// first: `decide` receives each held action with its neutral value and [`ActionPhase::Cancelled`].
 	pub fn pull<E: Allocator + Clone>(
 		&mut self,
 		collector: &mut InputCollector<E>,
@@ -370,6 +376,7 @@ impl<A: Allocator + Clone> InputSink<A> {
 	) {
 		self.adopt_declarations(collector);
 		self.tick = self.tick.wrapping_add(1);
+		self.end_interrupted(collector.resets(), &mut decide);
 		// A sink without drag bindings compiles the drag state machine out of its loop.
 		if self.drags {
 			self.pull_records::<true, E>(collector, &mut decide);
@@ -378,6 +385,36 @@ impl<A: Allocator + Clone> InputSink<A> {
 		}
 		let (classes, now) = collector.class_defaults_and_time();
 		self.repeat(classes, now, &mut decide);
+	}
+
+	/// Cancels what the sink holds for each seat whose count in `resets` changed, and tells `decide`.
+	fn end_interrupted(&mut self, resets: &[u32], decide: &mut impl FnMut(&ResolvedAction) -> Capture) {
+		if self.resets == resets {
+			return;
+		}
+		self.resets.resize(resets.len(), 0);
+		for (seat, (answered, &count)) in (0..).zip(self.resets.iter_mut().zip(resets)) {
+			if std::mem::replace(answered, count) == count {
+				continue;
+			}
+			for (id, action) in (0..).zip(&mut self.actions) {
+				let handle = action.handle;
+				action.cancel(
+					&self.channel,
+					|owner, _| owner == seat,
+					|value| {
+						// There's no record behind it to capture.
+						let _ = decide(&ResolvedAction {
+							action: ActionHandle(super::super::HANDLE_TAG | id),
+							handle,
+							value,
+							phase: ActionPhase::Cancelled,
+							window: None,
+						});
+					},
+				);
+			}
+		}
 	}
 
 	/// Offers every pending record to every action, capturing the records the consumer takes.
@@ -500,23 +537,25 @@ impl<A: Allocator + Clone> InputSink<A> {
 	/// [`ActionEvent::is_cancelled`], stop repeating, and give their controls
 	/// back to later sinks once they are released.
 	pub fn cancel_action(&mut self, seat: SeatHandle, action: ActionHandle) {
-		self.actions[action.index() as usize].cancel(&self.channel, |owner, _| owner == seat.index());
+		self.actions[action.index() as usize].cancel(&self.channel, |owner, _| owner == seat.index(), |_| {});
 	}
 
 	/// Ends this sink's held interactions for one seat. Captured controls stay
 	/// with the sink until release, so another sink requires a fresh press.
 	pub fn cancel_seat(&mut self, seat: SeatHandle) {
 		for action in &mut self.actions {
-			action.cancel(&self.channel, |owner, _| owner == seat.index());
+			action.cancel(&self.channel, |owner, _| owner == seat.index(), |_| {});
 		}
 	}
 
 	/// Ends this sink's held interactions on a suspended or disconnected device.
 	pub fn cancel_device(&mut self, seat: SeatHandle, device: DeviceHandle) {
 		for action in &mut self.actions {
-			action.cancel(&self.channel, |owner, source| {
-				owner == seat.index() && source == device.index()
-			});
+			action.cancel(
+				&self.channel,
+				|owner, source| owner == seat.index() && source == device.index(),
+				|_| {},
+			);
 		}
 	}
 
@@ -718,10 +757,16 @@ impl<A: Allocator> SinkAction<A> {
 		}
 	}
 
-	/// Neutralizes matching values and reports interrupted holds once.
-	fn cancel(&mut self, channel: &DefaultChannel<ActionEvent>, interrupted: impl Fn(u32, u32) -> bool) {
+	/// Neutralizes matching values and reports each interrupted hold once, through the channel and to `ended`.
+	fn cancel(
+		&mut self,
+		channel: &DefaultChannel<ActionEvent>,
+		interrupted: impl Fn(u32, u32) -> bool,
+		mut ended: impl FnMut(Value),
+	) {
 		if let Mode::Drag(drags) = &mut self.mode {
 			for (seat, value) in gesture::cancel_drags(drags, &interrupted) {
+				ended(value);
 				if let Some(handle) = self.handle {
 					channel.send(ActionEvent::cancelled(
 						SeatHandle(super::super::HANDLE_TAG | seat),
@@ -735,9 +780,11 @@ impl<A: Allocator> SinkAction<A> {
 			let active = held.holding && !held.value.is_default();
 			held.holding = false;
 			held.value = self.r#type.default_value();
-			if let Some(handle) = self.handle
-				&& active
-			{
+			if !active {
+				continue;
+			}
+			ended(held.value);
+			if let Some(handle) = self.handle {
 				channel.send(ActionEvent::cancelled(
 					SeatHandle(super::super::HANDLE_TAG | held.seat),
 					handle,

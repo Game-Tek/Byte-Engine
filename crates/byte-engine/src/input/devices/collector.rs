@@ -249,8 +249,8 @@ impl<A: Allocator + Clone> InputCollector<A> {
 	/// Discards queued and held input for a seat that lost focus.
 	///
 	/// Resetting releases every capture even when the platform missed a button
-	/// release. Also call each sink's [`InputSink::cancel_seat`](super::super::InputSink::cancel_seat)
-	/// so its interactions end as cancellations.
+	/// release. Each sink cancels the interactions it holds for the seat at its next
+	/// [`InputSink::pull`](super::super::InputSink::pull).
 	pub fn reset_seat(&mut self, seat: SeatHandle) {
 		self.queue.reset_seat(seat);
 	}
@@ -306,6 +306,11 @@ impl<A: Allocator + Clone> InputCollector<A> {
 	/// Resolves one binding's names into handles for a sink's action.
 	pub(in super::super) fn resolve_binding(&self, binding: &ActionBindingDescription) -> Result<TriggerMapping, String> {
 		self.registry.resolve_binding(binding)
+	}
+
+	/// How many times each seat was reset, by seat index.
+	pub(super) fn resets(&self) -> &[u32] {
+		self.queue.resets()
 	}
 
 	/// Claims every record `sink` can still see, matched or not; see [`InputSink::capture_pending`].

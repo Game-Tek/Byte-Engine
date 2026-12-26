@@ -37,6 +37,9 @@ struct CallbackState {
 	windows: Vec<WindowReports>,
 	/// The Game Controller mice's state; see [`GameMice`].
 	mice: game_mouse::MiceState,
+	/// The modifiers reported as held to the key window. It starts over when a window loses key focus, as the
+	/// application's input does.
+	modifiers: ModifierState,
 }
 
 impl CallbackState {
@@ -58,8 +61,6 @@ pub struct App {
 	_delegate: Retained<ApplicationDelegate>,
 	/// Every open window, in creation order.
 	windows: Vec<Window>,
-	/// Modifier state is keyboard-wide, so it survives focus moving between windows.
-	modifier_state: ModifierState,
 	/// Top-left point where the next window cascades from, so each new window of this app is offset from the last one.
 	next_window_cascade_top_left: Option<(f64, f64)>,
 	/// The process has one cursor, so every window shares the record of which one holds it.
@@ -312,6 +313,7 @@ define_class!(
 		#[unsafe(method(windowDidResignKey:))]
 		fn window_did_resign_key(&self, _notification: &NSNotification) {
 			self.push(Events::FocusChanged(false));
+			self.ivars().state.with(|state| state.modifiers = ModifierState::default());
 		}
 
 		#[unsafe(method(windowDidEnterFullScreen:))]
@@ -353,6 +355,11 @@ define_class!(
 		fn perform_drag_operation(&self, drag: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
 			let files = dragged_files(drag);
 			let takes = !files.is_empty();
+			// A drop leaves the application the files came from active, so whatever it asks next would get no keys.
+			if takes && let Some(window) = drag.draggingDestinationWindow() {
+				window.makeKeyAndOrderFront(None);
+				NSApplication::sharedApplication(self.mtm()).activate();
+			}
 			// An empty drop still ends the drag that entered.
 			self.push_files(if takes { FileEvents::Dropped(files) } else { FileEvents::Left });
 			takes
@@ -707,6 +714,21 @@ fn append_key_event(event: &NSEvent, push: &mut impl FnMut(Events)) {
 	}
 }
 
+/// The events whose modifier flags say which modifiers are down.
+const CARRIES_MODIFIERS: NSEventMask = NSEventMask(
+	NSEventMask::KeyDown.0
+		| NSEventMask::KeyUp.0
+		| NSEventMask::FlagsChanged.0
+		| NSEventMask::MouseMoved.0
+		| NSEventMask::LeftMouseDown.0
+		| NSEventMask::LeftMouseUp.0
+		| NSEventMask::LeftMouseDragged.0
+		| NSEventMask::RightMouseDown.0
+		| NSEventMask::RightMouseUp.0
+		| NSEventMask::RightMouseDragged.0
+		| NSEventMask::ScrollWheel.0,
+);
+
 /// Appends a modifier transition when AppKit reports a changed modifier bit.
 fn append_modifier_event(modifier_state: &mut ModifierState, event: &NSEvent, push: &mut impl FnMut(Events)) {
 	let Some(key) = modifier_keycode_to_key(event.keyCode()) else {
@@ -735,6 +757,7 @@ impl App {
 			events: VecDeque::new(),
 			windows: Vec::new(),
 			mice: game_mouse::MiceState::default(),
+			modifiers: ModifierState::default(),
 		});
 		let delegate = ApplicationDelegate::new(mtm, state.pointer());
 		let game_mice = GameMice::new(state.pointer());
@@ -745,7 +768,6 @@ impl App {
 			mtm,
 			_delegate: delegate,
 			windows: Vec::new(),
-			modifier_state: ModifierState::default(),
 			next_window_cascade_top_left: None,
 			cursor: CursorCapture::default(),
 			game_mice,
@@ -970,11 +992,24 @@ impl App {
 				let id = window_id(window);
 				let captured = self.cursor.holds(id);
 				let cursor = &mut self.cursor;
-				let modifier_state = &mut self.modifier_state;
 				// Translating only reads the event and the window, so no callback runs while the state is borrowed.
-				state.with(|state| {
-					let push = &mut |event| state.events.push_back(Event::Window { window: id, event });
+				state.with(|CallbackState { events, modifiers, .. }| {
+					let push = &mut |event| events.push_back(Event::Window { window: id, event });
 
+					// The modifiers go first, so what they change sees them.
+					if event_type == NSEventType::FlagsChanged {
+						append_modifier_event(modifiers, &event, push);
+					}
+					if NSEventMask::from_type(event_type).intersects(CARRIES_MODIFIERS) {
+						for (key, pressed) in modifiers.reconcile(event.modifierFlags(), window.isKeyWindow()) {
+							push(Events::Key {
+								seat: Seat::stub(),
+								pressed,
+								repeat: false,
+								key,
+							});
+						}
+					}
 					if let Some((button, pressed)) = mouse_button(event_type, event.buttonNumber()) {
 						// The position goes first so the button event lands at the drag endpoint.
 						if !captured {
@@ -1032,9 +1067,6 @@ impl App {
 						}
 						NSEventType::KeyDown | NSEventType::KeyUp => {
 							append_key_event(&event, push);
-						}
-						NSEventType::FlagsChanged => {
-							append_modifier_event(modifier_state, &event, push);
 						}
 						_ => {}
 					}
@@ -1234,6 +1266,33 @@ impl ModifierState {
 		};
 		update_modifier_side(current, other, flags.contains(flag))
 	}
+
+	/// Brings the modifiers in line with `flags`, the ones an event says are down, and returns the keys that changed.
+	///
+	/// AppKit reports no key event for a modifier pressed or let go while another application has the keyboard, or while
+	/// a system shortcut such as a screenshot runs. A flag doesn't say which side is down, so a missed press counts as
+	/// the left one. Only a window that `focused` says has the keyboard gets presses.
+	fn reconcile(&mut self, flags: NSEventModifierFlags, focused: bool) -> impl Iterator<Item = (Keys, bool)> {
+		use NSEventModifierFlags as Flags;
+
+		let pairs = [
+			(Flags::Shift, &mut self.shift_left, &mut self.shift_right, Keys::ShiftLeft, Keys::ShiftRight),
+			(Flags::Control, &mut self.control_left, &mut self.control_right, Keys::ControlLeft, Keys::ControlRight),
+			(Flags::Option, &mut self.alt_left, &mut self.alt_right, Keys::AltLeft, Keys::AltRight),
+			(Flags::Command, &mut self.meta_left, &mut self.meta_right, Keys::MetaLeft, Keys::MetaRight),
+		];
+		let changed = pairs.map(|(flag, left, right, left_key, right_key)| {
+			if !flags.contains(flag) {
+				[(left, left_key), (right, right_key)].map(|(side, key)| std::mem::take(side).then_some((key, false)))
+			} else if focused && !*left && !*right {
+				*left = true;
+				[Some((left_key, true)), None]
+			} else {
+				[None, None]
+			}
+		});
+		changed.into_iter().flatten().flatten()
+	}
 }
 
 /// Updates one side of a modifier pair from the shared flag (toggling if the opposite side keeps the flag on).
@@ -1351,7 +1410,20 @@ fn keycode_to_key(code: u16) -> Option<Keys> {
 mod tests {
 	use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-	use super::{normalize_mouse_position, types_text};
+	use objc2_app_kit::NSEventModifierFlags as Flags;
+
+	use super::{Keys, ModifierState, normalize_mouse_position, types_text};
+
+	#[test]
+	fn a_modifier_changed_where_its_key_event_went_elsewhere_is_reported_by_the_next_event() {
+		let mut modifiers = ModifierState::default();
+		let mut next = |flags, focused| modifiers.reconcile(flags, focused).collect::<Vec<_>>();
+		assert_eq!(next(Flags::Command, false), [], "Cmd held over another application's window isn't this one's");
+		assert_eq!(next(Flags::Command | Flags::Shift, true), [(Keys::ShiftLeft, true), (Keys::MetaLeft, true)]);
+		assert_eq!(next(Flags::Command | Flags::Shift, true), [], "Nothing changed");
+		assert_eq!(next(Flags::Command, true), [(Keys::ShiftLeft, false)]);
+		assert_eq!(next(Flags::empty(), false), [(Keys::MetaLeft, false)]);
+	}
 
 	#[test]
 	fn keys_that_type_no_text_report_no_characters() {

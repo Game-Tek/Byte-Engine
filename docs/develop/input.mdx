@@ -111,6 +111,25 @@ control that's already down, which is what a platform repeat is, and
 repeat that arrives after a seat reset can't start a new press. The typed text
 a repeat adds still arrives as its own character record.
 
+## Lost focus
+
+While another application has the keyboard, the platform delivers no releases, so
+a key let go there would stay held here, and a stuck Shift keeps every shortcut
+from matching. Two layers prevent it, so no consumer has to:
+
+- `InputCollector::reset_seat` empties the seat's state and counts the reset.
+  Each sink compares that count at its next pull and cancels what it holds, through
+  its channel and its `pull` closure. A consumer that adds a sink can't forget to.
+- On macOS, `ModifierState::reconcile` in `ghi` compares the modifiers it reported
+  with the flags every key and pointer event carries, and reports the difference
+  first. That also catches a system shortcut that takes a release without taking
+  focus, such as a screenshot.
+
+`resetting_a_seat_discards_interrupted_input_and_allows_a_new_press_without_a_release`
+in `input/tests.rs` and
+`a_modifier_changed_where_its_key_event_went_elsewhere_is_reported_by_the_next_event`
+in `ghi` guard this.
+
 ## Capture and combinations
 
 Two mechanisms decide who a key press belongs to, and each keeps its state in

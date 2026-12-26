@@ -284,7 +284,10 @@ stays captured until release, so a later sink needs a fresh press. End the
 interaction on a cancelled action instead of treating it as a successful release.
 
 Call `InputCollector::reset_seat` when a window loses focus, so a release the
-platform never delivers can't keep a control captured.
+platform never delivers can't keep a control captured. Each sink then cancels
+what it holds for that seat at its next `InputSink::pull`, whose closure receives
+the neutral value with `ActionPhase::Cancelled`. `process_default_window_input`
+does this for you.
 
 ### Keep the application's sink instead
 

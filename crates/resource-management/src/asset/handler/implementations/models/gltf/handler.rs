@@ -194,7 +194,9 @@ fn select_gltf_nodes<'a>(
 	part: Option<&str>,
 ) -> Result<GltfSelection<'a>, LoadErrors> {
 	match part {
-		Some(name) => GltfSelection::part(gltf, graph, name).map_err(|problem| mesh_part_error(context, url, problem)),
+		Some(name) => GltfSelection::part(gltf, graph, name).map_err(|problem| {
+			mesh_part_error(context, url, format_args!("its model's node '{name}' can't be a part: {problem}"))
+		}),
 		None => Ok(GltfSelection::scenes(gltf)),
 	}
 }
@@ -313,19 +315,9 @@ impl AssetHandler for GLTFAssetHandler {
 		}
 		let part = part.as_ref().map(|part| part.node.as_str());
 
-		let (gltf, binary_blob) = if source_id.get_asset_type() == "glb" {
-			// Arena-backed source bytes borrow the bake allocator, so parsing stays in this task instead of crossing a thread boundary.
-			let glb = gltf::Glb::from_slice(&data).map_err(|_| LoadErrors::FailedToProcess)?;
-
-			let gltf = gltf::Gltf::from_slice(&glb.json).map_err(|_| LoadErrors::FailedToProcess)?;
-
-			(gltf, glb.bin)
-		} else {
-			// Keep the allocator-backed `.gltf` bytes local to this bake task.
-			let gltf = parse_gltf_json(&data).map_err(|_| LoadErrors::AssetCouldNotBeLoaded)?;
-
-			(gltf, None)
-		};
+		// Arena-backed source bytes borrow the bake allocator, so parsing stays in this task instead of crossing a thread
+		// boundary.
+		let (gltf, binary_blob) = parse_gltf(source_id, &data)?;
 
 		let fragment = url.get_fragment();
 		let request = match ContainerRequest::of(fragment.as_ref().map(|fragment| fragment.as_ref())) {

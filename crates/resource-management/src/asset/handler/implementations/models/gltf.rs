@@ -1,3 +1,4 @@
+mod describe;
 mod handler;
 mod io;
 mod material;
@@ -5,7 +6,10 @@ mod mesh;
 mod part;
 mod skeleton;
 
+pub(crate) use describe::*;
+pub use describe::{ModelMaterial, ModelMaterialBinding, ModelNode, ModelSource};
 pub use handler::GLTFAssetHandler;
+pub use part::PartProblem;
 pub(crate) use handler::*;
 pub(crate) use io::*;
 pub(crate) use material::*;
@@ -26,7 +30,7 @@ mod tests {
 		assert_near, generated_rgba8_png, model_asset_manager, model_asset_manager_over, next_run_with, stored_model,
 	};
 	use super::{
-		GLTFAssetHandler, generated_gltf_material, gltf_image_semantics, gltf_vertex_skin, import_gltf_animation,
+		GLTFAssetHandler, ModelMaterialBinding, PartProblem, generated_gltf_material, gltf_image_semantics, gltf_vertex_skin, import_gltf_animation,
 		import_gltf_node_graph, import_gltf_skin_binding, load_gltf_buffers, validate_gltf_skin_attribute_sets,
 	};
 	use crate::{
@@ -1175,6 +1179,95 @@ mod tests {
 		let mut stale = crate::asset::manager::stale_sources(&stored, sources).await;
 		stale.sort();
 		assert_eq!(stale, ["props/kit.glb", "props/kit.glb.bead"]);
+	}
+
+	#[r#async::test]
+	async fn a_model_lists_its_nodes_and_which_can_be_parts() {
+		let asset_manager = kit_asset_manager(&[("props/kit.glb.bead", b"{ asset: { '*': { asset: 'oak.bema' } } }")]);
+		let model = asset_manager.model("props/kit.glb").await.unwrap();
+
+		let nodes = model
+			.nodes
+			.iter()
+			.map(|node| (node.name.as_str(), node.depth, node.triangles, node.problem.clone()))
+			.collect::<Vec<_>>();
+		assert_eq!(
+			nodes,
+			[
+				("Chair", 0, 1, None),
+				("Seat", 1, 1, None),
+				("Table", 0, 1, None),
+				("Copy", 0, 1, Some(PartProblem::Repeated(2))),
+				("Copy", 0, 1, Some(PartProblem::Repeated(2))),
+				("Empty", 0, 0, Some(PartProblem::Empty)),
+			]
+		);
+		assert_eq!(model.hulls, ["collision"]);
+		assert_eq!(model.materials[0].name.as_deref(), Some("Wood"));
+		assert_eq!(model.materials[0].binding, ModelMaterialBinding::Variant("oak.bema".to_string()));
+		assert!(!model.skeletal);
+		assert!(asset_manager.memory_storage().get_resources().is_empty(), "describing bakes nothing");
+
+		let rig = gltf_asset_manager(&[("rig.glb", &generated_skeletal_glb())]).model("rig.glb").await.unwrap();
+		assert!(rig.skeletal);
+		assert!(rig.nodes.iter().any(|node| node.problem == Some(PartProblem::Skinned)));
+	}
+
+	#[r#async::test]
+	async fn a_changed_setting_goes_to_the_sidecar_and_reads_back_over_what_it_inherits() {
+		let asset_manager = kit_asset_manager(&[
+			("props/.bead", b"{ lods: { max_levels: 3 } }"),
+			("props/kit.glb.bead", b"{ precision: { normals: 'full' } }"),
+		]);
+		let id = "props/kit.glb";
+		let set = async |path: &[&str], value: Option<Value>| asset_manager.set_setting(id, path, value).await;
+
+		let model = asset_manager.model(id).await.unwrap();
+		assert_eq!(model.settings["lods"]["max_levels"], 3);
+		assert_eq!(model.settings["lods"]["max_error"], 0.25);
+		assert_eq!(model.settings["precision"], json!({ "position_step": 0.0005, "normals": "full" }));
+		assert_eq!(model.settings["impostor"], Value::Null);
+
+		set(&["lods", "max_levels"], Some(json!(5))).await.unwrap();
+		set(&["impostor", "frames"], Some(json!(8))).await.unwrap();
+		let model = asset_manager.model(id).await.unwrap();
+		assert_eq!(model.settings["lods"]["max_levels"], 5);
+		assert_eq!(model.settings["impostor"]["resolution"], 2048);
+		assert_eq!(model.own.unwrap()["precision"]["normals"], "full", "other keys stay");
+
+		set(&["lods", "max_levels"], None).await.unwrap();
+		assert_eq!(asset_manager.model(id).await.unwrap().settings["lods"]["max_levels"], 3);
+
+		// What a bake would reject isn't written.
+		let before = asset_manager.model(id).await.unwrap().own;
+		for (path, value) in [
+			(&["lods", "max_levels"][..], json!(9)),
+			(&["lods", "levels"], json!(2)),
+			(&["impostor", "resolution"], json!(64)),
+			(&["hulls", "cover"], json!("concave")),
+			(&["images", "coverage"], json!(2.0)),
+			(&["asset", "Wood"], json!("oak.bema")),
+			(&["root_bone"], json!(1)),
+		] {
+			assert!(set(path, Some(value)).await.is_err(), "{path:?}");
+		}
+		assert_eq!(asset_manager.model(id).await.unwrap().own, before);
+	}
+
+	#[r#async::test]
+	async fn a_parts_settings_go_to_its_own_file() {
+		let asset_manager = kit_asset_manager(&[CHAIR, ("props/kit.glb.bead", b"{ lods: { max_levels: 3 } }")]);
+
+		asset_manager.set_setting(CHAIR.0, &["lods", "max_error"], Some(json!(0.1))).await.unwrap();
+		let part = asset_manager.model(CHAIR.0).await.unwrap();
+		assert_eq!(part.part.as_deref(), Some("Chair"));
+		assert_eq!(part.settings["lods"]["max_levels"], 3, "the model's setting still applies");
+		assert_eq!(part.settings["lods"]["max_error"], 0.1);
+		asset_manager.bake(CHAIR.0).await.unwrap();
+
+		// The model's materials aren't the part's to change, and a part needs its node.
+		assert!(asset_manager.set_setting(CHAIR.0, &["images", "mips"], Some(json!(false))).await.is_err());
+		assert!(asset_manager.set_setting(CHAIR.0, &["node"], None).await.is_err());
 	}
 
 	#[r#async::test]

@@ -160,6 +160,14 @@ pub(crate) enum BakeOutcome {
 	Baked,
 }
 
+/// Returns the ID of the file that holds the settings of the asset `id`: its sidecar, or a mesh part's own file.
+fn settings_file(id: &str) -> String {
+	if ResourceId::new(id).get_asset_type().eq_ignore_ascii_case(gltf::MESH_PART_ASSET_TYPE) {
+		return id.to_string();
+	}
+	format!("{id}.bead")
+}
+
 impl AssetManager {
 	/// Creates an asset manager owning `storage_backend` and `resource_storage_backend`; register handlers next with [`Self::add_asset_handler`].
 	pub fn new<AS, RS>(storage_backend: AS, resource_storage_backend: RS) -> AssetManager
@@ -594,12 +602,7 @@ impl AssetManager {
 			.load_sidecar(url)
 			.await
 			.map_err(|error| error.describe(id, unreadable))?;
-		let sidecar_id = format!("{id}.bead");
-		let sidecar = backend
-			.load_bead(ResourceId::new(&sidecar_id))
-			.await
-			.map_err(|error| error.describe(&sidecar_id, unreadable))?
-			.is_some();
+		let sidecar = self.own_settings(id).await?.is_some();
 		let settings = asset::parse_image_settings(spec.as_ref(), asset::IMAGE_SETTINGS_KEY, semantic)
 			.map_err(|error| format!("{} {error}", unreadable()))?;
 		Ok(asset::ResolvedImageSettings {
@@ -609,22 +612,62 @@ impl AssetManager {
 		})
 	}
 
-	/// Updates `setting` in `id`'s `.bead` sidecar (creating if absent, reformatting as JSON so comments are lost).
-	pub async fn set_image_setting(&self, id: &str, setting: asset::ImageSetting) -> Result<(), String> {
-		let sidecar_id = format!("{id}.bead");
-		let backend = &self.storage_backend;
-		let sidecar = backend.load_bead(ResourceId::new(&sidecar_id)).await.map_err(|error| {
-			error.describe(&sidecar_id, || {
-				format!(
-					"The sidecar '{sidecar_id}' could not be read. The most likely cause is a file that isn't valid JSON5. Fix or delete the file, then change the setting again."
-				)
+	/// Describes the glTF or mesh part `id`: what it holds, and the settings it bakes with. Bakes nothing.
+	///
+	/// Change one of the settings with [`Self::set_setting`].
+	pub async fn model(&self, id: &str) -> Result<asset::ModelSource, String> {
+		let own = self.own_settings(id).await?;
+		gltf::describe_gltf(self.storage_backend.as_ref(), ResourceId::new(id), own).await
+	}
+
+	/// Sets the key at `path` in the settings of the image, model, or mesh part `id`, or removes it for `None`, which
+	/// brings back what the asset inherits.
+	///
+	/// The change goes to the asset's sidecar, created when missing, or to a mesh part's own file. The file is written as
+	/// JSON, so its comments are lost. Fails without writing when the asset couldn't bake with the result. Read the
+	/// settings back with [`Self::image_settings`] or [`Self::model`].
+	pub async fn set_setting(&self, id: &str, path: &[&str], value: Option<serde_json::Value>) -> Result<(), String> {
+		let url = ResourceId::new(id);
+		let own = asset::settings::with_setting(self.own_settings(id).await?, path, value)?;
+		let checked = match url.get_asset_type().to_ascii_lowercase().as_str() {
+			"png" | "jpg" | "jpeg" | "exr" => asset::settings::check_image_settings(&own),
+			"gltf" | "glb" | "fbx" | gltf::MESH_PART_ASSET_TYPE => {
+				let (_, _, settings) = gltf::load_model_settings(self.storage_backend.as_ref(), url, Some(&own)).await?;
+				asset::settings::check_model_settings(url, &settings)
+			}
+			_ => Err("only images and models have settings a tool can change".to_string()),
+		};
+		checked.map_err(|problem| {
+			format!(
+				"The setting `{}` of '{id}' wasn't changed: {problem}. The most likely cause is a value outside what the setting takes. Give one the assets reference lists. See {}.",
+				path.join("."),
+				crate::online_docs_url("reference/assets#sidecars")
+			)
+		})?;
+		let text = serde_json::to_string_pretty(&own).map_err(|error| {
+			format!("The settings of '{id}' could not be written ({error}). The most likely cause is a value JSON can't hold. Report it as a bug.")
+		})?;
+		self.storage_backend.write(&settings_file(id), text.as_bytes()).await
+	}
+
+	/// Reads the settings the asset `id` has of its own, or `None` when it has no file for them.
+	async fn own_settings(&self, id: &str) -> Result<Option<asset::BEADType>, String> {
+		let file = settings_file(id);
+		self.storage_backend
+			.load_bead(ResourceId::new(&file))
+			.await
+			.map_err(|error| {
+				error.describe(&file, || {
+					format!(
+						"The settings file '{file}' could not be read. The most likely cause is a file that isn't valid JSON5. Fix or delete the file, then try again."
+					)
+				})
 			})
-		})?;
-		let sidecar = asset::with_image_setting(sidecar, setting)?;
-		let text = serde_json::to_string_pretty(&sidecar).map_err(|error| {
-			format!("The sidecar '{sidecar_id}' could not be written ({error}). The most likely cause is a value JSON can't hold. Report it as a bug.")
-		})?;
-		backend.write(&sidecar_id, text.as_bytes()).await
+	}
+
+	/// Deletes the source `id` for good, as a tool does to undo a file it created. A missing one counts as deleted.
+	pub async fn remove_source(&self, id: &str) -> Result<(), String> {
+		self.storage_backend.remove(id).await
 	}
 
 	/// Registers root `id` for hot-reload tracking, keeping its initial `baked_at` so newer bakes trigger updates.
@@ -1838,7 +1881,7 @@ use super::resource_trace::{ResourceTrace, ResourceTraceLevel};
 use super::{
 	StorageBackend,
 	bake_memory::{BakeAllocator, BakeMemoryBudget, MemoryLease},
-	handler::{AssetHandler, BakeContext, TrackingStorageBackend},
+	handler::{AssetHandler, BakeContext, TrackingStorageBackend, implementations::models::gltf},
 	validation::ResourceValidator,
 	workers::AssetWorkers,
 };

@@ -185,6 +185,7 @@ fn handle_request(inspector: &DefaultInspector, waker: &LoopWaker, request: &mut
 		(&Method::GET, "/assets/mesh") => mesh_response(inspector, request.uri().query()),
 		(&Method::GET, "/assets/thumbnail") => thumbnail_response(inspector, request.uri().query()),
 		(&Method::GET, "/assets/image-settings") => image_settings_response(inspector, request.uri().query()),
+		(&Method::GET, "/assets/model") => model_response(inspector, request.uri().query()),
 		(&Method::POST, "/queries/pick") => pick_response(inspector, waker, request),
 		(&Method::POST, "/queries/raycast") => raycast_response(inspector, waker, request),
 		(&Method::GET, "/viewport") => json_response(&inspector.viewport()),
@@ -567,6 +568,18 @@ fn image_settings_response(inspector: &DefaultInspector, query: Option<&str>) ->
 			"coverage": resolved.settings.coverage,
 			"cpu_readable": resolved.settings.cpu_readable,
 		})),
+		Err(error) => response(StatusCode::NOT_FOUND, error),
+	}
+}
+
+/// Returns what one glTF source asset or mesh part holds and the settings it bakes with.
+fn model_response(inspector: &DefaultInspector, query: Option<&str>) -> Response<Body> {
+	let id = match single_parameter("Model request", query, "id", "props/kit.glb") {
+		Ok(id) => id,
+		Err(refusal) => return response(StatusCode::BAD_REQUEST, refusal),
+	};
+	match inspector.model(&id) {
+		Ok(model) => json_response(&model),
 		Err(error) => response(StatusCode::NOT_FOUND, error),
 	}
 }

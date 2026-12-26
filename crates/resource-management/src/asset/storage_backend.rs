@@ -120,8 +120,24 @@ pub trait StorageBackend: Send + Sync {
 			let Some(base) = url.try_get_base() else {
 				return Ok(None);
 			};
+			let defaults = self.load_directory_settings(url).await?;
+			let sidecar = self.load_bead(ResourceId::new(&format!("{}.bead", base.as_ref()))).await?;
+			Ok(match (defaults, sidecar) {
+				(Some(defaults), Some(sidecar)) => Some(merge_bead(defaults, sidecar)),
+				(defaults, sidecar) => sidecar.or(defaults),
+			})
+		})
+	}
+
+	/// Loads the settings the source inherits: every `.bead` directory default from the asset root down to its own
+	/// directory, each merged over the ones before it.
+	fn load_directory_settings<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<Option<BEADType>, SourceError>> {
+		Box::pin(async move {
+			let Some(base) = url.try_get_base() else {
+				return Ok(None);
+			};
 			let mut settings = None;
-			for path in sidecar_paths(base.as_ref()) {
+			for path in directory_default_paths(base.as_ref()) {
 				if let Some(layer) = self.load_bead(ResourceId::new(&path)).await? {
 					settings = Some(match settings {
 						Some(base) => merge_bead(base, layer),
@@ -172,14 +188,26 @@ pub trait StorageBackend: Send + Sync {
 			))
 		})
 	}
+
+	/// Deletes the source asset `id` for good. A missing one counts as deleted.
+	///
+	/// Development tools undo a file they created through it. A backend without writable sources keeps the default,
+	/// which fails.
+	fn remove<'a>(&'a self, id: &'a str) -> BoxedFuture<'a, Result<(), String>> {
+		Box::pin(async move {
+			Err(format!(
+				"Source asset '{id}' could not be deleted. The most likely cause is that the storage backend has no writable sources. Delete sources through a local asset directory."
+			))
+		})
+	}
 }
 
-/// Returns the BEAD files that configure the source at `base`, least specific first: the `.bead` directory default of
-/// the asset root and of each directory down to the source's own, then the source's sidecar.
+/// Returns the directory defaults that configure the source at `base`, least specific first: the `.bead` file of the
+/// asset root and of each directory down to the source's own.
 ///
 /// The asset root is the top of the source's mount, and every path keeps the mount name, so a source in the `app`
 /// mount is configured by `app:.bead`, not by the asset directory's `.bead`.
-fn sidecar_paths(base: &str) -> impl Iterator<Item = String> + '_ {
+fn directory_default_paths(base: &str) -> impl Iterator<Item = String> + '_ {
 	let mount = crate::resource_id::split_mount(base).1;
 	// Everything before the path below the mount: the mount name and its colon, or nothing.
 	let prefix = &base[..base.len() - mount.len()];
@@ -187,7 +215,6 @@ fn sidecar_paths(base: &str) -> impl Iterator<Item = String> + '_ {
 	std::iter::once("")
 		.chain(directories)
 		.map(move |directory| format!("{prefix}{directory}.bead"))
-		.chain(std::iter::once(format!("{base}.bead")))
 }
 
 /// The `WatchPath` struct names one local directory a development watcher observes for source changes.
@@ -477,6 +504,21 @@ impl StorageBackend for FileStorageBackend {
 					error.resume_unwind();
 					Err("Source asset write stopped. The most likely cause is that its blocking worker was cancelled.".to_string())
 				}
+			}
+		})
+	}
+
+	fn remove<'a>(&'a self, id: &'a str) -> BoxedFuture<'a, Result<(), String>> {
+		let path = source_path(&self.base_path, id);
+		Box::pin(async move {
+			let path = path?;
+			let removed = ensure_write_stays_within_root(&self.base_path, &path).and_then(|()| std::fs::remove_file(&path));
+			match removed {
+				Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(format!(
+					"Source asset '{id}' could not be deleted from '{}'. The most likely cause is that the file is read-only or open in another program: {error}. Close it there, then try again.",
+					path.display()
+				)),
+				_ => Ok(()),
 			}
 		})
 	}
@@ -801,6 +843,11 @@ pub mod tests {
 			})
 		}
 
+		fn write<'a>(&'a self, id: &'a str, contents: &'a [u8]) -> super::BoxedFuture<'a, Result<(), String>> {
+			self.0.lock().unwrap().insert(id.to_string(), contents.into());
+			Box::pin(async { Ok(()) })
+		}
+
 		fn version<'a>(&'a self, url: ResourceId<'a>) -> super::BoxedFuture<'a, Result<super::AssetVersion, super::SourceError>> {
 			Box::pin(async move {
 				let Some(base) = url.try_get_base() else {
@@ -874,6 +921,12 @@ pub mod tests {
 			assert!(storage_backend.write(id, b"{}").await.is_err(), "{id:?}");
 		}
 		assert!(!directory.parent().unwrap().join("outside.bemx").exists());
+
+		// Deleting follows the same rules, and a file that is already gone counts as deleted.
+		storage_backend.remove("materials/floor.bemx").await.unwrap();
+		assert!(!directory.join("materials/floor.bemx").exists());
+		storage_backend.remove("materials/floor.bemx").await.unwrap();
+		assert!(storage_backend.remove("../outside.bemx").await.is_err());
 
 		fs::remove_dir_all(directory).unwrap();
 	}

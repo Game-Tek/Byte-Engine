@@ -7,7 +7,7 @@
 //! slides away, and it comes back once the picture fits again. Both layers are declared each time a texture opens and
 //! when the window resizes, and removed when it closes, by Escape or by closing the window.
 
-use resource_management::asset::{ImageSetting, ResolvedImageSettings};
+use resource_management::asset::ResolvedImageSettings;
 use resource_management::processing::processors::image::{Semantic, gamma_from_semantic};
 use resource_management::types::Gamma;
 
@@ -174,14 +174,16 @@ impl Property {
 		}
 	}
 
-	/// The change a click on the row's switch makes: the setting turned to the other state.
-	fn toggled(self, on: bool) -> Option<ImageSetting> {
-		match self {
-			Self::Mips => Some(ImageSetting::Mips(!on)),
-			Self::Compression => Some(ImageSetting::Compression(!on)),
-			Self::CpuReadable => Some(ImageSetting::CpuReadable(!on)),
-			Self::Semantic | Self::ColorSpace | Self::Coverage => None,
-		}
+	/// Where the texture's sidecar holds the setting, or `None` for a row the file name sets.
+	fn path(self) -> Option<Vec<String>> {
+		let key = match self {
+			Self::Mips => "mips",
+			Self::Compression => "compression",
+			Self::Coverage => "coverage",
+			Self::CpuReadable => "cpu_readable",
+			Self::Semantic | Self::ColorSpace => return None,
+		};
+		Some(vec!["image".to_owned(), key.to_owned()])
 	}
 
 	/// What a row without a switch shows.
@@ -223,14 +225,15 @@ fn semantic_name(semantic: Semantic) -> &'static str {
 	}
 }
 
-/// Reads a typed coverage: `off` or `false` for none, or a cutoff from 0 to 1; `None` for anything else.
-fn parse_coverage(typed: &str) -> Option<ImageSetting> {
+/// Reads a typed coverage as the sidecar holds it: `false` for `off` or `false`, or a cutoff from 0 to 1; `None` for
+/// anything else.
+pub(super) fn parse_coverage(typed: &str) -> Option<serde_json::Value> {
 	let typed = typed.trim();
 	if typed.eq_ignore_ascii_case("off") || typed.eq_ignore_ascii_case("false") {
-		return Some(ImageSetting::Coverage(None));
+		return Some(false.into());
 	}
 	let cutoff: f64 = typed.parse().ok()?;
-	(0.0..=1.0).contains(&cutoff).then_some(ImageSetting::Coverage(Some(cutoff)))
+	(0.0..=1.0).contains(&cutoff).then(|| cutoff.into())
 }
 
 /// The open texture's settings, if they could be read.
@@ -311,8 +314,8 @@ async fn switch(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationCont
 			None => {
 				ctx.with(move |shell: &mut Shell| {
 					let on = shell.layers.texture().and_then(|texture| texture.settings).and_then(|settings| property.switched(&settings));
-					if let Some(setting) = on.and_then(|on| property.toggled(on)) {
-						shell.queue(super::ShellAction::EditTexture(setting));
+					if let (Some(on), Some(path)) = (on, property.path()) {
+						shell.queue(super::ShellAction::EditSetting(path, Some((!on).into())));
 					}
 				})
 				.await;
@@ -337,8 +340,10 @@ async fn coverage_field(ctx: &mut EvaluationContext<Shell>, control: &mut Evalua
 		};
 		if clicked {
 			// Text that isn't `off` or a cutoff from 0 to 1 changes nothing.
-			if let Some(setting) = field.type_text(typing).await.as_deref().and_then(parse_coverage) {
-				ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::EditTexture(setting))).await;
+			if let Some(value) = field.type_text(typing).await.as_deref().and_then(parse_coverage)
+				&& let Some(path) = Property::Coverage.path()
+			{
+				ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::EditSetting(path, Some(value)))).await;
 			}
 		}
 		let current = current.latest().copied().flatten();
@@ -418,13 +423,13 @@ async fn footer(ctx: &mut EvaluationContext<Shell>, width: f32) {
 
 #[cfg(test)]
 mod tests {
-	use super::{ImageSetting, parse_coverage};
+	use super::parse_coverage;
 
 	#[test]
 	fn a_typed_coverage_is_off_or_a_cutoff_from_zero_to_one() {
-		assert_eq!(parse_coverage(" off "), Some(ImageSetting::Coverage(None)));
-		assert_eq!(parse_coverage("false"), Some(ImageSetting::Coverage(None)));
-		assert_eq!(parse_coverage("0.5"), Some(ImageSetting::Coverage(Some(0.5))));
+		assert_eq!(parse_coverage(" off "), Some(false.into()));
+		assert_eq!(parse_coverage("false"), Some(false.into()));
+		assert_eq!(parse_coverage("0.5"), Some(0.5.into()));
 		assert_eq!(parse_coverage("1.5"), None);
 		assert_eq!(parse_coverage("half"), None);
 	}

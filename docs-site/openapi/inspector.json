@@ -504,6 +504,52 @@
 				}
 			}
 		},
+		"/assets/model": {
+			"get": {
+				"operationId": "getModel",
+				"summary": "Read a model source",
+				"description": "Returns what a glTF, a GLB, or a mesh part holds and the settings it bakes with, without baking it: its nodes and which can be mesh parts, its materials, clips, and hull sets, the settings in effect, and the settings its own file holds. Development builds only.",
+				"tags": ["Inspection"],
+				"parameters": [
+					{
+						"name": "id",
+						"in": "query",
+						"required": true,
+						"description": "Model or mesh part source asset ID.",
+						"schema": {
+							"type": "string",
+							"minLength": 1
+						},
+						"example": "props/kit.glb"
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "The model's contents and settings.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"404": {
+						"description": "The source asset was not found, is not a glTF or a mesh part, or could not be read.",
+						"content": {
+							"text/plain": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorMessage"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
 		"/resources": {
 			"get": {
 				"operationId": "listResources",

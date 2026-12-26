@@ -2082,10 +2082,10 @@ impl EditorState {
 				shell::ShellAction::EditEntity(handle, change) => self.apply_entity_edit(engine, handle, change),
 				shell::ShellAction::PlaceGym => self.place_from_gym(engine),
 				shell::ShellAction::SaveGraph => self.save_graph(engine, window),
-				shell::ShellAction::EditTexture(setting) => {
+				shell::ShellAction::EditSetting(path, value) => {
 					if let Some(texture) = engine.ctx().layers.texture() {
 						self.preparing
-							.edit_texture_setting(&self.inspector, window, &texture.id, setting);
+							.edit_texture_setting(&self.inspector, window, &texture.id, path, value);
 					}
 				}
 				shell::ShellAction::EditVariant(name, value) => {

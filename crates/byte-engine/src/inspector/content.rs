@@ -25,7 +25,7 @@ use std::{
 
 use resource_management::{
 	ResourceManager,
-	asset::{Asset, ImageSetting, ResolvedImageSettings, handler::implementations::models::level::bake_level},
+	asset::{Asset, ModelSource, ResolvedImageSettings, handler::implementations::models::level::bake_level},
 	resource::storage_backend::Query,
 	resources::geometry::mesh::Mesh,
 };
@@ -625,18 +625,54 @@ impl DefaultInspector {
 	}
 
 	/// Non-blocking version of [`Self::write_source_asset`] executed on the interactive asset lane.
-	pub fn write_source_asset_async(&self, id: &str, text: &str) -> AsyncRequest<()> {
-		let (id, text) = (id.to_owned(), text.to_owned());
+	pub fn write_source_asset_async(&self, id: &str, contents: impl Into<Vec<u8>>) -> AsyncRequest<()> {
+		let (id, contents) = (id.to_owned(), contents.into());
 		self.submit_assets(
 			AssetPriority::Interactive,
 			"The source asset could not be written.",
-			async move |assets| assets.write_source(&id, text.as_bytes()).await,
+			async move |assets| assets.write_source(&id, &contents).await,
 		)
 	}
 
-	/// Replaces the text of the source asset `id`, creating it when missing, in a development build.
-	pub fn write_source_asset(&self, id: &str, text: &str) -> Result<(), String> {
-		self.write_source_asset_async(id, text).recv()
+	/// Replaces the text or bytes of the source asset `id`, creating it when missing, in a development build.
+	pub fn write_source_asset(&self, id: &str, contents: impl Into<Vec<u8>>) -> Result<(), String> {
+		self.write_source_asset_async(id, contents).recv()
+	}
+
+	/// Non-blocking version of [`Self::remove_source_assets`] executed on the interactive asset lane.
+	pub fn remove_source_assets_async(&self, ids: Vec<String>) -> AsyncRequest<()> {
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"The source assets could not be deleted.",
+			async move |assets| {
+				for id in &ids {
+					assets.remove_source(id).await?;
+				}
+				Ok(())
+			},
+		)
+	}
+
+	/// Deletes the source assets `ids` for good, in order, in a development build. A missing one counts as deleted.
+	pub fn remove_source_assets(&self, ids: Vec<String>) -> Result<(), String> {
+		self.remove_source_assets_async(ids).recv()
+	}
+
+	/// Non-blocking version of [`Self::model`] executed on the interactive asset lane.
+	pub fn model_async(&self, id: &str) -> AsyncRequest<ModelSource> {
+		let id = id.to_owned();
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"The model could not be read.",
+			async move |assets| assets.model(&id).await,
+		)
+	}
+
+	/// Returns what the glTF or mesh part `id` holds and the settings it bakes with, without baking it.
+	///
+	/// Change one of the settings with [`Self::set_setting`].
+	pub fn model(&self, id: &str) -> Result<ModelSource, String> {
+		self.model_async(id).recv()
 	}
 
 	/// Non-blocking version of [`Self::image_settings`] executed on the interactive asset lane.
@@ -654,19 +690,24 @@ impl DefaultInspector {
 		self.image_settings_async(id).recv()
 	}
 
-	/// Non-blocking version of [`Self::set_image_setting`] executed on the interactive asset lane.
-	pub fn set_image_setting_async(&self, id: &str, setting: ImageSetting) -> AsyncRequest<()> {
+	/// Non-blocking version of [`Self::set_setting`] executed on the interactive asset lane.
+	pub fn set_setting_async(&self, id: &str, path: Vec<String>, value: Option<serde_json::Value>) -> AsyncRequest<()> {
 		let id = id.to_owned();
 		self.submit_assets(
 			AssetPriority::Interactive,
-			"The image setting could not be changed.",
-			async move |assets| assets.set_image_setting(&id, setting).await,
+			"The setting could not be changed.",
+			async move |assets| {
+				let path = path.iter().map(String::as_str).collect::<Vec<_>>();
+				assets.set_setting(&id, &path, value).await
+			},
 		)
 	}
 
-	/// Sets `setting` in the sidecar of the standalone image source `id`.
-	pub fn set_image_setting(&self, id: &str, setting: ImageSetting) -> Result<(), String> {
-		self.set_image_setting_async(id, setting).recv()
+	/// Sets the key at `path` in the settings of the image, model, or mesh part `id`, or removes it for `None`.
+	///
+	/// Read the settings back with [`Self::image_settings`] or [`Self::model`].
+	pub fn set_setting(&self, id: &str, path: Vec<String>, value: Option<serde_json::Value>) -> Result<(), String> {
+		self.set_setting_async(id, path, value).recv()
 	}
 
 	/// Lists `.bema` material headers (root graph vs. variant) off-thread so palettes never parse source files on a UI thread.
@@ -902,6 +943,12 @@ mod tests {
 		);
 		assert_eq!(inspector.read_source_asset("materials/wall.bemx").unwrap(), b"{ nodes: [1] }");
 		assert!(inspector.write_source_asset("../outside.bemx", "{}").is_err());
+
+		inspector
+			.remove_source_assets(vec!["materials/wall.bemx".to_owned(), "materials/gone.bemx".to_owned()])
+			.unwrap();
+		assert_eq!(inspector.source_assets("bemx").unwrap(), ["materials/floor.bemx"]);
+		assert!(inspector.remove_source_assets(vec!["../outside.bemx".to_owned()]).is_err());
 
 		std::fs::remove_dir_all(directory).unwrap();
 	}

@@ -195,6 +195,17 @@ impl StorageBackend for Mounts {
 			backend.write(routed.as_str(), contents).await
 		})
 	}
+
+	fn remove<'a>(&'a self, id: &'a str) -> BoxedFuture<'a, Result<(), String>> {
+		Box::pin(async move {
+			let (backend, routed) = self.route(ResourceId::new(id)).map_err(|_| {
+				format!(
+					"Source asset '{id}' could not be deleted. The most likely cause is that its mount isn't defined. Define it under `assets.mounts`."
+				)
+			})?;
+			backend.remove(routed.as_str()).await
+		})
+	}
 }
 
 #[cfg(test)]

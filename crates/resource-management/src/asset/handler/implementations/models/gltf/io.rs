@@ -151,6 +151,19 @@ pub(crate) fn generated_image_fragment_index(fragment: &str) -> Option<u32> {
 	suffix[..end].parse().ok()
 }
 
+/// Parses the bytes of the `.gltf` or `.glb` file `id`, and returns a GLB's binary chunk with it.
+pub(crate) fn parse_gltf<'a>(
+	id: ResourceId<'_>,
+	data: &'a [u8],
+) -> Result<(gltf::Gltf, Option<Cow<'a, [u8]>>), LoadErrors> {
+	if id.get_asset_type() != "glb" {
+		return Ok((parse_gltf_json(data).map_err(|_| LoadErrors::AssetCouldNotBeLoaded)?, None));
+	}
+	let glb = gltf::Glb::from_slice(data).map_err(|_| LoadErrors::FailedToProcess)?;
+	let gltf = gltf::Gltf::from_slice(&glb.json).map_err(|_| LoadErrors::FailedToProcess)?;
+	Ok((gltf, glb.bin))
+}
+
 pub(crate) fn resolve_gltf_uri(mesh_url: ResourceId<'_>, uri: &str) -> Result<String, LoadErrors> {
 	if uri.contains("://") || uri.starts_with('/') {
 		return Ok(uri.to_string());

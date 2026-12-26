@@ -7,7 +7,7 @@
 
 use std::sync::mpsc::TryRecvError;
 
-use resource_management::asset::{Asset, ImageSetting, ResolvedImageSettings};
+use resource_management::asset::{Asset, ResolvedImageSettings};
 use resource_management::resources::geometry::mesh::Mesh;
 
 use super::host::{OverlayCommand, PreviewSubject};
@@ -345,12 +345,13 @@ impl Preparing {
 		inspector: &DefaultInspector,
 		window: Option<Handle>,
 		id: &str,
-		setting: ImageSetting,
+		path: Vec<String>,
+		value: Option<serde_json::Value>,
 	) {
 		self.jobs.push(Job::EditTextureSetting {
 			window,
 			id: id.to_owned(),
-			write: Some(inspector.set_image_setting_async(id, setting)),
+			write: Some(inspector.set_setting_async(id, path, value)),
 			read_back: None,
 		});
 	}

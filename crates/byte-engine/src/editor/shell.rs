@@ -55,7 +55,8 @@ pub(crate) enum ShellAction {
 	PostMessage(Handle, &'static str, String),
 	PlaceGym,
 	SaveGraph,
-	EditTexture(resource_management::asset::ImageSetting),
+	/// Sets the key at the path in the settings of the window's texture or mesh, or removes it for `None`.
+	EditSetting(Vec<String>, Option<serde_json::Value>),
 	EditVariant(String, serde_json::Value),
 	OpenPalette(crate::editor::views::palette::Scope),
 	CopyText(String),

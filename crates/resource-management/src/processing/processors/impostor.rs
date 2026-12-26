@@ -19,7 +19,7 @@ pub const IMPOSTOR_FRAGMENT: &str = "impostor";
 ///
 /// Use `HemiOctahedral` for objects that stand on the ground, which are never seen from below, and `Octahedral` for
 /// objects seen from every side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImpostorProjection {
 	HemiOctahedral,
@@ -48,7 +48,7 @@ impl ImpostorProjection {
 /// The `ImpostorSettings` struct carries a model's `impostor` block from its BEAD file to the impostor bake.
 ///
 /// Asset handlers read it with the mesh settings and pass it on when they store the mesh.
-#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ImpostorSettings {
 	pub projection: ImpostorProjection,

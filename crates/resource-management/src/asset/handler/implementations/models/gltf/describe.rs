@@ -1,0 +1,238 @@
+use super::*;
+use crate::asset::{MODEL_IMAGE_SETTINGS_KEY, SourceError, StorageBackend, storage_backend::merge_bead};
+
+/// The `ModelSource` struct shows a tool what a glTF holds and how it bakes, without baking it.
+///
+/// Read one with [`AssetManager::model`](crate::asset::manager::AssetManager::model). To make a mesh of one of its
+/// [`nodes`](Self::nodes), write a `.mesh.bead` file that names it; to change a setting, call
+/// [`AssetManager::set_setting`](crate::asset::manager::AssetManager::set_setting).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct ModelSource {
+	/// The node a mesh part is made of, or `None` for a whole model. A part lists no nodes, materials, or clips, which
+	/// are its model's.
+	pub part: Option<String>,
+	/// The nodes of the model's scenes, each before its children, without hull nodes.
+	pub nodes: Vec<ModelNode>,
+	/// The materials the model's meshes use.
+	pub materials: Vec<ModelMaterial>,
+	/// The name of each clip, empty for one without a name.
+	pub clips: Vec<String>,
+	/// Whether the model has a skeleton worth naming a root bone of: a skin or a clip.
+	pub skeletal: bool,
+	/// The hull sets the model's hull nodes author, each once.
+	pub hulls: Vec<String>,
+	/// The settings in effect, with the default of every key that has one. `impostor` is `null` without one, and a
+	/// `null` key is decided per image or per material.
+	pub settings: serde_json::Value,
+	/// The settings the asset's own file holds, or `None` when it has none. The rest of [`settings`](Self::settings)
+	/// comes from directory defaults and the engine.
+	pub own: Option<serde_json::Value>,
+}
+
+/// The `ModelNode` struct is one node of a [`ModelSource`], as a tool lists it to pick parts from.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct ModelNode {
+	/// The node's name, empty for one without a name.
+	pub name: String,
+	/// How many listed nodes it lies under.
+	pub depth: u32,
+	/// The triangles the node draws, with everything under it.
+	pub triangles: usize,
+	/// Why the node can't be a mesh part, or `None` when it can.
+	pub problem: Option<PartProblem>,
+}
+
+/// The `ModelMaterial` struct is one material of a [`ModelSource`], with what its model's settings draw it with.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct ModelMaterial {
+	/// The material's name, or `None` for one without a name, which has no setting of its own.
+	pub name: Option<String>,
+	/// Where its variant comes from.
+	pub binding: ModelMaterialBinding,
+}
+
+/// The `ModelMaterialBinding` enum says where a model material's variant comes from.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelMaterialBinding {
+	/// The model's own material, which the bake generates.
+	Generated,
+	/// The `.bema` variant with this ID.
+	Variant(String),
+	/// A variant written in the settings, or a binding the bake can't read.
+	Inline,
+}
+
+/// Reads the settings the model or part `id` bakes with, given the settings its `own` file holds, and the ID of the
+/// glTF it reads. The error is a whole message.
+pub(crate) async fn load_model_settings(
+	backend: &dyn StorageBackend,
+	id: ResourceId<'_>,
+	own: Option<&serde_json::Value>,
+) -> Result<(String, Option<MeshPart>, serde_json::Value), String> {
+	let unreadable = |error: SourceError, of: &str| {
+		error.describe(of, || {
+			format!(
+				"The settings of model '{of}' could not be read. The most likely cause is a BEAD file beside it, or above it, that isn't valid JSON5. Fix the file the bake log names."
+			)
+		})
+	};
+	let layered = |base: Option<serde_json::Value>, layer: Option<serde_json::Value>| match (base, layer) {
+		(Some(base), Some(layer)) => merge_bead(base, layer),
+		(base, layer) => layer
+			.or(base)
+			.unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
+	};
+
+	if id.get_asset_type().eq_ignore_ascii_case(MESH_PART_ASSET_TYPE) {
+		let part = own
+			.and_then(serde_json::Value::as_object)
+			.ok_or_else(|| "a missing file, or one that isn't an object".to_string())
+			.and_then(|fields| MeshPart::from_fields(id, fields.clone()))
+			.map_err(|cause| {
+				format!(
+					"Mesh part '{}' is invalid. The most likely cause is {cause}. Fix the field.",
+					id.as_ref()
+				)
+			})?;
+		let model = backend
+			.load_sidecar(ResourceId::new(&part.source))
+			.await
+			.map_err(|error| unreadable(error, &part.source))?;
+		let settings = layered(model, Some(part.settings.clone()));
+		return Ok((part.source.clone(), Some(part), settings));
+	}
+
+	let defaults = backend
+		.load_directory_settings(id)
+		.await
+		.map_err(|error| unreadable(error, id.as_ref()))?;
+	Ok((id.as_ref().to_string(), None, layered(defaults, own.cloned())))
+}
+
+/// Describes the glTF or mesh part `id`, whose own settings file holds `own`. The error is a whole message.
+pub(crate) async fn describe_gltf(
+	backend: &dyn StorageBackend,
+	id: ResourceId<'_>,
+	own: Option<serde_json::Value>,
+) -> Result<ModelSource, String> {
+	let (source, part, settings) = load_model_settings(backend, id, own.as_ref()).await?;
+	let source_id = ResourceId::new(&source);
+	if !matches!(source_id.get_asset_type(), "gltf" | "glb") {
+		return Err(format!(
+			"'{source}' can't be described. The most likely cause is a model in another format. Pass the ID of a `.gltf` or `.glb` file, or of a mesh part."
+		));
+	}
+	let settings_in_effect = merge_bead(default_settings(settings.get("impostor").is_some()), settings.clone());
+	if let Some(part) = part {
+		return Ok(ModelSource {
+			part: Some(part.node),
+			nodes: Vec::new(),
+			materials: Vec::new(),
+			clips: Vec::new(),
+			skeletal: false,
+			hulls: Vec::new(),
+			settings: settings_in_effect,
+			own,
+		});
+	}
+
+	let damaged = || {
+		format!(
+			"Model '{source}' could not be read. The most likely cause is a damaged or truncated export. Export the model again."
+		)
+	};
+	let data = backend
+		.resolve(source_id, &std::alloc::Global)
+		.await
+		.map_err(|error| error.describe(&source, damaged))?;
+	let (gltf, _) = parse_gltf(source_id, &data).map_err(|_| damaged())?;
+
+	let mut nodes = Vec::with_capacity(gltf.nodes().len());
+	for node in gltf.scenes().flat_map(|scene| scene.nodes()) {
+		describe_node(&gltf, node, 0, &mut nodes);
+	}
+	let used = render_nodes(&gltf)
+		.filter_map(|node| node.mesh())
+		.flat_map(|mesh| mesh.primitives())
+		.map(|primitive| primitive.material());
+	let materials = unique_gltf_materials(used)
+		.0
+		.iter()
+		.map(|material| {
+			let base_id = generated_material_base_id(source_id, material);
+			ModelMaterial {
+				name: material.name().map(str::to_string),
+				binding: match gltf_material_binding(Some(&settings), source_id, material, &base_id) {
+					Ok(None) => ModelMaterialBinding::Generated,
+					Ok(Some(MaterialBinding::Asset(id))) => ModelMaterialBinding::Variant(id),
+					Ok(Some(MaterialBinding::Inline(_))) | Err(_) => ModelMaterialBinding::Inline,
+				},
+			}
+		})
+		.collect();
+	let mut hulls: Vec<String> = Vec::new();
+	for set in gltf.nodes().filter_map(|node| gltf_hull_set(&node).map(str::to_string)) {
+		if !hulls.contains(&set) {
+			hulls.push(set);
+		}
+	}
+
+	Ok(ModelSource {
+		part: None,
+		nodes,
+		materials,
+		clips: gltf
+			.animations()
+			.map(|clip| clip.name().unwrap_or_default().to_string())
+			.collect(),
+		skeletal: gltf.skins().next().is_some() || gltf.animations().next().is_some(),
+		hulls,
+		settings: settings_in_effect,
+		own,
+	})
+}
+
+/// Appends `node` and everything under it to `nodes`, and returns the triangles they draw. A hull node isn't listed, and
+/// its children take its place.
+fn describe_node<'a>(gltf: &'a gltf::Gltf, node: gltf::Node<'a>, depth: u32, nodes: &mut Vec<ModelNode>) -> usize {
+	let listed = gltf_hull_set(&node).is_none();
+	let index = nodes.len();
+	let mut triangles = 0;
+	if listed {
+		triangles += node.mesh().map_or(0, |mesh| mesh.primitives().map(|primitive| triangle_count(&primitive)).sum());
+		nodes.push(ModelNode {
+			name: node.name().unwrap_or_default().to_string(),
+			depth,
+			triangles: 0,
+			problem: part_nodes(gltf, node.name().unwrap_or_default()).err(),
+		});
+	}
+	for child in node.children() {
+		triangles += describe_node(gltf, child, depth + u32::from(listed), nodes);
+	}
+	if listed {
+		nodes[index].triangles = triangles;
+	}
+	triangles
+}
+
+/// Returns how many triangles `primitive` holds, from the size of its accessors.
+fn triangle_count(primitive: &gltf::Primitive<'_>) -> usize {
+	primitive
+		.indices()
+		.or_else(|| primitive.get(&gltf::Semantic::Positions))
+		.map_or(0, |accessor| accessor.count() / 3)
+}
+
+/// Returns every setting a model has when nothing sets any, with those of an impostor for a model that has an `impostor`.
+fn default_settings(impostor: bool) -> serde_json::Value {
+	let mut settings = crate::asset::default_mesh_settings();
+	settings[MODEL_IMAGE_SETTINGS_KEY] =
+		serde_json::json!({ "mips": null, "compression": null, "coverage": null, "cpu_readable": null });
+	if !impostor {
+		settings["impostor"] = serde_json::Value::Null;
+	}
+	settings["hulls"] = serde_json::json!({});
+	settings
+}

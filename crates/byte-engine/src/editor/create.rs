@@ -29,7 +29,7 @@ pub(super) fn create(inspector: &DefaultInspector, folder: &str, what: &Create) 
 			inspector.write_source_asset(&graph, EMPTY_GRAPH)?;
 			let graph = palette::Entry::new(graph, palette::Kind::Graph);
 			inspector
-				.write_source_asset(&id, &material_source(&graph.label))
+				.write_source_asset(&id, material_source(&graph.label))
 				.map(|()| (id, Some(graph)))
 		}),
 		Create::Variant(parent) => inspector.source_assets("bema").and_then(|materials| {
@@ -37,7 +37,7 @@ pub(super) fn create(inspector: &DefaultInspector, folder: &str, what: &Create) 
 			let base = format!("{} variant", palette::entity_name(parent));
 			let id = format!("{}.bema", free_stem(folder, &base, |stem| has(&materials, stem, "bema")));
 			let variant = palette::Entry::new(id.clone(), palette::Kind::Variant);
-			inspector.write_source_asset(&id, &source).map(|()| (id, Some(variant)))
+			inspector.write_source_asset(&id, source).map(|()| (id, Some(variant)))
 		}),
 	};
 	match created {

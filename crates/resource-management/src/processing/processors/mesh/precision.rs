@@ -5,7 +5,7 @@
 ///
 /// Set it in [`MeshSettings`](super::MeshSettings). The default is finer than renderers draw; an asset whose mesh an
 /// application measures or deforms overrides it through the `precision` key of its BEAD file.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MeshPrecision {
 	/// The largest distance between neighboring positions a coordinate can take, in meters. Above zero.
@@ -45,7 +45,7 @@ impl MeshPrecision {
 }
 
 /// The `NormalPrecision` enum chooses how a baked mesh stores its normals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NormalPrecision {
 	/// Two 16-bit integers, which turn a normal by less than 0.01°. Decode them with

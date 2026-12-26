@@ -36,8 +36,19 @@ impl App {
 	///
 	/// `extent` is the size of the window's content in pixels. Next, pass [`Self::os_handles`] to
 	/// [`crate::context::Context::bind`] and match the returned id against the events from [`App::poll`].
-	pub fn create_window(&mut self, name: &str, extent: Extent, features: Features) -> Result<WindowId, String> {
-		let id = self.os_app.create_window(name, extent, features)?;
+	///
+	/// With `over`, the content opens centered over that open window's content, such as for a panel that turns into a
+	/// window of its own; the two windows stay independent. Otherwise the platform picks the place. Wayland lets no
+	/// application place a window: there it opens as a child of `over`, which the compositor may center, and stops being
+	/// one once it shows.
+	pub fn create_window(
+		&mut self,
+		name: &str,
+		extent: Extent,
+		features: Features,
+		over: Option<WindowId>,
+	) -> Result<WindowId, String> {
+		let id = self.os_app.create_window(name, extent, features, over)?;
 		self.names.push((id, name.to_owned()));
 		if features.contains(Features::FILE_DROPS) {
 			self.os_app.set_file_drops(id, true);

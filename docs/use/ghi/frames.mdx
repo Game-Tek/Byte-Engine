@@ -24,7 +24,7 @@ use utils::Extent;
 
 let mut app = App::new("my-tool").unwrap();
 let extent = Extent::rectangle(1280, 720);
-let window = app.create_window("My tool", extent, Features::DECORATIONS).unwrap();
+let window = app.create_window("My tool", extent, Features::DECORATIONS, None).unwrap();
 let swapchain = context.bind(
 	SwapchainTarget::Window {
 		handles: &app.os_handles(window).unwrap(),

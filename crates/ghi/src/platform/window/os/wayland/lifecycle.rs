@@ -129,7 +129,13 @@ impl App {
 	}
 
 	/// Creates and shows a native window; see [`crate::platform::window::App::create_window`].
-	pub(crate) fn create_window(&mut self, name: &str, extent: Extent, features: Features) -> Result<WindowId, String> {
+	pub(crate) fn create_window(
+		&mut self,
+		name: &str,
+		extent: Extent,
+		features: Features,
+		over: Option<WindowId>,
+	) -> Result<WindowId, String> {
 		let id = WindowId::from_raw(self.next_window);
 		self.next_window = self
 			.next_window
@@ -149,9 +155,17 @@ impl App {
 		} else {
 			None
 		};
+		// A child is placed as it's first shown, so it takes its parent before that.
+		let over = over.and_then(|over| self.windows.iter().find(|window| window.id == over)?.role.as_ref());
+		let mut child = None;
 		let role = match libdecor {
 			Some(libdecor) => {
-				let frame = libdecor.decorate(&surface, name, &self.id_name, (extent.width() as i32, extent.height() as i32));
+				let parent = match over {
+					Some(Role::Libdecor { frame }) => Some(frame),
+					_ => None,
+				};
+				let size = (extent.width() as i32, extent.height() as i32);
+				let frame = libdecor.decorate(&surface, name, &self.id_name, size, parent);
 				match frame {
 					Ok(frame) => Some(Role::Libdecor { frame }),
 					Err(error) => {
@@ -166,6 +180,10 @@ impl App {
 				let toplevel = xdg_surface.get_toplevel(&qh, id);
 				toplevel.set_title(name.to_string());
 				toplevel.set_app_id(self.id_name.clone());
+				if let Some(Role::Xdg { toplevel: parent, .. }) = over {
+					toplevel.set_parent(Some(parent));
+					child = Some(toplevel.clone());
+				}
 				let decoration = self.data.decoration_manager.as_ref().filter(|_| decorated).map(|manager| {
 					let decoration = manager.get_toplevel_decoration(&toplevel, &qh, id);
 					decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
@@ -194,6 +212,7 @@ impl App {
 			accepts_files: false,
 			pointer: Pointer::Default,
 			cursor_lock: None,
+			child,
 		});
 		self.data.lock_cursors(&qh);
 		// The requested extent is in surface units, like a configuration's. It stands until the compositor picks
@@ -425,6 +444,9 @@ impl App {
 			let Some(Role::Libdecor { frame }) = &mut window.role else {
 				continue;
 			};
+			if self.data.window(window.id).is_some_and(|state| !state.outputs.is_empty()) {
+				libdecor.leave_parent(frame);
+			}
 			let report = frame.take_report();
 			if let Some((width, height)) = report.configure {
 				if let Some(state) = self.data.window_mut(window.id) {

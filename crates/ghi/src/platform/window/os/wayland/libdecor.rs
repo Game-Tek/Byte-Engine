@@ -63,6 +63,7 @@ struct Api {
 	frame_unref: unsafe extern "C" fn(*mut c_void),
 	frame_set_title: unsafe extern "C" fn(*mut c_void, *const c_char),
 	frame_set_app_id: unsafe extern "C" fn(*mut c_void, *const c_char),
+	frame_set_parent: unsafe extern "C" fn(*mut c_void, *mut c_void),
 	frame_map: unsafe extern "C" fn(*mut c_void),
 	frame_commit: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void),
 	state_new: unsafe extern "C" fn(c_int, c_int) -> *mut c_void,
@@ -85,6 +86,7 @@ impl Api {
 				frame_unref: *library.get(b"libdecor_frame_unref\0")?,
 				frame_set_title: *library.get(b"libdecor_frame_set_title\0")?,
 				frame_set_app_id: *library.get(b"libdecor_frame_set_app_id\0")?,
+				frame_set_parent: *library.get(b"libdecor_frame_set_parent\0")?,
 				frame_map: *library.get(b"libdecor_frame_map\0")?,
 				frame_commit: *library.get(b"libdecor_frame_commit\0")?,
 				state_new: *library.get(b"libdecor_state_new\0")?,
@@ -132,7 +134,8 @@ impl Libdecor {
 		unsafe { (self.api.dispatch)(self.context.as_ptr(), timeout_ms) };
 	}
 
-	/// Decorates `surface`, a `wl_surface` pointer, as a toplevel of content `size` in surface units, and maps it.
+	/// Decorates `surface`, a `wl_surface` pointer, as a toplevel of content `size` in surface units, and maps it, as a
+	/// child of the frame `parent`, if there's one, until the surface first shows.
 	///
 	/// The frame reports its first configuration through [`Self::dispatch`].
 	pub(super) fn decorate(
@@ -141,6 +144,7 @@ impl Libdecor {
 		title: &str,
 		app_id: &str,
 		size: (i32, i32),
+		parent: Option<&Frame>,
 	) -> Result<Frame, String> {
 		use wayland_client::Proxy as _;
 
@@ -172,9 +176,25 @@ impl Libdecor {
 		unsafe {
 			(self.api.frame_set_title)(frame.as_ptr(), title.as_ptr());
 			(self.api.frame_set_app_id)(frame.as_ptr(), app_id.as_ptr());
+			if let Some(parent) = parent {
+				(self.api.frame_set_parent)(frame.as_ptr(), parent.frame.as_ptr());
+			}
 			(self.api.frame_map)(frame.as_ptr());
 		}
-		Ok(Frame { frame, data })
+		Ok(Frame {
+			frame,
+			data,
+			child: parent.is_some(),
+		})
+	}
+
+	/// Makes `frame` independent of the parent it was decorated with. Call it once the compositor shows the frame, which
+	/// is when it has placed it: a child stays above its parent and minimizes with it.
+	pub(super) fn leave_parent(&self, frame: &mut Frame) {
+		if std::mem::take(&mut frame.child) {
+			// SAFETY: The frame is live, and a null parent unsets the one it has.
+			unsafe { (self.api.frame_set_parent)(frame.frame.as_ptr(), std::ptr::null_mut()) };
+		}
 	}
 
 	/// Destroys `frame`'s decorations and its surface's role.
@@ -201,6 +221,8 @@ pub(super) struct Frame {
 	frame: NonNull<c_void>,
 	/// The data the callbacks read and write, from `Box::leak`, freed only after the frame is.
 	data: NonNull<FrameData>,
+	/// Whether the frame still has the parent it was decorated with.
+	child: bool,
 }
 
 impl Frame {

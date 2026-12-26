@@ -268,7 +268,13 @@ impl App {
 	}
 
 	/// Creates and shows a native window; see [`crate::platform::window::App::create_window`].
-	pub(crate) fn create_window(&mut self, name: &str, extent: utils::Extent, features: Features) -> Result<WindowId, String> {
+	pub(crate) fn create_window(
+		&mut self,
+		name: &str,
+		extent: utils::Extent,
+		features: Features,
+		over: Option<WindowId>,
+	) -> Result<WindowId, String> {
 		let name = HSTRING::from(name);
 
 		// A decorated window gets a title bar, a sizing border, and the minimize, maximize, and close buttons.
@@ -293,6 +299,20 @@ impl App {
 		let _ =
 			unsafe { AdjustWindowRectExForDpi(&mut frame, window_style, false, WINDOW_EX_STYLE::default(), GetDpiForSystem()) };
 
+		// The client area is centered over the one of `over`, so the frame starts its own title bar and border before it.
+		let place = over.and_then(|over| self.open(over)).and_then(|over| {
+			let (width, height) = client_extent(window_handle(over))?;
+			let mut origin = POINT::default();
+			let on_screen = unsafe { ClientToScreen(window_handle(over), &mut origin) };
+			on_screen.as_bool().then(|| {
+				[
+					origin.x + (width as i32 - extent.width() as i32) / 2 + frame.left,
+					origin.y + (height as i32 - extent.height() as i32) / 2 + frame.top,
+				]
+			})
+		});
+		let [x, y] = place.unwrap_or([CW_USEDEFAULT; 2]);
+
 		// The slot waits for the window's `WM_NCCREATE`, which names it, so the messages creation sends already find it.
 		let state = self.state.pointer();
 		state.with(|state| {
@@ -316,8 +336,8 @@ impl App {
 				&self.class_name,
 				&name,
 				window_style,
-				CW_USEDEFAULT,
-				CW_USEDEFAULT,
+				x,
+				y,
 				frame.right - frame.left,
 				frame.bottom - frame.top,
 				None,

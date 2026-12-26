@@ -10,6 +10,7 @@ pub struct Window {
 	extent: Extent,
 	camera: Option<Handle>,
 	features: Features,
+	over: Option<Handle>,
 }
 
 impl Window {
@@ -19,6 +20,7 @@ impl Window {
 			extent,
 			camera: None,
 			features: Features::empty(),
+			over: None,
 		}
 	}
 
@@ -43,6 +45,19 @@ impl Window {
 			features: self.features | feature,
 			..self
 		}
+	}
+
+	/// Opens the window centered over the open `window`, as far as the platform allows; see
+	/// [`create_window`](ghi::platform::window::App::create_window). Without it, the platform picks the place.
+	pub fn opening_over(self, window: Handle) -> Self {
+		Self {
+			over: Some(window),
+			..self
+		}
+	}
+
+	pub fn over(&self) -> Option<Handle> {
+		self.over
 	}
 
 	pub fn attach(&mut self, camera: Handle) {

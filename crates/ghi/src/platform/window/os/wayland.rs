@@ -245,6 +245,8 @@ struct WindowState {
 	pointer: Pointer,
 	/// The persistent lock that the compositor engages while the window has focus and the pointer is over it.
 	cursor_lock: Option<zwp_locked_pointer_v1::ZwpLockedPointerV1>,
+	/// The window's toplevel while it's a child of the window it opens over, which it is only until it shows.
+	child: Option<xdg_toplevel::XdgToplevel>,
 }
 
 /// Converts a refresh rate in millihertz to its interval, or `None` when unknown.

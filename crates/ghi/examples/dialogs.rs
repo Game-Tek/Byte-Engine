@@ -7,7 +7,7 @@ use ghi::platform::window::{App, AppEvents, Buttons, Dialog, Event, Events, Feat
 
 fn main() -> Result<(), String> {
 	let mut app = App::new("dialogs")?;
-	let window = app.create_window("Dialogs", utils::Extent::rectangle(640, 360), Features::DECORATIONS)?;
+	let window = app.create_window("Dialogs", utils::Extent::rectangle(640, 360), Features::DECORATIONS, None)?;
 	let filters = [
 		FileFilter {
 			name: "Images",

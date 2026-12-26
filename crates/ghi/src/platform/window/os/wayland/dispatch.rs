@@ -118,6 +118,10 @@ impl wayland_client::Dispatch<wl_surface::WlSurface, WindowId> for AppData {
 		match event {
 			wl_surface::Event::Enter { output } => {
 				window.outputs.push(output);
+				// The compositor has placed the window. A child would stay above its parent and minimize with it.
+				if let Some(toplevel) = window.child.take() {
+					toplevel.set_parent(None);
+				}
 				this.update_window_refresh(*id);
 			}
 			wl_surface::Event::Leave { output } => {

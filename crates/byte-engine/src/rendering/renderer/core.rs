@@ -1687,6 +1687,7 @@ impl Renderer {
 		let name = window.name();
 		let extent = window.extent();
 		let camera = window.camera();
+		let over = window.over().and_then(|over| self.window_id(over));
 
 		let mut features = ghi::platform::window::Features::empty();
 		features.set(
@@ -1717,7 +1718,7 @@ impl Renderer {
 			app => ghi::platform::window::App::new("main_window").map(|connected| app.insert(connected)),
 		};
 		let window = app.and_then(|app| {
-			let window = app.create_window(name, extent, features)?;
+			let window = app.create_window(name, extent, features, over)?;
 			// The window may open at another size than asked, such as on a display of another scale.
 			let handles = app.os_handles(window).ok_or("the window closed as it opened")?;
 			Ok((window, handles, app.extent(window).unwrap_or(extent)))

@@ -8,7 +8,7 @@ pub(super) fn storage_swapchain_keeps_raster_writes(device: &mut impl ghi::conte
 
 	let extent = Extent::square(64);
 	let mut app = App::new("GHI presentation test").unwrap();
-	let window = app.create_window("Raster overlay", extent, Features::BACKGROUND).unwrap();
+	let window = app.create_window("Raster overlay", extent, Features::BACKGROUND, None).unwrap();
 	let swapchain = device.bind(
 		ghi::context::SwapchainTarget::Window {
 			handles: &app.os_handles(window).unwrap(),

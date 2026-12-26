@@ -7,7 +7,7 @@ use objc2_app_kit::{
 	NSApp, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply,
 	NSBackingStoreType, NSCursor, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventMask,
 	NSEventModifierFlags, NSEventType, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSResponder, NSScreen, NSView, NSWindow, NSWindowDelegate, NSWindowOcclusionState,
-	NSWindowStyleMask,
+	NSWindowAnimationBehavior, NSWindowStyleMask,
 };
 use objc2_core_graphics::{CGAssociateMouseAndMouseCursorPosition, CGWarpMouseCursorPosition};
 use objc2_foundation::{
@@ -779,7 +779,13 @@ impl App {
 	}
 
 	/// Creates and shows a native window; see [`crate::platform::window::App::create_window`].
-	pub(crate) fn create_window(&mut self, name: &str, extent: utils::Extent, features: Features) -> Result<WindowId, String> {
+	pub(crate) fn create_window(
+		&mut self,
+		name: &str,
+		extent: utils::Extent,
+		features: Features,
+		over: Option<WindowId>,
+	) -> Result<WindowId, String> {
 		// SAFETY: Window construction is confined to the main thread and the pool is drained before returning.
 		let _pool = unsafe { NSAutoreleasePool::new() };
 
@@ -844,14 +850,26 @@ impl App {
 		window.setHidesOnDeactivate(false);
 		window.setAcceptsMouseMovedEvents(true);
 
-		// The first window is centered; every later one cascades from the point the previous window returned.
-		let seed = self.next_window_cascade_top_left.unwrap_or_else(|| {
-			window.center();
-			let frame = window.frame();
-			(frame.origin.x as f64, frame.origin.y as f64 + frame.size.height as f64)
-		});
-		let next = window.cascadeTopLeftFromPoint(NSPoint::new(seed.0, seed.1));
-		self.next_window_cascade_top_left = Some((next.x as f64, next.y as f64));
+		if let Some(over) = over.and_then(|over| self.window(over)) {
+			let content = |window: &NSWindow| window.contentRectForFrameRect(window.frame());
+			let (under, own) = (content(over), content(&window));
+			let origin = NSPoint::new(
+				under.origin.x + (under.size.width - own.size.width) * 0.5,
+				under.origin.y + (under.size.height - own.size.height) * 0.5,
+			);
+			window.setFrame_display(window.frameRectForContentRect(NSRect::new(origin, own.size)), false);
+			// It takes the place of what `over` drew there, so it doesn't zoom in as other windows do.
+			window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+		} else {
+			// The first window is centered; every later one cascades from the point the previous window returned.
+			let seed = self.next_window_cascade_top_left.unwrap_or_else(|| {
+				window.center();
+				let frame = window.frame();
+				(frame.origin.x as f64, frame.origin.y as f64 + frame.size.height as f64)
+			});
+			let next = window.cascadeTopLeftFromPoint(NSPoint::new(seed.0, seed.1));
+			self.next_window_cascade_top_left = Some((next.x as f64, next.y as f64));
+		}
 
 		if features.contains(Features::BACKGROUND) {
 			// Never order in or activate background windows; Accessory avoids a Dock icon/menu bar.

@@ -59,7 +59,7 @@ use crate::inspector::{
 	TRANSFORMATION_UPDATE_MESSAGE_TYPE, ViewportSnapshot,
 };
 use crate::math::{Point, Vector};
-use crate::rendering::Camera;
+use crate::rendering::{Camera, DetailLevel};
 use crate::simulation::space::Transform;
 use crate::ui::layout::engine::Engine;
 use crate::ui::{Key, RenderRevision, Size, UiPoint, UiVector};
@@ -225,7 +225,7 @@ fn window_transform(engine: &Engine<Shell>) -> crate::ui::accesskit::Affine {
 struct ResourcePreview {
 	slot: usize,
 	framing: Framing,
-	detail_level: Option<u32>,
+	detail_level: Option<DetailLevel>,
 	extent: [u32; 2],
 	dirty: bool,
 	/// Whether the camera already moved back until the subject fits between the drawers, which it does once.

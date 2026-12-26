@@ -391,7 +391,9 @@ impostor_visibility: fn (
 "#;
 
 /// The impostor layer's shadow fragment: it writes the depth of the blended surface where the impostor's `opacity`
-/// reaches its cutoff, so an impostor casts the shadow of its silhouette. The mesh stage,
+/// reaches its cutoff, so an impostor casts the shadow of its silhouette. It moves the surface away from the light by a
+/// share of the bake sphere's radius: the light's view and the camera's blend different frames, so their surfaces
+/// disagree by far more than the shadow map's own margin, and an impostor would shadow itself. The mesh stage,
 /// `impostor-shadow-mesh.besl`, passes what the visibility fragment's does but the visibility ID.
 pub(crate) const IMPOSTOR_DEPTH_SOURCE: &str = r#"
 impostor_depth: fn (
@@ -420,6 +422,9 @@ impostor_depth: fn (
 		}
 		false => {}
 	}
+	let level: PrimitiveLod = scene.primitive_lods[mesh_instance.level & MESH_INSTANCE_LEVEL_MASK];
+	let radius: f32 = lod_aabb_extent(level).x * 0.5 * length(mesh_instance.model[0]);
+	impostor_position = impostor_position + impostor_view_ray(view, point) * (0.1 * radius);
 	let clip: vec4f = view.view_projection * vec4f(impostor_position.x, impostor_position.y, impostor_position.z, 1.0);
 	return {
 		depth: clip.z / clip.w,

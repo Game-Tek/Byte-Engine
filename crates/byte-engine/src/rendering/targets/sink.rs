@@ -3,7 +3,7 @@ use utils::Extent;
 
 use crate::{
 	core::handle::Handle,
-	rendering::{ExponentialHeightFog, SceneId, Sun, TargetId, TargetSet, targets::view::View},
+	rendering::{DetailLevel, ExponentialHeightFog, SceneId, Sun, TargetId, TargetSet, targets::view::View},
 	simulation::time::MediaTime,
 };
 
@@ -131,7 +131,7 @@ pub struct Sink {
 	/// The scene the sink shows; see [`Self::with_scene`].
 	scene: SceneId,
 	/// The detail level the camera draws meshes at; see [`Self::with_detail_level`].
-	detail_level: Option<u32>,
+	detail_level: Option<DetailLevel>,
 	/// The targets the sink's enabled passes read this frame; see [`Self::with_read_targets`].
 	read_targets: TargetSet,
 	/// The blur diameter bounds of the enabled pass that blurs by the lens; see [`Self::with_lens_blur`].
@@ -424,13 +424,13 @@ impl Sink {
 	}
 
 	/// Forces a fixed mesh LOD (`None` selects by distance); see [`crate::rendering::Camera::detail_level`].
-	pub fn with_detail_level(mut self, level: Option<u32>) -> Self {
+	pub fn with_detail_level(mut self, level: Option<DetailLevel>) -> Self {
 		self.detail_level = level;
 		self
 	}
 
 	/// Returns the forced mesh LOD, or `None` when selecting by distance.
-	pub fn detail_level(&self) -> Option<u32> {
+	pub fn detail_level(&self) -> Option<DetailLevel> {
 		self.detail_level
 	}
 

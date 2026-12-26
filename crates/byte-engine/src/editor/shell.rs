@@ -44,6 +44,7 @@ use crate::editor::views::fields::{CAMERA, Change, LIGHT, Setting, TRANSFORM};
 use crate::editor::views::icons;
 use crate::editor::views::layers::{Layer, Layers};
 use crate::editor::views::palette;
+use crate::rendering::DetailLevel;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
 use crate::ui::{
@@ -132,8 +133,8 @@ pub struct Shell {
 	pub(crate) drawer_shown: f32,
 	/// Left and right preview drawer widths (`0` if absent) used to measure available room.
 	pub(crate) drawers: [f32; 2],
-	/// Forced mesh preview LOD from the level slider, or `None` for automatic distance selection.
-	pub(crate) detail_level: Option<u32>,
+	/// What the level slider has the mesh preview draw, or `None` for automatic distance selection.
+	pub(crate) detail_level: Option<DetailLevel>,
 	/// The game's warnings and errors, shown as toasts.
 	pub(crate) toasts: crate::editor::views::toasts::Toasts,
 	/// Currently held keys (e.g. Alt+click on a material name copies its resource ID).

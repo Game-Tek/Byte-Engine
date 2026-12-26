@@ -44,7 +44,7 @@ use crate::rendering::pipelines::visibility::materials::{
 	COVERAGE_SHADERS, IMPOSTOR_BAKE_SHADER, MESHLET_DRAW_PUSH_CONSTANT_MEMBERS, impostor_bake_arm_key,
 };
 use crate::rendering::scene::renderable::mesh::MeshSource;
-use crate::rendering::shaders::set_layout::{SetLayout, SetLayouts};
+use crate::rendering::shaders::set_layout::{Layer, SetLayout, SetLayouts};
 use crate::rendering::{GraphicsDevice, PipelineManagerClient, PipelineRef, PipelineState, View};
 
 /// The solid and masked visibility pipelines, one-sided then double-sided, in the order of [`WorkRange`].
@@ -54,6 +54,13 @@ const VISIBILITY_PIPELINES: [&str; 4] = [
 	"byte_engine/rendering/visibility/double-sided-visibility.pipeline",
 	"byte_engine/rendering/visibility/double-sided-masked-visibility.pipeline",
 ];
+/// The layers of the sets the draws read, taken from the task shader every one of [`VISIBILITY_PIPELINES`] runs. The
+/// pipelines bake before the bake starts, so a store that holds nothing else holds that shader.
+const LAYERS: [Layer; 2] = [
+	Layer::new(set_layouts::SCENE.path(), CAMERA_TASK_SHADER),
+	Layer::new(set_layouts::OCCLUSION.path(), CAMERA_TASK_SHADER),
+];
+const CAMERA_TASK_SHADER: &str = "byte_engine/rendering/visibility/camera-meshlet-task.besl";
 /// The full-screen pipeline that runs [`IMPOSTOR_BAKE_SHADER`] over a frame's visibility buffer.
 const IMPOSTOR_BAKE_PIPELINE: &str = "byte_engine/rendering/visibility/impostor-bake.pipeline";
 /// The assembled shaders the bake runs, which the model's bake assembles from its own materials, and the pipelines it
@@ -75,6 +82,11 @@ const CHUNK_MESHLETS: u32 = MESHLET_CULLING_TASK_GROUP_SIZE;
 const MAX_INSTANCE_CHUNKS: u32 = MAX_WORK_ITEMS_PER_INSTANCE as u32;
 /// A visibility ID no drawn triangle has, as `VISIBILITY_EMPTY` in `layouts/scene_records.besl`.
 const VISIBILITY_CLEAR: ghi::LoadOp = ghi::LoadOp::Clear(ghi::ClearValue::Integer(u32::MAX, 0, 0, 0));
+/// How far from the bake sphere's center each frame's camera stands, in radii. The task shader drops meshlets that face
+/// away from the camera's position, which only agrees with an orthographic view's parallel rays from far away: up close,
+/// it drops meshlets on the silhouette that the frame shows. At this distance the two directions differ by at most a
+/// thousandth of a radian, and `f32` still resolves the sphere's depth finer than the atlas stores it.
+const VIEW_DISTANCE: f32 = 1024.0;
 /// How long the pipelines may take to compile before the bake gives up.
 const PIPELINE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -91,7 +103,7 @@ pub(crate) struct VisibilityBaker {
 impl ImpostorBaker for VisibilityBaker {
 	fn identity(&self) -> u64 {
 		// Raise it when a change to the bake changes the atlases it draws.
-		2
+		3
 	}
 
 	fn shaders(&self) -> &[&'static str] {
@@ -126,9 +138,7 @@ fn bake(gpu: &mut BakeGpu, resources: ResourceManager, request: ImpostorRequest)
 		let shaders = BakeShaders::new(&request.shaders, &pipelines)?;
 		let arms = material_arms(&resources, &loaded, &shaders).await?;
 		let layouts_error = |error| format!("that its set layouts couldn't be read ({error})");
-		let mut layouts = SetLayouts::read(&resources, [set_layouts::SCENE, set_layouts::OCCLUSION])
-			.await
-			.map_err(layouts_error)?;
+		let mut layouts = SetLayouts::read(&resources, LAYERS).await.map_err(layouts_error)?;
 		// Only the bake shader takes the visibility buffer.
 		layouts.extend(
 			SetLayouts::read_shader(&resources, &shaders.surface_shader, [set_layouts::VISIBILITY_BUFFER.path()])
@@ -691,16 +701,17 @@ fn frame_views(request: &ImpostorRequest) -> Vec<ShaderViewData> {
 	for row in 0..frames {
 		for column in 0..frames {
 			let direction = frame_direction(request.settings.projection, frames, [column, row]);
-			// The camera stands two radii out, so the sphere lies between one and three radii in front of it.
+			let distance = VIEW_DISTANCE * radius;
 			let position = Point::new(
-				x + direction[0] * 2.0 * radius,
-				y + direction[1] * 2.0 * radius,
-				z + direction[2] * 2.0 * radius,
+				x + direction[0] * distance,
+				y + direction[1] * distance,
+				z + direction[2] * distance,
 			);
 			let forward = Vector::new(-direction[0], -direction[1], -direction[2])
 				.normalized()
 				.expect("frame directions are unit vectors");
-			let view = View::new_orthographic(-radius, radius, -radius, radius, radius, 3.0 * radius, position, forward);
+			let (near, far) = (distance - radius, distance + radius);
+			let view = View::new_orthographic(-radius, radius, -radius, radius, near, far, position, forward);
 			views.push(view.into());
 		}
 	}
@@ -751,6 +762,63 @@ impl FrameTexels {
 			albedo: &self.albedo,
 			normal: &self.normal,
 			surface: &self.surface,
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use resource_management::processing::processors::impostor::{ImpostorProjection, ImpostorSettings};
+
+	use super::*;
+
+	/// A bake of a fresh store holds only what the bake's own pipelines brought in, so the sets must come from one of
+	/// their shaders.
+	#[test]
+	fn every_visibility_pipeline_bakes_the_shader_the_layouts_come_from() {
+		for pipeline in VISIBILITY_PIPELINES {
+			let source = crate::rendering::shaders::set_layout::engine_module(pipeline).expect("the pipeline's file");
+			for layer in LAYERS {
+				assert!(source.contains(layer.shader()), "{pipeline} doesn't run {}", layer.shader());
+			}
+		}
+	}
+
+	/// The task shader culls by the direction from the camera's position, so that direction must match the frame's
+	/// parallel rays everywhere in the bake sphere, or the frame loses meshlets on its silhouette.
+	#[test]
+	fn a_frame_sees_the_whole_sphere_along_its_own_direction() {
+		let sphere = [3.0, -1.0, 2.0, 0.5];
+		let request = ImpostorRequest {
+			mesh: "tree.glb".to_string(),
+			settings: ImpostorSettings {
+				projection: ImpostorProjection::Octahedral,
+				frames: 4,
+				..Default::default()
+			},
+			sphere,
+			shaders: Vec::new(),
+		};
+		let center = maths_rs::Vec3f::new(sphere[0], sphere[1], sphere[2]);
+		for (index, view) in frame_views(&request).iter().enumerate() {
+			let index = index as u32;
+			let direction = frame_direction(ImpostorProjection::Octahedral, 4, [index % 4, index / 4]);
+			let direction = maths_rs::Vec3f::new(direction[0], direction[1], direction[2]);
+			let [.., eye] = <[[f32; 3]; 4]>::from(view.inverse_view);
+			let eye = maths_rs::Vec3f::new(eye[0], eye[1], eye[2]);
+			// A point on the sphere's rim, as far from the frame's axis as a surface can be.
+			let side = if direction.y.abs() > 0.9 {
+				maths_rs::Vec3f::new(1.0, 0.0, 0.0)
+			} else {
+				maths_rs::Vec3f::new(0.0, 1.0, 0.0)
+			};
+			let rim = center + maths_rs::normalize(maths_rs::cross(direction, side)) * sphere[3];
+			let seen = maths_rs::normalize(eye - rim);
+			assert!(
+				maths_rs::length(seen - direction) < 2e-3,
+				"frame {index} sees its rim along {seen:?}"
+			);
+			assert!((view.far - view.near - 2.0 * sphere[3]).abs() < 1e-3);
 		}
 	}
 }

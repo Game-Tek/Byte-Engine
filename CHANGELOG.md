@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Impostors bake again. A model with a normal map failed on an undeclared derivative, and any model failed in a new resource store, on a shader that nothing bakes anymore.
+- Impostors no longer turn dark in the sun. Their shadows were drawn along wrong rays in cascades fitted to receivers, and an impostor now casts its shadow from [a little behind its surface](docs/reference/rendering/visibility/impostors.mdx#raster-passes), so it doesn't shadow itself.
+- See a model's impostor or billboard up close in the [editor](docs/use/impostors.mdx#check-the-impostor). The detail level slider of a mesh's window has a stop for it, and you can zoom out far enough to watch it take over.
+- Breaking: `Camera::with_detail_level` takes a `DetailLevel`: `Level(n)`, or `Takeover` for the primitives that take over at a distance. In the inspector's [`CameraUpdate`](docs/reference/inspector.mdx#entities-and-messages), `detail_level` is now `{ "level": n }` or `"takeover"` instead of a number.
 - `GET /configuration/parameters` answers in applications with a setting that takes words, such as `render.gi.technique`. It used to fail with a 500. The [inspector](docs/reference/inspector.mdx#configuration) reference lists what it says about each kind of setting. Breaking: `Accepts::Choice` and `Accepts::WholeOr` name their fields, `words` and `word`.
 - The [editor](docs/use/editor.mdx) remembers what you set in it. A setting changed in the palette, such as a debug view, applies again the next time the application starts, the editor opens on the view you left, and the gizmo keeps its tool and snapping. All of it is kept in `.byte-editor/state.json`, beside `config.json`; see [Persistent state](docs/reference/editor/state.mdx). Saved settings replace `config.json`, and environment variables and arguments replace them. Runs with `unattended` ignore them.
 - See what physics simulates: with `physics.debug = true`, [colliders, contacts, and joints](docs/use/physics-debug-drawing.mdx) draw over the scene.

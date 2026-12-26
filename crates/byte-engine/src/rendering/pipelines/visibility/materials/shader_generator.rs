@@ -528,12 +528,7 @@ impl VisibilityShaderGenerator {
 		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_FRAGMENT_SOURCE));
 		// The surface as material evaluation rebuilds it, without the motion it writes to the frame's velocity.
 		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_PREFIX_SOURCE));
-		if features.needs_uv() {
-			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_UV_SOURCE));
-		}
-		if features.needs_tangent_frame() {
-			statements.extend(parse_besl_statements(MATERIAL_EVALUATION_TANGENT_SOURCE));
-		}
+		statements.extend(deferred_arm_surface_statements(features, false));
 		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_DEFAULTS_SOURCE));
 
 		// The bake checks that the shader holds every material it draws, so no pixel reaches this arm.

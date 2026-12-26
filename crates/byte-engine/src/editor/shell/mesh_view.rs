@@ -10,7 +10,7 @@ use resource_management::resources::geometry::mesh::{Mesh, Primitive};
 use resource_management::types::{IndexStreamTypes, Stream, Streams};
 
 use super::Shell;
-use super::level_slider::level_slider;
+use super::level_slider::{level_slider, stops};
 use super::model_parts::{create_button, listed, node_rows};
 use super::model_settings::{revision, settings};
 use super::preview_view::preview;
@@ -51,17 +51,18 @@ pub(super) async fn mesh_view(ctx: &mut EvaluationContext<Shell>) {
 			.component(async |ctx| {
 				redrawn(
 					ctx,
-					|mesh| mesh.resource.level_count() as usize,
-					async |holder, &levels| {
-						// A mesh with one detail level has nothing to choose between.
-						if levels > 1 {
+					|mesh| stops(&mesh.resource),
+					async |holder, stops| {
+						// Besides Auto, a mesh with one way to draw it has nothing to choose between.
+						if stops.len() > 2 {
 							// The slider places itself in the whole picture.
 							holder
 								.update_container(|c| c.absolute_position(0.0, 0.0).size(Sizing::full()))
 								.await;
+							let stops = stops.clone();
 							holder
 								.element("slider")
-								.component(async move |ctx| level_slider(ctx, levels).await)
+								.component(async move |ctx| level_slider(ctx, &stops).await)
 								.await;
 						}
 					},

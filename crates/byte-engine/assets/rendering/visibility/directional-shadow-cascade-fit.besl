@@ -57,6 +57,7 @@ main: fn (input: StageInput, cascade_fit: CascadeFit) -> void {
 						true => {
 							cascade_fit.views.views[view_index].view = cascade_fit.drawn_views.views[cascade].view;
 							cascade_fit.views.views[view_index].view_projection = cascade_fit.drawn_views.views[cascade].view_projection;
+							cascade_fit.views.views[view_index].inverse_view_projection = cascade_fit.drawn_views.views[cascade].inverse_view_projection;
 							cascade_fit.views.views[view_index].inverse_view = cascade_fit.drawn_views.views[cascade].inverse_view;
 						}
 						false => {
@@ -127,6 +128,7 @@ main: fn (input: StageInput, cascade_fit: CascadeFit) -> void {
 							1.0 - (frame.w - front_shift) / depth_range
 						);
 						let view_projection: mat4f = cascade_fit.views.views[view_index].view_projection;
+						let inverse_view_projection: mat4f = cascade_fit.views.views[view_index].inverse_view_projection;
 						let view: mat4x3f = cascade_fit.views.views[view_index].view;
 						let inverse_view: mat4x3f = cascade_fit.views.views[view_index].inverse_view;
 						cascade_fit.views.views[view_index].view_projection = mat4f(
@@ -134,6 +136,16 @@ main: fn (input: StageInput, cascade_fit: CascadeFit) -> void {
 							refit_column(view_projection[1], scale, offset),
 							refit_column(view_projection[2], scale, offset),
 							refit_column(view_projection[3], scale, offset)
+						);
+						// The inverse undoes the refit first: it takes a new coordinate c back to (c - offset) / scale.
+						let inverse_x: vec4f = inverse_view_projection[0] / scale.x;
+						let inverse_y: vec4f = inverse_view_projection[1] / scale.y;
+						let inverse_z: vec4f = inverse_view_projection[2] / scale.z;
+						cascade_fit.views.views[view_index].inverse_view_projection = mat4f(
+							inverse_x,
+							inverse_y,
+							inverse_z,
+							inverse_view_projection[3] - inverse_x * offset.x - inverse_y * offset.y - inverse_z * offset.z
 						);
 						// The inverse view's first three columns are the light's axes in world space, so moving the view along them
 						// moves its world-space origin by those axes and its light-space origin by the shift itself.
@@ -161,6 +173,7 @@ main: fn (input: StageInput, cascade_fit: CascadeFit) -> void {
 				true => {
 					cascade_fit.drawn_views.views[cascade].view = cascade_fit.views.views[view_index].view;
 					cascade_fit.drawn_views.views[cascade].view_projection = cascade_fit.views.views[view_index].view_projection;
+					cascade_fit.drawn_views.views[cascade].inverse_view_projection = cascade_fit.views.views[view_index].inverse_view_projection;
 					cascade_fit.drawn_views.views[cascade].inverse_view = cascade_fit.views.views[view_index].inverse_view;
 				}
 				false => {}

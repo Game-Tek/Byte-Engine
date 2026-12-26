@@ -21,7 +21,7 @@ pub struct Camera {
 	/// [`Self::with_auto_exposure`].
 	auto_exposure: Option<AutoExposure>,
 	/// The detail level every mesh draws at, or `None` to select levels by distance; see [`Self::with_detail_level`].
-	detail_level: Option<u32>,
+	detail_level: Option<DetailLevel>,
 }
 
 impl Camera {
@@ -237,15 +237,15 @@ impl Camera {
 
 	/// Returns the detail level the camera draws meshes at, or `None` while it selects them by distance. See
 	/// [`Self::with_detail_level`].
-	pub fn detail_level(&self) -> Option<u32> {
+	pub fn detail_level(&self) -> Option<DetailLevel> {
 		self.detail_level
 	}
 
-	/// Draws every mesh at detail `level`, from 0, full detail, toward coarser ones, or by distance again for `None`,
-	/// such as to inspect a mesh's levels in a preview. It applies while the camera shows the first sink of its scene,
+	/// Draws every mesh at detail `level` whatever its distance, or by distance again for `None`, such as to inspect a
+	/// mesh's levels or its impostor in a preview. It applies while the camera shows the first sink of its scene,
 	/// whose view selects levels, and takes precedence over the `render.lod.force` runtime setting. See
 	/// [detail level rules](/docs/reference/rendering/visibility#detail-levels).
-	pub fn with_detail_level(mut self, level: Option<u32>) -> Self {
+	pub fn with_detail_level(mut self, level: Option<DetailLevel>) -> Self {
 		self.detail_level = level;
 		self
 	}
@@ -371,6 +371,21 @@ use math::Degrees;
 
 use crate::core::factory::CreateMessage;
 
+/// The `DetailLevel` enum names what a camera draws of every mesh whatever its distance, so a tool can inspect one level
+/// at a time. Set it with [`Camera::with_detail_level`]. See
+/// [detail level rules](/docs/reference/rendering/visibility#detail-levels).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, facet::Facet, serde::Deserialize, serde::Serialize)]
+#[facet(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum DetailLevel {
+	/// This level, from 0, full detail, or a primitive's coarsest when it has fewer.
+	Level(u32),
+	/// The primitives that take over from others of their mesh at a distance, such as an impostor or a billboard, in
+	/// place of those others. A mesh without any draws its coarsest level.
+	Takeover,
+}
+
 /// The `CameraUpdate` type replaces a camera's settings: a camera created again under the handle of the camera it
 /// replaces. The inspector posts it as `CameraUpdate`.
 pub type CameraUpdate = CreateMessage<Camera>;
@@ -401,7 +416,7 @@ pub(crate) struct SerializableCamera {
 	#[facet(default)]
 	auto_exposure: Option<AutoExposure>,
 	#[facet(default)]
-	detail_level: Option<u32>,
+	detail_level: Option<DetailLevel>,
 }
 
 impl Default for SerializableCamera {
@@ -500,9 +515,11 @@ mod tests {
 				compensation: 0.5,
 				..Default::default()
 			}))
-			.with_clip_planes(0.5, 300.0);
+			.with_clip_planes(0.5, 300.0)
+			.with_detail_level(Some(DetailLevel::Level(2)));
 		let json = serde_json::to_value(&camera).unwrap();
 		assert_eq!(json["f_number"], 1.8f32);
+		assert_eq!(json["detail_level"], serde_json::json!({ "level": 2 }));
 		assert_eq!(serde_json::from_value::<Camera>(json).unwrap(), camera);
 
 		// A missing field keeps a new camera's value, and null is a pinhole.
@@ -512,6 +529,9 @@ mod tests {
 		assert_eq!((camera.near(), camera.far()), (0.1, 100.0));
 		assert!(serde_json::to_value(&camera).unwrap()["f_number"].is_null());
 		assert_eq!(camera.auto_exposure(), None);
+
+		let camera: Camera = serde_json::from_str(r#"{ "detail_level": "takeover" }"#).unwrap();
+		assert_eq!(camera.detail_level(), Some(DetailLevel::Takeover));
 
 		// An auto exposure object names only what it changes too.
 		let camera: Camera = serde_json::from_str(r#"{ "auto_exposure": { "speed_up": 5 } }"#).unwrap();

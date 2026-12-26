@@ -168,6 +168,10 @@ pub(super) fn run_cascade_fit(
 			("view", Value::Mat4x3F(bytemuck::cast(ghi::pod::Mat4x3f::from(view)))),
 			("view_projection", Value::Mat4F(column_major(frame.view.view_projection()))),
 			(
+				"inverse_view_projection",
+				Value::Mat4F(column_major(math::inverse(frame.view.view_projection()))),
+			),
+			(
 				"inverse_view",
 				Value::Mat4x3F(bytemuck::cast(ghi::pod::Mat4x3f::from(math::inverse(view)))),
 			),
@@ -311,6 +315,15 @@ pub(super) fn cascades_fit_the_receivers_the_camera_sees_in_the_besl_vm() {
 			light_view_position.iter().all(|coordinate| coordinate.abs() < 0.001),
 			"Fitted cascade {fitted_box} view maps its own light position to {light_view_position:?}. The most likely cause is that the view did not move with the inverse view."
 		);
+		let inverse_view_projection = read_matrix(&views, 1 + fitted_box, "inverse_view_projection");
+		for point in &receivers {
+			let ndc = transform_point(&view_projection, 4, *point);
+			let back = transform_point(&inverse_view_projection, 4, [ndc[0], ndc[1], ndc[2]]);
+			assert!(
+				back.iter().zip(point).all(|(back, point)| (back - point).abs() < 0.01),
+				"Fitted cascade {fitted_box} takes receiver {point:?} back to {back:?}. The most likely cause is that the inverse view-projection did not follow the view-projection."
+			);
+		}
 	}
 
 	// The camera sees the floor from about a meter away, so the first cascade drops the empty space in front of it.
@@ -358,7 +371,7 @@ pub(super) fn cascades_that_do_not_draw_keep_their_drawn_view_in_the_besl_vm() {
 		view_projection(&drawn, 1),
 		"The cascade that draws should fit this frame's receivers."
 	);
-	for field in ["view", "view_projection", "inverse_view"] {
+	for field in ["view", "view_projection", "inverse_view_projection", "inverse_view"] {
 		assert_eq!(
 			read_matrix(&views, 2, field),
 			read_matrix(&drawn, 2, field),

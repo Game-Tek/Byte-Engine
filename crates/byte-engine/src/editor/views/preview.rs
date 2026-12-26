@@ -37,8 +37,9 @@ const SPACING: f32 = 10_000.0;
 const LEVEL_FAR: f32 = 2_000.0;
 /// The radius of the sphere a material is shown on, in meters.
 const SPHERE_RADIUS: f32 = 0.5;
-/// The nearest and farthest a camera can come, in radii of its subject.
-const ZOOM_RANGE: [f32; 2] = [1.2, 20.0];
+/// The nearest and farthest a camera can come, in radii of its subject. The farthest shows an impostor with the default
+/// `switch_size` take over on its own.
+const ZOOM_RANGE: [f32; 2] = [1.2, 40.0];
 /// How much one scroll step moves the camera closer, as a share of its distance.
 const ZOOM_STEP: f32 = 0.9;
 /// The heading a preview's camera looks along: from in front of the subject, a little to the side and above it, as a

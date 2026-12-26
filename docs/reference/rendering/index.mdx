@@ -99,7 +99,7 @@ image whatever the shape.
 | F-number | ∞ | Above 0. ∞ is a pinhole, which keeps every depth in focus. |
 | Focus distance | 10 m | Above 0. The depth that's in focus. |
 | Sensor height | 24 mm | Above 0. |
-| Detail level | None | A level number, 0 or more, or none. A scene pipeline with detail levels draws every instance at this level; see the visibility pipeline's [forced level](/docs/reference/rendering/visibility#detail-levels). |
+| Detail level | None | A level number, 0 or more; takeover, the primitives that [take over from others](/docs/reference/assets#authored-detail-levels) at a distance; or none. A scene pipeline with detail levels draws every instance at this level; see the visibility pipeline's [forced level](/docs/reference/rendering/visibility#detail-levels). |
 
 A camera created again under its own handle replaces every field of that
 camera from the next frame on. The inspector's

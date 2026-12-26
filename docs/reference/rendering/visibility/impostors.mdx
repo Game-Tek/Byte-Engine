@@ -101,6 +101,8 @@ Both programs pick the mip whose frame texel, `2R / (resolution / frames)` in wo
 - leaves pixels out by the [masked cutoff](/docs/reference/rendering/visibility/materials#materials) rule;
 - writes the depth of the blended surface point.
 
+In the shadow passes, the depth is that of the blended surface point moved by `0.1 * R`, in world units, along the light's ray, away from the light. A light and the camera blend different frames, so they place the same surface up to about that far apart. Without the offset, an impostor shadows itself. With it, an impostor casts no shadow on surfaces closer than `0.1 * R` behind it.
+
 Impostors therefore cast shadows with their silhouette, never with the proxy box. Writing depth turns off early depth testing for this layer only.
 
 ## Material evaluation

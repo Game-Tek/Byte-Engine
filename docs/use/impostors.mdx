@@ -43,7 +43,25 @@ shading. The impostor becomes one more primitive of the model's mesh, so
 anything that already draws the mesh draws the impostor at a distance with no
 code change.
 
+## Check the impostor
+
+Look at the impostor in the [editor](/docs/use/editor) before you place the
+model:
+
+1. Press Cmd+E, or Ctrl+E on Linux and Windows, type the model's name, and press
+   Enter. The model bakes first when it needs to.
+2. Click **Impostor**, the last stop of the slider at the top of the window, and
+   drag the picture to turn it. Click **0** to compare it with the full mesh.
+3. Click **Auto** and scroll down until the impostor takes over, which shows the
+   switch as your application draws it.
+
+Up close, an impostor always looks blurry and its edges look ragged. Judge it at
+the distance where **Auto** switches to it.
+
 ## Tune the impostor
+
+You can change these settings under **Impostor** in the model's window, or in
+the sidecar.
 
 - Raise `frames` when the impostor visibly snaps between views as the camera
   circles it, and lower it to save atlas texels.

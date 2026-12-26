@@ -2458,11 +2458,30 @@
 						}
 					},
 					"detail_level": {
-						"type": ["integer", "null"],
-						"format": "uint32",
-						"minimum": 0,
+						"oneOf": [
+							{
+								"type": "object",
+								"additionalProperties": false,
+								"required": ["level"],
+								"properties": {
+									"level": {
+										"type": "integer",
+										"format": "uint32",
+										"minimum": 0,
+										"description": "Detail level every mesh draws at, from 0, full detail."
+									}
+								}
+							},
+							{
+								"const": "takeover",
+								"description": "Draws the primitives that take over from others at a distance, such as impostors."
+							},
+							{
+								"type": "null"
+							}
+						],
 						"default": null,
-						"description": "Detail level every mesh draws at, or null to select levels by distance."
+						"description": "What every mesh draws at any distance, or null to select levels by distance."
 					}
 				}
 			},

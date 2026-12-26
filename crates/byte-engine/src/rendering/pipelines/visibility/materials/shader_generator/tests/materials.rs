@@ -1076,18 +1076,21 @@ pub(super) fn the_impostor_bake_program_links() {
 	use resource_management::types::AlphaMode::{Mask, Opaque};
 
 	let (builtins, modules, generator) = (besl::Builtins::new(), embedded_modules(), material_generator());
-	let (masked, plain) = (graph(MASKED_GRAPH), graph(DYNAMIC_GRAPH));
-	let (mp, pp) = (masked_parameters(), dynamic_parameters());
-	let sv = [vec![vec![0.5]], vec![vec![0.75]]];
+	// The textured graph reads the tangent frame, which the others leave out.
+	let (masked, plain, textured) = (graph(MASKED_GRAPH), graph(DYNAMIC_GRAPH), graph(TEXTURED_GRAPH));
+	let (mp, pp, tp) = (masked_parameters(), dynamic_parameters(), textured_parameters());
+	let sv = [vec![vec![0.5]], vec![vec![0.75]], vec![vec![0.5, 0.5, 0.5, 1.0]]];
 	let keys = [
 		super::super::impostor_bake_arm_key(1, sv[0].concat()).to_string(),
 		super::super::impostor_bake_arm_key(2, sv[1].concat()).to_string(),
+		super::super::impostor_bake_arm_key(3, sv[2].concat()).to_string(),
 	];
 	let mats = [
 		world_material(&masked, &mp, &sv[0], Mask(0.5)),
 		world_material(&plain, &pp, &sv[1], Opaque),
+		world_material(&textured, &tp, &sv[2], Opaque),
 	];
-	let arms: [AssembledArm; 2] = std::array::from_fn(|i| AssembledArm {
+	let arms: [AssembledArm; 3] = std::array::from_fn(|i| AssembledArm {
 		key: &keys[i],
 		material: &mats[i],
 	});

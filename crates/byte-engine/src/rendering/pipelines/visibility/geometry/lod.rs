@@ -252,10 +252,11 @@ impl Default for LodSettings {
 
 impl LodSettings {
 	/// Shadow-view texel error allowance, or 0 (matching camera LODs) when `sink_level` or `self.force` pins a level.
-	pub(crate) fn shadow_level_error(&self, sink_level: Option<u32>) -> f32 {
-		match sink_level.or(self.force) {
-			Some(_) => 0.0,
-			None => LOD_SHADOW_TEXEL_ERROR * self.bias,
+	pub(crate) fn shadow_level_error(&self, sink_level: Option<DetailLevel>) -> f32 {
+		if sink_level.is_some() || self.force.is_some() {
+			0.0
+		} else {
+			LOD_SHADOW_TEXEL_ERROR * self.bias
 		}
 	}
 
@@ -291,7 +292,7 @@ pub(crate) struct LodView {
 	constant_error: f32,
 	/// Inverse world-space error-per-radius scaling `1 + error * inv_small_error_per_reach / reach` (0 when disabled).
 	inv_small_error_per_reach: f32,
-	force: Option<u32>,
+	force: Option<DetailLevel>,
 }
 
 impl LodView {
@@ -314,14 +315,17 @@ impl LodView {
 				0.0
 			},
 			// A camera that draws one level overrides the runtime setting.
-			force: sink.detail_level().or(settings.force),
+			force: sink.detail_level().or(settings.force.map(DetailLevel::Level)),
 		}
 	}
 
 	/// Returns the wanted LOD for `sphere`, or `None` if hidden by replacement/takeover; map via [`ResidentLods::drawn`].
 	pub(crate) fn select(&self, lods: &ResidentLods, sphere: WorldSphere) -> Option<usize> {
+		let coarsest = lods.levels().len() - 1;
 		match self.force {
-			Some(level) => (!lods.takes_over()).then_some((level as usize).min(lods.levels().len() - 1)),
+			Some(DetailLevel::Level(level)) => (!lods.takes_over()).then_some((level as usize).min(coarsest)),
+			// An infinite threshold is a primitive nothing replaces, which stays beside the ones that take over.
+			Some(DetailLevel::Takeover) => lods.replaced_at.is_infinite().then_some(coarsest),
 			None => lods.select(self.allowed_error(sphere)),
 		}
 	}
@@ -533,7 +537,7 @@ mod tests {
 
 	use super::{Held, LodSettings, LodView, ResidentLod, ResidentLods, WorldSphere};
 	use crate::configuration::{ConfigurationValue, apply_setting};
-	use crate::rendering::{Sink, targets::view::View};
+	use crate::rendering::{DetailLevel, Sink, targets::view::View};
 
 	const SPHERE: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
@@ -558,7 +562,7 @@ mod tests {
 		};
 
 		assert_eq!(settings.shadow_level_error(None), 2.5 * super::LOD_SHADOW_TEXEL_ERROR);
-		assert_eq!(settings.shadow_level_error(Some(1)), 0.0);
+		assert_eq!(settings.shadow_level_error(Some(DetailLevel::Level(1))), 0.0);
 		let forced = LodSettings {
 			force: Some(0),
 			..settings
@@ -579,17 +583,21 @@ mod tests {
 		[[scale, 0.0, 0.0], [0.0, scale, 0.0], [0.0, 0.0, scale], [x, 0.0, z]].into()
 	}
 
-	/// Perspective view at origin (+Z, 90 deg, 1000px square): 1 unit at unit depth spans 500px.
-	fn perspective(settings: LodSettings) -> LodView {
-		let view = View::new_perspective(
+	/// Perspective view at origin (+Z, 90 deg).
+	fn near_view() -> View {
+		View::new_perspective(
 			Degrees::new(90.0),
 			1.0,
 			0.1,
 			100.0,
 			Point::new(0.0, 0.0, 0.0),
 			UnitVector::z_axis(),
-		);
-		LodView::new(&Sink::new(view, Extent::square(1000), 0), settings)
+		)
+	}
+
+	/// [`near_view`] in 1000px square: 1 unit at unit depth spans 500px.
+	fn perspective(settings: LodSettings) -> LodView {
+		LodView::new(&Sink::new(near_view(), Extent::square(1000), 0), settings)
 	}
 
 	#[test]
@@ -649,24 +657,29 @@ mod tests {
 			[&plant, &billboard].map(|lods| forced.select(lods, WorldSphere::new(&model, SPHERE))),
 			[Some(2), None]
 		);
+
+		// A camera that draws takeovers draws the billboard even up close, and never the plant. What nothing replaces, such
+		// as another part of the mesh, stays at its coarsest.
+		let sink = Sink::new(near_view(), Extent::square(1000), 0).with_detail_level(Some(DetailLevel::Takeover));
+		let takeover = LodView::new(&sink, LodSettings::default());
+		let sphere = WorldSphere::new(&instance(0.0, 5.0, 1.0), SPHERE);
+		assert_eq!(
+			[&plant, &billboard, &three_levels()].map(|lods| takeover.select(lods, sphere)),
+			[None, Some(0), Some(2)]
+		);
 	}
 
 	#[test]
 	fn a_camera_that_draws_one_level_overrides_distance_and_the_runtime_setting() {
 		let lods = three_levels();
-		let view = View::new_perspective(
-			Degrees::new(90.0),
-			1.0,
-			0.1,
-			100.0,
-			Point::new(0.0, 0.0, 0.0),
-			UnitVector::z_axis(),
-		);
 		let forced = LodSettings {
 			force: Some(0),
 			..LodSettings::default()
 		};
-		let pinned = |level| LodView::new(&Sink::new(view, Extent::square(1000), 0).with_detail_level(level), forced);
+		let pinned = |level: Option<u32>| {
+			let sink = Sink::new(near_view(), Extent::square(1000), 0);
+			LodView::new(&sink.with_detail_level(level.map(DetailLevel::Level)), forced)
+		};
 		// Far away, distance alone would draw the coarsest level.
 		let far = instance(0.0, 600.0, 1.0);
 		assert_eq!(pinned(Some(1)).select(&lods, WorldSphere::new(&far, SPHERE)), Some(1));
@@ -943,5 +956,5 @@ use maths_rs::{Vec3f, cross, dist, dot};
 use resource_management::resources::geometry::mesh::MAX_PRIMITIVE_LODS;
 
 use crate::configuration::{Accepts, Read, Setting};
-use crate::rendering::Sink;
 use crate::rendering::field_setting;
+use crate::rendering::{DetailLevel, Sink};

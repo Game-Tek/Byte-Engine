@@ -30,6 +30,7 @@ pub(crate) enum Key {
 	G,
 	P,
 	Period,
+	R,
 	S,
 	X,
 	Y,
@@ -47,7 +48,7 @@ pub(crate) enum Key {
 
 impl Key {
 	/// Every key the editor makes an action for, the ones with a [`Self::binding`].
-	pub(crate) const LISTENED: [Key; 20] = [
+	pub(crate) const LISTENED: [Key; 21] = [
 		Key::Cmd,
 		Key::Shift,
 		Key::Alt,
@@ -58,6 +59,7 @@ impl Key {
 		Key::G,
 		Key::P,
 		Key::Period,
+		Key::R,
 		Key::S,
 		Key::X,
 		Key::Y,
@@ -85,6 +87,7 @@ impl Key {
 			Key::P => ActionBindingDescription::new("Keyboard.P"),
 			Key::F => ActionBindingDescription::new("Keyboard.F"),
 			Key::G => ActionBindingDescription::new("Keyboard.G"),
+			Key::R => ActionBindingDescription::new("Keyboard.R"),
 			Key::X => ActionBindingDescription::new("Keyboard.X"),
 			Key::Y => ActionBindingDescription::new("Keyboard.Y"),
 			Key::Z => ActionBindingDescription::new("Keyboard.Z"),
@@ -113,6 +116,7 @@ impl Key {
 			Key::G => "G",
 			Key::P => "P",
 			Key::Period => ".",
+			Key::R => "R",
 			Key::S => "S",
 			Key::X => "X",
 			Key::Y => "Y",
@@ -179,7 +183,7 @@ pub(crate) struct Situation<'a> {
 	pub(crate) scene: bool,
 	/// Whether a gizmo drag is under way.
 	pub(crate) dragging: bool,
-	/// Whether that drag is a move G started, which follows the pointer with no button held.
+	/// Whether that drag is a grab G or R started, which follows the pointer with no button held.
 	pub(crate) grabbing: bool,
 	/// The gizmo's tool.
 	pub(crate) tool: Tool,
@@ -278,7 +282,7 @@ const fn repeating(keys: &'static [Key], label: &'static str, when: fn(&Situatio
 	}
 }
 
-/// A key that locks what G moves to an axis or a plane.
+/// A key that locks a grab to an axis or a plane.
 const fn locks(keys: &'static [Key], run: Run) -> Binding {
 	runs(keys, "Lock", grabbing, run)
 }
@@ -305,16 +309,22 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 	&SNAP_FINELY,
 	&CARRY,
 	&shows(&[Key::Release], "Finish", |s| dragging(s) && !s.grabbing),
-	// A move without the gizmo, with Blender's keys. The rows that only show stand for the ones that run, so the hint bar
-	// lists the axes' keys together.
+	// A move or a turn without the gizmo, with Blender's keys. Each key also takes over from the other. The rows that
+	// only show stand for the ones that run, so the hint bar lists the axes' keys together.
 	&runs(
 		&[Key::G],
 		"Move",
-		|s| s.on_scene() && !s.dragging && s.selected,
-		|editor, engine| editor.start_grab(engine),
+		|s| grabs(s, Tool::Move),
+		|editor, engine| editor.start_grab(engine, Tool::Move),
+	),
+	&runs(
+		&[Key::R],
+		"Rotate",
+		|s| grabs(s, Tool::Rotate),
+		|editor, engine| editor.start_grab(engine, Tool::Rotate),
 	),
 	&shows(&[Key::X, Key::Y, Key::Z], "Axis", grabbing),
-	&shows(&[Key::Shift, Key::X, Key::Y, Key::Z], "Plane", grabbing),
+	&shows(&[Key::Shift, Key::X, Key::Y, Key::Z], "Plane", |s| grabbing(s) && s.tool == Tool::Move),
 	&shows(&[Key::Shift, Key::Tab], "Snap on/off", grabbing),
 	&shows(&[Key::Click], "Finish", grabbing),
 	&shows(&[Key::Escape], "Cancel", grabbing),
@@ -489,9 +499,14 @@ fn dragging(s: &Situation) -> bool {
 	s.on_scene() && s.dragging
 }
 
-/// Whether a move G started is under way in the scene.
+/// Whether a grab G or R started is under way in the scene.
 fn grabbing(s: &Situation) -> bool {
 	dragging(s) && s.grabbing
+}
+
+/// Whether a grab with `tool` can start: on a selected entity, unless a gizmo handle or a grab of that tool has it.
+fn grabs(s: &Situation, tool: Tool) -> bool {
+	s.on_scene() && s.selected && (!s.dragging || (s.grabbing && s.tool != tool))
 }
 
 /// Whether a Cmd shortcut can open the palette: over anything but a field taking text, a carried load, or a gym, and

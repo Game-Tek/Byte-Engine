@@ -315,7 +315,7 @@ pub(crate) struct EditorState {
 	pictured: Option<Instant>,
 	/// Whether the main screen has shown, which it does by itself only the first time the editor opens.
 	greeted: bool,
-	/// The entity being dragged with the gizmo or moved with G, and the drag.
+	/// The entity being dragged with the gizmo or grabbed with G or R, and the drag.
 	drag: Option<interaction::grab::Dragging>,
 	/// Where the pointer last was, in normalized window coordinates.
 	pointer: UiPoint,
@@ -2430,8 +2430,8 @@ impl EditorState {
 		true
 	}
 
-	/// Gives `action` to the move G started, and returns whether it took it: the pointer moves the entity, over the
-	/// panels too, a left press keeps it there and a right one puts it back, and typing sets the distance.
+	/// Gives `action` to the grab under way, and returns whether it took it: the entity follows the pointer, over the
+	/// panels too, a left press keeps it there and a right one puts it back, and typing sets the amount.
 	fn grab_takes(&mut self, engine: &mut Engine<Shell>, action: &ResolvedAction) -> bool {
 		let Some(grab) = self.drag.as_mut().and_then(|dragging| dragging.grab.as_mut()) else {
 			return false;
@@ -2444,7 +2444,7 @@ impl EditorState {
 				self.cancel_grab(engine);
 				return true;
 			}
-			// A button already down when G was pressed neither moves nor ends anything.
+			// A button already down when the grab started neither moves nor ends anything.
 			Value::Vector2(_) if handle == actions.drag && !pressed => return true,
 			Value::Vector2(v) if handle == actions.pointer || handle == actions.drag => {
 				self.pointer = UiPoint::new(v.x, v.y);
@@ -2461,20 +2461,21 @@ impl EditorState {
 		true
 	}
 
-	/// Starts moving the selection with the pointer, as G does in Blender, whichever tool the gizmo has.
-	fn start_grab(&mut self, engine: &mut Engine<Shell>) {
-		use interaction::gizmo::{Part, Tool};
+	/// Starts moving or turning the selection with the pointer, as G and R do in Blender, whichever tool the toolbar
+	/// picked. A grab already under way is dropped first, so R during a move turns the entity where it was.
+	fn start_grab(&mut self, engine: &mut Engine<Shell>, tool: interaction::gizmo::Tool) {
+		self.cancel_grab(engine);
 		let Some(entity) = engine.ctx().selection() else {
 			return;
 		};
 		let (target, pointer) = (&entity.transform, self.pointer);
 		let state = &mut self.gizmo;
-		state.tool = Tool::Move;
+		state.tool = tool;
 		let Some(placement) = state.placement(target) else {
 			return;
 		};
 		let center = placement.center();
-		let Some(drag) = placement.drag(target, center, Part::Center) else {
+		let Some(drag) = placement.drag(target, center, tool.free_part()) else {
 			return;
 		};
 		state.active = Some(drag.part);
@@ -2486,7 +2487,7 @@ impl EditorState {
 		self.drag_to(engine, pointer);
 	}
 
-	/// Locks the move G started to the axis or plane of `asked`, or takes the lock off; see
+	/// Locks the grab under way to the axis or plane of `asked`, or takes the lock off; see
 	/// [`interaction::grab::next_lock`]. A lock the view can't follow the pointer along changes nothing.
 	fn lock_grab(&mut self, engine: &mut Engine<Shell>, asked: interaction::gizmo::Part) {
 		let Some(interaction::grab::Dragging {
@@ -2497,7 +2498,8 @@ impl EditorState {
 		};
 		let state = &mut self.gizmo;
 		let unlocked = state.local;
-		let (part, local) = interaction::grab::next_lock(drag.part, state.local, asked);
+		let (asked, free) = (state.tool.locked_part(asked), state.tool.free_part());
+		let (part, local) = interaction::grab::next_lock(drag.part, state.local, asked, free);
 		state.local = local;
 		let locked = state.placement(drag.start()).and_then(|placement| {
 			let center = placement.center();
@@ -2514,8 +2516,8 @@ impl EditorState {
 		self.drag_to(engine, self.pointer);
 	}
 
-	/// Ends the drag under way where it is. What G moved becomes one step of the history; a gizmo drag recorded its own
-	/// as it went.
+	/// Ends the drag under way where it is. A grab becomes one step of the history; a gizmo drag recorded its own as it
+	/// went.
 	fn finish_drag(&mut self, engine: &Engine<Shell>) {
 		if let Some(operation) = self.grab_operation(engine) {
 			self.history.record(operation);
@@ -2523,7 +2525,7 @@ impl EditorState {
 		self.release_gizmo();
 	}
 
-	/// Puts what G moved back where it was, and records nothing.
+	/// Puts what the grab under way changed back as it was, and records nothing.
 	fn cancel_grab(&mut self, engine: &mut Engine<Shell>) {
 		if let Some(operation) = self.grab_operation(engine) {
 			self.apply(engine, -operation);
@@ -2531,12 +2533,12 @@ impl EditorState {
 		self.release_gizmo();
 	}
 
-	/// What the move G started did so far, or `None` when it moved nothing or none is under way.
+	/// What the grab under way did so far, or `None` when it changed nothing or none is.
 	fn grab_operation(&self, engine: &Engine<Shell>) -> Option<Operation> {
 		let dragging = self.drag.as_ref().filter(|dragging| dragging.grab.is_some())?;
 		let entity = engine.ctx().scene.iter().find(|entity| entity.handle == dragging.entity)?;
 		let start = dragging.drag.start();
-		(entity.transform.get_position() != start.get_position()).then(|| Operation {
+		(entity.transform != *start).then(|| Operation {
 			entity: dragging.entity,
 			action: Action::Transform(interaction::history::Delta::between(start, &entity.transform)),
 		})
@@ -2560,7 +2562,7 @@ impl EditorState {
 			held.contains(interaction::bindings::Key::Shift),
 		);
 		let carry = holding(&interaction::bindings::CARRY);
-		let Some(interaction::grab::Dragging { entity: handle, drag, grab }) = &self.drag else {
+		let Some(interaction::grab::Dragging { entity: handle, drag, grab }) = &mut self.drag else {
 			return;
 		};
 		let shell = engine.ctx_mut();
@@ -2575,20 +2577,32 @@ impl EditorState {
 		else {
 			return;
 		};
-		let pixel = placement.pixel([pointer.x, pointer.y]);
-		let pixel = grab.as_ref().map_or(pixel, |grab| grab.pixel(pixel));
-		let typed = grab.as_ref().and_then(|grab| drag.moved_by(grab.distance()?));
-		let Some(transform) = typed.or_else(|| drag.transform_with(&placement, pixel, snap, snap_config)) else {
+		let mut pixel = placement.pixel([pointer.x, pointer.y]);
+		// A grab knows the amount it changes the entity by once one is typed, and always while turning.
+		let amount = grab.as_mut().and_then(|grab| {
+			grab.follow(pixel, placement.center());
+			pixel = grab.pixel();
+			grab.amount()
+				.or_else(|| drag.degrees(&placement, grab.swept, snap, snap_config))
+		});
+		let transform = match amount {
+			Some(amount) => drag.by(amount),
+			None => drag.transform_with(&placement, pixel, snap, snap_config),
+		};
+		let Some(transform) = transform else {
 			return;
 		};
-		shell.grab = grab.as_ref().map(|grab| grab.label(drag, state.local, &transform));
+		shell.grab = grab.as_ref().map(|grab| {
+			let amount = amount.unwrap_or_else(|| drag.distance(&transform));
+			(state.tool, grab.label(drag.part, state.local, amount))
+		});
 		state.stretch = drag.stretch_with(pixel, snap, snap_config);
 		let operation = Operation {
 			entity: *handle,
 			action: Action::Transform(interaction::history::Delta::between(&entity.transform, &transform)),
 		};
 		let moved = transform.get_position() - entity.transform.get_position();
-		// What G moves is recorded once it's kept, so cancelling leaves the history as it was.
+		// A grab is recorded once it's kept, so cancelling leaves the history as it was.
 		if grab.is_none() {
 			self.history.record(operation.clone());
 		}
@@ -3547,15 +3561,37 @@ mod tests {
 			self.play(self.actions.pointer, at, ActionPhase::Updated);
 		}
 
-		/// How far the editor shows the crate from where it started.
-		fn moved(&self) -> Vector {
-			(self.runtime.ui.engine.ctx().scene.iter())
+		fn type_text(&mut self, text: &str) {
+			for character in text.chars() {
+				self.play(self.actions.character, Value::Unicode(character), ActionPhase::Started);
+			}
+		}
+
+		/// What the shell says the grab under way does.
+		fn label(&self) -> &str {
+			self.runtime.ui.engine.ctx().grab.as_ref().map_or("", |(_, label)| label)
+		}
+
+		/// Where the editor shows the crate.
+		fn transform(&self) -> &Transform {
+			&(self.runtime.ui.engine.ctx().scene.iter())
 				.find(|scene| scene.handle == self.entity)
 				.expect("the entity is listed")
 				.transform
-				.get_position()
-				- Self::start()
 		}
+
+		/// How far the editor shows the crate from where it started.
+		fn moved(&self) -> Vector {
+			self.transform().get_position() - Self::start()
+		}
+	}
+
+	/// Asserts that the crate stands where it started, with its X axis pointing along `x`.
+	fn assert_turned(stage: &Stage, x: [f32; 3]) {
+		assert_moved(stage, [0.0; 3]);
+		let axis = stage.transform().get_orientation().axes::<math::WorldSpace>()[0].into_maths();
+		let off = (0..3).map(|lane| (axis[lane] - x[lane]).abs()).fold(0.0, f32::max);
+		assert!(off < 1e-3, "X points along {axis:?} instead of {x:?}");
 	}
 
 	fn assert_moved(stage: &Stage, [x, y, z]: [f32; 3]) {
@@ -3658,13 +3694,11 @@ mod tests {
 		stage.point(0.0, 0.0);
 		stage.tap(&[Key::G]);
 		stage.tap(&[Key::Y]);
-		for character in "2.5".chars() {
-			stage.play(stage.actions.character, Value::Unicode(character), ActionPhase::Started);
-		}
+		stage.type_text("2.5");
 		stage.point(0.3, 0.3);
 		assert_moved(&stage, [0.0, 2.5, 0.0]);
-		assert_eq!(stage.runtime.ui.engine.ctx().grab.as_deref(), Some("Move 2.5 m along Y"));
-		stage.play(stage.actions.character, Value::Unicode('-'), ActionPhase::Started);
+		assert_eq!(stage.label(), "Move 2.5 m along Y");
+		stage.type_text("-");
 		stage.play(stage.actions.backspace, Value::Bool(true), ActionPhase::Started);
 		stage.play(stage.actions.backspace, Value::Bool(true), ActionPhase::Started);
 		assert_moved(&stage, [0.0, -2.0, 0.0]);
@@ -3687,6 +3721,61 @@ mod tests {
 		assert_moved(&stage, [0.0, -2.0, 0.0]);
 		stage.tap(&[Key::Cmd, Key::Z]);
 		assert_moved(&stage, [0.0; 3]);
+	}
+
+	#[test]
+	fn r_turns_the_selection_with_the_pointer_around_it() {
+		use interaction::bindings::Key;
+		let mut stage = Stage::new("editor-turn-test");
+		// The crate shows at the middle, and the pointer goes a quarter counterclockwise around it, from the right to above.
+		// The view is 16 by 9, so the two are equally far from it.
+		let above = 0.3 * 16.0 / 9.0;
+		stage.point(0.3, 0.0);
+		stage.tap(&[Key::R]);
+		assert_turned(&stage, [1.0, 0.0, 0.0]);
+		stage.point(0.0, above);
+		assert_turned(&stage, [0.0, 1.0, 0.0]);
+		assert_eq!(stage.label(), "Rotate 90.0°");
+		// Around Z, which points away from the camera, the entity still turns the way the pointer went.
+		stage.tap(&[Key::Z]);
+		assert_turned(&stage, [0.0, 1.0, 0.0]);
+		// Y takes the same sweep, and leaves Y alone.
+		stage.tap(&[Key::Y]);
+		assert_eq!(stage.transform().get_orientation().axes::<math::WorldSpace>()[1].into_maths().y, 1.0);
+		assert!(stage.label().ends_with("around Y"), "{}", stage.label());
+
+		stage.tap(&[Key::Z]);
+		stage.tap(&[Key::Enter]);
+		stage.tap(&[Key::Cmd, Key::Z]);
+		assert_turned(&stage, [1.0, 0.0, 0.0]);
+	}
+
+	#[test]
+	fn a_typed_angle_turns_exactly_and_g_and_r_change_what_a_grab_does() {
+		use interaction::bindings::Key;
+		let mut stage = Stage::new("editor-turn-type-test");
+		stage.point(0.3, 0.0);
+		stage.tap(&[Key::R]);
+		stage.tap(&[Key::Z]);
+		stage.type_text("90");
+		assert_turned(&stage, [0.0, 1.0, 0.0]);
+		assert_eq!(stage.label(), "Rotate 90° around Z");
+
+		// G drops the turn and moves instead, and R drops the move.
+		stage.tap(&[Key::G]);
+		stage.point(0.4, 0.0);
+		assert!(stage.moved().x().abs() > 0.1, "{:?}", stage.moved());
+		assert_eq!(stage.transform().get_orientation(), math::Orientation::identity());
+		stage.tap(&[Key::R]);
+		assert_turned(&stage, [1.0, 0.0, 0.0]);
+
+		// Snapped, a turn goes in whole steps.
+		stage.key(Key::Cmd, true);
+		stage.point(0.4, 0.1);
+		assert_eq!(stage.label(), "Rotate 10.0°");
+		stage.key(Key::Cmd, false);
+		stage.tap(&[Key::Escape]);
+		assert_turned(&stage, [1.0, 0.0, 0.0]);
 	}
 
 	#[test]

@@ -1,4 +1,4 @@
 {
 	"title": "Editor",
-	"pages": ["history-management", "keyboard-move", "personal-entities", "state"]
+	"pages": ["history-management", "keyboard-transform", "personal-entities", "state"]
 }

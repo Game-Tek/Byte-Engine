@@ -149,8 +149,8 @@ pub struct Shell {
 	pub(crate) panels: Vec<panels::Registration>,
 	/// Normalized pointer position while dragging the gizmo (written only on change so the hint bar stays asleep).
 	pub(crate) dragged: Option<[f32; 2]>,
-	/// What the move G started does so far, such as `Move 1.25 m along X`, while one is under way.
-	pub(crate) grab: Option<String>,
+	/// What G or R does to the selection so far, such as `Move 1.25 m along X`, and its tool, while one is under way.
+	pub(crate) grab: Option<(Tool, String)>,
 	/// The name of the asset picked last that still loads or bakes, which the shell says it waits for.
 	pub(crate) preparing: Option<String>,
 	/// What dropping the files dragged over the window does, while there are any.
@@ -274,9 +274,9 @@ impl Shell {
 		self.selection().is_some() && !self.pointed && !self.searching
 	}
 
-	/// The tool in effect: Move while G moves the selection, otherwise the one the toolbar picked.
+	/// The tool in effect: the one of the grab under way, otherwise the one the toolbar picked.
 	pub(crate) fn active_tool(&self) -> Tool {
-		if self.grab.is_some() { Tool::Move } else { self.tool }
+		self.grab.as_ref().map_or(self.tool, |(tool, _)| *tool)
 	}
 
 	/// The selected entity, while it is still in the scene.

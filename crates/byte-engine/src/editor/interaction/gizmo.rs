@@ -224,6 +224,23 @@ impl Tool {
 		}
 	}
 
+	/// The part a grab with this tool drags until it's locked: the one that follows the pointer across the view.
+	pub(crate) fn free_part(self) -> Part {
+		match self {
+			Tool::Rotate => Part::RingView,
+			Tool::Move | Tool::Scale => Part::Center,
+		}
+	}
+
+	/// The part a grab with this tool drags when it's locked to `asked`, an axis or a plane. Turning in a plane is
+	/// turning around the axis it faces.
+	pub(crate) fn locked_part(self, asked: Part) -> Part {
+		match self {
+			Tool::Rotate => Part::RINGS[asked.axis()],
+			Tool::Move | Tool::Scale => asked,
+		}
+	}
+
 	/// World-space gizmo axes: the entity's own when `local` or for scale (matching `Transform` scale), else the world's.
 	fn axes(self, orientation: Orientation, local: bool) -> [Vec3f; 3] {
 		if local || self == Tool::Scale {
@@ -714,6 +731,12 @@ enum Motion {
 	},
 }
 
+/// Returns `orientation` turned `angle` radians around the world's `axis`.
+fn turned(orientation: Orientation, axis: Vec3f, angle: f32) -> Option<Orientation> {
+	let turn = Orientation::try_from_maths(Quatf::from_axis_angle(axis, angle)).ok()?;
+	Some(turn.compose(orientation))
+}
+
 /// Ray-plane intersection, returning `None` if parallel or behind `camera`.
 fn plane_hit(origin: Vec3f, normal: Vec3f, camera: Vec3f, direction: Vec3f) -> Option<Vec3f> {
 	let facing = maths_rs::dot(direction, normal);
@@ -801,8 +824,7 @@ impl Drag {
 				radians_per_pixel,
 			} => {
 				let angle = snap.round(maths_rs::dot(p - grabbed, tangent) * radians_per_pixel, turn_step);
-				let turn = Orientation::try_from_maths(Quatf::from_axis_angle(axis, angle)).ok()?;
-				transform.set_orientation(turn.compose(self.start.get_orientation()));
+				transform.set_orientation(turned(self.start.get_orientation(), axis, angle)?);
 			}
 			Motion::Stretch { mask, .. } => {
 				let factor = self.stretch_factor(p, snap, scale_step);
@@ -819,13 +841,34 @@ impl Drag {
 		&self.start
 	}
 
-	/// The selection moved `distance` meters along the drag's first free axis: its own for an axis handle, X for the
-	/// center, or `None` for a drag that doesn't move it.
-	pub(crate) fn moved_by(&self, distance: f32) -> Option<Transform> {
+	/// The selection changed by exactly `amount`: moved that many meters along the drag's first free axis, which is X
+	/// for the center, or turned that many degrees around a ring's. `None` for a drag that scales.
+	pub(crate) fn by(&self, amount: f32) -> Option<Transform> {
 		let mut transform = self.start.clone();
-		let position = self.start.get_position().into_maths() + self.free_axis()? * distance;
+		let along = match self.motion {
+			Motion::Axis { axis, .. } => axis,
+			Motion::Plane { axes, .. } => axes[usize::from(self.part == Part::PlaneX)],
+			Motion::Turn { axis, .. } => {
+				transform.set_orientation(turned(self.start.get_orientation(), axis, amount.to_radians())?);
+				return Some(transform);
+			}
+			Motion::Stretch { .. } => return None,
+		};
+		let position = self.start.get_position().into_maths() + along * amount;
 		transform.set_position(Point::from_maths(position));
 		Some(transform)
+	}
+
+	/// How many degrees a ring's drag turns once the pointer swept `swept` radians clockwise around the gizmo's center
+	/// on screen, so the selection turns the way the pointer does from either side. `None` for a drag that doesn't turn.
+	pub(crate) fn degrees(&self, placement: &Placement, swept: f32, snap: Snap, config: SnapConfig) -> Option<f32> {
+		let Motion::Turn { axis, .. } = self.motion else {
+			return None;
+		};
+		// A positive turn around an axis that points away from the camera looks counterclockwise.
+		let away = maths_rs::dot(axis, placement.view_direction) >= 0.0;
+		let degrees = if away { -swept } else { swept }.to_degrees();
+		Some(snap.round(degrees, config.step(Tool::Rotate)))
 	}
 
 	/// How far `to` is from where the drag began, in meters: signed along an axis handle's axis, and in a straight line
@@ -835,14 +878,6 @@ impl Drag {
 		match self.motion {
 			Motion::Axis { axis, .. } => maths_rs::dot(moved, axis),
 			_ => maths_rs::length(moved),
-		}
-	}
-
-	fn free_axis(&self) -> Option<Vec3f> {
-		match self.motion {
-			Motion::Axis { axis, .. } => Some(axis),
-			Motion::Plane { axes, .. } => Some(axes[usize::from(self.part == Part::PlaneX)]),
-			Motion::Turn { .. } | Motion::Stretch { .. } => None,
 		}
 	}
 

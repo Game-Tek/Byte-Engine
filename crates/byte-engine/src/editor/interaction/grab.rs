@@ -1,29 +1,32 @@
-//! Moving the selection with G, as Blender does: it follows the pointer with no button held until a click or Enter
-//! keeps the move, or Escape or a right click drops it.
+//! Moving the selection with G and turning it with R, as Blender does: it follows the pointer with no button held until
+//! a click or Enter keeps the change, or Escape or a right click drops it.
 //!
 //! A grab is a gizmo [`Drag`] that starts at the gizmo's center wherever the pointer is, so it shares the gizmo's
-//! math and snapping. This module holds what a grab adds to one: where the pointer was, and the distance typed. The
-//! rules are specified in [Moving with the keyboard](/docs/reference/editor/keyboard-move).
+//! math and snapping. This module holds what a grab adds to one: where the pointer went, and the amount typed. The
+//! rules are specified in [Moving and rotating with the keyboard](/docs/reference/editor/keyboard-transform).
 
 use crate::core::handle::Handle;
 use crate::editor::interaction::gizmo::{Drag, Part};
-use crate::simulation::space::Transform;
 
 /// The `Dragging` struct is the entity a gizmo drag or a grab changes, from its start until it ends.
 pub(crate) struct Dragging {
 	pub(crate) entity: Handle,
 	pub(crate) drag: Drag,
-	/// What G started, or `None` for a gizmo part held with the pointer's button.
+	/// What G or R started, or `None` for a gizmo part held with the pointer's button.
 	pub(crate) grab: Option<Grab>,
 }
 
-/// The `Grab` struct is what a move started with G keeps besides its [`Drag`].
+/// The `Grab` struct is what a move started with G or a turn started with R keeps besides its [`Drag`].
 pub(crate) struct Grab {
-	/// The pixel the pointer was at when the grab started, which it measures the pointer's motion from.
-	pub(crate) from: [f32; 2],
+	/// The pixel the pointer was at when the grab started, which a move measures the pointer's motion from.
+	from: [f32; 2],
 	/// The pixel its drag starts at: the selection's origin, so the entity doesn't jump to the pointer.
 	pub(crate) center: [f32; 2],
-	/// The distance typed so far, which replaces the pointer's while there is one.
+	/// The pixel the pointer was at last.
+	last: [f32; 2],
+	/// How far the pointer went around the selection's origin, in radians clockwise on screen, over any number of turns.
+	pub(crate) swept: f32,
+	/// The amount typed so far, which replaces the pointer's while there is one.
 	typed: String,
 }
 
@@ -32,16 +35,25 @@ impl Grab {
 		Self {
 			from,
 			center,
+			last: from,
+			swept: 0.0,
 			typed: String::new(),
 		}
 	}
 
-	/// The pixel the drag is at while the pointer is at `pointer`.
-	pub(crate) fn pixel(&self, pointer: [f32; 2]) -> [f32; 2] {
-		[0, 1].map(|lane| self.center[lane] + pointer[lane] - self.from[lane])
+	/// Follows the pointer to `pointer`, while the selection's origin shows at `center`.
+	pub(crate) fn follow(&mut self, pointer: [f32; 2], center: [f32; 2]) {
+		let [[ax, ay], [bx, by]] = [self.last, pointer].map(|at| [at[0] - center[0], at[1] - center[1]]);
+		self.swept += (ax * by - ay * bx).atan2(ax * bx + ay * by);
+		self.last = pointer;
 	}
 
-	/// Adds `character` to the typed distance, and returns whether it's part of one. A minus turns the distance around
+	/// The pixel a move's drag is at, as far from its center as the pointer is from where it started.
+	pub(crate) fn pixel(&self) -> [f32; 2] {
+		[0, 1].map(|lane| self.center[lane] + self.last[lane] - self.from[lane])
+	}
+
+	/// Adds `character` to the typed amount, and returns whether it's part of one. A minus turns the amount around
 	/// wherever it's typed, so it can come last.
 	pub(crate) fn type_character(&mut self, character: char) -> bool {
 		match character {
@@ -56,47 +68,56 @@ impl Grab {
 		true
 	}
 
-	/// Erases the last character typed. With none left, the pointer moves the entity again.
+	/// Erases the last character typed. With none left, the pointer sets the amount again.
 	pub(crate) fn erase(&mut self) {
 		self.typed.pop();
 	}
 
-	/// The typed distance in meters, or `None` while the pointer sets it. One that isn't a number yet, such as a lone
-	/// minus, is no distance.
-	pub(crate) fn distance(&self) -> Option<f32> {
+	/// The typed amount, in meters or degrees, or `None` while the pointer sets it. One that isn't a number yet, such as
+	/// a lone minus, is zero.
+	pub(crate) fn amount(&self) -> Option<f32> {
 		(!self.typed.is_empty()).then(|| self.typed.parse().unwrap_or(0.0))
 	}
 
-	/// What the grab does to an entity now at `to`, as the shell says it, such as `Move 1.25 m along X`.
-	pub(crate) fn label(&self, drag: &Drag, local: bool, to: &Transform) -> String {
-		let axes = match drag.part {
-			Part::AxisX => "X",
-			Part::AxisY => "Y",
-			Part::AxisZ => "Z",
+	/// What the grab does, as the shell says it, such as `Move 1.25 m along X` or `Rotate 45.0° around Y`. `amount` is
+	/// in meters or degrees, and the axes are the entity's own when `local`.
+	pub(crate) fn label(&self, part: Part, local: bool, amount: f32) -> String {
+		let turns = matches!(part, Part::RingX | Part::RingY | Part::RingZ | Part::RingView);
+		let (verb, unit, along, decimals) = if turns {
+			("Rotate", "°", "around", 1)
+		} else {
+			("Move", " m", "along", 2)
+		};
+		let typed = !self.typed.is_empty();
+		let amount = if typed {
+			self.typed.clone()
+		} else {
+			format!("{amount:.decimals$}")
+		};
+		let axes = match part {
+			Part::AxisX | Part::RingX => "X",
+			Part::AxisY | Part::RingY => "Y",
+			Part::AxisZ | Part::RingZ => "Z",
 			Part::PlaneX => "Y and Z",
 			Part::PlaneY => "X and Z",
 			Part::PlaneZ => "X and Y",
-			// A typed distance needs a direction, and an unlocked grab takes X.
-			_ if !self.typed.is_empty() => "X",
-			_ => return format!("Move {:.2} m", drag.distance(to)),
+			// A typed distance needs a direction, and an unlocked move takes X.
+			Part::Center if typed => "X",
+			Part::Center | Part::RingView => return format!("{verb} {amount}{unit}"),
 		};
-		let along = if local { "along local" } else { "along" };
-		if self.typed.is_empty() {
-			format!("Move {:.2} m {along} {axes}", drag.distance(to))
-		} else {
-			format!("Move {} m {along} {axes}", self.typed)
-		}
+		let local = if local { "local " } else { "" };
+		format!("{verb} {amount}{unit} {along} {local}{axes}")
 	}
 }
 
 /// What locking a grab to `asked` does while it's locked to `part`, along the entity's own axes when `local`: the
-/// part it moves along next, and whether along the entity's own axes. Asking again goes from the world's axes to the
-/// entity's, and then back to no lock.
-pub(crate) fn next_lock(part: Part, local: bool, asked: Part) -> (Part, bool) {
+/// part it drags next, and whether along the entity's own axes. Asking again goes from the world's axes to the
+/// entity's, and then back to `free`, the part of no lock.
+pub(crate) fn next_lock(part: Part, local: bool, asked: Part, free: Part) -> (Part, bool) {
 	match (part == asked, local) {
 		(false, _) => (asked, false),
 		(true, false) => (asked, true),
-		(true, true) => (Part::Center, false),
+		(true, true) => (free, false),
 	}
 }
 
@@ -105,37 +126,48 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn a_typed_distance_takes_one_point_and_a_minus_anywhere() {
+	fn a_typed_amount_takes_one_point_and_a_minus_anywhere() {
 		let mut grab = Grab::new([0.0; 2], [0.0; 2]);
-		assert_eq!(grab.distance(), None, "the pointer sets the distance until one is typed");
+		assert_eq!(grab.amount(), None, "the pointer sets the amount until one is typed");
 		for character in "1.5".chars() {
 			assert!(grab.type_character(character));
 		}
 		assert!(!grab.type_character('.') && !grab.type_character('g'));
-		assert_eq!(grab.distance(), Some(1.5));
+		assert_eq!(grab.amount(), Some(1.5));
 		grab.type_character('-');
-		assert_eq!(grab.distance(), Some(-1.5));
+		assert_eq!(grab.amount(), Some(-1.5));
 		grab.type_character('-');
-		assert_eq!(grab.distance(), Some(1.5));
+		assert_eq!(grab.amount(), Some(1.5));
 		for _ in 0..3 {
 			grab.erase();
 		}
-		assert_eq!(grab.distance(), None);
+		assert_eq!(grab.amount(), None);
 		grab.type_character('-');
-		assert_eq!(grab.distance(), Some(0.0), "a lone minus is no distance yet");
+		assert_eq!(grab.amount(), Some(0.0), "a lone minus is no amount yet");
 	}
 
 	#[test]
 	fn a_lock_goes_from_the_worlds_axis_to_the_entitys_to_none() {
-		let world = next_lock(Part::Center, false, Part::AxisX);
+		let world = next_lock(Part::Center, false, Part::AxisX, Part::Center);
 		assert_eq!(world, (Part::AxisX, false));
-		let own = next_lock(world.0, world.1, Part::AxisX);
+		let own = next_lock(world.0, world.1, Part::AxisX, Part::Center);
 		assert_eq!(own, (Part::AxisX, true));
-		assert_eq!(next_lock(own.0, own.1, Part::AxisX), (Part::Center, false));
+		assert_eq!(next_lock(own.0, own.1, Part::AxisX, Part::Center), (Part::Center, false));
 		assert_eq!(
-			next_lock(own.0, own.1, Part::PlaneY),
+			next_lock(own.0, own.1, Part::PlaneY, Part::Center),
 			(Part::PlaneY, false),
 			"another key starts over"
 		);
+	}
+
+	#[test]
+	fn the_pointer_sweeps_past_half_a_turn_without_starting_over() {
+		let mut grab = Grab::new([10.0, 0.0], [0.0; 2]);
+		// Three quarters of a turn clockwise on screen, where y points down, in steps of an eighth.
+		for step in 1..=6 {
+			let (sin, cos) = (step as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+			grab.follow([10.0 * cos, 10.0 * sin], [0.0; 2]);
+		}
+		assert!((grab.swept.to_degrees() - 270.0).abs() < 1e-2, "{}", grab.swept.to_degrees());
 	}
 }

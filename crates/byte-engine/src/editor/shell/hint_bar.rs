@@ -86,8 +86,8 @@ pub(super) async fn hint_bar(ctx: &mut EvaluationContext<Shell>) {
 /// How long a pick prepares before the shell says so, so an asset that's ready at once shows nothing.
 const PATIENCE: Duration = Duration::from_millis(200);
 
-/// Says what's under way, over the hint bar's place, for as long as the shell runs: how far G moved the selection, or
-/// which picked asset still loads or bakes.
+/// Says what's under way, over the hint bar's place, for as long as the shell runs: how far G or R took the
+/// selection, or which picked asset still loads or bakes.
 ///
 /// It follows [`Shell::grab`] and [`Shell::preparing`], so it runs only when those change or its wait ends.
 pub(super) async fn status(ctx: &mut EvaluationContext<Shell>) {
@@ -101,7 +101,7 @@ pub(super) async fn status(ctx: &mut EvaluationContext<Shell>) {
 	let mut current = status.next().await.clone();
 	loop {
 		let text = match &current {
-			(Some(moved), _) => Some(moved.clone()),
+			(Some((_, label)), _) => Some(label.clone()),
 			(None, Some(asset)) => {
 				select! {
 					next = status.next() => {

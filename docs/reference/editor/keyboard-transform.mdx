@@ -1,0 +1,63 @@
+---
+title: Moving and rotating with the keyboard
+description: Look up the keys that move and rotate the selected entity without its gizmo, what each lock does, and how a typed amount reads.
+icon: Keyboard
+---
+
+G moves the selected entity with the pointer and R rotates it, with no button held, until a key or a press ends the
+change. The keys are Blender's. To change an entity this way, follow
+[Edit a level in the running game](/docs/use/editor#edit-the-scene).
+
+## Keys
+
+| Key | Effect |
+| --- | --- |
+| G | Starts a move. It needs a selected entity in the main window's scene, in front of the camera, and no gizmo handle being dragged. |
+| R | Starts a rotation, under the same conditions. |
+| G while rotating, or R while moving | Puts the entity back, then starts the other change. |
+| X, Y, or Z | [Locks](#locks) to that axis. |
+| Shift+X, Shift+Y, or Shift+Z | Locks a move to the plane of the other two axes, and a rotation to that axis. |
+| Cmd, or Ctrl on Windows and Linux, held | Snaps while snapping is off, and frees the change while it's on. |
+| Shift, held while the change snaps | Uses steps a tenth the size. |
+| Shift+Tab | Turns snapping on or off, as **Snap** in the toolbar does. It also works while a gizmo handle is dragged. |
+| Alt, held while moving | Brings the camera along. |
+| Digits, `.`, and `-` | Type a [distance or an angle](#typed-amounts). |
+| Backspace | Erases the last character typed. |
+| Left click or Enter | Keeps the change. |
+| Right click or Escape | Puts the entity back. |
+
+X, Y, and Z are the engine's axes, which the gizmo draws. Y points up, where Blender's Z does.
+
+## Rotation
+
+The entity turns around its own origin by as much as the pointer goes around that origin on screen, over any number of
+turns. It turns the way the pointer does, whichever side of the locked axis the camera sees.
+
+## Locks
+
+Each lock key steps through three states:
+
+| Press | A move follows | A rotation turns around |
+| --- | --- | --- |
+| First | The world's axis or plane | The world's axis |
+| Second | The entity's own axis or plane | The entity's own axis |
+| Third | No lock | No lock |
+
+A different lock key starts over at its first state. Without a lock, the entity moves in the plane that faces the
+camera, and rotates around the line from the camera to its origin. A change of lock keeps the pointer's motion since the
+change started, and applies it to the new lock.
+
+## Typed amounts
+
+| Rule | Move | Rotation |
+| --- | --- | --- |
+| Unit | Meters | Degrees |
+| Direction | The locked axis. For a plane, its first axis: Y for the plane of Y and Z, and X for the others. Without a lock, X. | Around the locked axis. Without a lock, counterclockwise on screen. |
+
+A minus turns the amount around wherever it's typed, and a second one turns it back. Snapping doesn't apply to a typed
+amount, and the pointer changes nothing until the whole amount is erased.
+
+## Undo
+
+A change that's kept is one [step](/docs/reference/editor/history-management#steps). One that's dropped records nothing.
+Closing the editor keeps the change.

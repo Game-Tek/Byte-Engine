@@ -414,6 +414,10 @@ Cmd+E explores the game's resources: material graphs open on the canvas and text
 - Preview baked textures in builds without sources. Baked images are BC7; decoding needs the BC7 decoder in `resources/mips/bc7.rs` and a way to read a resource's binary streams through the inspector.
 - Import files from outside the assets folder, such as by dragging one from Finder onto the editor. The palette lists only what's already in the folder. Deferred on 2026-12-21.
 
+## Editor keyboard transforms (deferred)
+
+- Scale the selection with the keyboard, as G moves it and R rotates it. Blender uses S, which flies the editor camera backward, so it needs a key or a way for both to share it. The user is deciding. Deferred on 2026-12-26.
+
 ## Editor levels (deferred)
 
 - Load the level the palette's New level command creates, in place of the running one, so the editor edits it. The command only writes an empty `.level` source today.

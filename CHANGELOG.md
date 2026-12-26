@@ -2,11 +2,13 @@
 
 ## Unreleased
 
-- Choose what to do with a mesh you find in the [editor](docs/use/editor.mdx#edit-the-scene)'s full palette: click it to be asked, press Enter to inspect it, or press Cmd+Enter to place it. Enter used to place it.
+- Choose what to do with a mesh you find in the [editor](docs/use/editor.mdx#edit-the-scene)'s full palette: pick it to be asked whether to inspect or place it, or press Cmd+Enter to place it right away. Picking it used to place it.
+- Covering the main window with another of the application's windows, such as the [editor](docs/use/editor.mdx) window that shows an imported model, no longer crashes the renderer. A window without a camera was taken for the scene's.
 - Bind an action to a [typed character](docs/use/input.mdx#bind-a-typed-character), such as `/`, wherever the keyboard layout puts it. A sink that captures a key press now also captures the [text it types](docs/reference/input/actions.mdx#input-layers). Breaking: `Events::Character` names the key that typed it, and `ResolvedAction` has a `press`.
 - Press K or P, without Cmd, to open the [editor](docs/use/editor.mdx#edit-the-scene)'s palette on everything. Breaking: Cmd+K no longer opens it.
 - Press F in the [editor](docs/use/editor.mdx#edit-the-scene) to move the camera to the selected entity. The palette lists it as **Focus selection** while an entity is selected, and ranks commands on the selection above the rest, such as **Focus an entity**, which finds one first. Every palette command that has a shortcut shows its keys at the end of its row. The entities that Cmd+F finds show the scene list's icons.
 - Keep entities to yourself in the [editor](docs/use/editor.mdx#edit-the-scene). Turn on **Only for me** for any entity a level or the editor placed, or pick **Save view as personal waypoint**, and it's saved in `.byte-editor/personal` instead of the shared `.level`. Personal entities show only while your editor is open. See [Personal entities](docs/reference/editor/personal-entities.mdx).
+- Joints no longer stretch. A step now puts the bodies that [constraints](docs/reference/physics.mdx#constraints) hold back in place after it moves them, where it used to take up 5 percent of the error with speed, so a fast limb could come centimeters off its joint.
 - Capsules and hulls no longer sink into wide floors. The contact search gave up early on a large box, so on a floor 200 meters wide a capsule that lay at a slight angle could get no contact at all, and ragdolls never came to rest.
 - Bodies can have [rolling friction](docs/reference/physics.mdx#bodies), which slows spheres and capsules that roll. Set it with `Body::with_rolling_friction`, or with `rolling_friction` in a [level](docs/reference/assets/levels.mdx). It's 0 by default.
 - Impostors bake again. A model with a normal map failed on an undeclared derivative, and any model failed in a new resource store, on a shader that nothing bakes anymore.

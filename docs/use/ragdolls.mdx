@@ -58,6 +58,9 @@ const LIMBS: [Limb; 4] = [
 ];
 ```
 
+Leave no gap in the torso. Limbs pass through a belly that has no body, so
+make the hips reach the chest, or give the abdomen a limb of its own.
+
 You don't need a limb for every bone. A bone without one, such as a finger,
 keeps its animated pose and moves with its parent.
 
@@ -285,8 +288,7 @@ To check where the limbs' shapes and joints are,
 - **Choose how stiff the body is.** Raise the stiffness of the waist, hips, and
   knees for a body that falls in one piece, and lower it for one that folds up.
   For a figure of 80 kg, start with about 800 newton-meters per radian at the
-  waist, 240 at a hip, and 80 at the neck. Leave the limits wide: narrow ones
-  pull an arm that's caught under the body out of its joint.
+  waist, 240 at a hip, and 80 at the neck.
 - **Follow the fall.** The character's entity stays where it stood. Listen for
   the hips body's transformation updates to play a sound when it lands or to
   keep a camera on it.

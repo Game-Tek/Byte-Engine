@@ -11,7 +11,8 @@ use super::*;
 
 impl EditorState {
 	/// Answers Enter, or a click, on the palette's `entry`: opens a setting's value over the palette to type a new one,
-	/// or closes the palette and [`Self::choose`]s the entry.
+	/// asks over it whether to inspect or place a mesh found among everything, or closes the palette and
+	/// [`Self::choose`]s the entry.
 	pub(super) fn pick_entry(&mut self, engine: &mut Engine<Shell>, entry: &views::palette::Entry) {
 		if entry.kind == views::palette::Kind::Place {
 			return self.place_entry(engine, entry, false);
@@ -22,8 +23,22 @@ impl EditorState {
 			layers.push(Layer::Setting(setting));
 			return;
 		}
-		// The palette gives way to what it opens.
 		let palette = layers.palette().map(|palette| palette.scope.clone());
+		// A resource's window has no scene to place the mesh in, so there is nothing to ask.
+		if entry.kind == views::palette::Kind::MeshPreview
+			&& palette == Some(views::palette::Scope::All)
+			&& self.active_window.is_none()
+		{
+			let (id, baked) = (entry.label.clone(), entry.baked);
+			let choices = vec![
+				views::palette::Entry::new("Inspect", views::palette::Kind::Inspect),
+				views::palette::Entry::new("Place in the scene", views::palette::Kind::Place),
+			];
+			let asked = views::palette::State::new(views::palette::Scope::Mesh { id, baked }, choices, &[]);
+			layers.push(Layer::Palette(asked));
+			return;
+		}
+		// The palette gives way to what it opens.
 		layers.close_palettes();
 		match palette {
 			Some(views::palette::Scope::Mesh { id, .. }) => self.open_mesh(&id),
@@ -54,30 +69,6 @@ impl EditorState {
 			Some(views::palette::Scope::Import(import)) => self.answer_import(engine, import, entry),
 			_ => self.choose(engine, entry, false),
 		}
-	}
-
-	/// Answers a click on the palette's `entry`. A mesh found among everything can be inspected or placed, so a click asks
-	/// which, over the palette; any other entry is picked as Enter does.
-	pub(super) fn click_entry(&mut self, engine: &mut Engine<Shell>, entry: &views::palette::Entry) {
-		let layers = &mut engine.ctx_mut().layers;
-		let asks = entry.kind == views::palette::Kind::MeshPreview
-			&& self.active_window.is_none()
-			&& layers
-				.palette()
-				.is_some_and(|palette| palette.scope == views::palette::Scope::All);
-		if !asks {
-			return self.pick_entry(engine, entry);
-		}
-		let scope = views::palette::Scope::Mesh {
-			id: entry.label.clone(),
-			baked: entry.baked,
-		};
-		let choices = vec![
-			views::palette::Entry::new("Inspect", views::palette::Kind::Inspect),
-			views::palette::Entry::new("Place in the scene", views::palette::Kind::Place),
-		];
-		layers.push(Layer::Palette(views::palette::State::new(scope, choices, &[])));
-		self.remember(entry);
 	}
 
 	/// Closes the palette and carries what its `entry` stands for into the scene, `held` when dragged out of it. Leaves

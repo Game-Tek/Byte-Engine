@@ -76,7 +76,7 @@ pub(crate) enum Scope {
 	Waypoints,
 	/// The scene's entities, by name, to look at, opened with Cmd+F.
 	Entities,
-	/// What to do with the mesh `id`, opened over the palette it was clicked in.
+	/// What to do with the mesh `id`, opened over the palette it was picked in.
 	Mesh { id: String, baked: bool },
 }
 

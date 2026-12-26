@@ -165,11 +165,6 @@ impl PhysicsBody {
 
 	/// Predicts `(position, orientation, angular_velocity)` after `seconds` of free motion; used by [`Self::update`] and swept placement.
 	pub(crate) fn moved(&self, seconds: f32) -> (Point, Orientation, Vector) {
-		let travel = self.linear_velocity * seconds;
-		let position = self.position + travel;
-		let center_of_mass = self.world_space_center_of_mass() + travel;
-		let center_offset = position - center_of_mass;
-
 		// Apply gyroscopic torque-free precession in body frame (diagonal inertia) when spinning.
 		let angular_velocity = if self.angular_velocity.to_array() == [0.0; 3] {
 			self.angular_velocity
@@ -199,13 +194,20 @@ impl PhysicsBody {
 			self.angular_velocity + self.orientation.rotate_vector(Vector::from_maths(local_acceleration)) * seconds
 		};
 
-		// A spin that is not finite turns the body by nothing.
-		let delta_orientation =
-			Orientation::try_from_rotation_vector(angular_velocity * seconds).unwrap_or_else(|_| Orientation::identity());
+		let (position, orientation) = self.displaced(self.linear_velocity * seconds, angular_velocity * seconds);
+		(position, orientation, angular_velocity)
+	}
+
+	/// Returns `(position, orientation)` after the center of mass moves by `travel` and the body turns about it by the
+	/// rotation vector `turn`.
+	pub(crate) fn displaced(&self, travel: Vector, turn: Vector) -> (Point, Orientation) {
+		let position = self.position + travel;
+		let center_of_mass = self.world_space_center_of_mass() + travel;
+		// A turn that is not finite turns the body by nothing.
+		let turn = Orientation::try_from_rotation_vector(turn).unwrap_or_else(|_| Orientation::identity());
 		(
-			center_of_mass + delta_orientation.rotate_vector(center_offset),
-			delta_orientation.compose(self.orientation),
-			angular_velocity,
+			center_of_mass + turn.rotate_vector(position - center_of_mass),
+			turn.compose(self.orientation),
 		)
 	}
 

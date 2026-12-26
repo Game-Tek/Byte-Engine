@@ -163,7 +163,6 @@ impl Contacts {
 	}
 
 	/// Returns every contact in order.
-	#[cfg(feature = "headed")]
 	pub(crate) fn iter(&self) -> impl Iterator<Item = &Contact> + '_ {
 		self.parts.iter().flat_map(|part| &part.contacts)
 	}

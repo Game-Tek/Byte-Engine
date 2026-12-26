@@ -83,7 +83,9 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   move, and the slim drawer leaves the entity's its clicks.
 - **Scroll bar.** `scroll_bar` reports where it stands down the window, and `make_way` narrows the entry under the
   pointer while the bar is beside it. Entries paint no box otherwise, so the rest sleep. It changes only the entry's
-  display width, because a layout replay would draw the scrolling content without motion blur.
+  display width, because a layout replay would draw the scrolling content without motion blur. `shade_end` fades a shade
+  in at a container's end while there's more past it. The view declares the shade outside the container, such as the
+  shadow of the sheet that holds the scene's search and lies over the end of the list.
 - **Seam.** One curve, declared by `seam` in `shell.rs`, draws the line between
   the drawers and around the selected row, which looks cut into the scene drawer
   down to the entity's. `EditorState::find_shown` takes the selected entity
@@ -93,6 +95,8 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   The rows' names line up with the search field's text; `ICON_GAP` keeps them
   aligned.
   Keep it one curve: two translucent strokes show where they overlap.
+  The row's recess, the drawer's content, the search's sheet, and the line are siblings that paint in that order, so
+  the rows paint over the recess, and the sheet and its shadow never cover the line.
 - **Icons.** The icon registry is `Shell` state, so a view looks an icon up
   with `find_icon` and hands the kit the `Vector`. Every place has an icon: the
   application's, or the editor's own from `views/icons.rs`. The editor's own are
@@ -187,8 +191,10 @@ whether it holds a mesh, so an unbaked one also reads its class, and one that
 holds no mesh is removed again.
 
 Files dropped on the main window arrive as `HostEvent::Files` (`editor/import.rs`). The window takes drops only while the
-editor is open, so a running game never receives one. One palette scope, `Scope::Import`, holds how far the import has
-come as a `Step`, and `shell.rs::palette_panel` slides from one step's page to the next. The drop area is one of its
+editor is open, so a running game never receives one. The palette's **Import asset from disk** command sends
+`OverlayCommand::PickFile`, which opens the [system's file dialog](/docs/use/ghi/dialogs), and the file the user picks
+arrives as a drop, so both take the same steps from there. One palette scope, `Scope::Import`, holds how far the
+import has come as a `Step`, and `shell.rs::palette_panel` slides from one step's page to the next. The drop area is one of its
 pages too, so a single panel resizes all the way, from the area over the window to the size of the model's window. Each
 step's work starts with the motion to it, such as listing the folders once files are dragged over the window, and the palette skips a
 step whose work ends within `loading_view::GRACE`. The last step grows the palette

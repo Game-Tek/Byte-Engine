@@ -1,5 +1,5 @@
-//! Adding files dropped on the main window: what the palette says over dragged files, the steps the palette slides
-//! through, and what opens once the files are in the project.
+//! Adding files dropped on the main window, or picked in the system's file dialog: what the palette says over dragged
+//! files, the steps the palette slides through, and what opens once the files are in the project.
 //!
 //! The palette goes from [`Step`] to [`Step`]: it reads the files, asks for a folder, and copies them. For a model or an
 //! image it grows to the size of the window that shows it, which opens right over it and takes its place. Anything else
@@ -49,7 +49,7 @@ impl EditorState {
 		if files.is_empty() {
 			toast_failure(
 				engine,
-				"Nothing was added. The most likely cause is a type of file the project doesn't bake. Drop a model, image, video, sound, or font.",
+				"Nothing was added. The most likely cause is a type of file the project doesn't bake. Add a model, image, video, sound, or font.",
 			);
 		} else {
 			self.preparing.check(&self.inspector, &files);
@@ -63,6 +63,21 @@ impl EditorState {
 				},
 			);
 		}
+	}
+
+	/// Asks for a file the project takes in the system's file dialog. Its answer arrives as a drop; see
+	/// [`Self::follow_files`].
+	pub(super) fn pick_file(&mut self, engine: &mut Engine<Shell>) {
+		if self.imports.as_ref().is_some_and(Vec::is_empty) {
+			toast_failure(
+				engine,
+				"Nothing can be added. The most likely cause is a build without an asset folder. Run a development build to add files.",
+			);
+			return;
+		}
+		// Until the types are known it offers every file, as reading the picked one tells whether it can be added.
+		let extensions = self.imports.clone().unwrap_or_default();
+		self.host.send(OverlayCommand::PickFile { extensions });
 	}
 
 	/// The files among `files` the project takes. While that isn't known yet all of them are, since checking them tells.
@@ -430,6 +445,7 @@ pub(super) mod tests {
 	use besl::parser::Node;
 	use resource_management::ResourceManager;
 	use crate::ghi::platform::window::input::SHORTCUT_NAME;
+	use crate::ui::TextEdit;
 	use resource_management::asset::FileStorageBackend;
 	use resource_management::asset::handler::implementations::{
 		FontAssetHandler, GLTFAssetHandler, ImageAssetHandler, WAVAssetHandler,
@@ -451,6 +467,7 @@ pub(super) mod tests {
 		directory: PathBuf,
 		pub(in crate::editor) runtime: EditorRuntime,
 		events: Sender<HostEvent>,
+		toggle: Box<dyn Fn(&mut EditorRuntime) -> Vec<OverlayCommand>>,
 		// Ends the world's messages when it drops.
 		_bus: MessageBus,
 	}
@@ -488,6 +505,7 @@ pub(super) mod tests {
 				directory,
 				runtime,
 				events,
+				toggle: Box::new(toggle),
 				_bus: bus,
 			};
 			// The types of files the project takes are listed as the editor opens.
@@ -678,6 +696,29 @@ pub(super) mod tests {
 		assert!(project.asset("props/kit.gltf").is_some());
 		assert_eq!(project.asset("props/notes.txt").as_deref(), Some(""));
 		assert_eq!(project.windows(), ["props/kit.gltf"], "{:?}", project.toasts());
+	}
+
+	#[test]
+	fn importing_from_the_palette_asks_for_one_of_the_files_the_project_takes() {
+		let mut project = Project::new("picker");
+		let state = &mut project.runtime.state;
+		state.open_palette(&mut project.runtime.ui.engine, None, Scope::All);
+		project.settle();
+		let palette = project.runtime.ui.engine.ctx_mut().layers.palette_mut().expect("the palette is open");
+		for character in "import assets".chars() {
+			palette.edit_search(TextEdit::Inserted(character));
+		}
+		project.pick("Import asset from disk");
+		assert!(project.runtime.ui.engine.ctx().layers.palette().is_none());
+
+		let asked = (project.toggle)(&mut project.runtime);
+		let asked = asked.iter().find_map(|command| match command {
+			OverlayCommand::PickFile { extensions } => Some(extensions),
+			_ => None,
+		});
+		let extensions = asked.expect("the system's file dialog is asked for");
+		assert!(extensions.contains(&"gltf") && extensions.contains(&"png"), "{extensions:?}");
+		assert!(!extensions.contains(&"txt"), "{extensions:?}");
 	}
 
 	#[test]

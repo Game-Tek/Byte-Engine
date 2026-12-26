@@ -639,10 +639,11 @@ impl Preparing {
 impl EditorRuntime {
 	/// Polls all in-flight non-blocking inspector requests without blocking and applies any completed results.
 	pub(super) fn adopt_prepared(&mut self) {
-		// The window an added model shows in opens once the palette has grown to its size.
-		let growing = self.growing();
 		let mut index = 0;
 		while index < self.state.preparing.jobs.len() {
+			// The window an added asset shows in opens once the palette has grown to its size, which may have begun with the
+			// job before this one.
+			let growing = self.growing();
 			let done = match &mut self.state.preparing.jobs[index] {
 				Job::PlaceMesh { .. }
 				| Job::FrameEntity { .. }

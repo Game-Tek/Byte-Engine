@@ -31,7 +31,10 @@ use crate::editor::kit::theme::{TITLE_FONT, VALUE_FONT};
 use crate::editor::shell;
 use crate::editor::views::icons::{self, Icons};
 use crate::editor::views::preview::{Framing, Stage, Subject};
-use crate::ghi::platform::window::{AccessibilityEvents, Event as WindowEvent, Events as WindowEvents, FileEvents, WindowId};
+use crate::ghi::platform::window::{
+	AccessibilityEvents, AppEvents as WindowAppEvents, Dialog, DialogId, DialogResult, Event as WindowEvent,
+	Events as WindowEvents, FileEvents, FileFilter, WindowId,
+};
 use crate::input::{ResolvedAction, SeatHandle};
 use crate::inspector::{EventSignal, Spawned};
 use crate::math::Point;
@@ -78,7 +81,8 @@ pub(crate) enum HostEvent {
 		window: Handle,
 		event: AccessibilityEvents,
 	},
-	/// Files dragged from another application moved over the main window, left it, or were dropped on it.
+	/// Files dragged from another application moved over the main window, left it, or were dropped on it. The answer to
+	/// [`OverlayCommand::PickFile`] is a drop too, so a picked file is added just as a dropped one.
 	Files(FileEvents),
 	/// Assembled fonts updated after async font loading completed.
 	FontsLoaded(Vec<(&'static str, Arc<[u8]>)>),
@@ -119,6 +123,9 @@ pub(crate) enum OverlayCommand {
 	SetClipboard(String),
 	/// Opens a web page in the user's browser.
 	OpenUrl(String),
+	/// Asks for one file with one of these extensions in the system's file dialog, or for any file when there are none,
+	/// answering with [`HostEvent::Files`] once the user picks it.
+	PickFile { extensions: Vec<&'static str> },
 	/// Opens a dedicated resource window with pre-allocated handle `window`.
 	OpenWindow {
 		window: Handle,
@@ -277,6 +284,8 @@ pub(crate) struct OverlayHost {
 	stage: Stage,
 	stage_images_sent: Vec<Option<crate::ghi::ImageHandle>>,
 	pending_preview_picks: Vec<(Handle, u64)>,
+	/// The open file dialog, whose answer [`OverlayCommand::PickFile`] waits for.
+	file_dialog: Option<DialogId>,
 	close_events: DefaultListener<AppEvents>,
 	closed: bool,
 }
@@ -356,6 +365,7 @@ impl OverlayHost {
 			stage: Stage::install(app),
 			stage_images_sent: Vec::new(),
 			pending_preview_picks: Vec::new(),
+			file_dialog: None,
 			close_events: app.close_listener(),
 			closed: false,
 		};
@@ -489,6 +499,17 @@ impl OverlayHost {
 					let _ = self.events_tx.send(HostEvent::Files(event));
 					sent = true;
 				}
+				WindowEvent::App(WindowAppEvents::Dialog { id, result }) if self.file_dialog == Some(id) => {
+					self.file_dialog = None;
+					match result {
+						DialogResult::Files(files) => {
+							let _ = self.events_tx.send(HostEvent::Files(FileEvents::Dropped(files)));
+							sent = true;
+						}
+						DialogResult::Failed(error) => log::warn!("{error}"),
+						_ => {}
+					}
+				}
 				WindowEvent::Window {
 					window: id,
 					event: WindowEvents::Close,
@@ -592,6 +613,25 @@ impl OverlayHost {
 				OverlayCommand::OpenUrl(url) => {
 					if let Err(error) = crate::ghi::platform::open_url(&url) {
 						log::warn!("{error}");
+					}
+				}
+				// The dialog that's open already asks for the file.
+				OverlayCommand::PickFile { .. } if self.file_dialog.is_some() => {}
+				OverlayCommand::PickFile { extensions } => {
+					let filter = FileFilter {
+						name: "Assets",
+						extensions: &extensions,
+					};
+					let dialog = Dialog::Open {
+						title: "Import asset",
+						directory: None,
+						filters: if extensions.is_empty() { &[] } else { &[filter] },
+						multiple: false,
+						folders: false,
+					};
+					match app.renderer_mut().open_dialog(&dialog) {
+						Ok(id) => self.file_dialog = Some(id),
+						Err(error) => log::warn!("{error}"),
 					}
 				}
 				OverlayCommand::SetClipboard(text) => {

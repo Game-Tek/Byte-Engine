@@ -138,6 +138,8 @@ struct BodyPayload {
 	elasticity: f32,
 	#[serde(default = "default_friction")]
 	friction: f32,
+	#[serde(default)]
+	rolling_friction: f32,
 	#[serde(default = "yes")]
 	rotates: bool,
 }
@@ -246,11 +248,13 @@ fn body(body: BodyPayload, loaded: &Loaded) -> Result<Body, String> {
 	let [x, y, z] = finite_vec3(body.velocity, "velocity")?;
 	let elasticity = unit_interval(body.elasticity, "elasticity")?;
 	let friction = non_negative(body.friction, "friction")?;
+	let rolling_friction = non_negative(body.rolling_friction, "rolling_friction")?;
 	Ok(Body::new(body_type, shape)
 		.with_mass(positive(body.mass, "mass")?)
 		.with_velocity(Vector::new(x, y, z))
 		.with_elasticity(elasticity)
 		.with_friction(friction)
+		.with_rolling_friction(rolling_friction)
 		.with_rotation(body.rotates))
 }
 

@@ -66,7 +66,7 @@ pub(crate) enum Scope {
 	Folders(Create),
 	/// The name of what's being created in the folder picked for it, which the search field holds.
 	Name { what: Create, folder: String },
-	/// The steps of adding dropped files, which the palette slides through.
+	/// The steps of adding dropped or picked files, which the palette slides through.
 	Import(Import),
 	/// The textures the open variant's `Texture2D` parameter this names can show, opened by clicking its value.
 	Textures(String),
@@ -323,6 +323,8 @@ pub(crate) enum Kind {
 	Setting(Accepts),
 	/// Opens the editor's main screen.
 	MainScreen,
+	/// Asks for a file in the system's file dialog, to add it as if it was dropped.
+	ImportAsset,
 	/// Lists the folders a new level can go in.
 	NewLevel,
 	/// Lists the folders a new material can go in.
@@ -385,6 +387,7 @@ impl Kind {
 			Self::Node => ADD_NODE,
 			Self::Setting(_) => OPEN_SETTING,
 			Self::MainScreen => MAIN_SCREEN,
+			Self::ImportAsset => IMPORT_ASSET,
 			Self::NewLevel => NEW_LEVEL,
 			Self::NewMaterial => NEW_MATERIAL,
 			Self::NewVariant => NEW_VARIANT,
@@ -575,6 +578,7 @@ impl Entry {
 			| Kind::Node
 			| Kind::Setting(_)
 			| Kind::MainScreen
+			| Kind::ImportAsset
 			| Kind::NewLevel
 			| Kind::NewMaterial
 			| Kind::NewVariant

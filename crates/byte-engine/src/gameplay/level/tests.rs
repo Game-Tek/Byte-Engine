@@ -488,6 +488,7 @@ fn a_body_that_names_a_hull_set_that_did_not_load_fails_the_spawn() {
 fn bodies_with_invalid_velocity_capsule_center_friction_or_elasticity_fail_the_spawn() {
 	for (problem, body_json) in [
 		("negative friction", r#"{ type: "dynamic", shape: { sphere: { radius: 0.5 } }, friction: -0.1 }"#),
+		("negative rolling friction", r#"{ type: "dynamic", shape: { sphere: { radius: 0.5 } }, rolling_friction: -0.1 }"#),
 		("infinite friction", r#"{ type: "dynamic", shape: { sphere: { radius: 0.5 } }, friction: 1e40 }"#),
 		("negative elasticity", r#"{ type: "dynamic", shape: { sphere: { radius: 0.5 } }, elasticity: -0.1 }"#),
 		("elasticity above 1", r#"{ type: "dynamic", shape: { sphere: { radius: 0.5 } }, elasticity: 1.5 }"#),
@@ -512,7 +513,7 @@ fn bodies_with_invalid_velocity_capsule_center_friction_or_elasticity_fail_the_s
 		&w,
 		r#"{ entities: [
 			{ components: { body: { type: "dynamic", shape: { sphere: { radius: 0.5 } }, friction: 0, elasticity: 0 } } },
-			{ components: { body: { type: "dynamic", shape: { sphere: { radius: 0.5 } }, friction: 2.5, elasticity: 1 } } },
+			{ components: { body: { type: "dynamic", shape: { sphere: { radius: 0.5 } }, friction: 2.5, rolling_friction: 0.1, elasticity: 1 } } },
 		] }"#,
 	)
 	.unwrap();

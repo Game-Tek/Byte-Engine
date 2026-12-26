@@ -67,6 +67,7 @@ fn make_body(body_type: BodyTypes, collision_shape: Shapes) -> PhysicsBody {
 		center_of_mass: Point::origin(),
 		elasticity: 0.0,
 		friction: 0.0,
+		rolling_friction: 0.0,
 		rotates: dynamic,
 		gravity: true,
 		handle: test_handle(),
@@ -81,6 +82,7 @@ impl PhysicsBody {
 	fn ang_vel(mut self, velocity: Vector) -> Self { self.angular_velocity = velocity; self }
 	fn shape(mut self, shape: Shapes) -> Self { self.collision_shape = shape; self }
 	fn friction(mut self, friction: f32) -> Self { self.friction = friction; self }
+	fn rolling_friction(mut self, rolling_friction: f32) -> Self { self.rolling_friction = rolling_friction; self }
 	fn rotates(mut self, rotates: bool) -> Self { self.rotates = rotates; self }
 	fn inv_mass(mut self, inv_mass: f32) -> Self { self.inv_mass = inv_mass; self }
 	fn ori(mut self, orientation: Orientation) -> Self { self.orientation = orientation; self }
@@ -574,6 +576,41 @@ fn a_sphere_rolls_down_a_floor_that_is_turned() {
 	let s = scene.slot(1);
 	assert!(s.position.x() < -0.3 && s.linear_velocity.x() < -0.5);
 	assert!(s.position.y() < 1.5 && s.position.y() > 0.5);
+}
+
+#[test]
+fn rolling_friction_brings_a_rolling_ball_to_rest_and_a_ball_without_it_rolls_on() {
+	let rolled = |rolling_friction: f32| {
+		let ball = sphere(pt(-3.0, 1.5, 0.0), v(1.0, 0.0, 0.0), 0.5).ang_vel(v(0.0, 0.0, -2.0));
+		let ball = ball.friction(1.0).rolling_friction(rolling_friction);
+		let scene = stepped(vec![ground().friction(1.0), ball], 3.0);
+		(scene.slot(1).position.x() + 3.0, scene.slot(1).linear_velocity.x())
+	};
+	let (free, speed) = rolled(0.0);
+	assert!(free > 2.9 && speed > 0.95, "{free} {speed}");
+	// It slows a ball that rolls without slipping by `coefficient * gravity / (1 + 2 / 5)`.
+	let (held, speed) = rolled(0.05);
+	assert_near(held, 0.5 / (0.05 * 16.0 / 1.4), 0.1);
+	assert_near(speed, 0.0, 0.01);
+}
+
+#[test]
+fn rolling_friction_holds_round_bodies_on_slopes_up_to_its_strength() {
+	let slid = |shape: Shapes, turned: Orientation, rolling_friction: f32| {
+		let slope = ground().rotates(true).friction(1.0).ori(rot([0.0, 0.0, 0.1]));
+		let start = pt(0.0, 1.0 / 0.1f32.cos() + 0.2 / 0.1f32.cos(), 0.0);
+		let round = sphere(start, Vector::zero(), 0.2).shape(shape).ori(turned);
+		let scene = stepped(vec![slope, round.friction(1.0).rolling_friction(rolling_friction)], 3.0);
+		(scene.slot(1).position - start).length()
+	};
+	let capsule = || Shapes::capsule(0.2, 1.4, Point::origin());
+	// Lying straight across the slope, and at an angle to it.
+	let lying = [rot([FRAC_PI_2, 0.0, 0.0]), rot([0.0, 0.6, 0.0]).compose(rot([FRAC_PI_2, 0.0, 0.0]))];
+	for (shape, turned) in [(Shapes::sphere(0.2), Orientation::identity()), (capsule(), lying[0]), (capsule(), lying[1])] {
+		let (held, let_go) = (slid(shape.clone(), turned, 0.2), slid(shape, turned, 0.02));
+		assert!(held < 0.05, "slid {held}");
+		assert!(let_go > 1.0, "slid only {let_go}");
+	}
 }
 
 #[test]
@@ -1360,6 +1397,7 @@ fn invalid_friction_elasticity_mass_and_shapes_never_poison_the_world() {
 	let nan_friction = scene.spawn(
 		Body::new(BodyTypes::Dynamic, Shapes::sphere(0.5))
 			.with_friction(f32::NAN)
+			.with_rolling_friction(f32::NAN)
 			.with_elasticity(-3.0),
 		pt(2.0, 0.45, 0.0),
 	);

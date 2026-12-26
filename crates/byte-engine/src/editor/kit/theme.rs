@@ -182,6 +182,20 @@ pub(crate) fn shelf(over: f32) -> [ConcreteLayer; 5] {
 	]
 }
 
+/// A sheet across the bottom of a [`shelf`], over what the shelf holds. Like the shelf, it has no line on its right.
+pub(crate) fn sheet() -> [ConcreteLayer; 3] {
+	let [_, fill, highlight, edge] = panel();
+	[fill, highlight, edge.stroke_sides([1.0, 0.0, 1.0, 0.0])]
+}
+
+/// The shadow a [`sheet`] throws up on what it lies over, for an element of its own under the sheet, so it can fade.
+pub(crate) fn sheet_shadow() -> [ConcreteLayer; 2] {
+	[
+		solid(hex(0x000000, 0.45)).drop_shadow([0.0, -4.0], 14.0),
+		solid(hex(0x000000, 0.5)).drop_shadow([0.0, -1.0], 4.0),
+	]
+}
+
 /// The shade inside a selected row that looks cut into its panel, equally deep along every edge.
 pub(crate) fn recess() -> [ConcreteLayer; 2] {
 	[

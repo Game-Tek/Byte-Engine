@@ -36,6 +36,8 @@ pub struct PhysicsBody {
 	pub(crate) center_of_mass: Point<LocalSpace>,
 	pub(crate) elasticity: f32,
 	pub(crate) friction: f32,
+	/// See [`crate::simulation::physics::Body::with_rolling_friction`].
+	pub(crate) rolling_friction: f32,
 	/// Whether contacts turn the body and its shape follows orientation; see [`crate::simulation::physics::Body::with_rotation`].
 	pub(crate) rotates: bool,
 	/// Whether gravity pulls the body. See [`crate::simulation::physics::Body::with_gravity`].
@@ -1036,6 +1038,7 @@ mod tests {
 			center_of_mass: Point::origin(),
 			elasticity: 0.0,
 			friction: 1.0,
+			rolling_friction: 0.0,
 			rotates: false,
 			gravity: true,
 			handle: crate::core::standalone::factory::<()>().create(()),

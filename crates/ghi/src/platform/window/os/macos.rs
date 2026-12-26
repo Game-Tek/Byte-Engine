@@ -264,9 +264,11 @@ define_class!(
 
 	// SAFETY: Every exported selector has the signature required by NSWindowDelegate and runs on the main thread.
 	unsafe impl NSWindowDelegate for WindowDelegate {
-		#[unsafe(method(windowWillClose:))]
-		fn window_will_close(&self, _notification: &NSNotification) {
+		/// Only reports it, as the other platforms do: the application closes the window if it wants to.
+		#[unsafe(method(windowShouldClose:))]
+		fn window_should_close(&self, _window: &NSWindow) -> bool {
 			self.push(Events::Close);
+			false
 		}
 
 		#[unsafe(method(windowDidMiniaturize:))]

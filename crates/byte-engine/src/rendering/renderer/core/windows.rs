@@ -81,6 +81,15 @@ impl Renderer {
 		self.app.as_mut().map_or(Ok(()), |app| app.wake_on_hid_changes(monitor))
 	}
 
+	/// The features of the open window created with `handle`, or none when there's no such window.
+	pub(crate) fn window_features(&self, handle: Handle) -> window::Features {
+		let sink = self.sink_of(handle).and_then(|sink| self.graph.sinks[sink].as_ref());
+		match sink.map(|sink| &sink.target) {
+			Some(SinkTarget::Window { features, .. }) => *features,
+			_ => window::Features::empty(),
+		}
+	}
+
 	/// Gives the window created with `handle` the features `features`, applying the ones that change at runtime.
 	///
 	/// Only [`window::Features::CAPTURE_CURSOR`] and [`window::Features::FILE_DROPS`] change on an open window; a change

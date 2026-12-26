@@ -301,9 +301,9 @@ says Cmd+F.
    CPU readable. It shows the values the texture bakes with, from its BEAD sidecar and directory defaults, or the
    defaults for its semantic when nothing sets them. Compression is left out for EXR images, which are
    never compressed. Click a switch, or click the coverage field and type a cutoff
-   from 0 to 1 or `off`, and the editor writes the change to the texture's sidecar, such as `rock_albedo.jpg.bead`,
-   creating it when it doesn't exist. Your application then bakes the texture again. The editor writes the sidecar
-   as plain JSON, so comments in it don't survive a change.
+   from 0 to 1 or `off`. Then click **Bake** over the picture, as for [a model](#change-a-models-settings). The editor
+   writes your changes to the texture's sidecar, such as `rock_albedo.jpg.bead`, creating it when it doesn't exist,
+   and your application bakes the texture again. The editor writes the sidecar as plain JSON, so comments in it don't survive a change.
 
 9. To start a new level, press K, pick **New level**, and pick the folder it goes in; `/` is the asset folder
    itself. To put it in a folder that doesn't exist yet, type the folder's path, such as `levels/arena`, and pick
@@ -385,14 +385,21 @@ impostor, hulls, and materials. To open the window again later, press Cmd+E and 
 2. To draw a material of the model with one of your variants, click its field under **Materials** and pick the variant.
    Pick **Generated** to go back to the material from the file.
 3. To go back to a group's defaults, click **Reset** beside its title.
+4. The preview blurs once a setting changes, since it still shows the model as it was. Change as many settings as you
+   want, then click **Bake** over the preview to see them all. To go back to the saved settings, click
+   **Undo changes**.
 
-Bright text is a value the model sets itself, and muted text is a default. The editor writes each change to the model's
-sidecar, such as `kit.glb.bead`, and your application bakes the model again, so its counts and picture follow. The line
+Bright text is a value the model sets itself, and muted text is a default. **Bake** writes your changes to the
+model's sidecar, such as `kit.glb.bead`, and your application bakes the model again, so its counts and picture follow. The line
 at the bottom of the drawer names the file. It's written as plain JSON, so comments in it don't survive a change.
 
 Settings that your project's bake ignores aren't listed. For example, lightmap UVs show only while
 `render.baked-gi.enabled = true` is in your configuration. A sidecar that already sets one keeps it, so it applies again
 once you turn the feature on.
+
+If you close the window before you bake, the editor asks what to do: **Bake and close**, **Discard**, or **Keep editing**.
+A material graph's window asks the same about changes you didn't save. The editor also stays open while a window has such
+changes. Quitting your application doesn't ask, and loses them.
 
 To read what a setting does, hold Cmd and click its name, or see [Sidecars](/docs/reference/assets#sidecars).
 

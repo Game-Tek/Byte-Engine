@@ -69,8 +69,8 @@ pub(crate) enum HostEvent {
 		scale: f32,
 		main: bool,
 	},
-	/// A resource window was closed by the OS.
-	WindowClosed(Handle),
+	/// The user asked the system to close a resource window, such as with its close button.
+	CloseRequested(Handle),
 	/// The window drew from the last [`OverlayCommand::PresentUi`], so the next render can follow it. `None` is the main
 	/// overlay.
 	UiAdopted { window: Option<Handle> },
@@ -514,9 +514,9 @@ impl OverlayHost {
 					window: id,
 					event: WindowEvents::Close,
 				} => {
-					if let Some(index) = self.resource_windows.iter().position(|r| r.id == Some(id)) {
-						let removed = self.resource_windows.remove(index);
-						let _ = self.events_tx.send(HostEvent::WindowClosed(removed.window));
+					// The window's interface answers it, once the user said what becomes of the changes made there.
+					if let Some(asked) = self.resource_windows.iter().find(|r| r.id == Some(id)) {
+						let _ = self.events_tx.send(HostEvent::CloseRequested(asked.window));
 						sent = true;
 					}
 				}
@@ -646,7 +646,9 @@ impl OverlayHost {
 					over,
 				} => {
 					let rect = utils::Extent::rectangle(extent[0], extent[1]);
-					let mut opened = Window::new(&title, rect).with_feature(Features::DECORATIONS);
+					let mut opened = Window::new(&title, rect)
+						.with_feature(Features::DECORATIONS)
+						.with_feature(Features::ASKS_TO_CLOSE);
 					if let Some((main, _)) = self.main_window.filter(|_| over) {
 						opened = opened.opening_over(main);
 					}

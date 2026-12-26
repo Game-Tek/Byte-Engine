@@ -692,6 +692,8 @@ signal. That's why the state is a wait and not a pair of events.
 - A layer with a placed focusable container ends every evaluation with a placed
   focused element. A focused element that was never a focusable container,
   such as a text field, keeps its focus.
+- A close request goes from the platform's window through `Engine::request_close` to the root component as
+  `Events::CloseRequested`. The engine never closes a window, so the interface can ask first.
 - An Enter accept actuates only the element focused from its press to its
   release, once per press however often the key repeats, and moves queued with
   it apply first.
@@ -708,6 +710,7 @@ these rules, and `directional_moves_go_to_the_nearest_focusable_container_in_lin
 `directional_moves_stay_in_the_focused_layer`, and
 `a_move_into_another_row_enters_it_at_its_first_tile_in_line` guard the moves, and
 `a_move_with_nowhere_to_go_sends_focus_blocked_up_the_tree` guards blocked moves, and
+`a_close_request_reaches_the_root_component` guards close requests, and
 `enter_actuates_the_element_focused_from_press_to_release` guards accepts, and
 `an_element_is_pressed_while_a_release_would_actuate_it` guards the pressed
 state.

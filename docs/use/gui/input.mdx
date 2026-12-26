@@ -105,6 +105,32 @@ See [Kept focus](/docs/reference/gui/focus#kept-focus) for which tile takes over
 picks the next container, and [Accept](/docs/reference/gui/focus#accept) for when
 Enter actuates.
 
+## Ask before a window closes
+
+When closing a window would lose work, have its interface answer the close button.
+
+1. Create the window with `Features::ASKS_TO_CLOSE`, so its close button only reports the request:
+
+   ```rust
+   let window = Window::new("Notes", extent).with_feature(Features::ASKS_TO_CLOSE);
+   ```
+
+2. When the window reports `Events::Close`, pass the request to its interface with `Engine::request_close`.
+
+3. In the root component, wait for the request and ask, or close at once when there's nothing to lose:
+
+   ```rust
+   loop {
+   	root.on(Events::CloseRequested).await;
+   	root.with(|app: &mut App| app.asks_to_close = true).await;
+   }
+   ```
+
+4. To close the window, send `CloseWindow` with its handle.
+
+The main window always quits the application, whatever its features. See
+[Windows](/docs/reference/rendering#windows).
+
 ## Walk a row of cards and keep the focused one in view
 
 A row or a column is a sequence: left and right in a row, or up and down in a

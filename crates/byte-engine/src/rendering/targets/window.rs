@@ -219,5 +219,8 @@ bitflags::bitflags! {
 		/// The window takes files dragged from other applications, which arrive in the window events as
 		/// [`ghi::platform::window::Event::Files`]. See [file drops](/docs/use/ghi/file-drops).
 		const FILE_DROPS = 0b1000;
+		/// The window's close button only sends [`ghi::platform::window::Events::Close`], so the application can ask about
+		/// unsaved work first. Close the window with [`CloseWindow`].
+		const ASKS_TO_CLOSE = 0b0100;
 	}
 }

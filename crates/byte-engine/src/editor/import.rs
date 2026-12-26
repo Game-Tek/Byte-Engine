@@ -596,6 +596,15 @@ pub(super) mod tests {
 			self.act(shell::ShellAction::EditSetting((path, value)));
 		}
 
+		/// Presses the only open resource window's close button.
+		fn close(&mut self) {
+			let window = self.runtime.resources[0].window;
+			// The window's last frame reached the screen, so it draws the next one.
+			self.events.send(HostEvent::UiAdopted { window: Some(window) }).unwrap();
+			self.events.send(HostEvent::CloseRequested(window)).unwrap();
+			self.settle();
+		}
+
 		/// The assets whose windows are open.
 		pub(in crate::editor) fn windows(&self) -> Vec<&str> {
 			self.runtime
@@ -831,6 +840,7 @@ pub(super) mod tests {
 		assert_eq!(texture.preview.source, [1, 1]);
 
 		project.set(&["image", "mips"], Some(false.into()));
+		project.act(shell::ShellAction::BakeSettings);
 		assert!(project.asset("props/Wood.png.bead").is_some());
 		project.act(shell::ShellAction::RemoveImport);
 		assert!(!project.directory.join("assets/props/Wood.png").exists());
@@ -924,24 +934,74 @@ pub(super) mod tests {
 		assert_eq!(project.asset("props/kit.gltf.bead"), None);
 
 		project.set(&["lods", "max_levels"], Some(3.into()));
+		assert_eq!(project.asset("props/kit.gltf.bead"), None, "a change waits for the bake");
+		assert_eq!(project.model().source.settings["lods"]["max_levels"], 3, "and shows already");
+		project.act(shell::ShellAction::BakeSettings);
 		let saved = |project: &Project| -> serde_json::Value {
 			serde_json::from_str(&project.asset("props/kit.gltf.bead").expect("the settings are saved")).unwrap()
 		};
 		assert_eq!(saved(&project), serde_json::json!({ "lods": { "max_levels": 3 } }));
 		let max_levels = |project: &mut Project| project.model().source.settings["lods"]["max_levels"].clone();
 		assert_eq!(max_levels(&mut project), 3);
-		assert!(!project.model().baking);
+		assert!(!project.model().changes.baking);
 
-		// A value the bake would refuse isn't saved, and the window says why.
+		// A value the bake would refuse isn't kept, and the window says why.
 		project.set(&["lods", "max_levels"], Some(99.into()));
+		assert!(project.model().changes.waiting().is_empty());
 		assert_eq!(saved(&project), serde_json::json!({ "lods": { "max_levels": 3 } }));
 		assert_eq!(max_levels(&mut project), 3);
 		let toasts = toasts(project.window());
 		assert!(toasts[0].contains("`lods.max_levels`"), "{toasts:?}");
 
 		project.set(&["lods", "max_levels"], None);
-		assert_eq!(saved(&project), serde_json::json!({}));
 		assert_eq!(max_levels(&mut project), 8, "the default is back");
+		project.act(shell::ShellAction::UndoSettings);
+		assert_eq!(max_levels(&mut project), 3);
+		project.set(&["lods", "max_levels"], None);
+		project.act(shell::ShellAction::BakeSettings);
+		assert_eq!(saved(&project), serde_json::json!({}));
+	}
+
+	#[test]
+	fn a_window_with_changes_asks_before_it_closes() {
+		let mut project = Project::new("closing");
+		let file = project.export("kit.gltf", &model(&["Chair"]));
+		project.drop_into(&file, "props/");
+		project.set(&["lods", "max_levels"], Some(3.into()));
+
+		project.close();
+		assert_eq!(project.windows(), ["props/kit.gltf"]);
+		assert!(project.window().layers.asks_to_close());
+		project.act(shell::ShellAction::KeepOpen);
+		assert!(!project.window().layers.asks_to_close());
+		assert_eq!(project.model().changes.waiting().len(), 1, "the changes are still there");
+
+		// Closing the editor would close the window with it.
+		project.runtime.state.toggle(&mut project.runtime.ui.engine);
+		project.settle();
+		assert!(project.runtime.state.host.is_open() && project.window().layers.asks_to_close());
+
+		project.act(shell::ShellAction::SaveAndClose);
+		assert!(project.windows().is_empty(), "it closes once the changes are saved");
+		let saved: serde_json::Value = serde_json::from_str(&project.asset("props/kit.gltf.bead").unwrap()).unwrap();
+		assert_eq!(saved, serde_json::json!({ "lods": { "max_levels": 3 } }));
+	}
+
+	#[test]
+	fn a_window_closes_at_once_without_changes_or_when_they_are_discarded() {
+		let mut project = Project::new("discarding");
+		let file = project.export("kit.gltf", &model(&["Chair"]));
+		project.drop_into(&file, "props/");
+		project.set(&["lods", "max_levels"], Some(3.into()));
+		project.close();
+		project.act(shell::ShellAction::DiscardChanges);
+		assert!(project.windows().is_empty());
+		assert_eq!(project.asset("props/kit.gltf.bead"), None);
+
+		project.runtime.state.open_mesh("props/kit.gltf");
+		project.settle();
+		project.close();
+		assert!(project.windows().is_empty());
 	}
 
 	#[test]
@@ -957,7 +1017,7 @@ pub(super) mod tests {
 				.queue(shell::ShellAction::EditSetting((path, Some(value))));
 			project.runtime.step();
 		}
-		project.settle();
+		project.act(shell::ShellAction::BakeSettings);
 		let saved: serde_json::Value = serde_json::from_str(&project.asset("kit.gltf.bead").unwrap()).unwrap();
 		assert_eq!(saved, serde_json::json!({ "lods": { "max_levels": 4, "lock_borders": true } }));
 	}
@@ -968,6 +1028,7 @@ pub(super) mod tests {
 		let file = project.export("kit.gltf", &model(&["Chair"]));
 		project.drop_into(&file, "props/");
 		project.set(&["lods", "enabled"], Some(false.into()));
+		project.act(shell::ShellAction::BakeSettings);
 		project.model().pick("Chair");
 		project.act(shell::ShellAction::CreateParts);
 		assert!(project.asset("props/Chair.mesh.bead").is_some());

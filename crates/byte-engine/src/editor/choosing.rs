@@ -303,6 +303,8 @@ impl EditorRuntime {
 				id: id.to_owned(),
 				preview,
 				settings,
+				saved: settings,
+				changes: Default::default(),
 				created: created.unwrap_or_default(),
 			}),
 			Err(error) => {

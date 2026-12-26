@@ -627,23 +627,40 @@ impl AssetManager {
 		})
 	}
 
-	/// Describes the glTF, FBX, or mesh part `id`: what it holds, and the settings it bakes with. Bakes nothing.
+	/// Describes the glTF, FBX, or mesh part `id`: what it holds, and the settings it bakes with, as they would be with
+	/// `changes` made. Bakes and writes nothing, and fails when the asset couldn't bake with the changes.
 	///
-	/// Change one of the settings with [`Self::set_setting`].
-	pub async fn model(&self, id: &str) -> Result<asset::ModelSource, String> {
-		let own = self.own_settings(id).await?;
+	/// Next, make the changes with [`Self::set_settings`].
+	pub async fn model(&self, id: &str, changes: &[SettingChange]) -> Result<asset::ModelSource, String> {
+		let own = if changes.is_empty() {
+			self.own_settings(id).await?
+		} else {
+			Some(self.changed_settings(id, changes).await?)
+		};
 		gltf::describe_model(self.storage_backend.as_ref(), ResourceId::new(id), own, self.ignored_settings(id)).await
 	}
 
-	/// Sets the key at `path` in the settings of the image, model, or mesh part `id`, or removes it for `None`, which
-	/// brings back what the asset inherits.
+	/// Makes `changes` to the settings of the image, model, or mesh part `id`, in order and in one write.
 	///
-	/// The change goes to the asset's sidecar, created when missing, or to a mesh part's own file. The file is written as
-	/// JSON, so its comments are lost. Fails without writing when the asset couldn't bake with the result. Read the
-	/// settings back with [`Self::image_settings`] or [`Self::model`].
-	pub async fn set_setting(&self, id: &str, path: &[&str], value: Option<serde_json::Value>) -> Result<(), String> {
+	/// They go to the asset's sidecar, created when missing, or to a mesh part's own file. The file is written as JSON,
+	/// so its comments are lost. Fails without writing when the asset couldn't bake with the result. Read the settings
+	/// back with [`Self::image_settings`] or [`Self::model`].
+	pub async fn set_settings(&self, id: &str, changes: &[SettingChange]) -> Result<(), String> {
+		let own = self.changed_settings(id, changes).await?;
+		let text = serde_json::to_string_pretty(&own).map_err(|error| {
+			format!("The settings of '{id}' could not be written ({error}). The most likely cause is a value JSON can't hold. Report it as a bug.")
+		})?;
+		self.storage_backend.write(&settings_file(id), text.as_bytes()).await
+	}
+
+	/// The settings the asset `id` would have of its own with `changes` made, once a bake would take them.
+	async fn changed_settings(&self, id: &str, changes: &[SettingChange]) -> Result<asset::BEADType, String> {
 		let url = ResourceId::new(id);
-		let own = asset::settings::with_setting(self.own_settings(id).await?, path, value)?;
+		let mut own = self.own_settings(id).await?.unwrap_or_else(|| serde_json::json!({}));
+		for (path, value) in changes {
+			let path: Vec<_> = path.iter().map(String::as_str).collect();
+			own = asset::settings::with_setting(Some(own), &path, value.clone())?;
+		}
 		let checked = match url.get_asset_type().to_ascii_lowercase().as_str() {
 			"png" | "jpg" | "jpeg" | "exr" => asset::settings::check_image_settings(&own),
 			"gltf" | "glb" | "fbx" | gltf::MESH_PART_ASSET_TYPE => {
@@ -653,16 +670,14 @@ impl AssetManager {
 			_ => Err("only images and models have settings a tool can change".to_string()),
 		};
 		checked.map_err(|problem| {
+			let named: Vec<_> = changes.iter().map(|(path, _)| format!("`{}`", path.join("."))).collect();
 			format!(
-				"The setting `{}` of '{id}' wasn't changed: {problem}. The most likely cause is a value outside what the setting takes. Give one the assets reference lists. See {}.",
-				path.join("."),
+				"The settings of '{id}' can't change {}: {problem}. The most likely cause is a value outside what the setting takes. Give one the assets reference lists. See {}.",
+				named.join(", "),
 				crate::online_docs_url("reference/assets#sidecars")
 			)
 		})?;
-		let text = serde_json::to_string_pretty(&own).map_err(|error| {
-			format!("The settings of '{id}' could not be written ({error}). The most likely cause is a value JSON can't hold. Report it as a bug.")
-		})?;
-		self.storage_backend.write(&settings_file(id), text.as_bytes()).await
+		Ok(own)
 	}
 
 	/// Reads the settings the asset `id` has of its own, or `None` when it has no file for them.
@@ -1908,6 +1923,7 @@ use super::{
 	validation::ResourceValidator,
 	workers::AssetWorkers,
 };
+use crate::asset::settings::SettingChange;
 use crate::{
 	Model, PostProcess, ProcessedAsset, Link,
 	asset::{

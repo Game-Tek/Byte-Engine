@@ -263,7 +263,7 @@ impl AssetManager {
 	/// skipped. Fails without writing when a node can't be a part; [`Self::model`] says which can. Next, request a
 	/// returned ID to bake it.
 	pub async fn create_model_parts(&self, id: &str, nodes: &[String]) -> Result<Vec<ModelPart>, String> {
-		let model = self.model(id).await?;
+		let model = self.model(id, &[]).await?;
 		for node in nodes {
 			let problem = match model.nodes.iter().find(|listed| listed.name == *node) {
 				Some(listed) => listed.problem.clone(),
@@ -602,7 +602,7 @@ mod tests {
 		assert_eq!((id.as_str(), created.pop().as_deref()), ("props/chair.fbx", Some("props/chair.fbx")));
 		assert!(!created.is_empty() && created.iter().all(|id| textures.iter().any(|texture| *id == format!("props/{texture}"))));
 
-		let model = project.assets.model("props/chair.fbx").await.unwrap();
+		let model = project.assets.model("props/chair.fbx", &[]).await.unwrap();
 		assert!(model.nodes.iter().any(|node| node.triangles > 0) && !model.materials.is_empty());
 		// Parts are made of a glTF's nodes only.
 		assert!(model.nodes.iter().all(|node| node.problem == Some(crate::asset::PartProblem::Format)));
@@ -658,7 +658,7 @@ mod tests {
 		listed.sort_by_key(|part| created.iter().position(|created| created == part));
 		assert_eq!(listed, created);
 		assert_eq!(
-			project.assets.model(&created[0].id).await.unwrap().part.as_deref(),
+			project.assets.model(&created[0].id, &[]).await.unwrap().part.as_deref(),
 			Some("Chair")
 		);
 

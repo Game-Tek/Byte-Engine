@@ -210,7 +210,8 @@ impl<Space> Search<Space> {
 /// How near the origin a simplex's nearest point has to be to count as the origin.
 const ORIGIN_REACH: f32 = 0.0001;
 
-/// Relative progress threshold below which a new support point is treated as rounding noise.
+/// How far a new support point has to reach past the nearest point, as a share of how far it is from the origin, not to
+/// count as rounding noise.
 const FURTHER_REACH: f32 = 1e-6;
 
 /// How near a ray's point has to come to a shape, along the ray, to count as meeting it.
@@ -259,10 +260,12 @@ fn close_in<Space>(
 		if along < 0.0 && along * along > reach * reach * nearest.distance_squared {
 			break;
 		}
-		// Test progress along the support direction rather than distance shrinkage (sliding on flat faces hides distance deltas),
-		// scaled by point magnitudes to absorb floating-point rounding.
-		if along + nearest.distance_squared <= FURTHER_REACH * (nearest.distance_squared + point.difference().length_squared())
-		{
+		// Test progress along the support direction rather than distance shrinkage (sliding on flat faces hides distance deltas).
+		// Both sides carry the length of `direction`. Rounding grows with the lengths of the two vectors of the dot
+		// product, so the noise has to be scaled by both: the square of the point's length alone hides centimeters of
+		// progress over a floor that is a hundred meters wide.
+		let noise = FURTHER_REACH * (nearest.distance_squared * point.difference().length_squared()).sqrt();
+		if along + nearest.distance_squared <= noise {
 			break;
 		}
 
@@ -885,6 +888,22 @@ mod tests {
 		assert_vec_near(c.point_on_a() - c.point_on_b(), v(0.1, 0.0, 0.0), 1e-6);
 		assert_f32_near(c.point_on_a().x(), 1.0, 1e-6);
 		assert!(c.point_on_a().y().abs() <= 0.6);
+	}
+
+	#[test]
+	fn a_tilted_capsule_gets_the_depth_of_its_lower_end_on_a_box_of_any_width() {
+		let (radius, half, depth) = (0.05, 0.21, 0.01);
+		for width in [4.0, 20.0, 100.0, 1000.0] {
+			let floor = aligned_box([-width, -1.0, -width], [width, 0.0, width]);
+			for tilt in [0.05f32, 0.1, 0.2, 0.4] {
+				let along = v(tilt.cos() * 0.8, tilt.sin(), tilt.cos() * 0.6) * half;
+				let middle = pt(-1.1, radius - depth + along.y(), 1.6);
+				let segment = |d: Vector<LocalSpace>| middle + along * 1.0f32.copysign(d.dot(along));
+				let c = rounded_shapes_contact(floor, 0.0, segment, radius)
+					.unwrap_or_else(|| panic!("no contact at a tilt of {tilt} on a floor {width} wide"));
+				assert_contact_near(&c, [0.0, 1.0, 0.0], depth, 1e-3);
+			}
+		}
 	}
 
 	#[test]

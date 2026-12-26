@@ -16,9 +16,12 @@ use math::{Point, Vector};
 
 use crate::{
 	core::execution::alley::{AlleyId, BatchOwned, Claim, ConcreteLane, LaneCells, LaneRanges, PairBatches, RangeOwned, Stage},
-	simulation::physics::dynabit::{
-		body::PhysicsBody,
-		contact::{Contact, Contacts, Side},
+	simulation::physics::{
+		collider::Shapes,
+		dynabit::{
+			body::PhysicsBody,
+			contact::{Contact, Contacts, Side},
+		},
 	},
 };
 
@@ -118,7 +121,8 @@ pub(super) struct BodyState {
 	moments: f32x4,
 	/// Off-diagonal symmetric world inverse inertia `(xy, xz, yz)`, followed by friction.
 	products: f32x4,
-	/// The linear velocity the body has before any contact changes it.
+	/// The linear velocity the body has before any contact changes it, followed by the lever, in meters, that the push
+	/// on the body holds it back from rolling with.
 	linear_velocity: f32x4,
 }
 
@@ -176,6 +180,13 @@ impl BodyState {
 		} else {
 			0.0
 		};
+		// Only round shapes roll, about the middle of the round part that touches.
+		let radius = match &body.collision_shape {
+			Shapes::Sphere { radius } | Shapes::Capsule { radius, .. } => *radius,
+			_ => 0.0,
+		};
+		let lever = body.rolling_friction * radius;
+		let lever = if lever.is_finite() { lever.max(0.0) } else { 0.0 };
 		let with = |[x, y, z]: [f32; 3], last: f32| f32x4::from_array([x, y, z, last]);
 		Self {
 			center: with(
@@ -184,7 +195,7 @@ impl BodyState {
 			),
 			moments: with(moments, elasticity),
 			products: with(products, friction),
-			linear_velocity: with(body.linear_velocity.to_array(), 0.0),
+			linear_velocity: with(body.linear_velocity.to_array(), lever),
 		}
 	}
 
@@ -219,6 +230,8 @@ struct WideSide {
 	inverse_inertia: [WideVector; 3],
 	elasticity: f32x4,
 	friction: f32x4,
+	/// See [`BodyState::linear_velocity`].
+	lever: f32x4,
 	/// The contact point on this body.
 	point: WideVector,
 }
@@ -231,9 +244,10 @@ impl WideSide {
 		let [x, y, z, inverse_mass] = columns(bodies.map(|body| body.center));
 		let [xx, yy, zz, elasticity] = columns(bodies.map(|body| body.moments));
 		let [xy, xz, yz, friction] = columns(bodies.map(|body| body.products));
+		let [vx, vy, vz, lever] = columns(bodies.map(|body| body.linear_velocity));
 		Self {
 			center: WideVector { x, y, z },
-			linear_velocity: coordinates(bodies.map(|body| body.linear_velocity)),
+			linear_velocity: WideVector { x: vx, y: vy, z: vz },
 			angular_velocity: coordinates(motions.map(|motion| motion.0[3])),
 			inverse_mass,
 			inverse_inertia: [
@@ -243,6 +257,7 @@ impl WideSide {
 			],
 			elasticity,
 			friction,
+			lever,
 			point: WideVector::from_lanes(sides.map(|side| side.point.to_array())),
 		}
 	}
@@ -402,6 +417,23 @@ pub(crate) struct WideContact {
 	shares: [f32x4; 2],
 	/// Accumulated `[normal, tangent0, tangent1, shift]` impulses so later passes can clamp/undo excess.
 	applied: [[AtomicU32; WIDTH]; 4],
+	/// What holds the bodies back from rolling, for a group with a body that has rolling friction.
+	rolling: Option<WideRolling>,
+}
+
+/// The `WideRolling` struct holds what [`solve`] needs to keep the bodies of a group of contacts from rolling over each
+/// other, about the group's two friction directions.
+///
+/// It follows the rolling resistance of Box2D (<https://box2d.org/documentation/md_simulation.html>).
+struct WideRolling {
+	/// How much of a turning push, in newton-meters for each newton, the push that holds the bodies apart allows.
+	lever: f32x4,
+	/// For each body and direction, how a unit turning push about the direction changes the body's spin.
+	turns: [[WideVector; 2]; 2],
+	/// Effective inertia about any axis across the normal, or zero when neither body turns about one.
+	mass: f32x4,
+	/// Accumulated turning pushes, as in [`WideContact::applied`].
+	applied: [[AtomicU32; WIDTH]; 2],
 }
 
 impl WideContact {
@@ -517,14 +549,30 @@ fn prepare(
 		let raw = f32x4::from_array(last.map(|last| last[direction]));
 		(solvable[direction] & raw.is_finite()).select(raw, zero)
 	});
-	let limit = (friction * pushes).simd_max(zero);
-	let length = (held[0] * held[0] + held[1] * held[1]).sqrt();
-	let scale = (length.simd_gt(zero) & length.simd_gt(limit)).select(limit / length, one);
-	let held = held.map(|held| held * scale);
+	let held = limited(held, friction * pushes);
 	let raw_elasticity = a.elasticity * b.elasticity;
 	let elasticity = raw_elasticity
 		.is_finite()
 		.select(raw_elasticity.simd_max(zero).simd_min(one), zero);
+	let lever = a.lever.simd_max(b.lever);
+	let rolling = lever.simd_gt(zero).any().then(|| {
+		let about = [across, directions[2]];
+		let turns = [
+			about.map(|direction| transform(&a.inverse_inertia, direction)),
+			about.map(|direction| transform(&b.inverse_inertia, direction)),
+		];
+		// A push about one direction also turns a capsule that lies at an angle to it about the other, by almost as
+		// much. Solving each with its own inertia overshoots there and keeps limbs turning, so both take one that
+		// covers the two together.
+		let ease = about[0].dot(turns[0][0] + turns[1][0]) + about[1].dot(turns[0][1] + turns[1][1]);
+		let turnable = movable & ease.is_finite() & ease.simd_gt(f32x4::splat(f32::EPSILON));
+		WideRolling {
+			lever,
+			turns,
+			mass: turnable.select(one / ease, zero),
+			applied: Default::default(),
+		}
+	});
 	let contact = WideContact {
 		bodies,
 		corners,
@@ -547,6 +595,7 @@ fn prepare(
 			held[1].to_array().map(|push| AtomicU32::new(push.to_bits())),
 			Default::default(),
 		],
+		rolling,
 	};
 
 	// What held the bodies in the last step is where the passes start from.
@@ -557,14 +606,39 @@ fn prepare(
 	contact
 }
 
-/// Runs one projected Gauss-Seidel pass on `contact`: clamps normal impulse >= 0, friction to Coulomb cone, and shifts overlaps without adding velocity.
+/// Returns the pushes along two directions across each other, shortened together where they are longer than `limit`.
+#[inline]
+fn limited(pushes: [f32x4; 2], limit: f32x4) -> [f32x4; 2] {
+	let zero = f32x4::splat(0.0);
+	let limit = limit.simd_max(zero);
+	let length = (pushes[0] * pushes[0] + pushes[1] * pushes[1]).sqrt();
+	let scale = (length.simd_gt(zero) & length.simd_gt(limit)).select(limit / length, f32x4::splat(1.0));
+	pushes.map(|push| push * scale)
+}
+
+/// Returns the impulses that `lanes` keep between passes.
+#[inline]
+fn load<const N: usize>(lanes: &[[AtomicU32; WIDTH]; N]) -> [f32x4; N] {
+	lanes
+		.each_ref()
+		.map(|lanes| f32x4::from_array(lanes.each_ref().map(|value| f32::from_bits(value.load(Ordering::Relaxed)))))
+}
+
+/// Keeps `impulses` in `lanes` for the next pass.
+#[inline]
+fn store<const N: usize>(lanes: &[[AtomicU32; WIDTH]; N], impulses: [f32x4; N]) {
+	for (lanes, impulses) in lanes.iter().zip(impulses) {
+		for (lane, impulse) in lanes.iter().zip(impulses.to_array()) {
+			lane.store(impulse.to_bits(), Ordering::Relaxed);
+		}
+	}
+}
+
+/// Runs one projected Gauss-Seidel pass on `contact`: clamps normal impulse >= 0, friction to Coulomb cone, and rolling to its lever, and shifts overlaps without adding velocity.
 fn solve(contact: &WideContact, bodies: &mut BatchOwned<'_, BodyMotion, WIDTH>) {
 	let zero = f32x4::splat(0.0);
 	let mut motions = gather(bodies.get(&contact.bodies));
-	let mut applied = contact
-		.applied
-		.each_ref()
-		.map(|lanes| f32x4::from_array(lanes.each_ref().map(|value| f32::from_bits(value.load(Ordering::Relaxed)))));
+	let mut applied = load(&contact.applied);
 
 	let pushed = (applied[0] + (closing_speed(contact, &motions, 0) + contact.parting) * contact.masses[0]).simd_max(zero);
 	push(contact, &mut motions, 0, pushed - applied[0]);
@@ -573,13 +647,24 @@ fn solve(contact: &WideContact, bodies: &mut BatchOwned<'_, BodyMotion, WIDTH>) 
 	// Friction acts in a plane, so the two directions are limited together, by length.
 	let wanted =
 		[1, 2].map(|direction| applied[direction] + closing_speed(contact, &motions, direction) * contact.masses[direction]);
-	let limit = (contact.friction * applied[0]).simd_max(zero);
-	let length = (wanted[0] * wanted[0] + wanted[1] * wanted[1]).sqrt();
-	let scale = (length.simd_gt(zero) & length.simd_gt(limit)).select(limit / length, f32x4::splat(1.0));
-	for (wanted, direction) in wanted.into_iter().zip([1, 2]) {
-		let held = wanted * scale;
+	for (held, direction) in limited(wanted, contact.friction * applied[0]).into_iter().zip([1, 2]) {
 		push(contact, &mut motions, direction, held - applied[direction]);
 		applied[direction] = held;
+	}
+
+	// Rolling is held back the same way, by turning pushes about the directions that friction acts along.
+	if let Some(rolling) = &contact.rolling {
+		let applied_turns = load(&rolling.applied);
+		let spin = motions[0].angular - motions[1].angular;
+		let wanted =
+			[0, 1].map(|direction| applied_turns[direction] + spin.dot(contact.directions[direction + 1]) * rolling.mass);
+		let held = limited(wanted, rolling.lever * applied[0]);
+		for direction in 0..2 {
+			let turn = held[direction] - applied_turns[direction];
+			motions[0].angular = motions[0].angular - rolling.turns[0][direction] * turn;
+			motions[1].angular = motions[1].angular + rolling.turns[1][direction] * turn;
+		}
+		store(&rolling.applied, held);
 	}
 
 	// The bodies' shifts so far may already have closed part of the overlap, or opened it further.
@@ -591,11 +676,7 @@ fn solve(contact: &WideContact, bodies: &mut BatchOwned<'_, BodyMotion, WIDTH>) 
 	motions[1].shift = motions[1].shift + normal * (shift * contact.shares[1]);
 	applied[3] = shifted;
 
-	for (lanes, applied) in contact.applied.iter().zip(applied) {
-		for (lane, applied) in lanes.iter().zip(applied.to_array()) {
-			lane.store(applied.to_bits(), Ordering::Relaxed);
-		}
-	}
+	store(&contact.applied, applied);
 	scatter(bodies, &contact.bodies, motions);
 }
 

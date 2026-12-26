@@ -124,7 +124,8 @@ fn between(start: Point, end: Point) -> Transform {
 
 Create the body, then an anchor from the body to the bone. The anchor's offset
 is where the bone is relative to the body, which `relative_to` returns, so the
-bone stays in place as physics takes over:
+bone stays in place as physics takes over. Rolling friction lets a limb that
+lies on its side come to rest instead of rolling on:
 
 ```rust
 /// Creates the body of `limb`, which poses its bone from now on.
@@ -144,6 +145,7 @@ fn create_limb(
 			Body::new(BodyTypes::Dynamic, shape)
 				.with_mass(limb.mass)
 				.with_friction(0.8)
+				.with_rolling_friction(0.05)
 				.with_velocity(velocity),
 		)
 		.with(place.clone())
@@ -278,6 +280,7 @@ To check where the limbs' shapes and joints are,
 ## Rust API
 
 - [`Anchor`](/docs/api/latest/byte_engine/gameplay/anchor/Anchor)
+- [`Body::with_rolling_friction`](/docs/api/latest/byte_engine/simulation/physics/body/Body#method.with_rolling_friction)
 - [`Bone`](/docs/api/latest/byte_engine/animation/system/Bone)
 - [`Constraint`](/docs/api/latest/byte_engine/simulation/physics/constraint/Constraint)
 - [`Resistance`](/docs/api/latest/byte_engine/simulation/physics/constraint/Resistance)

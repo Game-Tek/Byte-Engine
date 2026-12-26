@@ -15,6 +15,7 @@ pub struct Body {
 	pub(crate) center_of_mass: Point<LocalSpace>,
 	pub(crate) elasticity: f32,
 	pub(crate) friction: f32,
+	pub(crate) rolling_friction: f32,
 	pub(crate) rotates: bool,
 	pub(crate) gravity: bool,
 }
@@ -40,6 +41,7 @@ impl Body {
 			shape,
 			elasticity: 0.1,
 			friction: 0.5,
+			rolling_friction: 0.0,
 			rotates: true,
 			gravity: body_type == BodyTypes::Dynamic,
 		}
@@ -67,12 +69,22 @@ impl Body {
 
 	/// Returns this payload with replacement collision friction, clamped to finite non-negative values (invalid values become `0`).
 	pub fn with_friction(self, friction: f32) -> Self {
-		let friction = if friction.is_finite() && friction > 0.0 {
-			friction
-		} else {
-			0.0
-		};
-		Self { friction, ..self }
+		Self {
+			friction: finite_or_zero(friction),
+			..self
+		}
+	}
+
+	/// Returns this payload with a replacement rolling friction, clamped to finite non-negative values (invalid values become `0`).
+	///
+	/// It is how steep a slope, as the tangent of its angle, a [`Shapes::Sphere`] or a [`Shapes::Capsule`] rests on
+	/// instead of rolling down. Give a little, such as `0.05`, to round bodies that have to come to rest, such as the
+	/// limbs of a ragdoll. The other shapes ignore it.
+	pub fn with_rolling_friction(self, rolling_friction: f32) -> Self {
+		Self {
+			rolling_friction: finite_or_zero(rolling_friction),
+			..self
+		}
 	}
 
 	/// Returns this payload with the body rotating or not.
@@ -103,6 +115,11 @@ impl Body {
 	pub fn center_of_mass(&self) -> Point<LocalSpace> {
 		self.center_of_mass
 	}
+}
+
+/// Returns `value`, or zero when it is negative or not finite.
+fn finite_or_zero(value: f32) -> f32 {
+	if value.is_finite() { value.max(0.0) } else { 0.0 }
 }
 
 /// The `BodyTypes` enum selects how a physics body responds to forces and collisions.

@@ -26,6 +26,7 @@ it builds on is in [World and messages](/docs/reference/world).
 | Center of mass | The capsule's center, the hull's center of mass, the hull set's center of mass, or the origin for a sphere or box | Collider space | Spin is about it. |
 | Elasticity | 0.1 | | A pair's restitution is the product of both elasticities. |
 | Friction | 0.5 | | A pair's friction is the product of both frictions. |
+| Rolling friction | 0 | Share of the radius | Slows a sphere or a capsule that rolls. Other shapes ignore it. See [Contacts](#contacts). |
 | Rotates | True | | When off, the body never turns and its shape collides upright, for characters. |
 | Gravity | On for dynamic bodies, off for the others | | Whether gravity pulls the body. A static body ignores it. |
 | Angular velocity | Zero | rad/s | Not settable at creation. |
@@ -140,6 +141,7 @@ count counterclockwise for someone the axis points at.
 | Continuous collision | A body that moves more than half its thinnest reach in one step gets swept bounds and time-of-impact contacts, so it can't pass through a thin wall. |
 | Restitution | The product of both elasticities, applied only when the closing speed exceeds 1 m/s. |
 | Friction | The product of both frictions, limited by the normal push. |
+| Rolling friction | Stops the bodies from turning relative to each other about any axis across the normal, with a torque of at most the normal push times a lever. The lever is the larger of each body's rolling friction times its radius. Spin about the normal isn't slowed. |
 | Overlap | Resolved by a position shift of 20 percent of the depth beyond 5 mm, at most 5 cm per step, split by inverse mass, with no velocity change. |
 | Angular speed | Capped at 30 rad/s by contacts. |
 | Order | Constraints are solved before each contact pass, so contacts have the last word. |

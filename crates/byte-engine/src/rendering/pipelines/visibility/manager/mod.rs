@@ -1016,6 +1016,8 @@ struct VisibilityWorld {
 	instances_stale: bool,
 	/// Set when a primitive moved or changed resident LODs so next frame follows and re-picks only those slots.
 	instances_moved: bool,
+	/// Meshes baked again since they loaded, which load again once no load of theirs is in flight.
+	rebaked_meshes: Vec<MeshKey>,
 	/// The mesh primitives whose resident detail levels changed this frame, kept across frames to reuse its room.
 	refreshed_lods: HashSet<(MeshKey, u32)>,
 	/// The slots of the instance table that changed since each frame sequence's copy was last brought up to date.
@@ -1337,6 +1339,7 @@ impl VisibilityPipelineManager {
 				instance_kept: Vec::new(),
 				instances_stale: true,
 				instances_moved: false,
+				rebaked_meshes: Vec::new(),
 				refreshed_lods: HashSet::default(),
 				stale_records: std::array::from_fn(|_| 0..0),
 				stale_work: [true; ghi::MAX_FRAMES_IN_FLIGHT],
@@ -1571,6 +1574,14 @@ impl VisibilityWorld {
 
 	/// Removes only the lifecycle state this handle owns; new handles need no cleanup.
 	fn remove_mesh_instance(&mut self, handle: Handle) {
+		if self.withdraw_mesh_instance(handle) {
+			self.material_parameters.release_entity(handle);
+		}
+	}
+
+	/// Stops drawing `handle`'s mesh but keeps the material parameters set on it, for an instance that comes back.
+	/// Returns whether it had one.
+	fn withdraw_mesh_instance(&mut self, handle: Handle) -> bool {
 		let ranges = &self.geometry.ranges;
 		// Deformed ranges can return immediately; backends order future writes after in-flight reads.
 		let Some(materials) = self.scene.remove_renderable(handle, |range| {
@@ -1579,13 +1590,42 @@ impl VisibilityWorld {
 				.unwrap_or_else(|error| error.into_inner())
 				.give_back_deformed_vertices(range);
 		}) else {
-			return;
+			return false;
 		};
 		self.instances_changed();
-		self.material_parameters.release_entity(handle);
 		if let Some(materials) = materials {
 			self.readiness.remove_renderable(materials);
 		}
+		true
+	}
+
+	/// Loads every rebaked mesh again. Its instances wait for the new geometry as if they were just created, so none
+	/// reads detail levels or primitives the rebake changed.
+	fn reload_rebaked_meshes(&mut self) {
+		// Acceleration structures can't release a mesh's bottom level yet, so a mesh rays may hit keeps its geometry.
+		if self.acceleration_structures.is_some() {
+			self.rebaked_meshes.clear();
+			return;
+		}
+		let mut rebaked = std::mem::take(&mut self.rebaked_meshes);
+		rebaked.retain(|&mesh| {
+			// A mesh released since then loads the new geometry when something uses it again.
+			let Some(source) = self.loader.mesh_source(mesh).cloned() else {
+				return false;
+			};
+			// What is still loading may hold the old geometry, so it finishes first.
+			if self.loader.mesh(mesh).is_none() || !self.mesh_residencies.release(mesh) {
+				return true;
+			}
+			for handle in self.scene.renderables.resident(mesh) {
+				self.withdraw_mesh_instance(handle);
+				self.scene.renderables.wait(handle, mesh);
+			}
+			self.loader.release_mesh(mesh);
+			self.loader.request_mesh(source);
+			false
+		});
+		self.rebaked_meshes = rebaked;
 	}
 
 	/// Updates entity LOD tables for `refreshed_lods` and marks those slots for re-picking next frame.

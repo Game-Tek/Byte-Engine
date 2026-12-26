@@ -77,6 +77,16 @@ impl Renderables {
 		waiting
 	}
 
+	/// Returns the instances that draw `mesh`, to withdraw before it's released. It looks at every instance, so call it
+	/// only for something rare, such as a development rebake.
+	pub(crate) fn resident(&self, mesh: MeshKey) -> Vec<Handle> {
+		self.instances
+			.iter()
+			.filter(|(_, state)| matches!(state, RenderableState::Resident { mesh: key, .. } if *key == mesh))
+			.map(|(handle, _)| *handle)
+			.collect()
+	}
+
 	/// Returns one instance to remove through normal cleanup after its mesh fails to load.
 	pub(crate) fn waiter(&self, mesh: MeshKey) -> Option<Handle> {
 		self.waiting.get(&mesh)?.last().copied()
@@ -140,6 +150,22 @@ mod tests {
 
 	const FIRST: MeshKey = MeshKey::Resource(1);
 	const SECOND: MeshKey = MeshKey::Resource(2);
+
+	#[test]
+	fn a_rebaked_mesh_takes_back_only_the_instances_that_draw_it() {
+		let mut instances = Renderables::default();
+		let [a, b, waiting] = std::array::from_fn(|_| Handle::new());
+		instances.insert_resident(a, FIRST);
+		instances.insert_resident(b, SECOND);
+		instances.wait(waiting, FIRST);
+		assert_eq!(instances.resident(FIRST), [a]);
+
+		instances.remove(a);
+		instances.wait(a, FIRST);
+		assert!(instances.resident(FIRST).is_empty());
+		assert_eq!(instances.mesh_ready(FIRST), [waiting, a]);
+		assert_eq!(instances.uses.expired(1_000), None, "Its instances still use it.");
+	}
 
 	#[test]
 	fn completion_adopts_only_instances_waiting_for_its_mesh() {

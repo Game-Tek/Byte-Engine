@@ -283,6 +283,13 @@ goes. `MeshUses` decides it, for every mesh and from one count:
 - `release_mesh` also calls `LoaderClient::forget`, so the next request for the
   mesh loads it again, whether the render thread or a lane makes it.
 
+A mesh that a development build bakes again takes the same way out. The loader
+reports it as `MeshRebaked`, and `reload_rebaked_meshes` waits for its loads in
+flight, moves its instances back to waiting, releases it, and requests it again.
+Don't swap the geometry under the instances instead: a rebake can change how
+many primitives and detail levels a mesh has, and an instance's records and
+residency slots depend on both.
+
 A change here must keep these true:
 
 - A mesh is released only when nothing uses it and no load of it or of its

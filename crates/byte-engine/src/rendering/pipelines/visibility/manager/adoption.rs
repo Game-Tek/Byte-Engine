@@ -45,6 +45,11 @@ impl VisibilityWorld {
 					}
 					instances_changed = true;
 				}
+				VisibilityLoaderEvent::MeshRebaked { key } => {
+					if !self.rebaked_meshes.contains(&key) {
+						self.rebaked_meshes.push(key);
+					}
+				}
 				VisibilityLoaderEvent::MeshLevelsLoaded { key, primitives } => {
 					for levels in &primitives {
 						if levels.block.is_some() {
@@ -199,6 +204,7 @@ impl VisibilityWorld {
 					if dropped > 0 {
 						instances_changed = true;
 					}
+					self.rebaked_meshes.retain(|rebaked| *rebaked != key);
 					warn!(
 						"Visibility mesh {key:?} could not be loaded, so its {dropped} renderables are not drawn. The most likely cause is a missing or invalid mesh asset. Fix the asset, then create the renderables again. {error}"
 					);
@@ -209,6 +215,7 @@ impl VisibilityWorld {
 			}
 		}
 		self.resource_events = events;
+		self.reload_rebaked_meshes();
 		self.refresh_entity_lods();
 		// Every replacement is in its slot now, so nothing binds the images it replaced.
 		self.loader.delete_replaced_images(frame);

@@ -71,6 +71,7 @@ A change to this path must keep these rules:
 A system that holds the proof must reload every resource it requests through it.
 The pipeline compiler recompiles a pipeline when its pipeline or shader ID is published, but nothing recompiles when the shared DXIL variant list changes, so `dxil_variants` requests it through the waiting `ResourceManager`.
 The visibility loader reloads a material whose variant was published, including one still loading when the update arrived.
+The visibility pipeline reloads a mesh that was published, as [How unused meshes are released](/docs/develop/rendering/loading#how-unused-meshes-are-released) describes.
 
 The tests `refreshing_requests_answer_with_the_stored_record_and_publish_the_fresh_one` and `refreshing_requests_wait_for_a_resource_the_store_does_not_hold` in `resource_manager.rs` guard the first two rules.
 

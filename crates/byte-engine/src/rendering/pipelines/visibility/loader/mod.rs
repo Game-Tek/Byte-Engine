@@ -434,6 +434,10 @@ pub(crate) enum CompiledAssembledShader {
 
 /// The `VisibilityLoaderEvent` enum is the renderer's complete view of visibility resource loading.
 pub(crate) enum VisibilityLoaderEvent {
+	/// A requested mesh was baked again, so what is resident, or still loading, is out of date.
+	MeshRebaked {
+		key: MeshKey,
+	},
 	/// `key`'s mesh is resident; read it with [`VisibilityLoaderClient::mesh`].
 	MeshReady {
 		key: MeshKey,
@@ -618,6 +622,12 @@ impl VisibilityLoaderClient {
 		key
 	}
 
+	/// Returns where `key`'s mesh loads from, once something requested it and until it's released. A generated mesh
+	/// has none.
+	pub(crate) fn mesh_source(&self, key: MeshKey) -> Option<&MeshSource> {
+		self.mesh_sources.get(&key)
+	}
+
 	/// Returns `key`'s mesh when it is resident.
 	pub(crate) fn mesh(&self, key: MeshKey) -> Option<&MeshData> {
 		self.meshes.get(&key)
@@ -781,7 +791,7 @@ impl VisibilityLoaderClient {
 		let frame_index = frame.key().frame_index();
 		self.retired_ranges.give_back_completed(frame_index, &self.geometry_ranges);
 		self.next_frame = frame_index + 1;
-		self.reload_rebaked_materials();
+		self.follow_rebakes(events);
 
 		while let Some(event) = self.client.poll() {
 			events.push(match event {
@@ -1020,9 +1030,17 @@ impl VisibilityLoaderClient {
 		}
 	}
 
-	/// Reloads resident materials whose variants were rebaked, and flags in-flight loads to reload once resident.
-	fn reload_rebaked_materials(&mut self) {
+	/// Reloads resident materials whose variants were rebaked, flags in-flight loads to reload once resident, and
+	/// reports rebaked meshes, whose instances the caller must take away first.
+	fn follow_rebakes(&mut self, events: &mut Vec<VisibilityLoaderEvent>) {
 		while let Some(update) = self.resource_updates.read() {
+			if update.class() == "Mesh" {
+				let key = MeshSource::Resource(update.id().into()).key();
+				if self.mesh_sources.contains_key(&key) {
+					events.push(VisibilityLoaderEvent::MeshRebaked { key });
+				}
+				continue;
+			}
 			if update.class() != "Variant" {
 				continue;
 			}

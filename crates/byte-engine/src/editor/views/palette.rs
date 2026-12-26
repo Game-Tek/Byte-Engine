@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
+use serde::{Deserialize, Serialize};
 
 use crate::configuration::{Accepts, Parameter};
 use crate::core::handle::Handle;
@@ -523,6 +524,41 @@ impl Entry {
 	}
 }
 
+/// The `Recent` struct is an entry the palette was used for, by what still names it in the next run, which
+/// [`PersistentState`](crate::editor::persistence::PersistentState) keeps it for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Recent {
+	label: String,
+	/// What choosing the entry does, as the purpose of its icon; see [`Kind::icon`].
+	action: String,
+	/// The entity the entry stands for, which tells it from others of its name until the application closes.
+	#[serde(skip)]
+	entity: Option<Handle>,
+}
+
+impl Recent {
+	pub(crate) fn new(entry: &Entry) -> Self {
+		Self {
+			label: entry.label.clone(),
+			action: entry.kind.icon().to_owned(),
+			entity: match entry.kind {
+				Kind::Entity(entity) => Some(entity),
+				_ => None,
+			},
+		}
+	}
+
+	/// Whether `entry` is the one that was used.
+	pub(crate) fn names(&self, entry: &Entry) -> bool {
+		self.label == entry.label
+			&& self.action == entry.kind.icon()
+			&& match (self.entity, entry.kind) {
+				(Some(used), Kind::Entity(entity)) => used == entity,
+				_ => true,
+			}
+	}
+}
+
 /// The `State` struct is what the palette shows, which the editor changes and the shell draws.
 #[derive(Default)]
 pub(crate) struct State {
@@ -569,30 +605,27 @@ impl State {
 	}
 
 	/// The palette's `scope` over `entries`, with an empty search, which lists those of `recent` it finds first.
-	/// `recent` is what was used most recently in any scope, newest first, by label and kind.
-	pub(crate) fn new(scope: Scope, entries: Vec<Entry>, recent: &[(String, Kind)]) -> Self {
-		// Only what this scope finds is listed: a recent mesh isn't a setting's recent.
-		let recent = recent
-			.iter()
-			.filter_map(|(label, kind)| entries.iter().position(|entry| entry.label == *label && entry.kind == *kind))
-			.collect();
+	/// `recent` is what was used most recently in any scope, newest first.
+	pub(crate) fn new(scope: Scope, entries: Vec<Entry>, recent: &[Recent]) -> Self {
 		let mut state = Self {
 			scope,
-			entries,
-			recent,
 			..Self::default()
 		};
-		state.find();
+		state.replace_entries(entries, recent);
 		state
 	}
 
 	/// Replaces the palette's entries once an async asset listing arrives, preserving the current search query.
-	pub(crate) fn replace_entries(&mut self, entries: Vec<Entry>, recent: &[(String, Kind)]) {
-		self.recent = recent
-			.iter()
-			.filter_map(|(label, kind)| entries.iter().position(|entry| entry.label == *label && entry.kind == *kind))
-			.collect();
+	pub(crate) fn replace_entries(&mut self, entries: Vec<Entry>, recent: &[Recent]) {
 		self.entries = entries;
+		self.recent.clear();
+		// Only what this scope finds is listed: a recent mesh isn't a setting's recent.
+		for used in recent {
+			// Entities from an earlier run can share a name, and each stands for another one of it.
+			let entry = (self.entries.iter().enumerate())
+				.position(|(index, entry)| used.names(entry) && !self.recent.contains(&index));
+			self.recent.extend(entry);
+		}
 		self.find();
 	}
 
@@ -909,13 +942,11 @@ mod tests {
 		let entries = ["a.glb", "b.glb", "c.glb"].map(|id| Entry::new(id, Kind::Mesh)).to_vec();
 		// A setting used last belongs to another scope, so it isn't listed here.
 		let recent = [
-			(
-				"render.lod.bias".to_string(),
-				Kind::Setting(crate::configuration::Accepts::Bool),
-			),
-			("c.glb".to_string(), Kind::Mesh),
-			("b.glb".to_string(), Kind::Mesh),
-		];
+			Entry::new("render.lod.bias", Kind::Setting(crate::configuration::Accepts::Bool)),
+			Entry::new("c.glb", Kind::Mesh),
+			Entry::new("b.glb", Kind::Mesh),
+		]
+		.map(|entry| Recent::new(&entry));
 		let mut state = State::new(Scope::Place, entries, &recent);
 		assert_eq!(labels(&state), ["c.glb", "b.glb", "a.glb"]);
 

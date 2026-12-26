@@ -333,8 +333,6 @@ pub(crate) struct EditorState {
 	saving: saving::Saving,
 	/// The palette result the pointer pressed, until it leaves the palette or is released.
 	palette_press: Option<usize>,
-	/// What the palette was last used for, newest first, by label and kind.
-	recent: Vec<(String, views::palette::Kind)>,
 	/// Reads palette thumbnails on the inspector's background lane.
 	thumbnails: thumbnails::ThumbnailLoader,
 	/// Scratch buffer of thumbnail IDs that arrived this iteration.
@@ -437,7 +435,6 @@ impl EditorRuntime {
 				history: interaction::history::History::default(),
 				saving: saving::Saving::default(),
 				palette_press: None,
-				recent: Vec::new(),
 				thumbnails: thumbnails::ThumbnailLoader::default(),
 				thumbnail_arrived: Vec::new(),
 				preparing: preparing::Preparing::default(),
@@ -3585,6 +3582,51 @@ mod tests {
 		let (next, _events, _toggle) = editor_at(&inspector, &path);
 		let _ = std::fs::remove_dir_all(path.parent().unwrap());
 		assert_eq!((next.ui.engine.ctx().tool, next.ui.engine.ctx().snap), set);
+	}
+
+	#[test]
+	fn the_palette_lists_what_was_used_in_the_last_run_first() {
+		use views::palette::{Entry, Scope};
+
+		let bus = MessageBus::default();
+		bus.observe().expect("observe bus");
+		let world = bus.new_scope("editor-recent-test");
+		let inspector = EntityHandle::from(DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		));
+		world.create(Name::new("main camera")).with(Transform::identity()).with(Camera::new());
+		for name in ["crate", "crate", "lamp"] {
+			world.create(Name::new(name)).with(Transform::identity());
+		}
+		let path = persistence::test_path();
+		let listed = |runtime: &mut EditorRuntime, scope: Scope| -> Vec<Entry> {
+			let engine = &mut runtime.ui.engine;
+			runtime.state.open_palette(engine, None, scope);
+			engine.ctx().layers.palette().unwrap().results.clone()
+		};
+		let labels = |entries: &[Entry]| entries.iter().map(|entry| entry.label.clone()).collect::<Vec<_>>();
+
+		let (mut runtime, _events, toggle) = editor_at(&inspector, &path);
+		toggle(&mut runtime);
+		let entities = listed(&mut runtime, Scope::Entities);
+		let crates: Vec<_> = entities.iter().filter(|entry| entry.label == "crate").cloned().collect();
+		let light = listed(&mut runtime, Scope::Place).into_iter().nth(2).unwrap();
+		// Both crates were looked at, the second one last.
+		for entry in [&crates[0], &light, &crates[1]] {
+			runtime.state.pick_entry(&mut runtime.ui.engine, entry);
+		}
+		assert_eq!(listed(&mut runtime, Scope::Entities)[..2], [crates[1].clone(), crates[0].clone()]);
+
+		let (mut runtime, _events, toggle) = editor_at(&inspector, &path);
+		toggle(&mut runtime);
+		assert_eq!(listed(&mut runtime, Scope::Place)[0], light);
+		let entities = listed(&mut runtime, Scope::Entities);
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+		assert_eq!(labels(&entities)[..2], ["crate", "crate"]);
+		assert_ne!(entities[0], entities[1], "each stands for an entity of its own");
 	}
 
 	#[test]

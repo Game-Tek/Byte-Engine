@@ -1226,7 +1226,7 @@ impl EditorRuntime {
 						&& let Some(palette) = engine.ctx_mut().layers.palette_mut()
 						&& palette.scope == load.scope
 					{
-						palette.replace_entries(entries, &self.state.recent);
+						palette.replace_entries(entries, &self.state.persistent.recent);
 					}
 				}
 				_ => {}

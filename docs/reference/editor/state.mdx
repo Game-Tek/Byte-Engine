@@ -24,6 +24,7 @@ ignored.
 | `configuration` | An object that maps the full name of a [runtime setting](/docs/reference/parameters#runtime-settings), such as `render.lod.bias`, to a Boolean, a number, or a string. Names are flat: nested objects aren't accepted. | No setting is changed at startup. |
 | `camera` | The view of the editor's camera, as an object with `position`, `scale`, and `orientation`, in the form a [level](/docs/reference/assets/levels) gives a transform. | The editor opens on the game's camera. |
 | `gizmo` | An object with the [gizmo settings](#gizmo-settings). | Each setting has its default. |
+| `recent` | An array of the [palette entries used most recently](#palette-history), newest first. | The palette lists no entry first. |
 
 ### Gizmo settings
 
@@ -41,6 +42,19 @@ Each member of `gizmo` is optional too.
 Members written with a dot are inside the `snap` object. A step of another size
 counts as the nearest one listed.
 
+### Palette history
+
+Each item of `recent` is an object, and both of its members are required. The
+editor keeps the 32 newest items, and one item for each entry.
+
+| Member | Value |
+| --- | --- |
+| `label` | What the entry stands for: an asset's ID, a setting's full name, a folder, an entity's name, or a command's text. |
+| `action` | What picking the entry does, such as `"place-mesh"`, `"open-setting"`, or `"find-entity"`. |
+
+An item that matches no entry, such as a deleted asset's, isn't listed. Entities
+that share a name are told apart only until the application closes.
+
 ## What is saved
 
 | Event | Effect on the file |
@@ -49,6 +63,7 @@ counts as the nearest one listed.
 | A system refuses the setting | None. |
 | The console, the inspector, or a [startup source](/docs/reference/parameters#sources) sets a setting | None. |
 | The editor closes, or the application closes while the editor is open | `camera` holds the editor camera's view. If the editor's camera never took over from the game's, `camera` keeps its value. |
+| An entry is picked in the palette, or dragged out of it | `recent` lists the entry first. The names given to new assets, and the answers about files that already exist, aren't kept. |
 | The gizmo's tool or snapping changes, in the toolbar or the palette | `gizmo` holds the tool and every snap setting. |
 
 ## What is restored
@@ -58,6 +73,7 @@ counts as the nearest one listed.
 | `configuration` | The application starts | Each entry is a [startup parameter](/docs/reference/parameters#sources) that replaces the value `config.json` gives, and that environment variables and process arguments replace. An `unattended` run ignores the entries. A name no system reads has no effect and stays in the file. |
 | `camera` | The editor opens | The editor's camera takes over from the game's at this view, once the scene has a camera. |
 | `gizmo` | The application starts | The editor's toolbar has this tool and snapping. |
+| `recent` | The application starts | The palette lists these entries first while its search is empty, each where the open palette offers it. |
 
 An entry stays in `configuration` until it's removed from the file.
 

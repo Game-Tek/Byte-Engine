@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::configuration::{ConfigurationValue, resolve_application_path};
 use crate::editor::interaction::gizmo::{SnapConfig, Tool};
+use crate::editor::views::palette::Recent;
 use crate::simulation::space::Transform;
 
 /// The `PersistentState` struct carries what the user set in the editor from one run to the next.
@@ -25,6 +26,8 @@ pub(crate) struct PersistentState {
 	pub(crate) camera: Option<Transform>,
 	/// How the gizmo was last set up.
 	pub(crate) gizmo: GizmoSettings,
+	/// What the palette was used for most recently, newest first, which it lists before anything's typed.
+	pub(crate) recent: Vec<Recent>,
 }
 
 /// The `GizmoSettings` struct groups what the user picks about the gizmo, so it comes back as they left it.
@@ -103,6 +106,7 @@ pub(super) fn test_path() -> PathBuf {
 mod tests {
 	use super::*;
 	use crate::editor::interaction::gizmo::SnapGrid;
+	use crate::editor::views::palette::{Entry, Kind};
 	use crate::math::{Point, Scale, orientation_from_direction};
 
 	fn read_text(text: &str) -> Result<PersistentState, String> {
@@ -130,6 +134,7 @@ mod tests {
 				orientation_from_direction(direction),
 			)),
 			gizmo: gizmo_settings(),
+			recent: vec![Recent::new(&Entry::new("props/chair.glb", Kind::Mesh))],
 		};
 		state.write(&path).unwrap();
 		let read = PersistentState::read(&path).unwrap();
@@ -137,6 +142,7 @@ mod tests {
 
 		assert_eq!(read.configuration, state.configuration);
 		assert_eq!(read.gizmo, state.gizmo);
+		assert_eq!(read.recent, state.recent);
 		let (read, written) = (read.camera.unwrap(), state.camera.unwrap());
 		assert_eq!(read.get_position(), written.get_position());
 		let view = |transform: &Transform| crate::math::direction_from_orientation(transform.get_orientation()).into_vector();

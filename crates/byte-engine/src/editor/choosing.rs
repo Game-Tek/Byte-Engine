@@ -112,16 +112,21 @@ impl EditorState {
 		engine
 			.ctx_mut()
 			.layers
-			.push(Layer::Palette(views::palette::State::new(scope, immediate, &self.recent)));
+			.push(Layer::Palette(views::palette::State::new(scope, immediate, &self.persistent.recent)));
 	}
 
-	/// Puts `entry` first among what the palette was used for.
+	/// Puts `entry` first among what the palette was used for, in this run and the next.
 	pub(super) fn remember(&mut self, entry: &views::palette::Entry) {
 		const KEPT: usize = 32;
-		self.recent
-			.retain(|(label, kind)| !(*label == entry.label && *kind == entry.kind));
-		self.recent.insert(0, (entry.label.clone(), entry.kind));
-		self.recent.truncate(KEPT);
+		let used = views::palette::Recent::new(entry);
+		let recent = &mut self.persistent.recent;
+		if recent.first() == Some(&used) {
+			return;
+		}
+		recent.retain(|other| !other.names(entry));
+		recent.insert(0, used);
+		recent.truncate(KEPT);
+		self.save_persistent();
 	}
 
 	/// Sets the setting being typed to the picked or typed value, and closes it with the palette that found it.

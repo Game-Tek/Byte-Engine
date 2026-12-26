@@ -13,6 +13,10 @@ impl AssetHandler for EXRAssetHandler {
 			|| r#type.eq_ignore_ascii_case("image/x-exr")
 	}
 
+	fn imports(&self) -> &'static [&'static str] {
+		&["exr"]
+	}
+
 	fn classes(&self, _: &str) -> &'static [&'static str] {
 		&["Image"]
 	}

@@ -86,6 +86,8 @@ pub enum PartProblem {
 	Skinned,
 	/// Neither the node nor one under it draws anything.
 	Empty,
+	/// The model isn't a glTF, which is the only format parts are made of.
+	Format,
 }
 
 impl std::fmt::Display for PartProblem {
@@ -106,6 +108,9 @@ impl std::fmt::Display for PartProblem {
 			),
 			Self::Empty => formatter.write_str(
 				"the node has no mesh to draw. The most likely cause is an empty, a light, a camera, or a hull node. Pick a node that holds a mesh or has one under it.",
+			),
+			Self::Format => formatter.write_str(
+				"the model isn't a glTF. The most likely cause is an FBX, which parts can't be made of. Export the model as `.glb`.",
 			),
 		}
 	}

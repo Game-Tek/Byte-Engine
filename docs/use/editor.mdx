@@ -252,7 +252,7 @@ says Cmd+K.
    the knob snaps to the nearest one when you let go.
 
    Open a texture to see it with its size in pixels in the drawer. Scroll over the picture to zoom in or out.
-   Textures show from their PNG or JPEG source files, so a build without sources finds none.
+   Textures show from their PNG, JPEG, or EXR source files, so a build without sources finds none.
 
    When you zoom in on a mesh or a texture until it's wider than the room between the drawers, the drawers slide away
    so it can use the whole window, and they come back once you zoom out until it fits again. What you look at stays
@@ -300,37 +300,38 @@ says Cmd+K.
     drag a wire, its plug pulls into the nearest socket that takes its type, and letting go plugs it in there. Press Escape in the window, or close it, when you're done. Undo and redo apply
     to the scene, in the game's window.
 
-## Add a model to your project
+## Add files to your project
 
-Bring a glTF model into your asset folder without leaving the editor. This works in development builds, on macOS,
-Windows, and Wayland.
+Bring models, images, videos, sounds, and fonts into your asset folder without leaving the editor. This works in
+development builds, on macOS, Windows, and Wayland. For every format you can add, see
+[Files from outside a project](/docs/reference/assets#files-from-outside-a-project).
 
-1. Drag one or more `.glb` or `.gltf` files from your file manager over the game's window while the editor is open. A
-   pane of glass covers the window and says what a drop does. It's green when the editor can take the files, and red
-   when none of them is a model.
-2. Drop the files. The pane shrinks into the palette, which asks for a folder once it has read them. A model that can't
-   be added says why here, before you pick anything.
+1. Drag one or more files from your file manager over the game's window while the editor is open. A pane of glass covers
+   the window and says what a drop does. It's green when the editor can take the files, and red when it can't take any.
+2. Drop the files. The pane shrinks into the palette, which asks for a folder once it has read them. A file that can't be
+   added says why here, before you pick anything.
 3. Pick the folder they go in; `/` is the asset folder itself. To put them in a folder that doesn't exist yet, type its
    path, such as `props/kitchen`, and pick the **New folder** row. The line under the folders says what the files hold.
 
-   The editor copies each model with the buffers and textures it names, and bakes it. For one model, the palette grows
-   into the model's own window, which says that the model is on its way until it's baked. On Wayland, the desktop decides
-   where that window opens. Several models are listed in a message once they're ready.
+   The editor copies each file with those it names, such as a model's textures, so you only need to drop the model. For
+   one model or image, the palette grows into a window of its own with the file's settings. On Wayland, the desktop
+   decides where that window opens. For anything else, the palette says what it's preparing, and a message tells you when
+   it's ready.
 4. If the folder already has one of the files with other contents, choose what to do. **Pick another folder** leaves the
-   old file alone. **Replace** writes over it, which you can't undo. The settings you gave the old model stay.
+   old file alone. **Replace** writes over it, which you can't undo. The settings you gave the old file stay.
 
 Press Escape while the palette reads the files to add nothing.
 
-A `.gltf` that reads a file from outside its own folder isn't added. Export that model as `.glb`, which holds everything
-in one file.
+A file that reads another from outside its own folder isn't added. Export it again with that file beside it. For a model,
+you can also export a `.glb`, which holds everything in one file.
 
-To take a model back out, click **Remove import** in the window the drop opened, then click it again within a few
+To take a file back out, click **Remove import** in the window the drop opened, then click it again within a few
 seconds. It deletes the files that the drop and that window created, for good. Only a window opened by a drop has the
 button, and not one that replaced a file. Closing the window keeps everything.
 
 ### Change a model's settings
 
-A glTF model's window lists its settings in the drawer on the right: detail levels, precision, lightmap UVs, images,
+A glTF or FBX model's window lists its settings in the drawer on the right: detail levels, precision, lightmap UVs, images,
 impostor, hulls, and materials. To open the window again later, press Cmd+E and type the model's name.
 
 1. Click a switch to turn a setting on or off, or a field to change its value. The switch beside a group's title turns
@@ -365,7 +366,8 @@ When one file holds many objects, make each an asset of its own, so you can plac
 4. In the game's window, press Cmd+A, type the part's name, and pick it. Then click where it goes.
 
 Export the model again and its parts follow, as long as their nodes keep their names. A node without a name, one that
-shares its name, and one that's skinned can't be parts, and the list says which it is. A part has settings of its own:
+shares its name, and one that's skinned can't be parts, and the list says which it is. Only glTF models have parts, so
+export an FBX as `.glb` to make some. A part has settings of its own:
 open its window to change them. What it doesn't set comes from the model. See
 [Mesh parts](/docs/reference/assets/mesh-parts).
 

@@ -73,7 +73,7 @@ pub(crate) fn generated_material_key_for_id(
 }
 
 /// Reads what the sidecar settings `spec` of the model `url` bind its material `name` to.
-fn fbx_material_binding(spec: Option<&Value>, url: ResourceId<'_>, name: &str) -> Result<Option<MaterialBinding>, String> {
+pub(super) fn fbx_material_binding(spec: Option<&Value>, url: ResourceId<'_>, name: &str) -> Result<Option<MaterialBinding>, String> {
 	let scope = TemplateScope {
 		model_id: url.as_ref(),
 		material: name,
@@ -83,7 +83,7 @@ fn fbx_material_binding(spec: Option<&Value>, url: ResourceId<'_>, name: &str) -
 
 /// Returns the material `key` names in `scene`, if any, and the name a BEAD sidecar overrides it by. Unnamed materials
 /// use the `default` override key.
-fn fbx_material_for_key(scene: &ufbx::Scene, key: MaterialKey) -> (Option<&ufbx::Material>, &str) {
+pub(super) fn fbx_material_for_key(scene: &ufbx::Scene, key: MaterialKey) -> (Option<&ufbx::Material>, &str) {
 	let material = match key {
 		MaterialKey::Default => None,
 		MaterialKey::Material(index) => scene.materials.as_ref().get(index as usize).map(AsRef::as_ref),

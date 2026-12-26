@@ -166,6 +166,10 @@ impl AssetHandler for VideoFlipbookAssetHandler {
 		matches!(r#type, "mov" | "mp4")
 	}
 
+	fn imports(&self) -> &'static [&'static str] {
+		&["mov", "mp4"]
+	}
+
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, id: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let spec = context.load_sidecar(id).await?;
 		let settings = video_settings(spec.as_ref()).map_err(|error| {

@@ -22,9 +22,9 @@ const TICK: f32 = 14.0;
 /// The room at a row's ends.
 const PADDING: f32 = 6.0;
 
-/// Whether the parts list shows `node`: one without anything to draw could never be a part.
+/// Whether the parts list shows `node`: one without anything to draw, or not from a glTF, could never be a part.
 pub(super) fn listed(node: &ModelNode) -> bool {
-	node.problem != Some(PartProblem::Empty)
+	!matches!(node.problem, Some(PartProblem::Empty | PartProblem::Format))
 }
 
 /// Declares a row for each of the open model's nodes under `list`, `width` wide.
@@ -154,7 +154,7 @@ async fn node_row(ctx: &mut EvaluationContext<Shell>, node: ModelNode, width: f3
 			Some(PartProblem::Unnamed) => "no name".to_owned(),
 			Some(PartProblem::Repeated(count)) => format!("{count} share the name"),
 			Some(PartProblem::Skinned) => "skinned".to_owned(),
-			Some(PartProblem::Missing | PartProblem::Empty) => String::new(),
+			Some(PartProblem::Missing | PartProblem::Empty | PartProblem::Format) => String::new(),
 		};
 		detail.update_text(|t| t.content(line)).await;
 	}

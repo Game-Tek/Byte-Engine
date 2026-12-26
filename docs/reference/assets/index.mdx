@@ -106,10 +106,34 @@ The standard graphics setup bakes these formats:
 - `.particles` [GPU particle systems](/docs/reference/assets/particles), which bake into generated shaders and pipelines
 - `.terrain.bead` [terrains](/docs/reference/assets/terrain), which bake a height map into a tree of node meshes
 - LUT assets
+- IES light profiles
 - TrueType and OpenType fonts
 - [Vector images](/docs/reference/assets/svg)
 - WAV and OGG audio
 - standalone `.besl` shaders with `.besl.bead` stage metadata
+
+### Files from outside a project
+
+A tool that adds a file to a project, such as the editor when files are dropped on it, takes these formats. Every other
+source is written inside a project, since it names the project's own assets.
+
+| Kind | Extensions | Files that come with it |
+| --- | --- | --- |
+| Models | `glb`, `gltf` | The buffers and images it names |
+| Models | `fbx` | The textures its materials draw with, unless they're inside the file |
+| Stages | `usd`, `usda`, `usdc` | Every layer it reaches, in any variant |
+| Images | `png`, `jpg`, `jpeg`, `exr`, `svg` | None |
+| Videos | `mov`, `mp4` | None |
+| Light profiles and color tables | `ies`, `lut`, `cube` | None |
+| Sounds | `wav`, `ogg` | None |
+| Fonts | `ttf`, `otf` | None |
+
+| Rule | Behavior |
+| --- | --- |
+| Extension | Read without regard to case, and written in lowercase. |
+| Name | A file whose name holds `#`, `:`, or another character that IDs reserve isn't added. |
+| Files that come with it | Keep their places relative to the file. One that's missing, or outside the file's folder, keeps the file from being added. |
+| Existing files | The same contents are left alone. Other contents are replaced only when the user says so. |
 
 ## JSON5
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::asset::{handler::implementations::models::model_holds, import::Outline};
 
 /// Maps imported FBX skeleton indices into a compatible canonical skeleton by unique node name.
 pub(crate) fn canonical_animation_node_map(source: &SkeletonModel, target: &SkeletonModel) -> Result<Vec<u32>, String> {
@@ -212,6 +213,28 @@ impl FBXAssetHandler {
 impl AssetHandler for FBXAssetHandler {
 	fn can_handle(&self, r#type: &str) -> bool {
 		r#type.eq_ignore_ascii_case("fbx")
+	}
+
+	fn imports(&self) -> &'static [&'static str] {
+		&["fbx"]
+	}
+
+	fn outline(&self, name: ResourceId<'_>, bytes: &[u8]) -> Result<Outline, String> {
+		// Everything but the geometry and the keys, which the bake reads.
+		let scene = load_fbx_scene_with(bytes, name.as_ref(), true)
+			.map_err(|error| format!("{error} The most likely cause is a damaged file. Export it again."))?;
+		// An image inside the FBX needs no file, and the bake reads none that no material draws with.
+		let files = std::iter::zip(&scene.textures, fbx_image_semantics(&scene))
+			.filter(|(texture, semantic)| semantic.is_some() && texture.content.is_empty())
+			.filter_map(|(texture, _)| fbx_texture_source_path(texture).map(str::to_string))
+			.collect();
+		Ok(Outline {
+			holds: model_holds(
+				scene.nodes.iter().filter(|node| node.mesh.is_some()).count(),
+				scene.anim_stacks.len(),
+			),
+			files,
+		})
 	}
 
 	fn classes(&self, _: &str) -> &'static [&'static str] {

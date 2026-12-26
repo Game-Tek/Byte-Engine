@@ -52,6 +52,8 @@ pub(crate) struct Texture {
 	pub(crate) preview: resource_management::processing::processors::Preview,
 	/// What the texture bakes with, which its properties panel shows and changes; `None` when it couldn't be read.
 	pub(crate) settings: Option<resource_management::asset::ResolvedImageSettings>,
+	/// The files the drop that opened the window created, as [`Model::created`].
+	pub(crate) created: Vec<String>,
 }
 
 /// The `Mesh` struct is a stored mesh the editor shows on its preview stage, with the box that frames it and the
@@ -63,7 +65,7 @@ pub(crate) struct Mesh {
 	pub(crate) bounds: crate::math::AABB<resource_management::resources::ModelSpace>,
 	/// The stored mesh without its geometry: its primitives, materials, and vertex components.
 	pub(crate) resource: resource_management::resources::geometry::mesh::Mesh,
-	/// What the mesh is made of and bakes with, for a glTF or a part of one.
+	/// What the mesh is made of and bakes with, for a glTF, an FBX, or a mesh part.
 	pub(crate) model: Option<Model>,
 	/// Advanced by every [`Layers::mesh_mut`], so the drawers read the mesh again only when it may have changed.
 	pub(crate) revision: u64,
@@ -80,12 +82,23 @@ pub(crate) struct Loading {
 }
 
 impl Loading {
-	/// The wait for the mesh or model `id`, which bakes when it's missing or stale.
+	/// The wait for the asset `id`, which bakes when it's missing or stale.
 	pub(crate) fn baking(id: &str) -> Self {
 		Self {
 			title: format!("Preparing {}", id.rsplit('/').next().unwrap_or(id)),
 			detail: "The first time can take a while".to_owned(),
 			busy: true,
+		}
+	}
+}
+
+impl Texture {
+	/// Counts the texture's settings file, which its first change creates, among the files to remove with it.
+	pub(crate) fn own_settings(&mut self) {
+		let sidecar = format!("{}.bead", self.id);
+		let creates = self.settings.is_some_and(|settings| !settings.sidecar);
+		if creates && !self.created.is_empty() && !self.created.contains(&sidecar) {
+			self.created.push(sidecar);
 		}
 	}
 }
@@ -277,6 +290,17 @@ impl Layers {
 		*loading = layer;
 		self.revision += 1;
 		true
+	}
+
+	/// The asset the window shows and the files to remove with it, when a drop added it. Without any while the window
+	/// still makes more.
+	pub(crate) fn created(&self) -> Option<(&str, &[String])> {
+		let (id, created) = match (self.texture(), self.mesh()) {
+			(Some(texture), _) => (&texture.id, &texture.created),
+			(None, Some(mesh)) => (&mesh.id, &mesh.model.as_ref().filter(|model| !model.creating)?.created),
+			(None, None) => return None,
+		};
+		(!created.is_empty()).then_some((id, created))
 	}
 
 	/// The import the palette shows the steps of.

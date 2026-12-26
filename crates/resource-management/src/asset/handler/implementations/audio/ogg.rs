@@ -38,6 +38,10 @@ impl AssetHandler for OGGAssetHandler {
 		r#type == "ogg"
 	}
 
+	fn imports(&self) -> &'static [&'static str] {
+		&["ogg"]
+	}
+
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let data = context.resolve(url).await?;
 

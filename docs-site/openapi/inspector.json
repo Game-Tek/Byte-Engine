@@ -508,7 +508,7 @@
 			"get": {
 				"operationId": "getModel",
 				"summary": "Read a model source",
-				"description": "Returns what a glTF, a GLB, or a mesh part holds and the settings it bakes with, without baking it: its nodes and which can be mesh parts, its materials, clips, and hull sets, the settings in effect, the settings its own file holds, and the settings its bake ignores. Development builds only.",
+				"description": "Returns what a glTF, a GLB, an FBX, or a mesh part holds and the settings it bakes with, without baking it: its nodes and which can be mesh parts, its materials, clips, and hull sets, the settings in effect, the settings its own file holds, and the settings its bake ignores. Development builds only.",
 				"tags": ["Inspection"],
 				"parameters": [
 					{
@@ -538,7 +538,7 @@
 						"$ref": "#/components/responses/BadRequest"
 					},
 					"404": {
-						"description": "The source asset was not found, is not a glTF or a mesh part, or could not be read.",
+						"description": "The source asset was not found, is not a glTF, an FBX, or a mesh part, or could not be read.",
 						"content": {
 							"text/plain": {
 								"schema": {

@@ -5,9 +5,23 @@
 #[derive(Default)]
 pub struct FontAssetHandler;
 
+/// Why a font can't be parsed, and what to do.
+const UNPARSED: &str = "The most likely cause is a corrupt file or one that isn't a TrueType or OpenType font. Re-export it as a single .ttf or .otf font.";
+
 impl AssetHandler for FontAssetHandler {
 	fn can_handle(&self, r#type: &str) -> bool {
 		matches!(r#type, "ttf" | "otf" | "font/ttf" | "font/otf")
+	}
+
+	fn imports(&self) -> &'static [&'static str] {
+		&["ttf", "otf"]
+	}
+
+	fn outline(&self, _: ResourceId<'_>, bytes: &[u8]) -> Result<Outline, String> {
+		match ttf_parser::Face::parse(bytes, 0) {
+			Ok(_) => Ok(Outline::default()),
+			Err(_) => Err(UNPARSED.to_string()),
+		}
 	}
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
@@ -16,7 +30,7 @@ impl AssetHandler for FontAssetHandler {
 		// The payload is the file itself, so a font the UI can't parse must fail here instead of at its first frame.
 		if ttf_parser::Face::parse(&data, 0).is_err() {
 			context.error(format_args!(
-				"Font '{}' could not be parsed. The most likely cause is a corrupt file or one that isn't a TrueType or OpenType font. Re-export it as a single .ttf or .otf font.",
+				"Font '{}' could not be parsed. {UNPARSED}",
 				url.as_ref()
 			));
 			return Err(LoadErrors::FailedToProcess);
@@ -108,4 +122,4 @@ use super::{
 	ResourceId,
 	handler::{AssetHandler, BakeContext, LoadErrors},
 };
-use crate::{ProcessedAsset, resources::font::Font};
+use crate::{ProcessedAsset, asset::import::Outline, resources::font::Font};

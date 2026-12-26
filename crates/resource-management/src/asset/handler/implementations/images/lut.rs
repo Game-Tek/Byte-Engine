@@ -90,6 +90,10 @@ impl AssetHandler for LUTAssetHandler {
 		matches!(r#type, "lut" | "cube")
 	}
 
+	fn imports(&self) -> &'static [&'static str] {
+		&["lut", "cube"]
+	}
+
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
 		let data = context.resolve(url).await?;
 

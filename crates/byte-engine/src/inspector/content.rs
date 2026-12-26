@@ -28,8 +28,9 @@ use resource_management::{
 	asset::{
 		Asset, ModelSource, ResolvedImageSettings,
 		handler::implementations::models::level::bake_level,
-		import::{ModelImport, ModelPart, ModelSummary},
+		import::{FileCheck, FileImport, ModelPart},
 	},
+	processing::processors::{Preview, preview_rgba8},
 	resource::storage_backend::Query,
 	resources::geometry::mesh::Mesh,
 };
@@ -672,40 +673,51 @@ impl DefaultInspector {
 		)
 	}
 
-	/// Returns what the glTF or mesh part `id` holds and the settings it bakes with, without baking it.
+	/// Returns what the glTF, FBX, or mesh part `id` holds and the settings it bakes with, without baking it.
 	///
 	/// Change one of the settings with [`Self::set_setting`].
 	pub fn model(&self, id: &str) -> Result<ModelSource, String> {
 		self.model_async(id).recv()
 	}
 
-	/// Reads the glTF at `file`, from outside the project, on the interactive asset lane; see
-	/// [`check_model`](resource_management::asset::import::check_model). Next, add it with [`Self::import_model_async`].
-	pub fn check_model_async(&self, file: &std::path::Path) -> AsyncRequest<ModelSummary> {
+	/// Lists the extensions of the files [`Self::import_file_async`] takes on the interactive asset lane, in lowercase; see
+	/// [`imported_extensions`](resource_management::asset::manager::AssetManager::imported_extensions).
+	pub fn imported_extensions_async(&self) -> AsyncRequest<Vec<&'static str>> {
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"The types of files the project takes could not be listed.",
+			async move |assets| Ok(assets.imported_extensions()),
+		)
+	}
+
+	/// Reads the file at `file`, from outside the project, on the interactive asset lane; see
+	/// [`check_file`](resource_management::asset::manager::AssetManager::check_file). Next, add it with
+	/// [`Self::import_file_async`].
+	pub fn check_file_async(&self, file: &std::path::Path) -> AsyncRequest<FileCheck> {
 		let file = file.to_owned();
 		self.submit_assets(
 			AssetPriority::Interactive,
-			"The model could not be read.",
-			async move |_| resource_management::asset::import::check_model(&file).await,
+			"The file could not be read.",
+			async move |assets| assets.check_file(&file).await,
 		)
 	}
 
-	/// Non-blocking version of [`Self::import_model`] executed on the interactive asset lane.
-	pub fn import_model_async(&self, file: &std::path::Path, folder: &str, replace: bool) -> AsyncRequest<ModelImport> {
+	/// Non-blocking version of [`Self::import_file`] executed on the interactive asset lane.
+	pub fn import_file_async(&self, file: &std::path::Path, folder: &str, replace: bool) -> AsyncRequest<FileImport> {
 		let (file, folder) = (file.to_owned(), folder.to_owned());
 		self.submit_assets(
 			AssetPriority::Interactive,
-			"The model could not be added.",
-			async move |assets| assets.import_model(&file, &folder, replace).await,
+			"The file could not be added.",
+			async move |assets| assets.import_file(&file, &folder, replace).await,
 		)
 	}
 
-	/// Copies the glTF at `file`, from outside the project, and the files it names into `folder` in a development build.
+	/// Copies the file at `file`, from outside the project, and the files it names into `folder` in a development build.
 	///
-	/// Files that exist with other contents are replaced only with `replace`; see [`ModelImport::Taken`]. Next, read what
-	/// the model holds with [`Self::model`], or bake it with [`Self::mesh`].
-	pub fn import_model(&self, file: &std::path::Path, folder: &str, replace: bool) -> Result<ModelImport, String> {
-		self.import_model_async(file, folder, replace).recv()
+	/// Files that exist with other contents are replaced only with `replace`; see [`FileImport::Taken`]. Next, bake it with
+	/// [`Self::class`], or read its settings with [`Self::model`] or [`Self::image_settings`].
+	pub fn import_file(&self, file: &std::path::Path, folder: &str, replace: bool) -> Result<FileImport, String> {
+		self.import_file_async(file, folder, replace).recv()
 	}
 
 	/// Non-blocking version of [`Self::model_parts`] executed on the interactive asset lane.
@@ -746,6 +758,16 @@ impl DefaultInspector {
 			AssetPriority::Interactive,
 			"The image settings could not be read.",
 			async move |assets| assets.image_settings(&id).await,
+		)
+	}
+
+	/// Decodes the source image `id` into a picture whose longer side is at most `longest` pixels, off the calling thread.
+	pub fn image_preview_async(&self, id: &str, longest: u32) -> AsyncRequest<Preview> {
+		let id = id.to_owned();
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"The image could not be shown.",
+			async move |assets| preview_rgba8(&assets.read_source(&id).await?, longest),
 		)
 	}
 

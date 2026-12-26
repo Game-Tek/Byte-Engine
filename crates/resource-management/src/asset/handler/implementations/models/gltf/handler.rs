@@ -1,4 +1,5 @@
 use super::*;
+use crate::asset::{handler::implementations::models::model_holds, import::Outline};
 
 /// The `GLTFAssetHandler` struct provides the glTF boundary used to bake renderable meshes, skeletal clips, materials, and images.
 ///
@@ -259,6 +260,37 @@ impl AssetHandler for GLTFAssetHandler {
 		r#type == "gltf" || r#type == "glb" || r#type.eq_ignore_ascii_case(MESH_PART_ASSET_TYPE)
 	}
 
+	fn imports(&self) -> &'static [&'static str] {
+		&["glb", "gltf"]
+	}
+
+	fn outline(&self, name: ResourceId<'_>, bytes: &[u8]) -> Result<Outline, String> {
+		let (gltf, _) = parse_gltf(name, bytes).map_err(|_| {
+			"The most likely cause is a damaged file, or one that isn't glTF 2.0. Export the model again.".to_string()
+		})?;
+		let buffers = gltf.buffers().filter_map(|buffer| match buffer.source() {
+			gltf::buffer::Source::Uri(uri) => Some(uri),
+			gltf::buffer::Source::Bin => None,
+		});
+		let images = gltf.images().filter_map(|image| match image.source() {
+			gltf::image::Source::Uri { uri, .. } => Some(uri),
+			gltf::image::Source::View { .. } => None,
+		});
+		let files = buffers
+			.chain(images)
+			.filter(|uri| !uri.starts_with("data:"))
+			// A name that isn't UTF-8 once decoded names no asset, so its file is reported as missing.
+			.map(|uri| urlencoding::decode(uri).map_or_else(|_| uri.to_string(), std::borrow::Cow::into_owned))
+			.collect();
+		Ok(Outline {
+			holds: model_holds(
+				gltf.nodes().filter(|node| node.mesh().is_some()).count(),
+				gltf.animations().count(),
+			),
+			files,
+		})
+	}
+
 	fn classes(&self, r#type: &str) -> &'static [&'static str] {
 		if r#type.eq_ignore_ascii_case(MESH_PART_ASSET_TYPE) {
 			return &["Mesh"];
@@ -273,7 +305,12 @@ impl AssetHandler for GLTFAssetHandler {
 	}
 
 	fn ignored_settings(&self) -> &'static [&'static str] {
-		ignored_mesh_settings(self.lightmap_uvs)
+		// Only an FBX bakes against another file's skeleton, or takes its levels from other files.
+		if self.lightmap_uvs {
+			&["skeleton", "lods.authored"]
+		} else {
+			&["skeleton", "lods.authored", "lightmap_uvs"]
+		}
 	}
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {

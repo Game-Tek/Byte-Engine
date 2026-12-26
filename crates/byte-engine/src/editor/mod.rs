@@ -341,6 +341,9 @@ pub(crate) struct EditorState {
 	thumbnail_arrived: Vec<String>,
 	/// All in-flight non-blocking inspector requests (assets, meshes, spawns, palettes, graphs, textures, gyms).
 	preparing: preparing::Preparing,
+	/// The extensions of the files that can be dropped on the window, asked for as the editor first opens. None can in a
+	/// build without an asset directory; `None` until the answer comes.
+	imports: Option<Vec<&'static str>>,
 	/// Pending configuration updates tracked until their systems answer.
 	settings: Vec<(ConfigurationEventId, String)>,
 	/// What the editor remembers between runs, saved to `persistent_path` as it changes.
@@ -438,6 +441,7 @@ impl EditorRuntime {
 				thumbnails: thumbnails::ThumbnailLoader::default(),
 				thumbnail_arrived: Vec::new(),
 				preparing: preparing::Preparing::default(),
+				imports: None,
 				settings: Vec::new(),
 				persistent,
 				persistent_path,
@@ -1196,6 +1200,9 @@ impl EditorState {
 			layers.push(Layer::Scene);
 			if !std::mem::replace(&mut self.greeted, true) {
 				layers.push(Layer::Home);
+			}
+			if self.imports.is_none() {
+				self.preparing.list_imports(&self.inspector);
 			}
 			return;
 		}
@@ -2139,8 +2146,9 @@ impl EditorState {
 				shell::ShellAction::PlaceGym => self.place_from_gym(engine),
 				shell::ShellAction::SaveGraph => self.save_graph(engine, window),
 				shell::ShellAction::EditSetting(edit) => {
-					if let Some(texture) = engine.ctx().layers.texture() {
+					if let Some(texture) = engine.ctx_mut().layers.texture_mut() {
 						let (path, value) = edit;
+						texture.own_settings();
 						self.preparing
 							.edit_texture_setting(&self.inspector, window, &texture.id, path, value);
 					} else if let Some(mesh) = engine.ctx_mut().layers.mesh_mut()
@@ -2164,14 +2172,8 @@ impl EditorState {
 				}
 				shell::ShellAction::ListVariants => self.preparing.list_variants(&self.inspector, window),
 				shell::ShellAction::RemoveImport => {
-					// What's still being made isn't among the files to delete yet.
-					if let Some(mesh) = engine.ctx().layers.mesh()
-						&& let Some(model) = &mesh.model
-						&& !model.created.is_empty()
-						&& !model.creating
-					{
-						self.preparing
-							.remove_import(&self.inspector, window, &mesh.id, &model.created);
+					if let Some((id, created)) = engine.ctx().layers.created() {
+						self.preparing.remove_import(&self.inspector, window, id, created);
 					}
 				}
 				shell::ShellAction::EditVariant(name, value) => {
@@ -2941,12 +2943,12 @@ fn append_explorable(
 	entries.extend(textures(assets));
 }
 
-/// The PNG and JPEG images in `assets`, excluding embedded model textures.
+/// The PNG, JPEG, and EXR images in `assets`, excluding embedded model textures.
 fn textures(assets: &[Asset]) -> impl Iterator<Item = views::palette::Entry> {
 	assets
 		.iter()
 		.filter(|asset| {
-			!asset.id.contains('#') && [".png", ".jpg", ".jpeg"].iter().any(|extension| asset.id.ends_with(extension))
+			!asset.id.contains('#') && [".png", ".jpg", ".jpeg", ".exr"].iter().any(|extension| asset.id.ends_with(extension))
 		})
 		.map(|asset| views::palette::Entry::asset(asset, views::palette::Kind::Texture))
 }

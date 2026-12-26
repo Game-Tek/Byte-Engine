@@ -1,49 +1,77 @@
-//! Bringing a model from outside a project into its asset directory, and making assets of the model's parts.
+//! Bringing a file from outside a project into its asset directory, and making assets of a model's parts.
 //!
-//! A tool, such as the editor when files are dropped on it, starts with [`check_model`], which says whether a file can be
-//! added before the user picks a folder for it, and continues with [`AssetManager::import_model`]. Next, request the
-//! model it added, which bakes it, and read what it holds with [`AssetManager::model`]. To place one of its nodes on
-//! its own, call [`AssetManager::create_model_parts`]. Everything here writes ordinary source files, so
-//! [`AssetManager::remove_source`] undoes it.
+//! A tool, such as the editor when files are dropped on it, starts with [`AssetManager::check_file`], which says whether
+//! a file can be added before the user picks a folder for it, and continues with [`AssetManager::import_file`]. Next,
+//! request the asset it added, which bakes it. For a model, read what it holds with [`AssetManager::model`], and call
+//! [`AssetManager::create_model_parts`] to place one of its nodes on its own. Everything here writes ordinary source
+//! files, so [`AssetManager::remove_source`] undoes it.
+//!
+//! Which files can come, and which others each needs, is up to the handler that bakes them; see
+//! [`AssetHandler::imports`](super::handler::AssetHandler::imports).
 
-use std::path::{Path, PathBuf};
+use std::{
+	collections::HashSet,
+	path::{Path, PathBuf},
+};
 
 use super::{
 	ResourceId,
-	handler::implementations::models::gltf::{MESH_PART_ASSET_TYPE, MeshPart, parse_gltf},
+	handler::{
+		DynAssetHandler,
+		implementations::models::gltf::{MESH_PART_ASSET_TYPE, MeshPart},
+	},
 	manager::AssetManager,
 };
-
-/// The extensions, in lowercase, of the model files [`AssetManager::import_model`] takes.
-pub const IMPORTED_EXTENSIONS: [&str; 2] = ["glb", "gltf"];
 
 /// The characters an asset ID, or a file name on one of the platforms, gives another meaning.
 const RESERVED: [char; 10] = ['#', ':', '/', '\\', '?', '*', '"', '<', '>', '|'];
 
-/// The `ModelImport` enum tells a tool whether a model was added, or what to ask the user first.
+/// The `FileImport` enum tells a tool whether a file was added, or what to ask the user first.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ModelImport {
-	/// The model is in the asset directory, ready to bake.
+pub enum FileImport {
+	/// The file is in the asset directory, ready to bake.
 	Added {
-		/// The model's asset ID.
+		/// The file's asset ID.
 		id: String,
 		/// The files the import added. Those that were there with the same contents aren't listed.
 		created: Vec<String>,
+		/// Every class the file can bake to, as its handler's
+		/// [`classes`](super::handler::AssetHandler::classes) names them.
+		classes: &'static [&'static str],
 	},
 	/// Nothing was written, because these assets exist with other contents. Import again to replace them, or pick
 	/// another folder.
 	Taken(Vec<String>),
 }
 
-/// The `ModelSummary` struct tells the user what a model outside the project holds, before they pick a folder for it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ModelSummary {
-	/// How many of its nodes draw a mesh.
-	pub meshes: usize,
-	/// How many animation clips it holds.
-	pub clips: usize,
-	/// The bytes its file takes with the buffers and images it names.
+/// The `Held` struct counts one kind of thing a file holds, for a tool to say so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+	pub count: usize,
+	/// The name of one, such as `mesh`.
+	pub one: &'static str,
+	/// The name of several, such as `meshes`.
+	pub many: &'static str,
+}
+
+/// The `Outline` struct is what a handler reads in a file from outside the project before it's added.
+///
+/// Return one from [`AssetHandler::outline`](super::handler::AssetHandler::outline).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Outline {
+	pub holds: Vec<Held>,
+	/// The files its bake reads, by the paths it names them by, relative to its own folder.
+	pub files: Vec<String>,
+}
+
+/// The `FileCheck` struct tells the user what a file outside the project holds, before they pick a folder for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileCheck {
+	pub holds: Vec<Held>,
+	/// The bytes the file takes with [`Self::files`].
 	pub bytes: u64,
+	/// The files that come with it, by their paths relative to its folder.
+	pub files: Vec<String>,
 }
 
 /// The `ModelPart` struct names an asset made of one node of a model, for a tool that lists or creates them.
@@ -68,87 +96,142 @@ pub fn free_stem(folder: &str, base: &str, taken: impl Fn(&str) -> bool) -> Stri
 		.expect("An unbounded count always finds a free name.")
 }
 
-/// Reads the `.glb` or `.gltf` at `file`, from outside a project, and checks that the files it names are there. Writes
-/// nothing, and fails for a model [`AssetManager::import_model`] couldn't add to any folder, which is what to call next.
-pub async fn check_model(file: &Path) -> Result<ModelSummary, String> {
-	let bytes = read_file(file).await?;
-	let id = model_id(file, "/")?;
-	let (gltf, references) = model_references(file, &id, &bytes)?;
-	let mut summary = ModelSummary {
-		meshes: gltf.nodes().filter(|node| node.mesh().is_some()).count(),
-		clips: gltf.animations().count(),
-		bytes: bytes.len() as u64,
-	};
-	for (_, path) in references {
-		let size = offloaded(&path, |path| std::fs::metadata(path).map(|metadata| metadata.len()));
-		summary.bytes += size.await?;
-	}
-	Ok(summary)
-}
-
 impl AssetManager {
-	/// Copies the `.glb` or `.gltf` at `file` into `folder`, as `/` or a folder ID such as `props/`, with the buffers
-	/// and images it names, which keep their places beside it.
+	/// Lists the extensions, in lowercase, of the files [`Self::import_file`] takes, as the installed handlers name them.
+	pub fn imported_extensions(&self) -> Vec<&'static str> {
+		self.handlers().flat_map(|handler| handler.imports()).copied().collect()
+	}
+
+	/// Reads the file at `file`, from outside the project, and checks that the files it names are there. Writes nothing,
+	/// and fails for a file [`Self::import_file`] couldn't add to any folder, which is what to call next.
+	pub async fn check_file(&self, file: &Path) -> Result<FileCheck, String> {
+		let (name, handler) = self.importer(file)?;
+		let mut check = FileCheck {
+			holds: Vec::new(),
+			bytes: read_size(file).await?,
+			files: Vec::new(),
+		};
+		let mut seen = HashSet::from([name.clone()]);
+		// The files to read for the ones they name, each with the file on disk.
+		let mut unread = vec![(name.clone(), file.to_path_buf())];
+		while let Some((namer, path)) = unread.pop() {
+			let bytes = offloaded(&path, std::fs::read).await?;
+			let outline = handler
+				.outline(ResourceId::new(&namer), &bytes)
+				.map_err(|problem| format!("'{}' was not added. {problem}", path.display()))?;
+			for named in outline.files {
+				let Some(relative) = path_beside(&namer, &named) else {
+					return Err(format!(
+						"'{}' was not added. The most likely cause is a file it reads from outside its own folder, '{named}'. Export it again with everything in one file, such as a `.glb`, or with that file beside it.",
+						file.display()
+					));
+				};
+				if !seen.insert(relative.clone()) {
+					continue;
+				}
+				let path = file.with_file_name(&relative);
+				check.bytes += read_size(&path).await?;
+				// A file in one of the same formats, such as a layer of a stage, may name more.
+				if handler.imports().contains(&ResourceId::new(&relative).get_asset_type()) {
+					unread.push((relative.clone(), path));
+				}
+				check.files.push(relative);
+			}
+			if namer == name {
+				check.holds = outline.holds;
+			}
+		}
+		Ok(check)
+	}
+
+	/// Copies the file at `file` into `folder`, as `/` or a folder ID such as `props/`, with the files it names, which
+	/// keep their places beside it.
 	///
 	/// Every target is checked before anything is written. Files that exist with other contents are replaced only with
-	/// `replace`; without it the import returns [`ModelImport::Taken`]. The model's settings are left as they are. Next,
-	/// request the returned ID, which bakes the model, and describe it with [`Self::model`].
-	pub async fn import_model(&self, file: &Path, folder: &str, replace: bool) -> Result<ModelImport, String> {
-		let bytes = read_file(file).await?;
+	/// `replace`; without it the import returns [`FileImport::Taken`]. The asset's settings are left as they are. Next,
+	/// request the returned ID, which bakes the asset.
+	pub async fn import_file(&self, file: &Path, folder: &str, replace: bool) -> Result<FileImport, String> {
+		let (name, _) = self.importer(file)?;
+		let needed = self.check_file(file).await?.files;
 		let sources = self.sources().await?;
-		// Names that differ only in case are one file on macOS and Windows. A model that's there under one keeps it, since
-		// its settings and the levels that place it use that ID.
+		// Names that differ only in case are one file on macOS and Windows. An asset that's there under one keeps it,
+		// since its settings and the levels that use it name that ID.
 		let existing = |target: &str| sources.iter().find(|id| id.eq_ignore_ascii_case(target)).cloned();
-		let id = model_id(file, folder)?;
+		let id = format!("{}{name}", folder.strip_prefix('/').unwrap_or(folder));
 		let id = existing(&id).unwrap_or(id);
 
-		// The model goes last, so a bake that starts as soon as it appears finds the rest.
-		let mut files = Vec::new();
-		for (target, path) in model_references(file, &id, &bytes)?.1 {
-			let bytes = read_file(&path).await?;
-			files.push((target, bytes));
-		}
-		files.push((id, bytes));
+		// The file itself goes last, so a bake that starts as soon as it appears finds the rest.
+		let mut targets: Vec<(String, PathBuf)> = needed
+			.iter()
+			.map(|path| (ResourceId::new(&id).resolve_relative(path), file.with_file_name(path)))
+			.collect();
+		targets.push((id.clone(), file.to_path_buf()));
 
 		let mut taken = Vec::new();
 		let mut writes = Vec::new();
-		for (target, bytes) in files {
+		for (target, path) in targets {
 			let existing = existing(&target);
 			if let Some(existing) = &existing {
-				if *existing == target && self.read_source(existing).await? == bytes {
-					writes.push((target, None, false));
+				if *existing == target && self.read_source(existing).await? == offloaded(&path, std::fs::read).await? {
 					continue;
 				}
 				taken.push(existing.clone());
 			}
-			writes.push((target, Some(bytes), existing.is_none()));
+			writes.push((target, path, existing.is_none()));
 		}
 		if !replace && !taken.is_empty() {
-			return Ok(ModelImport::Taken(taken));
+			return Ok(FileImport::Taken(taken));
 		}
-		// Any other replaced file takes the new spelling, which is the one the model names it by.
+		// Any other replaced file takes the new spelling, which is the one the file names it by.
 		for old in taken.iter().filter(|old| !writes.iter().any(|(target, ..)| target == *old)) {
 			self.remove_source(old).await?;
 		}
 
 		let mut created: Vec<String> = Vec::new();
-		let mut id = String::new();
-		for (target, bytes, new) in writes {
-			if let Some(bytes) = bytes
-				&& let Err(error) = self.write_source(&target, &bytes).await
-			{
-				// Half a model is worse than none. What can't be deleted either is reported by the first error.
+		for (target, path, new) in writes {
+			let written = match offloaded(&path, std::fs::read).await {
+				Ok(bytes) => self.write_source(&target, &bytes).await,
+				Err(error) => Err(error),
+			};
+			if let Err(error) = written {
+				// Half an asset is worse than none. What can't be deleted either is reported by the first error.
 				for id in &created {
 					let _ = self.remove_source(id).await;
 				}
 				return Err(error);
 			}
 			if new {
-				created.push(target.clone());
+				created.push(target);
 			}
-			id = target;
 		}
-		Ok(ModelImport::Added { id, created })
+		let classes = self.source_classes(&id);
+		Ok(FileImport::Added { id, created, classes })
+	}
+
+	/// Returns the name `file` gets in the asset directory, with its extension in lowercase, which picks its handler, and
+	/// that handler.
+	fn importer(&self, file: &Path) -> Result<(String, &dyn DynAssetHandler), String> {
+		let name = file.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+		let named = name
+			.rsplit_once('.')
+			.filter(|(stem, _)| !stem.is_empty())
+			.map(|(stem, extension)| (stem, extension.to_ascii_lowercase()));
+		let Some((stem, extension, handler)) = named.and_then(|(stem, extension)| {
+			let handler = self.handlers().find(|handler| handler.imports().contains(&extension.as_str()))?;
+			Some((stem, extension, handler))
+		}) else {
+			return Err(format!(
+				"'{}' was not added. The most likely cause is a type of file the project doesn't bake. Export it in one of the formats the assets reference lists. See {}.",
+				file.display(),
+				crate::online_docs_url("reference/assets#files-from-outside-a-project")
+			));
+		};
+		if stem.contains(RESERVED) {
+			return Err(format!(
+				"'{name}' was not added. The most likely cause is a character in its name that asset IDs reserve, such as `#` or `:`. Rename the file, then add it again."
+			));
+		}
+		Ok((format!("{stem}.{extension}"), handler))
 	}
 
 	/// Lists the assets made of parts of the model `id`, in ID order. A part whose file can't be read is left out.
@@ -244,72 +327,23 @@ fn file_stem(name: &str) -> String {
 	}
 }
 
-/// The asset ID the model `file` gets in `folder`: its name, with the extension in lowercase, which picks its handler.
-fn model_id(file: &Path, folder: &str) -> Result<String, String> {
-	let name = file.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-	let Some((stem, extension)) = name
-		.rsplit_once('.')
-		.map(|(stem, extension)| (stem, extension.to_ascii_lowercase()))
-		.filter(|(stem, extension)| !stem.is_empty() && IMPORTED_EXTENSIONS.contains(&extension.as_str()))
-	else {
-		return Err(format!(
-			"'{}' was not added. The most likely cause is a file that isn't a glTF model. Export the model as `.glb` or `.gltf`.",
-			file.display()
-		));
-	};
-	if stem.contains(RESERVED) {
-		return Err(format!(
-			"'{name}' was not added. The most likely cause is a character in its name that asset IDs reserve, such as `#` or `:`. Rename the file, then add it again."
-		));
+/// Where the file that `namer` names as `named` lies. Both paths are relative to the folder of the file being added, and
+/// `None` is a path that leads out of it.
+fn path_beside(namer: &str, named: &str) -> Option<String> {
+	// `:` marks a URL, a drive, or an asset mount, and the reserved `#` a part of a file.
+	if named.contains([':', '#']) || named.starts_with(['/', '\\']) {
+		return None;
 	}
-	Ok(format!("{}{stem}.{extension}", folder.strip_prefix('/').unwrap_or(folder)))
+	let path = ResourceId::new(namer).resolve_relative(named);
+	(path.split('/').next() != Some("..")).then_some(path)
 }
 
-/// Returns the model at `file`, whose contents are `bytes`, and the files it reads, each once: the asset ID each gets, so
-/// the model finds it as the asset `id`, and its path.
-fn model_references(file: &Path, id: &str, bytes: &[u8]) -> Result<(gltf::Gltf, Vec<(String, PathBuf)>), String> {
-	let url = ResourceId::new(id);
-	let (gltf, _) = parse_gltf(url, bytes).map_err(|_| {
-		format!(
-			"'{}' was not added. The most likely cause is a damaged file, or one that isn't glTF 2.0. Export the model again.",
-			file.display()
-		)
-	})?;
-	let buffers = gltf.buffers().filter_map(|buffer| match buffer.source() {
-		gltf::buffer::Source::Uri(uri) => Some(uri),
-		gltf::buffer::Source::Bin => None,
-	});
-	let images = gltf.images().filter_map(|image| match image.source() {
-		gltf::image::Source::Uri { uri, .. } => Some(uri),
-		gltf::image::Source::View { .. } => None,
-	});
-
-	let mut references: Vec<(String, PathBuf)> = Vec::new();
-	for uri in buffers.chain(images).filter(|uri| !uri.starts_with("data:")) {
-		let relative = urlencoding::decode(uri).ok().filter(|path| {
-			// `:` marks a URL, a drive, or an asset mount, and the reserved `#` a part of a file.
-			!path.contains([':', '#']) && !path.starts_with(['/', '\\']) && !path.split(['/', '\\']).any(|part| part == "..")
-		});
-		let Some(relative) = relative else {
-			return Err(format!(
-				"'{}' was not added. The most likely cause is a file it reads from outside its own folder, '{uri}'. Export the model as `.glb`, which holds everything in one file.",
-				file.display()
-			));
-		};
-		let target = url.resolve_relative(&relative);
-		if !references.iter().any(|(id, _)| *id == target) {
-			references.push((target, file.with_file_name("").join(&*relative)));
-		}
-	}
-	Ok((gltf, references))
+/// Returns how many bytes the file at `path` takes, without blocking the runtime.
+async fn read_size(path: &Path) -> Result<u64, String> {
+	offloaded(path, |path| std::fs::metadata(path).map(|metadata| metadata.len())).await
 }
 
-/// Reads the file at `path`, outside the asset directory, without blocking the runtime.
-async fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-	offloaded(path, std::fs::read).await
-}
-
-/// Runs `work` on the file at `path`, which is a model's or one a model names, without blocking the runtime.
+/// Runs `work` on the file at `path`, outside the asset directory, without blocking the runtime.
 async fn offloaded<T: Send + 'static>(path: &Path, work: fn(PathBuf) -> std::io::Result<T>) -> Result<T, String> {
 	let owned = path.to_path_buf();
 	let done = match crate::r#async::offload(move || work(owned)).await {
@@ -321,7 +355,7 @@ async fn offloaded<T: Send + 'static>(path: &Path, work: fn(PathBuf) -> std::io:
 	};
 	done.map_err(|error| {
 		format!(
-			"'{}' could not be read ({error}). The most likely cause is a file that was moved, or that the model names but wasn't exported with it. Export the model again, then add it.",
+			"'{}' could not be read ({error}). The most likely cause is a file that was moved, or that another file names but wasn't exported with it. Export it again, then add it.",
 			path.display()
 		)
 	})
@@ -332,7 +366,15 @@ mod tests {
 	use serde_json::json;
 
 	use super::*;
-	use crate::{asset::FileStorageBackend, resource::storage_backend::MemoryStorageBackend};
+	use crate::{
+		asset::{
+			FileStorageBackend,
+			handler::implementations::{
+				FBXAssetHandler, FontAssetHandler, GLTFAssetHandler, ImageAssetHandler, UsdAssetHandler,
+			},
+		},
+		resource::storage_backend::MemoryStorageBackend,
+	};
 
 	/// The `Project` struct gives a test an empty asset directory with a folder of exported files beside it.
 	struct Project {
@@ -346,7 +388,13 @@ mod tests {
 			let _ = std::fs::remove_dir_all(&directory);
 			std::fs::create_dir_all(directory.join("assets")).unwrap();
 			std::fs::create_dir_all(directory.join("export/textures")).unwrap();
-			let assets = AssetManager::new(FileStorageBackend::new(directory.join("assets")), MemoryStorageBackend::new());
+			let mut assets =
+				AssetManager::new(FileStorageBackend::new(directory.join("assets")), MemoryStorageBackend::new());
+			assets.add_asset_handler(GLTFAssetHandler::default());
+			assets.add_asset_handler(FBXAssetHandler::default());
+			assets.add_asset_handler(UsdAssetHandler);
+			assets.add_asset_handler(ImageAssetHandler);
+			assets.add_asset_handler(FontAssetHandler);
 			Self { directory, assets }
 		}
 
@@ -390,13 +438,14 @@ mod tests {
 		project.export("textures/oak wood.png", "png");
 		let file = project.export("Kit.GLTF", model("kit.bin", "textures/oak%20wood.png", &["Chair"]));
 
-		let added = project.assets.import_model(&file, "props/", false).await.unwrap();
+		let added = project.assets.import_file(&file, "props/", false).await.unwrap();
 		let created = ["props/kit.bin", "props/textures/oak wood.png", "props/Kit.gltf"].map(String::from);
 		assert_eq!(
 			added,
-			ModelImport::Added {
+			FileImport::Added {
 				id: "props/Kit.gltf".into(),
-				created: created.to_vec()
+				created: created.to_vec(),
+				classes: &["Mesh", "Animation"],
 			}
 		);
 		assert_eq!(
@@ -406,10 +455,11 @@ mod tests {
 
 		// The same files again change nothing, so removing that import's files would remove none.
 		assert_eq!(
-			project.assets.import_model(&file, "props/", false).await.unwrap(),
-			ModelImport::Added {
+			project.assets.import_file(&file, "props/", false).await.unwrap(),
+			FileImport::Added {
 				id: "props/Kit.gltf".into(),
-				created: Vec::new()
+				created: Vec::new(),
+				classes: &["Mesh", "Animation"],
 			}
 		);
 	}
@@ -423,8 +473,8 @@ mod tests {
 		project.assets.write_source("Textures/Wood.png", b"old").await.unwrap();
 
 		assert_eq!(
-			project.assets.import_model(&file, "/", false).await.unwrap(),
-			ModelImport::Taken(vec!["Textures/Wood.png".into()])
+			project.assets.import_file(&file, "/", false).await.unwrap(),
+			FileImport::Taken(vec!["Textures/Wood.png".into()])
 		);
 		assert_eq!(
 			project.sources().await,
@@ -432,12 +482,13 @@ mod tests {
 			"nothing is written before the user decides"
 		);
 
-		let replaced = project.assets.import_model(&file, "/", true).await.unwrap();
+		let replaced = project.assets.import_file(&file, "/", true).await.unwrap();
 		assert_eq!(
 			replaced,
-			ModelImport::Added {
+			FileImport::Added {
 				id: "kit.gltf".into(),
-				created: vec!["kit.bin".into(), "kit.gltf".into()]
+				created: vec!["kit.bin".into(), "kit.gltf".into()],
+				classes: &["Mesh", "Animation"],
 			}
 		);
 	}
@@ -446,19 +497,19 @@ mod tests {
 	async fn a_checked_model_says_what_it_holds_or_what_is_missing() {
 		let project = Project::new("checked");
 		let file = project.export("kit.gltf", model("kit.bin", "textures/wood.png", &["Chair", "Table"]));
-		let missing = check_model(&file).await.unwrap_err();
+		let missing = project.assets.check_file(&file).await.unwrap_err();
 		assert!(missing.contains("kit.bin"), "{missing}");
 
 		project.export("kit.bin", [0; 36]);
 		project.export("textures/wood.png", "wood");
-		let summary = check_model(&file).await.unwrap();
+		let summary = project.assets.check_file(&file).await.unwrap();
 		let bytes = std::fs::metadata(&file).unwrap().len() + 36 + 4;
 		assert_eq!(
 			summary,
-			ModelSummary {
-				meshes: 2,
-				clips: 0,
-				bytes
+			FileCheck {
+				holds: vec![Held { count: 2, one: "mesh", many: "meshes" }],
+				bytes,
+				files: vec!["kit.bin".into(), "textures/wood.png".into()],
 			}
 		);
 		assert!(project.sources().await.is_empty(), "checking adds nothing");
@@ -473,28 +524,29 @@ mod tests {
 			"/wood.png",
 			"https://a.b/wood.png",
 			"C:/wood.png",
-			"%2E%2E/wood.png",
+			"textures/%2E%2E/../wood.png",
 		];
 		for (index, image) in outside.into_iter().enumerate() {
 			let file = project.export(&format!("{index}.gltf"), model("kit.bin", image, &["Chair"]));
-			let error = project.assets.import_model(&file, "/", false).await.unwrap_err();
-			assert!(error.contains(image) && error.contains(".glb"), "{error}");
+			let error = project.assets.import_file(&file, "/", false).await.unwrap_err();
+			let named = urlencoding::decode(image).unwrap();
+			assert!(error.contains(&*named) && error.contains(".glb"), "{error}");
 		}
 		let missing = project.export("missing.gltf", model("kit.bin", "gone.png", &["Chair"]));
 		assert!(
 			project
 				.assets
-				.import_model(&missing, "/", false)
+				.import_file(&missing, "/", false)
 				.await
 				.unwrap_err()
 				.contains("gone.png")
 		);
-		for (name, contents) in [("damaged.glb", "glTF"), ("picture.png", "png"), ("a#b.gltf", "{}")] {
+		for (name, contents) in [("damaged.glb", "glTF"), ("notes.txt", "text"), ("a#b.gltf", "{}")] {
 			let file = project.export(name, contents);
 			assert!(
 				project
 					.assets
-					.import_model(&file, "/", false)
+					.import_file(&file, "/", false)
 					.await
 					.unwrap_err()
 					.contains(name)
@@ -504,13 +556,88 @@ mod tests {
 	}
 
 	#[crate::r#async::test]
+	async fn a_stage_brings_every_layer_it_reaches() {
+		let project = Project::new("stage");
+		std::fs::create_dir_all(project.directory.join("export/parts")).unwrap();
+		project.export("base.usda", "#usda 1.0\n");
+		project.export(
+			"parts/chair.usda",
+			"#usda 1.0\n(\n    subLayers = [@../base.usda@]\n)\ndef \"Chair\" (\n    variants = { string size = \"big\" }\n    prepend variantSets = \"size\"\n)\n{\n    variantSet \"size\" = {\n        \"big\" {\n        }\n        \"small\" (\n            references = @./small.usda@\n        ) {\n        }\n    }\n}\n",
+		);
+		project.export("parts/small.usda", "#usda 1.0\n");
+		// A texture isn't a layer, and the bake reads none.
+		let file = project.export(
+			"room.usda",
+			"#usda 1.0\ndef \"Chair\" (\n    references = @parts/chair.usda@\n)\n{\n    custom asset picture = @gone.png@\n}\n",
+		);
+
+		let FileImport::Added { id, created, .. } = project.assets.import_file(&file, "sets/", false).await.unwrap() else {
+			panic!("the folder is empty");
+		};
+		assert_eq!((id.as_str(), created.last().unwrap().as_str()), ("sets/room.usda", "sets/room.usda"));
+		assert_eq!(
+			project.sources().await,
+			["sets/base.usda", "sets/parts/chair.usda", "sets/parts/small.usda", "sets/room.usda"]
+		);
+
+		project.export("room.usda", "#usda 1.0\n(\n    subLayers = [@../outside.usda@]\n)\n");
+		assert!(project.assets.check_file(&file).await.unwrap_err().contains("../outside.usda"));
+	}
+
+	#[crate::r#async::test]
+	async fn a_fbx_brings_the_textures_its_materials_draw_with() {
+		let project = Project::new("fbx");
+		let file = project.export(
+			"chair.FBX",
+			include_bytes!("test_data/textured_material_ascii.fbx"),
+		);
+		let missing = project.assets.check_file(&file).await.unwrap_err();
+		assert!(missing.contains(".png"), "{missing}");
+
+		std::fs::create_dir_all(project.directory.join("export/textures")).unwrap();
+		let textures = ["base", "normal", "rough", "cutout"].map(|name| format!("textures/{name}.png"));
+		for texture in &textures {
+			project.export(texture, "png");
+		}
+		let FileImport::Added { id, mut created, .. } = project.assets.import_file(&file, "props/", false).await.unwrap() else {
+			panic!("the folder is empty");
+		};
+		assert_eq!((id.as_str(), created.pop().as_deref()), ("props/chair.fbx", Some("props/chair.fbx")));
+		assert!(!created.is_empty() && created.iter().all(|id| textures.iter().any(|texture| *id == format!("props/{texture}"))));
+
+		let model = project.assets.model("props/chair.fbx").await.unwrap();
+		assert!(model.nodes.iter().any(|node| node.triangles > 0) && !model.materials.is_empty());
+		// Parts are made of a glTF's nodes only.
+		assert!(model.nodes.iter().all(|node| node.problem == Some(crate::asset::PartProblem::Format)));
+		assert!(!model.ignored.contains(&"skeleton"));
+	}
+
+	#[crate::r#async::test]
+	async fn a_file_that_could_never_bake_is_refused() {
+		let project = Project::new("never");
+		let font = project.export("theme.ttf", "not a font");
+		let error = project.assets.check_file(&font).await.unwrap_err();
+		assert!(error.contains("theme.ttf"), "{error}");
+
+		let picture = project.export("wood.PNG", "png");
+		assert_eq!(
+			project.assets.import_file(&picture, "/", false).await.unwrap(),
+			FileImport::Added {
+				id: "wood.png".into(),
+				created: vec!["wood.png".into()],
+				classes: &["Image", "Flipbook"],
+			}
+		);
+	}
+
+	#[crate::r#async::test]
 	async fn parts_are_named_after_their_nodes_and_made_once() {
 		let project = Project::new("parts");
 		project.export("kit.bin", [0; 36]);
 		project.export("textures/wood.png", "png");
 		let nodes = ["Chair", "chair", "Oak/Table", "Twin", "Twin"];
 		let file = project.export("kit.gltf", model("kit.bin", "textures/wood.png", &nodes));
-		project.assets.import_model(&file, "props/", false).await.unwrap();
+		project.assets.import_file(&file, "props/", false).await.unwrap();
 
 		let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
 		let part = |id: &str, node: &str| ModelPart {

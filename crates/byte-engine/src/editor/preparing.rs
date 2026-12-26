@@ -8,8 +8,9 @@
 use std::sync::mpsc::TryRecvError;
 
 use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
-use resource_management::asset::import::{IMPORTED_EXTENSIONS, ModelImport, ModelPart, ModelSummary};
+use resource_management::asset::import::{FileCheck, FileImport, ModelPart};
 use resource_management::asset::{Asset, ModelSource, ResolvedImageSettings};
+use resource_management::processing::processors::Preview;
 use resource_management::resources::geometry::mesh::Mesh;
 
 use super::host::{OverlayCommand, PreviewSubject};
@@ -99,22 +100,27 @@ enum Job {
 		mesh: Option<AsyncRequest<Mesh>>,
 		mesh_done: Option<Result<Mesh, String>>,
 	},
-	/// Reads and checks dropped models, and lists the folders they can go in, before the user picks one.
+	/// Lists the extensions of the files the project takes.
+	ListImports {
+		imports: Option<AsyncRequest<Vec<&'static str>>>,
+		imports_done: Option<Result<Vec<&'static str>, String>>,
+	},
+	/// Reads and checks dropped files, and lists the folders they can go in, before the user picks one.
 	Check {
-		files: Vec<Awaited<PathBuf, ModelSummary>>,
+		files: Vec<Awaited<PathBuf, FileCheck>>,
 		folders: Option<AsyncRequest<Vec<String>>>,
 		folders_done: Option<Result<Vec<String>, String>>,
 	},
-	/// Copies dropped models into a folder, in order.
+	/// Copies dropped files into a folder, in order.
 	Import {
 		import: views::palette::Import,
 		replace: bool,
-		files: Vec<Awaited<PathBuf, ModelImport>>,
+		files: Vec<Awaited<PathBuf, FileImport>>,
 	},
-	/// Bakes the models a drop of several added.
+	/// Bakes the assets a drop added that no window shows.
 	BakeImported {
 		folder: String,
-		models: Vec<Awaited<String, String>>,
+		assets: Vec<Awaited<String, String>>,
 	},
 	/// Verifies whether an unbaked placed asset actually holds a `Mesh` resource.
 	PlaceMesh {
@@ -166,8 +172,10 @@ enum Job {
 	/// Reads a texture image and its resolved settings to open its window.
 	OpenTexture {
 		id: String,
-		bytes: Option<AsyncRequest<Vec<u8>>>,
-		bytes_done: Option<Result<Vec<u8>, String>>,
+		/// The files a drop created for the texture; `None` when no drop opened it.
+		imported: Option<Vec<String>>,
+		preview: Option<AsyncRequest<Preview>>,
+		preview_done: Option<Result<Preview, String>>,
 		settings: Option<AsyncRequest<ResolvedImageSettings>>,
 		settings_done: Option<Result<ResolvedImageSettings, String>>,
 	},
@@ -231,7 +239,7 @@ enum Job {
 }
 
 impl Job {
-	/// The asset the user waits for with nothing else on screen to say so: a mesh's window and an import's palette do.
+	/// The asset the user waits for with nothing else on screen to say so: the window of a mesh or a texture does.
 	fn awaited_id(&self) -> Option<&str> {
 		match self {
 			Self::PlaceMesh { id, .. }
@@ -240,10 +248,9 @@ impl Job {
 			| Self::OpenGraph { id, .. }
 			| Self::OpenVariant { id, .. }
 			| Self::OpenVariantParent { id, .. }
-			| Self::OpenTexture { id, .. }
 			| Self::OpenGym { id, .. } => Some(id.as_str()),
-			Self::BakeImported { models, .. } => {
-				let (id, ..) = models.iter().find(|(_, request, _)| request.is_some())?;
+			Self::BakeImported { assets, .. } => {
+				let (id, ..) = assets.iter().find(|(_, request, _)| request.is_some())?;
 				Some(id.as_str())
 			}
 			_ => None,
@@ -288,7 +295,7 @@ impl Preparing {
 		let url = resource_management::ResourceId::new(id);
 		// A fragment, such as an impostor's, is baked from a model but isn't one.
 		let is_model = url.get_fragment().is_none()
-			&& (IMPORTED_EXTENSIONS.contains(&url.get_asset_type()) || url.get_asset_type() == MESH_PART_ASSET_TYPE);
+			&& matches!(url.get_asset_type(), "glb" | "gltf" | "fbx" | MESH_PART_ASSET_TYPE);
 		self.jobs.push(Job::OpenMesh {
 			id: id.to_owned(),
 			imported,
@@ -301,6 +308,14 @@ impl Preparing {
 		});
 	}
 
+	/// Starts listing the extensions of the files the project takes.
+	pub(super) fn list_imports(&mut self, inspector: &DefaultInspector) {
+		self.jobs.push(Job::ListImports {
+			imports: Some(inspector.imported_extensions_async()),
+			imports_done: None,
+		});
+	}
+
 	/// Starts listing the folders dragged files can go in, which [`Self::check`] then waits for.
 	pub(super) fn list_folders(&mut self, inspector: &DefaultInspector) {
 		self.folders = Some(inspector.source_folders_async());
@@ -309,7 +324,7 @@ impl Preparing {
 	/// Starts reading the dropped `files` to check them, and listing the folders they can go in unless that began already.
 	pub(super) fn check(&mut self, inspector: &DefaultInspector, files: &[PathBuf]) {
 		self.jobs.push(Job::Check {
-			files: files.iter().map(|file| (file.clone(), Some(inspector.check_model_async(file)), None)).collect(),
+			files: files.iter().map(|file| (file.clone(), Some(inspector.check_file_async(file)), None)).collect(),
 			folders: Some(self.folders.take().unwrap_or_else(|| inspector.source_folders_async())),
 			folders_done: None,
 		});
@@ -323,7 +338,7 @@ impl Preparing {
 		folder: &str,
 		replace: bool,
 	) {
-		let request = |file: &PathBuf| (file.clone(), Some(inspector.import_model_async(file, folder, replace)), None);
+		let request = |file: &PathBuf| (file.clone(), Some(inspector.import_file_async(file, folder, replace)), None);
 		self.jobs.push(Job::Import {
 			import: import.clone(),
 			replace,
@@ -331,11 +346,11 @@ impl Preparing {
 		});
 	}
 
-	/// Starts baking the models `ids`, which a drop added to `folder`.
+	/// Starts baking the assets `ids`, which a drop added to `folder`.
 	pub(super) fn bake_imported(&mut self, inspector: &DefaultInspector, ids: impl Iterator<Item = String>, folder: &str) {
 		self.jobs.push(Job::BakeImported {
 			folder: folder.to_owned(),
-			models: ids.map(|id| (id.clone(), Some(inspector.class_async(&id)), None)).collect(),
+			assets: ids.map(|id| (id.clone(), Some(inspector.class_async(&id)), None)).collect(),
 		});
 	}
 
@@ -449,11 +464,17 @@ impl Preparing {
 	}
 
 	/// Reads a texture source and its resolved image settings asynchronously to open it.
-	pub(super) fn open_texture(&mut self, inspector: &DefaultInspector, id: &str) {
+	///
+	/// `imported` lists the files a drop created for it, and is `None` when no drop opens it.
+	pub(super) fn open_texture(&mut self, inspector: &DefaultInspector, id: &str, imported: Option<Vec<String>>) {
+		const LONGEST: u32 = 1024;
+		// What a replaced texture still had to answer isn't about the new one.
+		self.jobs.retain(|job| !matches!(job, Job::OpenTexture { id: of, .. } if of == id));
 		self.jobs.push(Job::OpenTexture {
 			id: id.to_owned(),
-			bytes: Some(inspector.read_source_asset_async(id)),
-			bytes_done: None,
+			imported,
+			preview: Some(inspector.image_preview_async(id, LONGEST)),
+			preview_done: None,
 			settings: Some(inspector.image_settings_async(id)),
 			settings_done: None,
 		});
@@ -558,7 +579,7 @@ impl Preparing {
 		});
 	}
 
-	/// Queues deleting the files `created` for the model `id`, the newest first, so nothing is left that names a file
+	/// Queues deleting the files `created` for the asset `id`, the newest first, so nothing is left that names a file
 	/// that's gone. What `window` still waited for is given up.
 	pub(super) fn remove_import(
 		&mut self,
@@ -568,7 +589,7 @@ impl Preparing {
 		created: &[String],
 	) {
 		self.jobs.retain(|job| {
-			!matches!(job, Job::EditModel { window: of, .. } | Job::BakeModel { window: of, .. } | Job::RemoveImport { window: of, .. } if *of == window)
+			!matches!(job, Job::EditModel { window: of, .. } | Job::EditTextureSetting { window: of, .. } | Job::BakeModel { window: of, .. } | Job::RemoveImport { window: of, .. } if *of == window)
 		});
 		self.jobs.push(Job::RemoveImport {
 			window,
@@ -646,15 +667,20 @@ impl EditorRuntime {
 					}
 				},
 				Job::OpenTexture {
-					bytes,
-					bytes_done,
+					id,
+					preview,
+					preview_done,
 					settings,
 					settings_done,
 					..
 				} => {
-					poll_opt(bytes, bytes_done);
+					poll_opt(preview, preview_done);
 					poll_opt(settings, settings_done);
-					bytes.is_none() && settings.is_none()
+					preview.is_none() && settings.is_none() && growing.as_ref() != Some(id)
+				}
+				Job::ListImports { imports, imports_done } => {
+					poll_opt(imports, imports_done);
+					imports.is_none()
 				}
 				Job::WriteSource { req, .. } => match req.try_recv() {
 					Ok(res) => {
@@ -799,7 +825,7 @@ impl EditorRuntime {
 					poll_all(files) && folders.is_none()
 				}
 				Job::Import { files, .. } => poll_all(files),
-				Job::BakeImported { models, .. } => poll_all(models),
+				Job::BakeImported { assets, .. } => poll_all(assets),
 				Job::Palette(load) => load.poll(),
 			};
 
@@ -1144,45 +1170,40 @@ impl EditorRuntime {
 					files,
 				} => {
 					let files = answers(files);
-					// A window open on a model that was replaced shows the old one.
+					// A window open on a file that was replaced shows the old one.
 					for (_, result) in &files {
-						if let Ok(ModelImport::Added { id, .. }) = result {
+						if let Ok(FileImport::Added { id, .. }) = result {
 							self.close_resource(id);
 						}
 					}
 					self.state.finish_import(&mut self.ui.engine, import, replace, files);
 				}
-				Job::BakeImported { folder, models } => {
+				Job::BakeImported { folder, assets } => {
 					self.state
-						.finish_baking_imported(&mut self.ui.engine, &folder, answers(models));
+						.finish_baking_imported(&mut self.ui.engine, &folder, answers(assets));
+				}
+				Job::ListImports {
+					imports_done: Some(imports),
+					..
+				} => {
+					self.state.imports = Some(imports.unwrap_or_else(|error| {
+						log::info!("Files can't be dropped on the editor. {error}");
+						Vec::new()
+					}));
 				}
 				Job::OpenTexture {
 					id,
-					bytes_done,
+					imported,
+					preview_done: Some(preview),
 					settings_done,
 					..
 				} => {
-					const LONGEST: u32 = 1024;
-					let preview = bytes_done
-						.unwrap_or_else(|| Err("Texture bytes missing.".to_owned()))
-						.and_then(|bytes| resource_management::processing::processors::preview_rgba8(&bytes, LONGEST));
-					match preview {
-						Ok(preview) => {
-							let settings = settings_done.and_then(|res| {
-								res.inspect_err(|error| {
-									log::warn!("The editor couldn't show the settings of '{id}'. {error}")
-								})
-								.ok()
-							});
-							let texture = views::layers::Texture {
-								id: id.clone(),
-								preview,
-								settings,
-							};
-							self.state.queue_resource(&id, Layer::Texture(texture), None);
-						}
-						Err(error) => log::warn!("The editor couldn't preview '{id}'. {error}"),
-					}
+					let settings = settings_done.and_then(|settings| {
+						settings
+							.inspect_err(|error| log::warn!("The editor couldn't show the settings of '{id}'. {error}"))
+							.ok()
+					});
+					self.show_texture(&id, imported, preview, settings);
 				}
 				Job::Palette(load) => {
 					let entries = build_loaded_palette(
@@ -1211,7 +1232,9 @@ impl EditorRuntime {
 			}
 		}
 
-		let awaited = self.state.preparing.awaited().map(views::palette::entity_name);
+		// The palette says what an import waits for while it's open.
+		let palette = self.ui.engine.ctx().layers.import().is_some();
+		let awaited = self.state.preparing.awaited().filter(|_| !palette).map(views::palette::entity_name);
 		if awaited != self.ui.engine.ctx().preparing.as_deref() {
 			let awaited = awaited.map(str::to_owned);
 			self.ui.engine.ctx_mut().preparing = awaited;

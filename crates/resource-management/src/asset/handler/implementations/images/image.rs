@@ -11,6 +11,10 @@ impl AssetHandler for ImageAssetHandler {
 		matches!(r#type, "png" | "jpg" | "jpeg" | "Image" | "image/png" | "image/jpeg")
 	}
 
+	fn imports(&self) -> &'static [&'static str] {
+		&["png", "jpg", "jpeg"]
+	}
+
 	fn classes(&self, _: &str) -> &'static [&'static str] {
 		// A `spritesheet` sidecar key makes the image a flipbook.
 		&["Image", "Flipbook"]

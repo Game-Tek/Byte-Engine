@@ -1,7 +1,7 @@
 use super::*;
 use crate::asset::{MODEL_IMAGE_SETTINGS_KEY, SourceError, StorageBackend, storage_backend::merge_bead};
 
-/// The `ModelSource` struct shows a tool what a glTF holds and how it bakes, without baking it.
+/// The `ModelSource` struct shows a tool what a glTF or FBX holds and how it bakes, without baking it.
 ///
 /// Read one with [`AssetManager::model`](crate::asset::manager::AssetManager::model). To make a mesh of one of its
 /// [`nodes`](Self::nodes), write a `.mesh.bead` file that names it; to change a setting, call
@@ -19,7 +19,7 @@ pub struct ModelSource {
 	pub clips: Vec<String>,
 	/// Whether the model has a skeleton worth naming a root bone of: a skin or a clip.
 	pub skeletal: bool,
-	/// The hull sets the model's hull nodes author, each once.
+	/// The hull sets the model's hull nodes author, each once, sorted.
 	pub hulls: Vec<String>,
 	/// The settings in effect, with the default of every key that has one. `impostor` is `null` without one, and a
 	/// `null` key is decided per image or per material.
@@ -65,8 +65,18 @@ pub enum ModelMaterialBinding {
 	Inline,
 }
 
+impl From<Result<Option<MaterialBinding>, String>> for ModelMaterialBinding {
+	fn from(binding: Result<Option<MaterialBinding>, String>) -> Self {
+		match binding {
+			Ok(None) => Self::Generated,
+			Ok(Some(MaterialBinding::Asset(id))) => Self::Variant(id),
+			Ok(Some(MaterialBinding::Inline(_))) | Err(_) => Self::Inline,
+		}
+	}
+}
+
 /// Reads the settings the model or part `id` bakes with, given the settings its `own` file holds, and the ID of the
-/// glTF it reads. The error is a whole message.
+/// model it reads. The error is a whole message.
 pub(crate) async fn load_model_settings(
 	backend: &dyn StorageBackend,
 	id: ResourceId<'_>,
@@ -112,9 +122,9 @@ pub(crate) async fn load_model_settings(
 	Ok((id.as_ref().to_string(), None, layered(defaults, own.cloned())))
 }
 
-/// Describes the glTF or mesh part `id`, whose own settings file holds `own` and whose bake ignores the settings
+/// Describes the glTF, FBX, or mesh part `id`, whose own settings file holds `own` and whose bake ignores the settings
 /// `ignored`. The error is a whole message.
-pub(crate) async fn describe_gltf(
+pub(crate) async fn describe_model(
 	backend: &dyn StorageBackend,
 	id: ResourceId<'_>,
 	own: Option<serde_json::Value>,
@@ -122,27 +132,32 @@ pub(crate) async fn describe_gltf(
 ) -> Result<ModelSource, String> {
 	let (source, part, settings) = load_model_settings(backend, id, own.as_ref()).await?;
 	let source_id = ResourceId::new(&source);
-	if !matches!(source_id.get_asset_type(), "gltf" | "glb") {
-		return Err(format!(
-			"'{source}' can't be described. The most likely cause is a model in another format. Pass the ID of a `.gltf` or `.glb` file, or of a mesh part."
-		));
-	}
+	let read = match source_id.get_asset_type() {
+		"gltf" | "glb" => describe_gltf,
+		"fbx" => super::super::fbx::describe_fbx,
+		_ => {
+			return Err(format!(
+				"'{source}' can't be described. The most likely cause is a model in another format. Pass the ID of a `.gltf`, `.glb`, or `.fbx` file, or of a mesh part."
+			));
+		}
+	};
 	let settings_in_effect = merge_bead(
 		default_settings(settings.get("impostor").is_some_and(|impostor| !impostor.is_null())),
 		settings.clone(),
 	);
-	if let Some(part) = part {
-		return Ok(ModelSource {
-			part: Some(part.node),
-			nodes: Vec::new(),
-			materials: Vec::new(),
-			clips: Vec::new(),
-			skeletal: false,
-			hulls: Vec::new(),
-			settings: settings_in_effect,
-			own,
-			ignored,
-		});
+	let mut described = ModelSource {
+		part: part.map(|part| part.node),
+		nodes: Vec::new(),
+		materials: Vec::new(),
+		clips: Vec::new(),
+		skeletal: false,
+		hulls: Vec::new(),
+		settings: settings_in_effect,
+		own,
+		ignored,
+	};
+	if described.part.is_some() {
+		return Ok(described);
 	}
 
 	let damaged = || {
@@ -154,52 +169,54 @@ pub(crate) async fn describe_gltf(
 		.resolve(source_id, &std::alloc::Global)
 		.await
 		.map_err(|error| error.describe(&source, damaged))?;
-	let (gltf, _) = parse_gltf(source_id, &data).map_err(|_| damaged())?;
+	read(source_id, &data, &settings, &mut described).ok_or_else(damaged)?;
+	Ok(described)
+}
 
-	let mut nodes = Vec::with_capacity(gltf.nodes().len());
+/// Fills `described` with what the glTF `source_id`, whose file holds `data`, holds, given the `settings` that bind its
+/// materials. Returns `None` for a file that doesn't parse.
+fn describe_gltf(
+	source_id: ResourceId<'_>,
+	data: &[u8],
+	settings: &serde_json::Value,
+	described: &mut ModelSource,
+) -> Option<()> {
+	let (gltf, _) = parse_gltf(source_id, data).ok()?;
+	described.nodes.reserve(gltf.nodes().len());
 	for node in gltf.scenes().flat_map(|scene| scene.nodes()) {
-		describe_node(&gltf, node, 0, &mut nodes);
+		describe_node(&gltf, node, 0, &mut described.nodes);
 	}
 	let used = render_nodes(&gltf)
 		.filter_map(|node| node.mesh())
 		.flat_map(|mesh| mesh.primitives())
 		.map(|primitive| primitive.material());
-	let materials = unique_gltf_materials(used)
+	described.materials = unique_gltf_materials(used)
 		.0
 		.iter()
 		.map(|material| {
 			let base_id = generated_material_base_id(source_id, material);
 			ModelMaterial {
 				name: material.name().map(str::to_string),
-				binding: match gltf_material_binding(Some(&settings), source_id, material, &base_id) {
-					Ok(None) => ModelMaterialBinding::Generated,
-					Ok(Some(MaterialBinding::Asset(id))) => ModelMaterialBinding::Variant(id),
-					Ok(Some(MaterialBinding::Inline(_))) | Err(_) => ModelMaterialBinding::Inline,
-				},
+				binding: gltf_material_binding(Some(settings), source_id, material, &base_id).into(),
 			}
 		})
 		.collect();
-	let mut hulls: Vec<String> = Vec::new();
-	for set in gltf.nodes().filter_map(|node| gltf_hull_set(&node).map(str::to_string)) {
-		if !hulls.contains(&set) {
-			hulls.push(set);
-		}
+	for node in gltf.nodes() {
+		described.hulls.extend(gltf_hull_set(&node).map(str::to_string));
 	}
+	dedup(&mut described.hulls);
+	described.clips = gltf
+		.animations()
+		.map(|clip| clip.name().unwrap_or_default().to_string())
+		.collect();
+	described.skeletal = gltf.skins().next().is_some() || !described.clips.is_empty();
+	Some(())
+}
 
-	Ok(ModelSource {
-		part: None,
-		nodes,
-		materials,
-		clips: gltf
-			.animations()
-			.map(|clip| clip.name().unwrap_or_default().to_string())
-			.collect(),
-		skeletal: gltf.skins().next().is_some() || gltf.animations().next().is_some(),
-		hulls,
-		settings: settings_in_effect,
-		own,
-		ignored,
-	})
+/// Sorts the names of hull sets and keeps each once.
+pub(crate) fn dedup(sets: &mut Vec<String>) {
+	sets.sort_unstable();
+	sets.dedup();
 }
 
 /// Appends `node` and everything under it to `nodes`, and returns the triangles they draw. A hull node isn't listed, and

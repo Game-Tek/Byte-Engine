@@ -8,6 +8,7 @@ use super::super::{
 	handler::{AssetHandler, BakeContext, LoadErrors},
 };
 use crate::{
+	asset::import::Outline,
 	processing::processors::image::{ImageProcessorSettings, OwnedImageSource, Semantic, SourceChannels, SourceEncoding},
 	resources::image::ImagePhotometry,
 	types::{Formats, Gamma},
@@ -32,6 +33,14 @@ impl AssetHandler for IESAssetHandler {
 		r#type.eq_ignore_ascii_case("ies")
 			|| r#type.eq_ignore_ascii_case("application/ies")
 			|| r#type.eq_ignore_ascii_case("application/x-ies")
+	}
+
+	fn imports(&self) -> &'static [&'static str] {
+		&["ies"]
+	}
+
+	fn outline(&self, _: ResourceId<'_>, bytes: &[u8]) -> Result<Outline, String> {
+		parse_ies(bytes).map(|_| Outline::default()).map_err(|error| error.to_string())
 	}
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {

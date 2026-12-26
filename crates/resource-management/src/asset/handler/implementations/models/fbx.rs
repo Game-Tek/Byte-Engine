@@ -1,3 +1,4 @@
+mod describe;
 mod error;
 mod handler;
 mod material;
@@ -5,6 +6,7 @@ mod mesh;
 mod scene;
 mod skeleton;
 
+pub(crate) use describe::describe_fbx;
 pub(crate) use error::*;
 pub use handler::FBXAssetHandler;
 pub(crate) use handler::*;

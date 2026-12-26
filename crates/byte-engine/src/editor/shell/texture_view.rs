@@ -277,6 +277,7 @@ async fn properties_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 		.element("footer")
 		.component(async move |ctx| footer(ctx, width).await)
 		.await;
+	super::model_settings::removal(&mut drawer.content, width).await;
 	drawer
 }
 

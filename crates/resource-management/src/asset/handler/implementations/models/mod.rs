@@ -8,6 +8,19 @@ pub mod level;
 pub mod terrain;
 pub mod usd;
 
+use crate::asset::import::Held;
+
+/// Counts what a model file outside the project holds, for its handler's
+/// [`outline`](crate::asset::handler::AssetHandler::outline).
+fn model_holds(meshes: usize, clips: usize) -> Vec<Held> {
+	let kinds = [(meshes, "mesh", "meshes"), (clips, "clip", "clips")];
+	kinds
+		.into_iter()
+		.filter(|(count, ..)| *count > 0)
+		.map(|(count, one, many)| Held { count, one, many })
+		.collect()
+}
+
 #[cfg(test)]
 pub(crate) mod test_helpers {
 	use crate::{

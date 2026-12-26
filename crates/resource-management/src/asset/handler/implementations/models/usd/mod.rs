@@ -11,6 +11,8 @@
 //! - Each display color material, `<rrggbb>.display_color#material.variant`, is generated from its name. It belongs to no
 //!   layer, so the meshes of a whole stage share one material for each color instead of drawing with one for each layer.
 
+use openusd::{sdf, usd_utils};
+
 mod axes;
 mod mesh;
 mod resolver;
@@ -23,7 +25,7 @@ use crate::{
 	ProcessedAsset, Link,
 	asset::handler::shaders::bema::{GeneratedMaterial, MaterialSource, resolve_container_materials},
 	asset::handler::{AssetHandler, BakeContext, LoadErrors, STORE_GROUP_RESOURCES},
-	asset::{BEADType, finish_mesh},
+	asset::{BEADType, finish_mesh, import::Outline},
 	formats::bemx::usd::{display_color_material, display_color_name, linear_to_srgb8, parse_display_color_name},
 	processing::processors::mesh::{MeshPrimitiveProcessingError, MeshProcessorSession, MeshSettings},
 	resources::shading::material::VariantModel,
@@ -58,6 +60,34 @@ pub struct UsdAssetHandler;
 impl AssetHandler for UsdAssetHandler {
 	fn can_handle(&self, r#type: &str) -> bool {
 		matches!(r#type, "usd" | "usda" | "usdc" | DISPLAY_COLOR_TYPE)
+	}
+
+	fn imports(&self) -> &'static [&'static str] {
+		&["usd", "usda", "usdc"]
+	}
+
+	/// Lists every layer that a layer names, in any variant. The bake reads no other file.
+	fn outline(&self, name: ResourceId<'_>, bytes: &[u8]) -> Result<Outline, String> {
+		let damaged = |error: String| {
+			format!("Its USD layer can't be read: {error}. The most likely cause is a damaged file. Export it again.")
+		};
+		let layer = sdf::Layer::from_bytes(name.as_ref(), bytes.to_vec()).map_err(|error| damaged(error.to_string()))?;
+		let layer = sdf::LayerRegistry::default()
+			.adopt(layer)
+			.map_err(|error| damaged(error.to_string()))?;
+		let mut files = Vec::new();
+		let list = |path: &str| {
+			if self.imports().contains(&ResourceId::new(path).get_asset_type()) {
+				files.push(path.to_string());
+			}
+			// The walk rewrites paths, and keeping each leaves the layer as it is.
+			path.to_string()
+		};
+		usd_utils::modify_asset_paths(&layer, list, true).map_err(|error| damaged(error.to_string()))?;
+		Ok(Outline {
+			holds: Vec::new(),
+			files,
+		})
 	}
 
 	fn classes(&self, r#type: &str) -> &'static [&'static str] {

@@ -11,7 +11,7 @@ use super::super::{
 	handler::{AssetHandler, BakeContext, LoadErrors},
 };
 use crate::{
-	ProcessedAsset, online_docs_url,
+	ProcessedAsset, asset::import::Outline, online_docs_url,
 	resources::image::vector::{FLATTENING_TOLERANCE, Ink, Vector, VectorLayer, VectorPaint, VectorSegment, ink, optical_shift},
 };
 
@@ -25,6 +25,14 @@ pub struct SvgAssetHandler;
 impl AssetHandler for SvgAssetHandler {
 	fn can_handle(&self, r#type: &str) -> bool {
 		matches!(r#type, "svg" | "image/svg+xml")
+	}
+
+	fn imports(&self) -> &'static [&'static str] {
+		&["svg"]
+	}
+
+	fn outline(&self, _: ResourceId<'_>, bytes: &[u8]) -> Result<Outline, String> {
+		vector(bytes).map(|_| Outline::default())
 	}
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {

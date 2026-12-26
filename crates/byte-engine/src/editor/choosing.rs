@@ -1,8 +1,9 @@
 //! Choosing what the palette offers: picking and remembering entries, settings, and opening the variants, meshes, and
 //! textures they name — all driven non-blockingly through [`DefaultInspector`].
 
-use resource_management::asset::ModelSource;
+use resource_management::asset::{ModelSource, ResolvedImageSettings};
 use resource_management::asset::import::ModelPart;
+use resource_management::processing::processors::Preview;
 use resource_management::resources::geometry::mesh::Mesh;
 
 use super::views::layers::Loading;
@@ -168,7 +169,7 @@ impl EditorState {
 				}
 			}
 			views::palette::Kind::Graph => self.preparing.open_graph(&self.inspector, id),
-			views::palette::Kind::Texture => self.preparing.open_texture(&self.inspector, id),
+			views::palette::Kind::Texture => self.open_texture(id),
 			views::palette::Kind::Variant => self.preparing.open_variant(&self.inspector, id),
 			views::palette::Kind::MeshPreview => self.open_mesh(id),
 			views::palette::Kind::NewLevel
@@ -216,11 +217,62 @@ impl EditorState {
 	}
 }
 
+impl EditorState {
+	/// Opens a window for the texture `id` and reads its picture and settings. The window says so until
+	/// [`EditorRuntime::show_texture`] fills it.
+	fn open_texture(&mut self, id: &str) {
+		self.queue_loading(id, false);
+		self.preparing.open_texture(&self.inspector, id, None);
+	}
+}
+
 impl EditorRuntime {
+	/// Shows the read texture `id` in the window that waits for it, or says there why it can't. `created` lists the files a
+	/// drop created for it, and is `None` when no drop opened it.
+	pub(super) fn show_texture(
+		&mut self,
+		id: &str,
+		created: Option<Vec<String>>,
+		preview: Result<Preview, String>,
+		settings: Option<ResolvedImageSettings>,
+	) {
+		let added = created.is_some();
+		let failed = preview.is_err();
+		let layer = match preview {
+			Ok(preview) => Layer::Texture(views::layers::Texture {
+				id: id.to_owned(),
+				preview,
+				settings,
+				created: created.unwrap_or_default(),
+			}),
+			Err(error) => {
+				log::warn!("'{id}' couldn't be shown. {error}");
+				let name = id.rsplit('/').next().unwrap_or(id);
+				Layer::Loading(Loading {
+					title: if added {
+						format!("{name} was added, but it can't be shown")
+					} else {
+						format!("{name} couldn't be shown")
+					},
+					detail: error,
+					busy: false,
+				})
+			}
+		};
+		// The window may have been asked for in this same step.
+		self.open_pending_resources();
+		let resource = self.resources.iter_mut().find(|resource| resource.asset == id);
+		let shown = resource.is_some_and(|resource| resource.ui.engine.ctx_mut().layers.finish_loading(layer));
+		if added && !failed && !shown {
+			let toasts = &mut self.ui.engine.ctx_mut().toasts;
+			toasts.post(views::toasts::Tone::Done, &format!("Added '{id}'."));
+		}
+	}
+
 	/// Shows the read mesh `id` in the window that waits for it, on the stage, framed by the box that holds it, or says
 	/// there why it can't. Without that window, which the user may have closed, the main one gets a message.
 	///
-	/// `model` describes what the mesh is made of, for a glTF or a part of one, with the assets already made of its
+	/// `model` describes what the mesh is made of, for a glTF, an FBX, or a mesh part, with the assets already made of its
 	/// nodes, and `imported` lists the files a drop created for it.
 	pub(super) fn show_mesh(
 		&mut self,

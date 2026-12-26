@@ -550,9 +550,14 @@ impl AssetManager {
 		Ok(assets)
 	}
 
+	/// Returns the installed handlers, in the order they're asked.
+	pub(super) fn handlers(&self) -> impl Iterator<Item = &dyn DynAssetHandler> {
+		self.asset_handlers.iter().map(Box::as_ref)
+	}
+
 	/// Returns every class the source file `id` can bake to, by its format; none when no handler bakes it or its
 	/// handler doesn't say.
-	fn source_classes(&self, id: &str) -> &'static [&'static str] {
+	pub(super) fn source_classes(&self, id: &str) -> &'static [&'static str] {
 		let asset_type = ResourceId::new(id).get_asset_type();
 		self.asset_handlers
 			.iter()
@@ -622,12 +627,12 @@ impl AssetManager {
 		})
 	}
 
-	/// Describes the glTF or mesh part `id`: what it holds, and the settings it bakes with. Bakes nothing.
+	/// Describes the glTF, FBX, or mesh part `id`: what it holds, and the settings it bakes with. Bakes nothing.
 	///
 	/// Change one of the settings with [`Self::set_setting`].
 	pub async fn model(&self, id: &str) -> Result<asset::ModelSource, String> {
 		let own = self.own_settings(id).await?;
-		gltf::describe_gltf(self.storage_backend.as_ref(), ResourceId::new(id), own, self.ignored_settings(id)).await
+		gltf::describe_model(self.storage_backend.as_ref(), ResourceId::new(id), own, self.ignored_settings(id)).await
 	}
 
 	/// Sets the key at `path` in the settings of the image, model, or mesh part `id`, or removes it for `None`, which

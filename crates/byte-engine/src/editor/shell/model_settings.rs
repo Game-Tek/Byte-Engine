@@ -64,10 +64,12 @@ pub(super) async fn settings(parent: &mut EvaluationContext<Shell>, width: f32) 
 		.element("footer")
 		.component(async move |ctx| footer(ctx, width).await)
 		.await;
-	let removable = parent
-		.with(|shell: &mut Shell| model(shell).is_some_and(|model| !model.created.is_empty()))
-		.await;
-	if removable {
+	removal(parent, width).await;
+}
+
+/// Ends a drawer with the button that removes what the drop that opened the window created, if one did.
+pub(super) async fn removal(parent: &mut EvaluationContext<Shell>, width: f32) {
+	if parent.with(|shell: &mut Shell| shell.layers.created().is_some()).await {
 		parent
 			.element("remove")
 			.component(async move |ctx| remove_button(ctx, width).await)
@@ -422,7 +424,7 @@ async fn remove_button(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	loop {
 		button.clicked().await;
 		let files = ctx
-			.with(|shell: &mut Shell| model(shell).map_or(0, |model| model.created.len()))
+			.with(|shell: &mut Shell| shell.layers.created().map_or(0, |(_, created)| created.len()))
 			.await;
 		let files = if files == 1 {
 			"1 file".to_owned()

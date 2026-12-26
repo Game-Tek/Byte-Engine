@@ -62,7 +62,7 @@ pub(crate) enum Scope {
 	Materials,
 	/// The folders what's being created can go in, opened by the New level, New material, and New variant commands.
 	Folders(Create),
-	/// The steps of adding dropped models, which the palette slides through.
+	/// The steps of adding dropped files, which the palette slides through.
 	Import(Import),
 	/// The textures the open variant's `Texture2D` parameter this names can show, opened by clicking its value.
 	Textures(String),
@@ -85,14 +85,14 @@ pub(crate) enum Create {
 	Variant(String),
 }
 
-/// The `Import` struct is how far adding dropped models has come, which the palette shows from the drop until the model's
-/// own window takes its place.
+/// The `Import` struct is how far adding dropped files has come, which the palette shows from the drop until they're
+/// baked, or until the window that shows the file takes its place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Import {
 	pub(crate) files: Vec<PathBuf>,
-	/// What the models hold, once they're read.
+	/// What the files hold, once they're read.
 	pub(crate) holds: String,
-	/// The folders they can go in, which are listed while the models are read, so the step that asks waits for nothing.
+	/// The folders they can go in, which are listed while the files are read, so the step that asks waits for nothing.
 	pub(crate) folders: Vec<String>,
 	pub(crate) step: Step,
 }
@@ -108,7 +108,9 @@ pub(crate) enum Step {
 	Adding(String),
 	/// The user picks what to do about files that are in `folder` with other contents, the assets `taken`.
 	Taken { folder: String, taken: Vec<String> },
-	/// The added model `id` bakes, and the palette grows, from `since` on, to the size of the window that shows it.
+	/// The added assets bake, and nothing opens once they have.
+	Baking(Vec<String>),
+	/// The added asset `id` bakes, and the palette grows, from `since` on, to the size of the window that shows it.
 	Opening { id: String, since: Instant },
 }
 
@@ -118,6 +120,7 @@ impl Import {
 		match &self.step {
 			Step::Reading => Some(import::reading(&self.files)),
 			Step::Adding(folder) => Some(import::adding(&self.files, folder)),
+			Step::Baking(ids) => Some(import::baking(ids)),
 			Step::Opening { id, .. } => Some(Loading::baking(id)),
 			Step::Folder | Step::Taken { .. } => None,
 		}
@@ -139,8 +142,8 @@ impl Scope {
 			Self::Import(import) => match import.step {
 				Step::Reading => 1,
 				Step::Folder => 2,
-				// The last two are one wait to the user.
-				Step::Adding(_) | Step::Opening { .. } => 3,
+				// These are one wait to the user.
+				Step::Adding(_) | Step::Baking(_) | Step::Opening { .. } => 3,
 				Step::Taken { .. } => 4,
 			},
 			_ => 0,
@@ -283,9 +286,9 @@ pub(crate) enum Kind {
 	/// Writes what the folders palette creates into the folder the label names, creating the folder when it doesn't
 	/// exist.
 	Folder,
-	/// Replaces the files that are taken with those of the dropped models.
+	/// Replaces the files that are taken with the dropped ones.
 	Replace,
-	/// Lists the folders again for dropped models whose files are taken in the one picked.
+	/// Lists the folders again for dropped files that are taken in the one picked.
 	OtherFolder,
 	/// Lists the levels to browse as a gym.
 	BrowseGym,

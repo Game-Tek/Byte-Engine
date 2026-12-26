@@ -12,6 +12,23 @@ pub trait AssetHandler {
 		&[]
 	}
 
+	/// Names the extensions, in lowercase, of the files a tool may bring into a project for this handler to bake, such as
+	/// when they're dropped on the editor. The default names none, which suits sources that are written inside a project.
+	///
+	/// Implement [`Self::outline`] too for a format whose files name others.
+	fn imports(&self) -> &'static [&'static str] {
+		&[]
+	}
+
+	/// Reads `bytes`, a file outside the project with one of the extensions [`Self::imports`] names, to say what it holds
+	/// and which files must come with it.
+	///
+	/// The error is the likely cause and a fix, in whole sentences, for a file that could never bake. The default takes
+	/// every file and says nothing. [`AssetManager::check_file`](crate::asset::manager::AssetManager::check_file) asks.
+	fn outline(&self, _name: ResourceId<'_>, _bytes: &[u8]) -> Result<Outline, String> {
+		Ok(Outline::default())
+	}
+
 	/// Returns whether recursive asset discovery should include a source handled by this implementation.
 	fn should_discover(&self, _id: ResourceId<'_>, _has_sidecar: bool) -> bool {
 		true
@@ -51,6 +68,10 @@ pub trait DynAssetHandler: Send + Sync {
 
 	fn classes(&self, r#type: &str) -> &'static [&'static str];
 
+	fn imports(&self) -> &'static [&'static str];
+
+	fn outline(&self, name: ResourceId<'_>, bytes: &[u8]) -> Result<Outline, String>;
+
 	fn should_discover(&self, id: ResourceId<'_>, has_sidecar: bool) -> bool;
 
 	fn identity(&self) -> u64;
@@ -76,6 +97,14 @@ impl<T: AssetHandler + Send + Sync + 'static> DynAssetHandler for T {
 
 	fn classes(&self, r#type: &str) -> &'static [&'static str] {
 		AssetHandler::classes(self, r#type)
+	}
+
+	fn imports(&self) -> &'static [&'static str] {
+		AssetHandler::imports(self)
+	}
+
+	fn outline(&self, name: ResourceId<'_>, bytes: &[u8]) -> Result<Outline, String> {
+		AssetHandler::outline(self, name, bytes)
 	}
 
 	fn should_discover(&self, id: ResourceId<'_>, has_sidecar: bool) -> bool {
@@ -1195,7 +1224,8 @@ use crate::asset::{
 	storage_backend::AssetVersion,
 };
 use crate::{
-	Link, Model, ProcessedAsset, Reference, SerializableResource, StoredModel, asset,
+	Link, Model, ProcessedAsset, Reference, SerializableResource, StoredModel,
+	asset::{self, import::Outline},
 	r#async::BoxedFuture,
 	parameters::{Parameter, Parameters, parameters_under},
 	processing::processors::image::ImageProcessor,

@@ -1,4 +1,4 @@
-//! What a model's window shows beside its picture: the settings a glTF, or a part of one, bakes with, as rows to change,
+//! What a model's window shows beside its picture: the settings a glTF, an FBX, or a mesh part bakes with, as rows to change,
 //! and the nodes to make parts of.
 //!
 //! A change shows at once and is written behind it. Once it's written, the editor reads the model again, which settles
@@ -52,6 +52,7 @@ impl Row {
 		let key = |index: usize| self.path.get(index).map_or("", String::as_str);
 		match (key(0), key(1)) {
 			("lods", "preserve_area") => "reference/assets#preserved-area",
+			("lods", "authored") => "reference/assets#authored-detail-levels",
 			("lods", _) => "reference/assets#detail-levels",
 			("precision", _) => "reference/assets#precision",
 			("lightmap_uvs", _) => "reference/assets#lightmap-uvs",
@@ -92,6 +93,7 @@ const LODS: &[Listed] = &[
 	("max_error", "Largest error", Control::Number),
 	("lock_borders", "Lock borders", Control::Switch),
 	("preserve_area", "Keep area", Control::Decided("per material")),
+	("authored", "Level files", Control::Text),
 ];
 const PRECISION: &[Listed] = &[
 	("position_step", "Position step (m)", Control::Number),
@@ -245,6 +247,7 @@ fn groups(source: &ModelSource) -> Vec<Group> {
 					Control::Choice(Some("automatic"), &["mesh", "animation"]),
 				),
 				row("root_bone", "Root bone", Control::Text),
+				row("skeleton", "Skeleton asset", Control::Text),
 			],
 		});
 	}
@@ -260,7 +263,7 @@ fn at<'a>(settings: &'a Value, path: &[String]) -> &'a Value {
 	path.iter().fold(settings, |value, key| &value[key.as_str()])
 }
 
-/// The `Model` struct is a glTF, or a part of one, as its window shows it, with what the user picked there.
+/// The `Model` struct is a glTF, an FBX, or a mesh part, as its window shows it, with what the user picked there.
 pub(crate) struct Model {
 	pub(crate) source: ModelSource,
 	/// The rows of [`Self::source`]'s settings.

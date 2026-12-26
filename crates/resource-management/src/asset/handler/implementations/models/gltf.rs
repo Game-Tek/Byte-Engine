@@ -1261,10 +1261,11 @@ mod tests {
 			("kit.glb.bead", b"{ lightmap_uvs: { resolution: 128 } }"),
 			("Chair.mesh.bead", b"{ source: 'kit.glb', node: 'Chair' }"),
 		];
-		for (lightmaps, ignored) in [(false, &["lightmap_uvs"][..]), (true, &[])] {
+		for lightmaps in [false, true] {
 			let asset_manager = model_asset_manager(files, GLTFAssetHandler::default().with_lightmap_uvs(lightmaps));
 			for id in ["kit.glb", "Chair.mesh.bead"] {
-				assert_eq!(asset_manager.model(id).await.unwrap().ignored, ignored, "{id}");
+				let ignored = asset_manager.model(id).await.unwrap().ignored;
+				assert_eq!(ignored.contains(&"lightmap_uvs"), !lightmaps, "{id}");
 			}
 
 			// A change to another setting leaves the ignored one as it was.

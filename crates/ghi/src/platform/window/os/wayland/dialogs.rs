@@ -211,7 +211,7 @@ fn color(results: &PropMap, alpha: f32) -> DialogResult {
 }
 
 /// Decodes a `file://` URI into a path, undoing percent escapes byte by byte, since paths need not be UTF-8.
-fn file_uri_path(uri: &str) -> Option<PathBuf> {
+pub(super) fn file_uri_path(uri: &str) -> Option<PathBuf> {
 	let encoded = uri.strip_prefix("file://")?;
 	let mut bytes = Vec::with_capacity(encoded.len());
 	let mut rest = encoded.as_bytes();

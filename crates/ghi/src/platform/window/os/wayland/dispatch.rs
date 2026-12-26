@@ -41,6 +41,10 @@ impl wayland_client::Dispatch<wayland_client::protocol::wl_registry::WlRegistry,
 				"wp_cursor_shape_manager_v1" => {
 					this.cursor_shape_manager = Some(registry.bind(name, version.min(1), qh, ()));
 				}
+				// Version 3 lets the window ask for a copy, which leaves the files where they are.
+				"wl_data_device_manager" => {
+					this.data_device_manager = Some(registry.bind(name, version.min(3), qh, ()));
+				}
 				"zxdg_decoration_manager_v1" => {
 					this.decoration_manager = Some(registry.bind(name, version.min(1), qh, ()));
 				}

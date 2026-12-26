@@ -53,6 +53,23 @@ pub enum Event {
 	/// Assistive technology, such as a screen reader, reached the window's accessibility tree. See
 	/// [Accessibility](/docs/use/ghi/screen-readers).
 	Accessibility { window: WindowId, event: AccessibilityEvents },
+	/// The user drags files over a window with [`Features::FILE_DROPS`], or drops them on it. See
+	/// [File drops](/docs/use/ghi/file-drops).
+	Files { window: WindowId, event: FileEvents },
+}
+
+/// The `FileEvents` enum is what happens to files the user drags over a window from another application, so the window
+/// can show where they go and take them. Read it from [`Event::Files`]; see [File drops](/docs/use/ghi/file-drops).
+///
+/// The paths may name folders. The files belong to the user, so copy what you keep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileEvents {
+	/// A drag of these files came over the window. [`Self::Left`] or [`Self::Dropped`] follows.
+	Entered(Vec<std::path::PathBuf>),
+	/// The drag left the window, or the user cancelled it.
+	Left,
+	/// The user dropped these files on the window. On Wayland, a quick drop can arrive without [`Self::Entered`].
+	Dropped(Vec<std::path::PathBuf>),
 }
 
 /// The `AccessibilityEvents` enum is what assistive technology asks of a window, so the application that owns the
@@ -239,6 +256,9 @@ bitflags::bitflags! {
 		/// end and [`Events::MouseMove`] keeps reporting motion; [`Events::PointerPosition`] isn't sent meanwhile. Use
 		/// it for camera control in games. A [`Features::BACKGROUND`] window never captures the cursor.
 		const CAPTURE_CURSOR = 0b0100;
+		/// The window takes files dragged from other applications, which arrive as [`Event::Files`]. A window without it
+		/// refuses them, so the desktop shows that a drop there does nothing.
+		const FILE_DROPS = 0b1000;
 	}
 }
 

@@ -51,6 +51,7 @@ use crate::platform::window::{
 };
 
 mod dialogs;
+mod file_drops;
 mod preferences;
 
 /// Shared pointer to [`CallbackState`] stored in `GWLP_USERDATA`; never hold `&mut` across re-entrant Win32 calls (see [`super::callbacks`]).
@@ -94,6 +95,8 @@ struct WindowSlot {
 	cursor_position: Option<(i32, i32)>,
 	/// One bit per virtual key the raw keyboard reports down, so its repeats can be told from presses.
 	held_keys: [u64; 4],
+	/// Whether the drag over the window carries files it can take.
+	dragged_files: bool,
 	/// The first half of a character outside the Basic Multilingual Plane, which `WM_CHAR` delivers in two messages.
 	high_surrogate: Option<u16>,
 }
@@ -110,6 +113,8 @@ pub struct App {
 		dialogs::Results,
 		mpsc::Receiver<(crate::platform::window::DialogId, crate::platform::window::DialogResult)>,
 	),
+	/// Reports the files dragged over windows.
+	ole: file_drops::Ole,
 	/// Declared last so it is freed after `Drop` destroyed every window whose procedure reaches it.
 	state: Callbacks<CallbackState>,
 }
@@ -249,6 +254,7 @@ impl App {
 			// 16 KiB holds hundreds of mouse records, enough for an 8 kHz mouse between two frames.
 			raw_input: vec![0; 16 * 1024 / 8].into_boxed_slice(),
 			dialog_results: mpsc::channel(),
+			ole: file_drops::Ole::start(),
 			state: Callbacks::new(CallbackState {
 				// The first poll reports the preferences as they stand at launch.
 				events: VecDeque::from([preferences::report()]),
@@ -298,6 +304,7 @@ impl App {
 				pointer: system_cursor(Pointer::Default),
 				cursor_position: None,
 				held_keys: [0; 4],
+				dragged_files: false,
 				high_surrogate: None,
 			})
 		});
@@ -358,6 +365,7 @@ impl App {
 		if !open {
 			return;
 		}
+		self.ole.set_file_drops(state, id, false);
 		// `DestroyWindow` still invokes `WM_DESTROY`/`WM_NCDESTROY` while the slot exists; ignore shutdown teardown errors.
 		unsafe {
 			let _ = DestroyWindow(window_handle(id));
@@ -579,6 +587,13 @@ impl App {
 
 	/// No-op until Win32 accessibility is implemented; see [`crate::platform::window::App::update_accessibility`].
 	pub(crate) fn update_accessibility(&mut self, _window: WindowId, _update: accesskit::TreeUpdate) {}
+
+	/// Starts or stops taking files dragged over `window`; see [`crate::platform::window::App::set_file_drops`].
+	pub(crate) fn set_file_drops(&mut self, window: WindowId, accepts: bool) {
+		if self.open(window).is_some() {
+			self.ole.set_file_drops(self.state.pointer(), window, accepts);
+		}
+	}
 
 	/// Sets `window`'s client cursor (applied immediately if hovered, and on every `WM_SETCURSOR`); see [`crate::platform::window::App::set_pointer`].
 	pub(crate) fn set_pointer(&mut self, window: WindowId, pointer: Pointer) {

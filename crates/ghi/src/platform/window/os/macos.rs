@@ -5,19 +5,19 @@ use objc2::runtime::ProtocolObject;
 use objc2::{ClassType as _, DefinedClass, MainThreadMarker, MainThreadOnly, Message as _, define_class, msg_send};
 use objc2_app_kit::{
 	NSApp, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply,
-	NSBackingStoreType, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSPasteboard,
-	NSPasteboardTypeString, NSResponder, NSScreen, NSView, NSWindow, NSWindowDelegate, NSWindowOcclusionState,
+	NSBackingStoreType, NSCursor, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventMask,
+	NSEventModifierFlags, NSEventType, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSResponder, NSScreen, NSView, NSWindow, NSWindowDelegate, NSWindowOcclusionState,
 	NSWindowStyleMask,
 };
 use objc2_core_graphics::{CGAssociateMouseAndMouseCursorPosition, CGWarpMouseCursorPosition};
 use objc2_foundation::{
-	NSAutoreleasePool, NSDate, NSDefaultRunLoopMode, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
-	NSString,
+	NSArray, NSAutoreleasePool, NSDate, NSDefaultRunLoopMode, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+	NSString, NSURL,
 };
 
 use super::callbacks::{Callbacks, Shared};
 use crate::platform::window::input::{Keys, MouseKeys};
-use crate::platform::window::{AppEvents, Event, Events, Features, Pointer, PointingDevice, Seat, Wait, WindowId};
+use crate::platform::window::{AppEvents, Event, Events, Features, FileEvents, Pointer, PointingDevice, Seat, Wait, WindowId};
 
 mod dialogs;
 mod game_mouse;
@@ -325,6 +325,39 @@ define_class!(
 			self.set_zoomed(false);
 		}
 	}
+
+	// SAFETY: Every exported selector has the signature required by NSDraggingDestination and runs on the main thread. A
+	// window forwards these messages to its delegate while it's registered for dragged types.
+	unsafe impl NSDraggingDestination for WindowDelegate {
+		#[unsafe(method(draggingEntered:))]
+		fn dragging_entered(&self, drag: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+			let files = dragged_files(drag);
+			if files.is_empty() {
+				return NSDragOperation::None;
+			}
+			self.push_files(FileEvents::Entered(files));
+			NSDragOperation::Copy
+		}
+
+		#[unsafe(method(draggingExited:))]
+		fn dragging_exited(&self, _drag: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+			self.push_files(FileEvents::Left);
+		}
+
+		#[unsafe(method(prepareForDragOperation:))]
+		fn prepare_for_drag_operation(&self, _drag: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+			true
+		}
+
+		#[unsafe(method(performDragOperation:))]
+		fn perform_drag_operation(&self, drag: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+			let files = dragged_files(drag);
+			let takes = !files.is_empty();
+			// An empty drop still ends the drag that entered.
+			self.push_files(if takes { FileEvents::Dropped(files) } else { FileEvents::Left });
+			takes
+		}
+	}
 );
 
 define_class!(
@@ -423,6 +456,14 @@ impl WindowDelegate {
 		post_wake_event();
 	}
 
+	fn push_files(&self, event: FileEvents) {
+		let ivars = self.ivars();
+		let window = ivars.window;
+		ivars.state.with(|state| state.events.push_back(Event::Files { window, event }));
+		// Drags arrive without an NSEvent, which would leave a waiting poll asleep.
+		post_wake_event();
+	}
+
 	/// Records whether the window is zoomed and returns whether it was before.
 	fn set_zoomed(&self, zoomed: bool) -> bool {
 		let window = self.ivars().window;
@@ -468,6 +509,21 @@ impl WindowDelegate {
 			self.push(Events::Maximize);
 		}
 	}
+}
+
+/// Returns the paths of the files `drag` carries. The window registers for files alone, so other drags never get here.
+fn dragged_files(drag: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<std::path::PathBuf> {
+	// SAFETY: `NSURL` reads from pasteboards, and no options are passed.
+	let urls = unsafe {
+		drag.draggingPasteboard()
+			.readObjectsForClasses_options(&NSArray::from_slice(&[NSURL::class()]), None)
+	};
+	urls.into_iter()
+		.flatten()
+		.filter_map(|url| url.downcast::<NSURL>().ok())
+		.filter(|url| url.isFileURL())
+		.filter_map(|url| url.to_file_path())
+		.collect()
 }
 
 impl ApplicationDelegate {
@@ -1070,6 +1126,19 @@ impl App {
 		self.cursor.set_capturing(id, captures);
 		if !captures && self.cursor.holds(id) {
 			self.cursor.release();
+		}
+	}
+
+	/// Starts or stops taking files dragged over `id`; see [`crate::platform::window::App::set_file_drops`].
+	pub(crate) fn set_file_drops(&mut self, id: WindowId, accepts: bool) {
+		let Some(window) = self.window(id) else {
+			return;
+		};
+		if accepts {
+			// SAFETY: The type is an immutable AppKit constant.
+			window.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
+		} else {
+			window.unregisterDraggedTypes();
 		}
 	}
 

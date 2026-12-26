@@ -6,6 +6,9 @@ use wayland_client::{
 	protocol::{
 		wl_callback,
 		wl_compositor::{self, WlCompositor},
+		wl_data_device::WlDataDevice,
+		wl_data_device_manager::WlDataDeviceManager,
+		wl_data_offer::WlDataOffer,
 		wl_keyboard,
 		wl_output::{self, WlOutput},
 		wl_pointer, wl_region, wl_registry,
@@ -123,6 +126,8 @@ struct Configuration {
 	decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
 	/// Optional: without it, windows leave the cursor image to the compositor.
 	cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+	/// Optional: without it, windows take no dropped files.
+	data_device_manager: Option<WlDataDeviceManager>,
 
 	app_data_queue: wayland_client::QueueHandle<AppData>,
 }
@@ -140,6 +145,13 @@ struct AppData {
 	decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
 	/// Names the cursor image by shape, when the compositor supports it.
 	cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+
+	/// Reports what is dragged over the windows, when the compositor supports it.
+	_data_device: Option<WlDataDevice>,
+	/// The data other applications offer that no event gave a use yet, and whether it's files.
+	data_offers: Vec<(WlDataOffer, bool)>,
+	/// The files being dragged over a window.
+	file_drag: Option<data_device::FileDrag>,
 
 	windows: Vec<WindowState>,
 
@@ -227,6 +239,8 @@ struct WindowState {
 	refresh: Option<Duration>,
 	/// Whether the window hides the cursor and locks the pointer while it has focus.
 	captures_cursor: bool,
+	/// Whether the window takes files dragged over it.
+	accepts_files: bool,
 	/// The shape the cursor takes over the window; see [`crate::platform::window::App::set_pointer`].
 	pointer: Pointer,
 	/// The persistent lock that the compositor engages while the window has focus and the pointer is over it.
@@ -238,6 +252,7 @@ fn refresh_interval(millihertz: i32) -> Option<Duration> {
 	(millihertz > 0).then(|| Duration::from_secs_f64(1000.0 / millihertz as f64))
 }
 
+mod data_device;
 mod dialogs;
 mod dispatch;
 mod input;

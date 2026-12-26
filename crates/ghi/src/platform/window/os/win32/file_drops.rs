@@ -1,0 +1,179 @@
+//! Reports files dragged over windows, for [`crate::platform::window::App::set_file_drops`].
+//!
+//! `WM_DROPFILES` only reports the drop, so each window that takes files registers an OLE drop target, which also hears
+//! the drag arrive and leave. OLE calls the target on the thread that registered it, while the pump dispatches messages.
+
+use std::{os::windows::ffi::OsStringExt as _, path::PathBuf};
+
+use windows::Win32::{
+	Foundation::POINTL,
+	System::{
+		Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL},
+		Ole::{
+			CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl, OleInitialize,
+			OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
+		},
+		SystemServices::MODIFIERKEYS_FLAGS,
+	},
+	UI::Shell::{DragQueryFileW, HDROP},
+};
+use windows_core::{Ref, implement};
+
+use super::{State, window_handle};
+use crate::platform::window::{Event, FileEvents, WindowId};
+
+/// The `Ole` struct keeps OLE running on the window thread for as long as its windows can take drops.
+///
+/// OLE needs the thread in a single-threaded apartment, so the [`super::App`] starts it before anything else on the
+/// thread can pick another.
+pub(super) struct Ole {
+	running: bool,
+}
+
+impl Ole {
+	pub(super) fn start() -> Self {
+		Self {
+			// SAFETY: Balanced by `Drop` on this thread, which the app never leaves.
+			running: unsafe { OleInitialize(None) }.is_ok(),
+		}
+	}
+
+	/// Starts or stops reporting files dragged over `window`, an open one. `state` must outlive the registration.
+	pub(super) fn set_file_drops(&self, state: State, window: WindowId, accepts: bool) {
+		if !self.running {
+			if accepts {
+				log::warn!(
+					"The window doesn't take dropped files. The most likely cause is a library that entered a multithreaded COM apartment on the window thread first. Create the window before starting that library, or start it on a thread of its own."
+				);
+			}
+			return;
+		}
+		let hwnd = window_handle(window);
+		// Revoking a window that isn't registered only fails, so the state needs no record of which are.
+		// SAFETY: `hwnd` is an open window of this thread.
+		let _ = unsafe { RevokeDragDrop(hwnd) };
+		if !accepts {
+			return;
+		}
+		let target: IDropTarget = DropTarget { state, window }.into();
+		// SAFETY: `hwnd` is an open window of this thread, and OLE keeps its own reference to the target.
+		if let Err(error) = unsafe { RegisterDragDrop(hwnd, &target) } {
+			log::warn!(
+				"The window doesn't take dropped files ({error}). The most likely cause is that Windows ran out of memory for the drop target. Close other applications, then create the window again."
+			);
+		}
+	}
+}
+
+impl Drop for Ole {
+	fn drop(&mut self) {
+		if self.running {
+			// SAFETY: Balances the successful `OleInitialize` of `Self::start`.
+			unsafe { OleUninitialize() };
+		}
+	}
+}
+
+/// The `DropTarget` struct is what OLE tells about the drags over one window.
+#[implement(IDropTarget)]
+struct DropTarget {
+	state: State,
+	window: WindowId,
+}
+
+impl DropTarget {
+	/// Reports `event`, and records whether the drag over the window still carries files.
+	fn push(&self, carries_files: bool, event: Option<FileEvents>) {
+		let window = self.window;
+		self.state.with(|state| {
+			if let Some(slot) = state.slot(window) {
+				slot.dragged_files = carries_files;
+			}
+			state.events.extend(event.map(|event| Event::Files { window, event }));
+		});
+	}
+
+	fn carries_files(&self) -> bool {
+		let window = self.window;
+		self.state.with(|state| state.slot(window).is_some_and(|slot| slot.dragged_files))
+	}
+}
+
+impl IDropTarget_Impl for DropTarget_Impl {
+	fn DragEnter(
+		&self,
+		data: Ref<IDataObject>,
+		_: MODIFIERKEYS_FLAGS,
+		_: &POINTL,
+		effect: *mut DROPEFFECT,
+	) -> windows_core::Result<()> {
+		let files = data.as_ref().map(files).unwrap_or_default();
+		answer(effect, !files.is_empty());
+		self.push(!files.is_empty(), (!files.is_empty()).then_some(FileEvents::Entered(files)));
+		Ok(())
+	}
+
+	fn DragOver(&self, _: MODIFIERKEYS_FLAGS, _: &POINTL, effect: *mut DROPEFFECT) -> windows_core::Result<()> {
+		answer(effect, self.carries_files());
+		Ok(())
+	}
+
+	fn DragLeave(&self) -> windows_core::Result<()> {
+		self.push(false, self.carries_files().then_some(FileEvents::Left));
+		Ok(())
+	}
+
+	fn Drop(
+		&self,
+		data: Ref<IDataObject>,
+		_: MODIFIERKEYS_FLAGS,
+		_: &POINTL,
+		effect: *mut DROPEFFECT,
+	) -> windows_core::Result<()> {
+		let files = data.as_ref().map(files).unwrap_or_default();
+		answer(effect, !files.is_empty());
+		self.push(false, (!files.is_empty()).then_some(FileEvents::Dropped(files)));
+		Ok(())
+	}
+}
+
+/// Answers a drag with a copy when the window `takes` it and its source allows one, and refuses it otherwise.
+fn answer(effect: *mut DROPEFFECT, takes: bool) {
+	// SAFETY: OLE passes a valid pointer that holds the effects the source allows and receives the target's choice.
+	unsafe {
+		*effect = if takes { *effect & DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+	}
+}
+
+/// Returns the paths of the files `data` carries, or none when it carries something else.
+fn files(data: &IDataObject) -> Vec<PathBuf> {
+	let format = FORMATETC {
+		cfFormat: CF_HDROP.0,
+		ptd: std::ptr::null_mut(),
+		dwAspect: DVASPECT_CONTENT.0,
+		lindex: -1,
+		tymed: TYMED_HGLOBAL.0 as u32,
+	};
+	// SAFETY: `format` lives through the call, and the medium it returns is released below.
+	let Ok(mut medium) = (unsafe { data.GetData(&format) }) else {
+		return Vec::new();
+	};
+	// SAFETY: The source answered with the one kind of medium `format` asks for, whose handle is a `HDROP`.
+	let drop = HDROP(unsafe { medium.u.hGlobal }.0);
+	// SAFETY: `drop` stays valid until the medium is released. An index of `u32::MAX` asks for the count.
+	let count = unsafe { DragQueryFileW(drop, u32::MAX, None) };
+	let files = (0..count)
+		.map(|index| {
+			// Without a buffer the call returns the length, which leaves out the terminator it writes.
+			// SAFETY: See above.
+			let length = unsafe { DragQueryFileW(drop, index, None) } as usize;
+			let mut path = vec![0; length + 1];
+			// SAFETY: See above.
+			let written = unsafe { DragQueryFileW(drop, index, Some(&mut path)) } as usize;
+			PathBuf::from(std::ffi::OsString::from_wide(&path[..written]))
+		})
+		.collect();
+	// SAFETY: The medium came from `GetData`, which leaves releasing it to the caller.
+	unsafe { ReleaseStgMedium(&mut medium) };
+	files
+}

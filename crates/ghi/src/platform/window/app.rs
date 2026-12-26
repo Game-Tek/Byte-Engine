@@ -39,6 +39,9 @@ impl App {
 	pub fn create_window(&mut self, name: &str, extent: Extent, features: Features) -> Result<WindowId, String> {
 		let id = self.os_app.create_window(name, extent, features)?;
 		self.names.push((id, name.to_owned()));
+		if features.contains(Features::FILE_DROPS) {
+			self.os_app.set_file_drops(id, true);
+		}
 		Ok(id)
 	}
 
@@ -130,6 +133,14 @@ impl App {
 	/// from the next [`Self::poll`] in which it has focus and no mouse button is down.
 	pub fn set_cursor_capture(&mut self, window: WindowId, captures: bool) {
 		self.os_app.set_cursor_capture(window, captures);
+	}
+
+	/// Makes `window` take files dragged from other applications, as [`Features::FILE_DROPS`] does when it's created, or
+	/// refuse them.
+	///
+	/// Next, match [`Event::Files`] from [`Self::poll`].
+	pub fn set_file_drops(&mut self, window: WindowId, accepts: bool) {
+		self.os_app.set_file_drops(window, accepts);
 	}
 
 	/// Makes `window` show `pointer` while the pointer is over it, at once if it is over it now.

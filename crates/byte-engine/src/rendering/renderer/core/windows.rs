@@ -83,8 +83,8 @@ impl Renderer {
 
 	/// Gives the window created with `handle` the features `features`, applying the ones that change at runtime.
 	///
-	/// Only [`window::Features::CAPTURE_CURSOR`] changes on an open window; a change to another feature is logged and
-	/// left out.
+	/// Only [`window::Features::CAPTURE_CURSOR`] and [`window::Features::FILE_DROPS`] change on an open window; a change
+	/// to another feature is logged and left out.
 	pub fn set_window_features(&mut self, handle: Handle, features: window::Features) {
 		let open = self.sink_of(handle).and_then(|sink_id| match &mut self.graph.sinks[sink_id] {
 			Some(SinkEntry {
@@ -99,10 +99,10 @@ impl Renderer {
 			);
 			return;
 		};
-		let fixed = (features ^ *current) & !window::Features::CAPTURE_CURSOR;
+		let fixed = (features ^ *current) & !(window::Features::CAPTURE_CURSOR | window::Features::FILE_DROPS);
 		if !fixed.is_empty() {
 			log::warn!(
-				"Window features {fixed:?} were not changed. The most likely cause is that only cursor capture changes on an open window. Create the window with these features instead."
+				"Window features {fixed:?} were not changed. The most likely cause is that only cursor capture and file drops change on an open window. Create the window with these features instead."
 			);
 		}
 		let captures = features.contains(window::Features::CAPTURE_CURSOR);
@@ -111,6 +111,13 @@ impl Renderer {
 				app.set_cursor_capture(*window, captures);
 			}
 			current.set(window::Features::CAPTURE_CURSOR, captures);
+		}
+		let accepts = features.contains(window::Features::FILE_DROPS);
+		if accepts != current.contains(window::Features::FILE_DROPS) {
+			if let Some(app) = &mut self.app {
+				app.set_file_drops(*window, accepts);
+			}
+			current.set(window::Features::FILE_DROPS, accepts);
 		}
 	}
 

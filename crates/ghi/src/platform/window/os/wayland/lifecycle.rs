@@ -24,6 +24,7 @@ impl App {
 			zwp_pointer_constraints,
 			decoration_manager,
 			cursor_shape_manager,
+			data_device,
 		) = {
 			let mut configuration = Configuration {
 				compositor: None,
@@ -37,6 +38,7 @@ impl App {
 				zwp_pointer_constraints: None,
 				decoration_manager: None,
 				cursor_shape_manager: None,
+				data_device_manager: None,
 
 				app_data_queue: event_queue.handle(),
 			};
@@ -45,6 +47,10 @@ impl App {
 				.roundtrip(&mut configuration)
 				.map_err(|e| format!("Failed to roundtrip configuration event queue: {}", e))?;
 
+			let data_device = configuration
+				.data_device_manager
+				.zip(configuration.wl_seat)
+				.map(|(manager, seat)| manager.get_data_device(&seat, &event_queue.handle(), ()));
 			if let (Some(compositor), Some(wm_base)) = (configuration.compositor, configuration.xdg_wm_base) {
 				Ok((
 					compositor,
@@ -53,6 +59,7 @@ impl App {
 					configuration.zwp_pointer_constraints,
 					configuration.decoration_manager,
 					configuration.cursor_shape_manager,
+					data_device,
 				))
 			} else {
 				Err("Failed to find the Wayland compositor's window interfaces. The most likely cause is that the compositor offers no `wl_compositor` or `xdg_wm_base`, as some kiosk or nested compositors don't. Run the application under a desktop compositor such as GNOME or KDE.".to_string())
@@ -75,6 +82,9 @@ impl App {
 				zwp_pointer_constraints,
 				decoration_manager,
 				cursor_shape_manager,
+				_data_device: data_device,
+				data_offers: Vec::new(),
+				file_drag: None,
 				windows: Vec::with_capacity(4),
 				output_scale: 1,
 				monitor_extent: None,
@@ -181,6 +191,7 @@ impl App {
 			outputs: Vec::new(),
 			refresh: None,
 			captures_cursor: features.contains(Features::CAPTURE_CURSOR) && !features.contains(Features::BACKGROUND),
+			accepts_files: false,
 			pointer: Pointer::Default,
 			cursor_lock: None,
 		});
@@ -301,8 +312,9 @@ impl App {
 					.chain(self.watched.iter().map(|fd| fd.as_fd()))
 					.chain(self.portal.as_ref().map(dialogs::Portal::fd))
 					.chain(self.preferences.as_ref().map(preferences::PreferenceWatch::fd))
+					.chain(self.data.file_drag.as_ref().and_then(data_device::FileDrag::fd))
 					.map(|fd| rustix::event::PollFd::from_borrowed_fd(fd, rustix::event::PollFlags::IN))
-					.collect::<smallvec::SmallVec<[_; 6]>>();
+					.collect::<smallvec::SmallVec<[_; 7]>>();
 				// An interrupted wait is an early return, which the caller treats like any wake.
 				let _ = rustix::event::poll(&mut fds, timeout.as_ref());
 				// Reset the counter so the next wait sleeps again; an empty counter reports `WouldBlock`.
@@ -325,6 +337,7 @@ impl App {
 			.expect("Failed to dispatch Wayland events. The most likely cause is a protocol error reported by the compositor.");
 		self.drain_portal();
 		self.drain_preferences();
+		self.data.read_file_drag();
 		self.data.repeat_held_key(std::time::Instant::now());
 
 		std::iter::from_fn(move || self.data.events.pop_front())
@@ -363,6 +376,13 @@ impl App {
 	/// Drops `update`: this platform has no accessibility adapter yet; see
 	/// [`crate::platform::window::App::update_accessibility`].
 	pub(crate) fn update_accessibility(&mut self, _window: WindowId, _update: accesskit::TreeUpdate) {}
+
+	/// Sets whether `window` takes files dragged over it; see [`crate::platform::window::App::set_file_drops`].
+	pub(crate) fn set_file_drops(&mut self, window: WindowId, accepts: bool) {
+		if let Some(state) = self.data.window_mut(window) {
+			state.accepts_files = accepts;
+		}
+	}
 
 	/// Records the shape the cursor takes over `window`, and shows it at once when the pointer is over it; see
 	/// [`crate::platform::window::App::set_pointer`].

@@ -1697,6 +1697,10 @@ impl Renderer {
 			ghi::platform::window::Features::CAPTURE_CURSOR,
 			window.features().contains(window::Features::CAPTURE_CURSOR),
 		);
+		features.set(
+			ghi::platform::window::Features::FILE_DROPS,
+			window.features().contains(window::Features::FILE_DROPS),
+		);
 		// Unattended and XR-mirror windows use Immediate so display refresh never stalls the loop or headset.
 		let presentation_mode = if self.unattended {
 			features |= ghi::platform::window::Features::BACKGROUND;

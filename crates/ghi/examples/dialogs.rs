@@ -45,7 +45,10 @@ fn main() -> Result<(), String> {
 					}
 					key
 				}
-				Event::App(AppEvents::Preferences(_)) | Event::Window { .. } | Event::Accessibility { .. } => continue,
+				Event::App(AppEvents::Preferences(_))
+				| Event::Window { .. }
+				| Event::Accessibility { .. }
+				| Event::Files { .. } => continue,
 			};
 			let dialog = match key {
 				Keys::Escape => return Ok(()),

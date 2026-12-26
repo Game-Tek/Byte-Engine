@@ -60,8 +60,8 @@ impl Entity for Window {}
 /// opening another window, such as an editor freeing the cursor a game captures.
 ///
 /// Send it on the `crate::application::graphics::GraphicsApplication::messages` channel with the handle the window was
-/// created with. The renderer applies it before the next frame. Only [`Features::CAPTURE_CURSOR`] changes at runtime;
-/// see [window features](/docs/reference/rendering#windows).
+/// created with. The renderer applies it before the next frame. Only [`Features::CAPTURE_CURSOR`]
+/// and [`Features::FILE_DROPS`] change at runtime; see [window features](/docs/reference/rendering#windows).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetWindowFeatures {
 	window: Handle,
@@ -201,5 +201,8 @@ bitflags::bitflags! {
 		/// `Mouse.Movement` keeps reporting motion. Use it for camera control; see
 		/// [cursor capture](/docs/reference/input#cursor-capture).
 		const CAPTURE_CURSOR = 0b0010;
+		/// The window takes files dragged from other applications, which arrive in the window events as
+		/// [`ghi::platform::window::Event::Files`]. See [file drops](/docs/use/ghi/file-drops).
+		const FILE_DROPS = 0b1000;
 	}
 }

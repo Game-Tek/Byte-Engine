@@ -771,6 +771,8 @@ impl GraphicsApplication {
 				ghi::platform::window::Event::App(ghi::platform::window::AppEvents::Dialog { .. }) => {}
 				// Assistive-tech requests are handled by the window's UI via window events.
 				ghi::platform::window::Event::Accessibility { .. } => {}
+				// Whoever made the window take files reads them from the window events.
+				ghi::platform::window::Event::Files { .. } => {}
 				ghi::platform::window::Event::App(ghi::platform::window::AppEvents::Preferences(preferences)) => {
 					self.system_preferences = *preferences;
 					if let Some(keyboard) = self.input.keyboard_class {

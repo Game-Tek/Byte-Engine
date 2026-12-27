@@ -253,6 +253,15 @@ impl Layers {
 		}
 	}
 
+	/// Whether the open palette, or the setting typed over it, lists `entry`.
+	pub(crate) fn lists(&self, entry: &palette::Entry) -> bool {
+		let rows = match self.setting() {
+			Some(setting) => Some(&setting.rows),
+			None => self.palette().map(|palette| &palette.results),
+		};
+		rows.is_some_and(|rows| rows.contains(entry))
+	}
+
 	/// The topmost palette, which shows while it's open, even under a setting being typed.
 	pub(crate) fn palette(&self) -> Option<&palette::State> {
 		self.stack.iter().rev().find_map(|layer| match layer {

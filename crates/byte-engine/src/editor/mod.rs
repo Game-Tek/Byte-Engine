@@ -336,8 +336,6 @@ pub(crate) struct EditorState {
 	history: interaction::history::History,
 	/// What the editor changed since the last save, and the levels it saves into.
 	saving: saving::Saving,
-	/// The palette result the pointer pressed, until it leaves the palette or is released.
-	palette_press: Option<usize>,
 	/// Reads palette thumbnails on the inspector's background lane.
 	thumbnails: thumbnails::ThumbnailLoader,
 	/// Scratch buffer of thumbnail IDs that arrived this iteration.
@@ -440,7 +438,6 @@ impl EditorRuntime {
 				applying: Vec::new(),
 				history: interaction::history::History::default(),
 				saving: saving::Saving::new(persistent_path.with_file_name("personal")),
-				palette_press: None,
 				thumbnails: thumbnails::ThumbnailLoader::default(),
 				thumbnail_arrived: Vec::new(),
 				preparing: preparing::Preparing::default(),
@@ -2025,15 +2022,23 @@ impl EditorState {
 		let scope = layers.palette_scope(asked);
 		let same = layers.palette().is_some_and(|palette| palette.scope == scope);
 		layers.close_palettes();
-		self.palette_press = None;
 		if !same {
 			let window = self.active_window;
 			self.open_palette(engine, window, scope);
 		}
 	}
 
-	/// Routes pointer events to a top carry, gym, or palette/setting layer, returning whether consumed.
+	/// Closes the palette on a press beside it, then routes pointer events to a top carry or gym layer, returning whether
+	/// consumed.
 	fn layer_takes(&mut self, engine: &mut Engine<Shell>, phase: ActionPhase, pointer: UiPoint) -> bool {
+		let pressed = phase == ActionPhase::Started;
+		// A step that only waits leaves as it's done or on Escape, and takes no press.
+		if pressed && engine.ctx().layers.import().is_some_and(|import| import.loading().is_some()) {
+			return true;
+		}
+		if pressed && !over_palette(engine, pointer) {
+			engine.ctx_mut().layers.close_palettes();
+		}
 		match engine.ctx().layers.top() {
 			Some(Layer::Carry(carry)) => {
 				match (phase, carry.held) {
@@ -2041,69 +2046,14 @@ impl EditorState {
 					(ActionPhase::Cancelled, true) => self.pop(engine),
 					_ => {}
 				}
-				return true;
+				true
 			}
 			Some(Layer::Gym(_)) => {
 				self.point_in_gym(engine, phase, pointer);
-				return true;
+				true
 			}
-			// A step that only waits has no rows, and leaves as it's done or on Escape.
-			Some(Layer::Palette(_)) if engine.ctx().layers.import().is_some_and(|import| import.loading().is_some()) => return true,
-			Some(Layer::Palette(_) | Layer::Setting(_)) => {}
-			_ => return false,
+			_ => false,
 		}
-		let (viewport, palette_height) = (engine.ctx().viewport, engine.ctx().palette_height);
-		let pixel = [(pointer.x + 1.0) * 0.5 * viewport.x(), (1.0 - pointer.y) * 0.5 * viewport.y()];
-		let entry_at = |layers: &views::layers::Layers, row: usize| match layers.setting() {
-			Some(setting) => setting.row(row),
-			None => layers.palette().and_then(|palette| palette.result(row)),
-		};
-		let rows = {
-			let layers = &engine.ctx().layers;
-			match (layers.setting(), layers.palette()) {
-				(Some(setting), _) => setting.row_count(),
-				(None, Some(palette)) => palette.result_count(),
-				(None, None) => 0,
-			}
-		};
-		match phase {
-			ActionPhase::Started => {
-				if !views::palette::contains(viewport, palette_height, pixel) {
-					engine.ctx_mut().layers.close_palettes();
-					if matches!(engine.ctx().layers.top(), Some(Layer::Gym(_))) {
-						self.point_in_gym(engine, phase, pointer);
-						return true;
-					}
-					return false;
-				}
-				self.palette_press = views::palette::row_at(viewport, rows, pixel);
-			}
-			ActionPhase::Updated => {
-				if let Some(row) = self.palette_press
-					&& !views::palette::contains(viewport, palette_height, pixel)
-					&& let Some(entry) = entry_at(&engine.ctx().layers, row)
-				{
-					self.palette_press = None;
-					self.place_entry(engine, &entry, true);
-				}
-			}
-			ActionPhase::Ended => {
-				if let Some(row) = self.palette_press.take()
-					&& views::palette::row_at(viewport, rows, pixel) == Some(row)
-					&& let Some(entry) = entry_at(&engine.ctx().layers, row)
-				{
-					if let Some(setting) = engine.ctx_mut().layers.setting_mut() {
-						setting.pick(row);
-						self.set_setting(engine);
-					} else {
-						self.pick_entry(engine, &entry);
-					}
-				}
-			}
-			ActionPhase::Cancelled => self.palette_press = None,
-			ActionPhase::Repeated => {}
-		}
-		true
 	}
 
 	/// Returns the world ray under the pointer through the latest viewport [`View`].
@@ -2336,6 +2286,23 @@ impl EditorState {
 					}
 				}
 				shell::ShellAction::OpenPalette(scope) => self.open_palette(engine, window, scope),
+				// A second click lands on rows that leave, whose entry the palette doesn't list anymore.
+				shell::ShellAction::PickEntry(entry) if engine.ctx().layers.lists(&entry) => {
+					if let Some(setting) = engine.ctx_mut().layers.setting_mut() {
+						setting.pick(&entry);
+						self.set_setting(engine);
+					} else {
+						self.pick_entry(engine, &entry);
+					}
+				}
+				shell::ShellAction::DragEntry(entry)
+					if engine.ctx().layers.lists(&entry) && !over_palette(engine, self.pointer) =>
+				{
+					// The scene takes the drag over, so the row lets go of the pointer.
+					engine.cancel();
+					self.place_entry(engine, &entry, true);
+				}
+				shell::ShellAction::PickEntry(_) | shell::ShellAction::DragEntry(_) => {}
 				shell::ShellAction::OpenDocs(page) => self.host.send(OverlayCommand::OpenUrl(crate::online_docs_url(page))),
 				shell::ShellAction::CopyText(text) => self.host.send(OverlayCommand::SetClipboard(text)),
 				shell::ShellAction::TurnPreview(from, to) => {
@@ -3074,6 +3041,16 @@ fn post(inspector: &DefaultInspector, entity: &mut scene::SceneEntity, action: &
 
 /// Screen-space click/hover radius around a scene helper's projected anchor, in logical pixels.
 const HELPER_HIT_RADIUS_PX: f32 = 18.0;
+
+/// Whether the palette's panel is under `pointer`, in the last frame.
+fn over_palette(engine: &Engine<Shell>, pointer: UiPoint) -> bool {
+	let viewport = engine.ctx().viewport;
+	let [x, y] = [(pointer.x + 1.0) * 0.5 * viewport.x(), (1.0 - pointer.y) * 0.5 * viewport.y()];
+	engine.find(["palette", "frame"]).is_some_and(|panel| {
+		let panel = panel.display;
+		(panel.x()..panel.right()).contains(&x) && (panel.y()..panel.bottom()).contains(&y)
+	})
+}
 
 /// The entry the open palette highlights.
 fn highlighted(engine: &Engine<Shell>) -> Option<views::palette::Entry> {
@@ -4575,6 +4552,58 @@ mod tests {
 		stage.tap(&[Key::K]);
 		stage.interact(&[r#"{ "Press": { "key": "Escape" } }"#]);
 		assert!(stage.runtime.ui.engine.ctx().layers.palette().is_none(), "Escape closes it");
+	}
+
+	#[test]
+	fn the_pointer_picks_a_palette_row_drags_it_into_the_scene_and_closes_the_palette_beside_it() {
+		use interaction::bindings::Key;
+
+		let mut stage = Stage::new("editor-palette-pointer-test");
+		let drag = |stage: &mut Stage, at: UiPoint, phase| {
+			let at = Value::Vector2(crate::input::Axis2 { x: at.x, y: at.y });
+			stage.play(stage.actions.drag, at, phase);
+		};
+		let open = |stage: &mut Stage, search: &str| {
+			stage.tap(&[Key::K]);
+			stage.type_text(search);
+			stage.interact(&[]);
+		};
+		let palette = |stage: &Stage| stage.runtime.ui.engine.ctx().layers.palette().map(|palette| palette.scope.clone());
+		let row = |stage: &Stage| {
+			let path: [crate::ui::PathKey; 6] =
+				["palette".into(), "frame".into(), "track".into(), ("page", 0).into(), "rows".into(), "0".into()];
+			let engine = &stage.runtime.ui.engine;
+			engine.locate(path).and_then(|row| engine.visible_center(row)).expect("the first row shows")
+		};
+		let beside = UiPoint::new(0.0, -0.9);
+
+		// A second click lands on the row as it leaves, and picks nothing more.
+		open(&mut stage, "focus an entity");
+		let at = row(&stage);
+		for _ in 0..2 {
+			drag(&mut stage, at, ActionPhase::Started);
+			drag(&mut stage, at, ActionPhase::Ended);
+		}
+		stage.interact(&[]);
+		assert_eq!(palette(&stage), Some(views::palette::Scope::Entities));
+
+		// A press beside it closes it.
+		drag(&mut stage, beside, ActionPhase::Started);
+		drag(&mut stage, beside, ActionPhase::Ended);
+		assert_eq!(palette(&stage), None);
+		stage.interact(&[]);
+
+		// A row dragged within the palette stays there. Past its edge, the scene takes it until the release.
+		open(&mut stage, "point light");
+		let at = row(&stage);
+		drag(&mut stage, at, ActionPhase::Started);
+		drag(&mut stage, UiPoint::new(at.x + 0.1, at.y), ActionPhase::Updated);
+		stage.interact(&[]);
+		assert_eq!(palette(&stage), Some(views::palette::Scope::All));
+		drag(&mut stage, beside, ActionPhase::Updated);
+		stage.interact(&[]);
+		assert_eq!(palette(&stage), None);
+		assert!(stage.runtime.state.preparing.carries(), "the light is on its way to the pointer");
 	}
 
 	#[test]

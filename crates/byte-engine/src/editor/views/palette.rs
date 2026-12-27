@@ -28,7 +28,6 @@ use crate::editor::interaction::gizmo::SnapGrid;
 use crate::editor::views::icons;
 use crate::editor::views::layers::Loading;
 use crate::inspector::fuzzy_find;
-use crate::ui::Size;
 use crate::ui::TextEdit;
 
 /// The palette's width, in pixels.
@@ -664,16 +663,6 @@ impl State {
 		(self.results.clone(), self.highlight, self.search.clone(), self.scope.prompt())
 	}
 
-	/// Returns the result at `row`, or `None` past the last one.
-	pub(crate) fn result(&self, row: usize) -> Option<Entry> {
-		self.results.get(row).cloned()
-	}
-
-	/// Returns how many results the search found.
-	pub(crate) fn result_count(&self) -> usize {
-		self.results.len()
-	}
-
 	/// Applies a keystroke to the search, finds its results again, and returns the search's new text.
 	pub(crate) fn edit_search(&mut self, edit: TextEdit) -> String {
 		edit.apply_to(&mut self.search);
@@ -830,16 +819,6 @@ impl Setting {
 		(self.rows.clone(), self.highlight.unwrap_or(0), self.value.clone(), prompt.into())
 	}
 
-	/// Returns the row at `row`, or `None` past the last one.
-	pub(crate) fn row(&self, row: usize) -> Option<Entry> {
-		self.rows.get(row).cloned()
-	}
-
-	/// Returns how many rows the setting lists.
-	pub(crate) fn row_count(&self) -> usize {
-		self.rows.len()
-	}
-
 	/// Takes the setting's full name with the value Enter sets it to, read as the console reads a `set`, so `true`,
 	/// `2`, and `off` reach the setting as their own kinds.
 	pub(crate) fn take_choice(&mut self) -> (String, crate::configuration::ConfigurationValue) {
@@ -892,10 +871,10 @@ impl Setting {
 		}
 	}
 
-	/// Picks the listed value at `row`, as a click on it does.
-	pub(crate) fn pick(&mut self, row: usize) {
-		if self.highlight.is_some() && row < self.rows.len() {
-			self.highlight = Some(row);
+	/// Picks the listed value `entry`, as a click on its row does.
+	pub(crate) fn pick(&mut self, entry: &Entry) {
+		if self.highlight.is_some() {
+			self.highlight = self.rows.iter().position(|row| row == entry).or(self.highlight);
 		}
 	}
 
@@ -940,30 +919,6 @@ impl Setting {
 /// How long the palette takes to come in, and to go out, in seconds.
 pub(crate) const ENTER: f32 = 0.15;
 pub(crate) const EXIT: f32 = 0.09;
-
-/// The palette's rectangle in a window of `viewport` pixels while it's `height` tall, as the shell measured it: left,
-/// top, right, bottom.
-pub(crate) fn rect(viewport: Size, height: f32) -> [f32; 4] {
-	let left = (viewport.x() - WIDTH) * 0.5;
-	[left, TOP, left + WIDTH, TOP + height]
-}
-
-/// Whether the pixel `point` is on the palette while it's `height` tall.
-pub(crate) fn contains(viewport: Size, height: f32, point: [f32; 2]) -> bool {
-	let [left, top, right, bottom] = rect(viewport, height);
-	(left..right).contains(&point[0]) && (top..bottom).contains(&point[1])
-}
-
-/// The result under the pixel `point` while the palette shows `rows` results, if any.
-pub(crate) fn row_at(viewport: Size, rows: usize, point: [f32; 2]) -> Option<usize> {
-	let left = (viewport.x() - WIDTH) * 0.5;
-	let first = TOP + INSET + FIELD_HEIGHT + GAP;
-	if !(left..left + WIDTH).contains(&point[0]) || point[1] < first {
-		return None;
-	}
-	let row = ((point[1] - first) / ROW_HEIGHT) as usize;
-	(row < rows.min(MAX_ROWS)).then_some(row)
-}
 
 /// The name a resource's entity gets: its file name without its extension, such as `MotusMan_v55` or, for a mesh part,
 /// `Chair`.
@@ -1074,25 +1029,6 @@ mod tests {
 	}
 
 	#[test]
-	fn rows_are_found_under_the_pointer_below_the_field() {
-		let viewport = Size::new(1000, 800);
-		let [left, top, ..] = rect(viewport, 200.0);
-		let first_row = top + INSET + FIELD_HEIGHT + GAP;
-
-		assert_eq!(row_at(viewport, 3, [left + 10.0, first_row + 1.0]), Some(0));
-		assert_eq!(row_at(viewport, 3, [left + 10.0, first_row + ROW_HEIGHT * 2.5]), Some(2));
-		assert_eq!(row_at(viewport, 3, [left + 10.0, first_row + ROW_HEIGHT * 3.5]), None);
-		assert_eq!(
-			row_at(viewport, 3, [left + 10.0, top + INSET + 1.0]),
-			None,
-			"the field isn't a row"
-		);
-		assert!(contains(viewport, 200.0, [left + 1.0, top + 199.0]));
-		assert!(!contains(viewport, 200.0, [left + 1.0, top + 201.0]));
-		assert!(!contains(viewport, 200.0, [left - 1.0, top + 1.0]));
-	}
-
-	#[test]
 	fn a_picked_setting_puts_its_value_in_the_field_and_says_what_it_takes() {
 		let bias = Parameter {
 			name: "render.lod.bias".to_string(),
@@ -1153,8 +1089,10 @@ mod tests {
 		setting.type_edit(TextEdit::Inserted('u'));
 		assert_eq!(setting.chosen(), "surfels");
 
-		setting.pick(0);
-		assert_eq!(setting.chosen(), "surfels", "the only listed value");
+		let mut setting = Setting::new(&entry).unwrap();
+		let first = setting.rows[0].clone();
+		setting.pick(&first);
+		assert_eq!(setting.chosen(), "ssgi", "a click picks its row");
 	}
 
 	#[test]

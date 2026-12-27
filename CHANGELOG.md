@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Screen readers can pick a row of the [editor](docs/use/editor.mdx#edit-the-scene)'s palette. Double-clicking a row no longer also picks from the step it opens.
 - Let an agent [use the editor](docs/use/editor.mdx#let-an-agent-use-the-editor) or [your own interface](docs/use/gui/input.mdx#let-an-agent-use-your-interface) by naming elements instead of posting input: the inspector's new `UiInteraction` message clicks, hovers, drags, focuses, scrolls, types, and presses keys. See [Interactions](docs/reference/gui/interactions.mdx). `Engine::find` also takes the place of an item in a list.
 - Zooming or turning a resource in its own window no longer draws the main window's scene again, which held up a frame as the window's side panels started to slide.
 - On macOS, opening or closing a [file dialog](docs/use/ghi/dialogs.mdx) over a window no longer freezes the application for the length of the system's slide animation. The dialog now stands over the window instead of sliding out of it.

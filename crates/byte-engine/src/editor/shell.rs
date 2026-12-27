@@ -86,6 +86,10 @@ pub(crate) enum ShellAction {
 	RemoveImport,
 	EditVariant(String, serde_json::Value),
 	OpenPalette(crate::editor::views::palette::Scope),
+	/// Picks the palette's entry, whose row was clicked.
+	PickEntry(palette::Entry),
+	/// Places the palette's entry in the scene once the pointer that drags its row leaves the palette.
+	DragEntry(palette::Entry),
 	/// Opens a section of the online docs, by its path for [`crate::online_docs_url`].
 	OpenDocs(&'static str),
 	CopyText(String),
@@ -170,8 +174,6 @@ pub struct Shell {
 	pub(crate) dropping: Option<Dropping>,
 	/// Whether a press ran a binding since the last modifiers went down, which finished what they started.
 	pub(crate) finished: bool,
-	/// Last fitted palette height used for hit-testing; see [`palette::contains`].
-	pub(crate) palette_height: f32,
 	/// Whether the scene drawer has left the window, which a closed editor draws until.
 	pub(crate) drawer_gone: bool,
 	/// Whether the main screen's menu has faded, which a closed editor draws until.
@@ -225,7 +227,6 @@ impl Shell {
 			preparing: None,
 			dropping: None,
 			finished: false,
-			palette_height: 0.0,
 			drawer_gone: true,
 			home_gone: true,
 			picture: Default::default(),
@@ -972,6 +973,7 @@ impl Search {
 		if let Some(mut previous) = self.rows.take() {
 			previous.remove().await;
 		}
+		let offset = (!results.is_empty()).then_some(highlight as f32 * palette::ROW_HEIGHT);
 		// Without results there's no list, so no gap opens under the field.
 		if !results.is_empty() {
 			let mut list = page
@@ -984,7 +986,7 @@ impl Search {
 						.label("Results")
 				})
 				.await;
-			for (index, (entry, thumbnail)) in results.iter().zip(thumbnails).enumerate() {
+			for (index, (entry, thumbnail)) in results.into_iter().zip(thumbnails).enumerate() {
 				palette_row(&mut list, index, entry, thumbnail, width).await;
 			}
 			// What's being added stays in sight under where it can go.
@@ -997,7 +999,6 @@ impl Search {
 			}
 			self.rows = Some(list);
 		}
-		let offset = (!results.is_empty()).then_some(highlight as f32 * palette::ROW_HEIGHT);
 		self.marker.follow(offset).await;
 	}
 }
@@ -1225,7 +1226,6 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 				} else if !fits && page.search.is_some() {
 					shape.update(|shape| reshape(shape, page_shape(height))).await;
 				}
-				ctx.with(move |shell: &mut Shell| shell.palette_height = height).await;
 			},
 			_ = when(leaving.as_ref().map(|page| page.slide.settled())).fuse() => {
 				if let Some(mut gone) = leaving.take() {
@@ -1297,11 +1297,12 @@ fn palette_shown(layers: &Layers) -> Option<palette::Shown> {
 /// The side of the square a palette row shows its thumbnail or icon in, in pixels.
 const ROW_PICTURE: f32 = 24.0;
 
-/// Renders one palette row with its thumbnail (or tinted icon), name, optional detail/ID, and shortcut.
+/// Renders one palette row with its thumbnail (or tinted icon), name, optional detail/ID, and shortcut. A click picks
+/// its `entry`, and a drag can place it.
 async fn palette_row(
 	parent: &mut EvaluationContext<Shell>,
 	index: usize,
-	entry: &palette::Entry,
+	entry: palette::Entry,
 	thumbnail: Option<crate::ui::ImageSource>,
 	width: f32,
 ) {
@@ -1315,6 +1316,8 @@ async fn palette_row(
 				.clip(false)
 				.padding(12.0, 0.0)
 				.flow(flow::centered_row_with_gap(10))
+				.hit_testable(true)
+				.draggable(true)
 				.role(crate::ui::Role::ListItem)
 		})
 		.await;
@@ -1367,6 +1370,17 @@ async fn palette_row(
 			.await;
 		hint_bar::keys(&mut row, binding).await;
 	}
+	row.element("pointer")
+		.component(async move |ctx| {
+			loop {
+				let action = select! {
+					_ = ctx.on(Events::Actuated) => ShellAction::PickEntry(entry.clone()),
+					_ = ctx.on(Events::Dragged) => ShellAction::DragEntry(entry.clone()),
+				};
+				ctx.with(move |shell: &mut Shell| shell.queue(action)).await;
+			}
+		})
+		.await;
 }
 
 /// Draws the icon of what choosing an entry of `kind` does.

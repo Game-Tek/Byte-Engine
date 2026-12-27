@@ -1141,7 +1141,6 @@ impl Renderer {
 				// Bring vector fields and scene pipeline managers up to date before deciding static scene cache hits so
 				// loader queues, scene edits, runtime settings, and screen queries are always drained every frame.
 				let fields_command = self.fields.prepare(frame, transforms, time, frame_allocator);
-				let fields_dirty = fields_command.is_some();
 				let mut scene_manager_dirty: SmallVec<[SceneDirty; 4]> = SmallVec::new();
 				scene_manager_dirty.resize(self.scenes.len(), SceneDirty::None);
 				for (pipeline_manager_id, (scene, pipeline_manager)) in self.pipeline_managers.iter_mut().enumerate() {
@@ -1173,12 +1172,11 @@ impl Renderer {
 					.map(|registration| registration.installed().take_scene_dirty())
 					.collect();
 
-				let transforms_changed = !transforms.changed().is_empty();
 				let global_can_cache = debug_slots_taken == 0
 					&& !pipelines_pending
 					&& !has_pending_commands
 					&& !resource_or_pipeline_changed
-					&& !fields_dirty;
+					&& !self.fields.changed();
 				let mut sink_cache_actions: SmallVec<[(SinkId, scene_cache::CacheAction); 16]> = SmallVec::new();
 				for sink in &mut sinks {
 					let sink_id = sink.index();
@@ -1209,14 +1207,10 @@ impl Renderer {
 							.iter()
 							.all(|(scene, manager)| *scene != sink.scene() || manager.is_ready());
 
-					let base_dirty = if transforms_changed {
-						SceneDirty::Full
-					} else {
-						scene_manager_dirty[sink.scene().index()]
-					};
 					let (dirty, pre_overlay_states) = collect_pre_overlay_state(
 						sink_id,
-						base_dirty,
+						// A scene's own managers say what moved in it, so what moves in one doesn't draw another again.
+						scene_manager_dirty[sink.scene().index()],
 						self.scene_background,
 						&self.graph.pass_nodes,
 						&mut self.registrations,

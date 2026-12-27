@@ -331,28 +331,33 @@ impl VisibilityScene {
 		self.renderables.add_primitive(renderable_handle, scene_handle);
 	}
 
-	/// Applies the latest transform update to every primitive and light owned by `handle`, and calls `moved` with the
-	/// slot of each primitive it moved, whose instance the frame then picks again. A light's move reaches the
-	/// instances through the detail view instead, and an update that repeats the transform a primitive has moves
-	/// nothing.
-	pub(crate) fn update_transform(&mut self, handle: Handle, transform: &Transform, mut moved: impl FnMut(usize)) {
+	/// Applies the latest transform update to every primitive, light, and decal owned by `handle`, and returns whether
+	/// it moved any, so the scene must be drawn again. It calls `moved` with the slot of each primitive it moved, whose
+	/// instance the frame then picks again. A light's move reaches the instances through the detail view instead, and
+	/// an update that repeats the transform a primitive has moves nothing.
+	pub(crate) fn update_transform(&mut self, handle: Handle, transform: &Transform, mut moved: impl FnMut(usize)) -> bool {
+		let mut changed = false;
 		let model: ghi::pod::Mat4x3f = transform.get_matrix().into();
 		for &slot in self.renderables.primitives(handle) {
 			if let Some(entity) = self.scene_mesh_instances.get_mut(slot)
 				&& entity.shader_mesh_instance.place(model)
 			{
 				moved(slot.index());
+				changed = true;
 			}
 		}
 		let lights = self.light_handles.get(&handle).map_or(&[][..], |slots| slots.as_slice());
 		update_instances(lights, &mut self.lights, |(_, _, light_transform)| {
 			*light_transform = transform.clone();
 		});
+		changed |= !lights.is_empty();
 		if !self.decals.is_empty()
 			&& let Some(decal) = self.decals.iter_mut().find(|decal| decal.handle == handle)
 		{
 			decal.transform = transform.clone();
+			changed = true;
 		}
+		changed
 	}
 
 	/// Registers a light and records its slot, or replaces the light of the same shape its handle already has, where

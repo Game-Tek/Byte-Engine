@@ -99,6 +99,9 @@ pub trait RenderFeature: Sized + 'static {
 	fn update(&mut self) {}
 
 	/// Updates shared state with the frame's resolved entity transforms once per frame before any sink prepares.
+	///
+	/// Report a move that changes what the passes draw from [`Self::take_scene_dirty`], or a scene at rest keeps showing
+	/// its last image.
 	fn update_with_transforms(&mut self, _transforms: &crate::rendering::ShownTransforms) {
 		self.update();
 	}

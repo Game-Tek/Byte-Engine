@@ -97,6 +97,9 @@ pub trait PipelineManager {
 	/// whether scene state changed or still requires rendering this frame (such as active queries, resource loading,
 	/// or unready pipelines).
 	///
+	/// Count what [`ShownTransforms::changed`] moved in this scene. Nothing else reports it, so a scene whose managers
+	/// leave a move out keeps showing its last image.
+	///
 	/// The default conservatively returns [`crate::rendering::render_pass::SceneDirty::Full`] so custom managers never
 	/// reuse stale cached frames.
 	fn adopt_and_check_dirty(

@@ -1456,16 +1456,15 @@ impl VisibilityWorld {
 		for (handle, transform) in transforms.changed() {
 			// A terrain's nodes draw at its transform.
 			for handle in std::iter::once(*handle).chain(self.terrains.instances(*handle)) {
-				self.scene.update_transform(handle, transform, |slot| {
+				moved |= self.scene.update_transform(handle, transform, |slot| {
 					// A primitive added since the last rebuild has no kept slot yet, and the rebuild it waits for picks it.
 					if let Some(kept) = kept.get_mut(slot) {
 						kept.release();
 					}
-					moved = true;
+					self.instances_moved = true;
 				});
 			}
 		}
-		self.instances_moved |= moved;
 		while let Some(message) = self.deletions_listener.read() {
 			changed = true;
 			let handle = message.into_handle();

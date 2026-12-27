@@ -114,6 +114,8 @@ pub struct Fields {
 	sampler: ghi::SamplerHandle,
 	/// The frame time of the last prepare, to tell update shaders how long a step is.
 	last_time: Option<MediaTime>,
+	/// See [`Self::changed`].
+	changed: bool,
 	creations: DefaultListener<CreateMessage<VectorField>>,
 	texels: DefaultListener<SetVectorFieldTexels>,
 	deletions: DefaultListener<DeleteMessage>,
@@ -142,6 +144,7 @@ impl Fields {
 			sampler: context
 				.build_sampler(ghi::resources::sampler::Builder::new().addressing_mode(ghi::SamplerAddressingModes::Clamp)),
 			last_time: None,
+			changed: false,
 			creations: world.factory::<VectorField>().listener(),
 			texels: world.channel::<SetVectorFieldTexels>().listener(),
 			deletions: world.channel::<DeleteMessage>().listener(),
@@ -158,6 +161,11 @@ impl Fields {
 	/// be stale.
 	pub fn generation(&self) -> u64 {
 		self.slots.generation()
+	}
+
+	/// Whether the frame being prepared moved a field or gave one new contents, which changes every scene that reads it.
+	pub(crate) fn changed(&self) -> bool {
+		self.changed
 	}
 
 	/// Binds the table and every live field's image to a set of the `Fields` layer, through `set`.
@@ -201,6 +209,7 @@ impl Fields {
 		self.adopt_deletions();
 		self.adopt_creations(frame, transforms);
 		self.adopt_texels();
+		self.changed = false;
 		if self.live.iter().any(Option::is_some) {
 			for (handle, transform) in transforms.changed() {
 				if let Some(slot) = self.slots.slot_of(*handle)
@@ -208,6 +217,7 @@ impl Fields {
 				{
 					live.box_to_world = transform.get_matrix();
 					self.records.fields[slot as usize] = FieldRecord::bound(live.box_to_world);
+					self.changed = true;
 				}
 			}
 		}
@@ -263,6 +273,7 @@ impl Fields {
 		if clears.is_empty() && copies.is_empty() && updates.is_empty() {
 			return None;
 		}
+		self.changed = true;
 		let (clears, copies, updates) = (clears.into_bump_slice(), copies.into_bump_slice(), updates.into_bump_slice());
 		Some(allocate_render_command(frame_allocator, move |c| {
 			c.region(

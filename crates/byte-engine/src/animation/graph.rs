@@ -141,6 +141,15 @@ impl SelectedRoute<'_> {
 	}
 }
 
+/// The `InPlaceTurn` struct is a turn a one-shot makes in its pose, which its route's
+/// [`AnimationGraphTransitionConditionBuilder::turning`] names.
+struct InPlaceTurn {
+	/// The node whose yaw paces the turn.
+	node: String,
+	/// Radians about +Y.
+	yaw: f32,
+}
+
 struct AnimationGraphStateData {
 	name: String,
 	motion: StateMotion,
@@ -154,8 +163,8 @@ struct AnimationGraphStateData {
 	completion_blend: MediaTime,
 	/// Where in its clips the completion state starts after the one-shot.
 	completion_entry: Box<[ClipPoint]>,
-	/// Root-motion yaw (+Y radians) applied when a one-shot hands over to its completion state.
-	completion_turn: f32,
+	/// How far a one-shot turns the body in its pose, which the entity takes over while it plays.
+	turn: Option<InPlaceTurn>,
 	transitions: Vec<StateTransition>,
 }
 
@@ -256,6 +265,11 @@ impl AnimationGraph {
 	/// Returns the number of authored states.
 	pub fn state_count(&self) -> usize {
 		self.states.len()
+	}
+
+	/// Returns whether a layer points nodes along world directions, which needs the entity's orientation.
+	pub(crate) fn aims(&self) -> bool {
+		self.layers.iter().any(|layer| layer.aims)
 	}
 
 	/// Returns the number of authored pose layers.
@@ -479,7 +493,7 @@ impl AnimationGraphBuilderData {
 			interruptible: true,
 			completion_blend,
 			completion_entry: Box::default(),
-			completion_turn: 0.0,
+			turn: None,
 			transitions: Vec::new(),
 		});
 		AnimationStateId {
@@ -616,7 +630,7 @@ pub struct AnimationGraphTransitionConditionBuilder<'builder> {
 	target: AnimationGraphState<'builder>,
 	motion: AnimationMotion,
 	completion_blend: MediaTime,
-	turn: f32,
+	turn: Option<InPlaceTurn>,
 	wait: Vec<ClipPoint>,
 	entry: Vec<ClipPoint>,
 }
@@ -858,7 +872,7 @@ impl<'builder> AnimationGraphTransitionBuilder<'builder> {
 			target: self.target,
 			motion: motion.into(),
 			completion_blend: MediaTime::ZERO,
-			turn: 0.0,
+			turn: None,
 			wait: self.wait,
 			entry: self.entry,
 		}
@@ -878,9 +892,12 @@ impl<'builder> AnimationGraphTransitionConditionBuilder<'builder> {
 		self
 	}
 
-	/// Applies `yaw` (+Y radians) via root motion when the one-shot completes so the entity takes over an in-place turn (skipped if interrupted).
-	pub fn turning(mut self, yaw: f32) -> Self {
-		self.turn = yaw;
+	/// Hands a turn the one-shot makes in place to the entity as root motion while it plays, `yaw` radians about +Y by its end.
+	///
+	/// The entity turns as the clip yaws `node`, such as the hips, and the pose turns back by as much, so the body moves as
+	/// authored. Has no effect with [`RootMotionRotation::Full`], which already extracts the turn.
+	pub fn turning(mut self, node: impl Into<String>, yaw: f32) -> Self {
+		self.turn = Some(InPlaceTurn { node: node.into(), yaw });
 		self
 	}
 
@@ -942,7 +959,7 @@ impl<'builder> AnimationGraphTransitionConditionBuilder<'builder> {
 		} else {
 			Box::default()
 		};
-		builder.states[id.index].completion_turn = self.turn;
+		builder.states[id.index].turn = self.turn;
 		builder.states[id.index].interruptible = can_interrupt_transition;
 		builder.transitions.push((
 			self.source.id,
@@ -994,6 +1011,19 @@ impl AnimationGraphBuilder {
 		}
 	}
 
+	/// Adds a layer that points the last node of `chain` along world directions, like a head that looks at something; keep
+	/// its [`AimLayerId`] to send them with [`AimLayerId::toward`].
+	///
+	/// List the nodes from the base to the tip, such as spine, neck, and head, each with its share of the turn. It applies
+	/// in creation order with the graph's other [layers](Self::layer).
+	pub fn aim<'a>(&self, name: impl Into<String>, chain: impl IntoIterator<Item = (&'a str, f32)>) -> AimLayerId {
+		let layer = self.layer(name).mask(BoneMask::weighted(chain)).id();
+		let mut data = self.data.borrow_mut();
+		let data = data.as_mut().expect("the animation graph has already been built");
+		data.layers[layer.index].aims = true;
+		AimLayerId(layer)
+	}
+
 	/// Adds a pose layer applied after graph evaluation in creation order; keep its [`AnimationLayerId`] for updates.
 	pub fn layer(&self, name: impl Into<String>) -> AnimationLayerBuilder<'_> {
 		let mut data = self.data.borrow_mut();
@@ -1004,6 +1034,7 @@ impl AnimationGraphBuilder {
 			mask: BoneMask::all(),
 			blend: LayerBlend::Additive,
 			space: PoseSpace::Local,
+			aims: false,
 		});
 		AnimationLayerBuilder {
 			data: &self.data,
@@ -1314,7 +1345,7 @@ impl fmt::Display for AnimationGraphBuildError {
 			),
 			Self::InvalidLayerMask { layer } => write!(
 				formatter,
-				"Animation graph pose layer {layer} has an invalid bone mask. The most likely cause is an empty mask, an empty node name, or a node weight that is non-finite or outside `0.0..=1.0`."
+				"Animation graph pose layer {layer} has an invalid bone mask. The most likely cause is a mask without a positive weight, an empty node name, or a node weight that is non-finite or outside `0.0..=1.0`."
 			),
 		}
 	}
@@ -1337,9 +1368,9 @@ use std::{
 	},
 };
 
-use layer::{AnimationLayerData, LayerPose, ResolvedPoseLayer, apply_pose_layer, resolve_pose_layer};
-pub use layer::{AnimationLayerId, AnimationLayerRequest, BoneMask, LayerBlend, PoseSpace};
-use math::{AffineMatrix, Vector};
+pub use layer::{AimLayerId, AnimationLayerId, AnimationLayerRequest, BoneMask, LayerBlend, PoseSpace};
+use layer::{AnimationLayerData, LayerPose, ResolvedPoseLayer, apply_aim_layer, apply_pose_layer, resolve_pose_layer};
+use math::{AffineMatrix, Orientation, Vector};
 pub use motion::{
 	AnimationBlend, AnimationMotion, AnimationRequest, LinearGraphState, LinearStateId, MatchedGraphState, MatchedStateId,
 	PlanarGraphState, PlanarStateId,

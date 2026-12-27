@@ -228,7 +228,7 @@ fn turning_player(interruptible: bool) -> (PlayerHarness, [AnimationStateId; 3])
 	let b = AnimationGraph::builder();
 	let idle = b.loop_state("idle");
 	let turned = b.state("turned").with(looping("idle"));
-	let route = idle.to(turned).with(once("turn")).turning(TURN);
+	let route = idle.to(turned).with(once("turn")).turning("Hips", TURN);
 	let turn = if interruptible {
 		turned.to(idle).anytime(MediaTime::ZERO);
 		route.anytime(MediaTime::ZERO)
@@ -1012,37 +1012,211 @@ fn additive_local_layer_stacks_in_authored_order() {
 }
 
 #[test]
-fn completed_turns_hand_their_turn_to_root_motion() {
+fn turns_in_place_hand_their_turn_to_root_motion_as_they_play() {
 	let (mut h, [_, turned, turn]) = turning_player(false);
-	let (mut entity, mut hips, mut handed_over) = (0.0, 0.0, false);
-	for step in 0..16 {
+	let mut entity = 0.0;
+	for step in 1..=16 {
 		let pose = h.advance_ms(100, turned);
-		let rot = yaw_of(pose.root_motion.rotation);
-		if pose.state == Some(turned) && !handed_over {
-			handed_over = true;
-			math::assert_float_eq!(rot, TURN);
-		} else {
-			math::assert_float_eq!(rot, 0.0);
-		}
-		entity += rot;
-		let world_hips = entity + node_yaw(&pose, 0);
-		assert!((world_hips - hips).abs() <= TURN * 0.12, "step {step}: hips jumped {hips} -> {world_hips}");
-		hips = world_hips;
-		if step == 0 {
+		if step < 10 {
 			assert_eq!(pose.state, Some(turn));
 		}
+		entity += yaw_of(pose.root_motion.rotation);
+		// The entity makes the clip's turn as it plays, so the pose keeps facing where the entity does.
+		assert!((entity - TURN * (step as f32 / 10.0).min(1.0)).abs() < 1e-3, "step {step}: entity at {entity}");
+		assert!(node_yaw(&pose, 0).abs() < 1e-3, "step {step}: hips at {}", node_yaw(&pose, 0));
 	}
-	assert!(handed_over);
+	assert_eq!(h.state(), Some(turned));
 }
 
 #[test]
-fn one_shots_cut_short_hand_over_no_turn() {
+fn turns_cut_short_keep_the_part_the_entity_made() {
 	let (mut h, [idle, turned, turn]) = turning_player(true);
 	assert_eq!(h.advance_ms(100, turned).state, Some(turn));
+	let mut entity = TURN * 0.1;
 	for _ in 0..4 {
-		math::assert_float_eq!(yaw_of(h.advance_ms(100, idle).root_motion.rotation), 0.0);
+		let pose = h.advance_ms(100, idle);
+		entity += yaw_of(pose.root_motion.rotation);
+		math::assert_float_eq!(node_yaw(&pose, 0), 0.0);
 	}
+	assert!((entity - TURN * 0.1).abs() < 1e-3, "entity at {entity}");
 	assert_eq!(h.state(), Some(idle));
+}
+
+#[test]
+fn a_turns_named_node_paces_the_entity_while_the_body_moves_as_authored() {
+	const TRAVEL: f32 = 0.4;
+	const REST: [f32; 3] = [0.1, 1.0, 0.2];
+	let rest = |x, y, z| LocalTransform { translation: math::Vector::new(x, y, z), ..LocalTransform::identity() };
+	let skeleton = || Skeleton {
+		nodes: vec![
+			test_node(Some("Hips"), None, rest(REST[0], REST[1], REST[2])),
+			test_node(Some("Head"), Some(0), rest(0.0, 0.5, 0.0)),
+		],
+		root_bone: None,
+	};
+	// The head makes the whole turn in the first half of the clip, and the hips, which travel along X, in the second.
+	let rotation = |values: [f32; 3]| {
+		Some(RotationCurve::Linear { times: Box::from([0.0, 0.5, 1.0]), values: Box::from(values.map(yaw)) })
+	};
+	let tracks = vec![
+		NodeTrack {
+			node: 0,
+			translation: Some(TranslationCurve::Linear {
+				times: Box::from([0.0, 1.0]),
+				values: Box::from([math::Vector::new(REST[0], REST[1], REST[2]), math::Vector::new(REST[0] + TRAVEL, REST[1], REST[2])]),
+			}),
+			rotation: rotation([0.0, 0.0, TURN]),
+			scale: None,
+		},
+		NodeTrack { node: 1, translation: None, rotation: rotation([0.0, TURN, 0.0]), scale: None },
+	];
+	let clips = [
+		("idle.animation", clip_resource("idle", "body.skeleton", skeleton(), Vec::new(), &[], None)),
+		("turn.animation", clip_resource("turn", "body.skeleton", skeleton(), tracks, &[], None)),
+	];
+	let b = AnimationGraph::builder();
+	let (idle, turned) = (b.loop_state("idle"), b.state("turned").with(looping("idle")));
+	idle.to(turned).with(once("turn")).turning("Head", TURN).when(MediaTime::ZERO);
+	let turned = turned.id();
+	let root_motion = RootMotionSettings {
+		node_name: "Hips",
+		translation: RootMotionTranslation::X.union(RootMotionTranslation::Z),
+		rotation: RootMotionRotation::None,
+	};
+	let mut h = PlayerHarness::with_clips(clips, b.build(idle).unwrap(), Some(root_motion));
+
+	let (mut position, mut entity) = (math::Vector::<ParentSpace>::zero(), 0.0);
+	for step in 1..=14 {
+		let pose = h.advance_ms(100, turned);
+		let time = (step as f32 / 10.0).min(1.0);
+		// The entity applies its travel in the frame it had before the step, as a gameplay transform does.
+		position += yaw(entity).rotate_vector(pose.root_motion.translation);
+		entity += yaw_of(pose.root_motion.rotation);
+		assert!((entity - TURN * (time * 2.0).min(1.0)).abs() < 2e-3, "step {step}: entity at {entity}");
+		assert!(node_yaw(&pose, 1).abs() < 2e-3, "step {step}: the head strays {} from the entity", node_yaw(&pose, 1));
+		let hips_yaw = entity + node_yaw(&pose, 0);
+		assert!((hips_yaw - TURN * (time * 2.0 - 1.0).max(0.0)).abs() < 2e-3, "step {step}: hips face {hips_yaw}");
+		let [x, y, z, ..] = pose.global_pose[0].columns()[3];
+		let hips = position + yaw(entity).rotate_vector(math::Vector::new(x, y, z));
+		assert!((hips.x() - REST[0] - TRAVEL * time).abs() < 2e-3, "step {step}: hips at {hips:?}");
+		assert!((hips.z() - REST[2]).abs() < 2e-3, "step {step}: hips at {hips:?}");
+	}
+	assert_eq!(h.state(), Some(turned));
+}
+
+#[test]
+fn a_turn_paced_by_a_missing_node_rejects_the_player() {
+	let b = AnimationGraph::builder();
+	let (idle, turned) = (b.loop_state("idle"), b.state("turned").with(looping("idle")));
+	idle.to(turned).with(once("turn")).turning("Skull", TURN).when(MediaTime::ZERO);
+	let mut h = layered_harness(b.build(idle).unwrap());
+	assert!(matches!(
+		h.try_advance(ms(100), idle.id()),
+		Err(AnimationGraphPlayerError::TurnNodeNotFound { name }) if name == "Skull"
+	));
+}
+
+/// Returns the world direction `yaw` about +Y and `pitch` upward from -Z.
+fn heading(yaw_angle: f32, pitch: f32) -> math::UnitVector {
+	let level = math::Vector::<math::WorldSpace>::new(0.0, pitch.sin(), -pitch.cos());
+	yaw(yaw_angle).rotate_vector(level).normalized().unwrap()
+}
+
+/// Asserts that `node` of `pose`, which rests facing -Z, points along `direction` for an entity turned by `entity`, and
+/// that it isn't tilted sideways.
+fn assert_points(pose: &AnimationGraphPose<'_>, node: usize, entity: f32, direction: math::UnitVector) {
+	let columns = pose.global_pose[node].columns();
+	let world = |column: [f32; 3]| yaw(entity).rotate_vector(math::Vector::<math::WorldSpace>::new(column[0], column[1], column[2]));
+	let forward = world(columns[2]) * -1.0;
+	let off = (forward - direction.into_vector()).length();
+	assert!(off < 1e-3, "the node points along {forward:?} instead of {direction:?}");
+	assert!(world(columns[0]).y().abs() < 1e-3, "the node is tilted sideways");
+}
+
+#[test]
+fn an_aim_points_its_last_node_along_a_world_direction_and_shares_the_turn() {
+	let b = AnimationGraph::builder();
+	let idle = b.loop_state("idle");
+	let look = b.aim("look", [("Spine", 0.1), ("Head", 0.3)]);
+	let mut h = layered_harness(b.build(idle).unwrap());
+
+	h.player.set_layer(look.toward(heading(1.0, 0.0))).unwrap();
+	assert_yaws(&h.advance_ms(100, idle.id()), &[0.0, 0.0, 0.0]);
+
+	// The entity already faces 0.2 of the way, so the chain makes up the other 0.8 by its shares.
+	h.player.set_orientation(yaw(0.2), false);
+	assert_yaws(&h.advance_ms(100, idle.id()), &[0.0, 0.2, 0.8]);
+
+	h.player.set_layer(look.toward(heading(1.0, 0.0)).weight(0.5)).unwrap();
+	assert_yaws(&h.advance_ms(100, idle.id()), &[0.0, 0.1, 0.4]);
+
+	h.player.set_layer(look.toward(heading(-0.9, 0.5))).unwrap();
+	assert_points(&h.advance_ms(100, idle.id()), 2, 0.2, heading(-0.9, 0.5));
+
+	h.player.set_layer(look.clear()).unwrap();
+	assert_yaws(&h.advance_ms(100, idle.id()), &[0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn an_aim_holds_its_world_direction_through_a_turn_in_place() {
+	let skeleton = || Skeleton {
+		nodes: vec![
+			test_node(Some("Hips"), None, LocalTransform::identity()),
+			test_node(Some("Neck"), Some(0), LocalTransform::identity()),
+			test_node(Some("Head"), Some(1), LocalTransform::identity()),
+		],
+		root_bone: None,
+	};
+	// The hips turn at an even pace while the head swings past them and back.
+	let track = |node, values: [f32; 3]| NodeTrack {
+		node,
+		translation: None,
+		rotation: Some(RotationCurve::Linear { times: Box::from([0.0, 0.5, 1.0]), values: Box::from(values.map(yaw)) }),
+		scale: None,
+	};
+	let tracks = vec![track(0, [0.0, TURN * 0.5, TURN]), track(2, [0.0, 0.7, 0.0])];
+	let clips = [
+		("idle.animation", clip_resource("idle", "aim.skeleton", skeleton(), Vec::new(), &[], None)),
+		("turn.animation", clip_resource("turn", "aim.skeleton", skeleton(), tracks, &[], None)),
+	];
+	let b = AnimationGraph::builder();
+	let (idle, turned) = (b.loop_state("idle"), b.state("turned").with(looping("idle")));
+	idle.to(turned).with(once("turn")).turning("Hips", TURN).when(ms(150));
+	let look = b.aim("look", [("Neck", 0.4), ("Head", 0.6)]);
+	let turned = turned.id();
+	let mut h = PlayerHarness::with_clips(clips, b.build(idle).unwrap(), None);
+
+	let direction = heading(0.9, 0.3);
+	h.player.set_layer(look.toward(direction)).unwrap();
+	let mut entity = 0.0;
+	for _ in 0..16 {
+		h.player.set_orientation(yaw(entity), true);
+		let pose = h.advance_ms(100, turned);
+		entity += yaw_of(pose.root_motion.rotation);
+		assert_points(&pose, 2, entity, direction);
+	}
+	assert!((entity - TURN).abs() < 1e-3, "entity at {entity}");
+	assert_eq!(h.state(), Some(turned));
+}
+
+#[test]
+fn an_aim_across_branches_rejects_the_player() {
+	let node = |name, parent| test_node(Some(name), parent, LocalTransform::identity());
+	let skeleton = Skeleton { nodes: vec![node("Hips", None), node("Arm", Some(0)), node("Head", Some(0))], root_bone: None };
+	let clips = [("idle.animation", clip_resource("idle", "branches.skeleton", skeleton, Vec::new(), &[], None))];
+	let b = AnimationGraph::builder();
+	let idle = b.loop_state("idle");
+	b.aim("look", [("Arm", 0.5), ("Head", 0.5)]);
+	let mut h = PlayerHarness::with_clips(clips, b.build(idle).unwrap(), None);
+	assert!(matches!(
+		h.try_advance(ms(100), idle.id()),
+		Err(AnimationGraphPlayerError::AimNodeNotDescendant { name }) if name == "Head"
+	));
+
+	let b = AnimationGraph::builder();
+	let idle = b.loop_state("idle");
+	b.aim("nothing", [("Head", 0.0)]);
+	assert!(matches!(b.build(idle), Err(AnimationGraphBuildError::InvalidLayerMask { layer: 0 })));
 }
 
 #[test]

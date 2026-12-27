@@ -21,6 +21,8 @@ pub(in super::super::super) struct ClipBinding {
 	/// Where a matched state's clip keeps its ground roots, which place its pose and measure its root motion; `None`
 	/// for the clips of every other state.
 	pub(super) ground: Option<GroundBinding>,
+	/// How a one-shot that turns in place turns the body over the clip; `None` for the clips of every other state.
+	pub(super) turn: Option<TurnPath>,
 }
 
 /// The `GroundBinding` struct names the motion database a matched state's clip belongs to and the clip's place in it,
@@ -68,19 +70,36 @@ pub(in super::super::super) struct GraphBinding {
 	states: Box<[Option<StateBinding>]>,
 	/// Resolved pose layers, or the first error if a layer's mask failed to resolve against the canonical skeleton.
 	layers: Result<Box<[ResolvedPoseLayer]>, AnimationGraphPlayerError>,
+	/// Each state's turn in place, as the node that paces it and its radians, or the first error if a node failed to
+	/// resolve.
+	turns: Result<Box<[Option<(u32, f32)>]>, AnimationGraphPlayerError>,
 }
 
 impl GraphBinding {
-	/// Creates a binding onto `skeleton` with none of its `state_count` states bound, and resolves `layers` against it.
-	fn new(skeleton: Skeleton, state_count: usize, layers: &[AnimationLayerData]) -> Self {
+	/// Creates a binding onto `skeleton` with none of `states` bound, and resolves their turns and `layers` against it.
+	fn new(skeleton: Skeleton, states: &[AnimationGraphStateData], layers: &[AnimationLayerData]) -> Self {
 		let layers = layers
 			.iter()
 			.map(|layer| resolve_pose_layer(&skeleton, layer))
 			.collect::<Result<Vec<_>, _>>()
 			.map(Vec::into_boxed_slice);
+		let turns = states
+			.iter()
+			.map(|state| {
+				let Some(InPlaceTurn { node, yaw }) = &state.turn else {
+					return Ok(None);
+				};
+				match unique_node(&skeleton, node) {
+					Ok(node) => Ok(Some((node as u32, *yaw))),
+					Err(NodeLookup::Missing) => Err(AnimationGraphPlayerError::TurnNodeNotFound { name: node.clone() }),
+					Err(NodeLookup::Duplicate) => Err(AnimationGraphPlayerError::DuplicateTurnNodeName { name: node.clone() }),
+				}
+			})
+			.collect();
 		Self {
 			skeleton,
-			states: (0..state_count).map(|_| None).collect(),
+			states: states.iter().map(|_| None).collect(),
+			turns,
 			layers,
 		}
 	}
@@ -88,6 +107,11 @@ impl GraphBinding {
 	/// Returns the resolved pose layers, or the error from resolving them against the canonical skeleton.
 	pub(super) fn layers(&self) -> Result<&[ResolvedPoseLayer], AnimationGraphPlayerError> {
 		self.layers.as_deref().map_err(Clone::clone)
+	}
+
+	/// Returns whether every turn's node resolved, or the error from resolving them against the canonical skeleton.
+	pub(super) fn turns(&self) -> Result<(), AnimationGraphPlayerError> {
+		self.turns.as_ref().map(|_| ()).map_err(Clone::clone)
 	}
 
 	/// Returns a state's binding, which [`AnimationGraph::bind`] made before any player could start the state.
@@ -124,12 +148,14 @@ impl AnimationGraph {
 				nodes: resident.nodes.clone(),
 				root_bone: resident.root_bone,
 			};
-			self.binding = Some(GraphBinding::new(skeleton, self.states.len(), &self.layers));
+			self.binding = Some(GraphBinding::new(skeleton, &self.states, &self.layers));
 		}
 		let binding = self.binding.as_mut().expect("the graph was bound above");
-		for (slot, state) in binding.states.iter_mut().zip(&self.states) {
+		for (index, (slot, state)) in binding.states.iter_mut().zip(&self.states).enumerate() {
 			if slot.is_none() && state_resident(&state.motion, pool) {
-				*slot = Some(bind_clips(&state.motion, pool, &binding.skeleton));
+				// A turn that failed to resolve rejects every player before it plays.
+				let turn = binding.turns.as_ref().ok().and_then(|turns| turns[index]);
+				*slot = Some(bind_clips(&state.motion, turn, pool, &binding.skeleton));
 			}
 		}
 	}

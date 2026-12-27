@@ -394,7 +394,8 @@ pub struct AnimationSystem {
 	/// The anchored bones and the pose they give, by the animator's entity.
 	anchored: utils::hash::HashMap<Handle, AnchoredPose>,
 	transforms: DefaultListener<TransformationUpdate>,
-	/// The latest world transform read for each entity that `anchored` needs: animators and their anchors' sources.
+	/// The latest world transform read for each entity that needs one: animators with anchored bones or aim layers, and
+	/// the anchors' sources.
 	latest_transforms: utils::hash::HashMap<Handle, Option<Transform>>,
 }
 
@@ -477,6 +478,7 @@ impl AnimationSystem {
 		self.apply_requests();
 		self.apply_sequences();
 		self.apply_drivers();
+		self.orient_aims();
 		// Submit queued clip loads and admit completed animations once for this step.
 		self.pool.update();
 		if let Err(error) = self
@@ -583,7 +585,8 @@ impl AnimationSystem {
 
 	/// Adopts the anchored bones created since the last step, then reads where their entities are.
 	///
-	/// Every transform of the scope passes by here, so only the entities that an anchored bone needs are looked up.
+	/// Every transform of the scope passes by here, so only the entities that an anchored bone or an aim layer
+	/// needs are looked up.
 	fn adopt_anchored_bones(&mut self) {
 		while let Some(created) = self.anchored_bone_creations.read() {
 			let handle = created.handle();
@@ -607,6 +610,18 @@ impl AnimationSystem {
 				&& let Some(latest) = self.latest_transforms.get_mut(&update.handle())
 			{
 				*latest = Some(update.into_data());
+			}
+		}
+	}
+
+	/// Tells the players of graphs with aim layers where their entities face, from the transforms read this step.
+	fn orient_aims(&mut self) {
+		for ((handle, graph), player) in self.animated.iter().zip(&mut self.players) {
+			if self.graphs[*graph].aims()
+				&& let Some(Some(transform)) = self.latest_transforms.get(handle)
+			{
+				// A driven entity ignores its root motion, so it won't turn by it.
+				player.set_orientation(transform.get_orientation(), !self.driven.contains(handle));
 			}
 		}
 	}
@@ -732,6 +747,9 @@ impl AnimationSystem {
 				.find(|(_, stream)| stream.entity() == created.handle())
 			{
 				player.set_stream(Some(stream.clone()));
+			}
+			if self.graphs[graph_index].aims() {
+				self.latest_transforms.entry(created.handle()).or_default();
 			}
 			let animated = (created.handle(), graph_index);
 			match self.index_of(created.handle()) {
@@ -949,6 +967,28 @@ mod tests {
 			let delta = MediaTime::from_millis(100);
 			self.now += delta;
 			self.system.step(Time::new(self.now, delta), &mut self.alley);
+		}
+	}
+
+	#[test]
+	fn aims_follow_the_transforms_their_entities_post() {
+		let builder = AnimationGraph::builder();
+		let armed = builder.state("armed").with(AnimationClip::looping("armed.animation"));
+		let look = builder.aim("look", [("hand", 1.0)]);
+		let graph = builder.build(armed).unwrap();
+		let mut rig = SystemRig::new(vec![("armed.animation", armed_clip())], graph);
+		let facing = |yaw| math::Orientation::try_from_rotation_vector(math::Vector::<math::WorldSpace>::new(0.0, yaw, 0.0)).unwrap();
+		let direction = math::UnitVector::x_axis();
+
+		rig.scope.create(Anchor::new(Bone::new(rig.entity, "hand"), Handle::new()));
+		rig.scope.set(look.toward(direction)).on(rig.entity);
+		for yaw in [0.0, 0.7, -2.0] {
+			let transform = Transform::from_rotation(facing(yaw));
+			rig.scope.channel::<TransformationUpdate>().send(TransformationUpdate::new(rig.entity, transform));
+			rig.step_100ms();
+			let hand = rig.parented.to_vec().pop().expect("the anchor should follow the hand");
+			let forward = facing(yaw).compose(hand.local().get_orientation()).rotate_vector(math::Vector::new(0.0, 0.0, -1.0));
+			assert!((forward - direction.into_vector()).length() < 1e-3, "the hand points along {forward:?}");
 		}
 	}
 

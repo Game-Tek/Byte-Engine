@@ -13,7 +13,7 @@ tests and benchmarks that guard them. The code lives in
 
 The animation system the reference specifies lives in `animation/system.rs`:
 `AnimationSystem` adopts the `Animator` values created on its world scope,
-applies the requests and look targets sent to their handles, advances their
+applies the requests and layer updates sent to their handles, advances their
 players together with `AnimationPool::advance_players`, and posts each pose and
 root motion. The evaluation it drives is below it: graph players, a clip pool
 they share, and the lanes the players spread over.
@@ -252,6 +252,16 @@ markers. Neither allocates nor reads event names.
 12. A route's event waits and synced entries read the marks the binding placed,
     so they neither allocate nor read event names, and a clip without the event
     never reaches an event wait.
+13. The entity makes a turn in place while the clip plays, never in one step at
+    its end. Gameplay limits the gaze and heads the walk relative to the
+    entity's facing, so a facing that stands still while the pose turns goes
+    wrong and then snaps. `TurnPath`, in `player/turn.rs`, measures
+    the turn once, when the graph binds the clip, and every sample of the clip
+    leaves out as much of the turn as root motion hands over by then.
+14. An aim measures the pose it changes and the orientation the entity has after
+    the step's root motion, never last frame's. It owns only that conversion:
+    easing, limits, and the choice of target stay with the caller, so don't add
+    them to `apply_aim_layer`.
 
 ## Tests and benchmarks
 
@@ -267,6 +277,8 @@ markers. Neither allocates nor reads event names.
 | The tests in `animation/foot_contacts.rs` | 11, and the Foot contacts section of the reference |
 | `event_routes_*`, `synced_*`, and `matching_routes_on_events_*` in `animation/graph/runtime/player/tests.rs` | 12, and the Sync section of the reference |
 | The tests in `animation/matching/tests.rs` and `animation/graph/runtime/player/matched.rs` | 9, and the Motion databases and Matched states sections of the reference |
+| `turns_in_place_*`, `turns_cut_short_*`, and `a_turns_named_node_*` in `animation/graph/runtime/player/tests.rs` | 13, and the turns in place in the Routes section of the reference |
+| `an_aim_*` in `animation/graph/runtime/player/tests.rs` and `aims_follow_*` in `animation/system.rs` | 14, and the Aims section of the reference |
 | `characters_*` benchmarks | 3, 4, 6, 8 |
 | `active_pose`, `active_root_motion`, and `inertialized_transition` benchmarks | The cost of one player by skeleton size |
 

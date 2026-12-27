@@ -12,8 +12,10 @@ pub(in super::super) use binding::GraphBinding;
 use binding::{ClipBinding, GroundBinding, GroundPlacement, StateBinding, initial_clip};
 mod matched;
 mod stream;
+mod turn;
 
 use matched::{HeldMotion, MatchedPlay, Prediction, QueryPoses};
+use turn::{TurnPath, TurnedBody, turned_delta};
 
 use crate::animation::event::{FiredEvent, StepEvents, crossed_marks};
 
@@ -373,12 +375,21 @@ fn warn_past_clip_end(sample: &ClipBinding, seconds: f32) {
 }
 
 /// Resolves a state's resident clips (and motion-database nodes/ground roots for matched states) against `target` for [`AnimationGraph::bind`].
-pub(super) fn bind_clips(motion: &StateMotion, pool: &AnimationPool, target: &Skeleton) -> StateBinding {
+///
+/// `turn` is the node whose yaw paces the state's turn in place and the turn's radians, for a one-shot that makes one.
+pub(super) fn bind_clips(
+	motion: &StateMotion,
+	turn: Option<(u32, f32)>,
+	pool: &AnimationPool,
+	target: &Skeleton,
+) -> StateBinding {
 	let bind = |resource_id: &Arc<str>, looping: bool, ground: Option<GroundBinding>| {
 		let resident = pool.resident(resource_id).expect("a started motion's clips must be resident");
+		let targets = TrackTargets::by_name(resident.packed, resident.skeleton, target);
 		ClipBinding {
 			resource_id: Arc::clone(resource_id),
-			targets: TrackTargets::by_name(resident.packed, resident.skeleton, target),
+			turn: turn.map(|(node, yaw)| TurnPath::new(resident.packed, &targets, target, node, yaw)),
+			targets,
 			duration: resident.packed.duration(),
 			frame_rate: resident.packed.frame_rate(),
 			events: crate::animation::event::playback_marks(resident.events, looping),
@@ -696,6 +707,8 @@ pub struct AnimationGraphPlayer {
 	root_motion: Option<RootMotionSettings<'static>>,
 	/// Per-layer procedural inputs set via [`Self::set_layer`], indexed by the graph's authored layer order.
 	layer_inputs: Box<[Option<LayerPose>]>,
+	/// Where the entity faces, which aim layers measure from; see [`Self::set_orientation`].
+	entity: Option<EntityOrientation>,
 	runtime: PlayerRuntime,
 	/// The latest request, which holds until another replaces it.
 	requested: AnimationRequest,
@@ -705,6 +718,16 @@ pub struct AnimationGraphPlayer {
 	missing: Vec<MissingClip>,
 	/// Where the player reports its state after each advance; see [`Self::set_stream`].
 	stream: Option<crate::inspector::DebugDataStreamWriter>,
+}
+
+/// The `EntityOrientation` struct tells a player where its entity faces, so aim layers can turn world directions into
+/// the pose's space.
+#[derive(Clone, Copy)]
+struct EntityOrientation {
+	/// The entity's world orientation before the step.
+	orientation: Orientation,
+	/// Whether the entity then turns by the step's root motion.
+	takes_root_motion: bool,
 }
 
 /// The `PlayerRuntime` enum follows a player from waiting for its initial clip to playing, or to never playing.
@@ -742,6 +765,7 @@ impl AnimationPool {
 			graph: graph.id(),
 			root_motion,
 			layer_inputs: vec![None; graph.layer_count()].into_boxed_slice(),
+			entity: None,
 			runtime: PlayerRuntime::Loading,
 			requested: graph.initial_state().into(),
 			held: HeldMotion::default(),
@@ -844,6 +868,19 @@ impl AnimationGraphPlayer {
 		}
 		self.layer_inputs[request.layer.index] = request.pose.is_active().then_some(request.pose);
 		Ok(())
+	}
+
+	/// Tells the player where its entity faces in the world before the next advance, for the graph's
+	/// [aim layers](AnimationGraphBuilder::aim), which do nothing until then. [`AnimationSystem`] does this for its animators.
+	///
+	/// Pass `takes_root_motion` when the entity turns by the root motion the advance returns, so the aim already counts it.
+	///
+	/// [`AnimationSystem`]: crate::animation::system::AnimationSystem
+	pub fn set_orientation(&mut self, orientation: Orientation, takes_root_motion: bool) {
+		self.entity = Some(EntityOrientation {
+			orientation,
+			takes_root_motion,
+		});
 	}
 
 	/// Returns the currently playing destination state after the initial clip has loaded.
@@ -961,7 +998,7 @@ impl AnimationGraphPlayer {
 					missing: &mut self.missing,
 					scratch,
 				};
-				runtime.advance(graph, delta, self.requested, self.held, &self.layer_inputs, &mut evaluation);
+				runtime.advance(graph, delta, self.requested, self.held, &self.layer_inputs, self.entity, &mut evaluation);
 				// The step turned the held motion with the entity's root motion.
 				self.held = runtime.held;
 				if let Some(error) = runtime.rejection.take() {
@@ -985,6 +1022,7 @@ impl AnimationGraphPlayer {
 		let bound = graph.bound();
 		let pose = bound
 			.layers()
+			.and(bound.turns())
 			.and_then(|_| PlayerPose::new(&bound.skeleton, self.root_motion));
 		self.runtime = match pose {
 			// The canonical skeleton sizes every retained evaluation buffer, and the player starts in the initial state.
@@ -1040,6 +1078,12 @@ enum Playback {
 /// Retained pose sampling and inertialization buffers sized to the lent graph's canonical skeleton.
 struct PlayerPose {
 	root_motion: Option<RootMotionTarget>,
+	/// The node that carries the body, which a turn in place turns back: the root motion node, or the skeleton's first
+	/// node without root motion. `None` when root motion extracts the node's rotation, and with it any turn.
+	body: Option<u32>,
+	/// Where the pose shows the root motion node on the axes root motion extracts, in object space; the origin without
+	/// root motion.
+	pivot: Vector<ParentSpace>,
 	active_previous: Vec<LocalTransform>,
 	active_current: Vec<LocalTransform>,
 	destination_previous: Vec<LocalTransform>,
@@ -1098,6 +1142,7 @@ impl ReadyAnimationGraphPlayer {
 		requested: AnimationRequest,
 		held: HeldMotion,
 		layer_inputs: &[Option<LayerPose>],
+		entity: Option<EntityOrientation>,
 		evaluation: &mut Evaluation<'_, '_>,
 	) {
 		self.held = held;
@@ -1179,7 +1224,12 @@ impl ReadyAnimationGraphPlayer {
 		if !matches!(self.playback, Playback::AwaitingInitial) {
 			let bound = graph.bound();
 			let layers = bound.layers().expect("rejected players never advance");
-			self.pose.write_visual_pose(&bound.skeleton, layers, layer_inputs);
+			// Aim layers measure from where the entity faces once it applied this step's root motion.
+			let entity = entity.map(|entity| match entity.takes_root_motion {
+				true => entity.orientation.compose(root_motion.rotation),
+				false => entity.orientation,
+			});
+			self.pose.write_visual_pose(&bound.skeleton, layers, layer_inputs, entity);
 			self.posed = (self.posed + 1).min(2);
 		}
 
@@ -1595,16 +1645,14 @@ impl ReadyAnimationGraphPlayer {
 			self.pose
 				.begin_handover_blend(&source, &mut destination, delta, leftover, blend, evaluation)
 		};
-		// Apply completion turn at hand-over so the next state starts in the turned entity frame.
-		let root_motion = match origin {
-			RouteOrigin::Completion(state) if graph.states[state].completion_turn != 0.0 => {
-				let rotation = yaw_rotation(graph.states[state].completion_turn);
-				RootMotionDelta {
-					translation: rotation.rotate_vector(root_motion.translation),
-					rotation: root_motion.rotation.compose(rotation),
-				}
+		// The target travels in the frame the entity has once it made the source's turn in this step.
+		let root_motion = if self.pose.hands_over_turn(source.samples(graph)) {
+			RootMotionDelta {
+				translation: played.rotation.rotate_vector(root_motion.translation),
+				rotation: root_motion.rotation,
 			}
-			_ => root_motion,
+		} else {
+			root_motion
 		};
 
 		self.playback = if blend != MediaTime::ZERO {
@@ -1812,6 +1860,21 @@ pub enum AnimationGraphPlayerError {
 		/// The ambiguous node name.
 		name: String,
 	},
+	/// List an aim layer's nodes from base to tip, each a descendant of the one before it.
+	AimNodeNotDescendant {
+		/// The node that doesn't descend from the one before it.
+		name: String,
+	},
+	/// Name a node that exists in the canonical skeleton to pace a turn in place.
+	TurnNodeNotFound {
+		/// The requested node name.
+		name: String,
+	},
+	/// Name a node that is unique in the canonical skeleton to pace a turn in place.
+	DuplicateTurnNodeName {
+		/// The ambiguous node name.
+		name: String,
+	},
 	/// Update a pose layer created by the same graph as this player.
 	LayerFromDifferentGraph,
 	/// Pass a finite pose layer weight in `0.0..=1.0`.
@@ -1854,6 +1917,18 @@ impl fmt::Display for AnimationGraphPlayerError {
 			Self::DuplicateLayerNodeName { name } => write!(
 				formatter,
 				"Pose layer mask node name is ambiguous. The most likely cause is that the canonical skeleton has more than one node named '{name}'."
+			),
+			Self::AimNodeNotDescendant { name } => write!(
+				formatter,
+				"Aim layer nodes are not a chain. The most likely cause is that '{name}' sits on another branch of the canonical skeleton than the node before it; list only nodes on one path from the base to the tip in `aim`."
+			),
+			Self::TurnNodeNotFound { name } => write!(
+				formatter,
+				"Animation turn node was not found. The most likely cause is that the canonical skeleton has no node named '{name}'; name one of its nodes in `turning`."
+			),
+			Self::DuplicateTurnNodeName { name } => write!(
+				formatter,
+				"Animation turn node name is ambiguous. The most likely cause is that the canonical skeleton has more than one node named '{name}'; name a unique node in `turning`."
 			),
 			Self::LayerFromDifferentGraph => write!(
 				formatter,

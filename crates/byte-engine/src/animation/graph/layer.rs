@@ -1,14 +1,14 @@
 //! Pose layers: masked additive and override transforms composed on top of a graph's evaluated pose before the global
 //! pose is built.
 
-use math::{Orientation, Scale, Vector};
+use math::{Orientation, Scale, UnitVector, Vector};
 use resource_management::resources::{
 	ParentSpace,
 	geometry::skeleton::{LocalTransform, Skeleton},
 };
 
 use super::AnimationGraphPlayerError;
-use crate::animation::math::{NodeLookup, model_rotation, unique_node};
+use crate::animation::math::{NodeLookup, model_rotation, unique_node, yaw_of_direction, yaw_rotation};
 
 /// The `AnimationLayerId` struct identifies one pose layer authored on its originating [`super::AnimationGraph`].
 ///
@@ -58,9 +58,35 @@ impl AnimationLayerId {
 				translation: None,
 				rotation: None,
 				scale: None,
+				aim: None,
 				weight: 0.0,
 			},
 		}
+	}
+}
+
+/// The `AimLayerId` struct identifies a chain of nodes that an [`super::AnimationGraph`] points along directions in the
+/// world, like a neck and head that look at something.
+///
+/// Create one with [`super::AnimationGraphBuilder::aim`], then send [`Self::toward`] to an animator whenever the direction
+/// changes, and [`Self::clear`] to let go.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct AimLayerId(pub(super) AnimationLayerId);
+
+impl AimLayerId {
+	/// Builds a request that points the chain's last node along `direction`, in world space, at once and without limits.
+	///
+	/// Ease and clamp `direction` before you send it; [`AnimationLayerRequest::weight`] fades the aim in and out. It holds
+	/// in the world while clips and root motion turn the body, until another request replaces it.
+	pub const fn toward(self, direction: UnitVector) -> AnimationLayerRequest {
+		let mut request = self.0.clear().weight(1.0);
+		request.pose.aim = Some(direction);
+		request
+	}
+
+	/// Builds a request that stops aiming, so the chain plays the clips' pose.
+	pub const fn clear(self) -> AnimationLayerRequest {
+		self.0.clear()
 	}
 }
 
@@ -149,28 +175,24 @@ impl BoneMask {
 		self
 	}
 
-	/// Returns whether every authored weight is finite and within `0.0..=1.0` and an explicit mask is not empty.
+	/// Returns whether every authored weight is finite and within `0.0..=1.0`, and an explicit mask has a positive one.
 	pub(super) fn is_valid(&self) -> bool {
 		let Some(entries) = &self.entries else {
 			return true;
 		};
-		if entries.is_empty() {
-			return false;
-		}
-		entries.iter().all(|entry| {
-			let (name, weight) = match entry {
-				MaskEntry::Node { name, weight } => (name.as_str(), *weight),
-				MaskEntry::Subtree { root, weight } => (root.as_str(), *weight),
-			};
-			!name.is_empty() && weight.is_finite() && (0.0..=1.0).contains(&weight)
-		})
+		let mut entries = entries.iter().map(|entry| match entry {
+			MaskEntry::Node { name, weight } => (name.as_str(), *weight),
+			MaskEntry::Subtree { root, weight } => (root.as_str(), *weight),
+		});
+		entries.clone().any(|(_, weight)| weight > 0.0)
+			&& entries.all(|(name, weight)| !name.is_empty() && (0.0..=1.0).contains(&weight))
 	}
 }
 
 /// The `AnimationLayerRequest` struct is a per-entity update for one pose layer on an [`super::AnimationGraph`].
 ///
-/// Build one from an [`AnimationLayerId`], optionally adjust its weight or channels, and send it to an animator with
-/// `world.set(request).on(handle)` or [`super::AnimationGraphPlayer::set_layer`].
+/// Build one from an [`AnimationLayerId`] or an [`AimLayerId`], optionally adjust its weight or channels, and send it to
+/// an animator with `world.set(request).on(handle)` or [`super::AnimationGraphPlayer::set_layer`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AnimationLayerRequest {
 	pub(super) layer: AnimationLayerId,
@@ -214,13 +236,16 @@ pub(super) struct LayerPose {
 	pub(super) translation: Option<Vector<ParentSpace>>,
 	pub(super) rotation: Option<Orientation>,
 	pub(super) scale: Option<Scale>,
+	/// Where an aim layer points its chain, in world space.
+	pub(super) aim: Option<UnitVector>,
 	pub(super) weight: f32,
 }
 
 impl LayerPose {
 	/// Returns whether this layer has a positive weight and at least one channel to apply.
 	pub(super) fn is_active(self) -> bool {
-		self.weight > 0.0 && (self.translation.is_some() || self.rotation.is_some() || self.scale.is_some())
+		self.weight > 0.0
+			&& (self.translation.is_some() || self.rotation.is_some() || self.scale.is_some() || self.aim.is_some())
 	}
 }
 
@@ -231,6 +256,8 @@ pub(super) struct AnimationLayerData {
 	pub(super) mask: BoneMask,
 	pub(super) blend: LayerBlend,
 	pub(super) space: PoseSpace,
+	/// Whether the mask is a chain that points along world directions instead of taking transforms.
+	pub(super) aims: bool,
 }
 
 /// A pose layer resolved against a graph's canonical skeleton, shared across every player of that graph.
@@ -239,6 +266,8 @@ pub(super) struct ResolvedPoseLayer {
 	nodes: Box<[(u32, f32)]>,
 	blend: LayerBlend,
 	space: PoseSpace,
+	/// The object-space rest rotation of an aim layer's last node, which its aim measures from; `None` for other layers.
+	aim_rest: Option<Orientation>,
 }
 
 /// Resolves `data`'s [`BoneMask`] against `skeleton` into a topological `(node_index, weight)` list.
@@ -246,7 +275,7 @@ pub(super) fn resolve_pose_layer(
 	skeleton: &Skeleton,
 	data: &AnimationLayerData,
 ) -> Result<ResolvedPoseLayer, AnimationGraphPlayerError> {
-	let nodes = match &data.mask.entries {
+	let mut nodes: Box<[(u32, f32)]> = match &data.mask.entries {
 		None => (0..skeleton.nodes.len()).map(|index| (index as u32, 1.0)).collect(),
 		Some(entries) => {
 			let mut weights = vec![0.0f32; skeleton.nodes.len()];
@@ -289,11 +318,39 @@ pub(super) fn resolve_pose_layer(
 		}
 	};
 
+	let aim_rest = data.aims.then(|| resolve_chain(skeleton, &mut nodes)).transpose()?;
+
 	Ok(ResolvedPoseLayer {
 		nodes,
+		aim_rest,
 		blend: data.blend,
 		space: data.space,
 	})
+}
+
+/// Makes the shares of an aim layer's `nodes` sum to one, and returns the object-space rest rotation of the last node.
+///
+/// Fails unless each node descends from the one before it, because only then does the last node make the whole turn.
+fn resolve_chain(skeleton: &Skeleton, nodes: &mut [(u32, f32)]) -> Result<Orientation, AnimationGraphPlayerError> {
+	for pair in nodes.windows(2) {
+		let (ancestor, node) = (pair[0].0, pair[1].0);
+		let parent = |node: &u32| skeleton.nodes[*node as usize].parent;
+		if !std::iter::successors(parent(&node), parent).any(|parent| parent == ancestor) {
+			return Err(AnimationGraphPlayerError::AimNodeNotDescendant {
+				name: skeleton.nodes[node as usize].name.clone().unwrap_or_default(),
+			});
+		}
+	}
+	let total: f32 = nodes.iter().map(|(_, share)| share).sum();
+	for (_, share) in nodes.iter_mut() {
+		*share /= total;
+	}
+	let last = nodes.last().expect("an aim layer's mask has a positive share").0;
+	Ok(model_rotation(
+		skeleton,
+		|node| skeleton.nodes[node].rest_local.rotation,
+		Some(last),
+	))
 }
 
 /// Applies one resolved pose layer onto `pose` in place, in topological node order.
@@ -353,6 +410,52 @@ pub(super) fn apply_pose_layer(skeleton: &Skeleton, layer: &ResolvedPoseLayer, i
 				LayerBlend::Override => Scale::lerp(local.scale, scale, weight),
 			};
 		}
+	}
+}
+
+/// Turns an aim layer's chain in `pose` so its last node points along the direction `input` names, by its weight.
+///
+/// `entity` is the orientation the entity has once it applied the step's root motion, which the world direction is
+/// measured from. The node points where the object's forward, -Z, goes when the node turns from its rest rotation. The
+/// clips may already point it part of the way, or past the direction, so the chain only makes up the difference.
+pub(super) fn apply_aim_layer(
+	skeleton: &Skeleton,
+	layer: &ResolvedPoseLayer,
+	input: LayerPose,
+	entity: Orientation,
+	pose: &mut [LocalTransform],
+) {
+	let (Some(direction), Some(rest), Some(&(last, _))) = (input.aim, layer.aim_rest, layer.nodes.last()) else {
+		return;
+	};
+	let target: Vector = entity.inverse().rotate_vector(direction.into_vector());
+	let posed = model_rotation(skeleton, |node| pose[node].rotation, Some(last));
+	let current: Vector = posed.compose(rest.inverse()).rotate_vector(Vector::new(0.0, 0.0, -1.0));
+
+	// Undo the current yaw, change the pitch, then apply the target yaw. The shortest rotation between the two
+	// directions would tilt the head sideways instead.
+	let pitch = |direction: Vector| direction.y().atan2(direction.x().hypot(direction.z()));
+	let yaw = |direction: Vector| yaw_of_direction(direction.x(), direction.z());
+	let current_yaw = yaw(current);
+	// Straight up and down have no yaw, so the chain keeps the one it has.
+	let target_yaw = if target.x().hypot(target.z()) > 1e-4 {
+		yaw(target)
+	} else {
+		current_yaw
+	};
+	let pitched = Orientation::try_from_rotation_vector(Vector::<ParentSpace>::new(pitch(target) - pitch(current), 0.0, 0.0))
+		.expect("the difference of two finite pitches is a valid rotation");
+	let turn: Vector<ParentSpace> = yaw_rotation(target_yaw)
+		.compose(pitched)
+		.compose(yaw_rotation(-current_yaw))
+		.to_rotation_vector();
+
+	// Every node turns about the same object-space axis, so the shares add up to the whole turn at the last node.
+	for &(node, share) in &layer.nodes {
+		let parent = model_rotation(skeleton, |node| pose[node].rotation, skeleton.nodes[node as usize].parent);
+		let local = &mut pose[node as usize];
+		let delta = scaled_rotation(turn, share * input.weight);
+		local.rotation = parent.inverse().compose(delta).compose(parent).compose(local.rotation);
 	}
 }
 

@@ -2,6 +2,7 @@
 //! layers.
 
 use super::*;
+use crate::animation::math::object_transform;
 
 impl PlayerPose {
 	/// Allocates sampling buffers once from the canonical rest pose.
@@ -18,6 +19,15 @@ impl PlayerPose {
 
 		Ok(Self {
 			root_motion,
+			body: match root_motion {
+				Some(root_motion) if root_motion.rotation == RootMotionRotation::Full => None,
+				Some(root_motion) => Some(root_motion.node as u32),
+				None => Some(0),
+			},
+			pivot: root_motion.map_or(Vector::zero(), |root_motion| {
+				let rest = object_transform(target, &rest_pose, root_motion.node).translation;
+				root_motion.translation.select(rest, Vector::zero())
+			}),
 			active_previous: rest_pose.clone(),
 			active_current: rest_pose.clone(),
 			destination_previous: rest_pose.clone(),
@@ -39,7 +49,7 @@ impl PlayerPose {
 			Sampled::Active => &mut self.active_current,
 			Sampled::Destination => &mut self.destination_current,
 		};
-		let clips = weighted_clips(motion, evaluation.graph, evaluation.pool);
+		let clips = weighted_clips(motion, self.body, evaluation.graph, evaluation.pool);
 		sample_motion(&clips, phase, &mut evaluation.scratch.blend_poses, output);
 	}
 
@@ -56,7 +66,7 @@ impl PlayerPose {
 			Sampled::Active => (&self.active_previous, &self.active_current),
 			Sampled::Destination => (&self.destination_previous, &self.destination_current),
 		};
-		motion_root_delta(
+		let delta = motion_root_delta(
 			self.root_motion,
 			&mut self.root_chain,
 			motion,
@@ -65,7 +75,17 @@ impl PlayerPose {
 			current,
 			wrapped_loops,
 			pool,
-		)
+		);
+		if self.hands_over_turn(samples) {
+			turned_delta(delta, motion, samples, self.pivot)
+		} else {
+			delta
+		}
+	}
+
+	/// Returns whether the entity takes over a turn that a state's bound clips make in place.
+	pub(super) fn hands_over_turn(&self, samples: &[ClipBinding]) -> bool {
+		self.body.is_some() && samples.first().is_some_and(|sample| sample.turn.is_some())
 	}
 
 	/// Advances `motion` by `delta` and returns how many times it wrapped. With a `scale`, also records the events it
@@ -122,6 +142,7 @@ impl PlayerPose {
 	) {
 		sample_span(
 			switched,
+			self.body,
 			evaluation.graph,
 			interval,
 			evaluation.pool,
@@ -157,6 +178,7 @@ impl PlayerPose {
 		self.settling = false;
 		sample_span(
 			destination,
+			self.body,
 			evaluation.graph,
 			interval,
 			evaluation.pool,
@@ -314,7 +336,18 @@ impl PlayerPose {
 		if transition.source.is_finished() {
 			destination_root_motion
 		} else {
-			source_root_motion.blend(destination_root_motion, transition_factor)
+			let blended = source_root_motion.blend(destination_root_motion, transition_factor);
+			if self.hands_over_turn(destination_samples) {
+				// The pose blends toward a destination that leaves out all of its turn, so the entity makes all of it,
+				// not only the blend's share.
+				let source = source_root_motion.blend(RootMotionDelta::IDENTITY, transition_factor);
+				RootMotionDelta {
+					rotation: destination_root_motion.rotation.compose(source.rotation),
+					..blended
+				}
+			} else {
+				blended
+			}
 		}
 	}
 
@@ -373,7 +406,7 @@ impl PlayerPose {
 			0.0
 		};
 		let later = source.phase.clamp(span, 1.0);
-		let source_clips = weighted_clips(source, evaluation.graph, pool);
+		let source_clips = weighted_clips(source, self.body, evaluation.graph, pool);
 		sample_motion(&source_clips, later - span, blend_poses, loop_start);
 		sample_motion(&source_clips, later, blend_poses, loop_end);
 		for (((previous, earlier), later), current) in self
@@ -387,7 +420,7 @@ impl PlayerPose {
 		}
 		// The loop buffers only serve root motion, which is measured below, so they hold spans until then.
 		let (earlier, later) = within_cycle(leftover);
-		let clips = weighted_clips(destination, evaluation.graph, pool);
+		let clips = weighted_clips(destination, self.body, evaluation.graph, pool);
 		sample_motion(&clips, earlier, blend_poses, loop_start);
 		sample_motion(&clips, later, blend_poses, loop_end);
 		for ((earlier, later), current) in loop_start.iter_mut().zip(&*loop_end).zip(&self.destination_current) {
@@ -451,11 +484,14 @@ impl PlayerPose {
 	}
 
 	/// Applies active pose layers on the frame's visual pose and builds the global pose over the canonical `skeleton`.
+	///
+	/// `entity` is the entity's orientation after the step's root motion; aim layers wait until it's known.
 	pub(super) fn write_visual_pose(
 		&mut self,
 		skeleton: &Skeleton,
 		layers: &[ResolvedPoseLayer],
 		inputs: &[Option<LayerPose>],
+		entity: Option<Orientation>,
 	) {
 		if !inputs.iter().any(|input| input.is_some_and(LayerPose::is_active)) {
 			self.write_global_pose(skeleton);
@@ -465,6 +501,9 @@ impl PlayerPose {
 		for (layer, input) in layers.iter().zip(inputs) {
 			if let Some(input) = *input {
 				apply_pose_layer(skeleton, layer, input, &mut self.layered_pose);
+				if let Some(entity) = entity {
+					apply_aim_layer(skeleton, layer, input, entity, &mut self.layered_pose);
+				}
 			}
 		}
 		write_global_pose(skeleton, &self.layered_pose, &mut self.global_pose);

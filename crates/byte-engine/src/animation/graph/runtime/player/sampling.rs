@@ -27,6 +27,8 @@ pub(super) struct ResidentClip<'a> {
 	pub(super) packed: PackedAnimation<'a>,
 	/// A matched clip's ground root database and the placement that puts its poses on that root, when it has one.
 	pub(super) ground: Option<(PackedDatabase<'a>, &'a GroundPlacement)>,
+	/// The turn in place the entity takes over from the clip, which its poses leave out.
+	pub(super) turned: Option<TurnedBody<'a>>,
 }
 
 impl<'a> ResidentClip<'a> {
@@ -44,7 +46,12 @@ impl<'a> ResidentClip<'a> {
 				.expect("a ready matched motion's database must remain resident");
 			Some((database, placement))
 		});
-		Self { binding, packed, ground }
+		Self {
+			binding,
+			packed,
+			ground,
+			turned: None,
+		}
 	}
 }
 
@@ -54,9 +61,10 @@ pub(super) type WeightedClips<'a> = smallvec::SmallVec<[(ResidentClip<'a>, f32);
 const _: () = assert!(BlendWeights::MAX == 3);
 
 /// Finds each clip `motion` weighs in `pool`, with its weight, as `graph`'s binding resolved them. Pass the result to
-/// [`sample_motion`].
+/// [`sample_motion`]. `body` is the player's [`PlayerPose::body`], which only a turning one-shot turns.
 pub(super) fn weighted_clips<'a>(
 	motion: &RuntimeMotion,
+	body: Option<u32>,
 	graph: &'a AnimationGraph,
 	pool: &'a AnimationPool,
 ) -> WeightedClips<'a> {
@@ -65,19 +73,27 @@ pub(super) fn weighted_clips<'a>(
 		.weights
 		.iter()
 		.map(|(sample, weight)| {
-			let clip = ResidentClip::new(&binding.clips[sample], binding.placement.as_ref(), pool);
+			let mut clip = ResidentClip::new(&binding.clips[sample], binding.placement.as_ref(), pool);
+			clip.turned = clip.binding.turn.as_ref().zip(body).map(|(path, node)| TurnedBody {
+				path,
+				skeleton: &graph.bound().skeleton,
+				node,
+			});
 			(clip, weight)
 		})
 		.collect()
 }
 
 /// Samples one clip of a motion at `phase` into canonical-skeleton local transforms. A matched state's clip is placed
-/// relative to its ground root at that time.
+/// relative to its ground root at that time, and a turning one-shot's leaves out the turn it has made.
 pub(super) fn sample_clip(clip: &ResidentClip<'_>, phase: f32, output: &mut [LocalTransform]) {
 	let time = phase * clip.binding.duration;
 	clip.packed.sample_pose(time, &clip.binding.targets, output);
 	if let (Some((database, placement)), Some(ground)) = (clip.ground, &clip.binding.ground) {
 		matched::place_on_ground(output, placement, database.ground_at(ground.clip, time));
+	}
+	if let Some(turned) = clip.turned {
+		turned.turn_back(phase, output);
 	}
 }
 
@@ -93,6 +109,7 @@ pub(super) fn sample_chain(clip: &ResidentClip<'_>, phase: f32, nodes: &[u32], o
 /// Nothing comes before a clip's start, so there the span after it measures the velocity, mirrored to before.
 pub(super) fn sample_span(
 	motion: &RuntimeMotion,
+	body: Option<u32>,
 	graph: &AnimationGraph,
 	interval: MediaTime,
 	pool: &AnimationPool,
@@ -106,7 +123,7 @@ pub(super) fn sample_span(
 	} else {
 		0.0
 	};
-	let clips = weighted_clips(motion, graph, pool);
+	let clips = weighted_clips(motion, body, graph, pool);
 	sample_motion(&clips, motion.phase, &mut scratch.blend_poses, current);
 	if motion.phase >= span {
 		sample_motion(&clips, motion.phase - span, &mut scratch.blend_poses, previous);

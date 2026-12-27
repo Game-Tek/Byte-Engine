@@ -25,7 +25,7 @@ the entity it poses, usually a skinned renderable.
 | Adoption | The system adopts animators created after the system, at the start of its next step. It never adopts one created before it. |
 | Replacement | An animator created again under the same handle replaces the previous one and starts over at its graph's initial state. |
 | Removal | A deletion of the handle removes the animator at the start of the next step. Nothing more is posted for that handle. |
-| Canonical skeleton | The skeleton of the first clip of the graph's initial state, or of its database's first clip when the initial state is matched. Every animator of a graph shares it. Every clip an animator samples maps onto it, and the root motion and look chain node names resolve against it once it's resident. |
+| Canonical skeleton | The skeleton of the first clip of the graph's initial state, or of its database's first clip when the initial state is matched. Every animator of a graph shares it. Every clip an animator samples maps onto it, and the root motion and pose layer node names resolve against it once it's resident. |
 | Rejection | An animator whose settings don't resolve against the canonical skeleton is rejected. The system reports the error and posts nothing for the handle. |
 
 ### Requests
@@ -90,10 +90,10 @@ An animator fires at most 8 events per step. When an advance passes more, it
 fires the first 8 in playback order and reports the overflow once.
 
 The system steps once per frame, with the frame's delta. A step adopts new
-animators and removes deleted ones; applies the latest requests and look
-targets; admits the clips that finished loading; then evaluates every animator:
+animators and removes deleted ones; applies the latest requests and layer
+updates; admits the clips that finished loading; then evaluates every animator:
 it takes its routes, phases, hand-overs, and searches for the delta, samples, blends, and
-inertializes its pose, extracts its root motion, applies its look chain, builds
+inertializes its pose, extracts its root motion, applies its pose layers, builds
 its global pose, and posts its updates. Evaluation only reads the clip pool, so
 an animator that needs a clip the pool doesn't hold lists it, and once every
 animator is evaluated, the pool requests the listed clips.
@@ -114,7 +114,7 @@ whose initial clip is resident, and an event update for each event it
 
 | Update | Route | Carries |
 | --- | --- | --- |
-| Pose update | The world's pose route, in headed builds only. | The global transform of every canonical skeleton node, in node order, after the look chain: an affine matrix of three rows and four columns, scale applied first, then rotation, then translation. |
+| Pose update | The world's pose route, in headed builds only. | The global transform of every canonical skeleton node, in node order, after the pose layers: an affine matrix of three rows and four columns, scale applied first, then rotation, then translation. |
 | Root motion update | The world's root motion route. | The step's root motion delta, in the entity's object space, and the state playing after the step. An animator without root motion settings, or on a [driven](/docs/reference/world#driven-entities) entity, carries the identity delta. |
 | Event update | The world's animation event route. | The event's name identifier, the state whose clip fired it, and its [weight](#events). An animator's event updates follow its root motion update, in the order it fired them. |
 | Parented transformation update | The world's parented transform route. | One per [bone anchor](#bone-anchors), after every animator's updates. |
@@ -125,7 +125,7 @@ the code that owns the entity.
 | Rule | Behavior |
 | --- | --- |
 | Same tick | A step posts its updates before it returns, so code that steps the system and then reads the root motion route in the same tick moves the entity by the delta of the pose that frame draws. Reading the route a tick later shows the pose one frame ahead of the transform. |
-| Order of a tick | Post requests and look targets, step the system, apply the root motion updates to transforms, then step the systems that read transforms, such as physics. |
+| Order of a tick | Post requests, layer updates, and the transforms gameplay changed, step the system, apply the root motion updates to transforms, then step the systems that read transforms, such as physics. |
 | Fixed-step simulation | The system steps with the frame, since poses are drawn every frame; a fixed-step physics then reads the transform root motion last moved at its next step. |
 
 ### Queries
@@ -161,7 +161,7 @@ or extension; when the ID's fragment picks a clip by name or index, as in
 | `pending` | Pending or null | A route the animator selected but hasn't started; null when there's none. |
 | `match` | Match or null | The last search of the matched state playing; null when no matched state plays. |
 | `root_motion` | Root motion | The motion the advance extracted for the entity to apply. |
-| `look` | Look or null | What the [look chain](#look-chain) measured and turned in the advance; null without a look chain or while it's released. |
+| `layers` | Array of layers | The [pose layers](#pose-layers) and [aims](#aims) in effect, in authored order. |
 
 A request:
 
@@ -258,23 +258,19 @@ Root motion:
 | `translation` | Array of three numbers | The translation, in the skeleton root's parent space. |
 | `rotation` | Array of four numbers | The rotation quaternion, as x, y, z, w. |
 
-A look, in radians about +Y in the entity's object space:
+A layer:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `target` | Number | The target's yaw the advance looked toward, after any hand-over turn. |
-| `body` | Number | The body node's animated yaw. |
-| `end` | Number | The end node's animated yaw before the chain turns it. |
-| `clamped` | Number | The target's yaw clamped around `body`. |
-| `eased` | Number | The eased yaw the chain looks along. |
-| `turn` | Number | How far the chain turns the end node: `eased` minus `end`. |
+| `name` | String | The layer's name. |
+| `weight` | Number | The weight of the layer's latest update. |
 
 The key, which [changes-only](/docs/reference/debug-data-streams#destination) streams
 compare, is `status`, `missing`, the request's `state`, the motion's `state`
 and `clips`, the transition's `from` state and `route`, and the pending route's
 `requested`, `target`, `route`, and wait `clip`. Phases, times, the request's
 position, velocity, and facing, a blend's `elapsed`, the wait's `point` and
-`starts_in`, the match, root motion, and the look aren't part of it.
+`starts_in`, the match, root motion, and the layers aren't part of it.
 
 ### Pose layers
 
@@ -285,7 +281,7 @@ built.
 | Setting | Value |
 | --- | --- |
 | Name | Non-empty and unique within the graph. |
-| Mask | `BoneMask::all()`, explicit `(node, weight)` pairs, or subtrees. Each weight must be finite and in `0.0..=1.0`; later entries override earlier ones for the same node. Each named node must exist exactly once in the canonical skeleton. |
+| Mask | `BoneMask::all()`, explicit `(node, weight)` pairs, or subtrees. Each weight must be finite and in `0.0..=1.0`, and at least one positive; later entries override earlier ones for the same node. Each named node must exist exactly once in the canonical skeleton. |
 | Blend | `LayerBlend::Additive` (default) composes a delta transform scaled by effective weight; `LayerBlend::Override` blends toward the target transform by effective weight. |
 | Space | `PoseSpace::Local` (default) interprets the transform in each node's parent-bone space; `PoseSpace::Object` interprets it in the skeleton's object (model) space. |
 
@@ -300,6 +296,27 @@ replaces it; before the first update, a layer is inactive.
 | Effective weight | For each masked node, `clamp(layer_weight * mask_weight, 0.0, 1.0)`. A layer with weight `0.0` (or cleared) is skipped. |
 | Order | Layers evaluate in the order authored on the graph. Within each layer, nodes evaluate in ascending skeleton index (parent-before-child) order so object-space rotations compose through descendants. |
 | Isolation | Layers write into a separate visual pose buffer; the graph's local pose, inertialization, motion matching, and root motion are never modified. |
+
+### Aims
+
+An aim is a pose layer that points a chain of nodes, such as an upper spine, a
+neck, and a head, along a direction in the world. Its update carries a direction
+of unit length in world space and a weight, or clears the aim.
+
+| Setting | Value |
+| --- | --- |
+| Name | As for a pose layer. |
+| Chain | `(node, share)` pairs from base to tip, with shares in `0.0..=1.0`. Nodes with a share of zero drop out, and one must remain. Each other node must descend from the one before it. Shares normalize by their sum. |
+
+| Rule | Behavior |
+| --- | --- |
+| Pointing direction | The direction the object's forward, -Z, takes when it turns with the last node from the node's object-space rest rotation. It's measured on the pose beneath the aim, so whatever the clips turn the node by already counts. |
+| Target | The world direction in the object space of the entity's orientation after it applies the step's root motion rotation. A [driven](/docs/reference/world#driven-entities) entity doesn't apply it. |
+| Turn | The rotation that undoes the pointing direction's yaw about +Y, adds the difference in pitch about +X, and applies the target's yaw. It keeps the node's sideways tilt. A target straight up or down keeps the yaw. |
+| Shares | Each node turns in object space by its share of the turn times the weight, and carries its descendants. At a weight of 1, the last node points exactly along the target. |
+| Easing and limits | None. The aim reaches any direction in the step that receives it. |
+| Persistence | The direction holds in the world until another update replaces it, while clips and root motion turn the body. |
+| Entity orientation | From the latest transformation update of the animator's entity, posted from the tick of the step that adopted the animator on. The aim has no effect until there is one. |
 
 ### Bone anchors
 
@@ -366,6 +383,7 @@ animation track. It's a targeted message on the animator's handle.
 | --- | --- | --- |
 | `RootMotionNodeNotFound`, `DuplicateRootMotionNodeName` | The root motion node name is absent or ambiguous. | The animator is rejected. |
 | `LayerNodeNotFound`, `DuplicateLayerNodeName` | A pose layer mask node name is absent or ambiguous in the canonical skeleton. | The animator is rejected. |
+| `AimNodeNotDescendant` | A node of an [aim](#aims) doesn't descend from the one before it. | The animator is rejected. |
 | `LayerFromDifferentGraph`, `InvalidLayerWeight` | A layer request names another graph's layer or a weight outside `0.0..=1.0`. | The request is discarded. |
 | `MatchNodeNotFound`, `DuplicateMatchNodeName` | A motion database's root or feature node name is absent from or ambiguous in the canonical skeleton. | The animator is rejected when it first enters the matched state. |
 | `BoneAnchorNodeNotFound`, `DuplicateBoneAnchorNodeName` | A bone anchor's node name is absent from or ambiguous in the canonical skeleton. | The anchor is rejected, reported once, and posts nothing until it's created again or its animator plays another graph. |

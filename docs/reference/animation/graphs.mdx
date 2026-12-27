@@ -74,7 +74,7 @@ from the animator, normalized with the database's means and deviations:
 
 | Query feature | Value |
 | --- | --- |
-| Node position | The node's position in the entity's object space, in the latest pose, before the look chain. |
+| Node position | The node's position in the entity's object space, in the latest pose, before the pose layers. |
 | Node velocity | The node's position in the latest pose, minus its position in the pose before it with the root motion between them undone, divided by the time between them. |
 | Trajectory position | At each trajectory time t: v × t + j ÷ y + k ÷ y² − e^(−y × t) × (k ÷ y² + (j + k × t) ÷ y), as its X and Z. |
 | Trajectory direction | At each trajectory time t: -Z turned about +Y by f + e^(−y × t) × (w × t − f × (1 + y × t)), as its X and Z. |
@@ -141,13 +141,23 @@ A route leads from a source state to a target state.
 | From a space | A route every state of a space can take, considered after the state's own routes. |
 | From any state | A route every state can take, considered after the state's own routes and its space's routes. |
 
-A route through a one-shot can carry a hand-over turn: an angle in radians
-about +Y, by the right-handed rule. It suits a one-shot that turns the body in its
-pose into a target whose pose faces where the one-shot started, like a turn in
-place into an idle. When the one-shot completes and hands over to its target,
-the entity takes over the turn through [root motion](/docs/reference/animation#root-motion), so the pose
-and the entity together keep the body where the one-shot left it. A one-shot cut
-short by another route hands over no turn.
+<a id="turns-in-place"></a>
+A route through a one-shot can carry a turn in place: a node and an angle in
+radians about +Y, by the right-handed rule. It suits a one-shot that turns the
+body in its pose into a target whose pose faces where the one-shot started,
+like a turn in place into an idle. The entity takes over the turn through
+[root motion](/docs/reference/animation#root-motion) while the one-shot plays:
+
+| Rule | Behavior |
+| --- | --- |
+| Turn so far | How far the node's object-space yaw is from its yaw at the clip's start, measured 30 times a second and interpolated linearly, plus the clip's phase times what the node's yaw at the clip's end lacks of the angle. It's zero at the start and the angle at the end. A blend takes the weighted mean of its clips. |
+| Entity | Turns by the change in the turn so far, at full strength even while the one-shot blends in. |
+| Pose | The node that carries the body turns back by the turn so far, about its own position. It's the root motion node, or the skeleton's first node without root motion. The pose and the entity together keep the body where the clip puts it. |
+| Cut short | The entity keeps the part of the turn it made. While another route blends the one-shot out, the rest fades with the blend. |
+| Full root motion rotation | The turn has no effect, because root motion already extracts the clip's rotation. |
+
+The node must exist exactly once in the canonical skeleton; otherwise the
+animator is rejected.
 
 A route through a one-shot plays a state of its own, named after the route's
 source and target, as in `Walk -> Stop`. The second one-shot between the same

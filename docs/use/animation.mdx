@@ -32,18 +32,19 @@ let graph = graph.build(idle)?;
 ```
 
 To turn in place, play the turn clip once into an idle twin whose pose faces
-where the clip started, and say how far the clip turns the body. When the clip
-ends, its turn reaches your code as root-motion rotation, in the same frame the
-pose hands over:
+where the clip started, and say how far the clip turns the body. The turn
+reaches your code as root-motion rotation while the clip plays, so your entity
+faces where the character does the whole way:
 
 ```rust
 idle.to(turned)
 	.with(AnimationClip::once("anims/turn_90.fbx#animation"))
-	.turning(90f32.to_radians())
+	.turning("Hips", 90f32.to_radians())
 	.when(blend);
 ```
 
-Pass the angle the clip turns the body in its pose, about +Y.
+Pass the node that paces the turn and the angle the clip turns the body in its
+pose, about +Y. The entity turns as that node does.
 
 Keep the state IDs it hands back; requests name states by ID. The graph itself
 goes to the animation system next.
@@ -97,7 +98,7 @@ while app.tick_with(|app, time| {
 	//    frame is fine, and a position moves the walk around its ring.
 	let state = playback.and_then(|update| update.state());
 	world.set(select_state(&controls, state)).on(character);
-	world.set(aim_layer.rotation(aim_orientation)).on(character);
+	world.set(look.toward(view_direction)).on(character);
 
 	// 2. Advance every animator. Poses reach the renderer here.
 	animation.step(time, app.alley_mut());
@@ -274,6 +275,30 @@ note goes away. To find copies that already baked, see
 [Find duplicate resources](/docs/use/resources/bake#find-duplicate-resources).
 The [asset reference](/docs/reference/assets#sidecars) specifies each setting.
 
+## Look at something
+
+Add an aim to the graph to point a character's head along a direction in the
+world. List the nodes that share the turn from the base to the tip, then send
+the direction to the entity's handle:
+
+```rust
+let look = graph.aim("look", [("Spine2", 0.2), ("Neck", 0.3), ("Head", 0.5)]);
+
+// Whenever the direction changes, or to let go:
+world.set(look.toward(direction)).on(character);
+world.set(look.clear()).on(character);
+```
+
+The direction is in world space, so you don't convert it. The head stays on it
+while clips and root motion turn the body. The aim is immediate and has no
+limits: ease the direction, and keep it within what a neck can reach, before you
+send it.
+
+The aim reads where your entity faces from its `TransformationUpdate`. If you
+turn the entity yourself before the animation step, send its transform first.
+
+[Aims](/docs/reference/animation/animators#aims) specifies what the turn does.
+
 ## Layer procedural motion
 
 Define a masked additive or override pose layer on the graph and send per-entity
@@ -282,16 +307,16 @@ layer distributes a procedural head/spine rotation across bones on top of any
 playing animation:
 
 ```rust
-let aim = builder
-	.layer("aim")
+let lean = builder
+	.layer("lean")
 	.mask(BoneMask::weighted([("Spine2", 0.2), ("Neck", 0.3), ("Head", 0.5)]))
 	.additive()
 	.in_object_space()
 	.id();
 
 // Each tick, send a rotation (optionally scaled by weight) or clear the layer:
-world.set(aim.rotation(orientation).weight(1.0)).on(handle);
-world.set(aim.clear()).on(handle);
+world.set(lean.rotation(orientation).weight(1.0)).on(handle);
+world.set(lean.clear()).on(handle);
 ```
 
 See the [animation reference](/docs/reference/animation/animators#pose-layers) for

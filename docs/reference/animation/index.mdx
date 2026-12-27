@@ -172,11 +172,13 @@ a transition, the source and destination deltas blend by the transition factor.
 The visual pose keeps the rest values on the extracted channels, except a
 [matched state's](/docs/reference/animation/graphs#visual-pose), which its ground root places instead.
 
-A step in which a one-shot hands over to its target with a
-[hand-over turn](/docs/reference/animation/graphs#routes) rotates by the turn at the hand-over moment, whatever
-the rotation setting: the delta's rotation composes the motion before the
-hand-over, the turn, and the motion after it. The motion after the hand-over is
-in the turned frame, so its translation rotates by the turn before it adds.
+A one-shot with a [turn in place](/docs/reference/animation/graphs#turns-in-place) adds the part of the turn it
+makes in the step to the delta's rotation, unless the rotation setting is full.
+Its translation is in the frame the entity has at the start of the step, and
+also covers what the root motion node's rest position moves as the entity turns
+about its origin, so the body doesn't shift. When the one-shot hands over within
+the step, the target's translation rotates by the part of the turn made before
+it adds.
 
 A [matched state](/docs/reference/animation/graphs#matched-states) takes its root motion from its database's
 [ground root](/docs/reference/animation/motion-databases#frames) instead of the root motion node: the ground root's
@@ -233,7 +235,7 @@ the [asset formats reference](/docs/reference/assets#flipbooks).
 | Searches per step per animator | 1 |
 | Motion database feature dimensions | 64 |
 | Remembered blend positions | One per space per animator |
-| Requests and look targets applied per step | The last of each per animator |
+| Requests and layer updates applied per step | The last request of each animator, and the last update of each of its layers |
 | Animators | No fixed limit |
 | Animators for each lane a step adds | 16 |
 | Blend space samples | At least 1 for 1D, at least 3 for 2D |

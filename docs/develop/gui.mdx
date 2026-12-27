@@ -468,7 +468,15 @@ laid out before the frame the host measured the click against.
 
 `Engine::find` hashes a key path through `slot_path`, the same function that
 names elements when they're declared, and reads the geometry that every layout
-publishes to `Runtime::geometry`. It walks no tree and allocates nothing.
+publishes to `Runtime::geometry`. It walks no tree and allocates nothing. Only a
+list item named by its place searches the ranks that the tree keeps.
+
+`Interactions`, in `ui/interaction.rs`, turns an interaction that names an
+element into the pointer and key input a user would send. It returns steps
+instead of calling the engine, because a host may handle input before the
+engine does: the editor closes its palette on a press beside it, and sends each
+step through `EditorState::act` like the user's input. The next interaction
+waits until the engine rests, so it finds what the one before opened.
 
 ### Rules a change must keep
 
@@ -477,6 +485,7 @@ publishes to `Runtime::geometry`. It walks no tree and allocates nothing.
   source clicks.
 - A gesture that crossed the drag threshold never actuates, even when it returns.
 - A click routes with hover and scrolls, after layout, never from the release.
+- An interaction resolves its element when its turn comes, never when it's sent.
 - An id is a pure function of its key path, so `Engine::find` agrees with the
   tree without reading it.
 

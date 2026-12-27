@@ -62,7 +62,7 @@ use crate::math::{Point, Vector};
 use crate::rendering::{Camera, DetailLevel};
 use crate::simulation::space::Transform;
 use crate::ui::layout::engine::Engine;
-use crate::ui::{Key, RenderRevision, Size, UiPoint, UiVector};
+use crate::ui::{InteractionStep, Key, RenderRevision, Size, UiPoint, UiVector};
 
 /// The size a resource window opens at, in points.
 const RESOURCE_WINDOW: [u32; 2] = [1100, 720];
@@ -150,6 +150,8 @@ struct WindowUi {
 	in_flight: bool,
 	thumbnails_seen: Option<(u64, u64)>,
 	accessible: bool,
+	/// What tools asked to do in the window and wasn't played yet.
+	interactions: crate::ui::Interactions,
 }
 
 impl WindowUi {
@@ -160,6 +162,7 @@ impl WindowUi {
 			in_flight: false,
 			thumbnails_seen: None,
 			accessible: false,
+			interactions: crate::ui::Interactions::default(),
 		}
 	}
 
@@ -493,7 +496,7 @@ impl EditorRuntime {
 			.chain(self.resources.iter().map(|r| &r.ui))
 			// The host wakes the thread when it adopts the render in flight.
 			.filter(|ui| !ui.in_flight)
-			.filter_map(|ui| ui.engine.next_tick())
+			.filter_map(|ui| if ui.interactions.waiting() { Some(now) } else { ui.engine.next_tick() })
 			.min();
 		let active = self.state.flight.is_some()
 			|| self.state.thrust != [0.0; 3]
@@ -555,6 +558,7 @@ impl EditorRuntime {
 			}
 		}
 		self.actions_buf = actions;
+		self.play_interactions();
 
 		self.open_pending_resources();
 		self.stay_open_for_changes();
@@ -579,6 +583,24 @@ impl EditorRuntime {
 		self.state.remember_gizmo(&self.ui.engine);
 		self.step_resources();
 		self.show_thumbnails();
+	}
+
+	/// Plays what tools asked to do in each window the way the user's own input goes.
+	fn play_interactions(&mut self) {
+		for resource in &mut self.resources {
+			for step in resource.ui.interactions.steps(&resource.ui.engine) {
+				self.state.active_window = Some(resource.window);
+				self.state.interact(&mut resource.ui.engine, step, false);
+			}
+		}
+		self.state.active_window = None;
+		if !self.state.host.is_open() {
+			// One of them closed the editor, so the rest have nothing to act on.
+			self.ui.interactions = crate::ui::Interactions::default();
+		}
+		for step in self.ui.interactions.steps(&self.ui.engine) {
+			self.state.interact(&mut self.ui.engine, step, true);
+		}
 	}
 
 	/// Keeps an editor that's closing open while a resource window has changes, which would close with it, and has those
@@ -672,6 +694,14 @@ impl EditorRuntime {
 						resource.ui.answer_accessibility(window, event, &self.state.host);
 					} else if self.state.main_window == Some(window) {
 						self.ui.answer_accessibility(window, event, &self.state.host);
+					}
+				}
+				HostEvent::Interaction { window, interaction } => {
+					if let Some(resource) = self.resources.iter_mut().find(|r| r.window == window) {
+						resource.ui.interactions.push(interaction);
+					} else if self.state.main_window == Some(window) && self.state.host.is_open() {
+						// While the editor is closed, the window is the game's.
+						self.ui.interactions.push(interaction);
 					}
 				}
 				HostEvent::Files(event) => self.state.follow_files(&mut self.ui.engine, event),
@@ -1098,6 +1128,57 @@ impl EditorState {
 			preview,
 			over: false,
 		});
+	}
+
+	/// Plays one step of an interaction as the action the user's device would resolve to, so it meets the same shortcuts,
+	/// menus, and scene as theirs.
+	fn interact(&mut self, engine: &mut Engine<Shell>, step: InteractionStep, scene: bool) {
+		use interaction::bindings::Key as Shortcut;
+		let actions = &self.host.actions;
+		let place = |at: UiPoint| Value::Vector2(crate::input::Axis2 { x: at.x, y: at.y });
+		let (action, value, phase) = match step {
+			InteractionStep::Move(at) => (Some(actions.pointer), place(at), ActionPhase::Updated),
+			InteractionStep::Press(at) => (Some(actions.drag), place(at), ActionPhase::Started),
+			InteractionStep::Drag(at) => (Some(actions.drag), place(at), ActionPhase::Updated),
+			InteractionStep::Release(at) => (Some(actions.drag), place(at), ActionPhase::Ended),
+			InteractionStep::Cancel => (Some(actions.drag), place(self.pointer), ActionPhase::Cancelled),
+			InteractionStep::Character(character) => (
+				Some(actions.character),
+				Value::Unicode(character),
+				ActionPhase::Updated,
+			),
+			InteractionStep::Key(key) => {
+				let action = match key {
+					Key::Backspace => Some(actions.backspace),
+					Key::Escape => actions.of(Shortcut::Escape),
+					Key::Enter => actions.of(Shortcut::Enter),
+					Key::Up => actions.of(Shortcut::Up),
+					Key::Down => actions.of(Shortcut::Down),
+				};
+				(action, Value::Bool(true), ActionPhase::Updated)
+			}
+			// No device does these, so nothing of the editor's comes before the engine.
+			InteractionStep::Focus(_) | InteractionStep::Reveal(_) | InteractionStep::Scroll(..) => return engine.play(step),
+		};
+		let Some(action) = action else {
+			return;
+		};
+		let mut play = |value| {
+			let action = ResolvedAction {
+				action,
+				handle: None,
+				value,
+				phase,
+				window: self.active_window,
+				press: None,
+			};
+			self.act(engine, action, scene);
+		};
+		play(value);
+		// A key goes back up at once.
+		if value == Value::Bool(true) {
+			play(Value::Bool(false));
+		}
 	}
 
 	/// Dispatches one resolved action to `engine`; gizmo grabbing and scene picking only apply when `scene` is the main window.
@@ -3512,8 +3593,8 @@ mod tests {
 		entity: Handle,
 		actions: interaction::input::Actions,
 		actions_tx: std::sync::mpsc::Sender<ResolvedAction>,
-		// Dropping these would close the editor's channels.
-		_events_tx: std::sync::mpsc::Sender<HostEvent>,
+		events_tx: std::sync::mpsc::Sender<HostEvent>,
+		// Dropping it would close the editor's channel.
 		_commands_rx: std::sync::mpsc::Receiver<OverlayCommand>,
 	}
 
@@ -3563,7 +3644,7 @@ mod tests {
 					math::UnitVector::z_axis(),
 				)),
 			});
-			let (client, _events_tx, actions_tx, _commands_rx) = OverlayClient::mock(inspector.event_signal());
+			let (client, events_tx, actions_tx, _commands_rx) = OverlayClient::mock(inspector.event_signal());
 			let actions = client.actions.clone();
 			let mut runtime = EditorRuntime::new(
 				Size::new(1280, 720),
@@ -3581,7 +3662,7 @@ mod tests {
 				world,
 				entity,
 				actions_tx,
-				_events_tx,
+				events_tx,
 				_commands_rx,
 			};
 			stage.play(stage.actions.toggle, Value::Bool(true), ActionPhase::Started);
@@ -3623,6 +3704,31 @@ mod tests {
 		fn point(&mut self, x: f32, y: f32) {
 			let at = Value::Vector2(crate::input::Axis2 { x, y });
 			self.play(self.actions.pointer, at, ActionPhase::Updated);
+		}
+
+		/// Asks for each of `interactions` in the main window, as the inspector posts them, and lets the editor play them.
+		fn interact(&mut self, interactions: &[&str]) {
+			let window = *(self.runtime.state.main_window).get_or_insert_with(Handle::new);
+			for json in interactions {
+				let interaction = facet_json::from_str(json).unwrap_or_else(|error| panic!("{json}: {error}"));
+				self.events_tx
+					.send(HostEvent::Interaction { window, interaction })
+					.expect("the editor listens");
+			}
+			let started = std::time::Instant::now();
+			loop {
+				// Each frame is on screen before the next one.
+				self.events_tx
+					.send(HostEvent::UiAdopted { window: None })
+					.expect("the editor listens");
+				self.runtime.step();
+				let ui = &self.runtime.ui;
+				if !ui.interactions.waiting() && ui.engine.next_tick().is_none_or(|tick| tick > std::time::Instant::now()) {
+					return;
+				}
+				assert!(started.elapsed() < std::time::Duration::from_secs(20), "the interactions never finished");
+				std::thread::sleep(std::time::Duration::from_millis(2));
+			}
 		}
 
 		fn type_text(&mut self, text: &str) {
@@ -4442,6 +4548,33 @@ mod tests {
 			Some("k"),
 			"a new press types"
 		);
+	}
+
+	#[test]
+	fn interactions_reach_the_palette_and_the_scene_list_by_element() {
+		use interaction::bindings::Key;
+
+		let mut stage = Stage::new("editor-interactions-test");
+		stage.runtime.ui.engine.ctx_mut().selected = None;
+		stage.interact(&[]);
+		let second = stage.runtime.ui.engine.ctx().shown[1];
+		let list = r#""sidebar", "content", "scene", "list""#;
+		stage.interact(&[&format!(r#"{{ "Click": {{ "element": [{list}, {{ "item": 1 }}, "row"] }} }}"#)]);
+		assert_eq!(stage.runtime.ui.engine.ctx().selected, Some(second));
+
+		stage.inspector.viewport_service().take_debug_camera();
+		stage.tap(&[Key::K]);
+		stage.interact(&[
+			r#"{ "Type": { "text": "focus sel" } }"#,
+			r#"{ "Click": { "element": ["palette", "frame", "track", ["page", 0], "rows", "0"] } }"#,
+		]);
+		assert!(stage.runtime.ui.engine.ctx().layers.palette().is_none(), "the entry was picked");
+		let moved = stage.inspector.viewport_service().take_debug_camera();
+		assert!(matches!(moved, Some(DebugCameraCommand::Set { .. })), "the camera moves to the selection");
+
+		stage.tap(&[Key::K]);
+		stage.interact(&[r#"{ "Press": { "key": "Escape" } }"#]);
+		assert!(stage.runtime.ui.engine.ctx().layers.palette().is_none(), "Escape closes it");
 	}
 
 	#[test]

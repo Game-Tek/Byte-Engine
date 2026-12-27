@@ -48,7 +48,8 @@ pub enum Events {
 	CloseRequested,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, facet::Facet)]
+#[repr(u8)]
 pub enum Key {
 	Escape,
 	Backspace,

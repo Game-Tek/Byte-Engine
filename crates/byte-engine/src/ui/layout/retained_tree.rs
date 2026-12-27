@@ -383,6 +383,20 @@ impl RetainedTree {
 		self.ranks.get(declared_in).copied()
 	}
 
+	/// The scope of the item at place `rank` in the collection declared at `collection`. Walks every ranked item, which
+	/// only tools and tests ask for.
+	pub(super) fn item_at(&self, collection: u64, rank: usize) -> Option<u64> {
+		self.ranks
+			.iter()
+			.find(|&(path, &place)| place as usize == rank && self.declarations.get(path) == Some(&collection))
+			.map(|(&path, _)| path)
+	}
+
+	/// Whether an element or a component is declared at `path`.
+	pub(super) fn declares(&self, path: u64) -> bool {
+		self.declarations.contains_key(&path)
+	}
+
 	/// Sorts `parent_index`'s ranked children in place across their existing slots while preserving unranked siblings.
 	fn sort_ranked(&mut self, parent_index: usize) {
 		let (mut slots, mut order) = (std::mem::take(&mut self.rank_slots), std::mem::take(&mut self.rank_order));

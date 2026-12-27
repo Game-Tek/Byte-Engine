@@ -61,6 +61,23 @@ impl From<std::fmt::Arguments<'_>> for ElementKey {
 	}
 }
 
+/// The `PathKey` enum is one step of the way to an element that [`Engine::find`](crate::ui::Engine::find) follows: a slot
+/// named as its component names it, or an item of a list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKey {
+	/// The slot with this key.
+	Slot(ElementKey),
+	/// The item now at this place in the list that [`each`](crate::ui::EvaluationContext::each) keeps under the element.
+	/// Items are keyed by their data, so only their place can be named.
+	Item(usize),
+}
+
+impl<K: Into<ElementKey>> From<K> for PathKey {
+	fn from(key: K) -> Self {
+		Self::Slot(key.into())
+	}
+}
+
 /// The `KeyHasher` struct hashes a key's name one byte at a time, so a name formatted in pieces hashes like the same
 /// name in one string.
 #[derive(Default)]

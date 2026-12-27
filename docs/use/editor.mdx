@@ -492,6 +492,24 @@ on its toast instead of adding another.
 Toasts show what `log.level` lets through, which is only errors unless you change it. To see warnings too, run with
 `RUST_LOG=warn` or set [`log.level`](/docs/reference/console#parameters) to `warn`.
 
+## Let an agent use the editor
+
+An agent uses the editor by naming its elements, so it needs no screenshot to find where to click. Post a
+`UiInteraction` through the [inspector](/docs/reference/inspector#entities-and-messages), with the handle of the window as
+the target. `GET /viewport` gives the main window's. This picks the second entity in the scene list:
+
+```json
+{
+  "type": "UiInteraction",
+  "target": 12,
+  "payload": { "Click": { "element": ["sidebar", "content", "scene", "list", { "item": 1 }, "row"] } }
+}
+```
+
+Press F5 to open the editor first: a closed editor plays nothing. If nothing happens, read the log: a warning says why an
+interaction wasn't played. For the rest of the interactions, see
+[Interactions](/docs/reference/gui/interactions).
+
 ## Rust API
 
 - [`install`](/docs/api/latest/byte_engine/editor#fn.install)

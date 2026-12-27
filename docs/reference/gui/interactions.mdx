@@ -1,0 +1,82 @@
+---
+title: Interactions
+description: Look up what a tool can ask an interface to do by element, how it names the element, and when an interaction isn't played.
+icon: Bot
+---
+
+An interaction asks the interface of a window to use one of its elements, such
+as to click a button. It names the element instead of a place in the window, so
+it stays right when the layout changes. It's for tools that can't see the
+window, such as an agent. The inspector posts it as the
+[`UiInteraction`](/docs/reference/inspector#entities-and-messages) message, whose
+target is the window's handle.
+
+## Kinds
+
+The payload is an object with one key, the interaction's name, which holds its
+fields.
+
+| Interaction | Fields | Effect |
+| --- | --- | --- |
+| `Click` | `element` | Moves the pointer to the element, presses, and releases. |
+| `Hover` | `element` | Moves the pointer to the element. It stays there until the pointer moves again. |
+| `Drag` | `element`, `to` | Presses `element`, moves the pointer to the element `to`, and releases. |
+| `Focus` | `element` | Makes a container with focusable on its layer's [focused element](/docs/reference/gui/focus). |
+| `Reveal` | `element` | Scrolls the element's containers so it shows, by the rules of [Reveal](/docs/reference/gui/focus#reveal). |
+| `Scroll` | `element`, `by` | Scrolls the container by two numbers, right and down, in layout units. |
+| `Type` | `text` | Types each character into the focused element. |
+| `Press` | `key` | Presses and releases `Enter`, `Escape`, `Backspace`, `Up`, or `Down`. |
+
+The pointer goes to the middle of the part of the element that shows: its
+logical box, cut by the containers that clip it and by the window.
+
+## Element paths
+
+A path is an array of the keys on the way from the interface's root to the
+element. Each key is the one the component declares its element or its child
+component under. A path takes every key in between, components included.
+
+| Key | Names |
+| --- | --- |
+| `"title"` | The slot with this name. |
+| `["row", 3]` | The slot with this name and index. |
+| `{ "item": 3 }` | The item at this place in a list the element keeps for a collection, counted from 0 in the order the list has now. An item is keyed by its data, so only its place names it. |
+
+A path names an element only while the last evaluated frame has it.
+
+## Order
+
+| Rule | Value |
+| --- | --- |
+| Queue | Each window plays its interactions one at a time, in the order they were sent. |
+| Wait | An interaction finds its element once the interface rests, or after half a second when it keeps moving. |
+| Drag | The press, the move, and the release each wait the same way, so the interface sees the drag on its way. |
+| Input | An interaction goes the way the user's input goes, so it has the same effects. |
+| User input | The user's own input isn't held back, so moving the pointer during a drag moves the drag. |
+| Closing | Interactions still waiting when their window or the editor closes are dropped. |
+| Several interfaces | Each interface that takes interactions in a window plays them. One that lacks the element logs that. |
+
+## Refused interactions
+
+An interaction that can't be played changes nothing. It's logged as a warning,
+and the next one is played.
+
+| Reason | When |
+| --- | --- |
+| Not found | No element has the path. The warning names the longest part of the path that exists. |
+| Out of reach | A `Click`, `Hover`, or `Drag` names an element that's scrolled out of view or outside the window. |
+| Covered | Something else takes the pointer at the element's middle, or nothing does. An element that holds the named one, or that it holds, counts as the element. |
+| Not focusable | A `Focus` names something other than a container with focusable on. |
+| No scroll | A `Scroll` names something other than a container with a scroll. |
+| No focus | A `Type` arrives while no element has focus. |
+| Not a window | The target isn't an open window. |
+
+A drag whose `to` leaves the interface after the press is cancelled, without a
+drop. A payload of another shape is refused when it's posted.
+
+## Rust API
+
+- [`UiInteraction`](/docs/api/latest/byte_engine/ui/interaction/UiInteraction)
+- [`Interaction`](/docs/api/latest/byte_engine/ui/interaction/Interaction)
+- [`Interactions`](/docs/api/latest/byte_engine/ui/interaction/Interactions)
+- [`Engine::find`](/docs/api/latest/byte_engine/ui/layout/engine/Engine#method.find)

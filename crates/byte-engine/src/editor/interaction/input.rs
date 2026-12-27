@@ -50,6 +50,11 @@ impl Actions {
 	pub(crate) fn key(&self, handle: ActionHandle) -> Option<Key> {
 		self.keys.iter().find(|(action, _)| *action == handle).map(|&(_, key)| key)
 	}
+
+	/// The action of `key`, if the bindings listen for it.
+	pub(crate) fn of(&self, key: Key) -> Option<ActionHandle> {
+		self.keys.iter().find(|(_, listened)| *listened == key).map(|&(action, _)| action)
+	}
 }
 
 /// Adds the editor's input layer to `app`, forwarding resolved actions non-blockingly via `on_action` and reading

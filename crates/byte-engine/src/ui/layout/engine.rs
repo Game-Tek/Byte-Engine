@@ -19,7 +19,7 @@ use smallvec::SmallVec;
 use utils::{RGBA, StableVec, StableVecHandle, r#async::FusedFuture, hash::HashMap};
 
 use super::{
-	ClipMask, ElementGeometry, ElementKey, Geometry, IdedElement, LayoutElement, LayoutExtent, RenderCurveElement,
+	ClipMask, ElementGeometry, ElementKey, Geometry, IdedElement, LayoutElement, LayoutExtent, PathKey, RenderCurveElement,
 	RenderElement, RenderImageElement, RenderPathElement, RenderPlacement, RenderTextElement,
 	element::Id,
 	flow::{Location, Location3, Offset, Size},
@@ -41,6 +41,7 @@ use crate::ui::{
 	font::TextSystem,
 	geometry::point::normalized_to_layout,
 	geometry::transform::Rotation,
+	interaction::InteractionStep,
 	layout::intersection::{HitCurve, MouseClickAcceleration, QueryElement},
 	primitive::{Events, Key, Primitives, TextEdit},
 	style::{Color, ConcreteStyle, EdgeFeather, LayerKind},
@@ -1241,13 +1242,117 @@ impl<C: 'static> Engine<C> {
 	}
 
 	/// Looks up an element's last-evaluated geometry by key `path` (e.g. for test clicks via [`Self::pointer_pressed`]).
-	pub fn find<K: Into<ElementKey>>(&self, path: impl IntoIterator<Item = K>) -> Option<ElementGeometry> {
-		// An element's id is its path, so the lookup hashes the keys and needs no walk of the tree.
+	///
+	/// A tool outside the process names elements by the same path in a [`UiInteraction`](crate::ui::UiInteraction).
+	pub fn find<K: Into<PathKey>>(&self, path: impl IntoIterator<Item = K>) -> Option<ElementGeometry> {
+		self.geometry(self.locate(path)?)
+	}
+
+	/// The placed element at `path`; see [`Self::find`].
+	pub(crate) fn locate<K: Into<PathKey>>(&self, path: impl IntoIterator<Item = K>) -> Option<Id> {
 		// No slot has the root's path, so an empty path finds nothing.
-		let path = path
-			.into_iter()
-			.fold(ROOT_PATH, |parent, key| slot_path(parent, key.into()).get());
-		self.geometry(Id::new(path)?)
+		Id::new(self.follow(path)?).filter(|id| self.core.runtime.geometry.contains_key(id))
+	}
+
+	/// Whether `path` leads to an element or a component, placed or not.
+	pub(crate) fn declares<K: Into<PathKey>>(&self, path: impl IntoIterator<Item = K>) -> bool {
+		self.follow(path).is_some_and(|path| self.core.tree.declares(path))
+	}
+
+	/// Hashes `path` into the id it names, which needs no walk of the tree but to find a list's item.
+	fn follow<K: Into<PathKey>>(&self, path: impl IntoIterator<Item = K>) -> Option<u64> {
+		path.into_iter().try_fold(ROOT_PATH, |parent, key| match key.into() {
+			PathKey::Slot(key) => Some(slot_path(parent, key).get()),
+			PathKey::Item(place) => {
+				let collection = slot_path(parent, ElementKey::hashed(COLLECTION_KEY)).get();
+				self.core.tree.item_at(collection, place)
+			}
+		})
+	}
+
+	/// The middle of what the last evaluated frame shows of element `id`, in normalized window coordinates, or `None`
+	/// when it's clipped away or outside the window.
+	pub(crate) fn visible_center(&self, id: Id) -> Option<UiPoint> {
+		let size = self.layout.retained.as_ref()?.size;
+		let clip = self.layout.visual_state.get(self.core.tree.index_of_id(id)?)?.clip;
+		let shown = clip
+			.apply(self.geometry(id)?.logical)?
+			.intersect(Geometry::new(Location3::new(0.0, 0.0, 0), size))?;
+		let [x, y] = [shown.x() + shown.width() * 0.5, shown.y() + shown.height() * 0.5];
+		Some(UiPoint::new(x * 2.0 / size.x() - 1.0, 1.0 - y * 2.0 / size.y()))
+	}
+
+	/// Whether one of the elements holds the other, or they're the same.
+	pub(crate) fn related(&self, a: Id, b: Id) -> bool {
+		self.core.tree.ancestors(a).any(|id| id == b) || self.core.tree.ancestors(b).any(|id| id == a)
+	}
+
+	/// Whether `id` is a container that can take the focus.
+	pub(crate) fn focusable(&self, id: Id) -> bool {
+		self.core.tree.is_focusable(id)
+	}
+
+	/// Whether `id` is a container that scrolls.
+	pub(crate) fn scrolls(&self, id: Id) -> bool {
+		self.core.tree.container(id).is_some_and(|container| container.scroll().is_some())
+	}
+
+	/// The element keys reach.
+	pub(crate) fn focused(&self) -> Option<Id> {
+		self.core.runtime.focused()
+	}
+
+	/// How many times the engine was evaluated.
+	pub(crate) fn frame(&self) -> u64 {
+		self.core.runtime.frame
+	}
+
+	/// Plays one step of an interaction that [`Interactions::steps`](crate::ui::Interactions::steps) returned, as the
+	/// input it stands for. Next, call [`Self::evaluate`].
+	pub fn play(&mut self, step: InteractionStep) {
+		match step {
+			InteractionStep::Move(at) | InteractionStep::Drag(at) => {
+				self.pointer_moved(at);
+			}
+			InteractionStep::Press(at) => {
+				self.pointer_pressed(at);
+			}
+			InteractionStep::Release(at) => {
+				self.pointer_released(at);
+			}
+			InteractionStep::Cancel => {
+				self.cancel();
+			}
+			InteractionStep::Key(key) => {
+				self.update_key_state(key, true);
+				if key == Key::Backspace {
+					self.delete_text_backward();
+				}
+				self.update_key_state(key, false);
+			}
+			InteractionStep::Character(character) => self.input_character(character),
+			InteractionStep::Focus(id) => self.focus_element(id),
+			InteractionStep::Reveal(id) => self.reveal_element(id),
+			InteractionStep::Scroll(id, by) => {
+				self.core.runtime.scroll.scroll_by(id, Offset::new(by.x, by.y));
+				self.input.pending = true;
+			}
+		}
+	}
+
+	/// Makes `id` its layer's focused element, if it can take the focus.
+	fn focus_element(&mut self, id: Id) {
+		if self.core.tree.is_focusable(id) {
+			self.core.runtime.request_focus(id, self.core.tree.layer_of(id));
+			self.input.pending = true;
+		}
+	}
+
+	/// Scrolls the containers of `id` until it shows.
+	fn reveal_element(&mut self, id: Id) {
+		let layout = self.layout.scroll_layout();
+		self.core.runtime.scroll.reveal(&self.core.tree, &layout, id);
+		self.input.pending = true;
 	}
 
 	/// Last-evaluated geometry of element `id`; see [`Self::find`].
@@ -1282,11 +1387,8 @@ impl<C: 'static> Engine<C> {
 			Action::Click if container.is_some_and(|container| container.takes_hits() || container.focusable()) => {
 				self.input.clicks.push(id);
 			}
-			Action::Focus if tree.is_focusable(id) => runtime.request_focus(id, tree.layer_of(id)),
-			Action::ScrollIntoView => {
-				let layout = self.layout.scroll_layout();
-				runtime.scroll.reveal(tree, &layout, id);
-			}
+			Action::Focus => return self.focus_element(id),
+			Action::ScrollIntoView => return self.reveal_element(id),
 			Action::ScrollUp | Action::ScrollDown | Action::ScrollLeft | Action::ScrollRight => {
 				let Some(container) = container.filter(|container| container.scroll().is_some()) else {
 					return;

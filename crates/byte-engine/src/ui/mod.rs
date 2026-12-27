@@ -20,6 +20,7 @@ pub mod element;
 pub mod flow;
 pub(crate) mod font;
 pub mod geometry;
+pub mod interaction;
 pub mod layout;
 pub mod material;
 pub mod primitive;
@@ -48,8 +49,9 @@ pub use geometry::point::{UiPoint, UiVector};
 pub use geometry::transform::Transform;
 pub use geometry::vector::{UiVectorLoader, Vector, VectorLayer, VectorView, draw_vector, load_vector};
 pub use geometry::{Anchor, Depth, Geometry, Position, Sizing};
+pub use interaction::{ElementPath, Interaction, InteractionStep, Interactions, PathStep, UiInteraction};
 pub use layout::{
-	ElementGeometry, ElementKey, LayoutExtent,
+	ElementGeometry, ElementKey, LayoutExtent, PathKey,
 	engine::{
 		AnimationFrame, AnimationHandle, ElementKind, ElementSlot, Engine, EvaluationContext, ExtentChangeFuture,
 		FocusBoxChangeFuture, FocusChangeFuture, MountedComponentFuture, PointerState, PressChangeFuture, Properties, Render,

@@ -1,5 +1,5 @@
 {
 	"title": "UI",
 	"icon": "PanelTop",
-	"pages": ["layout", "styles", "interaction", "focus", "accessibility", "animation", "rendering"]
+	"pages": ["layout", "styles", "interaction", "focus", "accessibility", "interactions", "animation", "rendering"]
 }

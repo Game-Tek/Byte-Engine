@@ -158,6 +158,8 @@ pub const DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE: &str = "DirectionalLightUpdate"
 pub const DELETE_MESSAGE_TYPE: &str = "Delete";
 /// The alternate inspection-protocol name for a terminal entity deletion.
 pub const DESTROY_MESSAGE_TYPE: &str = "Destroy";
+/// The stable inspection-protocol name for an interaction with an element of a window's interface.
+pub const UI_INTERACTION_MESSAGE_TYPE: &str = "UiInteraction";
 /// The stable inspection-protocol name for a posted input action.
 pub const TRIGGER_ACTION_MESSAGE_TYPE: &str = "TriggerAction";
 
@@ -409,6 +411,48 @@ mod tests {
 				.expect_err("reject malformed transform payload");
 			assert!(error.contains(expected_error));
 			assert!(transforms.read().is_none());
+		}
+	}
+
+	#[test]
+	fn interactions_name_their_element_by_a_path_of_names_indices_and_items() {
+		use crate::ui::{ElementPath, Interaction, PathStep, UiInteraction};
+
+		let bus = MessageBus::default();
+		let messages = bus.new_scope("interaction-inspector-test");
+		let interactions = messages.channel::<UiInteraction>();
+		let mut listener = interactions.listener();
+		let inspector = DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			messages,
+			Arc::new(Metrics::new()),
+		);
+		inspector.register_message(UI_INTERACTION_MESSAGE_TYPE, interactions);
+		let window = crate::core::standalone::factory().create(());
+		let mut post = |payload: Value| {
+			inspector.post_message(UI_INTERACTION_MESSAGE_TYPE, window, &payload.to_string())?;
+			Ok::<_, String>(listener.read().expect("the interaction is published"))
+		};
+
+		let posted = post(json!({ "Click": { "element": ["list", ["row", 3], { "item": 2 }] } })).unwrap();
+		assert_eq!(posted.window(), window);
+		let path = vec![
+			PathStep::Name("list".into()),
+			PathStep::Indexed("row".into(), 3),
+			PathStep::Item { item: 2 },
+		];
+		assert_eq!(posted.into_interaction(), Interaction::Click { element: ElementPath(path) });
+		post(json!({ "Press": { "key": "Enter" } })).unwrap();
+
+		for refused in [
+			json!({ "Click": { "element": "list" } }),
+			json!({ "Click": { "element": [{ "itm": 3 }] } }),
+			json!({ "Click": {} }),
+			json!({ "Clik": { "element": ["list"] } }),
+			json!({ "Press": { "key": "F5" } }),
+		] {
+			assert!(post(refused.clone()).is_err(), "{refused}");
 		}
 	}
 

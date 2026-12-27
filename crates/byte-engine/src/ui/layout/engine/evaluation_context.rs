@@ -423,7 +423,7 @@ impl<C: 'static> ElementSlot<'_, C> {
 }
 
 /// The slot a collection's task takes under its element, which no name hashes to in practice.
-const COLLECTION_KEY: u64 = 0xC011_EC71_0000_0001;
+pub(super) const COLLECTION_KEY: u64 = 0xC011_EC71_0000_0001;
 
 /// Hashes `value` the same way in every run, for a collection item's key.
 fn hash_of<T: std::hash::Hash + ?Sized>(value: &T) -> u64 {

@@ -262,6 +262,8 @@ struct TargetRoutes {
 	window_features: DefaultListener<rendering::SetWindowFeatures>,
 	window_pointers: DefaultListener<rendering::SetWindowPointer>,
 	window_accessibility: DefaultListener<rendering::SetWindowAccessibility>,
+	/// Watched for windows that aren't open; the interfaces read their own.
+	window_interactions: DefaultListener<crate::ui::UiInteraction>,
 	window_cameras: DefaultListener<rendering::SetWindowCamera>,
 	window_closes: DefaultListener<rendering::CloseWindow>,
 	render_image_factory: (
@@ -292,6 +294,7 @@ impl TargetRoutes {
 			window_features: messages.channel().listener(),
 			window_pointers: messages.channel().listener(),
 			window_accessibility: messages.channel().listener(),
+			window_interactions: messages.channel().listener(),
 			window_cameras: messages.channel().listener(),
 			window_closes: messages.channel().listener(),
 			render_image_factory: (render_image_factory, render_image_listener),
@@ -516,6 +519,9 @@ impl GraphicsApplication {
 			TRANSFORMATION_UPDATE_MESSAGE_TYPE,
 			world_messages.channel::<TransformationUpdate>(),
 		);
+		inspector
+			.inspector
+			.register_message(UI_INTERACTION_MESSAGE_TYPE, messages.channel::<crate::ui::UiInteraction>());
 		for message_type in [DELETE_MESSAGE_TYPE, DESTROY_MESSAGE_TYPE] {
 			inspector
 				.inspector
@@ -976,6 +982,14 @@ impl GraphicsApplication {
 		while let Some(change) = self.targets.window_accessibility.read() {
 			let (window, update) = change.into_parts();
 			self.renderer.set_window_accessibility(window, update);
+		}
+		while let Some(interaction) = self.targets.window_interactions.read() {
+			if self.renderer.window_id(interaction.window()).is_none() {
+				log::warn!(
+					"The interface interaction was not played. The most likely cause is that its target, {}, isn't an open window. Send it to a window's handle, such as the main window's from `GET /viewport`.",
+					interaction.window().id()
+				);
+			}
 		}
 		while let Some(close) = self.targets.window_closes.read() {
 			self.close_window(close.window());
@@ -2133,7 +2147,8 @@ use crate::{
 	inspector::{
 		CAMERA_UPDATE_MESSAGE_TYPE, CONE_LIGHT_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE, DESTROY_MESSAGE_TYPE,
 		DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE, DefaultInspector, NAME_UPDATE_MESSAGE_TYPE,
-		POINT_LIGHT_UPDATE_MESSAGE_TYPE, TRANSFORMATION_UPDATE_MESSAGE_TYPE, http::HttpInspectorServer,
+		POINT_LIGHT_UPDATE_MESSAGE_TYPE, TRANSFORMATION_UPDATE_MESSAGE_TYPE, UI_INTERACTION_MESSAGE_TYPE,
+		http::HttpInspectorServer,
 	},
 	rendering::{
 		pipelines::{

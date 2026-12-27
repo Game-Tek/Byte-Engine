@@ -12,7 +12,7 @@ mod visual_transform;
 
 use std::num::NonZeroU32;
 
-pub use key::ElementKey;
+pub use key::{ElementKey, PathKey};
 pub(crate) use key::slot_path;
 use utils::RGBA;
 

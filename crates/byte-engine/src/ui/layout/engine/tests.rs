@@ -89,6 +89,7 @@ mod damage;
 mod flow_navigation;
 mod focus;
 mod hover;
+mod interactions;
 mod placement;
 mod placement_motion;
 mod pointer_and_drag;

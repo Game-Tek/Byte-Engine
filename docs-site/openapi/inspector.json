@@ -664,6 +664,8 @@
 									},
 									{
 										"$ref": "#/components/schemas/TriggerActionMessage"
+									}, {
+										"$ref": "#/components/schemas/UiInteractionMessage"
 									}
 								]
 							},
@@ -2212,6 +2214,159 @@
 					"payload": {
 						"$ref": "#/components/schemas/InputValue"
 					}
+				}
+			},
+			"UiInteractionMessage": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["type", "target", "payload"],
+				"properties": {
+					"type": { "const": "UiInteraction", "description": "Stable inspector protocol message name." },
+					"target": {
+						"type": "integer",
+						"minimum": 1,
+						"maximum": 4294967295,
+						"description": "Handle of the window whose interface plays the interaction. `GET /viewport` returns the main window's."
+					},
+					"payload": { "$ref": "#/components/schemas/UiInteraction" }
+				}
+			},
+			"UiInteraction": {
+				"description": "What to do with an element of a window's interface. Interactions are played in order. One that can't be played is logged as a warning, which `GET /events` reports.",
+				"oneOf": [
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["Click"],
+						"properties": {
+							"Click": {
+								"type": "object",
+								"description": "Presses and releases the element.",
+								"required": ["element"],
+								"properties": { "element": {"$ref": "#/components/schemas/ElementPath"} }
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["Hover"],
+						"properties": {
+							"Hover": {
+								"type": "object",
+								"description": "Moves the pointer to the element.",
+								"required": ["element"],
+								"properties": { "element": {"$ref": "#/components/schemas/ElementPath"} }
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["Drag"],
+						"properties": {
+							"Drag": {
+								"type": "object",
+								"description": "Presses `element` and releases on `to`.",
+								"required": ["element", "to"],
+								"properties": {
+									"element": { "$ref": "#/components/schemas/ElementPath" },
+									"to": { "$ref": "#/components/schemas/ElementPath" }
+								}
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["Focus"],
+						"properties": {
+							"Focus": {
+								"type": "object",
+								"description": "Gives a focusable container the focus.",
+								"required": ["element"],
+								"properties": { "element": {"$ref": "#/components/schemas/ElementPath"} }
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["Reveal"],
+						"properties": {
+							"Reveal": {
+								"type": "object",
+								"description": "Scrolls the element into view.",
+								"required": ["element"],
+								"properties": { "element": {"$ref": "#/components/schemas/ElementPath"} }
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["Scroll"],
+						"properties": {
+							"Scroll": {
+								"type": "object",
+								"description": "Scrolls the container right and down, in layout units.",
+								"required": ["element", "by"],
+								"properties": {
+									"element": { "$ref": "#/components/schemas/ElementPath" },
+									"by": { "type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2 }
+								}
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["Type"],
+						"properties": {
+							"Type": {
+								"type": "object",
+								"description": "Types into the focused element.",
+								"required": ["text"],
+								"properties": { "text": {"type": "string"} }
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["Press"],
+						"properties": {
+							"Press": {
+								"type": "object",
+								"description": "Presses and releases a key.",
+								"required": ["key"],
+								"properties": { "key": {"enum": ["Escape", "Backspace", "Enter", "Up", "Down"]} }
+							}
+						}
+					}
+				]
+			},
+			"ElementPath": {
+				"type": "array",
+				"description": "The keys on the way from the interface's root to the element.",
+				"items": {
+					"oneOf": [
+						{ "type": "string", "description": "A slot's name." },
+						{
+							"type": "array",
+							"description": "A slot's name and index.",
+							"prefixItems": [{"type": "string"}, {"type": "integer", "minimum": 0}],
+							"minItems": 2,
+							"maxItems": 2
+						},
+						{
+							"type": "object",
+							"description": "The item at this place in a list, from 0.",
+							"additionalProperties": false,
+							"required": ["item"],
+							"properties": { "item": {"type": "integer", "minimum": 0} }
+						}
+					]
 				}
 			},
 			"InputValue": {

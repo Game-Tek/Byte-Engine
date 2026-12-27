@@ -334,6 +334,51 @@ The button's component hears `Events::Actuated` in the second evaluation. When
 you already hold the element's `Id`, `Engine::geometry` returns the same
 geometry.
 
+## Let an agent use your interface
+
+An agent can't see your window, but it can name an element by its keys, as a
+test does. The [editor](/docs/use/editor#let-an-agent-use-the-editor) takes such
+interactions already. To take them in your own interface, listen for
+`UiInteraction` and keep an `Interactions` queue beside your engine:
+
+```rust
+let mut asked = app.messages().channel::<UiInteraction>().listener();
+let mut interactions = Interactions::default();
+```
+
+Each tick, add the interactions for your window, and play the steps that are
+ready before you evaluate:
+
+```rust
+while let Some(interaction) = asked.read() {
+    if interaction.window() == window {
+        interactions.push(interaction.into_interaction());
+    }
+}
+for step in interactions.steps(&engine) {
+    engine.play(step);
+}
+engine.evaluate(size, &allocator);
+```
+
+If you evaluate only when something changes, also evaluate while
+`interactions.waiting()` is true.
+
+The agent then posts what it wants through the
+[inspector](/docs/reference/inspector#entities-and-messages), with your window's
+handle as the target:
+
+```json
+{
+  "type": "UiInteraction",
+  "target": 12,
+  "payload": { "Click": { "element": ["toolbar", "save"] } }
+}
+```
+
+For every interaction and the ways to name an element, see
+[Interactions](/docs/reference/gui/interactions).
+
 ## Drag a UI item onto an application target
 
 Forward the pointer as [Send the pointer to the interface](#send-the-pointer-to-the-interface)
@@ -476,4 +521,7 @@ each platform draws them.
 ## Rust API
 
 - [`SetWindowPointer`](/docs/api/latest/byte_engine/rendering/targets/window/SetWindowPointer)
+- [`UiInteraction`](/docs/api/latest/byte_engine/ui/interaction/UiInteraction)
+- [`Interactions`](/docs/api/latest/byte_engine/ui/interaction/Interactions)
+- [`Engine::play`](/docs/api/latest/byte_engine/ui/layout/engine/Engine#method.play)
 - [`ui` module](/docs/api/latest/byte_engine/ui)

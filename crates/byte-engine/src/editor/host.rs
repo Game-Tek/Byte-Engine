@@ -44,7 +44,7 @@ use crate::rendering::{
 };
 use crate::simulation::space::Transform;
 use crate::ui::render_pass::UiOverlay;
-use crate::ui::{Render, Size, Vector};
+use crate::ui::{Interaction, Render, Size, UiInteraction, Vector};
 
 /// Preview subject requested by the editor thread for the engine-side preview stage.
 pub(crate) enum PreviewSubject {
@@ -80,6 +80,11 @@ pub(crate) enum HostEvent {
 	Accessibility {
 		window: Handle,
 		event: AccessibilityEvents,
+	},
+	/// A tool asked for an interaction with an element of `window`.
+	Interaction {
+		window: Handle,
+		interaction: Interaction,
 	},
 	/// Files dragged from another application moved over the main window, left it, or were dropped on it. The answer to
 	/// [`OverlayCommand::PickFile`] is a drop too, so a picked file is added just as a dropped one.
@@ -270,6 +275,7 @@ pub(crate) struct OverlayHost {
 	window_accessibility: DefaultChannel<SetWindowAccessibility>,
 	close_windows: DefaultChannel<CloseWindow>,
 	window_events: DefaultListener<WindowEvent>,
+	interactions: DefaultListener<UiInteraction>,
 	gizmo_feature: RenderFeatureId<gizmo::Gizmo>,
 	ascii_feature: RenderFeatureId<ascii::Ascii>,
 	last_ascii_status: Option<(Size, bool)>,
@@ -351,6 +357,7 @@ impl OverlayHost {
 			window_accessibility: app.messages().channel(),
 			close_windows: app.messages().channel(),
 			window_events: app.messages().channel::<WindowEvent>().listener(),
+			interactions: app.messages().channel::<UiInteraction>().listener(),
 			gizmo_feature,
 			ascii_feature,
 			last_ascii_status: None,
@@ -522,6 +529,13 @@ impl OverlayHost {
 				}
 				_ => {}
 			}
+		}
+
+		while let Some(asked) = self.interactions.read() {
+			let window = asked.window();
+			let interaction = asked.into_interaction();
+			let _ = self.events_tx.send(HostEvent::Interaction { window, interaction });
+			sent = true;
 		}
 
 		let prefs = (app.motion(), app.text_scale());

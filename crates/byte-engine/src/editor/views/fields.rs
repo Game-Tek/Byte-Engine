@@ -83,29 +83,29 @@ enum Row {
 	Scale,
 }
 
-/// Every camera setting, in the panel's order: two to a row.
+/// Every camera setting, in the panel's order.
 pub(crate) const CAMERA: [Setting; 7] = [
-	camera("fov", "FOV", 1.0, "°", 1, Scrub::Linear(0.25), 45.0),
+	camera("fov", "Field of view", 1.0, "°", 1, Scrub::Linear(0.25), 45.0),
 	camera("exposure", "Exposure", 1.0, " EV", 2, Scrub::Linear(0.02), 0.0),
 	camera("near", "Near", 1.0, " m", 2, Scrub::Exponential(120.0), 0.1),
 	camera("far", "Far", 1.0, " m", 0, Scrub::Exponential(120.0), 100.0),
 	// A pinhole has no f-number; scrubbing it starts from an aperture that still keeps most of a scene sharp.
-	camera("f_number", "f/", 1.0, "", 1, Scrub::Exponential(80.0), 16.0),
-	camera("focus_distance", "Focus", 1.0, " m", 2, Scrub::Exponential(120.0), 10.0),
-	camera("sensor_height", "Sensor", 1000.0, " mm", 1, Scrub::Exponential(160.0), 0.024),
+	camera("f_number", "f-number", 1.0, "", 1, Scrub::Exponential(80.0), 16.0),
+	camera("focus_distance", "Focus distance", 1.0, " m", 2, Scrub::Exponential(120.0), 10.0),
+	camera("sensor_height", "Sensor height", 1000.0, " mm", 1, Scrub::Exponential(160.0), 0.024),
 ];
 
-/// Every light setting the panel can show, in its order, two to a row. A light shows those its payload has: the
+/// Every light setting the panel can show, in its order. A light shows those its payload has: the
 /// color as authored, a temperature or red, green, and blue; the intensity's own quantity; a cone's angles, a
 /// directional light's disk, a local light's shadow range, and every light's blinds.
 pub(crate) const LIGHT: [Setting; 15] = [
-	light("/color/kelvin", "Temp", 1.0, " K", 0, Scrub::Linear(20.0), "–"),
-	light("/color/linear_srgb/0", "R", 1.0, "", 2, Scrub::Linear(0.005), "–"),
-	light("/color/linear_srgb/1", "G", 1.0, "", 2, Scrub::Linear(0.005), "–"),
-	light("/color/linear_srgb/2", "B", 1.0, "", 2, Scrub::Linear(0.005), "–"),
+	light("/color/kelvin", "Temperature", 1.0, " K", 0, Scrub::Linear(20.0), "–"),
+	light("/color/linear_srgb/0", "Red", 1.0, "", 2, Scrub::Linear(0.005), "–"),
+	light("/color/linear_srgb/1", "Green", 1.0, "", 2, Scrub::Linear(0.005), "–"),
+	light("/color/linear_srgb/2", "Blue", 1.0, "", 2, Scrub::Linear(0.005), "–"),
 	light(
 		"/intensity/illuminance/lux",
-		"Lux",
+		"Illuminance",
 		1.0,
 		" lx",
 		0,
@@ -114,7 +114,7 @@ pub(crate) const LIGHT: [Setting; 15] = [
 	),
 	light(
 		"/intensity/luminous_intensity/candela",
-		"Cd",
+		"Luminous intensity",
 		1.0,
 		" cd",
 		0,
@@ -123,7 +123,7 @@ pub(crate) const LIGHT: [Setting; 15] = [
 	),
 	light(
 		"/intensity/luminous_flux/lumens",
-		"Flux",
+		"Luminous flux",
 		1.0,
 		" lm",
 		0,
@@ -132,7 +132,7 @@ pub(crate) const LIGHT: [Setting; 15] = [
 	),
 	light(
 		"/intensity/luminance/nits",
-		"Lum",
+		"Luminance",
 		1.0,
 		" nt",
 		0,
@@ -140,13 +140,13 @@ pub(crate) const LIGHT: [Setting; 15] = [
 		"–",
 	),
 	light("/intensity/ies/dimmer", "Dimmer", 1.0, "", 2, Scrub::Linear(0.005), "–"),
-	light("/inner_angle", "Inner", DEGREES, "°", 1, Scrub::Linear(0.004), "–"),
-	light("/outer_angle", "Outer", DEGREES, "°", 1, Scrub::Linear(0.004), "–"),
-	light("/angular_radius", "Disk", DEGREES, "°", 2, Scrub::Exponential(120.0), "–"),
+	light("/inner_angle", "Inner angle", DEGREES, "°", 1, Scrub::Linear(0.004), "–"),
+	light("/outer_angle", "Outer angle", DEGREES, "°", 1, Scrub::Linear(0.004), "–"),
+	light("/angular_radius", "Angular radius", DEGREES, "°", 2, Scrub::Exponential(120.0), "–"),
 	light("/blinds", "Blinds", 1.0, "", 2, Scrub::Linear(0.005), "–"),
 	// Without a value, the renderer picks the shadow range itself.
-	light("/shadow_near", "Near", 1.0, " m", 2, Scrub::Exponential(120.0), "auto"),
-	light("/shadow_far", "Far", 1.0, " m", 1, Scrub::Exponential(120.0), "auto"),
+	light("/shadow_near", "Shadow near", 1.0, " m", 2, Scrub::Exponential(120.0), "auto"),
+	light("/shadow_far", "Shadow far", 1.0, " m", 1, Scrub::Exponential(120.0), "auto"),
 ];
 
 /// Shows a light's angles, in radians in its payload, in degrees.

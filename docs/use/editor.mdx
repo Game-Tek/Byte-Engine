@@ -300,8 +300,8 @@ says Cmd+F.
    and color space, which come from its file name, and the settings you can change: mips, compression, coverage, and
    CPU readable. It shows the values the texture bakes with, from its BEAD sidecar and directory defaults, or the
    defaults for its semantic when nothing sets them. Compression is left out for EXR images, which are
-   never compressed. Click a switch, or click the coverage field and type a cutoff
-   from 0 to 1 or `off`. Then click **Bake** over the picture, as for [a model](#change-a-models-settings). The editor
+   never compressed. Click a switch to turn a setting on or off. For the coverage, click its field and
+   pick **off**, or pick **cutoff**, type a number from 0 to 1, and press Enter. Then click **Bake** over the picture, as for [a model](#change-a-models-settings). The editor
    writes your changes to the texture's sidecar, such as `rock_albedo.jpg.bead`, creating it when it doesn't exist,
    and your application bakes the texture again. The editor writes the sidecar as plain JSON, so comments in it don't survive a change.
 
@@ -379,7 +379,9 @@ impostor, hulls, and materials. To open the window again later, press Cmd+E and 
 
 1. Click a switch to turn a setting on or off, or a field to change its value. The switch beside a group's title turns
    the whole group on or off, and its settings are hidden while it's off. A field with an
-   arrow opens a list of what it can be, with the current choice right over the field. Type to search a long list. To step
+   arrow opens a list of what it can be, with the current choice right over the field. Type to search a long list. A choice
+   that needs a number, such as **cutoff** for the images' coverage, opens a field to type it in; press Enter to set it,
+   or Escape to go back to the list. To step
    through the choices without opening the list, hold Alt and scroll over the field. A field for a number or a name takes
    what you type once you press Enter.
 2. To draw a material of the model with one of your variants, click its field under **Materials** and pick the variant.

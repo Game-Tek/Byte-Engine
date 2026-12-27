@@ -322,8 +322,8 @@ const LIST_TOP: f32 = INSET;
 const SEARCH_HEIGHT: f32 = FIELD_HEIGHT + INSET * 2.0;
 /// The size of the button that deletes the selected entity.
 const DELETE_SIZE: f32 = 24.0;
-/// The width of the name before each row of the transform block.
-const ROW_LABEL_WIDTH: f32 = 48.0;
+/// The width of the name before each row of the transform block, with the gap after it.
+const ROW_LABEL_WIDTH: f32 = 54.0;
 /// The size of the icon on a list's row.
 const ICON_SIZE: f32 = 14.0;
 const TOOL_WIDTH: f32 = 64.0;
@@ -1734,27 +1734,15 @@ async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationCon
 	let width = ROWS_WIDTH;
 	let mut block = docs::section(blocks, "transform", "Transform", None, CONTENT_WIDTH).await;
 	// Each row is one sunken well split three ways by two one-pixel dividers.
-	let vector_width = width - ROW_LABEL_WIDTH - 6.0;
+	let vector_width = width - ROW_LABEL_WIDTH;
 	let field_width = vector_width / 3.0;
 	for (row, (label, settings)) in TRANSFORM.iter().enumerate() {
-		let mut line = block
+		let mut place = block
 			.rows
 			.element(("row", row))
-			.container(|c| {
-				c.width(width.into())
-					.height(FIELD_HEIGHT.into())
-					.flow(flow::centered_row_with_gap(6))
-			})
+			.container(|c| c.width(width.into()).height(FIELD_HEIGHT.into()))
 			.await;
-		let mut name = line
-			.element("label")
-			.container(|c| {
-				c.width(ROW_LABEL_WIDTH.into())
-					.height(FIELD_HEIGHT.into())
-					.flow(flow::centered_row)
-			})
-			.await;
-		docs::name(&mut name, label, TextRole::Detail, Some(settings[0].docs())).await;
+		let mut line = docs::labelled_row(&mut place, label, settings[0].docs(), [width, FIELD_HEIGHT], ROW_LABEL_WIDTH).await;
 		let mut vector = line
 			.element("vector")
 			.container(|c| {
@@ -1771,7 +1759,7 @@ async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationCon
 		for setting in settings.iter() {
 			vector
 				.element(setting.label)
-				.component(async move |ctx| setting_field(ctx, setting, field_width, false).await)
+				.component(async move |ctx| setting_field(ctx, setting, field_width).await)
 				.await;
 		}
 	}
@@ -1819,29 +1807,20 @@ async fn kept_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	block.element
 }
 
-/// A camera's or light's settings block: the part's settings two to a row.
+/// A camera's or light's settings block: a row for each of the part's settings, its name and then its field.
 async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> EvaluationContext<Shell> {
-	let width = ROWS_WIDTH;
+	const LABEL_WIDTH: f32 = ROWS_WIDTH - model_settings::CONTROL_WIDTH;
 	let key = part.key();
 	let mut block = docs::section(blocks, key.as_str(), part.title, None, CONTENT_WIDTH).await;
-	let field_width = (width - 6.0) / 2.0;
-	let mut line = None;
-	for (index, setting) in part.settings().enumerate() {
-		// Every other setting starts a new row.
-		if index % 2 == 0 {
-			line = Some(
-				block
-					.rows
-					.element(("row", index / 2))
-					.container(|c| c.width(width.into()).height(FIELD_HEIGHT.into()).flow(flow::row_with_gap(6)))
-					.await,
-			);
-		}
-		let Some(line) = line.as_mut() else {
-			unreachable!("The first setting starts a row.");
-		};
-		line.element(setting.label)
-			.component(async move |ctx| setting_field(ctx, setting, field_width, true).await)
+	for setting in part.settings() {
+		block
+			.rows
+			.element(setting.label)
+			.component(async move |ctx| {
+				let size = [ROWS_WIDTH, FIELD_HEIGHT];
+				let mut line = docs::labelled_row(ctx, setting.label, setting.docs(), size, LABEL_WIDTH).await;
+				setting_field(&mut line, setting, model_settings::CONTROL_WIDTH).await
+			})
 			.await;
 	}
 	block.element
@@ -1928,10 +1907,12 @@ async fn name_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	}
 }
 
-/// Scrubbable/typable setting field (`framed` draws its own well; unframed shares a parent vector well).
-async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Setting, width: f32, framed: bool) {
-	let caption = (setting.label, setting.axis().map_or(MUTED, |axis| AXIS_COLORS[axis]));
-	let mut field = kit::Field::declare(ctx, "well", width, framed, TextRole::Value, Some(caption), |c| {
+/// The field of `setting`, which takes a typed value or a drag. One axis of a vector shares its row's well with the
+/// others, so it says which it is in there; any other field has a well of its own, and its name beside it.
+async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Setting, width: f32) {
+	let caption = setting.axis().map(|axis| (setting.label, AXIS_COLORS[axis]));
+	let framed = caption.is_none();
+	let mut field = kit::Field::declare(ctx, "well", width, framed, TextRole::Value, caption, |c| {
 		c.label(setting.label)
 	})
 	.await;
@@ -1948,7 +1929,8 @@ async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Set
 			event = field.scrub() => Some(event),
 			_ = current.next() => None,
 			linking = linking.next() => {
-				field.set_linking(*linking).await;
+				// The name beside a field is a link of its own.
+				field.set_linking(*linking && !framed).await;
 				None
 			},
 		};

@@ -6,12 +6,15 @@
 
 use resource_management::asset::import::ModelPart;
 use resource_management::asset::settings::{SettingChange, is_ignored, with_setting};
-use crate::editor::kit::Choice;
+use crate::editor::kit::{Ask, Choice};
 use resource_management::asset::{ModelMaterialBinding, ModelNode, ModelSource};
 use serde_json::Value;
 
 use super::changes::Changes;
 use super::palette::entity_name;
+
+/// What a setting of a model's images says while each image's own defaults give it.
+const PER_IMAGE: &str = "per image";
 
 /// The `Control` enum is how a setting's row changes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -24,7 +27,7 @@ pub(crate) enum Control {
 	Choice(Option<&'static str>, &'static [&'static str]),
 	Number,
 	Text,
-	/// A cutoff from 0 to 1, or `off`.
+	/// Left to the bake, off, or a cutoff from 0 to 1, which the user types.
 	Coverage,
 	/// An object that's there, with settings of its own, or not, such as an impostor.
 	Block,
@@ -102,10 +105,10 @@ const LIGHTMAP_UVS: &[Listed] = &[
 	("resolution", "Resolution", Control::Number),
 ];
 const IMAGES: &[Listed] = &[
-	("mips", "Mips", Control::Decided("per image")),
-	("compression", "Compression", Control::Decided("per image")),
+	("mips", "Mips", Control::Decided(PER_IMAGE)),
+	("compression", "Compression", Control::Decided(PER_IMAGE)),
 	("coverage", "Coverage", Control::Coverage),
-	("cpu_readable", "CPU readable", Control::Decided("per image")),
+	("cpu_readable", "CPU readable", Control::Decided(PER_IMAGE)),
 ];
 const IMPOSTOR: &[Listed] = &[
 	(
@@ -406,7 +409,7 @@ impl Model {
 			},
 			Control::Choice(Some(unset), _) if value.is_null() => unset.to_owned(),
 			Control::Coverage => match value {
-				Value::Null => "per image".to_owned(),
+				Value::Null => PER_IMAGE.to_owned(),
 				Value::Bool(false) => "off".to_owned(),
 				value => plain(value),
 			},
@@ -441,13 +444,9 @@ impl Model {
 	/// The values `row` offers, and which one it has; none for a row that takes another kind of value. A material offers
 	/// the [`Self::variants`] listed so far.
 	pub(crate) fn choices(&self, row: &Row) -> (Vec<Choice>, Option<usize>) {
-		let named = |label: &str| Choice {
-			label: label.to_owned(),
-			detail: String::new(),
-		};
 		let choices: Vec<_> = match row.control {
-			Control::Decided(by) => [by, "on", "off"].map(named).into(),
-			Control::Choice(unset, values) => unset.iter().chain(values).map(|value| named(value)).collect(),
+			Control::Decided(by) => [by, "on", "off"].map(Choice::named).into(),
+			Control::Choice(unset, values) => unset.iter().chain(values).map(|value| Choice::named(value)).collect(),
 			Control::Material => {
 				let variants = self.variants.iter().flatten();
 				let chosen = match self.binding(row) {
@@ -457,8 +456,16 @@ impl Model {
 				let variants = variants.map(|id| Choice {
 					label: entity_name(id).to_owned(),
 					detail: id.rsplit_once('/').map_or("", |(folder, _)| folder).to_owned(),
+					asks: None,
 				});
-				return (std::iter::once(named(GENERATED)).chain(variants).collect(), chosen);
+				return (std::iter::once(Choice::named(GENERATED)).chain(variants).collect(), chosen);
+			}
+			Control::Coverage => {
+				let value = at(&self.source.settings, &row.path);
+				let cutoff = value.is_number().then(|| value.to_string());
+				let chosen = if cutoff.is_some() { 2 } else { usize::from(value.is_boolean()) };
+				let choices = vec![Choice::named(PER_IMAGE), Choice::named("off"), cutoff_choice(cutoff)];
+				return (choices, Some(chosen));
 			}
 			_ => Vec::new(),
 		};
@@ -467,12 +474,14 @@ impl Model {
 		(choices, chosen)
 	}
 
-	/// The change that gives `row` the value `index` of its [`Self::choices`].
-	pub(crate) fn choose(&self, row: &Row, index: usize) -> Option<SettingChange> {
+	/// The change that gives `row` the value `index` of its [`Self::choices`], with what the user `typed` for it.
+	pub(crate) fn choose(&self, row: &Row, index: usize, typed: &str) -> Option<SettingChange> {
 		let set = |value: Value| Some((row.path.clone(), Some(value)));
 		match row.control {
-			Control::Decided(_) if index == 0 => Some(self.drop_setting(&row.path)),
+			Control::Decided(_) | Control::Coverage if index == 0 => Some(self.drop_setting(&row.path)),
 			Control::Decided(_) => set((index == 1).into()),
+			Control::Coverage if index == 1 => set(false.into()),
+			Control::Coverage => parse_cutoff(typed).and_then(set),
 			Control::Choice(Some(_), _) if index == 0 => Some((row.path.clone(), None)),
 			Control::Choice(unset, values) => set((*values.get(index - unset.iter().len())?).into()),
 			Control::Material if index == 0 => Some(self.drop_setting(&row.path)),
@@ -534,7 +543,6 @@ pub(crate) fn typed(row: &Row, typed: &str) -> Option<SettingChange> {
 			let whole = typed.parse::<i64>().ok().map(Value::from);
 			whole.or_else(|| typed.parse::<f64>().ok().and_then(finite)).and_then(set)
 		}
-		Control::Coverage => parse_coverage(typed).and_then(set),
 		Control::Text => set(typed.into()),
 		_ => None,
 	}
@@ -544,14 +552,22 @@ fn finite(value: f64) -> Option<Value> {
 	serde_json::Number::from_f64(value).map(Value::Number)
 }
 
-/// Reads a typed coverage as a sidecar holds it: `false` for `off` or `false`, or a cutoff from 0 to 1; `None` for
-/// anything else.
-pub(crate) fn parse_coverage(typed: &str) -> Option<Value> {
-	let typed = typed.trim();
-	if typed.eq_ignore_ascii_case("off") || typed.eq_ignore_ascii_case("false") {
-		return Some(false.into());
+/// The value of a coverage setting that the user types, with the `current` cutoff beside it, if there's one.
+pub(crate) fn cutoff_choice(current: Option<String>) -> Choice {
+	const RANGE: &str = "0 to 1";
+	Choice {
+		detail: current.unwrap_or_else(|| RANGE.to_owned()),
+		asks: Some(Ask {
+			hint: RANGE,
+			takes: |typed| parse_cutoff(typed).is_some(),
+		}),
+		..Choice::named("cutoff")
 	}
-	let cutoff: f64 = typed.parse().ok()?;
+}
+
+/// Reads a typed cutoff as a sidecar holds it; `None` for anything but a number from 0 to 1.
+pub(crate) fn parse_cutoff(typed: &str) -> Option<Value> {
+	let cutoff: f64 = typed.trim().parse().ok()?;
 	(0.0..=1.0).contains(&cutoff).then(|| cutoff.into())
 }
 
@@ -634,12 +650,27 @@ mod tests {
 	}
 
 	#[test]
-	fn a_typed_coverage_is_off_or_a_cutoff_from_zero_to_one() {
-		assert_eq!(parse_coverage(" off "), Some(false.into()));
-		assert_eq!(parse_coverage("false"), Some(false.into()));
-		assert_eq!(parse_coverage("0.5"), Some(0.5.into()));
-		assert_eq!(parse_coverage("1.5"), None);
-		assert_eq!(parse_coverage("half"), None);
+	fn coverage_is_left_to_each_image_off_or_a_typed_cutoff_from_zero_to_one() {
+		let mut model = model(json!({}), None);
+		let coverage = row(&model, "Images", "Coverage").clone();
+		let offered = |model: &Model| {
+			let (choices, chosen) = model.choices(&coverage);
+			(choices[chosen.unwrap()].label.clone(), choices[2].detail.clone())
+		};
+		assert_eq!(offered(&model), ("per image".to_owned(), "0 to 1".to_owned()));
+		for (index, typed, value) in [(1, "", json!(false)), (2, " 0.25 ", json!(0.25)), (2, "1", json!(1.0))] {
+			assert_eq!(model.choose(&coverage, index, typed).unwrap().1, Some(value));
+		}
+		for typed in ["1.5", "-1", "half", ""] {
+			assert_eq!(model.choose(&coverage, 2, typed), None);
+		}
+		model.edit(model.choose(&coverage, 2, "0.25").unwrap());
+		model.describe(ModelSource {
+			settings: json!({ "images": { "coverage": 0.25 } }),
+			..model.source.clone()
+		});
+		assert_eq!(offered(&model), ("cutoff".to_owned(), "0.25".to_owned()));
+		assert_eq!(model.text(&coverage), "0.25");
 	}
 
 	#[test]
@@ -701,21 +732,21 @@ mod tests {
 		let (choices, chosen) = model.choices(&mips);
 		assert_eq!((labels(&choices), chosen), (["per image", "on", "off"].map(str::to_owned).into(), Some(0)));
 		for (index, choice) in choices.iter().enumerate().skip(1) {
-			let edit = model.choose(&mips, index).unwrap();
+			let edit = model.choose(&mips, index, "").unwrap();
 			model.edit(edit);
 			assert_eq!(model.text(&mips), choice.label);
 			assert_eq!(model.choices(&mips).1, Some(index));
 		}
-		assert_eq!(model.choose(&mips, 0).unwrap().1, None, "the first value leaves it to the bake");
+		assert_eq!(model.choose(&mips, 0, "").unwrap().1, None, "the first value leaves it to the bake");
 
 		let normals = row(&model, "Precision", "Normals");
 		let (choices, chosen) = model.choices(normals);
 		assert_eq!((labels(&choices), chosen), (["octahedral", "full"].map(str::to_owned).into(), Some(1)));
-		assert_eq!(model.choose(normals, 0).unwrap().1, Some("octahedral".into()));
+		assert_eq!(model.choose(normals, 0, "").unwrap().1, Some("octahedral".into()));
 
 		let bakes_as = row(&model, "Skeleton", "Bakes as");
 		assert_eq!(model.choices(bakes_as).1, Some(0));
-		assert_eq!(model.choose(bakes_as, 2).unwrap().1, Some("animation".into()));
+		assert_eq!(model.choose(bakes_as, 2, "").unwrap().1, Some("animation".into()));
 	}
 
 	#[test]
@@ -732,7 +763,7 @@ mod tests {
 		let shown: Vec<_> = choices.iter().map(|of| (of.label.as_str(), of.detail.as_str())).collect();
 		assert_eq!(shown, [("Generated", ""), ("Oak", "materials"), ("Leather", "materials/red")]);
 		assert_eq!(chosen, Some(2));
-		assert_eq!(model.choose(seat, 1).unwrap().1, Some(json!({ "asset": "materials/Oak.bema" })));
+		assert_eq!(model.choose(seat, 1, "").unwrap().1, Some(json!({ "asset": "materials/Oak.bema" })));
 	}
 
 	#[test]

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- An entity's camera and light settings in the [editor](docs/use/editor.mdx) show one to a row, with their full names beside the fields instead of short ones inside them.
+- Coverage is a dropdown in a model's and a texture's settings in the [editor](docs/use/editor.mdx#change-a-models-settings). Picking **cutoff** slides to a field where you type the number.
+- A dropdown near the window's edge in the [editor](docs/use/editor.mdx) opens in full, and its highlight stays put as you move through the list. It used to show three rows and jump with each step.
 - Screen readers can pick a row of the [editor](docs/use/editor.mdx#edit-the-scene)'s palette. Double-clicking a row no longer also picks from the step it opens.
 - Let an agent [use the editor](docs/use/editor.mdx#let-an-agent-use-the-editor) or [your own interface](docs/use/gui/input.mdx#let-an-agent-use-your-interface) by naming elements instead of posting input: the inspector's new `UiInteraction` message clicks, hovers, drags, focuses, scrolls, types, and presses keys. See [Interactions](docs/reference/gui/interactions.mdx). `Engine::find` also takes the place of an item in a list.
 - Zooming or turning a resource in its own window no longer draws the main window's scene again, which held up a frame as the window's side panels started to slide.

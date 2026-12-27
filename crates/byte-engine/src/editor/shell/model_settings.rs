@@ -20,7 +20,7 @@ use crate::utils::RGBA;
 use crate::utils::r#async::{FutureExt as _, select};
 
 /// The width of a setting's control at the end of its row.
-const CONTROL_WIDTH: f32 = 132.0;
+pub(super) const CONTROL_WIDTH: f32 = 132.0;
 /// The width of the button that brings back a group's defaults.
 const RESET_WIDTH: f32 = 48.0;
 /// The gap between that button and the group's switch.
@@ -241,7 +241,7 @@ async fn setting_row(ctx: &mut EvaluationContext<Shell>, row: Row, width: f32) {
 			kit::label(&mut control, "text", text, TextRole::Label).await;
 			std::future::pending::<()>().await;
 		}
-		Control::Decided(_) | Control::Choice(..) | Control::Material => dropdown(ctx, &mut line, &row).await,
+		Control::Decided(_) | Control::Choice(..) | Control::Coverage | Control::Material => dropdown(ctx, &mut line, &row).await,
 		_ => field(ctx, &mut line, &row).await,
 	}
 }
@@ -330,10 +330,10 @@ async fn dropdown(ctx: &mut EvaluationContext<Shell>, line: &mut EvaluationConte
 				continue;
 			};
 			field.offer(choices, chosen);
-			if let Some(index) = field.choose(asked, typing).await {
+			if let Some((index, typed)) = field.choose(asked, typing).await {
 				let of = row.clone();
 				ctx.with(move |shell: &mut Shell| {
-					if let Some(edit) = model(shell).and_then(|model| model.choose(&of, index)) {
+					if let Some(edit) = model(shell).and_then(|model| model.choose(&of, index, &typed)) {
 						shell.queue(ShellAction::EditSetting(edit));
 					}
 				})

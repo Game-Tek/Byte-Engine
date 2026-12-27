@@ -62,12 +62,18 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   picks stands right over the field, and the keys and the wheel move the list
   under it, so a picked value is already in its place as the list leaves. The
   pointer moves the highlight instead, since a list that moved would run away
-  from it. The list ends at the window's edges rather than moving off the field
-  to fit. It's a small palette: its rows, its search, and its highlight look and
+  from it. Where the field is too near the window's edge for the list to fit
+  around it, the highlight's line moves off the field by as much as the list
+  needs, once, as it opens. So the highlight still stays put, and a picked value
+  moves onto the field as the list leaves. A value the user has to complete,
+  such as a cutoff, carries an `Ask`: picking it slides the list out and a text
+  field in, and Escape slides back. It's a small palette: its rows, its search, and its highlight look and
   move like the palette's.
 - **Fields.** One `Field` serves every value the user edits in place, from an
   entity's position to an input of a graph's node, so they all look, scrub, and
-  type alike. A caption stands at its left and a value at its right. Typing
+  type alike. Its value stands at its right, and the setting's name stands
+  beside the field, never in it. Only the axes of a vector, which share one
+  field, show their letters inside. Typing
   starts with the value selected, and leaving it untouched changes nothing.
   The view shows the value and says what a typed one means.
 - **Squircles.** Every rounded corner takes `SQUIRCLE` as its exponent, except a

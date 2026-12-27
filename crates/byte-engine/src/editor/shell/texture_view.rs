@@ -2,7 +2,7 @@
 //! the texture and its size in pixels, holds its image settings.
 //!
 //! The drawer shows what the texture bakes with: its semantic and color space, which its file name sets, and the
-//! settings it takes, as switches and a typed coverage cutoff. Changes wait until the user bakes them, which writes them
+//! settings it takes, as switches and a dropdown for the coverage. Changes wait until the user bakes them, which writes them
 //! to the texture's sidecar. A scroll over the picture zooms it; zoomed wider than the room beside the drawer, the drawer
 //! slides away, and it comes back once the picture fits again. Both layers are declared each time a texture opens and
 //! when the window resizes, and removed when it closes, by Escape or by closing the window.
@@ -14,15 +14,15 @@ use resource_management::types::Gamma;
 
 use super::resource_panels::{Drawer, Side, base, list};
 use super::{Shell, changes_view, docs, fits, open_room, typing};
-use crate::editor::kit::{self, theme::TextRole};
+use crate::editor::kit::{self, Choice};
 use crate::editor::kit::theme::{FIELD_HEIGHT, TEXT, VALUE_FONT, solid};
-use crate::editor::views::model::parse_coverage;
+use crate::editor::views::model::{cutoff_choice, parse_cutoff};
 use crate::ui::flow;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
 use crate::utils::r#async::select;
 
-/// The width of a property's control at the end of its row: a switch, a field, or a value.
+/// The width of a property's control at the end of its row: a switch, a dropdown, or a value.
 const CONTROL_WIDTH: f32 = 110.0;
 /// How much one scroll step zooms the picture in, as a factor of its size.
 const ZOOM_STEP: f32 = 1.25;
@@ -213,7 +213,7 @@ impl Property {
 			Self::Coverage => settings
 				.settings
 				.coverage
-				.map_or_else(|| "off".to_owned(), |cutoff| format!("{cutoff:.2}")),
+				.map_or_else(|| "off".to_owned(), |cutoff| cutoff.to_string()),
 			Self::Mips | Self::Compression | Self::CpuReadable => String::new(),
 		}
 	}
@@ -283,7 +283,7 @@ async fn properties_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 	drawer
 }
 
-/// One property's row: its label, and its value, its switch, or, for the coverage, a field that takes a typed cutoff.
+/// One property's row: its label, and its value, its switch, or, for the coverage, a dropdown.
 async fn property_row(ctx: &mut EvaluationContext<Shell>, property: Property, width: f32) {
 	let switched = settings(ctx).await.is_some_and(|settings| property.switched(&settings).is_some());
 	let height = if switched { kit::SWITCH[1] } else { FIELD_HEIGHT };
@@ -295,7 +295,7 @@ async fn property_row(ctx: &mut EvaluationContext<Shell>, property: Property, wi
 	if switched {
 		switch(ctx, &mut control, property).await;
 	} else if property == Property::Coverage {
-		coverage_field(ctx, &mut control).await;
+		coverage(ctx, &mut control).await;
 	} else {
 		value_text(ctx, &mut control, property).await;
 	}
@@ -337,32 +337,32 @@ async fn switch(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationCont
 	}
 }
 
-/// The coverage's field: a well that shows the cutoff, or `off`, and takes a typed one when clicked.
-async fn coverage_field(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationContext<Shell>) {
-	let mut field = kit::Field::declare(control, "well", CONTROL_WIDTH, true, TextRole::Value, None, |c| {
-		c.label(Property::Coverage.label())
-	})
-	.await;
-	let mut shown = None;
-	let mut current = ctx.proactive(|shell: &Shell| shell.layers.texture().and_then(|texture| texture.settings));
+/// The coverage's dropdown: `off`, or a cutoff the user types. A texture has no "per image", since it's the one image.
+async fn coverage(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationContext<Shell>) {
+	let label = Property::Coverage.label();
+	let mut field = kit::Select::declare(control, "well", CONTROL_WIDTH, |c| c.label(label)).await;
+	let mut changed = ctx.proactive(|shell: &Shell| shell.layers.texture().and_then(|texture| texture.settings));
 	loop {
-		let clicked = select! {
-			_ = current.next() => false,
-			_ = field.clicked() => true,
+		let asked = select! {
+			_ = changed.next() => None,
+			asked = field.asked() => Some(asked),
 		};
-		if clicked {
-			// Text that isn't `off` or a cutoff from 0 to 1 changes nothing.
-			if let Some(value) = field.type_text(typing).await.as_deref().and_then(parse_coverage)
-				&& let Some(path) = Property::Coverage.path()
-			{
-				ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::EditSetting((path, Some(value))))).await;
-			}
-		}
-		let current = current.latest().copied().flatten();
-		if shown != Some(current) {
-			shown = Some(current);
+		let current = changed.latest().copied().flatten();
+		let Some(asked) = asked else {
 			let text = current.map_or_else(|| "–".to_owned(), |settings| Property::Coverage.value(&settings));
 			field.show(&text, TEXT).await;
+			continue;
+		};
+		let cutoff = current.and_then(|settings| settings.settings.coverage);
+		field.offer(
+			vec![Choice::named("off"), cutoff_choice(cutoff.map(|cutoff| cutoff.to_string()))],
+			current.map(|_| usize::from(cutoff.is_some())),
+		);
+		if let Some((index, typed)) = field.choose(asked, typing).await
+			&& let Some(path) = Property::Coverage.path()
+		{
+			let value = if index == 0 { Some(false.into()) } else { parse_cutoff(&typed) };
+			ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::EditSetting((path, value)))).await;
 		}
 	}
 }
@@ -374,7 +374,7 @@ async fn value_text(ctx: &mut EvaluationContext<Shell>, control: &mut Evaluation
 		.container(|c| {
 			c.width(CONTROL_WIDTH.into())
 				.height(FIELD_HEIGHT.into())
-				// In line with the value in the coverage's field.
+				// In line with the value in the coverage's dropdown.
 				.padding(8.0, 0.0)
 				.flow(flow::centered_end_row)
 		})

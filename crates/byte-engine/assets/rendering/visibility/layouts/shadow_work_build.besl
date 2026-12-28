@@ -1,0 +1,41 @@
+// The descriptor set of the passes that cull shadow casters per shadow run on the GPU and write compact work items
+// into the shadow tail of `work_items`, reusing `WorkBuild`'s scratch buffers after camera work build has finished.
+
+use ::byte_engine::rendering::visibility::layouts::scene_records::*;
+use ::byte_engine::rendering::visibility::layouts::work_build::*;
+
+// Number of shadow-casting raster phases: opaque, masked, double-sided, double-sided masked, and impostor.
+SHADOW_WORK_PHASES: const u32 = 5;
+// Two ranges (large-instance chunks and shared small-instance items) per shadow phase.
+SHADOW_WORK_RANGES: const u32 = 10;
+// Two header words (`first_item`, `workgroup_count`) per shadow range.
+SHADOW_WORK_HEADER: const u32 = 20;
+
+ShadowWorkViews: struct {
+	views: View[145],
+}
+
+ShadowWorkFrame: struct {
+	time: f32,
+	texture_footprint: f32,
+	noise_slice: u32,
+	counts_meshlets: u32,
+	shadow_level_error: f32,
+	occlusion_mask: u32,
+}
+
+ShadowWorkBuild: layer {
+	mesh_instances: descriptor<{ type: MeshInstance[], binding: 0, access: read, memory: device }>;
+	primitive_lods: descriptor<{ type: PrimitiveLod[], binding: 1, access: read, memory: device }>;
+	instance_list: descriptor<{ type: u32[], binding: 2, access: read, memory: device }>;
+	views: descriptor<{ type: ShadowWorkViews, binding: 3, access: read, memory: constant }>;
+	frame: descriptor<{ type: ShadowWorkFrame, binding: 4, access: read, memory: constant }>;
+	// Packed per-entry scatter record: bits 0-15 intra-workgroup offset, bits 16-26 item count, bit 27 shared flag.
+	entry_items: descriptor<{ type: u32[], binding: 5, access: read_write, memory: device }>;
+	// Per-group (chunks, shared) totals written by `shadow-work-count`, then global bases written by `shadow-work-ranges`.
+	group_items: descriptor<{ type: vec2u[], binding: 6, access: read_write, memory: device }>;
+	// Shared with `Scene::mesh_dispatch_work`; shadow ranges and items occupy `[shadow_header..capacity]`.
+	work_items: descriptor<{ type: u32[], binding: 7, access: read_write, memory: device }>;
+	// Indirect mesh-dispatch counts for the 10 shadow ranges (`SHADOW_WORK_RANGES * 3` words).
+	shadow_dispatches: descriptor<{ type: u32[], binding: 8, access: write, memory: device }>;
+}

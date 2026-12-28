@@ -81,6 +81,8 @@ pub(crate) const WORK_RANGES: usize = 12;
 pub(crate) struct MeshDispatch {
 	/// The phase, which names its two work ranges: the large instances' at twice it, and the shared one after.
 	pub(crate) phase: u32,
+	/// Base range index into `mesh_dispatch_work` (`0` for camera ranges; `shadow_header / 2` for shadow ranges).
+	pub(crate) work_range_base: u32,
 	/// How many instances the phase lists. Some may draw nothing from where the camera is.
 	pub(crate) listed: u32,
 	/// The workgroup counts of every work range, which the GPU writes each frame.
@@ -107,6 +109,12 @@ pub(crate) struct PhaseDispatches {
 /// The words at the start of the work buffer that hold each range's first item and workgroup count, which the task
 /// stage finds its items through. `scene_records.besl` spells it `WORK_HEADER`.
 const WORK_HEADER: usize = WORK_RANGES * 2;
+/// The words at the start of the shadow work region that hold each shadow range's first item and workgroup count.
+/// `shadow_work_build.besl` spells it `SHADOW_WORK_HEADER`.
+pub(in super::super) const SHADOW_WORK_HEADER: usize = 20;
+/// Number of shadow work ranges (chunks + shared for each of the 5 shadow-casting phases).
+#[cfg(test)]
+pub(in super::super) const SHADOW_WORK_RANGES: usize = SHADOW_WORK_HEADER / 2;
 /// The entries of the instance list each workgroup of the count and scatter passes takes. Every phase's entries start
 /// at a multiple of it. `work_build.besl` spells it `WORK_GROUP_ENTRIES`.
 const GROUP_ENTRIES: usize = 128;
@@ -122,10 +130,99 @@ struct WorkCountPushConstant {
 	camera_eye: [f32; 3],
 }
 
+/// Push constant passed to `shadow-work-count.besl`: instance entries, skipped transparent group span, and view run parameters.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShadowWorkCountPushConstant {
+	entry_count: u32,
+	transparent_start: u32,
+	transparent_end: u32,
+	view_base: u32,
+	view_count: u32,
+	minimum_caster_extent: f32,
+	view_texels: f32,
+}
+
 /// One workgroup scans all six phases. Matches the workgroup in `work-ranges.besl.bead`.
 pub(in super::super) const RANGE_LANES: u32 = 64;
 /// The raster phases, each a run of the instance list.
 const PHASES: usize = WORK_RANGES / 2;
+
+/// The `ShadowWorkDispatch` struct holds the GPU handles and counts needed to cull casters for one shadow run on the GPU
+/// right before its raster render pass and supply the culled [`PhaseDispatches`].
+#[derive(Clone, Copy)]
+pub(crate) struct ShadowWorkDispatch {
+	descriptor_set: ghi::DescriptorSetHandle,
+	pipelines: [ghi::PipelineHandle; 3],
+	phase_ends: [u32; PHASES],
+	shadow_header: u32,
+	total_capacity: u32,
+	pub(crate) dispatches: PhaseDispatches,
+}
+
+impl ShadowWorkDispatch {
+	/// Records the compute passes that cull shadow-casting instances against `view_base..view_base + view_count`
+	/// (frustum, `minimum_caster_extent`, and shadow-view LODs at `view_texels`) and write compact work items and
+	/// indirect dispatch records for the following shadow render pass.
+	pub(crate) fn record(
+		self,
+		c: &mut ghi::implementation::CommandBufferRecording,
+		view_base: u32,
+		view_count: u32,
+		minimum_caster_extent: f32,
+		view_texels: f32,
+	) {
+		use ghi::submission::command_buffer::{
+			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
+		};
+
+		let [count, ranges, scatter] = self.pipelines;
+		let entries = self.phase_ends[PHASES - 1] * GROUP_ENTRIES as u32;
+		let transparent_start = self.phase_ends[3];
+		let transparent_end = self.phase_ends[4];
+		let groups =
+			|| ghi::DispatchExtent::new(utils::Extent::line(entries.max(1)), utils::Extent::line(GROUP_ENTRIES as u32));
+		c.start_region(|label| label.write_str("Shadow Work"));
+		let bound = c.bind_compute_pipeline(count);
+		bound.bind_descriptor_sets(&[self.descriptor_set]);
+		bound.write_push_constant(
+			0,
+			ShadowWorkCountPushConstant {
+				entry_count: entries,
+				transparent_start,
+				transparent_end,
+				view_base,
+				view_count,
+				minimum_caster_extent,
+				view_texels,
+			},
+		);
+		bound.dispatch(groups());
+		let bound = c.bind_compute_pipeline(ranges);
+		bound.bind_descriptor_sets(&[self.descriptor_set]);
+		let [opaque, masked, double_sided, double_sided_masked, transparent, impostor] = self.phase_ends;
+		bound.write_push_constant(
+			0,
+			[
+				opaque,
+				masked,
+				double_sided,
+				double_sided_masked,
+				transparent,
+				impostor,
+				self.shadow_header,
+				self.total_capacity,
+			],
+		);
+		let range_workgroup = utils::Extent::line(RANGE_LANES);
+		bound.dispatch(ghi::DispatchExtent::new(range_workgroup, range_workgroup));
+		let bound = c.bind_compute_pipeline(scatter);
+		bound.bind_descriptor_sets(&[self.descriptor_set]);
+		bound.write_push_constant(0, [entries, transparent_start, transparent_end, self.total_capacity]);
+		bound.dispatch(groups());
+		c.end_region();
+	}
+}
 
 /// The `MeshWork` struct owns the instance list and the passes that build the frame's work items from it.
 ///
@@ -133,12 +230,19 @@ const PHASES: usize = WORK_RANGES / 2;
 /// [`Self::dispatches`] to the passes that draw meshlets, and [`Self::record`] the build before any of them.
 pub(crate) struct MeshWork {
 	descriptor_set: ghi::DescriptorSetHandle,
+	shadow_descriptor_set: ghi::DescriptorSetHandle,
 	pipelines: [PipelineRef; 3],
+	shadow_pipelines: [PipelineRef; 3],
 	/// Each listed instance's slot, phase by phase, each phase padded to whole groups with empty entries.
 	instance_list: ghi::BufferHandle<[u32]>,
 	records: ghi::BufferHandle<[[u32; 3]; WORK_RANGES]>,
-	/// The words the work buffer holds: the ranges, then the work items.
+	shadow_records: ghi::BufferHandle<[[u32; 3]; WORK_RANGES]>,
+	/// The words the camera work region holds: the ranges, then the work items.
 	capacity: u32,
+	/// Word offset in `work_items` where the shadow work header begins (guaranteed even so `work_range * 2` indexes it).
+	shadow_header: u32,
+	/// Total word length of `work_items`, including the shadow work tail.
+	total_capacity: u32,
 	/// One past the last group of each phase in the instance list.
 	phase_ends: [u32; PHASES],
 	/// How many instances each phase lists.
@@ -151,6 +255,7 @@ impl MeshWork {
 	/// Creates the work buffers for `instances` listed instances and `meshlet_groups` work items, binds the work items
 	/// and ranges in `scene`, the binder of the pipeline's scene descriptor set, for the meshlet passes to read, and requests the
 	/// build pipelines. `meshes` and `primitive_lods` are the instance and detail level records the build reads.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn new(
 		context: &mut ghi::implementation::Context,
 		layouts: &SetLayouts,
@@ -158,6 +263,8 @@ impl MeshWork {
 		scene: crate::rendering::SetBinder<'_>,
 		mesh_instances: ghi::BufferHandle<[ShaderMeshInstance]>,
 		primitive_lods: ghi::BufferHandle<[ShaderPrimitiveLod]>,
+		views: ghi::BaseBufferHandle,
+		frame: ghi::BaseBufferHandle,
 		instances: u32,
 		meshlet_groups: u32,
 	) -> Self {
@@ -165,6 +272,9 @@ impl MeshWork {
 		let device = |name, uses, length: usize| fixed(name, uses).length(length);
 		// Room for every instance, with each phase padded to whole groups.
 		let entries = (instances as usize).next_multiple_of(GROUP_ENTRIES) + PHASES * GROUP_ENTRIES;
+		let camera_capacity = (meshlet_groups as usize).next_multiple_of(2);
+		let shadow_header = WORK_HEADER + camera_capacity;
+		let total_words = shadow_header + SHADOW_WORK_HEADER + camera_capacity;
 		let instance_list = context
 			.build_buffer(super::super::layout::builders::frame_buffer("Visibility Mesh Work Instances").length(entries));
 		let entry_items =
@@ -177,10 +287,14 @@ impl MeshWork {
 		let work_items = context.build_buffer::<[MeshDispatchWorkItem]>(device(
 			"Visibility Mesh Dispatch Work",
 			ghi::Uses::Storage,
-			WORK_HEADER + meshlet_groups as usize,
+			total_words,
 		));
 		let records = context.build_buffer::<[[u32; 3]; WORK_RANGES]>(fixed(
 			"Visibility Mesh Work Dispatches",
+			ghi::Uses::Storage | ghi::Uses::Indirect,
+		));
+		let shadow_records = context.build_buffer::<[[u32; 3]; WORK_RANGES]>(fixed(
+			"Visibility Shadow Work Dispatches",
 			ghi::Uses::Storage | ghi::Uses::Indirect,
 		));
 		let descriptor_set = layouts.create_set(
@@ -199,14 +313,38 @@ impl MeshWork {
 				]
 			},
 		);
+		let shadow_descriptor_set = layouts.create_set(
+			context,
+			super::super::layout::set_layouts::SHADOW_WORK_BUILD,
+			"Visibility Shadow Work Set",
+			|set| {
+				[
+					set.buffer("mesh_instances", mesh_instances),
+					set.buffer("primitive_lods", primitive_lods),
+					set.buffer("instance_list", instance_list),
+					set.buffer("views", views),
+					set.buffer("frame", frame),
+					set.buffer("entry_items", entry_items),
+					set.buffer("group_items", group_items),
+					set.buffer("work_items", work_items),
+					set.buffer("shadow_dispatches", shadow_records),
+				]
+			},
+		);
 		context.write(&[scene.buffer("mesh_dispatch_work", work_items)]);
 		Self {
 			descriptor_set,
+			shadow_descriptor_set,
 			pipelines: ["work-count", "work-ranges", "work-scatter"]
+				.map(|name| pipeline_manager.request_pipeline(&format!("byte_engine/rendering/visibility/{name}.pipeline"))),
+			shadow_pipelines: ["shadow-work-count", "shadow-work-ranges", "shadow-work-scatter"]
 				.map(|name| pipeline_manager.request_pipeline(&format!("byte_engine/rendering/visibility/{name}.pipeline"))),
 			instance_list,
 			records,
-			capacity: WORK_HEADER as u32 + meshlet_groups,
+			shadow_records,
+			capacity: shadow_header as u32,
+			shadow_header: shadow_header as u32,
+			total_capacity: total_words as u32,
 			phase_ends: [0; PHASES],
 			listed: [0; PHASES],
 			reported_overflow: false,
@@ -254,6 +392,7 @@ impl MeshWork {
 	pub(crate) fn dispatches(&self) -> PhaseDispatches {
 		let dispatch = |phase: usize| MeshDispatch {
 			phase: phase as u32,
+			work_range_base: 0,
 			listed: self.listed[phase],
 			records: self.records,
 		};
@@ -262,6 +401,42 @@ impl MeshWork {
 			transparent: dispatch(4),
 			impostor: dispatch(5),
 		}
+	}
+
+	/// Returns the GPU shadow-culling dispatch state once its pipelines have compiled.
+	pub(crate) fn shadow_work(
+		&self,
+		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
+	) -> Option<ShadowWorkDispatch> {
+		let [count, ranges, scatter] = self.shadow_pipelines;
+		let work_range_base = self.shadow_header / 2;
+		let dispatch = |shadow_phase: u32, listed_phase: usize| MeshDispatch {
+			phase: shadow_phase,
+			work_range_base,
+			listed: self.listed[listed_phase],
+			records: self.shadow_records,
+		};
+		Some(ShadowWorkDispatch {
+			descriptor_set: self.shadow_descriptor_set,
+			pipelines: [
+				pipelines.pipeline(count)?,
+				pipelines.pipeline(ranges)?,
+				pipelines.pipeline(scatter)?,
+			],
+			phase_ends: self.phase_ends,
+			shadow_header: self.shadow_header,
+			total_capacity: self.total_capacity,
+			dispatches: PhaseDispatches {
+				opaque_layer: [dispatch(0, 0), dispatch(1, 1), dispatch(2, 2), dispatch(3, 3)],
+				transparent: MeshDispatch {
+					phase: 0,
+					work_range_base: 0,
+					listed: 0,
+					records: self.shadow_records,
+				},
+				impostor: dispatch(4, 5),
+			},
+		})
 	}
 
 	/// Returns the build pipelines once they have compiled. Until then no frame can draw meshlets.

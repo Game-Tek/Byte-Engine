@@ -112,4 +112,15 @@ pub trait PipelineManager {
 	) -> crate::rendering::render_pass::SceneDirty {
 		crate::rendering::render_pass::SceneDirty::Full
 	}
+
+	/// Reports the completed GPU duration of `frame`, the active `frame_budget` (when paced), and a counter duration
+	/// reader so managers can pace optional per-frame GPU work (such as shadow redraws) within the frame budget.
+	fn record_frame_timing(
+		&mut self,
+		_frame: u64,
+		_gpu_frame: std::time::Duration,
+		_frame_budget: Option<std::time::Duration>,
+		_counter_duration: &dyn Fn(ghi::CounterHandle) -> Option<std::time::Duration>,
+	) {
+	}
 }

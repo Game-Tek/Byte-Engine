@@ -10,7 +10,7 @@ use ghi::context::ContextCreate as _;
 use smallvec::SmallVec;
 use utils::Extent;
 
-use super::super::super::geometry::mesh_dispatch::PhaseDispatches;
+use super::super::super::geometry::mesh_dispatch::ShadowWorkDispatch;
 use super::super::super::layout::shader_data::ShaderViewData;
 use super::super::super::layout::{
 	CONE_SHADOW_MAP_FORMAT, DIRECTIONAL_SHADOW_MAP_FORMAT, LOCAL_SHADOW_SIZE_CLASS_COUNT, MAX_DIRECTIONAL_SHADOW_COUNT,
@@ -20,7 +20,7 @@ use super::super::super::loader::CoveragePipelines;
 use super::super::super::shadows::shadow_selection::{ShadowLayout, SunShadow};
 use super::super::super::shadows::shadow_updates::{ShadowDraw, ShadowDraws, ShadowImage};
 use super::super::min_depth_pyramid::{ScreenViewData, screen_view_data};
-use super::super::{OcclusionPhase, Pipelines, StageCounters, opaque_layer_pipelines, record_meshlet_dispatches_masked};
+use super::super::{OcclusionPhase, Pipelines, StageCounters, opaque_layer_pipelines, record_meshlet_dispatches};
 use crate::rendering::lighting::csm::{CASTER_REACH, CascadeFrame, EDGE_TEXELS, MIN_CASTER_TEXELS, SIZE_STEPS_PER_OCTAVE};
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::render_pass::RenderPassFunction;
@@ -93,33 +93,28 @@ impl ShadowWork {
 	}
 }
 
-/// The `ShadowRun` struct is a run of maps of one image that draw in one layered render pass: consecutive layers drawn
-/// from consecutive views, with `layer_mask` marking which layers in `first_layer..first_layer + count` are dirty.
+/// The `ShadowRun` struct is a contiguous run of maps of one image that draw in one layered render pass with
+/// `LoadOp::Clear`: consecutive layers drawn from consecutive views using one foliage shading mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ShadowRun {
 	image: ShadowImage,
 	first_layer: u32,
 	first_view: u32,
 	count: u32,
-	layer_mask: u32,
 }
 
 /// First cascade index within a sun that draws masked foliage solid (depth-only, full Early-Z) instead of alpha-testing
 /// through `masked-depth-coverage.uber`, matching virtual shadow maps at far cascade texel sizes.
 const SOLID_FOLIAGE_FIRST_CASCADE: u32 = 2;
 
-/// Partitions a directional [`ShadowRun`]'s `layer_mask` into `(near_mask, far_mask)` bits: cascades below
-/// [`SOLID_FOLIAGE_FIRST_CASCADE`] (alpha-tested coverage) vs. cascades at or above it (solid depth-only).
-fn partition_directional_foliage_masks(run: &ShadowRun) -> (u32, u32) {
-	let first_cascade = run.first_layer % SHADOW_CASCADE_COUNT as u32;
-	let near_slots = SOLID_FOLIAGE_FIRST_CASCADE.saturating_sub(first_cascade).min(run.count);
-	let near_bits = (1u32 << near_slots) - 1;
-	(run.layer_mask & near_bits, run.layer_mask & !near_bits)
+/// Whether a directional cascade layer uses solid (non-alpha-tested) foliage depth pipelines.
+fn is_solid_foliage_layer(layer: u32) -> bool {
+	(layer % SHADOW_CASCADE_COUNT as u32) >= SOLID_FOLIAGE_FIRST_CASCADE
 }
 
-/// Groups `draws`, ordered by image and then layer, into runs drawn in one layered render pass.
-/// Non-consecutive directional cascades of the same sun (e.g. `{0, 1, 3}`) merge into a single run with `layer_mask`
-/// so the scene task shader dispatches once instead of twice.
+/// Groups `draws`, ordered by image and then layer, into strictly contiguous runs drawn in one `LoadOp::Clear` layered
+/// render pass. Directional runs also split at [`SOLID_FOLIAGE_FIRST_CASCADE`] so every run uses one foliage pipeline
+/// set without loading untouched intermediate layers.
 fn shadow_runs(draws: &[ShadowDraw]) -> SmallVec<[ShadowRun; 16]> {
 	let mut runs = SmallVec::<[ShadowRun; 16]>::new();
 	for draw in draws {
@@ -127,28 +122,18 @@ fn shadow_runs(draws: &[ShadowDraw]) -> SmallVec<[ShadowRun; 16]> {
 			Some(run)
 				if run.image == draw.image
 					&& run.first_layer + run.count == draw.layer
-					&& run.first_view + run.count == draw.view =>
+					&& run.first_view + run.count == draw.view
+					&& (run.image != ShadowImage::Directional
+						|| (draw.layer / SHADOW_CASCADE_COUNT as u32 == run.first_layer / SHADOW_CASCADE_COUNT as u32
+							&& is_solid_foliage_layer(run.first_layer) == is_solid_foliage_layer(draw.layer))) =>
 			{
-				run.layer_mask |= 1 << run.count;
 				run.count += 1;
-			}
-			Some(run)
-				if run.image == ShadowImage::Directional
-					&& draw.image == ShadowImage::Directional
-					&& draw.layer / SHADOW_CASCADE_COUNT as u32 == run.first_layer / SHADOW_CASCADE_COUNT as u32
-					&& draw.layer > run.first_layer
-					&& draw.view - run.first_view == draw.layer - run.first_layer =>
-			{
-				let offset = draw.layer - run.first_layer;
-				run.count = offset + 1;
-				run.layer_mask |= 1 << offset;
 			}
 			_ => runs.push(ShadowRun {
 				image: draw.image,
 				first_layer: draw.layer,
 				first_view: draw.view,
 				count: 1,
-				layer_mask: 1,
 			}),
 		}
 	}
@@ -389,7 +374,7 @@ impl ShadowMaps {
 		&self,
 		frame: &mut ghi::implementation::Frame,
 		pipelines: &crate::rendering::pipelines::pipeline_compilation::ComputePipelines<'_>,
-		dispatches: PhaseDispatches,
+		shadow_work_dispatch: ShadowWorkDispatch,
 		work: &ShadowWork,
 		descriptor_sets: [ghi::DescriptorSetHandle; 2],
 		counters: StageCounters,
@@ -466,17 +451,22 @@ impl ShadowMaps {
 				CommandBufferRecording as _, CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
 			};
 
-			// Draws every work range into one run of layers: layer `first_layer + n` shows view `first_view + n`. One task
-			// workgroup culls its meshlets against a batch of views, so each instance's data is read once per batch instead
-			// of once per view. Only the run's layers are cleared, so every other map keeps what it holds.
+			let dispatches = shadow_work_dispatch.dispatches;
+			// Draws every work range into one contiguous run of layers: layer `first_layer + n` shows view `first_view + n`.
+			// A lightweight compute pass culls casters against the run's views at the instance level first so culled grass
+			// and excess fine-LOD chunks never launch task workgroups.
 			let record_run = |c: &mut ghi::implementation::CommandBufferRecording, run: &ShadowRun| {
 				// Only orthographic cascades skip small casters; a perspective map's widths change with distance.
-				let (name, target, extent, pipelines, impostor_pipeline, minimum_caster_extent) = match run.image {
+				let (name, target, extent, layer_pipelines, impostor_pipeline, minimum_caster_extent) = match run.image {
 					ShadowImage::Directional => (
 						"Directional Shadow Map",
 						directional,
 						directional_extent,
-						directional_pipelines,
+						if is_solid_foliage_layer(run.first_layer) {
+							directional_far_pipelines
+						} else {
+							directional_pipelines
+						},
 						directional_impostor,
 						minimum_cascade_caster_extent,
 					),
@@ -498,104 +488,34 @@ impl ShadowMaps {
 					),
 				};
 				c.start_region(|label| label.write_str(name));
-				let full_mask = (1u32 << run.count) - 1;
-				let has_clean_gap = run.layer_mask != full_mask;
-				if has_clean_gap {
-					// Clear only the dirty contiguous sub-ranges so cached layers inside the span keep their depth.
-					let mut offset = 0u32;
-					while offset < run.count {
-						if (run.layer_mask & (1 << offset)) == 0 {
-							offset += 1;
-							continue;
-						}
-						let start = offset;
-						while offset < run.count && (run.layer_mask & (1 << offset)) != 0 {
-							offset += 1;
-						}
-						let clear_attachments = [ghi::AttachmentInformation::depth(
-							target,
-							ghi::Layouts::RenderTarget,
-							ghi::LoadOp::Clear(ghi::ClearValue::Depth(0.0)),
-							ghi::StoreOp::Store,
-						)
-						.layers(run.first_layer + start, offset - start)];
-						let clear_pass = c.start_render_pass(extent, &clear_attachments);
-						clear_pass.end_render_pass();
-					}
-				}
-				let load_op = if has_clean_gap {
-					ghi::LoadOp::Load
-				} else {
-					ghi::LoadOp::Clear(ghi::ClearValue::Depth(0.0))
-				};
-				let attachments =
-					[
-						ghi::AttachmentInformation::depth(target, ghi::Layouts::RenderTarget, load_op, ghi::StoreOp::Store)
-							.layers(run.first_layer, run.count),
-					];
+				shadow_work_dispatch.record(c, run.first_view, run.count, minimum_caster_extent, extent.width() as f32);
+				let attachments = [ghi::AttachmentInformation::depth(
+					target,
+					ghi::Layouts::RenderTarget,
+					ghi::LoadOp::Clear(ghi::ClearValue::Depth(0.0)),
+					ghi::StoreOp::Store,
+				)
+				.layers(run.first_layer, run.count)];
 				let c = c.start_render_pass(extent, &attachments);
-				let (first_view, count) = (run.first_view as usize, run.count as usize);
-				let active_mask = if has_clean_gap { run.layer_mask } else { 0 };
-				let mut dispatch = |ranges: &[(_, Option<ghi::PipelineHandle>)], mask: u32| {
-					record_meshlet_dispatches_masked(
-						c,
-						&descriptor_sets,
-						OcclusionPhase::Disabled,
-						ranges.iter().copied(),
-						first_view,
-						count,
-						mask,
-						minimum_caster_extent,
-						extent.width() as f32,
-						extent,
-						None,
-					);
-				};
-				let (near_mask, far_mask) = if run.image == ShadowImage::Directional {
-					partition_directional_foliage_masks(run)
-				} else {
-					(run.layer_mask, 0)
-				};
-				if near_mask != 0 && far_mask != 0 {
-					// Near cascades (0–1) alpha-test foliage while far cascades (2–3) draw it solid for Early-Z; opaque
-					// phases and impostors still dispatch once across the full run.
-					dispatch(
-						&[
-							(dispatches.opaque_layer[0], directional_pipelines[0]),
-							(dispatches.opaque_layer[2], directional_pipelines[2]),
-							(dispatches.impostor, impostor_pipeline),
-						],
-						active_mask,
-					);
-					dispatch(
-						&[
-							(dispatches.opaque_layer[1], directional_pipelines[1]),
-							(dispatches.opaque_layer[3], directional_pipelines[3]),
-						],
-						near_mask,
-					);
-					dispatch(
-						&[
-							(dispatches.opaque_layer[1], directional_far_pipelines[1]),
-							(dispatches.opaque_layer[3], directional_far_pipelines[3]),
-						],
-						far_mask,
-					);
-				} else {
-					let layer_pipelines = if far_mask != 0 {
-						directional_far_pipelines
-					} else {
-						pipelines
-					};
-					let ranges = [
-						(dispatches.opaque_layer[0], layer_pipelines[0]),
-						(dispatches.opaque_layer[1], layer_pipelines[1]),
-						(dispatches.opaque_layer[2], layer_pipelines[2]),
-						(dispatches.opaque_layer[3], layer_pipelines[3]),
-						(dispatches.impostor, impostor_pipeline),
-					];
-					dispatch(&ranges, active_mask);
-				}
+				let ranges = [
+					(dispatches.opaque_layer[0], layer_pipelines[0]),
+					(dispatches.opaque_layer[1], layer_pipelines[1]),
+					(dispatches.opaque_layer[2], layer_pipelines[2]),
+					(dispatches.opaque_layer[3], layer_pipelines[3]),
+					(dispatches.impostor, impostor_pipeline),
+				];
+				record_meshlet_dispatches(
+					c,
+					&descriptor_sets,
+					OcclusionPhase::Disabled,
+					ranges,
+					run.first_view as usize,
+					run.count as usize,
+					minimum_caster_extent,
+					extent.width() as f32,
+					extent,
+					None,
+				);
 				c.end_render_pass();
 				c.end_region();
 			};
@@ -761,20 +681,32 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn directional_foliage_masks_partition_near_and_far_cascades() {
-		let run = |first_layer, count, layer_mask| ShadowRun {
+	fn shadow_runs_merge_contiguous_same_foliage_cascades_and_split_gaps_or_foliage_boundary() {
+		let dir = |layer| ShadowDraw {
 			image: ShadowImage::Directional,
-			first_layer,
-			first_view: first_layer,
-			count,
-			layer_mask,
+			layer,
+			view: layer + 1,
 		};
-		assert_eq!(partition_directional_foliage_masks(&run(0, 1, 0b1)), (0b1, 0));
-		assert_eq!(partition_directional_foliage_masks(&run(0, 2, 0b11)), (0b11, 0));
-		assert_eq!(partition_directional_foliage_masks(&run(0, 3, 0b101)), (0b001, 0b100));
-		assert_eq!(partition_directional_foliage_masks(&run(0, 4, 0b1001)), (0b0001, 0b1000));
-		assert_eq!(partition_directional_foliage_masks(&run(2, 2, 0b11)), (0, 0b11));
-		// Second sun slot (layers 4..8) partitions by cascade index within the sun.
-		assert_eq!(partition_directional_foliage_masks(&run(4, 4, 0b1011)), (0b0011, 0b1000));
+		assert_eq!(
+			shadow_runs(&[dir(0), dir(1)]).as_slice(),
+			&[ShadowRun {
+				image: ShadowImage::Directional,
+				first_layer: 0,
+				first_view: 1,
+				count: 2,
+			}]
+		);
+		assert_eq!(
+			shadow_runs(&[dir(2), dir(3)]).as_slice(),
+			&[ShadowRun {
+				image: ShadowImage::Directional,
+				first_layer: 2,
+				first_view: 3,
+				count: 2,
+			}]
+		);
+		// Across the solid-foliage boundary (1 -> 2) or across a gap (0 -> 2), runs stay separate `LoadOp::Clear` passes.
+		assert_eq!(shadow_runs(&[dir(0), dir(2)]).len(), 2);
+		assert_eq!(shadow_runs(&[dir(1), dir(2)]).len(), 2);
 	}
 }

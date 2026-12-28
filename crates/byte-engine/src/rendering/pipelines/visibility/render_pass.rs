@@ -116,6 +116,7 @@ pub(super) const VISIBILITY_CLEAR: ghi::LoadOp = ghi::LoadOp::Clear(ghi::ClearVa
 
 /// Dispatches meshlets for each non-empty range in batches of [`MAX_TASK_VIEWS`] views from `view_base`.
 /// `descriptor_sets` must start with base + [`OcclusionCulling::descriptor_set`] (bound even under [`OcclusionPhase::Disabled`]); `minimum_caster_extent` and `view_texels` apply to shadow views (`0` for camera), and `viewport` drives subpixel culling.
+#[expect(clippy::too_many_arguments, reason = "Encodes the meshlet task push constants.")]
 pub(super) fn record_meshlet_dispatches(
 	c: &mut impl ghi::submission::command_buffer::RasterizationRenderPassMode,
 	descriptor_sets: &[ghi::DescriptorSetHandle],
@@ -123,39 +124,6 @@ pub(super) fn record_meshlet_dispatches(
 	ranges: impl IntoIterator<Item = (MeshDispatch, Option<ghi::PipelineHandle>)>,
 	view_base: usize,
 	view_count: usize,
-	minimum_caster_extent: f32,
-	view_texels: f32,
-	viewport: Extent,
-	evaluation: Option<MaterialEvaluationPushConstant>,
-) {
-	record_meshlet_dispatches_masked(
-		c,
-		descriptor_sets,
-		occlusion,
-		ranges,
-		view_base,
-		view_count,
-		0,
-		minimum_caster_extent,
-		view_texels,
-		viewport,
-		evaluation,
-	);
-}
-
-/// Like [`record_meshlet_dispatches`], packing optional `active_view_mask` (0 = all views active) into `view_count`'s upper bits.
-#[expect(
-	clippy::too_many_arguments,
-	reason = "Matches record_meshlet_dispatches with optional cascade mask."
-)]
-pub(super) fn record_meshlet_dispatches_masked(
-	c: &mut impl ghi::submission::command_buffer::RasterizationRenderPassMode,
-	descriptor_sets: &[ghi::DescriptorSetHandle],
-	occlusion: OcclusionPhase,
-	ranges: impl IntoIterator<Item = (MeshDispatch, Option<ghi::PipelineHandle>)>,
-	view_base: usize,
-	view_count: usize,
-	active_view_mask: u32,
 	minimum_caster_extent: f32,
 	view_texels: f32,
 	viewport: Extent,
@@ -179,20 +147,16 @@ pub(super) fn record_meshlet_dispatches_masked(
 		// Dispatch large-instance groups then shared-lane small-instance groups (GPU-counted; empty ranges dispatch 0).
 		for shared_lanes in [0, 1] {
 			let range = dispatch.phase * 2 + shared_lanes;
+			let work_range = dispatch.work_range_base + range;
 			for first_layer in (0..view_count).step_by(MAX_TASK_VIEWS) {
 				let batch_views = (view_count - first_layer).min(MAX_TASK_VIEWS);
-				let batch_mask = if active_view_mask == 0 {
-					0
-				} else {
-					(active_view_mask >> first_layer) & ((1u32 << batch_views) - 1)
-				};
 				c.write_push_constant(
 					0,
 					[
-						range,
+						work_range,
 						(view_base + first_layer) as u32,
 						first_layer as u32,
-						batch_views as u32 | (batch_mask << 8),
+						batch_views as u32,
 						occlusion as u32,
 						minimum_caster_extent.to_bits(),
 						shared_lanes,
@@ -338,6 +302,17 @@ macro_rules! stage_counters {
 			}
 		}
 	};
+}
+
+impl StageCounters {
+	/// Returns the GPU time spent redrawing shadow maps and rebuilding their depth pyramid this frame.
+	pub(crate) fn shadow_redraw_duration(
+		&self,
+		counter_duration: &dyn Fn(ghi::CounterHandle) -> Option<std::time::Duration>,
+	) -> std::time::Duration {
+		counter_duration(self.shadow_maps).unwrap_or_default()
+			+ counter_duration(self.shadow_depth_pyramid).unwrap_or_default()
+	}
 }
 
 stage_counters! {
@@ -666,6 +641,11 @@ pub(crate) struct VisibilityRenderPass {
 }
 
 impl VisibilityRenderPass {
+	/// Returns this sink's per-stage GPU timing counters for frame-budgeted scheduling feedback.
+	pub(crate) fn stage_counters(&self) -> StageCounters {
+		self.stage_counters
+	}
+
 	/// Creates per-sink GPU resources and requests fixed pipelines for `features` (using [`StageCounters::new`] and
 	/// optional [`ProbeVolume`]/CORTAO); manager must still bind the environment via [`Self::material_evaluation`].
 	pub(crate) fn new(
@@ -1083,7 +1063,7 @@ impl VisibilityRenderPass {
 				Some(shadow_maps.prepare(
 					frame,
 					&pipelines,
-					dispatches,
+					mesh_work.shadow_work(&pipelines)?,
 					shadow_work,
 					self.visibility.descriptor_sets,
 					self.stage_counters,

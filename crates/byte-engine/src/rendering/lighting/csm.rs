@@ -20,9 +20,9 @@ pub struct CascadeSplits {
 impl CascadeSplits {
 	/// Shadows reach 100 meters, or the camera's far plane when it is closer.
 	pub const DEFAULT_DISTANCE: f32 = 100.0;
-	/// The share of the logarithmic division, against an even one. It keeps a camera about five meters behind a
-	/// character in the second cascade, whose texels are about 1.4 centimeters with a 75-degree field of view.
-	pub const DEFAULT_LOGARITHMIC_SHARE: f32 = 0.8;
+	/// The share of the logarithmic division, against an even one. It keeps near cascades (0 and 1) compact and cheap
+	/// to redraw while keeping a camera about five meters behind a character inside the second cascade.
+	pub const DEFAULT_LOGARITHMIC_SHARE: f32 = 0.95;
 
 	/// Returns splits that reach `distance` meters from the camera, divided `logarithmic_share` logarithmically and the
 	/// rest evenly.

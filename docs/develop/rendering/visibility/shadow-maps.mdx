@@ -70,10 +70,16 @@ which maps draw, and three pieces carry them out:
   images past the memory budget. A map's contents survive only while its layer
   does, so anything that moves a light to another layer must start it over.
 - **States.** `ShadowMapStates` in `shadow_updates.rs` keeps, for every map,
-  the view it was drawn with and its age, and `schedule_updates` picks the maps
-  that fit the texel budget. The manager updates a copy each frame and keeps it
-  only once the first sink records the frame-wide work, so a frame that waits
-  on a compiling pipeline doesn't mark maps drawn that never drew.
+  the view it was drawn with and its age. When completed GPU frame timings and
+  a frame refresh budget are available, `schedule_updates_timed` bounds each
+  frame's redraws to the remaining GPU headroom (derived from the rolling
+  non-shadow peak, upward 3-frame trend, and safety margin) using per-cascade
+  cost estimates and overdue-ratio priority, while still respecting the texel
+  cap. Heavy far cascades (2 and 3) draw alone so shadow cost stays even across
+  frames. Without GPU timings or a refresh budget, it falls back to texel-only
+  `schedule_updates`. The manager plans each frame without mutating state and
+  commits only once the first sink records the frame-wide work, so a frame that
+  waits on a compiling pipeline doesn't mark maps drawn that never drew.
 - **Views.** Every map that doesn't draw is sampled with the view it was drawn
   with. The CPU writes those views for cone and point maps, and for cascades
   under frustum fitting. Under receivers fitting the cascade fit pass does it on
@@ -84,26 +90,37 @@ which maps draw, and three pieces carry them out:
   cascade.
 
 The shadow pass groups the frame's draws into runs of consecutive layers with
-consecutive views and draws each run in one layered render pass with
-`AttachmentInformation::layers(first_layer, layer_count)`. Only those layers
-are cleared, which is what keeps the other maps, and a task workgroup still
-culls each meshlet against up to six views of a run at once. Each backend
-starts the range at `first_layer`: Metal through a 2D array texture view of the
-range, Vulkan through a view that starts at that layer, and DX12 through a
+consecutive views and matching foliage shading mode (cascades 0 and 1 run
+alpha-tested foliage, while cascades 2 and 3 draw masked foliage solid to keep
+early-Z), and draws each run in one layered render pass with
+`AttachmentInformation::layers(first_layer, layer_count)` and `LoadOp::Clear`.
+Right before each run's render pass, `ShadowWorkDispatch` runs three compute
+passes (`shadow-work-count.besl`, `shadow-work-ranges.besl`,
+`shadow-work-scatter.besl`) to cull casters at the instance level against the
+run's views (frustum, `MIN_CASTER_TEXELS`, and shadow-view coarser LODs) and
+compact surviving work items into the shadow tail of `work_items`, leaving the
+camera's work header and visibility IDs untouched. Only the run's layers are
+cleared, which is what keeps the other maps, and a task workgroup still culls
+each meshlet against up to six views of a run at once. Each backend starts the
+range at `first_layer`: Metal through a 2D array texture view of the range,
+Vulkan through a view that starts at that layer, and DX12 through a
 render-target or depth-stencil view of the range.
 
 A change to the updates must keep:
 
-- Reserve cascades 0 and 1 of every sun only when the whole set fits.
-  Otherwise all cascades compete for updates. Even a new map must wait
-  until the budget and carried credit cover its cost.
+- Under texel-only fallback, reserve cascade 0 of every sun only when the whole
+  set fits; under GPU time-budgeted scheduling, every cascade competes against
+  frame headroom so an overdue far cascade can preempt cascade 0 instead of
+  starving.
 - A map's drawn view and its layer moving together: a map sampled with a view
   other than the one it was drawn with shows shadows in the wrong place.
-- Only the drawn layers cleared in a run's render pass.
+- Only the drawn layers cleared in a run's render pass, with strictly
+  contiguous layers and one foliage shading mode per run.
 - The cascade fit's masks and `drawn_views` in step with the CPU's states. The
   VM test `cascades_that_do_not_draw_keep_their_drawn_view_in_the_besl_vm`
-  checks the shader's side, and the `shadow_updates` tests the scheduler and
-  states.
+  checks the shader's side, `shadow_work_culls_by_frustum_extent_transparent_and_shadow_lod`
+  checks shadow work compaction, and the `shadow_updates` tests check both
+  schedulers and states.
 
 ### Diagnose missed shadow updates
 

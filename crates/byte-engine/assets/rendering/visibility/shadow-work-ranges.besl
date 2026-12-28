@@ -1,0 +1,127 @@
+// Converts per-group shadow work counts into contiguous global work offsets and writes indirect dispatch records for
+// the five shadow-casting raster phases (opaque, masked, double-sided, double-sided masked, and impostor).
+
+use ::byte_engine::rendering::visibility::layouts::scene_records::*;
+use ::byte_engine::rendering::visibility::layouts::shadow_work_build::*;
+
+RANGE_LANES: const u32 = 64;
+lane_totals: workgroup<vec2u, 64>;
+
+push_constant: push_constant {
+	opaque_end: u32,
+	masked_end: u32,
+	double_sided_end: u32,
+	double_sided_masked_end: u32,
+	transparent_end: u32,
+	impostor_end: u32,
+	shadow_header: u32,
+	capacity: u32,
+}
+
+main: fn (input: StageInput, shadow_work: ShadowWorkBuild) -> void {
+	let lane: u32 = input.thread_idx;
+	let first_item: u32 = push_constant.shadow_header + SHADOW_WORK_HEADER;
+
+	for (let shadow_phase: u32 = 0; shadow_phase < SHADOW_WORK_PHASES; shadow_phase = shadow_phase + 1) {
+		let first_group: u32 = 0;
+		let end_group: u32 = push_constant.opaque_end;
+		when shadow_phase == 1 {
+			true => {
+				first_group = push_constant.opaque_end;
+				end_group = push_constant.masked_end;
+			}
+			false => {}
+		}
+		when shadow_phase == 2 {
+			true => {
+				first_group = push_constant.masked_end;
+				end_group = push_constant.double_sided_end;
+			}
+			false => {}
+		}
+		when shadow_phase == 3 {
+			true => {
+				first_group = push_constant.double_sided_end;
+				end_group = push_constant.double_sided_masked_end;
+			}
+			false => {}
+		}
+		when shadow_phase == 4 {
+			true => {
+				first_group = push_constant.transparent_end;
+				end_group = push_constant.impostor_end;
+			}
+			false => {}
+		}
+
+		let phase_groups: u32 = end_group - first_group;
+		let run: u32 = (phase_groups + RANGE_LANES - 1) / RANGE_LANES;
+		let start: u32 = min(lane * run, phase_groups);
+		let stop: u32 = min(start + run, phase_groups);
+		let total: vec2u = vec2u(0, 0);
+		for (let i: u32 = start; i < stop; i = i + 1) {
+			total = total + shadow_work.group_items[first_group + i];
+		}
+		lane_totals[lane] = total;
+		workgroup_barrier();
+		for (let distance: u32 = 1; distance < RANGE_LANES; distance = distance * 2) {
+			let earlier: vec2u = vec2u(0, 0);
+			when lane >= distance {
+				true => {
+					earlier = lane_totals[lane - distance];
+				}
+				false => {}
+			}
+			workgroup_barrier();
+			lane_totals[lane] = lane_totals[lane] + earlier;
+			workgroup_barrier();
+		}
+
+		let phase_counts: vec2u = lane_totals[RANGE_LANES - 1];
+		let shared_base: u32 = first_item + phase_counts.x;
+		let offset: vec2u = vec2u(first_item, shared_base) + (lane_totals[lane] - total);
+		workgroup_barrier();
+
+		for (let i: u32 = start; i < stop; i = i + 1) {
+			let g: u32 = first_group + i;
+			let counts: vec2u = shadow_work.group_items[g];
+			shadow_work.group_items[g] = offset;
+			offset = offset + counts;
+		}
+
+		let shared_groups: u32 = (phase_counts.y + 31) / 32;
+		let item_count: u32 = phase_counts.x + shared_groups * 32;
+		when lane == 0 {
+			true => {
+				let drawn_chunks: u32 = min(phase_counts.x, push_constant.capacity - first_item);
+				let shared_room: u32 = 0;
+				when shared_base < push_constant.capacity {
+					true => {
+						shared_room = (push_constant.capacity - shared_base) / 32;
+					}
+					false => {}
+				}
+				let drawn_shared: u32 = min(shared_groups, shared_room);
+				for (let item: u32 = shared_base + phase_counts.y; item < shared_base + drawn_shared * 32; item = item + 1) {
+					shadow_work.work_items[item] = EMPTY_WORK_ITEM;
+				}
+
+				let range: u32 = shadow_phase * 2;
+				let header_base: u32 = push_constant.shadow_header + range * 2;
+				shadow_work.work_items[header_base] = first_item;
+				shadow_work.work_items[header_base + 1] = drawn_chunks;
+				shadow_work.work_items[header_base + 2] = shared_base;
+				shadow_work.work_items[header_base + 3] = drawn_shared;
+				shadow_work.shadow_dispatches[range * 3] = drawn_chunks;
+				shadow_work.shadow_dispatches[range * 3 + 1] = 1;
+				shadow_work.shadow_dispatches[range * 3 + 2] = 1;
+				shadow_work.shadow_dispatches[range * 3 + 3] = drawn_shared;
+				shadow_work.shadow_dispatches[range * 3 + 4] = 1;
+				shadow_work.shadow_dispatches[range * 3 + 5] = 1;
+			}
+			false => {}
+		}
+
+		first_item = min(first_item + item_count, push_constant.capacity);
+	}
+}

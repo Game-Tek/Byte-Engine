@@ -1,0 +1,1 @@
+{"name":"Shadow Work Scatter","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/shadow-work-scatter.besl","push_constants":[{"offset":0,"size":16}]}}

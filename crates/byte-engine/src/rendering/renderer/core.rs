@@ -546,6 +546,8 @@ pub struct Renderer {
 	acquisitions: (u64, SmallVec<[SinkFrame; 16]>),
 	/// The minimum time between presented frames applied to every window; `None` presents on every refresh.
 	present_interval: Option<std::time::Duration>,
+	/// Explicit target frame interval for paced unattended runs; interactive runs use `present_interval.max(refresh_interval)`.
+	target_frame_interval: Option<std::time::Duration>,
 	/// Whether no one watches the windows: they open in the background and render whether or not they can be seen.
 	unattended: bool,
 	/// The player's motion preference, which every sink carries to its passes; see [`Self::set_motion`].
@@ -714,6 +716,7 @@ impl Renderer {
 			app: None,
 			acquisitions: (0, SmallVec::with_capacity(16)),
 			present_interval: None,
+			target_frame_interval: None,
 			unattended,
 			motion: crate::accessibility::MotionPreference::Full,
 			swapchain_images,
@@ -767,8 +770,20 @@ impl Renderer {
 		(renderer, pipeline_compilation_servers)
 	}
 
-	/// Reports the GPU time every counter measured in `frame`, now that the frame completed.
-	fn publish_gpu_metrics(&self, frame: u64) {
+	/// Sets an explicit target frame interval (used by unattended runs that pace themselves without a display refresh).
+	pub(crate) fn set_target_frame_interval(&mut self, interval: Option<std::time::Duration>) {
+		self.target_frame_interval = interval;
+	}
+
+	/// Returns the active frame time budget from the explicit target interval, presentation cap, or fastest display.
+	fn frame_budget(&self) -> Option<std::time::Duration> {
+		self.target_frame_interval
+			.or_else(|| self.present_interval.max(self.refresh_interval()))
+	}
+
+	/// Reports the GPU time every counter measured in `frame`, now that the frame completed, and forwards GPU timings
+	/// to scene pipeline managers for frame-budgeted work scheduling.
+	fn publish_gpu_metrics(&mut self, frame: u64) {
 		let counters = self
 			.frame_counter
 			.iter()
@@ -781,6 +796,17 @@ impl Renderer {
 			}
 		}
 		self.graph.metrics.complete_frame(frame);
+
+		if let Some((frame_counter, _)) = self.frame_counter
+			&& let Some(gpu_frame) = self.graph.context.counter_duration(frame_counter)
+		{
+			let frame_budget = self.frame_budget();
+			let context = &self.graph.context;
+			let read_counter = |counter: ghi::CounterHandle| context.counter_duration(counter);
+			for (_, manager) in &mut self.pipeline_managers {
+				manager.record_frame_timing(frame, gpu_frame, frame_budget, &read_counter);
+			}
+		}
 	}
 
 	/// Connects the resource manager for fusion loading and hot-reload recompilation; pass the returned refreshes to each

@@ -1221,6 +1221,8 @@ impl VisibilityPipelineManager {
 				scene_layout.binder(descriptor_set),
 				mesh_instances_buffer,
 				geometry.primitive_lods,
+				views_buffer.into(),
+				frame_buffer.into(),
 				settings.instance_capacity.instances,
 				settings.instance_capacity.meshlet_groups,
 			);

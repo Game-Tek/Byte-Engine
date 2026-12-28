@@ -566,3 +566,219 @@ pub(super) const RECEIVER_BOUNDS_TILE: u32 = 32;
 pub(super) const RECEIVER_FIT_EXTENT: u32 = 64;
 pub(super) const RECEIVER_FIT_WALL_Z: f32 = 20.0;
 pub(super) const RECEIVER_FIT_WALL_HEIGHT: f32 = 4.0;
+
+/// Executes `shadow-work-count`, `shadow-work-ranges`, and `shadow-work-scatter` in the BESL VM and verifies that:
+/// - out-of-frustum instances and casters narrower than `minimum_caster_extent` produce zero work items,
+/// - transparent phase instances are skipped completely,
+/// - shadow-view coarser LOD selection compacts large fine-LOD instances down to their coarser meshlet count, and
+/// - the camera work prefix `[0..shadow_header]` is never overwritten.
+#[test]
+pub(super) fn shadow_work_culls_by_frustum_extent_transparent_and_shadow_lod() {
+	use super::super::geometry::mesh_dispatch::{RANGE_LANES, SHADOW_WORK_HEADER, SHADOW_WORK_RANGES};
+
+	const GROUP: usize = 128;
+	const SHADOW_HEADER: u32 = 32;
+	const SHADOW_ITEMS: u32 = 64;
+	const TOTAL_CAPACITY: u32 = SHADOW_HEADER + SHADOW_WORK_HEADER as u32 + SHADOW_ITEMS;
+	const DISPATCH_WORDS: usize = SHADOW_WORK_RANGES * 3;
+
+	let (count, ranges, scatter) = (
+		asset!("shadow-work-count.besl"),
+		asset!("shadow-work-ranges.besl"),
+		asset!("shadow-work-scatter.besl"),
+	);
+
+	// 5 instances across opaque (0..4) and transparent (4):
+	// 0: visible large caster with 64 fine meshlets and a coarser shadow LOD with 3 meshlets (error = 0.001)
+	// 1: out-of-frustum caster at x = 50.0 (culled)
+	// 2: tiny caster inside frustum with caster_radius = 0.01 (culled by minimum_caster_extent = 0.1)
+	// 3: visible shared caster with 2 meshlets (kept)
+	// 4: transparent caster inside frustum (skipped because transparent never casts shadows)
+	let mut mesh_instances = count.array_buffer(MESH_INSTANCES, 8);
+	let mut primitive_lods = count.array_buffer(PRIMITIVE_LODS, 8);
+	let write_inst = |buf: &mut Buffer, idx: usize, level: u32, pos: [f32; 3]| {
+		buf.write(Place::from(idx).member("level"), Value::U32(level))
+			.expect("level");
+		buf.write(Place::from(idx).member("surface"), Value::Vec2U([0, 0]))
+			.expect("surface");
+		buf.write(
+			Place::from(idx).member("model"),
+			Value::Mat4x3F([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, pos[0], pos[1], pos[2]]),
+		)
+		.expect("model");
+	};
+	let write_lod = |buf: &mut Buffer, idx: usize, radius: f32, caster_radius: f32, meshlets: u32, error: f32, coarser: u32| {
+		buf.write(
+			Place::from(idx).member("bounds_min_radius"),
+			Value::Vec4F([-radius, -radius, -radius, radius]),
+		)
+		.expect("bounds_min_radius");
+		buf.write(
+			Place::from(idx).member("bounds_extent_caster"),
+			Value::Vec4F([radius * 2.0, radius * 2.0, radius * 2.0, caster_radius]),
+		)
+		.expect("bounds_extent_caster");
+		buf.write(Place::from(idx).member("meshlet_count"), Value::U32(meshlets))
+			.expect("meshlet_count");
+		buf.write(Place::from(idx).member("error"), Value::F32(error))
+			.expect("error");
+		buf.write(Place::from(idx).member("coarser"), Value::U32(coarser))
+			.expect("coarser");
+	};
+
+	write_inst(&mut mesh_instances, 0, 0, [0.0, 0.0, 0.5]);
+	write_inst(&mut mesh_instances, 1, 1, [50.0, 0.0, 0.5]);
+	write_inst(&mut mesh_instances, 2, 2, [0.0, 0.0, 0.5]);
+	write_inst(&mut mesh_instances, 3, 3, [0.0, 0.0, 0.5]);
+	write_inst(&mut mesh_instances, 4, 4, [0.0, 0.0, 0.5]);
+
+	// LOD 0 steps to coarser LOD 5 (3 meshlets, error 0.001 <= allowed).
+	write_lod(&mut primitive_lods, 0, 0.5, 0.5, 64, 0.0, 5);
+	write_lod(&mut primitive_lods, 5, 0.5, 0.5, 3, 0.001, NO_COARSER_LEVEL);
+	write_lod(&mut primitive_lods, 1, 0.5, 0.5, 4, 0.0, NO_COARSER_LEVEL);
+	write_lod(&mut primitive_lods, 2, 0.01, 0.01, 4, 0.0, NO_COARSER_LEVEL);
+	write_lod(&mut primitive_lods, 3, 0.5, 0.5, 2, 0.0, NO_COARSER_LEVEL);
+	write_lod(&mut primitive_lods, 4, 0.5, 0.5, 5, 0.0, NO_COARSER_LEVEL);
+
+	// Phase layout: group 0 = opaque (instances 0..4), group 1 = transparent (instance 4).
+	let mut list = vec![u32::MAX; GROUP * 2];
+	list[0] = 0;
+	list[1] = 1;
+	list[2] = 2;
+	list[3] = 3;
+	list[GROUP] = 4;
+	let phase_ends = [1u32, 1, 1, 1, 2, 2];
+
+	let mut instance_list = count.array_buffer("instance_list", list.len());
+	write_pod_slice(&mut instance_list, &list);
+	let mut entry_items = count.array_buffer("entry_items", list.len());
+	let mut group_items = count.array_buffer("group_items", 2);
+	let mut work_items = ranges.array_buffer("work_items", TOTAL_CAPACITY as usize);
+	// Fill camera prefix `[0..SHADOW_HEADER]` with a sentinel to confirm shadow work never touches it.
+	let mut initial_work = vec![0u32; TOTAL_CAPACITY as usize];
+	initial_work[..SHADOW_HEADER as usize].fill(0xCAFE_BABE);
+	write_pod_slice(&mut work_items, &initial_work);
+	let mut shadow_dispatches = ranges.array_buffer("shadow_dispatches", DISPATCH_WORDS);
+
+	let mut views = count.buffer(VIEWS);
+	views
+		.write(Place::from(1).member("view_projection"), Value::Mat4F(IDENTITY_MATRIX))
+		.expect("vp");
+	views
+		.write(
+			Place::from(1).member("inverse_view"),
+			Value::Mat4x3F([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+		)
+		.expect("inv");
+	let mut frame = count.buffer(FRAME);
+	frame
+		.write("shadow_level_error", Value::F32(2.0))
+		.expect("shadow_level_error");
+
+	let group_lanes = |g: usize| -> [Lane; GROUP] {
+		std::array::from_fn(|l| Lane {
+			thread_idx: l as u32,
+			threadgroup_position: g as u32,
+			..Lane::default()
+		})
+	};
+
+	let mut pc = count.push_constant_buffer();
+	pc.write("entry_count", Value::U32(list.len() as u32)).expect("entry_count");
+	pc.write("transparent_start", Value::U32(phase_ends[3])).expect("ts");
+	pc.write("transparent_end", Value::U32(phase_ends[4])).expect("te");
+	pc.write("view_base", Value::U32(1)).expect("vb");
+	pc.write("view_count", Value::U32(1)).expect("vc");
+	pc.write("minimum_caster_extent", Value::F32(0.1)).expect("mce");
+	pc.write("view_texels", Value::F32(512.0)).expect("vt");
+	for g in 0..2 {
+		let mut d = count.bindings();
+		for (n, b) in [
+			(MESH_INSTANCES, &mut mesh_instances),
+			(PRIMITIVE_LODS, &mut primitive_lods),
+			("instance_list", &mut instance_list),
+			(VIEWS, &mut views),
+			(FRAME, &mut frame),
+			("entry_items", &mut entry_items),
+			("group_items", &mut group_items),
+		] {
+			d.bind_buffer(n, b);
+		}
+		d.bind_push_constant(&mut pc);
+		run_workgroup(&count, d, &group_lanes(g));
+	}
+
+	let mut pc = ranges.push_constant_buffer();
+	for (m, end) in [
+		"opaque_end",
+		"masked_end",
+		"double_sided_end",
+		"double_sided_masked_end",
+		"transparent_end",
+		"impostor_end",
+	]
+	.into_iter()
+	.zip(phase_ends)
+	{
+		pc.write(m, Value::U32(end)).expect(m);
+	}
+	pc.write("shadow_header", Value::U32(SHADOW_HEADER)).expect("sh");
+	pc.write("capacity", Value::U32(TOTAL_CAPACITY)).expect("cap");
+	let mut d = ranges.bindings();
+	for (n, b) in [
+		("group_items", &mut group_items),
+		("work_items", &mut work_items),
+		("shadow_dispatches", &mut shadow_dispatches),
+	] {
+		d.bind_buffer(n, b);
+	}
+	d.bind_push_constant(&mut pc);
+	let range_lanes: [_; RANGE_LANES as usize] = std::array::from_fn(|l| Lane {
+		thread_idx: l as u32,
+		..Lane::default()
+	});
+	run_workgroup(&ranges, d, &range_lanes);
+
+	let mut pc = scatter.push_constant_buffer();
+	pc.write("entry_count", Value::U32(list.len() as u32)).expect("ec");
+	pc.write("transparent_start", Value::U32(phase_ends[3])).expect("ts");
+	pc.write("transparent_end", Value::U32(phase_ends[4])).expect("te");
+	pc.write("capacity", Value::U32(TOTAL_CAPACITY)).expect("cap");
+	for g in 0..2 {
+		let mut d = scatter.bindings();
+		for (n, b) in [
+			("instance_list", &mut instance_list),
+			("entry_items", &mut entry_items),
+			("group_items", &mut group_items),
+			("work_items", &mut work_items),
+		] {
+			d.bind_buffer(n, b);
+		}
+		d.bind_push_constant(&mut pc);
+		run_workgroup(&scatter, d, &group_lanes(g));
+	}
+
+	// Camera prefix untouched.
+	for i in 0..SHADOW_HEADER as usize {
+		assert_eq!(read_u32(&work_items, i), 0xCAFE_BABE, "Camera word {i} modified.");
+	}
+	// Opaque chunks = 0 (instance 0 stepped from 64 down to 3 meshlets -> shared!), opaque shared = 1 workgroup (5 items).
+	assert_eq!(read_u32(&shadow_dispatches, 0), 0, "No large chunk workgroups expected.");
+	assert_eq!(read_u32(&shadow_dispatches, 3), 1, "One shared workgroup for instances 0 and 3.");
+	// All other shadow phases have zero dispatches (transparent instance 4 skipped).
+	for range in 2..SHADOW_WORK_RANGES {
+		assert_eq!(read_u32(&shadow_dispatches, range * 3), 0, "Range {range} should be empty.");
+	}
+	let shared_base = read_u32(&work_items, SHADOW_HEADER as usize + 2) as usize;
+	let emitted: Vec<u32> = (0..5).map(|i| read_u32(&work_items, shared_base + i)).collect();
+	assert_eq!(
+		emitted,
+		vec![0, 1, 2, (3 << 7), (3 << 7) | 1],
+		"Only surviving instances 0 (3 coarse meshlets) and 3 (2 meshlets) should scatter."
+	);
+	assert_eq!(
+		read_u32(&work_items, shared_base + 5),
+		u32::MAX,
+		"Remaining lanes of the shared workgroup should be padded with EMPTY_WORK_ITEM."
+	);
+}

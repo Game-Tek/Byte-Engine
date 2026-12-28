@@ -40,7 +40,13 @@ level and each view's culling.
    `work-ranges.besl` lays out two ranges for each phase: a chunk item for
    every 32 meshlets of each large instance, then an item for every meshlet
    of each small instance, padded with empty items to whole workgroups.
-   `work-scatter.besl` writes the items.
+   `work-scatter.besl` writes the items. Before each shadow render pass,
+   `ShadowWorkDispatch` reuses `entry_items` and `group_items` to run
+   `shadow-work-count.besl`, `shadow-work-ranges.besl`, and
+   `shadow-work-scatter.besl`, culling shadow casters at the instance level
+   against the run's views and writing compact ranges into the tail of
+   `work_items` after the camera's work items so camera visibility IDs stay
+   unchanged.
 2. `record_meshlet_dispatches`, in `render_pass.rs`, dispatches each range
    with `dispatch_meshes_indirect`, which reads the workgroup count the
    ranges pass wrote. The `work_range` push constant names the range, whose

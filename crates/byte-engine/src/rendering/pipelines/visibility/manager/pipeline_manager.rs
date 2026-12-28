@@ -63,6 +63,24 @@ impl PipelineManager for VisibilityPipelineManager {
 		world.adopt_and_check_dirty(frame, sinks, transforms, background, fields)
 	}
 
+	fn record_frame_timing(
+		&mut self,
+		frame: u64,
+		gpu_frame: std::time::Duration,
+		frame_budget: Option<std::time::Duration>,
+		counter_duration: &dyn Fn(ghi::CounterHandle) -> Option<std::time::Duration>,
+	) {
+		let Some(world) = &mut self.world else {
+			return;
+		};
+		let shadow_gpu = world.sink_states.first().map_or(std::time::Duration::ZERO, |state| {
+			state.render_pass.stage_counters().shadow_redraw_duration(counter_duration)
+		});
+		world
+			.shadow_states
+			.observe_frame_gpu(frame, gpu_frame, shadow_gpu, frame_budget);
+	}
+
 	fn prepare<'a>(
 		&'a mut self,
 		frame: &mut ghi::implementation::Frame,
@@ -450,6 +468,9 @@ impl VisibilityWorld {
 			.map(|sink| sink.extent().width() as f32 * sink.extent().height() as f32)
 			.fold(0.0, f32::max);
 		// Plan shadow updates without mutating or cloning `self.shadow_states`; commit only once frame-wide work records.
+		let has_dynamic_casters = !self.scene.render_info.skinning_dispatches.is_empty()
+			|| self.scene.render_info.displacement_chunks != 0
+			|| self.instances_moved;
 		let (shadow_plan, shadow_draws) = debug_span!("Visibility::update_shadow_states").in_scope(|| {
 			self.shadow_states.plan(
 				&shadows,
@@ -458,6 +479,7 @@ impl VisibilityWorld {
 				sink_pixels,
 				self.settings.directional_shadow_map_resolution,
 				self.settings.shadow_update_texels,
+				has_dynamic_casters,
 			)
 		});
 		self.write_views(frame, sinks, &shadow_plan);
@@ -828,6 +850,7 @@ impl VisibilityWorld {
 		}
 		if frame_work_recorded {
 			self.shadow_states.commit(
+				frame.key().frame_index(),
 				shadow_plan,
 				&self.shadow_views,
 				#[cfg(debug_assertions)]

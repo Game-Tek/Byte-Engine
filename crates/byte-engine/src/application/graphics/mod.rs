@@ -550,6 +550,7 @@ impl GraphicsApplication {
 			.filter(|_| unattended.is_none())
 			.map(|rate| std::time::Duration::from_secs_f64(1.0 / rate));
 		renderer.set_present_interval(present_interval);
+		renderer.set_target_frame_interval(unattended);
 		let simulation_step =
 			parse_rate_hz(application.get_parameter("simulation-rate")).map(|rate| MediaTime::from_seconds_f64(1.0 / rate));
 		let render_on_demand = application

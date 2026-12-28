@@ -412,6 +412,21 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 			asset_source!("directional-shadow-cascade-fit.besl"),
 			Settings::compute(Extent::line(4)),
 		),
+		(
+			"shadow_work_count",
+			asset_source!("shadow-work-count.besl"),
+			Settings::compute(Extent::line(128)),
+		),
+		(
+			"shadow_work_ranges",
+			asset_source!("shadow-work-ranges.besl"),
+			Settings::compute(Extent::line(64)),
+		),
+		(
+			"shadow_work_scatter",
+			asset_source!("shadow-work-scatter.besl"),
+			Settings::compute(Extent::line(128)),
+		),
 		("surfel_count", asset_source!("surfel-count.besl"), surfel_slots()),
 		("surfel_scan_groups", asset_source!("surfel-scan-groups.besl"), surfel_slots()),
 		(

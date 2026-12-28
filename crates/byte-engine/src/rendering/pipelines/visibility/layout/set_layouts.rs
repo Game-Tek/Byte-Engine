@@ -100,6 +100,7 @@ pub(crate) fn layers(features: VisibilityFeatures, ray_tracing: bool) -> Vec<Lay
 		FOG_LIGHT,
 		SKINNING,
 		WORK_BUILD,
+		SHADOW_WORK_BUILD,
 		SUN_VISIBILITY,
 		DIRECTIONAL_SHADOWS,
 		VIRTUAL_SHADOW_SAMPLING,
@@ -239,6 +240,9 @@ layouts! {
 	/// The set the passes that build the frame's mesh work read the instance list and write the work items through.
 	/// See [`super::super::geometry::mesh_dispatch::MeshWork`].
 	WORK_BUILD, "layouts::work_build::WorkBuild", "work-count";
+	/// The set the passes that cull shadow casters per shadow run read views/instances and write shadow work items through.
+	/// See [`super::super::geometry::mesh_dispatch::MeshWork`].
+	SHADOW_WORK_BUILD, "layouts::shadow_work_build::ShadowWorkBuild", "shadow-work-count";
 	/// The settings the SSGI trace and its temporal filter share.
 	SSGI, "layouts::ssgi::Ssgi", "ssgi-temporal";
 	SSGI_TRACE, "layouts::ssgi_trace::SsgiTrace", "ssgi-trace";

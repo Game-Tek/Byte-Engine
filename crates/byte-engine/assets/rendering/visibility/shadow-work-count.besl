@@ -1,0 +1,260 @@
+// Culls shadow-casting instances at the instance level against a shadow run's active views (frustum, minimum caster
+// extent, and shadow-view LOD selection) and computes per-workgroup (chunks, shared) counts and prefix offsets so
+// culled instances and excess fine-LOD meshlet chunks never launch task workgroups.
+
+use ::byte_engine::rendering::visibility::layouts::scene_records::*;
+use ::byte_engine::rendering::visibility::layouts::work_build::*;
+use ::byte_engine::rendering::visibility::layouts::shadow_work_build::*;
+
+MAX_SHADOW_RUN_VIEWS: const u32 = 6;
+
+// Precomputed normalized frustum planes (6 per view) and view parameters cached once per workgroup.
+cached_frustum: workgroup<vec4f, 36>;
+cached_eye: workgroup<vec3f, 6>;
+cached_row0_len: workgroup<f32, 6>;
+cached_view_scale: workgroup<f32, 6>;
+cached_is_perspective: workgroup<u32, 6>;
+// Hillis-Steele inclusive prefix sum of `(chunks, shared)` across all 128 lanes.
+wg_prefix: workgroup<vec2u, 128>;
+
+push_constant: push_constant {
+	entry_count: u32,
+	transparent_start: u32,
+	transparent_end: u32,
+	view_base: u32,
+	view_count: u32,
+	minimum_caster_extent: f32,
+	view_texels: f32,
+}
+
+normalize_plane: fn(plane: vec4f) -> vec4f {
+	let normal: vec3f = vec3f(plane.x, plane.y, plane.z);
+	let scale: f32 = inversesqrt(max(dot(normal, normal), 0.000000000001));
+	return plane * scale;
+}
+
+sphere_is_visible_planes: fn(plane_base: u32, sphere: vec4f) -> bool {
+	let c: vec3f = vec3f(sphere.x, sphere.y, sphere.z);
+	let neg_r: f32 = 0.0 - sphere.w;
+	let p0: vec4f = cached_frustum[plane_base];
+	when dot(c, vec3f(p0.x, p0.y, p0.z)) + p0.w < neg_r { true => { return false; } false => {} }
+	let p1: vec4f = cached_frustum[plane_base + 1];
+	when dot(c, vec3f(p1.x, p1.y, p1.z)) + p1.w < neg_r { true => { return false; } false => {} }
+	let p2: vec4f = cached_frustum[plane_base + 2];
+	when dot(c, vec3f(p2.x, p2.y, p2.z)) + p2.w < neg_r { true => { return false; } false => {} }
+	let p3: vec4f = cached_frustum[plane_base + 3];
+	when dot(c, vec3f(p3.x, p3.y, p3.z)) + p3.w < neg_r { true => { return false; } false => {} }
+	let p4: vec4f = cached_frustum[plane_base + 4];
+	when dot(c, vec3f(p4.x, p4.y, p4.z)) + p4.w < neg_r { true => { return false; } false => {} }
+	let p5: vec4f = cached_frustum[plane_base + 5];
+	return dot(c, vec3f(p5.x, p5.y, p5.z)) + p5.w >= neg_r;
+}
+
+main: fn (input: StageInput, shadow_work: ShadowWorkBuild) -> void {
+	let group: u32 = threadgroup_position();
+	let lane: u32 = input.thread_idx;
+	let entry: u32 = group * WORK_GROUP_ENTRIES + lane;
+
+	// Transparent phase does not cast shadows; skip its groups completely.
+	when group >= push_constant.transparent_start && group < push_constant.transparent_end {
+		true => {
+			return;
+		}
+		false => {}
+	}
+
+	let view_count: u32 = min(push_constant.view_count, MAX_SHADOW_RUN_VIEWS);
+	when lane < view_count {
+		true => {
+			let v: View = shadow_work.views.views[push_constant.view_base + lane];
+			let m: mat4f = v.view_projection;
+			let row0: vec4f = vec4f(m[0].x, m[1].x, m[2].x, m[3].x);
+			let row1: vec4f = vec4f(m[0].y, m[1].y, m[2].y, m[3].y);
+			let row2: vec4f = vec4f(m[0].z, m[1].z, m[2].z, m[3].z);
+			let row3: vec4f = vec4f(m[0].w, m[1].w, m[2].w, m[3].w);
+			let pbase: u32 = lane * 6;
+			cached_frustum[pbase] = normalize_plane(row3 + row0);
+			cached_frustum[pbase + 1] = normalize_plane(row3 - row0);
+			cached_frustum[pbase + 2] = normalize_plane(row3 - row1);
+			cached_frustum[pbase + 3] = normalize_plane(row3 + row1);
+			cached_frustum[pbase + 4] = normalize_plane(row2);
+			cached_frustum[pbase + 5] = normalize_plane(row3 - row2);
+			cached_eye[lane] = v.inverse_view[3];
+			let r0_sq: f32 = dot(vec3f(row0.x, row0.y, row0.z), vec3f(row0.x, row0.y, row0.z));
+			let r1_sq: f32 = dot(vec3f(row1.x, row1.y, row1.z), vec3f(row1.x, row1.y, row1.z));
+			cached_row0_len[lane] = sqrt(r0_sq);
+			cached_view_scale[lane] = sqrt(max(r0_sq, r1_sq));
+			let rw_sq: f32 = dot(vec3f(row3.x, row3.y, row3.z), vec3f(row3.x, row3.y, row3.z));
+			let is_persp: u32 = 0;
+			when rw_sq > 0.5 {
+				true => {
+					is_persp = 1;
+				}
+				false => {}
+			}
+			cached_is_perspective[lane] = is_persp;
+		}
+		false => {}
+	}
+	workgroup_barrier();
+
+	let chunks: u32 = 0;
+	let shared: u32 = 0;
+	when entry < push_constant.entry_count {
+		true => {
+			let instance: u32 = shadow_work.instance_list[entry];
+			when instance != EMPTY_WORK_ITEM {
+				true => {
+					let mesh_instance: MeshInstance = shadow_work.mesh_instances[instance];
+					when (mesh_instance.level & MESH_INSTANCE_FLAG_HIDDEN) == 0 {
+						true => {
+							let lod: PrimitiveLod = shadow_work.primitive_lods[mesh_instance.level & MESH_INSTANCE_LEVEL_MASK];
+							when lod.meshlet_count > 0 {
+								true => {
+									let deformed: bool = (mesh_instance.level & MESH_INSTANCE_FLAG_DEFORMED) != 0;
+									let unbounded: bool = deformation_is_unbounded(mesh_instance.level, mesh_instance.surface);
+									let max_meshlets: u32 = 0;
+									when unbounded {
+										true => {
+											max_meshlets = lod.meshlet_count;
+										}
+										false => {
+											let bound: f32 = deformation_bound(mesh_instance.level, mesh_instance.surface);
+											let scale: f32 = model_scale(mesh_instance.model);
+											let local_sphere: vec4f = lod_bounding_sphere(lod);
+											let world_center: vec3f = mesh_instance.model * vec4f(local_sphere.x, local_sphere.y, local_sphere.z, 1.0);
+											let instance_sphere: vec4f = vec4f(world_center.x, world_center.y, world_center.z, local_sphere.w * scale + bound);
+											let device_error: f32 = 0.0;
+											when push_constant.view_texels > 0.0 && deformed == false {
+												true => {
+													device_error = shadow_work.frame.shadow_level_error * 2.0 / push_constant.view_texels;
+												}
+												false => {}
+											}
+											for (let view_offset: u32 = 0; view_offset < view_count; view_offset = view_offset + 1) {
+												let view_level: PrimitiveLod = lod;
+												let view_sphere: vec4f = instance_sphere;
+												when device_error > 0.0 && lod.coarser != NO_COARSER_LEVEL {
+													true => {
+														let allowed_error: f32 = device_error / cached_view_scale[view_offset];
+														when cached_is_perspective[view_offset] != 0 {
+															true => {
+																allowed_error = allowed_error * max(length(vec3f(instance_sphere.x, instance_sphere.y, instance_sphere.z) - cached_eye[view_offset]) - instance_sphere.w, 0.0);
+															}
+															false => {}
+														}
+														let stepped: bool = false;
+														for (let steps: u32 = 0; steps < MAX_LEVEL_STEPS; steps = steps + 1) {
+															when view_level.coarser == NO_COARSER_LEVEL {
+																true => {
+																	break;
+																}
+																false => {}
+															}
+															let coarser: PrimitiveLod = shadow_work.primitive_lods[view_level.coarser];
+															when coarser.error * scale <= allowed_error {
+																true => {
+																	view_level = coarser;
+																	stepped = true;
+																}
+																false => {
+																	break;
+																}
+															}
+														}
+														when stepped {
+															true => {
+																let ls: vec4f = lod_bounding_sphere(view_level);
+																let wc: vec3f = mesh_instance.model * vec4f(ls.x, ls.y, ls.z, 1.0);
+																view_sphere = vec4f(wc.x, wc.y, wc.z, ls.w * scale + bound);
+															}
+															false => {}
+														}
+													}
+													false => {}
+												}
+												let shows: bool = sphere_is_visible_planes(view_offset * 6, view_sphere);
+												when shows && push_constant.minimum_caster_extent > 0.0 {
+													true => {
+														shows = 2.0 * view_level.bounds_extent_caster.w * scale * cached_row0_len[view_offset] >= push_constant.minimum_caster_extent;
+													}
+													false => {}
+												}
+												when shows {
+													true => {
+														max_meshlets = max(max_meshlets, view_level.meshlet_count);
+													}
+													false => {}
+												}
+											}
+										}
+									}
+									when max_meshlets > 0 {
+										true => {
+											when max_meshlets > SHARED_INSTANCE_MESHLETS {
+												true => {
+													chunks = (max_meshlets + 31) / 32;
+												}
+												false => {
+													shared = max_meshlets;
+												}
+											}
+										}
+										false => {}
+									}
+								}
+								false => {}
+							}
+						}
+						false => {}
+					}
+				}
+				false => {}
+			}
+		}
+		false => {}
+	}
+
+	let my_counts: vec2u = vec2u(chunks, shared);
+	wg_prefix[lane] = my_counts;
+	workgroup_barrier();
+	for (let offset: u32 = 1; offset < WORK_GROUP_ENTRIES; offset = offset * 2) {
+		let earlier: vec2u = vec2u(0, 0);
+		when lane >= offset {
+			true => {
+				earlier = wg_prefix[lane - offset];
+			}
+			false => {}
+		}
+		workgroup_barrier();
+		wg_prefix[lane] = wg_prefix[lane] + earlier;
+		workgroup_barrier();
+	}
+
+	when lane == WORK_GROUP_ENTRIES - 1 {
+		true => {
+			shadow_work.group_items[group] = wg_prefix[lane];
+		}
+		false => {}
+	}
+	when entry < push_constant.entry_count {
+		true => {
+			let out: u32 = 0;
+			when chunks != 0 {
+				true => {
+					let local_off: u32 = wg_prefix[lane].x - chunks;
+					out = (chunks << 16) | local_off;
+				}
+				false => when shared != 0 {
+					true => {
+						let local_off: u32 = wg_prefix[lane].y - shared;
+						out = (1 << 27) | (shared << 16) | local_off;
+					}
+					false => {}
+				}
+			}
+			shadow_work.entry_items[entry] = out;
+		}
+		false => {}
+	}
+}

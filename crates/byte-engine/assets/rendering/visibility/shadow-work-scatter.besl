@@ -1,0 +1,59 @@
+// Scatters each surviving shadow caster's work items directly to its shadow work range in O(1) per thread.
+
+use ::byte_engine::rendering::visibility::layouts::scene_records::*;
+use ::byte_engine::rendering::visibility::layouts::work_build::*;
+use ::byte_engine::rendering::visibility::layouts::shadow_work_build::*;
+
+push_constant: push_constant {
+	entry_count: u32,
+	transparent_start: u32,
+	transparent_end: u32,
+	capacity: u32,
+}
+
+main: fn (input: StageInput, shadow_work: ShadowWorkBuild) -> void {
+	let group: u32 = threadgroup_position();
+	when group >= push_constant.transparent_start && group < push_constant.transparent_end {
+		true => {
+			return;
+		}
+		false => {}
+	}
+	let lane: u32 = input.thread_idx;
+	let entry: u32 = group * WORK_GROUP_ENTRIES + lane;
+	when entry >= push_constant.entry_count {
+		true => {
+			return;
+		}
+		false => {}
+	}
+	let packed: u32 = shadow_work.entry_items[entry];
+	when packed == 0 {
+		true => {
+			return;
+		}
+		false => {}
+	}
+	let is_shared: u32 = (packed >> 27) & 1;
+	let count: u32 = (packed >> 16) & 2047;
+	let local_offset: u32 = packed & 65535;
+	let group_base: vec2u = shadow_work.group_items[group];
+	let base: u32 = group_base.x + local_offset;
+	when is_shared != 0 {
+		true => {
+			base = group_base.y + local_offset;
+		}
+		false => {}
+	}
+	let instance: u32 = shadow_work.instance_list[entry];
+
+	for (let index: u32 = 0; index < count; index = index + 1) {
+		let item: u32 = base + index;
+		when item < push_constant.capacity {
+			true => {
+				shadow_work.work_items[item] = (instance << 7) | index;
+			}
+			false => {}
+		}
+	}
+}

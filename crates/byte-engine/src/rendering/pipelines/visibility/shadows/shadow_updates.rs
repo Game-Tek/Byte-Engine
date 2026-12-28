@@ -37,6 +37,24 @@ pub(crate) const RESERVED_CASCADES: usize = 1;
 pub(crate) const DEFAULT_SHADOW_UPDATE_TEXELS: u64 = 7_340_032;
 /// Relative importance weight applied to far cascades (2 and 3) when competing against cascade 1 for the update budget.
 const FAR_CASCADE_IMPORTANCE_WEIGHT: f32 = 0.25;
+/// Rolling window of completed frames used to estimate peak non-shadow GPU time.
+const GPU_HISTORY_WINDOW: usize = 8;
+/// Ring buffer capacity mapping recently submitted frame indices to the shadow maps they drew.
+const SUBMITTED_RING_LEN: usize = 8;
+/// Fixed safety margin (ms) reserved below the frame budget for Metal pass overlap, OS compositing, and DVFS jitter.
+const SHADOW_SAFETY_MARGIN_MS: f32 = 0.75;
+/// Multiplicative safety pad applied to predicted shadow redraw durations.
+const SHADOW_COST_PAD: f32 = 1.15;
+/// Maximum upward non-shadow GPU trend padding (ms) added to absorb 2–3 frames of pipeline feedback latency.
+const MAX_TREND_PAD_MS: f32 = 1.0;
+/// Target redraw cadence (frames) for moving (`ViewChanged`) directional cascades 0..3 under time-budgeted scheduling.
+const MOVING_CASCADE_PERIODS: [f32; SHADOW_CASCADE_COUNT] = [1.0, 2.0, 6.0, 6.0];
+/// Target redraw cadence (frames) for stationary (`Current`) directional cascades 0..3 when dynamic casters exist.
+const STATIC_CASCADE_PERIODS: [f32; SHADOW_CASCADE_COUNT] = [4.0, 8.0, 16.0, 16.0];
+/// Initial conservative cost estimates (ms) per directional cascade before the first measured redraws complete.
+const INITIAL_CASCADE_COSTS_MS: [f32; SHADOW_CASCADE_COUNT] = [0.4, 0.9, 1.5, 1.0];
+/// Initial conservative cost estimate (ms) per local shadow map (cone or point face).
+const INITIAL_LOCAL_COST_MS: f32 = 0.35;
 /// The most maps that compete for one frame's budget: all cascades per sun, every cone map, and every point cube face.
 pub(crate) const MAX_UPDATE_CANDIDATES: usize = SHADOW_CASCADE_COUNT * MAX_DIRECTIONAL_SHADOW_COUNT
 	+ MAX_CONE_SHADOW_COUNT
@@ -405,6 +423,276 @@ impl ShadowUpdatePlan {
 	}
 }
 
+/// Records which shadow maps one submitted GPU frame drew so completed GPU timings can be attributed back to them.
+#[derive(Clone, Copy, Default)]
+struct SubmittedShadowFrame {
+	frame: u64,
+	cascades: u16,
+	local_maps: u16,
+	valid: bool,
+}
+
+/// The `ShadowTimeBudget` struct tracks completed GPU frame and shadow timings to bound shadow redraws within the active
+/// frame refresh budget without starving far cascades.
+#[derive(Clone, Copy)]
+struct ShadowTimeBudget {
+	non_shadow_ms: [f32; GPU_HISTORY_WINDOW],
+	non_shadow_count: usize,
+	non_shadow_cursor: usize,
+	cascade_cost_ms: [f32; SHADOW_CASCADE_COUNT],
+	local_cost_ms: f32,
+	frame_budget_ms: Option<f32>,
+	submitted: [SubmittedShadowFrame; SUBMITTED_RING_LEN],
+	submitted_cursor: usize,
+}
+
+impl Default for ShadowTimeBudget {
+	fn default() -> Self {
+		Self {
+			non_shadow_ms: [0.0; GPU_HISTORY_WINDOW],
+			non_shadow_count: 0,
+			non_shadow_cursor: 0,
+			cascade_cost_ms: INITIAL_CASCADE_COSTS_MS,
+			local_cost_ms: INITIAL_LOCAL_COST_MS,
+			frame_budget_ms: None,
+			submitted: [SubmittedShadowFrame::default(); SUBMITTED_RING_LEN],
+			submitted_cursor: 0,
+		}
+	}
+}
+
+impl ShadowTimeBudget {
+	/// Remembers the shadow maps submitted in `frame` so completed GPU counters can update per-map cost estimates.
+	fn record_submission(&mut self, frame: u64, cascades: u16, local_maps: u16) {
+		self.submitted[self.submitted_cursor] = SubmittedShadowFrame {
+			frame,
+			cascades,
+			local_maps,
+			valid: true,
+		};
+		self.submitted_cursor = (self.submitted_cursor + 1) % SUBMITTED_RING_LEN;
+	}
+
+	/// Ingests one completed frame's GPU duration and shadow stage duration, updating the non-shadow peak window and
+	/// per-cascade cost estimators.
+	fn observe_completed(
+		&mut self,
+		frame: u64,
+		gpu_frame: std::time::Duration,
+		shadow_gpu: std::time::Duration,
+		frame_budget: Option<std::time::Duration>,
+	) {
+		self.frame_budget_ms = frame_budget
+			.map(|d| d.as_secs_f32() * 1000.0)
+			.filter(|ms| ms.is_finite() && *ms > 0.0);
+		let gpu_ms = gpu_frame.as_secs_f32() * 1000.0;
+		let shadow_ms = shadow_gpu.as_secs_f32() * 1000.0;
+		if !gpu_ms.is_finite() || gpu_ms <= 0.0 {
+			return;
+		}
+		let non_shadow = (gpu_ms - shadow_ms.max(0.0)).max(0.0);
+		self.non_shadow_ms[self.non_shadow_cursor] = non_shadow;
+		self.non_shadow_cursor = (self.non_shadow_cursor + 1) % GPU_HISTORY_WINDOW;
+		self.non_shadow_count = (self.non_shadow_count + 1).min(GPU_HISTORY_WINDOW);
+
+		if !shadow_ms.is_finite() || shadow_ms <= 0.0 {
+			return;
+		}
+		let Some(submitted) = self
+			.submitted
+			.iter()
+			.find(|entry| entry.valid && entry.frame == frame)
+			.copied()
+		else {
+			return;
+		};
+		let cascade_bits = submitted.cascades;
+		let cascade_count = cascade_bits.count_ones();
+		let local_count = submitted.local_maps;
+		if cascade_count == 1 && local_count == 0 {
+			let layer = cascade_bits.trailing_zeros() as usize;
+			let cascade = layer % SHADOW_CASCADE_COUNT;
+			let prev = self.cascade_cost_ms[cascade];
+			// Fast-attack / slow-release EMA respects sudden cost climbs immediately while relaxing smoothly.
+			let alpha = if shadow_ms > prev { 0.45 } else { 0.20 };
+			self.cascade_cost_ms[cascade] = (prev + alpha * (shadow_ms - prev)).clamp(0.05, 10.0);
+		} else if cascade_count == 0 && local_count > 0 {
+			let per_map = shadow_ms / f32::from(local_count);
+			let prev = self.local_cost_ms;
+			let alpha = if per_map > prev { 0.40 } else { 0.20 };
+			self.local_cost_ms = (prev + alpha * (per_map - prev)).clamp(0.05, 10.0);
+		} else if cascade_count > 0 || local_count > 0 {
+			// Multiple maps drew together: scale each participating map's estimate gently toward the measured sum.
+			let mut expected = f32::from(local_count) * self.local_cost_ms;
+			let mut bits = cascade_bits;
+			while bits != 0 {
+				let layer = bits.trailing_zeros() as usize;
+				bits &= bits - 1;
+				expected += self.cascade_cost_ms[layer % SHADOW_CASCADE_COUNT];
+			}
+			let ratio = (shadow_ms / expected.max(0.1)).clamp(0.5, 2.0);
+			let mut bits = cascade_bits;
+			while bits != 0 {
+				let layer = bits.trailing_zeros() as usize;
+				bits &= bits - 1;
+				let c = layer % SHADOW_CASCADE_COUNT;
+				let target = (self.cascade_cost_ms[c] * ratio).clamp(0.05, 10.0);
+				self.cascade_cost_ms[c] += 0.25 * (target - self.cascade_cost_ms[c]);
+			}
+			if local_count > 0 {
+				let target = (self.local_cost_ms * ratio).clamp(0.05, 10.0);
+				self.local_cost_ms += 0.25 * (target - self.local_cost_ms);
+			}
+		}
+	}
+
+	/// Returns the GPU time (ms) available for shadow redraws this frame, or `None` when no budget/history exists yet.
+	fn available_shadow_ms(&self) -> Option<f32> {
+		let budget = self.frame_budget_ms?;
+		if self.non_shadow_count == 0 {
+			return None;
+		}
+		let latest = self.non_shadow_ms[(self.non_shadow_cursor + GPU_HISTORY_WINDOW - 1) % GPU_HISTORY_WINDOW];
+		// Use the second-highest non-shadow time across the window (once at least 4 samples exist) maxed with the
+		// latest frame so a single-frame OS/warmup spike recovers in one frame while sustained heavy stretches and
+		// upward climbs stay guarded.
+		let mut highest = 0.0f32;
+		let mut second = 0.0f32;
+		for &sample in &self.non_shadow_ms[..self.non_shadow_count] {
+			if sample >= highest {
+				second = highest;
+				highest = sample;
+			} else if sample > second {
+				second = sample;
+			}
+		}
+		let base_non_shadow = if self.non_shadow_count >= 4 {
+			second.max(latest)
+		} else {
+			highest
+		};
+		// Positive trend over the last 3 completed frames pads against the 2–3 frame GPU pipeline latency blind spot.
+		let trend = if self.non_shadow_count >= 3 {
+			let two_ago = self.non_shadow_ms[(self.non_shadow_cursor + GPU_HISTORY_WINDOW - 3) % GPU_HISTORY_WINDOW];
+			(latest - two_ago).clamp(0.0, MAX_TREND_PAD_MS)
+		} else {
+			0.0
+		};
+		Some((budget - base_non_shadow - trend - SHADOW_SAFETY_MARGIN_MS).max(0.0))
+	}
+
+	/// Predicts the GPU cost (ms) of redrawing `unit` given its `age`, applying a 15% safety pad that relaxes toward
+	/// `1.0x` (never below the measured cost) after extended skips so a stale margin never locks out a cascade.
+	fn predicted_cost_ms(&self, unit: Unit, age: u32) -> f32 {
+		let base = match unit {
+			Unit::Cascade { cascade, .. } => self.cascade_cost_ms[cascade],
+			Unit::Cone(_) | Unit::PointFace { .. } => self.local_cost_ms,
+		};
+		let decay = if age > 16 {
+			((age - 16) as f32 / 64.0).min(1.0)
+		} else {
+			0.0
+		};
+		let pad = SHADOW_COST_PAD - (SHADOW_COST_PAD - 1.0) * decay;
+		(base * pad).max(0.20)
+	}
+}
+
+/// Time-budgeted candidate for [`schedule_updates_timed`].
+#[derive(Clone, Copy)]
+struct TimedCandidate {
+	unit: Unit,
+	tier: UpdateTier,
+	age: u32,
+	importance: f32,
+	texels: u64,
+	cost_ms: f32,
+}
+
+/// Schedules shadow updates within both `available_ms` (real GPU frame headroom) and `available_texels`, ranking
+/// `NotDrawn` first, then `ViewChanged` by overdue ratio (`(age + 1) / target_period`), then `Current` (only when
+/// dynamic casters exist and the cascade reached its stationary cadence). Caps non-cascade-0 directional redraws to at
+/// most one per frame to spread cost evenly.
+fn schedule_updates_timed(
+	candidates: &[TimedCandidate],
+	available_ms: f32,
+	available_texels: u64,
+	has_dynamic_casters: bool,
+) -> (SmallVec<[bool; SHADOW_MAPS_INLINE]>, u64) {
+	let mut drawn = SmallVec::from_elem(false, candidates.len());
+	let target_period = |c: &TimedCandidate| match (c.unit, c.tier) {
+		(Unit::Cascade { cascade, .. }, UpdateTier::ViewChanged) => MOVING_CASCADE_PERIODS[cascade],
+		(Unit::Cascade { cascade, .. }, UpdateTier::Current) => STATIC_CASCADE_PERIODS[cascade],
+		(_, UpdateTier::ViewChanged) => 4.0,
+		(_, UpdateTier::Current) => 16.0,
+		(_, UpdateTier::NotDrawn) => 1.0,
+	};
+	let eligible = |c: &TimedCandidate| match c.tier {
+		UpdateTier::NotDrawn => true,
+		UpdateTier::ViewChanged => (c.age + 1) as f32 >= target_period(c),
+		UpdateTier::Current => has_dynamic_casters && (c.age + 1) as f32 >= target_period(c),
+	};
+	let urgency = |c: &TimedCandidate| match c.tier {
+		UpdateTier::NotDrawn => c.importance.max(1.0) + c.age as f32,
+		UpdateTier::ViewChanged | UpdateTier::Current => {
+			let overdue = (c.age + 1) as f32 / target_period(c);
+			// Tie-break equal overdue ratios toward nearer cascades / higher pixel coverage.
+			let near_bias = match c.unit {
+				Unit::Cascade { cascade, .. } => (SHADOW_CASCADE_COUNT - cascade) as f32 * 1e-3,
+				Unit::Cone(_) | Unit::PointFace { .. } => c.importance * 1e-9,
+			};
+			overdue + near_bias
+		}
+	};
+
+	let mut order: SmallVec<[usize; SHADOW_MAPS_INLINE]> = (0..candidates.len())
+		.filter(|&i| eligible(&candidates[i]))
+		.collect();
+	order.sort_by(|&a, &b| {
+		let (a, b) = (&candidates[a], &candidates[b]);
+		a.tier.cmp(&b.tier).then(urgency(b).total_cmp(&urgency(a)))
+	});
+
+	let mut remaining_ms = available_ms;
+	let mut remaining_texels = available_texels;
+	let mut drew_any_cascade = false;
+	let mut drew_heavy_cascade = false;
+	let mut drew_non_reserved_cascade = false;
+	for &index in &order {
+		let c = &candidates[index];
+		let is_cascade = matches!(c.unit, Unit::Cascade { .. });
+		let is_non_reserved = matches!(c.unit, Unit::Cascade { cascade, .. } if cascade >= RESERVED_CASCADES);
+		// Heavy far cascades (2 and 3) never pair with other directional cascades in the same frame so cost stays
+		// even across frames and each run avoids two separate render passes; near cascades (0 and 1) can still merge.
+		let is_heavy = matches!(c.unit, Unit::Cascade { cascade, .. } if cascade >= 2);
+		if is_cascade && drew_heavy_cascade {
+			continue;
+		}
+		if is_heavy && drew_any_cascade {
+			continue;
+		}
+		if is_non_reserved && drew_non_reserved_cascade {
+			continue;
+		}
+		if c.texels > remaining_texels || c.cost_ms > remaining_ms {
+			continue;
+		}
+		remaining_ms -= c.cost_ms;
+		remaining_texels -= c.texels;
+		drawn[index] = true;
+		if is_cascade {
+			drew_any_cascade = true;
+		}
+		if is_heavy {
+			drew_heavy_cascade = true;
+		}
+		if is_non_reserved {
+			drew_non_reserved_cascade = true;
+		}
+	}
+	(drawn, remaining_texels)
+}
+
 /// The `ShadowMapStates` struct remembers what every shadow map was drawn with, so a map that doesn't draw this frame
 /// keeps its view and its contents.
 ///
@@ -426,10 +714,25 @@ pub(crate) struct ShadowMapStates {
 	/// competed, so a budget smaller than one map still draws that map every few frames, and an idle stretch can't save
 	/// up a burst of draws.
 	carried_texels: u64,
+	/// Completed-frame GPU timing history and per-map cost estimates for frame-time-budgeted scheduling.
+	time_budget: ShadowTimeBudget,
 }
 
 impl ShadowMapStates {
-	/// Matches the maps to `selection`, chooses the ones that draw this frame within `budget` texels, and returns a
+	/// Feeds one completed GPU frame's total and shadow durations into the time-budgeted shadow scheduler.
+	pub(crate) fn observe_frame_gpu(
+		&mut self,
+		frame: u64,
+		gpu_frame: std::time::Duration,
+		shadow_gpu: std::time::Duration,
+		frame_budget: Option<std::time::Duration>,
+	) {
+		self.time_budget
+			.observe_completed(frame, gpu_frame, shadow_gpu, frame_budget);
+	}
+
+	/// Matches the maps to `selection`, chooses the ones that draw this frame within `budget` texels (and within real
+	/// GPU frame headroom whenever GPU timings and a display/target refresh budget are available), and returns a
 	/// [`ShadowUpdatePlan`] plus the maps to draw without mutating `self`.
 	///
 	/// Apply the returned plan with [`Self::commit`] once the frame records the draws.
@@ -440,6 +743,7 @@ impl ShadowMapStates {
 	/// `layout` is the layout the images take this frame; an image whose size changes loses its maps. `views` holds
 	/// every map's view this frame. A sun's cascades count the pixels of `sink_pixels`, the largest sink, as their
 	/// importance, and cost `cascade_resolution` squared texels each.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn plan(
 		&self,
 		selection: &ShadowLightSelection<'_>,
@@ -448,6 +752,7 @@ impl ShadowMapStates {
 		sink_pixels: f32,
 		cascade_resolution: u32,
 		budget: u64,
+		has_dynamic_casters: bool,
 	) -> (ShadowUpdatePlan, ShadowDraws) {
 		let directional_kept = self.layout.suns == layout.suns;
 		let mut sun_indices = [None; MAX_DIRECTIONAL_SHADOW_COUNT];
@@ -536,46 +841,96 @@ impl ShadowMapStates {
 			cascade_suns <= layout.suns,
 			"The shadow images hold fewer suns than the selection."
 		);
-		// When the reservation itself cannot fit, rotate all cascades instead of overspending
-		// or permanently favoring the first sun.
-		let reserved = if cascade_texels * (cascade_suns * RESERVED_CASCADES) as u64 <= budget {
-			RESERVED_CASCADES
-		} else {
-			0
-		};
-		let always_drawn = (0..cascade_suns)
-			.flat_map(|slot| (0..reserved).map(move |index| cascade(slot, index)))
-			.collect::<SmallVec<[Unit; SHADOW_MAPS_INLINE]>>();
-		// Every competing map with its importance and texels. Far cascades (2 and 3) carry a lower weight so cascade 1
-		// refreshes more frequently than distant cascades under steady-state staggering.
-		let competing = (0..cascade_suns)
-			.flat_map(|slot| (reserved..SHADOW_CASCADE_COUNT).map(move |index| (slot, index)))
-			.map(|(slot, index)| {
-				let weight = if index >= 2 { FAR_CASCADE_IMPORTANCE_WEIGHT } else { 1.0 };
-				(cascade(slot, index), sink_pixels * weight, cascade_texels)
-			})
-			.chain(
-				selection
-					.cones
+		let (always_drawn, competing, drawn, carried_texels, frame_share) =
+			if let Some(available_ms) = self.time_budget.available_shadow_ms() {
+				// Time-budgeted mode: every map (including cascade 0) competes against real GPU frame headroom so an
+				// overdue far cascade can claim the frame's headroom instead of starving behind cascade 0.
+				let all_units: SmallVec<[(Unit, f32, u64); SHADOW_MAPS_INLINE]> = (0..cascade_suns)
+					.flat_map(|slot| (0..SHADOW_CASCADE_COUNT).map(move |index| (slot, index)))
+					.map(|(slot, index)| {
+						let weight = if index >= 2 { FAR_CASCADE_IMPORTANCE_WEIGHT } else { 1.0 };
+						(cascade(slot, index), sink_pixels * weight, cascade_texels)
+					})
+					.chain(
+						selection
+							.cones
+							.iter()
+							.enumerate()
+							.map(|(position, cone)| (Unit::Cone(position), cone.importance, class_texels(cone.size_class))),
+					)
+					.chain(selection.points.iter().enumerate().flat_map(|(position, point)| {
+						let texels = class_texels(point.size_class);
+						(0..POINT_SHADOW_FACE_COUNT)
+							.map(move |face| (Unit::PointFace { position, face }, point.importance, texels))
+					}))
+					.collect();
+				let timed_candidates: SmallVec<[TimedCandidate; SHADOW_MAPS_INLINE]> = all_units
 					.iter()
-					.enumerate()
-					.map(|(position, cone)| (Unit::Cone(position), cone.importance, class_texels(cone.size_class))),
-			)
-			.chain(selection.points.iter().enumerate().flat_map(|(position, point)| {
-				let texels = class_texels(point.size_class);
-				(0..POINT_SHADOW_FACE_COUNT).map(move |face| (Unit::PointFace { position, face }, point.importance, texels))
-			}))
-			.collect::<SmallVec<[_; SHADOW_MAPS_INLINE]>>();
-		let candidates = competing
-			.iter()
-			.map(|&(unit, importance, texels)| previous_state(unit).candidate(unit.view(views), importance, texels))
-			.collect::<SmallVec<[_; SHADOW_MAPS_INLINE]>>();
-		let always_drawn_texels = cascade_texels * always_drawn.len() as u64;
-		let frame_share = budget.saturating_sub(always_drawn_texels);
-		let available = frame_share.saturating_add(self.carried_texels);
-		let (drawn, remaining) = schedule_updates(&candidates, available);
-		let largest = candidates.iter().map(|candidate| candidate.texels).max().unwrap_or(0);
-		let carried_texels = remaining.min(largest);
+					.map(|&(unit, importance, texels)| {
+						let base = previous_state(unit).candidate(unit.view(views), importance, texels);
+						TimedCandidate {
+							unit,
+							tier: base.tier,
+							age: base.age,
+							importance,
+							texels,
+							cost_ms: self.time_budget.predicted_cost_ms(unit, base.age),
+						}
+					})
+					.collect();
+				let available_texels = budget.saturating_add(self.carried_texels);
+				let (drawn, remaining) =
+					schedule_updates_timed(&timed_candidates, available_ms, available_texels, has_dynamic_casters);
+				let largest = timed_candidates.iter().map(|c| c.texels).max().unwrap_or(0);
+				let carried_texels = remaining.min(largest);
+				(
+					SmallVec::<[Unit; SHADOW_MAPS_INLINE]>::new(),
+					all_units,
+					drawn,
+					carried_texels,
+					budget,
+				)
+			} else {
+				// Texel-budget fallback when GPU counters or a frame refresh budget are unavailable.
+				let reserved = if cascade_texels * (cascade_suns * RESERVED_CASCADES) as u64 <= budget {
+					RESERVED_CASCADES
+				} else {
+					0
+				};
+				let always_drawn = (0..cascade_suns)
+					.flat_map(|slot| (0..reserved).map(move |index| cascade(slot, index)))
+					.collect::<SmallVec<[Unit; SHADOW_MAPS_INLINE]>>();
+				let competing = (0..cascade_suns)
+					.flat_map(|slot| (reserved..SHADOW_CASCADE_COUNT).map(move |index| (slot, index)))
+					.map(|(slot, index)| {
+						let weight = if index >= 2 { FAR_CASCADE_IMPORTANCE_WEIGHT } else { 1.0 };
+						(cascade(slot, index), sink_pixels * weight, cascade_texels)
+					})
+					.chain(
+						selection
+							.cones
+							.iter()
+							.enumerate()
+							.map(|(position, cone)| (Unit::Cone(position), cone.importance, class_texels(cone.size_class))),
+					)
+					.chain(selection.points.iter().enumerate().flat_map(|(position, point)| {
+						let texels = class_texels(point.size_class);
+						(0..POINT_SHADOW_FACE_COUNT)
+							.map(move |face| (Unit::PointFace { position, face }, point.importance, texels))
+					}))
+					.collect::<SmallVec<[_; SHADOW_MAPS_INLINE]>>();
+				let candidates = competing
+					.iter()
+					.map(|&(unit, importance, texels)| previous_state(unit).candidate(unit.view(views), importance, texels))
+					.collect::<SmallVec<[_; SHADOW_MAPS_INLINE]>>();
+				let always_drawn_texels = cascade_texels * always_drawn.len() as u64;
+				let frame_share = budget.saturating_sub(always_drawn_texels);
+				let available = frame_share.saturating_add(self.carried_texels);
+				let (drawn, remaining) = schedule_updates(&candidates, available);
+				let largest = candidates.iter().map(|candidate| candidate.texels).max().unwrap_or(0);
+				let carried_texels = remaining.min(largest);
+				(always_drawn, competing, drawn, carried_texels, frame_share)
+			};
 
 		#[cfg(debug_assertions)]
 		let starvation = diagnostics::PlannedStarvation::collect(selection, &competing, &drawn, frame_share);
@@ -620,10 +975,19 @@ impl ShadowMapStates {
 	/// Applies a previously planned frame in place once its shadow draws have been recorded.
 	pub(crate) fn commit(
 		&mut self,
+		frame_index: u64,
 		plan: ShadowUpdatePlan,
 		views: &ShadowViews,
 		#[cfg(debug_assertions)] budget: u64,
 	) {
+		let drawn_locals = plan.drawn_cones.count_ones() as u16
+			+ plan
+				.drawn_point_faces
+				.iter()
+				.map(|mask| mask.count_ones() as u16)
+				.sum::<u16>();
+		self.time_budget
+			.record_submission(frame_index, plan.drawn_cascades, drawn_locals);
 		self.layout = plan.layout;
 		self.carried_texels = plan.carried_texels;
 
@@ -743,8 +1107,9 @@ impl ShadowMapStates {
 		cascade_resolution: u32,
 		budget: u64,
 	) -> ShadowDraws {
-		let (plan, draws) = self.plan(selection, layout, views, sink_pixels, cascade_resolution, budget);
+		let (plan, draws) = self.plan(selection, layout, views, sink_pixels, cascade_resolution, budget, false);
 		self.commit(
+			0,
 			plan,
 			views,
 			#[cfg(debug_assertions)]
@@ -1118,5 +1483,200 @@ mod tests {
 
 		assert_eq!(schedule(&[candidate(Current, 1, 1.0, 16)], 8), [false]);
 		assert_eq!(schedule(&[candidate(NotDrawn, 0, 1.0, 16)], 8), [false]);
+	}
+
+	fn ms(milliseconds: f32) -> std::time::Duration {
+		std::time::Duration::from_secs_f32(milliseconds / 1000.0)
+	}
+
+	fn sun_views(offset: f32) -> ShadowViews {
+		ShadowViews {
+			#[cfg(debug_assertions)]
+			probes: Default::default(),
+			cascades: vec![std::array::from_fn(|cascade| view(offset + cascade as f32))],
+			cones: Vec::new(),
+			points: Vec::new(),
+		}
+	}
+
+	fn cascade_layers(draws: &ShadowDraws) -> Vec<u32> {
+		draws
+			.iter()
+			.filter(|draw| draw.image == ShadowImage::Directional)
+			.map(|draw| draw.layer)
+			.collect()
+	}
+
+	#[test]
+	fn timed_scheduler_skips_cascades_that_exceed_remaining_frame_headroom() {
+		let (light, transform) = (cone(), Transform::default());
+		let selection = selection(&light, &transform, 0, 0, 1);
+		let layout = layout_of(&selection);
+		let mut states = ShadowMapStates::default();
+
+		// Warm up all four cascades without GPU timings so every cascade is drawn.
+		states.update(&selection, layout, &sun_views(0.0), 1.0, 64, u64::MAX);
+
+		// Feed tight 60 Hz headroom: non-shadow = 15.0 ms -> available = 16.67 - 15.0 - 0.75 = 0.92 ms.
+		// Initial C0 cost is 0.4 * 1.15 = 0.46 ms (fits), while C1 is 0.9 * 1.15 = 1.035 ms (does not fit).
+		for frame in 1..=4 {
+			states.observe_frame_gpu(frame, ms(15.0), ms(0.0), Some(ms(16.67)));
+		}
+
+		let (plan, draws) = states.plan(&selection, layout, &sun_views(10.0), 1.0, 64, u64::MAX, false);
+		assert_eq!(
+			cascade_layers(&draws),
+			[0],
+			"Only cascade 0 fits inside 0.92 ms of headroom."
+		);
+		states.commit(
+			5,
+			plan,
+			&sun_views(10.0),
+			#[cfg(debug_assertions)]
+			u64::MAX,
+		);
+	}
+
+	#[test]
+	fn timed_scheduler_recovers_from_isolated_spike_and_guards_upward_trend() {
+		let mut budget = ShadowTimeBudget::default();
+		// Isolated 25 ms warmup/OS hiccup followed by three 12.0 ms frames: second-highest is 12.0 ms, so headroom
+		// recovers immediately instead of freezing shadows for 8 frames.
+		budget.observe_completed(1, ms(25.0), ms(0.0), Some(ms(16.67)));
+		budget.observe_completed(2, ms(12.0), ms(0.0), Some(ms(16.67)));
+		budget.observe_completed(3, ms(12.0), ms(0.0), Some(ms(16.67)));
+		budget.observe_completed(4, ms(12.0), ms(0.0), Some(ms(16.67)));
+		let recovered = budget.available_shadow_ms().expect("available headroom");
+		assert!(
+			(recovered - (16.67 - 12.0 - SHADOW_SAFETY_MARGIN_MS)).abs() < 0.05,
+			"Expected full recovery after isolated spike, got {recovered:.3} ms."
+		);
+
+		// Rising non-shadow load (12.0 -> 13.0 -> 14.0 ms) adds a positive trend pad against GPU pipeline latency.
+		budget.observe_completed(5, ms(13.0), ms(0.0), Some(ms(16.67)));
+		budget.observe_completed(6, ms(14.0), ms(0.0), Some(ms(16.67)));
+		let trending = budget.available_shadow_ms().expect("available headroom");
+		let expected_flat = 16.67 - 14.0 - SHADOW_SAFETY_MARGIN_MS;
+		assert!(
+			trending < expected_flat - 0.5,
+			"Upward trend should tighten headroom below flat {expected_flat:.3} ms, got {trending:.3} ms."
+		);
+	}
+
+	#[test]
+	fn timed_scheduler_draws_overdue_far_cascade_alone_and_enforces_moving_period() {
+		let (light, transform) = (cone(), Transform::default());
+		let selection = selection(&light, &transform, 0, 0, 1);
+		let layout = layout_of(&selection);
+		let mut states = ShadowMapStates::default();
+
+		states.update(&selection, layout, &sun_views(0.0), 1.0, 64, u64::MAX);
+		// Give 2.2 ms of headroom: enough for C2 (1.5 * 1.15 = 1.725 ms) AND C0 (0.46 ms) combined if pairing were
+		// allowed, so this verifies heavy far cascades draw alone rather than pairing with C0.
+		for frame in 1..=4 {
+			states.observe_frame_gpu(frame, ms(13.7), ms(0.0), Some(ms(16.67)));
+		}
+		// Advance ages by 6 moving frames with zero headroom so C2/C3 become overdue.
+		for step in 1..=6 {
+			let v = sun_views(step as f32);
+			let (plan, _) = states.plan(&selection, layout, &v, 1.0, 64, 0, false);
+			states.commit(
+				10 + step,
+				plan,
+				&v,
+				#[cfg(debug_assertions)]
+				0,
+			);
+		}
+
+		// Now restore budget: C0 has overdue = 7/1 = 7.0, C1 has 7/2 = 3.5, C2 has 7/6 = 1.17.
+		// Draw once with tight headroom that fits C0+C1 (ages reset to 0), then C2 should win and draw alone.
+		let v7 = sun_views(7.0);
+		let (plan, draws) = states.plan(&selection, layout, &v7, 1.0, 64, u64::MAX, false);
+		assert_eq!(
+			cascade_layers(&draws),
+			[0, 1],
+			"Near cascades 0 and 1 can share one contiguous pass when both fit."
+		);
+		states.commit(
+			17,
+			plan,
+			&v7,
+			#[cfg(debug_assertions)]
+			u64::MAX,
+		);
+
+		// Next frame: C2 has age=7 (overdue 8/6 = 1.33) > C0 age=0 (overdue 1/1 = 1.0), so C2 preempts C0 and draws alone.
+		let v8 = sun_views(8.0);
+		let (plan, draws) = states.plan(&selection, layout, &v8, 1.0, 64, u64::MAX, false);
+		assert_eq!(
+			cascade_layers(&draws),
+			[2],
+			"Overdue far cascade 2 should preempt C0 and draw alone."
+		);
+		states.commit(
+			18,
+			plan,
+			&v8,
+			#[cfg(debug_assertions)]
+			u64::MAX,
+		);
+
+		// Immediately following frame: C2 has age=0 (< period 6), so even if C3 draws or nothing fits, C2 must not redraw.
+		let v9 = sun_views(9.0);
+		let (_, draws) = states.plan(&selection, layout, &v9, 1.0, 64, u64::MAX, false);
+		assert!(
+			!cascade_layers(&draws).contains(&2),
+			"Cascade 2 just drew and must wait its moving period before redrawing: {draws:?}"
+		);
+	}
+
+	#[test]
+	fn timed_scheduler_skips_stationary_static_redraws_and_respects_low_texel_budget() {
+		let (light, transform) = (cone(), Transform::default());
+		let selection = selection(&light, &transform, 0, 0, 1);
+		let layout = layout_of(&selection);
+		let mut states = ShadowMapStates::default();
+		let still = sun_views(0.0);
+
+		states.update(&selection, layout, &still, 1.0, 64, u64::MAX);
+		for frame in 1..=4 {
+			states.observe_frame_gpu(frame, ms(8.0), ms(0.0), Some(ms(16.67)));
+		}
+
+		// Stationary camera + static scene (`has_dynamic_casters = false`): zero redundant shadow redraws.
+		for frame in 5..25 {
+			let (plan, draws) = states.plan(&selection, layout, &still, 1.0, 64, u64::MAX, false);
+			assert!(
+				draws.is_empty(),
+				"Static stationary scene should not redraw current cascades on frame {frame}: {draws:?}"
+			);
+			states.commit(
+				frame,
+				plan,
+				&still,
+				#[cfg(debug_assertions)]
+				u64::MAX,
+			);
+		}
+
+		// With dynamic casters enabled, current cascades refresh on their stationary cadence.
+		let (_, draws) = states.plan(&selection, layout, &still, 1.0, 64, u64::MAX, true);
+		assert!(
+			!draws.is_empty(),
+			"Dynamic casters should refresh stationary cascades once past their stationary period."
+		);
+
+		// Explicit 1-texel budget (with fresh carryover) suppresses redraws even with ample GPU time headroom.
+		let mut capped = ShadowMapStates::default();
+		for frame in 1..=4 {
+			capped.observe_frame_gpu(frame, ms(8.0), ms(0.0), Some(ms(16.67)));
+		}
+		let (_, draws) = capped.plan(&selection, layout, &sun_views(99.0), 1.0, 64, 1, true);
+		assert!(
+			draws.is_empty(),
+			"Low explicit texel budget must still cap shadow draws: {draws:?}"
+		);
 	}
 }

@@ -310,6 +310,11 @@ pub(crate) fn unique_node(skeleton: &Skeleton, name: &str) -> Result<usize, Node
 	}
 }
 
+/// Scales an axis-angle rotation vector by `weight` into a unit orientation.
+pub(crate) fn scaled_rotation(vector: Vector<ParentSpace>, weight: f32) -> Orientation {
+	Orientation::try_from_rotation_vector(vector * weight).expect("a scaled finite rotation vector is a valid orientation")
+}
+
 /// Returns the rotation of `yaw` radians about +Y.
 pub(crate) fn yaw_rotation(yaw: f32) -> Orientation {
 	let (sin, cos) = (yaw * 0.5).sin_cos();

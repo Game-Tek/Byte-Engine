@@ -1144,7 +1144,7 @@ fn an_aim_points_its_last_node_along_a_world_direction_and_shares_the_turn() {
 	assert_yaws(&h.advance_ms(100, idle.id()), &[0.0, 0.0, 0.0]);
 
 	// The entity already faces 0.2 of the way, so the chain makes up the other 0.8 by its shares.
-	h.player.set_orientation(yaw(0.2), false);
+	h.player.set_transform(Transform::from_rotation(yaw(0.2)), false);
 	assert_yaws(&h.advance_ms(100, idle.id()), &[0.0, 0.2, 0.8]);
 
 	h.player.set_layer(look.toward(heading(1.0, 0.0)).weight(0.5)).unwrap();
@@ -1190,13 +1190,148 @@ fn an_aim_holds_its_world_direction_through_a_turn_in_place() {
 	h.player.set_layer(look.toward(direction)).unwrap();
 	let mut entity = 0.0;
 	for _ in 0..16 {
-		h.player.set_orientation(yaw(entity), true);
+		h.player.set_transform(Transform::from_rotation(yaw(entity)), true);
 		let pose = h.advance_ms(100, turned);
 		entity += yaw_of(pose.root_motion.rotation);
 		assert_points(&pose, 2, entity, direction);
 	}
 	assert!((entity - TURN).abs() < 1e-3, "entity at {entity}");
 	assert_eq!(h.state(), Some(turned));
+}
+
+/// An arm that hangs straight down from a shoulder at a height of 1.4, and folds forward, toward -Z.
+fn arm() -> Skeleton {
+	let below = |name, parent, y| {
+		let rest = LocalTransform { translation: math::Vector::new(0.0, y, 0.0), ..LocalTransform::identity() };
+		test_node(Some(name), parent, rest)
+	};
+	Skeleton {
+		nodes: vec![below("Hips", None, 1.0), below("Arm", Some(0), 0.4), below("Forearm", Some(1), -0.3), below("Hand", Some(2), -0.25)],
+		root_bone: None,
+	}
+}
+
+/// Returns where the nodes of [`arm`] are in the world, for an entity that stands at `entity`.
+fn arm_points(pose: &AnimationGraphPose<'_>, entity: &Transform) -> [math::Point; 3] {
+	[1, 2, 3].map(|node| {
+		let [x, y, z] = pose.global_pose[node].columns()[3];
+		entity.get_position() + entity.get_orientation().rotate_vector(math::Vector::new(x, y, z))
+	})
+}
+
+#[test]
+fn a_reach_puts_the_hand_on_a_world_point_and_folds_the_elbow_its_way() {
+	let clips = [("idle.animation", clip_resource("idle", "arm.skeleton", arm(), Vec::new(), &[], None))];
+	let b = AnimationGraph::builder();
+	let idle = b.loop_state("idle");
+	let hand = b.reach("hand", ["Arm", "Forearm", "Hand"], math::UnitVector::x_axis());
+	let mut h = PlayerHarness::with_clips(clips, b.build(idle).unwrap(), None);
+	let entity = Transform::from_position(math::Point::new(3.0, 0.5, -2.0)).rotation(yaw(0.8));
+	let in_front = |x, y, z| entity.get_position() + entity.get_orientation().rotate_vector(math::Vector::new(x, y, z));
+	let rest = in_front(0.0, 0.85, 0.0);
+
+	h.player.set_layer(hand.toward(in_front(0.1, 1.2, -0.3))).unwrap();
+	let [_, _, at] = arm_points(&h.advance_ms(100, idle.id()), &entity);
+	assert!(at.distance_to(rest) < 1e-3, "the arm reaches before it knows where its entity stands");
+
+	h.player.set_transform(entity.clone(), false);
+	for point in [in_front(0.1, 1.2, -0.3), in_front(-0.2, 1.5, -0.35), in_front(0.0, 1.3, -0.1), in_front(0.1, 0.95, 0.1)] {
+		h.player.set_layer(hand.toward(point)).unwrap();
+		let [shoulder, elbow, at] = arm_points(&h.advance_ms(100, idle.id()), &entity);
+		assert!(at.distance_to(point) < 1e-3, "the hand is at {at:?} instead of {point:?}");
+		assert!((shoulder.distance_to(elbow) - 0.3).abs() < 1e-4 && (elbow.distance_to(at) - 0.25).abs() < 1e-4);
+		// The elbow stays below or behind the line to the hand, as one that folds forward does.
+		let out = elbow - (shoulder + (at - shoulder) * 0.5);
+		let [_, y, z] = entity.get_orientation().inverse().rotate_vector(out).to_array();
+		assert!(y < 0.0 || z > 0.0, "the elbow folds the wrong way, {out:?} from the middle of the arm");
+	}
+
+	// A weight fades the reach in from the clips' pose without a jump.
+	let point = in_front(0.1, 1.2, -0.3);
+	let mut last = rest;
+	for weight in 0..=100 {
+		h.player.set_layer(hand.toward(point).weight(weight as f32 / 100.0)).unwrap();
+		let [_, _, at] = arm_points(&h.advance_ms(100, idle.id()), &entity);
+		assert!(at.distance_to(last) < 0.02, "the hand jumps from {last:?} to {at:?} at {weight} %");
+		last = at;
+	}
+	assert!(last.distance_to(point) < 1e-3);
+}
+
+#[test]
+fn a_reach_past_the_arm_stretches_toward_the_point_without_snapping_straight() {
+	let clips = [("idle.animation", clip_resource("idle", "arm.skeleton", arm(), Vec::new(), &[], None))];
+	let b = AnimationGraph::builder();
+	let idle = b.loop_state("idle");
+	let hand = b.reach("hand", ["Arm", "Forearm", "Hand"], math::UnitVector::x_axis());
+	let mut h = PlayerHarness::with_clips(clips, b.build(idle).unwrap(), None);
+	h.player.set_transform(Transform::identity(), false);
+
+	let mut last: Option<f32> = None;
+	for step in 0..200 {
+		let distance = 0.4 + step as f32 * 0.002;
+		h.player.set_layer(hand.toward(math::Point::new(0.0, 1.4, -distance))).unwrap();
+		let [shoulder, elbow, at] = arm_points(&h.advance_ms(100, idle.id()), &Transform::identity());
+		assert!((at.y() - 1.4).abs() < 1e-3 && at.x().abs() < 1e-3, "the arm points at {at:?}");
+		assert!(at.distance_to(shoulder) < 0.55 + 1e-4);
+		let fold = (elbow - shoulder).normalized().unwrap().dot(at - elbow) / 0.25;
+		let fold = fold.clamp(-1.0, 1.0).acos();
+		if let Some(last) = last {
+			assert!((fold - last).abs() < 0.08, "the elbow snaps from {last} to {fold} at {distance}");
+		}
+		last = Some(fold);
+	}
+}
+
+#[test]
+fn a_reach_holds_its_world_point_while_root_motion_moves_the_body() {
+	let track = NodeTrack {
+		node: 0,
+		translation: Some(TranslationCurve::Linear {
+			times: Box::from([0.0, 1.0]),
+			values: Box::from([math::Vector::new(0.0, 1.0, 0.0), math::Vector::new(0.0, 1.0, -0.3)]),
+		}),
+		rotation: Some(RotationCurve::Linear { times: Box::from([0.0, 1.0]), values: Box::from([yaw(0.0), yaw(0.5)]) }),
+		scale: None,
+	};
+	let clips = [("walk.animation", clip_resource("walk", "arm.skeleton", arm(), vec![track], &[], None))];
+	let b = AnimationGraph::builder();
+	let walk = b.loop_state("walk");
+	let hand = b.reach("hand", ["Arm", "Forearm", "Hand"], math::UnitVector::x_axis());
+	let mut h = PlayerHarness::with_clips(clips, b.build(walk).unwrap(), Some(RootMotionSettings::full("Hips")));
+
+	let point = math::Point::new(0.1, 1.3, -0.4);
+	h.player.set_layer(hand.toward(point)).unwrap();
+	let mut entity = Transform::identity();
+	for _ in 0..8 {
+		h.player.set_transform(entity.clone(), true);
+		let pose = h.advance_ms(100, walk.id());
+		let [x, y, z] = pose.root_motion.translation.to_array();
+		let orientation = entity.get_orientation();
+		entity = Transform::from_position(entity.get_position() + orientation.rotate_vector(math::Vector::new(x, y, z)))
+			.rotation(orientation.compose(pose.root_motion.rotation));
+		let [_, _, at] = arm_points(&pose, &entity);
+		assert!(at.distance_to(point) < 1e-3, "the hand is at {at:?} with the entity at {entity:?}");
+	}
+	assert!(entity.get_position().z() < -0.1, "the body moves");
+}
+
+#[test]
+fn a_reach_across_branches_or_with_a_repeated_node_rejects_the_player() {
+	for (limb, wrong) in [(["Hips", "Head", "Hand"], "Hand"), (["Arm", "Hand", "Hand"], "Hand")] {
+		let node = |name, parent| test_node(Some(name), parent, LocalTransform::identity());
+		let nodes = vec![node("Hips", None), node("Head", Some(0)), node("Arm", Some(0)), node("Hand", Some(2))];
+		let skeleton = Skeleton { nodes, root_bone: None };
+		let clips = [("idle.animation", clip_resource("idle", "branches.skeleton", skeleton, Vec::new(), &[], None))];
+		let b = AnimationGraph::builder();
+		let idle = b.loop_state("idle");
+		b.reach("hand", limb, math::UnitVector::x_axis());
+		let mut h = PlayerHarness::with_clips(clips, b.build(idle).unwrap(), None);
+		assert!(matches!(
+			h.try_advance(ms(100), idle.id()),
+			Err(AnimationGraphPlayerError::ChainNodeNotDescendant { name }) if name == wrong
+		));
+	}
 }
 
 #[test]
@@ -1210,7 +1345,7 @@ fn an_aim_across_branches_rejects_the_player() {
 	let mut h = PlayerHarness::with_clips(clips, b.build(idle).unwrap(), None);
 	assert!(matches!(
 		h.try_advance(ms(100), idle.id()),
-		Err(AnimationGraphPlayerError::AimNodeNotDescendant { name }) if name == "Head"
+		Err(AnimationGraphPlayerError::ChainNodeNotDescendant { name }) if name == "Head"
 	));
 
 	let b = AnimationGraph::builder();

@@ -485,13 +485,13 @@ impl PlayerPose {
 
 	/// Applies active pose layers on the frame's visual pose and builds the global pose over the canonical `skeleton`.
 	///
-	/// `entity` is the entity's orientation after the step's root motion; aim layers wait until it's known.
+	/// `entity` is where the entity stands after the step's root motion; aim and reach layers wait until it's known.
 	pub(super) fn write_visual_pose(
 		&mut self,
 		skeleton: &Skeleton,
 		layers: &[ResolvedPoseLayer],
 		inputs: &[Option<LayerPose>],
-		entity: Option<Orientation>,
+		entity: Option<&Transform>,
 	) {
 		if !inputs.iter().any(|input| input.is_some_and(LayerPose::is_active)) {
 			self.write_global_pose(skeleton);
@@ -502,7 +502,8 @@ impl PlayerPose {
 			if let Some(input) = *input {
 				apply_pose_layer(skeleton, layer, input, &mut self.layered_pose);
 				if let Some(entity) = entity {
-					apply_aim_layer(skeleton, layer, input, entity, &mut self.layered_pose);
+					apply_aim_layer(skeleton, layer, input, entity.get_orientation(), &mut self.layered_pose);
+					apply_reach_layer(skeleton, layer, input, entity, &mut self.layered_pose);
 				}
 			}
 		}

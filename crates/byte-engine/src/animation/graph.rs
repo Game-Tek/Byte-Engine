@@ -267,9 +267,9 @@ impl AnimationGraph {
 		self.states.len()
 	}
 
-	/// Returns whether a layer points nodes along world directions, which needs the entity's orientation.
-	pub(crate) fn aims(&self) -> bool {
-		self.layers.iter().any(|layer| layer.aims)
+	/// Returns whether a layer aims or reaches at something in the world, which needs the entity's transform.
+	pub(crate) fn targets_world(&self) -> bool {
+		self.layers.iter().any(|layer| layer.target != LayerTarget::Transforms)
 	}
 
 	/// Returns the number of authored pose layers.
@@ -1017,11 +1017,27 @@ impl AnimationGraphBuilder {
 	/// List the nodes from the base to the tip, such as spine, neck, and head, each with its share of the turn. It applies
 	/// in creation order with the graph's other [layers](Self::layer).
 	pub fn aim<'a>(&self, name: impl Into<String>, chain: impl IntoIterator<Item = (&'a str, f32)>) -> AimLayerId {
-		let layer = self.layer(name).mask(BoneMask::weighted(chain)).id();
+		AimLayerId(self.targeted_layer(name.into(), BoneMask::weighted(chain), LayerTarget::Direction))
+	}
+
+	/// Adds a layer that puts the last node of a limb on points in the world, like a hand that takes a door knob; keep its
+	/// [`ReachLayerId`] to send them with [`ReachLayerId::toward`].
+	///
+	/// List the node the limb swings from, the node it folds at, and the node that reaches, such as an upper arm, a
+	/// forearm, and a hand or a knuckle. `axis` is the one the middle node folds the limb about, in that node's own space:
+	/// a positive turn about it folds the limb further. It applies in creation order with the graph's other
+	/// [layers](Self::layer), so add it after an [aim](Self::aim) that moves the limb.
+	pub fn reach(&self, name: impl Into<String>, limb: [&str; 3], axis: UnitVector<ParentSpace>) -> ReachLayerId {
+		let mask = BoneMask::weighted(limb.map(|node| (node, 1.0)));
+		ReachLayerId(self.targeted_layer(name.into(), mask, LayerTarget::Point { axis }))
+	}
+
+	fn targeted_layer(&self, name: String, mask: BoneMask, target: LayerTarget) -> AnimationLayerId {
+		let layer = self.layer(name).mask(mask).id();
 		let mut data = self.data.borrow_mut();
 		let data = data.as_mut().expect("the animation graph has already been built");
-		data.layers[layer.index].aims = true;
-		AimLayerId(layer)
+		data.layers[layer.index].target = target;
+		layer
 	}
 
 	/// Adds a pose layer applied after graph evaluation in creation order; keep its [`AnimationLayerId`] for updates.
@@ -1034,7 +1050,7 @@ impl AnimationGraphBuilder {
 			mask: BoneMask::all(),
 			blend: LayerBlend::Additive,
 			space: PoseSpace::Local,
-			aims: false,
+			target: LayerTarget::Transforms,
 		});
 		AnimationLayerBuilder {
 			data: &self.data,
@@ -1355,6 +1371,7 @@ impl std::error::Error for AnimationGraphBuildError {}
 
 mod layer;
 mod motion;
+mod reach;
 mod runtime;
 
 use std::{
@@ -1368,9 +1385,12 @@ use std::{
 	},
 };
 
-pub use layer::{AimLayerId, AnimationLayerId, AnimationLayerRequest, BoneMask, LayerBlend, PoseSpace};
-use layer::{AnimationLayerData, LayerPose, ResolvedPoseLayer, apply_aim_layer, apply_pose_layer, resolve_pose_layer};
-use math::{AffineMatrix, Orientation, Vector};
+pub use layer::{AimLayerId, AnimationLayerId, AnimationLayerRequest, BoneMask, LayerBlend, PoseSpace, ReachLayerId};
+use layer::{
+	AnimationLayerData, LayerPose, LayerTarget, ResolvedPoseLayer, apply_aim_layer, apply_pose_layer, apply_reach_layer,
+	resolve_pose_layer,
+};
+use math::{AffineMatrix, UnitVector, Vector};
 pub use motion::{
 	AnimationBlend, AnimationMotion, AnimationRequest, LinearGraphState, LinearStateId, MatchedGraphState, MatchedStateId,
 	PlanarGraphState, PlanarStateId,

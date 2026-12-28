@@ -299,6 +299,35 @@ turn the entity yourself before the animation step, send its transform first.
 
 [Aims](/docs/reference/animation/animators#aims) specifies what the turn does.
 
+## Reach for something
+
+Add a reach to the graph to put a character's hand on a point in the world, such
+as a door knob. Name the nodes the limb swings from, folds at, and reaches with,
+and the axis its elbow or knee folds about:
+
+```rust
+let hand = graph.reach("right hand", ["RightArm", "RightForeArm", "RightHand"], elbow_axis);
+
+// Whenever the point moves, or to let go:
+world.set(hand.toward(knob).weight(weight)).on(character);
+world.set(hand.clear()).on(character);
+```
+
+The point is in world space, and the hand stays on it while clips and root motion
+move the body. The reach is immediate: raise its weight from 0 to 1 over a moment
+to move the hand there, and lower it again to let go. To touch something with the
+palm or a finger, name a knuckle in place of the hand.
+
+The axis is in the elbow node's own space, and depends on how the model was
+rigged. If the elbow folds backward, negate it.
+
+Add the reach after any aim that turns the spine, so the hand makes up for the
+turn. Like an aim, it reads where your entity stands from its
+`TransformationUpdate`.
+
+[Reaches](/docs/reference/animation/animators#reaches) specifies how the limb
+moves.
+
 ## Layer procedural motion
 
 Define a masked additive or override pose layer on the graph and send per-entity

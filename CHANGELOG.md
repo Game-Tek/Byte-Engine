@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Put a character's hand on [a point in the world](docs/use/animation.mdx#reach-for-something), such as a door knob, with `AnimationGraphBuilder::reach`. It solves inverse kinematics for a limb of two bones on top of whatever plays. Breaking: `AnimationGraphPlayer::set_orientation` is now `set_transform`, and `AimNodeNotDescendant` is `ChainNodeNotDescendant`.
 - Slow a door down with friction in its hinge. `Constraint::with_friction`, or `friction` on a [level](docs/reference/assets/levels.mdx#kinds)'s `hinge`, sets the torque that brakes a [joint](docs/reference/physics.mdx#constraints) until it rests. A level's `hinge` takes `resistance` too, which brakes harder the further it opens.
 - Let a door bounce off its stop. `Constraint::with_elasticity`, or `elasticity` on a [level](docs/reference/assets/levels.mdx#kinds)'s `hinge`, sets the share of its speed that a [joint](docs/reference/physics.mdx#constraints) turns back with at its limits. It's 0 by default, which stops it dead.
 - What a character pushes keeps moving. A [kinematic body](docs/reference/physics.mdx#kinematic-movement) now has the velocity it moves with, so a door it opens swings on and a ball it kicks rolls away. They used to stop as soon as it no longer touched them.

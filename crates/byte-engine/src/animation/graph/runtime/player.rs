@@ -18,6 +18,7 @@ use matched::{HeldMotion, MatchedPlay, Prediction, QueryPoses};
 use turn::{TurnPath, TurnedBody, turned_delta};
 
 use crate::animation::event::{FiredEvent, StepEvents, crossed_marks};
+use crate::simulation::space::Transform;
 
 /// Active playback state for one graph node; keeps blend clips synchronized on a shared phase without holding graph refs.
 #[derive(Clone, Copy)]
@@ -707,8 +708,8 @@ pub struct AnimationGraphPlayer {
 	root_motion: Option<RootMotionSettings<'static>>,
 	/// Per-layer procedural inputs set via [`Self::set_layer`], indexed by the graph's authored layer order.
 	layer_inputs: Box<[Option<LayerPose>]>,
-	/// Where the entity faces, which aim layers measure from; see [`Self::set_orientation`].
-	entity: Option<EntityOrientation>,
+	/// Where the entity stands, which aim and reach layers measure from; see [`Self::set_transform`].
+	entity: Option<EntityPlacement>,
 	runtime: PlayerRuntime,
 	/// The latest request, which holds until another replaces it.
 	requested: AnimationRequest,
@@ -720,13 +721,13 @@ pub struct AnimationGraphPlayer {
 	stream: Option<crate::inspector::DebugDataStreamWriter>,
 }
 
-/// The `EntityOrientation` struct tells a player where its entity faces, so aim layers can turn world directions into
-/// the pose's space.
-#[derive(Clone, Copy)]
-struct EntityOrientation {
-	/// The entity's world orientation before the step.
-	orientation: Orientation,
-	/// Whether the entity then turns by the step's root motion.
+/// The `EntityPlacement` struct tells a player where its entity stands, so aim and reach layers can turn world directions
+/// and points into the pose's space.
+#[derive(Clone)]
+struct EntityPlacement {
+	/// The entity's world transform before the step.
+	transform: Transform,
+	/// Whether the entity then moves by the step's root motion.
 	takes_root_motion: bool,
 }
 
@@ -870,15 +871,16 @@ impl AnimationGraphPlayer {
 		Ok(())
 	}
 
-	/// Tells the player where its entity faces in the world before the next advance, for the graph's
-	/// [aim layers](AnimationGraphBuilder::aim), which do nothing until then. [`AnimationSystem`] does this for its animators.
+	/// Tells the player where its entity stands in the world before the next advance, for the graph's
+	/// [aim](AnimationGraphBuilder::aim) and [reach](AnimationGraphBuilder::reach) layers, which do nothing until then.
+	/// [`AnimationSystem`] does this for its animators.
 	///
-	/// Pass `takes_root_motion` when the entity turns by the root motion the advance returns, so the aim already counts it.
+	/// Pass `takes_root_motion` when the entity moves by the root motion the advance returns, so the layers already count it.
 	///
 	/// [`AnimationSystem`]: crate::animation::system::AnimationSystem
-	pub fn set_orientation(&mut self, orientation: Orientation, takes_root_motion: bool) {
-		self.entity = Some(EntityOrientation {
-			orientation,
+	pub fn set_transform(&mut self, transform: Transform, takes_root_motion: bool) {
+		self.entity = Some(EntityPlacement {
+			transform,
 			takes_root_motion,
 		});
 	}
@@ -998,7 +1000,7 @@ impl AnimationGraphPlayer {
 					missing: &mut self.missing,
 					scratch,
 				};
-				runtime.advance(graph, delta, self.requested, self.held, &self.layer_inputs, self.entity, &mut evaluation);
+				runtime.advance(graph, delta, self.requested, self.held, &self.layer_inputs, self.entity.as_ref(), &mut evaluation);
 				// The step turned the held motion with the entity's root motion.
 				self.held = runtime.held;
 				if let Some(error) = runtime.rejection.take() {
@@ -1142,7 +1144,7 @@ impl ReadyAnimationGraphPlayer {
 		requested: AnimationRequest,
 		held: HeldMotion,
 		layer_inputs: &[Option<LayerPose>],
-		entity: Option<EntityOrientation>,
+		entity: Option<&EntityPlacement>,
 		evaluation: &mut Evaluation<'_, '_>,
 	) {
 		self.held = held;
@@ -1224,12 +1226,18 @@ impl ReadyAnimationGraphPlayer {
 		if !matches!(self.playback, Playback::AwaitingInitial) {
 			let bound = graph.bound();
 			let layers = bound.layers().expect("rejected players never advance");
-			// Aim layers measure from where the entity faces once it applied this step's root motion.
-			let entity = entity.map(|entity| match entity.takes_root_motion {
-				true => entity.orientation.compose(root_motion.rotation),
-				false => entity.orientation,
+			// Aim and reach layers measure from where the entity stands once it applied this step's root motion.
+			let entity = entity.map(|entity| {
+				let mut transform = entity.transform.clone();
+				if entity.takes_root_motion {
+					let orientation = transform.get_orientation();
+					let [x, y, z] = root_motion.translation.to_array();
+					transform.set_position(transform.get_position() + orientation.rotate_vector(Vector::new(x, y, z)));
+					transform.set_orientation(orientation.compose(root_motion.rotation));
+				}
+				transform
 			});
-			self.pose.write_visual_pose(&bound.skeleton, layers, layer_inputs, entity);
+			self.pose.write_visual_pose(&bound.skeleton, layers, layer_inputs, entity.as_ref());
 			self.posed = (self.posed + 1).min(2);
 		}
 
@@ -1860,8 +1868,8 @@ pub enum AnimationGraphPlayerError {
 		/// The ambiguous node name.
 		name: String,
 	},
-	/// List an aim layer's nodes from base to tip, each a descendant of the one before it.
-	AimNodeNotDescendant {
+	/// List an aim or reach layer's nodes from base to tip, each a descendant of the one before it.
+	ChainNodeNotDescendant {
 		/// The node that doesn't descend from the one before it.
 		name: String,
 	},
@@ -1918,9 +1926,9 @@ impl fmt::Display for AnimationGraphPlayerError {
 				formatter,
 				"Pose layer mask node name is ambiguous. The most likely cause is that the canonical skeleton has more than one node named '{name}'."
 			),
-			Self::AimNodeNotDescendant { name } => write!(
+			Self::ChainNodeNotDescendant { name } => write!(
 				formatter,
-				"Aim layer nodes are not a chain. The most likely cause is that '{name}' sits on another branch of the canonical skeleton than the node before it; list only nodes on one path from the base to the tip in `aim`."
+				"Aim or reach layer nodes are not a chain. The most likely cause is that '{name}' sits on another branch of the canonical skeleton than the node before it; list only nodes on one path from the base to the tip, each once, in `aim` or `reach`."
 			),
 			Self::TurnNodeNotFound { name } => write!(
 				formatter,

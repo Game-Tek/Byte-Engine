@@ -161,7 +161,7 @@ or extension; when the ID's fragment picks a clip by name or index, as in
 | `pending` | Pending or null | A route the animator selected but hasn't started; null when there's none. |
 | `match` | Match or null | The last search of the matched state playing; null when no matched state plays. |
 | `root_motion` | Root motion | The motion the advance extracted for the entity to apply. |
-| `layers` | Array of layers | The [pose layers](#pose-layers) and [aims](#aims) in effect, in authored order. |
+| `layers` | Array of layers | The [pose layers](#pose-layers), [aims](#aims), and [reaches](#reaches) in effect, in authored order. |
 
 A request:
 
@@ -318,6 +318,33 @@ of unit length in world space and a weight, or clears the aim.
 | Persistence | The direction holds in the world until another update replaces it, while clips and root motion turn the body. |
 | Entity orientation | From the latest transformation update of the animator's entity, posted from the tick of the step that adopted the animator on. The aim has no effect until there is one. |
 
+### Reaches
+
+A reach is a pose layer that puts the end of a limb on a point in the world,
+such as a hand on a door knob. Its update carries a point in world space and a
+weight, or clears the reach.
+
+| Setting | Value |
+| --- | --- |
+| Name | As for a pose layer. |
+| Limb | Three nodes: the base, the middle, and the end, such as an upper arm, a forearm, and a hand. Each must descend from the one before it, with any number of nodes between them. |
+| Axis | The unit axis the middle node folds the limb about, in that node's own space. A positive turn about it folds the limb further. |
+
+| Rule | Behavior |
+| --- | --- |
+| Target | The world point in the object space of the entity's transform after it applies the step's root motion. A [driven](/docs/reference/world#driven-entities) entity doesn't apply it. |
+| Bend | First, the middle node turns about the axis until the end is as far from the base as the target is. |
+| Swing | Then, the base node turns by the shortest rotation that points the end at the target. A target straight behind the end turns it about the axis. |
+| Out of reach | The limb points at the target and never gets straight. With `L` the end's largest distance from the base and `s = 0.01 L`, a target at a distance `d` over `L - s` counts as `L - s exp(-(d - L + s) / s)` away. |
+| Too close | The limb folds as far as the axis allows. |
+| Weight | Scales the bend's angle, then the angle of the swing that's left. At a weight of 1, the end is at the target. |
+| Other nodes | Nodes below the middle keep their local transforms, so the end turns with the limb. |
+| Bone lengths | Never change. |
+| Scale | Node scales are uniform along the limb. |
+| Easing | None. The end reaches the point in the step that receives it. |
+| Persistence | The point holds in the world until another update replaces it, while clips and root motion move the body. |
+| Entity transform | As for an [aim](#aims). The reach has no effect until there is one. |
+
 ### Bone anchors
 
 A bone anchor is an [anchor](/docs/reference/world#anchors) whose source is a
@@ -383,7 +410,7 @@ animation track. It's a targeted message on the animator's handle.
 | --- | --- | --- |
 | `RootMotionNodeNotFound`, `DuplicateRootMotionNodeName` | The root motion node name is absent or ambiguous. | The animator is rejected. |
 | `LayerNodeNotFound`, `DuplicateLayerNodeName` | A pose layer mask node name is absent or ambiguous in the canonical skeleton. | The animator is rejected. |
-| `AimNodeNotDescendant` | A node of an [aim](#aims) doesn't descend from the one before it. | The animator is rejected. |
+| `ChainNodeNotDescendant` | A node of an [aim](#aims) or a [reach](#reaches) doesn't descend from the one before it. | The animator is rejected. |
 | `LayerFromDifferentGraph`, `InvalidLayerWeight` | A layer request names another graph's layer or a weight outside `0.0..=1.0`. | The request is discarded. |
 | `MatchNodeNotFound`, `DuplicateMatchNodeName` | A motion database's root or feature node name is absent from or ambiguous in the canonical skeleton. | The animator is rejected when it first enters the matched state. |
 | `BoneAnchorNodeNotFound`, `DuplicateBoneAnchorNodeName` | A bone anchor's node name is absent from or ambiguous in the canonical skeleton. | The anchor is rejected, reported once, and posts nothing until it's created again or its animator plays another graph. |

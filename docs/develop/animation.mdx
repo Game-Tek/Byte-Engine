@@ -218,6 +218,27 @@ synced entry measures where the source's leading clip stands between its
 events and finds the same place in the target, after Unreal Engine's sync
 markers. Neither allocates nor reads event names.
 
+## Reaches
+
+A reach solves two-bone inverse kinematics in two independent steps, a split
+[Kiaran Ritchie describes](https://x.com/kiaran_ritchie/status/2069135923108008009):
+bend the middle joint until the limb is as long as the target is far, then swing
+the limb at the target. The base joint makes most of the motion, as a shoulder
+does, and what the clips say about the rest of the limb survives.
+
+Two parts follow
+[Daniel Holden's leg solver](https://theorangeduck.com/page/inverse-kinematics-foot-locking).
+The bend direction comes from an axis fixed to the middle joint, not from a pole
+target, so it stays defined when the limb is straight. The distance is clamped
+softly, because an elbow's last degrees barely change the arm's length and a hard
+clamp makes it snap.
+
+Two parts are this engine's own. The law of cosines runs on the bones' parts
+across the axis, so the length is exact even when the clips twist the limb out of
+the axis's plane. The clamp starts from the limb's full length, where Holden caps
+a leg at its extension in the clip: a hand hanging in an idle has to extend
+further than the idle does to reach anything.
+
 ## Rules a change must keep
 
 1. Evaluation only reads the pool, the graph, and the binding. Whatever changes
@@ -262,6 +283,10 @@ markers. Neither allocates nor reads event names.
     the step's root motion, never last frame's. It owns only that conversion:
     easing, limits, and the choice of target stay with the caller, so don't add
     them to `apply_aim_layer`.
+15. A reach measures the pose and the entity's transform as an aim does, and is
+    continuous in its target and its weight. `graph/reach.rs` only does the
+    geometry of a limb, and `apply_reach_layer` only the conversion to and from
+    nodes.
 
 ## Tests and benchmarks
 
@@ -279,6 +304,7 @@ markers. Neither allocates nor reads event names.
 | The tests in `animation/matching/tests.rs` and `animation/graph/runtime/player/matched.rs` | 9, and the Motion databases and Matched states sections of the reference |
 | `turns_in_place_*`, `turns_cut_short_*`, and `a_turns_named_node_*` in `animation/graph/runtime/player/tests.rs` | 13, and the turns in place in the Routes section of the reference |
 | `an_aim_*` in `animation/graph/runtime/player/tests.rs` and `aims_follow_*` in `animation/system.rs` | 14, and the Aims section of the reference |
+| `a_reach_*` in `animation/graph/runtime/player/tests.rs` | 15, and the Reaches section of the reference |
 | `characters_*` benchmarks | 3, 4, 6, 8 |
 | `active_pose`, `active_root_motion`, and `inertialized_transition` benchmarks | The cost of one player by skeleton size |
 

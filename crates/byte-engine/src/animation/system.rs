@@ -394,7 +394,8 @@ pub struct AnimationSystem {
 	/// The anchored bones and the pose they give, by the animator's entity.
 	anchored: utils::hash::HashMap<Handle, AnchoredPose>,
 	transforms: DefaultListener<TransformationUpdate>,
-	/// The latest world transform read for each entity that needs one: animators with anchored bones or aim layers, and
+	/// The latest world transform read for each entity that needs one: animators with anchored bones or layers that target the
+	/// world, and
 	/// the anchors' sources.
 	latest_transforms: utils::hash::HashMap<Handle, Option<Transform>>,
 }
@@ -478,7 +479,7 @@ impl AnimationSystem {
 		self.apply_requests();
 		self.apply_sequences();
 		self.apply_drivers();
-		self.orient_aims();
+		self.place_players();
 		// Submit queued clip loads and admit completed animations once for this step.
 		self.pool.update();
 		if let Err(error) = self
@@ -585,8 +586,8 @@ impl AnimationSystem {
 
 	/// Adopts the anchored bones created since the last step, then reads where their entities are.
 	///
-	/// Every transform of the scope passes by here, so only the entities that an anchored bone or an aim layer
-	/// needs are looked up.
+	/// Every transform of the scope passes by here, so only the entities that an anchored bone or a layer that
+	/// targets the world needs are looked up.
 	fn adopt_anchored_bones(&mut self) {
 		while let Some(created) = self.anchored_bone_creations.read() {
 			let handle = created.handle();
@@ -614,14 +615,14 @@ impl AnimationSystem {
 		}
 	}
 
-	/// Tells the players of graphs with aim layers where their entities face, from the transforms read this step.
-	fn orient_aims(&mut self) {
+	/// Tells the players of graphs with aim or reach layers where their entities stand, from the transforms read this step.
+	fn place_players(&mut self) {
 		for ((handle, graph), player) in self.animated.iter().zip(&mut self.players) {
-			if self.graphs[*graph].aims()
+			if self.graphs[*graph].targets_world()
 				&& let Some(Some(transform)) = self.latest_transforms.get(handle)
 			{
-				// A driven entity ignores its root motion, so it won't turn by it.
-				player.set_orientation(transform.get_orientation(), !self.driven.contains(handle));
+				// A driven entity ignores its root motion, so it won't move by it.
+				player.set_transform(transform.clone(), !self.driven.contains(handle));
 			}
 		}
 	}
@@ -748,7 +749,7 @@ impl AnimationSystem {
 			{
 				player.set_stream(Some(stream.clone()));
 			}
-			if self.graphs[graph_index].aims() {
+			if self.graphs[graph_index].targets_world() {
 				self.latest_transforms.entry(created.handle()).or_default();
 			}
 			let animated = (created.handle(), graph_index);

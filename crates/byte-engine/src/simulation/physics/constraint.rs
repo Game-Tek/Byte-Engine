@@ -12,8 +12,8 @@ use crate::{core::handle::Handle, simulation::physics::LocalSpace};
 /// holds the two bodies to it in every step that both are in the world, so the constraint and its bodies can be
 /// created in any order. Delete the handle it was created with to let the bodies go.
 ///
-/// A joint stops dead at its limits. Add [`Self::with_resistance`] for one that gives way gradually instead, as the
-/// joints of a body do.
+/// A joint stops dead at its limits. Add [`Self::with_elasticity`] for one that bounces off them, as a door does off its
+/// stop, or [`Self::with_resistance`] for one that gives way gradually, as the joints of a body do.
 ///
 /// Two bodies that a joint connects don't collide with each other, so their shapes may overlap where they meet, as an
 /// upper arm and a forearm do at the elbow. The bodies of a [`Self::distance`] constraint still collide.
@@ -23,6 +23,7 @@ pub struct Constraint {
 	anchors: [Point<LocalSpace>; 2],
 	kind: Kind,
 	resistance: Option<Resistance>,
+	elasticity: f32,
 }
 
 /// The `Resistance` enum tells how hard a [`Constraint`] holds its second body back at an angle from its first pose,
@@ -163,6 +164,7 @@ impl Constraint {
 			anchors: [Point::origin(); 2],
 			kind,
 			resistance: None,
+			elasticity: 0.0,
 		}
 	}
 
@@ -183,6 +185,20 @@ impl Constraint {
 			resistance: Some(resistance),
 			..self
 		}
+	}
+
+	/// Returns this constraint with its limits bouncing the second body back, as the stop of a door does.
+	///
+	/// `elasticity` is the share of its speed that the body turns back with, clamped to `[0, 1]` (non-finite values
+	/// become `0`). It starts at 0, which stops the body dead. A body that reaches a limit slowly stops at any elasticity,
+	/// so that it can rest there. A constraint without limits does not use it.
+	pub fn with_elasticity(self, elasticity: f32) -> Self {
+		let elasticity = if elasticity.is_finite() {
+			elasticity.clamp(0.0, 1.0)
+		} else {
+			0.0
+		};
+		Self { elasticity, ..self }
 	}
 
 	/// Returns this constraint with replacement anchors: the point of each body that the constraint holds, relative
@@ -212,6 +228,11 @@ impl Constraint {
 	/// Returns whether the constraint keeps its anchors at the same place, so its bodies must be free to overlap there.
 	pub(crate) fn is_joint(&self) -> bool {
 		!matches!(self.kind, Kind::Distance { .. })
+	}
+
+	/// Returns the share of its speed that a body bounces off the limits with. See [`Self::with_elasticity`].
+	pub(crate) fn elasticity(&self) -> f32 {
+		self.elasticity
 	}
 
 	/// Returns the resistance that [`Self::with_resistance`] gave the constraint, if any.

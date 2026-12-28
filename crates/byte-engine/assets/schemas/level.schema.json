@@ -241,7 +241,8 @@
         "second": { "$ref": "#/$defs/entity_reference" },
         "axis": { "description": "The pin's direction in the first body's space.", "$ref": "#/$defs/vector3" },
         "anchors": { "description": "Where the pin goes through the first and the second body, in meters from each body's origin. Both origins by default.", "type": "array", "items": { "$ref": "#/$defs/vector3" }, "minItems": 2, "maxItems": 2 },
-        "limit": { "description": "How far the second body may turn, as [start, end] in radians between -π and π.", "type": "array", "items": { "type": "number", "minimum": -3.1415927, "maximum": 3.1415927 }, "minItems": 2, "maxItems": 2 }
+        "limit": { "description": "How far the second body may turn, as [start, end] in radians between -π and π.", "type": "array", "items": { "type": "number", "minimum": -3.1415927, "maximum": 3.1415927 }, "minItems": 2, "maxItems": 2 },
+        "elasticity": { "description": "The share of its speed that the second body bounces off the limit with. 0 by default.", "type": "number", "minimum": 0, "maximum": 1 }
       }
     }
   }

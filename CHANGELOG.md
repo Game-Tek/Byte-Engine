@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Let a door bounce off its stop. `Constraint::with_elasticity`, or `elasticity` on a [level](docs/reference/assets/levels.mdx#kinds)'s `hinge`, sets the share of its speed that a [joint](docs/reference/physics.mdx#constraints) turns back with at its limits. It's 0 by default, which stops it dead.
 - What a character pushes keeps moving. A [kinematic body](docs/reference/physics.mdx#kinematic-movement) now has the velocity it moves with, so a door it opens swings on and a ball it kicks rolls away. They used to stop as soon as it no longer touched them.
 - Hang a door in a [level](docs/use/levels.mdx#write-a-level): a `hinge` now takes `anchors`, where its pin goes through each body. It used to pin both bodies at their origins, so a door turned about its middle.
 - An entity's camera and light settings in the [editor](docs/use/editor.mdx) show one to a row, with their full names beside the fields instead of short ones inside them.

@@ -288,6 +288,8 @@ struct HingePayload {
 	anchors: [[f32; 3]; 2],
 	#[serde(default)]
 	limit: Option<[f32; 2]>,
+	#[serde(default)]
+	elasticity: f32,
 }
 
 fn hinge(hinge: HingePayload) -> Result<Constraint, String> {
@@ -310,7 +312,10 @@ fn hinge(hinge: HingePayload) -> Result<Constraint, String> {
 		}
 		None => None,
 	};
-	Ok(Constraint::hinge(hinge.first.handle(), hinge.second.handle(), axis, limit).with_anchors(first, second))
+	let elasticity = unit_interval(hinge.elasticity, "elasticity")?;
+	Ok(Constraint::hinge(hinge.first.handle(), hinge.second.handle(), axis, limit)
+		.with_anchors(first, second)
+		.with_elasticity(elasticity))
 }
 
 /// Returns `value` when it's finite and above zero, or an error naming the field.

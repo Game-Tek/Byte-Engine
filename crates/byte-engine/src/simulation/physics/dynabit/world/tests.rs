@@ -850,6 +850,50 @@ fn a_hinge_stops_at_either_end_of_its_limit() {
 }
 
 #[test]
+fn a_hinge_with_elasticity_bounces_off_either_end_of_its_limit_until_it_is_slow() {
+	const SPIN: f32 = 4.0;
+	for (toward, elasticity) in [(1.0, 0.5), (-1.0, 0.5), (1.0, 1.0)] {
+		let mut scene = Scene::new(1);
+		scene.world.gravity = Vector::zero();
+		let post = scene.add(fixed_pt(Point::origin()));
+		let spin = v(0.0, 0.0, SPIN * toward);
+		let b = scene.add(bar(pt(0.5, 0.0, 0.0)).vel(v(0.0, SPIN * 0.5 * toward, 0.0)).ang_vel(spin));
+		let hinge = Constraint::hinge(post, b, UnitVector::z_axis(), Some(Radians::new(-0.5)..=Radians::new(0.5)));
+		scene.join(hinge.with_anchors(Point::origin(), bar_end(-1.0)).with_elasticity(elasticity));
+
+		let (mut before, mut bounces) = (SPIN * toward, 0);
+		for _ in 0..600 {
+			scene.run(1);
+			let (spin, turned) = (scene.body(b).angular_velocity.z(), turn_about_z(scene.body(b)));
+			assert!(turned.abs() <= 0.502, "turned={turned}");
+			// A body that has stopped can have a little speed left, which is no bounce.
+			if spin.abs() < 0.02 {
+				continue;
+			}
+			if spin * before < 0.0 {
+				// It turns back in the step that would take it past the limit, so it ends that step no further from it than
+				// the way of a step there and one back, with its share of the speed.
+				assert!(turned.abs() > 0.5 - 2.0 * SPIN * FRAME_DT && turned * before > 0.0, "turned={turned}");
+				assert_near(-spin / before, elasticity, 0.05);
+				bounces += 1;
+			} else {
+				// Nothing brakes it between the limits, so it keeps what the bounce gave it.
+				assert!(spin.abs() < 0.5 || spin / before > 0.97, "slowed from {before} to {spin}");
+			}
+			before = spin;
+		}
+		// Halving the speed leaves 2, 1, and about 0.5 radians a second, which is too slow to bounce again.
+		if elasticity == 1.0 {
+			assert!(bounces > 10, "bounces={bounces}");
+		} else {
+			assert!((2..=4).contains(&bounces), "bounces={bounces}");
+			assert!(scene.body(b).angular_velocity.length() < 0.02);
+			assert_near(turn_about_z(scene.body(b)).abs(), 0.5, 0.01);
+		}
+	}
+}
+
+#[test]
 fn a_hinge_keeps_its_bodies_turned_as_they_were_when_it_first_held_them() {
 	let mut scene = Scene::new(1);
 	let pivot = pt(0.0, 5.0, 0.0);

@@ -1,6 +1,6 @@
 //! Dynabit joint and distance constraints: [`Constraints`] builds Jacobian [`Row`]s via [`Joined`], warm-starts, and solves [`SOLVES`] times before each contact pass.
 
-use std::collections::hash_map::Entry;
+use std::{collections::hash_map::Entry, ops::Range};
 
 use math::{Orientation, Point, Radians, UnitVector, Vector};
 use utils::{StableVec, hash::HashMap};
@@ -30,6 +30,11 @@ const PUSHES: [f32; 2] = [f32::NEG_INFINITY, 0.0];
 /// Constraint Gauss-Seidel passes before each contact pass; warm-starting lets 4 passes hold heavy chains tight.
 const SOLVES: usize = 4;
 
+/// Passes over the rows of a constraint whose limit bounces its body back, in place of [`SOLVES`]. The bounce turns the
+/// body around in one step, and its pin has to turn the body's speed around with its spin. With too few passes the two
+/// disagree, and the next step brakes the body to make them agree.
+const BOUNCE_SOLVES: usize = 16;
+
 /// Clamps warm-start impulses (N·s) so runaway impulses don't explode bodies on the next step.
 const MAX_KEPT_IMPULSE: f32 = 1e5;
 
@@ -40,6 +45,10 @@ const CORRECTIONS: usize = 10;
 /// Deadband (meters / radians) below which position/angle error isn't corrected, avoiding jitter.
 const ERROR_SLACK: f32 = 0.001;
 
+/// How fast, in radians per second, a body must reach a limit to bounce off it. A slower one stops, so that a body that
+/// leans on a limit rests there.
+const BOUNCE_SPIN: f32 = 0.5;
+
 /// World constraint store and solver; call [`Self::pre_solve`], [`Self::solve`] before each contact pass, [`Self::post_solve`] after, and [`Self::correct`] once the bodies have moved.
 #[derive(Default)]
 pub(crate) struct Constraints {
@@ -49,6 +58,8 @@ pub(crate) struct Constraints {
 	places: HashMap<Handle, usize>,
 	/// Active step rows reused across steps to avoid allocation.
 	rows: Vec<Row>,
+	/// The ranges of `rows` whose constraint bounces its body off a limit in this step.
+	bounces: Vec<Range<usize>>,
 	/// The slots of the bodies that the step's rows hold, in order.
 	moved: Vec<usize>,
 	/// The step's contacts of those bodies.
@@ -116,6 +127,7 @@ impl Constraints {
 		dt: f32,
 	) {
 		self.rows.clear();
+		self.bounces.clear();
 		self.touches.clear();
 		let body = |handle| slot(handle).and_then(|slot| Some((slot, bodies.get_slot(slot)?)));
 		if !dt.is_finite() || dt <= 0.0 {
@@ -153,12 +165,18 @@ impl Constraints {
 				bodies,
 				anchors,
 				turned: [first.orientation, second.orientation],
-				errors: Errors::Leave { dt },
+				errors: Errors::Leave {
+					dt,
+					spin: second.angular_velocity - first.angular_velocity,
+					elasticity: held.constraint.elasticity(),
+				},
 			};
 
 			let first_row = self.rows.len();
 			let rest = *held.rest.get_or_insert_with(|| joined.turn());
 			joined.hold(held.constraint.kind(), rest, &mut self.rows);
+			// While velocities are solved, only a limit that bounces its body back is off.
+			let bounces = self.rows[first_row..].iter().any(Row::is_off);
 			if let Some(resistance) = held.constraint.resistance() {
 				self.rows.extend(joined.resisted(6, rest, resistance, dt));
 			}
@@ -168,6 +186,9 @@ impl Constraints {
 				if warm.is_finite() {
 					row.pull(solver.pair_mut(slots), warm.clamp(row.range[0], row.range[1]));
 				}
+			}
+			if bounces {
+				self.bounces.push(first_row..self.rows.len());
 			}
 		}
 
@@ -192,6 +213,13 @@ impl Constraints {
 		for _ in 0..SOLVES {
 			for row in &mut self.rows {
 				row.solve(solver.pair_mut(row.slots));
+			}
+		}
+		for bounce in &self.bounces {
+			for _ in SOLVES..BOUNCE_SOLVES {
+				for row in &mut self.rows[bounce.clone()] {
+					row.solve(solver.pair_mut(row.slots));
+				}
 			}
 		}
 	}
@@ -323,8 +351,10 @@ impl Touch {
 /// What the [`Row`]s of a step do about bodies that are away from where their constraint holds them.
 #[derive(Clone, Copy)]
 enum Errors {
-	/// They only keep the error from growing over a step of `dt` seconds: the rows solve velocities.
-	Leave { dt: f32 },
+	/// They only keep the error from growing over a step of `dt` seconds: the rows solve velocities. A limit that the
+	/// second body reaches in the step, as it turns by `spin` relative to the first, turns it back with the share
+	/// `elasticity` of its speed.
+	Leave { dt: f32, spin: Vector, elasticity: f32 },
 	/// They take the error up at once: the rows solve how far the bodies move.
 	TakeUp,
 }
@@ -453,8 +483,9 @@ impl Joined {
 		} else {
 			(on, [0.0, f32::INFINITY])
 		};
-		let closing = self.stop(pins.twist - end, (back..=on).contains(&pins.twist));
-		self.about(number, pins.twists_about?, closing, range)
+		let about = pins.twists_about?;
+		let closing = self.stop(pins.twist - end, (back..=on).contains(&pins.twist), about, range);
+		self.about(number, about, closing, range)
 	}
 
 	/// Builds a one-sided row limiting pin lean to `limit`; `None` when pins are aligned or limit is invalid.
@@ -471,7 +502,8 @@ impl Joined {
 			return None;
 		}
 		let past = sine.atan2(first_pin.dot(second_pin)) - limit;
-		self.about(number, leans_about / sine, self.stop(past, past <= 0.0), [0.0, f32::INFINITY])
+		let (about, range) = (leans_about / sine, [0.0, f32::INFINITY]);
+		self.about(number, about, self.stop(past, past <= 0.0, about, range), range)
 	}
 
 	/// Builds a torque-capped resistive row opposing further rotation away from `rest` (`None` at rest).
@@ -552,11 +584,20 @@ impl Joined {
 		})
 	}
 
-	/// Closing for a one-sided angular limit (`past` radians beyond bound).
-	fn stop(&self, past: f32, within: bool) -> f32 {
+	/// Closing for a one-sided angular limit about `about` (`past` radians beyond bound), whose row takes impulses in `range`.
+	fn stop(&self, past: f32, within: bool, about: Vector, range: [f32; 2]) -> f32 {
+		if let Errors::Leave { dt, spin, elasticity } = self.errors {
+			let speed = spin.dot(about);
+			// The range has the sign of the way that leads past the limit.
+			let toward = if range[1] > 0.0 { speed } else { -speed };
+			let reach = if within { past.abs() / dt } else { 0.0 };
+			if elasticity > 0.0 && toward > reach.max(BOUNCE_SPIN) {
+				return elasticity * speed;
+			}
+		}
 		match self.errors {
 			// Allow motion up to the limit boundary within this step, but not past it.
-			Errors::Leave { dt } if within => past / dt,
+			Errors::Leave { dt, .. } if within => past / dt,
 			Errors::TakeUp if within => past,
 			_ => self.take_up(past),
 		}

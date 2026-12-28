@@ -614,6 +614,9 @@ impl World {
 	}
 
 	/// Advances non-driven kinematic movers in creation order, publishes their transforms, and records disturbance bounds.
+	///
+	/// Each body's velocity becomes that of its move, so that contacts give what it pushes the speed of the push.
+	/// Without it they would only shift a pushed body clear, and the body would stop as soon as the push ends.
 	fn move_kinematic(&mut self, seconds: f32, transforms_tx: &impl Channel<TransformationUpdate>) {
 		for mover in 0..self.movers.len() {
 			let mover = &mut self.movers[mover];
@@ -627,10 +630,18 @@ impl World {
 			}
 			let (obstacles, scratch) = (&mut self.obstacles, &mut self.scratch);
 			let Some(at) = mover.advance(index.index(), bodies, self.gravity, seconds, obstacles, scratch) else {
+				bodies[index].linear_velocity = Vector::zero();
 				continue;
 			};
 			let body = &mut bodies[index];
 			let before = body.bounds();
+			let velocity = (at - body.position) / seconds;
+			// A move across a huge distance in a short step can have no finite speed.
+			body.linear_velocity = if velocity.length_squared().is_finite() {
+				velocity
+			} else {
+				Vector::zero()
+			};
 			body.position = at;
 			let transform = Transform::new(at, body.scale, body.orientation);
 			transforms_tx.send(TransformationUpdate::new(body.handle, transform));

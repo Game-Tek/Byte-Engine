@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- What a character pushes keeps moving. A [kinematic body](docs/reference/physics.mdx#kinematic-movement) now has the velocity it moves with, so a door it opens swings on and a ball it kicks rolls away. They used to stop as soon as it no longer touched them.
 - Hang a door in a [level](docs/use/levels.mdx#write-a-level): a `hinge` now takes `anchors`, where its pin goes through each body. It used to pin both bodies at their origins, so a door turned about its middle.
 - An entity's camera and light settings in the [editor](docs/use/editor.mdx) show one to a row, with their full names beside the fields instead of short ones inside them.
 - Coverage is a dropdown in a model's and a texture's settings in the [editor](docs/use/editor.mdx#change-a-models-settings). Picking **cutoff** slides to a field where you type the number.

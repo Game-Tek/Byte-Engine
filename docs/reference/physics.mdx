@@ -79,6 +79,7 @@ that has a new target or is falling, before dynamic bodies move.
 | --- | --- |
 | Target | The position of each transformation update after the first. The body takes the update's orientation and scale as sent. |
 | Obstacles | Static and kinematic bodies other than itself, sleeping or awake. Dynamic bodies don't stop it; contacts push them out of its way as from a body without mass. |
+| Velocity | How far the step moved it, divided by the step's length; zero in a step that doesn't move it. Its body payload's velocity isn't used. Contacts take the velocity into account, so a dynamic body that it pushes keeps the speed it was pushed to. |
 | Way out | The step first pushes the body out of any obstacle it's in or closer to than the skin, along the contact normal, to the skin. |
 | Slide | The body sweeps from its position toward the target plus its fall, and stops one skin short of the first obstacle along the way. The rest of the move loses its part into the obstacle's surface, and the body sweeps again with it, up to the slide passes. |
 | Crease | When the rest of a move leads back into a surface that an earlier pass hit, it follows the line where both surfaces meet. When it leads into a third, the body stops there. |

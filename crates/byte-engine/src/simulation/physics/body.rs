@@ -128,7 +128,7 @@ pub enum BodyTypes {
 	/// Ignores forces and collision resolution.
 	Static,
 	/// Moves where its author sends it, sliding along static and kinematic bodies in its way, and pushes dynamic
-	/// bodies aside without being pushed back.
+	/// bodies aside without being pushed back. What it pushes keeps the speed of the push, so a door swings on.
 	///
 	/// Use it for a character that animation or input moves: create the body with
 	/// [`Body::with_rotation`] off and, for one that walks, [`Body::with_gravity`] on. The first

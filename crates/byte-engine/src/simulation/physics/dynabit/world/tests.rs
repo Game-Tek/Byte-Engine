@@ -1335,6 +1335,36 @@ fn a_kinematic_body_sent_into_an_inside_corner_passes_through_neither_wall() {
 }
 
 #[test]
+fn a_body_that_a_kinematic_body_pushes_keeps_moving_once_the_push_ends() {
+	const WALK: f32 = 2.0;
+	let mut scene = Scene::new(1);
+	scene.world.gravity = Vector::zero();
+	// A door 1 m wide on a pin at the origin, and a character that walks into its middle and stops.
+	let post = scene.add(fixed_pt(Point::origin()));
+	let door = scene.add(part(pt(0.5, 0.0, 0.0), [0.45, 1.0, 0.04], 20.0));
+	scene.join(Constraint::hinge(post, door, UnitVector::y_axis(), None).with_anchors(Point::origin(), bar_end(-1.0)));
+	let walker = scene.spawn(character(false), pt(0.6, -0.9, 1.0));
+	scene.run(1);
+	for step in 1..=30 {
+		scene.place(walker, pt(0.6, -0.9, 1.0 - WALK * FRAME_DT * step as f32));
+		scene.run(1);
+	}
+	let turn = |scene: &Scene| scene.body(door).orientation.to_rotation_vector::<WorldSpace>().y();
+
+	let let_go = turn(&scene);
+	scene.run(30);
+	let (halfway, speed) = (turn(&scene), scene.body(door).angular_velocity.length());
+	scene.run(30);
+	// The push turned the door about as fast as the character walked past its pin, and only the
+	// little speed that a joint loses as it turns is gone since.
+	assert!((WALK..WALK * 2.5).contains(&speed), "speed={speed}");
+	assert!(halfway - let_go > 0.4, "from {let_go} to {halfway}");
+	assert!(scene.body(door).angular_velocity.length() > speed * 0.9, "slowed from {speed}");
+	// The character stopped, so it has no speed left to push with.
+	assert_eq!(scene.body(walker).linear_velocity, Vector::zero());
+}
+
+#[test]
 fn a_kinematic_body_with_gravity_falls_to_the_ground_and_one_without_stays() {
 	let mut scene = Scene::on_ground(1);
 	let falling = scene.spawn(character(true), pt(0.0, 2.0, 0.0));

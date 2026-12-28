@@ -285,6 +285,8 @@ struct HingePayload {
 	second: EntityRef,
 	axis: [f32; 3],
 	#[serde(default)]
+	anchors: [[f32; 3]; 2],
+	#[serde(default)]
 	limit: Option<[f32; 2]>,
 }
 
@@ -293,6 +295,9 @@ fn hinge(hinge: HingePayload) -> Result<Constraint, String> {
 	let axis = Vector::<LocalSpace>::new(x, y, z)
 		.normalized()
 		.map_err(|_| "the axis has no length. Give it a direction such as [0, 1, 0]".to_string())?;
+	let [first, second] = hinge.anchors;
+	let anchor = |anchor| finite_vec3(anchor, "anchor").map(Point::<LocalSpace>::from_array);
+	let (first, second) = (anchor(first)?, anchor(second)?);
 	let limit = match hinge.limit {
 		Some([start, end]) if (-PI..=PI).contains(&start) && start <= end && end <= PI => {
 			Some(Radians::new(start)..=Radians::new(end))
@@ -305,7 +310,7 @@ fn hinge(hinge: HingePayload) -> Result<Constraint, String> {
 		}
 		None => None,
 	};
-	Ok(Constraint::hinge(hinge.first.handle(), hinge.second.handle(), axis, limit))
+	Ok(Constraint::hinge(hinge.first.handle(), hinge.second.handle(), axis, limit).with_anchors(first, second))
 }
 
 /// Returns `value` when it's finite and above zero, or an error naming the field.

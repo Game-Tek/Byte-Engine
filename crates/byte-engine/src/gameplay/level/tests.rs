@@ -185,14 +185,16 @@ fn engine_kinds_read_the_payloads_the_reference_specifies() {
 	spawn(&w, r#"{ entities: [
 		{ id: "frame", components: { body: { type: "static", shape: { cube: { half_extents: [0.1, 1, 0.5] } } }, navigation_area: { obstacle: { half_extents: [0.5, 0.5] } } } },
 		{ id: "door", components: { body: { type: "dynamic", shape: { capsule: { radius: 0.2, height: 2 } }, mass: 20, rotates: false } } },
-		{ components: { hinge: { first: { "$entity": "frame" }, second: { "$entity": "door" }, axis: [0, 1, 0], limit: [-1.5, 1.5] } } },
+		{ components: { hinge: { first: { "$entity": "frame" }, second: { "$entity": "door" }, axis: [0, 1, 0], anchors: [[0, 0, 0.5], [0, 0, -0.45]], limit: [-1.5, 1.5] } } },
 		{ components: { name: "Door", waypoint: {}, transform: { position: [0, 2, -4] } } },
 		{ components: { segment: { proxy: { "$resource": "docks.glb" }, level: { "$resource": "docks.level", on_request: true }, bounds: [[-64, 0, -32], [64, 30, 32]], distance: 150 } } },
 	] }"#).unwrap();
 
 	let bodies = drain(&mut bodies);
 	assert_eq!(bodies.iter().map(|(_, b)| b.body_type()).collect::<Vec<_>>(), [BodyTypes::Static, BodyTypes::Dynamic]);
-	assert_eq!((drain(&mut areas).len(), drain(&mut hinges).len(), drain(&mut waypoints).len()), (1, 1, 1));
+	let hinges = drain(&mut hinges);
+	assert_eq!((drain(&mut areas).len(), hinges.len(), drain(&mut waypoints).len()), (1, 1, 1));
+	assert_eq!(hinges[0].1.anchors(), [Point::new(0.0, 0.0, 0.5), Point::new(0.0, 0.0, -0.45)]);
 	assert_eq!(
 		drain(&mut segments)[0].1,
 		crate::gameplay::Segment::new("docks.glb", "docks.level", [Point::new(-64.0, 0.0, -32.0), Point::new(64.0, 30.0, 32.0)], 150.0)

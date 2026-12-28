@@ -29,14 +29,19 @@ entity refers to it or belongs to it:
 			id: "door",
 			parent: "frame",
 			components: {
-				transform: { position: [2, 0, 4.5] },
+				transform: { position: [2, 0, 4.95] },
 				mesh: { resource: { "$resource": "props/door.glb" } },
 				body: { type: "dynamic", shape: { cube: { half_extents: [0.05, 1, 0.45] } }, mass: 20 },
 			},
 		},
 		{
 			components: {
-				hinge: { first: { "$entity": "frame" }, second: { "$entity": "door" }, axis: [0, 1, 0] },
+				hinge: {
+					first: { "$entity": "frame" },
+					second: { "$entity": "door" },
+					axis: [0, 1, 0],
+					anchors: [[0, 0, 0.5], [0, 0, -0.45]],
+				},
 			},
 		},
 		{
@@ -52,6 +57,9 @@ entity refers to it or belongs to it:
 Name each resource a component uses, such as a mesh, with a `{ "$resource": "<ID>" }` object, as the meshes above do.
 Baking the level then starts baking those resources too, without waiting for them, so a large level's meshes bake
 at once while the level spawns.
+
+The hinge's `anchors` say where its pin goes through each body, from the body's own origin: here, the edge of the
+frame and the edge of the door that meet. Place the bodies so that both anchors are at the same point.
 
 A `parent` only groups entities: deleting the frame deletes the door, but moving the frame doesn't move the door.
 Every transform is a world transform. The [.level reference](/docs/reference/assets/levels) lists every field and kind.

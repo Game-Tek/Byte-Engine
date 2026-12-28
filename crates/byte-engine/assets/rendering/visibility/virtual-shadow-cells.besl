@@ -1,39 +1,102 @@
-// Writes each newly drawn page's cells: per 8x8 texels, the depth farthest from the light and the depth nearest it. The
-// samplers' fully-lit and fully-shadowed probes and blocker search read them, as the cascades' read their depth
-// pyramids. It also clears the page's dirty flag, so a later sink and later frames keep its depth. One workgroup per
-// request, one thread per cell.
+// Writes each newly drawn (static or dynamic) page's depth cells: 16x16 fine cells (8x8 texels) followed by 4x4 coarse
+// cells (32x32 texels), storing nearest depth in x and farthest depth in y, and clears the page's dirty flags.
+//
+// One 256-thread workgroup per drawn page (`total + dynamic_total`): threads `(lx = 0..127, ly = 0..1)` read all 128
+// columns coalesced per row, reduce 8-wide strips via `subgroup_shuffle_xor_f32` with zero barriers inside the loop,
+// combine the two halves into 16x16 fine cells, then reduce those into 4x4 coarse cells.
 
 use ::byte_engine::rendering::visibility::layouts::virtual_shadows::*;
 
+// Half-row reductions for all 16 cell rows: `cy * 32 + ly * 16 + cx`.
+half_max: workgroup<f32, 512>;
+half_min: workgroup<f32, 512>;
+// Final 16x16 fine cells for coarse 4x4 reduction.
+fine_max: workgroup<f32, 256>;
+fine_min: workgroup<f32, 256>;
+
 main: fn (input: StageInput, pages: VirtualShadowPages) -> void {
-	let request: u32 = threadgroup_position();
-	let entry: u32 = atomic_load(pages.page_table.entries[pages.requests.slots[request]]);
+	let group: u32 = threadgroup_position();
+	let new_total: u32 = pages.requests.total;
+	let slot: u32 = when group < new_total {
+		true => { pages.requests.slots[group] }
+		false => { pages.requests.dynamic_slots[group - new_total] }
+	};
+	let entry: u32 = atomic_load(pages.page_table.entries[slot]);
 	when (entry & PAGE_ALLOCATED) == 0 {
 		true => {
 			return;
 		}
 		false => {}
 	}
-	when input.thread_idx == 0 {
+	let lane: u32 = input.thread_idx;
+	when lane == 0 {
 		true => {
-			atomic_and(pages.page_table.entries[pages.requests.slots[request]], 4294967295 - PAGE_DIRTY);
+			atomic_and(
+				pages.page_table.entries[slot],
+				4294967295 - PAGE_DIRTY - PAGE_STATIC_DIRTY - PAGE_DYNAMIC_DIRTY
+			);
 		}
 		false => {}
 	}
 	let physical: u32 = entry & PAGE_PHYSICAL_MASK;
-	let cell: vec2u = vec2u(input.thread_idx % VIRTUAL_SHADOW_PAGE_CELLS, input.thread_idx / VIRTUAL_SHADOW_PAGE_CELLS);
-	let origin: vec2u = virtual_shadow_physical_origin(pages.page_frame.pool_pages_per_row, physical) + vec2u(cell.x * VIRTUAL_SHADOW_CELL_TEXELS, cell.y * VIRTUAL_SHADOW_CELL_TEXELS);
-	let nearest: u32 = 0;
-	let farthest: u32 = 4294967295;
-	for (let y: u32 = 0; y < VIRTUAL_SHADOW_CELL_TEXELS; y = y + 1) {
-		for (let x: u32 = 0; x < VIRTUAL_SHADOW_CELL_TEXELS; x = x + 1) {
-			let code: u32 = image_load_u32(pages.pool, origin + vec2u(x, y));
-			nearest = max(nearest, code);
-			farthest = min(farthest, code);
+	let origin: vec2u = virtual_shadow_physical_origin(pages.page_frame.pool_pages_per_row, physical);
+	let lx: u32 = lane & 127;
+	let ly: u32 = lane >> 7;
+	let cell_x: u32 = lx >> 3;
+	let is_cell_leader: bool = (lx & 7) == 0;
+
+	// Coalesced 128-wide reads across all 16 cell rows, reduced across 8 lanes in-register via subgroup shuffles.
+	for (let cy: u32 = 0; cy < VIRTUAL_SHADOW_PAGE_CELLS; cy = cy + 1) {
+		let y0: u32 = cy * VIRTUAL_SHADOW_CELL_TEXELS + ly;
+		let d0: f32 = decode_virtual_shadow_depth(image_load_u32(pages.pool, origin + vec2u(lx, y0)));
+		let d1: f32 = decode_virtual_shadow_depth(image_load_u32(pages.pool, origin + vec2u(lx, y0 + 2)));
+		let d2: f32 = decode_virtual_shadow_depth(image_load_u32(pages.pool, origin + vec2u(lx, y0 + 4)));
+		let d3: f32 = decode_virtual_shadow_depth(image_load_u32(pages.pool, origin + vec2u(lx, y0 + 6)));
+		let mx: f32 = max(max(d0, d1), max(d2, d3));
+		let mn: f32 = min(min(d0, d1), min(d2, d3));
+		mx = max(mx, subgroup_shuffle_xor_f32(mx, 1));
+		mx = max(mx, subgroup_shuffle_xor_f32(mx, 2));
+		mx = max(mx, subgroup_shuffle_xor_f32(mx, 4));
+		mn = min(mn, subgroup_shuffle_xor_f32(mn, 1));
+		mn = min(mn, subgroup_shuffle_xor_f32(mn, 2));
+		mn = min(mn, subgroup_shuffle_xor_f32(mn, 4));
+		when is_cell_leader {
+			true => {
+				let half_slot: u32 = cy * 32 + ly * 16 + cell_x;
+				half_max[half_slot] = mx;
+				half_min[half_slot] = mn;
+			}
+			false => {}
 		}
 	}
-	// Reversed depth: the largest is nearest the light, which is a cell's occluder depth for the probes.
-	pages.page_cells[physical * VIRTUAL_SHADOW_PAGE_CELLS * VIRTUAL_SHADOW_PAGE_CELLS + input.thread_idx] = vec2f(
-		decode_virtual_shadow_depth(nearest), decode_virtual_shadow_depth(farthest)
-	);
+	workgroup_barrier();
+
+	// Combine both 4-row halves into the 16x16 fine cells (one thread per fine cell).
+	let cx: u32 = lane & 15;
+	let cy: u32 = lane >> 4;
+	let row_base: u32 = cy * 32 + cx;
+	let cmax: f32 = max(half_max[row_base], half_max[row_base + 16]);
+	let cmin: f32 = min(half_min[row_base], half_min[row_base + 16]);
+	let cell_base: u32 = physical * VIRTUAL_SHADOW_PAGE_TOTAL_CELLS;
+	pages.page_cells[cell_base + lane] = vec2f(cmax, cmin);
+	fine_max[lane] = cmax;
+	fine_min[lane] = cmin;
+	workgroup_barrier();
+
+	// Reduce 4x4 fine cells into each of the 16 coarse 32x32-texel cells (lanes 0..15).
+	when lane < 16 {
+		true => {
+			let gx: u32 = (lane & 3) * 4;
+			let gy: u32 = (lane >> 2) * 4;
+			let gmax: f32 = 0.0;
+			let gmin: f32 = 1.0;
+			for (let oy: u32 = 0; oy < 4; oy = oy + 1) {
+				let frow: u32 = (gy + oy) * 16 + gx;
+				gmax = max(gmax, max(max(fine_max[frow], fine_max[frow + 1]), max(fine_max[frow + 2], fine_max[frow + 3])));
+				gmin = min(gmin, min(min(fine_min[frow], fine_min[frow + 1]), min(fine_min[frow + 2], fine_min[frow + 3])));
+			}
+			pages.page_cells[cell_base + VIRTUAL_SHADOW_PAGE_FINE_COUNT + lane] = vec2f(gmax, gmin);
+		}
+		false => {}
+	}
 }

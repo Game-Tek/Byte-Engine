@@ -38,7 +38,7 @@ use super::layout::shader_data::MATERIAL_EVALUATION_PUSH_CONSTANT_SIZE;
 use super::layout::{MAX_BINDLESS_TEXTURES, MAX_IES_PROFILES, MAX_INSTANCE_MESHLETS, MAX_MATERIALS};
 use super::materials::features::{
 	COVERAGE_SHADERS, DISPLACEMENT_SHADER, IMPOSTOR_SHADERS, LIGHTING_COMPACT_SHADER, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER,
-	MaterialEvaluationMode, UberVariant,
+	MaterialEvaluationMode, UberVariant, VIRTUAL_SHADOW_COVERAGE_SHADER,
 };
 use super::materials::shader_generator::{
 	coverage_arm_key, decal_arm_key, displacement_arm_key, evaluation_specializations, hit_specializations, impostor_arm_key,
@@ -179,6 +179,8 @@ pub(crate) struct CoveragePipelines<P> {
 	pub(crate) directional: [P; 2],
 	/// The local shadow pass's masked pipelines, one-sided then double-sided.
 	pub(crate) local: [P; 2],
+	/// The virtual shadow map page draw's masked pipelines, one-sided then double-sided, present when VSM is enabled.
+	pub(crate) virtual_shadow: Option<[P; 2]>,
 	/// Impostor visibility, directional, and local shadow pipelines (always single-sided).
 	pub(crate) impostor: [P; 3],
 }
@@ -191,6 +193,10 @@ impl<P: Copy> CoveragePipelines<P> {
 			visibility: pair(self.visibility)?,
 			directional: pair(self.directional)?,
 			local: pair(self.local)?,
+			virtual_shadow: match self.virtual_shadow {
+				Some(pipelines) => Some(pair(pipelines)?),
+				None => None,
+			},
 			impostor: [f(self.impostor[0])?, f(self.impostor[1])?, f(self.impostor[2])?],
 		})
 	}
@@ -507,6 +513,8 @@ pub(crate) struct VisibilityLoader {
 	texture_slots: [Mutex<HashMap<String, u32>>; 2],
 	/// How the project evaluates materials, which decides what a material load requests.
 	material_evaluation: MaterialEvaluationMode,
+	/// Whether virtual shadow maps are enabled, which decides whether to load the masked virtual shadow coverage shader.
+	virtual_shadows: bool,
 }
 
 /// The `VisibilityLoaderClient` struct hides the generic loading protocol from the visibility renderer.
@@ -1213,6 +1221,7 @@ pub(crate) fn spawn(
 	geometry: &GeometryHandles,
 	pipeline_manager: PipelineManagerClient,
 	material_evaluation: MaterialEvaluationMode,
+	virtual_shadows: bool,
 ) -> (VisibilityLoaderClient, Vec<LoaderLane<VisibilityLoader>>) {
 	use ghi::context::ContextCreate as _;
 
@@ -1228,6 +1237,7 @@ pub(crate) fn spawn(
 		material_slots: Mutex::new(HashMap::default()),
 		texture_slots: std::array::from_fn(|_| Mutex::new(HashMap::default())),
 		material_evaluation,
+		virtual_shadows,
 	};
 	let (client, lanes) = loader.spawn(
 		visibility_loader,
@@ -1719,15 +1729,28 @@ impl VisibilityLoader {
 		}
 		let [visibility, depth, impostor_visibility, impostor_depth] =
 			<[AssembledShader; 4]>::try_from(shaders).expect("Two coverage and two impostor shaders were loaded.");
-		// Only advertise arms present in both raster and shadow shaders; coverage/impostor keys are salted apart.
+		let virtual_shadow = if self.virtual_shadows {
+			let reference = self
+				.load_assembled_shader(
+					VIRTUAL_SHADOW_COVERAGE_SHADER,
+					"resources baked before masked virtual shadow maps were tested in coverage shaders. Bake them again with `beld bake`.",
+				)
+				.await?;
+			Some(reference.resource().clone())
+		} else {
+			None
+		};
+		// Only advertise arms present in every active raster and shadow shader; coverage/impostor keys are salted apart.
 		let mut keys = [(&visibility, &depth), (&impostor_visibility, &impostor_depth)]
 			.into_iter()
 			.flat_map(|(raster, shadow)| {
-				raster
-					.keys
-					.iter()
-					.copied()
-					.filter(|key| shadow.keys.binary_search(key).is_ok())
+				raster.keys.iter().copied().filter(|key| {
+					shadow.keys.binary_search(key).is_ok()
+						&& (std::ptr::eq(raster, &impostor_visibility)
+							|| virtual_shadow
+								.as_ref()
+								.is_none_or(|vsm| vsm.keys.binary_search(key).is_ok()))
+				})
 			})
 			.collect::<Box<[u32]>>();
 		keys.sort_unstable();
@@ -1746,6 +1769,12 @@ impl VisibilityLoader {
 					&depth.shader,
 				),
 				local: request(["masked-cone-shadow", "double-sided-masked-cone-shadow"], &depth.shader),
+				virtual_shadow: virtual_shadow.as_ref().map(|shader| {
+					request(
+						["masked-virtual-shadow", "double-sided-masked-virtual-shadow"],
+						&shader.shader,
+					)
+				}),
 				// Impostors draw with mesh stages that pass the frame blend its instance, view, and proxy point.
 				impostor: [
 					("impostor-visibility", &impostor_visibility.shader),

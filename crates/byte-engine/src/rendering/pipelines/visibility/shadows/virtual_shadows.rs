@@ -141,6 +141,8 @@ impl VirtualShadowSettings {
 pub(crate) struct VirtualShadowLevels {
 	/// Each level's orthographic view, looking along the light.
 	pub(crate) views: [View; VIRTUAL_SHADOW_LEVELS],
+	/// The shared light-rotation rows (x, y, z) that project any world position into world-fixed light space once.
+	pub(crate) light_rows: [[f32; 4]; 3],
 	/// Each level's first page column and row on the level's world-fixed page grid. Columns grow along the light
 	/// view's x axis, rows against its y axis, as texel rows grow down the map.
 	pub(crate) origin_pages: [[i32; 2]; VIRTUAL_SHADOW_LEVELS],
@@ -257,9 +259,15 @@ pub(crate) fn place_virtual_shadow_levels(
 			light_direction,
 		)
 	});
+	let light_rows = [
+		[light_rotation[0], light_rotation[1], light_rotation[2], 0.0],
+		[light_rotation[4], light_rotation[5], light_rotation[6], 0.0],
+		[light_rotation[8], light_rotation[9], light_rotation[10], 0.0],
+	];
 	let turned = previous.is_none_or(|previous| previous.light_direction != light_direction);
 	VirtualShadowLevels {
 		views,
+		light_rows,
 		origin_pages,
 		previous_origin_pages: match previous {
 			Some(previous) if !turned => previous.origin_pages,
@@ -295,6 +303,10 @@ pub(crate) struct ShaderVirtualShadowFrame {
 	pub(crate) camera: [f32; 4],
 	/// The first level's size, the level bias, the light-space depth of the near plane, and the depth range, in meters.
 	pub(crate) constants: [f32; 4],
+	/// Shared light-rotation rows (x, y, z) so shaders project world points once instead of per level.
+	pub(crate) light_row_x: [f32; 4],
+	pub(crate) light_row_y: [f32; 4],
+	pub(crate) light_row_z: [f32; 4],
 	/// Nonzero to free every page this frame.
 	pub(crate) free_all: u32,
 	/// The pool's pages per row, and how many pages it holds.
@@ -334,6 +346,9 @@ impl ShaderVirtualShadowFrame {
 				levels.front,
 				2.0 * VIRTUAL_SHADOW_DEPTH_REACH,
 			],
+			light_row_x: levels.light_rows[0],
+			light_row_y: levels.light_rows[1],
+			light_row_z: levels.light_rows[2],
 			free_all: u32::from(levels.free_all),
 			pool_pages_per_row: settings.pool_pages_per_row(),
 			pool_pages: settings.pool_pages,
@@ -488,5 +503,27 @@ mod tests {
 		// A point 500 m behind the camera is well outside the shadow caster region.
 		let [x, y, _] = ndc(&caster_view, [0.0, 0.0, -500.0]);
 		assert!(!((-1.0..=1.0).contains(&x) && (-1.0..=1.0).contains(&y)));
+	}
+
+	#[test]
+	fn shared_light_rows_match_every_level_view_projection() {
+		let levels = place_virtual_shadow_levels(sun(), Point::new(125.126, 5.225, -5.564), 4.0, None);
+		let point = [142.77, 8.05, 25.11];
+		let lx = levels.light_rows[0][0] * point[0] + levels.light_rows[0][1] * point[1] + levels.light_rows[0][2] * point[2];
+		let ly = levels.light_rows[1][0] * point[0] + levels.light_rows[1][1] * point[1] + levels.light_rows[1][2] * point[2];
+		let lz = levels.light_rows[2][0] * point[0] + levels.light_rows[2][1] * point[1] + levels.light_rows[2][2] * point[2];
+		let expected_depth = 1.0 - (lz - levels.front) / (2.0 * VIRTUAL_SHADOW_DEPTH_REACH);
+		for level in 0..VIRTUAL_SHADOW_LEVELS {
+			let [x, y, z] = ndc(&levels.views[level], point);
+			let ref_tx = (x * 0.5 + 0.5) * VIRTUAL_SHADOW_RESOLUTION as f32;
+			let ref_ty = (0.5 - y * 0.5) * VIRTUAL_SHADOW_RESOLUTION as f32;
+			let tpm = VIRTUAL_SHADOW_RESOLUTION as f32 / virtual_shadow_level_size(4.0, level);
+			let [ox, oy] = levels.origin_pages[level];
+			let fast_tx = lx * tpm - ox as f32 * VIRTUAL_SHADOW_PAGE_TEXELS as f32;
+			let fast_ty = -ly * tpm - oy as f32 * VIRTUAL_SHADOW_PAGE_TEXELS as f32;
+			assert!((ref_tx - fast_tx).abs() < 0.01, "level {level}: tx {ref_tx} vs {fast_tx}");
+			assert!((ref_ty - fast_ty).abs() < 0.01, "level {level}: ty {ref_ty} vs {fast_ty}");
+			assert!((z - expected_depth).abs() < 0.0001, "level {level}: z {z} vs {expected_depth}");
+		}
 	}
 }

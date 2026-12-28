@@ -83,7 +83,9 @@ impl VisibilityPass {
 			label.write_str(match occlusion {
 				OcclusionPhase::Early => "Opaque Visibility Buffer (Early)",
 				OcclusionPhase::Late => "Opaque Visibility Buffer (Late)",
-				OcclusionPhase::Disabled | OcclusionPhase::Test | OcclusionPhase::Pages => "Opaque Visibility Buffer",
+				OcclusionPhase::Disabled | OcclusionPhase::Test | OcclusionPhase::Pages | OcclusionPhase::PagesDynamic => {
+					"Opaque Visibility Buffer"
+				}
 			})
 		});
 		let c = c.start_render_pass(extent, &attachments);

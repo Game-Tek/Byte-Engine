@@ -57,8 +57,10 @@ pub(crate) enum OcclusionPhase {
 	Late = 2,
 	/// Draws the unoccluded meshlets without recording them, as transparent geometry does.
 	Test = 3,
-	/// Draws only what covers a dirty page of a virtual shadow map level, as its page draw does.
+	/// Draws static casters into newly allocated/invalidated virtual shadow map pages (hierarchy bit 0).
 	Pages = 4,
+	/// Draws dynamic/deformed casters into dynamic-dirty virtual shadow map pages (hierarchy bit 1).
+	PagesDynamic = 5,
 }
 
 /// Returns the power-of-two entry count of the stable occlusion visibility table for `meshlet_groups`.

@@ -1,0 +1,1 @@
+{"name":"Virtual Shadow Work Count","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/virtual-shadow-work-count.besl","push_constants":[{"offset":0,"size":24}]}}

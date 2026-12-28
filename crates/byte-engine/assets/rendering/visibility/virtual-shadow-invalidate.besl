@@ -1,36 +1,144 @@
-// Frees the pages under the casters that changed since the pages last saw them, at every level, so they are drawn
-// again when a receiver needs them. One thread per instance record the frame names as possibly changed. This follows the
-// thesis's invalidation, which frees pages on the GPU from the casters' bounds, instead of the chapter's CPU-built mask.
+// Invalidates virtual shadow map pages under changed or dynamic casters using a single shared light-space projection.
 //
-// Each record's bounds and level word are kept from the last frame that saw it. A record whose bounds or level word
-// differ moved, appeared, disappeared, or changed what it draws: the pages under its old bounds and under its new ones
-// are freed.
+// `push_constant.mode == 0` (before Mark):
+// - Static casters that moved, appeared, disappeared, or changed level free the pages (and static backups) under their
+//   old and new bounds at every level where they are wide enough to draw.
+// - Dynamic (`MESH_INSTANCE_FLAG_DEFORMED`) casters do NOT free static cached pages: they mark already-allocated pages
+//   `PAGE_DYNAMIC_DIRTY` so only dynamic casters redraw onto the cached static depth.
+//
+// `push_constant.mode == 1` (after Allocate):
+// - Dynamic casters tag newly-allocated (`PAGE_STATIC_DIRTY`) pages under their bounds with `PAGE_DYNAMIC_DIRTY` so
+//   `prepare-dynamic` saves their pure static depth into a backup page before the dynamic pass draws over them.
 
 use ::byte_engine::rendering::visibility::layouts::scene_records::*;
 use ::byte_engine::rendering::visibility::layouts::scene::*;
 use ::byte_engine::rendering::visibility::layouts::virtual_shadows::*;
 
-// Frees every allocated page of every level under a world-space sphere. Level `l` is view `1 + l`.
-free_pages_under: fn (scene: Scene, pages: VirtualShadowPages, sphere: vec4f) -> void {
+push_constant: push_constant {
+	mode: u32,
+}
+
+// Frees every allocated page (and any static backup) under a world-space sphere at every level where `caster_radius`
+// passes `VIRTUAL_SHADOW_MIN_CASTER_TEXELS` (or all levels when `unbounded`).
+free_pages_under: fn (pages: VirtualShadowPages, sphere: vec4f, caster_radius: f32, unbounded: bool) -> void {
+	let light: vec3f = virtual_shadow_light_position(
+		pages.page_frame.light_row_x,
+		pages.page_frame.light_row_y,
+		pages.page_frame.light_row_z,
+		vec3f(sphere.x, sphere.y, sphere.z)
+	);
+	let light_xy: vec2f = vec2f(light.x, light.y);
+	let constants: vec4f = pages.page_frame.constants;
 	for (let level: u32 = 0; level < VIRTUAL_SHADOW_LEVELS; level = level + 1) {
-		let position: vec3f = virtual_shadow_level_position(
-			scene.views.views[1 + level].view_projection, vec3f(sphere.x, sphere.y, sphere.z)
-		);
-		let radius: f32 = sphere.w * virtual_shadow_texels_per_meter(pages.page_frame.constants, level);
-		let center: vec2f = vec2f(position.x, position.y);
-		// A sphere wholly outside the level frees nothing there.
+		let tpm: f32 = virtual_shadow_texels_per_meter(constants, level);
+		when unbounded == false && 2.0 * caster_radius * tpm < VIRTUAL_SHADOW_MIN_CASTER_TEXELS {
+			true => {
+				break;
+			}
+			false => {}
+		}
+		let origin: vec4u = pages.page_frame.origin_pages[level];
+		let center: vec2f = virtual_shadow_texel_from_light(origin, tpm, light_xy);
+		let radius: f32 = sphere.w * tpm;
 		when virtual_shadow_square_overlaps(center, radius) {
 			true => {
 				for (let row: u32 = virtual_shadow_page_of(center.y - radius); row <= virtual_shadow_page_of(center.y + radius); row = row + 1) {
 					for (let column: u32 = virtual_shadow_page_of(center.x - radius); column <= virtual_shadow_page_of(center.x + radius); column = column + 1) {
-						let slot: u32 = virtual_shadow_slot(pages.page_frame.origin_pages[level], level, vec2u(column, row));
+						let slot: u32 = virtual_shadow_slot(origin, level, vec2u(column, row));
 						let entry: u32 = atomic_load(pages.page_table.entries[slot]);
 						when (entry & PAGE_ALLOCATED) != 0 {
 							true => {
 								atomic_store(pages.page_owners.owners[entry & PAGE_PHYSICAL_MASK], 0);
+								let backup: u32 = atomic_load(pages.page_static.entries[slot]);
+								when (backup & PAGE_ALLOCATED) != 0 {
+									true => {
+										atomic_store(pages.page_owners.owners[backup & PAGE_PHYSICAL_MASK], 0);
+										atomic_store(pages.page_static.entries[slot], 0);
+									}
+									false => {}
+								}
 								atomic_store(pages.page_table.entries[slot], 0);
 							}
 							false => {}
+						}
+					}
+				}
+			}
+			false => {}
+		}
+	}
+}
+
+// Marks allocated pages matching `required_flags` under a world-space sphere as `PAGE_DYNAMIC_DIRTY` for every level
+// where the caster is dynamic (`virtual_shadow_is_dynamic_at_level`), optionally freeing coarser static levels when
+// `free_coarse_static` is true (e.g. when a bounded-deformed caster moved, spawned, or changed level).
+invalidate_dynamic_pages_under: fn (
+	pages: VirtualShadowPages,
+	sphere: vec4f,
+	caster_radius: f32,
+	unbounded: bool,
+	bound: f32,
+	required_flags: u32,
+	free_coarse_static: bool
+) -> void {
+	let light: vec3f = virtual_shadow_light_position(
+		pages.page_frame.light_row_x,
+		pages.page_frame.light_row_y,
+		pages.page_frame.light_row_z,
+		vec3f(sphere.x, sphere.y, sphere.z)
+	);
+	let light_xy: vec2f = vec2f(light.x, light.y);
+	let constants: vec4f = pages.page_frame.constants;
+	for (let level: u32 = 0; level < VIRTUAL_SHADOW_LEVELS; level = level + 1) {
+		let tpm: f32 = virtual_shadow_texels_per_meter(constants, level);
+		when unbounded == false && 2.0 * caster_radius * tpm < VIRTUAL_SHADOW_MIN_CASTER_TEXELS {
+			true => {
+				break;
+			}
+			false => {}
+		}
+		let is_dynamic_level: bool = virtual_shadow_is_dynamic_at_level(constants, level, true, unbounded, bound);
+		when is_dynamic_level == false && free_coarse_static == false {
+			true => {
+				break;
+			}
+			false => {}
+		}
+		let origin: vec4u = pages.page_frame.origin_pages[level];
+		let center: vec2f = virtual_shadow_texel_from_light(origin, tpm, light_xy);
+		let radius: f32 = sphere.w * tpm;
+		when virtual_shadow_square_overlaps(center, radius) {
+			true => {
+				for (let row: u32 = virtual_shadow_page_of(center.y - radius); row <= virtual_shadow_page_of(center.y + radius); row = row + 1) {
+					for (let column: u32 = virtual_shadow_page_of(center.x - radius); column <= virtual_shadow_page_of(center.x + radius); column = column + 1) {
+						let slot: u32 = virtual_shadow_slot(origin, level, vec2u(column, row));
+						let entry: u32 = atomic_load(pages.page_table.entries[slot]);
+						when is_dynamic_level {
+							true => {
+								when (entry & required_flags) == required_flags && (entry & PAGE_DYNAMIC_DIRTY) == 0 {
+									true => {
+										atomic_or(pages.page_table.entries[slot], PAGE_DYNAMIC_DIRTY);
+									}
+									false => {}
+								}
+							}
+							false => {
+								when (entry & PAGE_ALLOCATED) != 0 {
+									true => {
+										atomic_store(pages.page_owners.owners[entry & PAGE_PHYSICAL_MASK], 0);
+										let backup: u32 = atomic_load(pages.page_static.entries[slot]);
+										when (backup & PAGE_ALLOCATED) != 0 {
+											true => {
+												atomic_store(pages.page_owners.owners[backup & PAGE_PHYSICAL_MASK], 0);
+												atomic_store(pages.page_static.entries[slot], 0);
+											}
+											false => {}
+										}
+										atomic_store(pages.page_table.entries[slot], 0);
+									}
+									false => {}
+								}
+							}
 						}
 					}
 				}
@@ -48,42 +156,96 @@ main: fn (input: StageInput, scene: Scene, pages: VirtualShadowPages) -> void {
 		}
 		false => {}
 	}
-	let old_bounds: vec4f = pages.caster_bounds[record];
-	let old_level: u32 = pages.caster_levels[record];
-	// A record past the scene's last is gone, and has no bounds.
 	let new_bounds: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
 	let new_level: u32 = 0;
-	// A deformed instance's vertices may move every frame without its record changing, so it empties the pages under
-	// it in each frame it's listed. Only an unbounded one, a posed skinned instance, may move anywhere; the pages under
-	// its level's bounds are the ones it most likely shadows.
+	let new_caster_radius: f32 = 0.0;
 	let deformed: bool = false;
+	let unbounded: bool = false;
+	let bound: f32 = 0.0;
 	when record < pages.page_frame.instance_count {
 		true => {
 			let mesh_instance: MeshInstance = scene.mesh_instances[record];
 			let level: PrimitiveLod = scene.primitive_lods[mesh_instance.level & MESH_INSTANCE_LEVEL_MASK];
-			new_bounds = grown_sphere(world_sphere(mesh_instance.model, lod_bounding_sphere(level)), deformation_bound(mesh_instance.level, mesh_instance.surface));
+			let scale: f32 = model_scale(mesh_instance.model);
+			let local_sphere: vec4f = lod_bounding_sphere(level);
+			let center: vec3f = mesh_instance.model * vec4f(local_sphere.x, local_sphere.y, local_sphere.z, 1.0);
+			bound = deformation_bound(mesh_instance.level, mesh_instance.surface);
+			new_bounds = vec4f(center.x, center.y, center.z, local_sphere.w * scale + bound);
+			new_caster_radius = level.bounds_extent_caster.w * scale + bound;
 			new_level = mesh_instance.level;
 			deformed = (mesh_instance.level & MESH_INSTANCE_FLAG_DEFORMED) != 0;
+			unbounded = deformation_is_unbounded(mesh_instance.level, mesh_instance.surface);
 		}
 		false => {}
 	}
+
+	// Mode 1 (post-allocate): only dynamic casters tag newly-allocated (`PAGE_STATIC_DIRTY`) pages under their bounds
+	// at levels where they actually draw dynamically.
+	when push_constant.mode != 0 {
+		true => {
+			when deformed && new_bounds.w > 0.0 {
+				true => {
+					invalidate_dynamic_pages_under(
+						pages,
+						new_bounds,
+						new_caster_radius,
+						unbounded,
+						bound,
+						PAGE_ALLOCATED | PAGE_STATIC_DIRTY,
+						false
+					);
+				}
+				false => {}
+			}
+			return;
+		}
+		false => {}
+	}
+
+	let old_bounds: vec4f = pages.caster_bounds[record];
+	let old_level: u32 = pages.caster_levels[record];
+	let was_deformed: bool = (old_level & MESH_INSTANCE_FLAG_DEFORMED) != 0;
 	let moved: bool = old_bounds.x != new_bounds.x || old_bounds.y != new_bounds.y || old_bounds.z != new_bounds.z
 		|| old_bounds.w != new_bounds.w;
-	when moved == false && old_level == new_level && deformed == false {
+	let changed_static: bool = moved || old_level != new_level;
+	when changed_static == false && deformed == false {
 		true => {
 			return;
 		}
 		false => {}
 	}
+
 	when old_bounds.w > 0.0 {
 		true => {
-			free_pages_under(scene, pages, old_bounds);
+			when was_deformed {
+				true => {
+					// If it didn't move/change and is still deformed, the `new_bounds` call below covers the exact same pages.
+					when changed_static || deformed == false {
+						true => {
+							invalidate_dynamic_pages_under(pages, old_bounds, old_bounds.w, unbounded, bound, PAGE_ALLOCATED, true);
+						}
+						false => {}
+					}
+				}
+				false => {
+					free_pages_under(pages, old_bounds, old_bounds.w, false);
+				}
+			}
 		}
 		false => {}
 	}
 	when new_bounds.w > 0.0 {
 		true => {
-			free_pages_under(scene, pages, new_bounds);
+			when deformed {
+				true => {
+					invalidate_dynamic_pages_under(
+						pages, new_bounds, new_caster_radius, unbounded, bound, PAGE_ALLOCATED, changed_static
+					);
+				}
+				false => {
+					free_pages_under(pages, new_bounds, new_caster_radius, unbounded);
+				}
+			}
 		}
 		false => {}
 	}

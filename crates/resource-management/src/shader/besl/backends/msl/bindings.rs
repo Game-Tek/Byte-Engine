@@ -745,6 +745,13 @@ impl<'p> Generator<'p> {
 					&"out_mesh",
 				);
 			}
+			(StageContext::Mesh(_), false) => {
+				if !self.hidden_context(function).requires_resources {
+					return;
+				}
+				list.push_push_constant(stage_context);
+				list.push_sets(stage_context);
+			}
 			(StageContext::Task(task), false) => {
 				let uses_simd_lane_id = self.hidden_context(function).uses_simd_lane_id;
 				list.push_push_constant(stage_context);

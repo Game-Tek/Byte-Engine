@@ -1,10 +1,6 @@
 // Starts a frame of a virtual shadow map: frees the pages each level's scroll brought into view, or every page when the
-// light turned, and clears every page's per-frame flags. One thread per page table slot.
-//
-// A slot holds the page of its level's grid whose coordinates are congruent to the slot modulo 32 and that lies in
-// the level's window. When the window moves, a slot's page changed exactly when that page lay outside last frame's
-// window on either axis. This follows the chapter's free-wrapped pass; clearing the per-frame flags here instead of in a
-// pass at the end of the frame gives the same result with one pass over the table.
+// light turned (along with any static backup page they own), clears per-frame flags while preserving cached static and
+// pending dynamic-dirty state, and resets the frame's page-list and dynamic-request counters. One thread per page table slot.
 
 use ::byte_engine::rendering::visibility::layouts::virtual_shadows::*;
 
@@ -16,6 +12,14 @@ entered_window: fn (slot: u32, origin: u32, previous_origin: u32) -> bool {
 
 main: fn (input: StageInput, pages: VirtualShadowPages) -> void {
 	let slot: u32 = input.thread_id.x;
+	when slot == 0 {
+		true => {
+			atomic_store(pages.page_lists.free_count, 0);
+			atomic_store(pages.page_lists.unvisited_count, 0);
+			atomic_store(pages.requests.dynamic_count, 0);
+		}
+		false => {}
+	}
 	when slot >= VIRTUAL_SHADOW_TABLE_ENTRIES {
 		true => {
 			return;
@@ -36,6 +40,14 @@ main: fn (input: StageInput, pages: VirtualShadowPages) -> void {
 			when freed {
 				true => {
 					atomic_store(pages.page_owners.owners[physical], 0);
+					let backup: u32 = atomic_load(pages.page_static.entries[slot]);
+					when (backup & PAGE_ALLOCATED) != 0 {
+						true => {
+							atomic_store(pages.page_owners.owners[backup & PAGE_PHYSICAL_MASK], 0);
+							atomic_store(pages.page_static.entries[slot], 0);
+						}
+						false => {}
+					}
 					atomic_store(pages.page_table.entries[slot], 0);
 					return;
 				}
@@ -46,5 +58,7 @@ main: fn (input: StageInput, pages: VirtualShadowPages) -> void {
 		}
 		false => {}
 	}
-	atomic_store(pages.page_table.entries[slot], entry & (PAGE_ALLOCATED | PAGE_DIRTY | PAGE_PHYSICAL_MASK));
+	// Preserve allocation, physical index, and any pending dynamic-dirty mark for unvisited cached pages;
+	// clear per-frame request, visited, static-dirty, and active dirty flags.
+	atomic_store(pages.page_table.entries[slot], entry & (PAGE_ALLOCATED | PAGE_DYNAMIC_DIRTY | PAGE_PHYSICAL_MASK));
 }

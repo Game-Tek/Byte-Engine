@@ -1,0 +1,314 @@
+// Culls shadow-casting instances at the instance level against the dirty pages of a virtual shadow map pass
+// (`dirty_mask == 1` for static casters into newly-allocated pages, `dirty_mask == 2` for dynamic/deformed casters
+// into dynamic-dirty pages) and computes per-workgroup `(chunks, shared)` counts and prefix offsets for
+// `shadow-work-ranges.besl` and `shadow-work-scatter.besl`.
+
+use ::byte_engine::rendering::visibility::layouts::scene_records::*;
+use ::byte_engine::rendering::visibility::layouts::work_build::*;
+use ::byte_engine::rendering::visibility::layouts::shadow_work_build::*;
+use ::byte_engine::rendering::visibility::layouts::occlusion::*;
+use ::byte_engine::rendering::visibility::layouts::virtual_shadows::*;
+
+// Cached orthographic view-projections and axis scales for levels that have at least one matching dirty page.
+cached_vp: workgroup<mat4f, 16>;
+cached_scales: workgroup<vec3f, 16>;
+cached_dirty_levels: workgroup<atomicu32>;
+wg_any_items: workgroup<atomicu32>;
+// Hillis-Steele inclusive prefix sum of `(chunks, shared)` across all 128 lanes.
+wg_prefix: workgroup<vec2u, 128>;
+
+push_constant: push_constant {
+	entry_count: u32,
+	transparent_start: u32,
+	transparent_end: u32,
+	dirty_mask: u32,
+	minimum_caster_extent: f32,
+	view_texels: f32,
+}
+
+// Tests whether a world-space sphere overlaps a dirty page in `level` (using precomputed `vp` and `scales`).
+vsm_sphere_visible_and_dirty: fn (occlusion: Occlusion, level: u32, vp: mat4f, scales: vec3f, sphere: vec4f, dirty_mask: u32) -> bool {
+	let clip: vec4f = vp * vec4f(sphere.x, sphere.y, sphere.z, 1.0);
+	let rx: f32 = sphere.w * scales.x;
+	let ry: f32 = sphere.w * scales.y;
+	let rz: f32 = sphere.w * scales.z;
+	when abs(clip.x) > 1.0 + rx || abs(clip.y) > 1.0 + ry || clip.z < 0.0 - rz || clip.z > 1.0 + rz {
+		true => {
+			return false;
+		}
+		false => {}
+	}
+	let pages: f32 = f32(VIRTUAL_SHADOW_PAGES);
+	let center_x: f32 = (clip.x * 0.5 + 0.5) * pages;
+	let center_y: f32 = (0.5 - clip.y * 0.5) * pages;
+	let radius_pages: f32 = rx * 0.5 * pages;
+	let first_x: u32 = u32(clamp(floor(center_x - radius_pages), 0.0, pages - 1.0));
+	let first_y: u32 = u32(clamp(floor(center_y - radius_pages), 0.0, pages - 1.0));
+	let last_x: u32 = u32(clamp(floor(center_x + radius_pages), 0.0, pages - 1.0));
+	let last_y: u32 = u32(clamp(floor(center_y + radius_pages), 0.0, pages - 1.0));
+	return occlusion_page_rect_is_dirty(occlusion, level, first_x, first_y, last_x, last_y, dirty_mask);
+}
+
+main: fn (input: StageInput, shadow_work: ShadowWorkBuild, occlusion: Occlusion) -> void {
+	let group: u32 = threadgroup_position();
+	let lane: u32 = input.thread_idx;
+	let entry: u32 = group * WORK_GROUP_ENTRIES + lane;
+
+	// Transparent phase does not cast shadows; skip its groups completely.
+	when group >= push_constant.transparent_start && group < push_constant.transparent_end {
+		true => {
+			return;
+		}
+		false => {}
+	}
+
+	let dirty_mask: u32 = push_constant.dirty_mask;
+	when lane == 0 {
+		true => {
+			atomic_store(cached_dirty_levels, 0);
+			atomic_store(wg_any_items, 0);
+		}
+		false => {}
+	}
+	workgroup_barrier();
+	// Lanes 0..15 check each level's hierarchy root and cache its orthographic view-projection if dirty.
+	when lane < VIRTUAL_SHADOW_LEVELS {
+		true => {
+			let root: u32 = (lane + 1) * VIRTUAL_SHADOW_HIERARCHY_ENTRIES - 1;
+			when (occlusion.page_hierarchy[root] & dirty_mask) != 0 {
+				true => {
+					atomic_or(cached_dirty_levels, 1 << lane);
+					let m: mat4f = shadow_work.views.views[1 + lane].view_projection;
+					cached_vp[lane] = m;
+					let r0: vec3f = vec3f(m[0].x, m[1].x, m[2].x);
+					let r1: vec3f = vec3f(m[0].y, m[1].y, m[2].y);
+					let r2: vec3f = vec3f(m[0].z, m[1].z, m[2].z);
+					cached_scales[lane] = vec3f(sqrt(dot(r0, r0)), sqrt(dot(r1, r1)), sqrt(dot(r2, r2)));
+				}
+				false => {}
+			}
+		}
+		false => {}
+	}
+	workgroup_barrier();
+
+	let dirty_levels: u32 = atomic_load(cached_dirty_levels);
+	// Zero dirty levels in this pass (e.g. steady-state static pass): emit zero counts without loading any instance.
+	when dirty_levels == 0 {
+		true => {
+			when lane == WORK_GROUP_ENTRIES - 1 {
+				true => {
+					shadow_work.group_items[group] = vec2u(0, 0);
+				}
+				false => {}
+			}
+			when entry < push_constant.entry_count {
+				true => {
+					shadow_work.entry_items[entry] = 0;
+				}
+				false => {}
+			}
+			return;
+		}
+		false => {}
+	}
+
+	let wants_dynamic: bool = (dirty_mask & 2) != 0;
+	let chunks: u32 = 0;
+	let shared: u32 = 0;
+	when entry < push_constant.entry_count {
+		true => {
+			let instance: u32 = shadow_work.instance_list[entry];
+			when instance != EMPTY_WORK_ITEM {
+				true => {
+					// Read only the 4-byte `level` word first so Dynamic passes skip 99.9% of static instances without
+					// loading their 80-byte `MeshInstance` records.
+					let inst_level: u32 = shadow_work.mesh_instances[instance].level;
+					let is_deformed: bool = (inst_level & MESH_INSTANCE_FLAG_DEFORMED) != 0;
+					when (inst_level & MESH_INSTANCE_FLAG_HIDDEN) == 0 && (wants_dynamic == false || is_deformed) {
+						true => {
+							let mesh_instance: MeshInstance = shadow_work.mesh_instances[instance];
+							let unbounded: bool = deformation_is_unbounded(inst_level, mesh_instance.surface);
+							when wants_dynamic || unbounded == false {
+								true => {
+									let lod: PrimitiveLod = shadow_work.primitive_lods[inst_level & MESH_INSTANCE_LEVEL_MASK];
+									when lod.meshlet_count > 0 {
+										true => {
+											let max_meshlets: u32 = 0;
+											when unbounded {
+												true => {
+													max_meshlets = lod.meshlet_count;
+												}
+												false => {
+													let bound: f32 = deformation_bound(inst_level, mesh_instance.surface);
+													let scale: f32 = model_scale(mesh_instance.model);
+													let local_sphere: vec4f = lod_bounding_sphere(lod);
+													let world_center: vec3f = mesh_instance.model * vec4f(local_sphere.x, local_sphere.y, local_sphere.z, 1.0);
+													let instance_sphere: vec4f = vec4f(world_center.x, world_center.y, world_center.z, local_sphere.w * scale + bound);
+													let device_error: f32 = 0.0;
+													when push_constant.view_texels > 0.0 && wants_dynamic == false {
+														true => {
+															device_error = shadow_work.frame.shadow_level_error * 2.0 / push_constant.view_texels;
+														}
+														false => {}
+													}
+													for (let bits: u32 = dirty_levels; bits != 0; bits = bits & (bits - 1)) {
+														let level: u32 = find_lsb(bits);
+														let scales: vec3f = cached_scales[level];
+														// `scales.x = 2 / level_size`, so `tpm = scales.x * 2048`.
+														let level_is_dynamic: bool = is_deformed && bound * scales.x * 2048.0 > VIRTUAL_SHADOW_DYNAMIC_TEXELS;
+														when level_is_dynamic == wants_dynamic {
+															true => {
+																let view_level: PrimitiveLod = lod;
+																let view_sphere: vec4f = instance_sphere;
+																when device_error > 0.0 && lod.coarser != NO_COARSER_LEVEL {
+																	true => {
+																		let allowed_error: f32 = device_error / max(scales.x, scales.y);
+																		let stepped: bool = false;
+																		for (let steps: u32 = 0; steps < MAX_LEVEL_STEPS; steps = steps + 1) {
+																			when view_level.coarser == NO_COARSER_LEVEL {
+																				true => {
+																					break;
+																				}
+																				false => {}
+																			}
+																			let coarser: PrimitiveLod = shadow_work.primitive_lods[view_level.coarser];
+																			when coarser.error * scale <= allowed_error {
+																				true => {
+																					view_level = coarser;
+																					stepped = true;
+																				}
+																				false => {
+																					break;
+																				}
+																			}
+																		}
+																		when stepped {
+																			true => {
+																				let ls: vec4f = lod_bounding_sphere(view_level);
+																				let wc: vec3f = mesh_instance.model * vec4f(ls.x, ls.y, ls.z, 1.0);
+																				view_sphere = vec4f(wc.x, wc.y, wc.z, ls.w * scale);
+																			}
+																			false => {}
+																		}
+																	}
+																	false => {}
+																}
+																let wide_enough: bool = push_constant.minimum_caster_extent <= 0.0
+																	|| 2.0 * view_level.bounds_extent_caster.w * scale * scales.x >= push_constant.minimum_caster_extent;
+																when wide_enough {
+																	true => {
+																		when vsm_sphere_visible_and_dirty(occlusion, level, cached_vp[level], scales, view_sphere, dirty_mask) {
+																			true => {
+																				max_meshlets = max(max_meshlets, view_level.meshlet_count);
+																			}
+																			false => {}
+																		}
+																	}
+																	false => {}
+																}
+															}
+															false => {}
+														}
+													}
+												}
+											}
+											when max_meshlets > 0 {
+												true => {
+													when max_meshlets > SHARED_INSTANCE_MESHLETS {
+														true => {
+															chunks = (max_meshlets + 31) / 32;
+														}
+														false => {
+															shared = max_meshlets;
+														}
+													}
+												}
+												false => {}
+											}
+										}
+										false => {}
+									}
+								}
+								false => {}
+							}
+						}
+						false => {}
+					}
+				}
+				false => {}
+			}
+		}
+		false => {}
+	}
+
+	// Skip the 14-barrier prefix sum completely for empty workgroups (99.9% of groups in the Dynamic pass).
+	when subgroup_ballot_any(subgroup_ballot(chunks != 0 || shared != 0)) && subgroup_lane_index() == 0 {
+		true => {
+			atomic_or(wg_any_items, 1);
+		}
+		false => {}
+	}
+	workgroup_barrier();
+	when atomic_load(wg_any_items) == 0 {
+		true => {
+			when lane == WORK_GROUP_ENTRIES - 1 {
+				true => {
+					shadow_work.group_items[group] = vec2u(0, 0);
+				}
+				false => {}
+			}
+			when entry < push_constant.entry_count {
+				true => {
+					shadow_work.entry_items[entry] = 0;
+				}
+				false => {}
+			}
+			return;
+		}
+		false => {}
+	}
+
+	let my_counts: vec2u = vec2u(chunks, shared);
+	wg_prefix[lane] = my_counts;
+	workgroup_barrier();
+	for (let offset: u32 = 1; offset < WORK_GROUP_ENTRIES; offset = offset * 2) {
+		let earlier: vec2u = vec2u(0, 0);
+		when lane >= offset {
+			true => {
+				earlier = wg_prefix[lane - offset];
+			}
+			false => {}
+		}
+		workgroup_barrier();
+		wg_prefix[lane] = wg_prefix[lane] + earlier;
+		workgroup_barrier();
+	}
+
+	when lane == WORK_GROUP_ENTRIES - 1 {
+		true => {
+			shadow_work.group_items[group] = wg_prefix[lane];
+		}
+		false => {}
+	}
+	when entry < push_constant.entry_count {
+		true => {
+			let out: u32 = 0;
+			when chunks != 0 {
+				true => {
+					let local_off: u32 = wg_prefix[lane].x - chunks;
+					out = (chunks << 16) | local_off;
+				}
+				false => when shared != 0 {
+					true => {
+						let local_off: u32 = wg_prefix[lane].y - shared;
+						out = (1 << 27) | (shared << 16) | local_off;
+					}
+					false => {}
+				}
+			}
+			shadow_work.entry_items[entry] = out;
+		}
+		false => {}
+	}
+}

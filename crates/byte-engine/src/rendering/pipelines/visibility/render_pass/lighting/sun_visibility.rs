@@ -134,8 +134,11 @@ pub(crate) struct SunVisibilityShaderParameters {
 	pub(crate) camera_view: u32,
 	/// Nonzero when no active opaque material is translucent or subsurface, enabling `N·L <= 0` back-face early-out.
 	pub(crate) backface_early_out: u32,
+	/// Nonzero when any sun resolves through directional cascades (`!virtual_shadows || sun_count > 1`). Stripped by the
+	/// bake for single-sun virtual shadow map projects so the resolve keeps zero register spills.
+	pub(crate) cascade_shadows: u32,
 	/// Rounds the struct up to the 16-byte size the shader's layout gives it.
-	pub(crate) _padding: [u32; 2],
+	pub(crate) _padding: u32,
 }
 
 /// Returns the view-space unit direction, under the world-to-view matrix `view`, from a surface toward a directional
@@ -331,6 +334,7 @@ impl SunVisibilityPass {
 			later_suns: u32::from(suns.len() > 1),
 			camera_view: camera_view as u32,
 			backface_early_out: u32::from(backface_early_out),
+			cascade_shadows: u32::from(!self.virtual_shadows || suns.len() > 1),
 			..Default::default()
 		};
 		for (entry, sun) in parameters.suns.iter_mut().zip(suns) {

@@ -19,6 +19,20 @@ coverage_sample: fn (scene: Scene, texture_index: u32, uv: vec2f) -> vec4f {
 }
 "#;
 
+/// Samples a material texture isotropically for virtual shadow map alpha testing and compensates for box-filtered
+/// mipmap alpha erosion so thin foliage blades (such as grass and ferns) stay visible across coarse shadow levels
+/// while zero-alpha background remains strictly 0.0 and discards cleanly.
+pub(crate) const COVERAGE_VIRTUAL_SHADOW_SAMPLE_SOURCE: &str = r#"
+coverage_sample: fn (scene: Scene, texture_index: u32, uv: vec2f) -> vec4f {
+	let tex_size_u: vec2u = texture_size(scene.textures[texture_index]);
+	let tex_size: vec2f = vec2f(f32(tex_size_u.x), f32(tex_size_u.y));
+	let ddx: vec2f = dfdx(uv) * tex_size;
+	let ddy: vec2f = dfdy(uv) * tex_size;
+	let lod: f32 = 0.5 * log2(max(max(dot(ddx, ddx), dot(ddy, ddy)), 1.0));
+	return texture_lod(scene.textures[texture_index], uv, lod) * (1.0 + lod * 0.75);
+}
+"#;
+
 /// The masked visibility pass's fragment, which writes the visibility ID of the triangle it keeps.
 pub(crate) const COVERAGE_VISIBILITY_SOURCE: &str = r#"
 coverage_visibility: fn (
@@ -86,5 +100,53 @@ coverage_depth: fn (
 }
 "#;
 
-/// How many statements of either source come before the cutoff test, which is where the arms go.
+/// The masked virtual shadow pass's fragment, which skips clean/unallocated pages before alpha testing (quad-uniform
+/// on 128x128 page boundaries), discards fragments below the material's cutoff, and writes depth via atomic max.
+pub(crate) const COVERAGE_VIRTUAL_SHADOW_SOURCE: &str = r#"
+coverage_virtual_shadow: fn (
+	input: StageInput,
+	// The mesh stage writes depth, level, material word, and UV once per vertex, sorted alphabetically.
+	pipeline_input: interface {
+		depth: f32,
+		level: u32,
+		material_word: u32,
+		uv: vec2f16,
+	},
+) -> void | () {
+	let texel: vec2u = input.pixel;
+	let page: vec2u = vec2u(texel.x >> 7, texel.y >> 7);
+	let slot: u32 = virtual_shadow_slot(pages.page_frame.origin_pages[pipeline_input.level], pipeline_input.level, page);
+	let entry: u32 = atomic_load(pages.page_table.entries[slot]);
+	when (entry & (PAGE_ALLOCATED | PAGE_DIRTY)) != (PAGE_ALLOCATED | PAGE_DIRTY) {
+		true => {
+			return ();
+		}
+		false => {}
+	}
+	let material_word: u32 = pipeline_input.material_word;
+	let material_index: u32 = material_word & MESH_INSTANCE_MATERIAL_MASK;
+	let coverage_arm: u32 = scene.materials.materials[material_index].coverage_arm;
+	let vertex_uv: vec2f = vec2f(pipeline_input.uv);
+	let opacity: f32 = 1.0;
+	when opacity < scene.materials.materials[material_index].alpha_cutoff {
+		true => {
+			return ();
+		}
+		false => {}
+	}
+	let physical: vec2u = virtual_shadow_physical_origin(pages.page_frame.pool_pages_per_row, entry & PAGE_PHYSICAL_MASK)
+		+ vec2u(texel.x & 127, texel.y & 127);
+	let depth_code: u32 = encode_virtual_shadow_depth(pipeline_input.depth);
+	when depth_code > image_load_u32(pages.pool, physical) {
+		true => {
+			image_atomic_max(pages.pool, physical, depth_code);
+		}
+		false => {}
+	}
+}
+"#;
+
+/// How many statements of [`COVERAGE_VISIBILITY_SOURCE`] or [`COVERAGE_DEPTH_SOURCE`] come before the cutoff test.
 pub(crate) const COVERAGE_ARMS_POSITION: usize = 5;
+/// How many statements of [`COVERAGE_VIRTUAL_SHADOW_SOURCE`] come before the cutoff test.
+pub(crate) const COVERAGE_VIRTUAL_SHADOW_ARMS_POSITION: usize = 10;

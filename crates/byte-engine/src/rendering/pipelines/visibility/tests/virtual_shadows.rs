@@ -15,20 +15,24 @@ const LINE_WORKGROUP: u32 = 64;
 
 const PAGE_ALLOCATED: u32 = 1 << 31;
 const PAGE_REQUESTED: u32 = 1 << 30;
+const PAGE_DYNAMIC_DIRTY: u32 = 1 << 29;
 const PAGE_DIRTY: u32 = 1 << 28;
 const PAGE_VISITED: u32 = 1 << 27;
+const PAGE_STATIC_DIRTY: u32 = 1 << 26;
 const OWNER_ALLOCATED: u32 = 1 << 31;
+const OWNER_STATIC_BACKUP: u32 = 1 << 30;
 const OWNER_VISITED: u32 = 1 << 29;
 
-const BUFFERS: [(&str, Option<usize>); 11] = [
+const BUFFERS: [(&str, Option<usize>); 12] = [
 	("page_table", None),
+	("page_static", None),
 	("page_owners", None),
 	("page_origins", None),
 	("requests", None),
 	("page_lists", None),
 	("dispatches", None),
 	("page_hierarchy", Some(16 * HIERARCHY_ENTRIES)),
-	("page_cells", Some(4 * 256)),
+	("page_cells", Some(4 * 272)),
 	("page_frame", None),
 	("caster_bounds", Some(16)),
 	("caster_levels", Some(16)),
@@ -127,7 +131,7 @@ impl Pages {
 			}
 		}
 		if let Some(slot) = program.slot("pool") {
-			descriptors.bind_texture(slot, &mut self.pool);
+			descriptors.bind_image(slot, &mut self.pool);
 		}
 		descriptors
 	}
@@ -250,9 +254,10 @@ fn the_page_hierarchy_ors_dirty_pages_up_to_its_root() {
 	let hierarchy = program("virtual-shadow-hierarchy.besl");
 	let mut pages = Pages::new(&[&hierarchy]);
 	pages.set_origin(1, [ORIGIN_BIAS + 3, ORIGIN_BIAS, ORIGIN_BIAS + 3, ORIGIN_BIAS]);
-	pages.set_entry(LEVEL_SLOTS + 7 * PAGES + 8, PAGE_ALLOCATED | PAGE_DIRTY);
+	pages.set_entry(LEVEL_SLOTS + 7 * PAGES + 8, PAGE_ALLOCATED | PAGE_STATIC_DIRTY);
+	pages.set_entry(LEVEL_SLOTS + 9 * PAGES + 10, PAGE_ALLOCATED | PAGE_DYNAMIC_DIRTY | PAGE_VISITED);
 	pages.set_entry(LEVEL_SLOTS + 20 * PAGES + 20, PAGE_ALLOCATED);
-	pages.set_entry(LEVEL_SLOTS + 25 * PAGES + 25, PAGE_DIRTY);
+	pages.set_entry(LEVEL_SLOTS + 25 * PAGES + 25, PAGE_STATIC_DIRTY | PAGE_DYNAMIC_DIRTY | PAGE_VISITED);
 
 	for level in 0..16 {
 		let lanes: Vec<_> = (0..256)
@@ -268,9 +273,16 @@ fn the_page_hierarchy_ors_dirty_pages_up_to_its_root() {
 	let offsets = [0, 1024, 1280, 1344, 1360, 1364];
 	for (mip, offset) in offsets.into_iter().enumerate() {
 		let side = 32 >> mip;
-		let (x, y) = (5 >> mip, 7 >> mip);
+		let (sx, sy) = (5 >> mip, 7 >> mip);
+		let (dx, dy) = (7 >> mip, 9 >> mip);
 		for entry in 0..side * side {
-			let expected = u32::from(entry == y * side + x);
+			let mut expected = 0u32;
+			if entry == sy * side + sx {
+				expected |= 1;
+			}
+			if entry == dy * side + dx {
+				expected |= 2;
+			}
 			assert_eq!(
 				read_u32(pages.get("page_hierarchy"), HIERARCHY_ENTRIES + offset + entry),
 				expected,
@@ -279,4 +291,191 @@ fn the_page_hierarchy_ors_dirty_pages_up_to_its_root() {
 		}
 	}
 	assert!((0..HIERARCHY_ENTRIES).all(|e| read_u32(pages.get("page_hierarchy"), e) == 0));
+}
+
+#[test]
+fn prepare_dynamic_saves_static_backup_and_restores_with_depth_rebase() {
+	let prepare = program("virtual-shadow-prepare-dynamic.besl");
+	let mut pages = Pages::new(&[&prepare]);
+	let slot = 42u32;
+	// Frame 1: newly allocated page (physical 0) with pure static depth 0.6 at origin 0.0, tagged dynamic-dirty.
+	pages.set_entry(slot, PAGE_ALLOCATED | PAGE_REQUESTED | PAGE_VISITED | PAGE_STATIC_DIRTY | PAGE_DYNAMIC_DIRTY);
+	pages.set_owner(0, OWNER_ALLOCATED | OWNER_VISITED | slot);
+	pages
+		.get_mut("requests")
+		.write("total", Value::U32(1))
+		.expect("total");
+	pages
+		.get_mut("requests")
+		.write(Place::from("slots").at(0), Value::U32(slot))
+		.expect("slot");
+	pages
+		.get_mut("page_lists")
+		.write("free_count", Value::U32(1))
+		.expect("free_count");
+	pages
+		.get_mut("page_lists")
+		.write("alloc_cursor", Value::U32(0))
+		.expect("alloc_cursor");
+	pages
+		.get_mut("page_lists")
+		.write(Place::from("free_pages").at(0), Value::U32(1))
+		.expect("free_page");
+	let depth_bits = 0.6f32.to_bits();
+	pages.pool.write_u32([0, 0], depth_bits).expect("write");
+	let lanes: Vec<_> = (0..256)
+		.map(|lane| Lane {
+			thread_idx: lane,
+			threadgroup_position: 0,
+			..Lane::default()
+		})
+		.collect();
+	run_workgroup(&prepare, pages.bind(&prepare), &lanes);
+
+	// Backup page 1 was allocated as OWNER_STATIC_BACKUP and holds the saved static depth.
+	assert_eq!(read_u32(pages.get("page_static"), slot as usize), PAGE_ALLOCATED | 1);
+	assert_eq!(pages.owner(1), OWNER_ALLOCATED | OWNER_STATIC_BACKUP | slot);
+	assert_eq!(pages.pool.fetch_u32([128, 0]).expect("fetch"), depth_bits);
+
+	// Frame 2: near plane moved +200 m (shift = (0 - 200) / 2000 = -0.1 -> depth becomes 0.7), active page overwritten.
+	pages.pool.write_u32([0, 0], 0.9f32.to_bits()).expect("write");
+	pages.set_entry(slot, PAGE_ALLOCATED | PAGE_REQUESTED | PAGE_VISITED | PAGE_DYNAMIC_DIRTY);
+	pages
+		.get_mut("page_frame")
+		.write("constants", Value::Vec4F([4.0, 1.0, 200.0, 2000.0]))
+		.expect("constants");
+	pages
+		.get_mut("requests")
+		.write("total", Value::U32(0))
+		.expect("total");
+	pages
+		.get_mut("requests")
+		.write("dynamic_total", Value::U32(1))
+		.expect("dynamic_total");
+	pages
+		.get_mut("requests")
+		.write(Place::from("dynamic_slots").at(0), Value::U32(slot))
+		.expect("dyn_slot");
+	run_workgroup(&prepare, pages.bind(&prepare), &lanes);
+
+	// Active page 0 now has rebased static depth (~0.7) and PAGE_DIRTY set for Dynamic Draw; backup 1 is untouched.
+	let restored = f32::from_bits(pages.pool.fetch_u32([0, 0]).expect("fetch"));
+	assert!((restored - 0.7).abs() < 1e-5, "restored={restored}");
+	assert_ne!(pages.entry(slot) & PAGE_DIRTY, 0);
+	assert_eq!(pages.pool.fetch_u32([128, 0]).expect("fetch"), depth_bits);
+}
+
+#[test]
+fn cells_reduce_fine_and_coarse_min_max_and_clear_dirty_flags() {
+	let cells = program("virtual-shadow-cells.besl");
+	let mut pages = Pages::new(&[&cells]);
+	let slot = 7u32;
+	let physical = 0u32;
+	pages.set_entry(slot, PAGE_ALLOCATED | PAGE_DIRTY | PAGE_STATIC_DIRTY | PAGE_DYNAMIC_DIRTY | physical);
+	pages
+		.get_mut("requests")
+		.write("total", Value::U32(1))
+		.expect("total");
+	pages
+		.get_mut("requests")
+		.write(Place::from("slots").at(0), Value::U32(slot))
+		.expect("slot");
+	// Fill coarse block (0, 0) (texels 0..32 x 0..32) with 0.5, plus one closer texel 0.8 in fine cell (1, 2).
+	let half = 0.5f32.to_bits();
+	let closer = 0.8f32.to_bits();
+	for y in 0..32 {
+		for x in 0..32 {
+			pages.pool.write_u32([x, y], half).expect("fill");
+		}
+	}
+	pages.pool.write_u32([10, 18], closer).expect("closer");
+	let lanes: Vec<_> = (0..256)
+		.map(|lane| Lane {
+			thread_idx: lane,
+			threadgroup_position: 0,
+			..Lane::default()
+		})
+		.collect();
+	run_workgroup(&cells, pages.bind(&cells), &lanes);
+
+	let read_cell = |index: usize| match pages.get("page_cells").read(index).expect("cell") {
+		Value::Vec2F(v) => v,
+		other => panic!("unexpected cell {other:?}"),
+	};
+	// Fine cell (0, 0): uniform 0.5.
+	assert_eq!(read_cell(0), [0.5, 0.5]);
+	// Fine cell (1, 2): max 0.8, min 0.5.
+	assert_eq!(read_cell(2 * 16 + 1), [0.8, 0.5]);
+	// Coarse cell (0, 0) at index 256: max 0.8, min 0.5 (wholly filled).
+	assert_eq!(read_cell(256), [0.8, 0.5]);
+	// Coarse cell (1, 0) at index 257: empty -> [0.0, 0.0].
+	assert_eq!(read_cell(257), [0.0, 0.0]);
+	// Dirty flags cleared, allocation preserved.
+	assert_eq!(pages.entry(slot), PAGE_ALLOCATED | physical);
+}
+
+#[test]
+fn coarse_cells_and_gathered_penumbra_match_page_interior_and_seam() {
+	let program = compile(&asset_program(
+		&besl::Builtins::new(),
+		"use ::byte_engine::rendering::visibility::layouts::virtual_shadows::*;
+out_vals: descriptor<{ type: vec4f[], binding: 0, access: read_write, memory: device }>;
+main: fn (input: StageInput, sampling: VirtualShadowSampling) -> void {
+	let lit: f32 = virtual_shadow_occluder_distance(sampling, 0, vec2f(64.0, 64.0), 0.7, vec2f(0.0, 0.0));
+	let umbra: f32 = virtual_shadow_occluder_distance(sampling, 0, vec2f(64.0, 64.0), 0.3, vec2f(0.0, 0.0));
+	let sharp_seam: f32 = virtual_shadow_penumbra_dithered(sampling, 0, vec2f(128.0, 64.0), 0.5, vec2f(0.0, 0.0), 2.0, 0.25);
+	let soft_seam: f32 = virtual_shadow_penumbra_dithered(sampling, 0, vec2f(128.0, 64.0), 0.5, vec2f(0.0, 0.0), 5.0, 0.25);
+	out_vals[0] = vec4f(lit, umbra, sharp_seam, soft_seam);
+}",
+	));
+	let mut table = program.buffer("sampled_page_table");
+	let mut origins = program.buffer("sampled_page_origins");
+	let mut cells = program.array_buffer("sampled_page_cells", 4 * 272);
+	let mut frame = program.buffer("sampled_frame");
+	let mut out_vals = program.array_buffer("out_vals", 1);
+	for level in 0..16 {
+		frame
+			.write(Place::from("origin_pages").at(level), Value::Vec4U([ORIGIN_BIAS; 4]))
+			.expect("origin");
+	}
+	for (field, val) in [
+		("constants", Value::Vec4F([4.0, 1.0, 0.0, 2000.0])),
+		("camera", Value::Vec4F([0.0, 0.0, 0.0, 200.0])),
+		("pool_pages_per_row", Value::U32(2)),
+		("pool_pages", Value::U32(4)),
+	] {
+		frame.write(field, val).expect(field);
+	}
+	// Page (0, 0) -> physical 0 (occluder at depth 0.6); page (1, 0) -> physical 1 (empty -> lit).
+	table.write(0usize, Value::U32(PAGE_ALLOCATED)).expect("p0");
+	table.write(1usize, Value::U32(PAGE_ALLOCATED | 1)).expect("p1");
+	origins.write(0usize, Value::F32(0.0)).expect("o0");
+	origins.write(1usize, Value::F32(0.0)).expect("o1");
+	for i in 0..272 {
+		cells.write(i, Value::Vec2F([0.6, 0.6])).expect("c0");
+		cells.write(272 + i, Value::Vec2F([0.0, 0.0])).expect("c1");
+	}
+	let mut pool = empty_image(256, 256);
+	let occluder = 0.6f32.to_bits();
+	for y in 48..80 {
+		for x in 112..128 {
+			pool.write_u32([x, y], occluder).expect("p0 texel");
+		}
+	}
+	let mut d = program.bindings();
+	d.bind_buffer("sampled_page_table", &mut table);
+	d.bind_buffer("sampled_page_origins", &mut origins);
+	d.bind_buffer("sampled_page_cells", &mut cells);
+	d.bind_buffer("sampled_frame", &mut frame);
+	d.bind_texture_with_sampler("sampled_pool", &mut pool, besl::vm::Sampler::nearest());
+	d.bind_buffer("out_vals", &mut out_vals);
+	run_workgroup(&program, d, &[Lane::default()]);
+	let Value::Vec4F([lit, umbra, sharp_seam, soft_seam]) = out_vals.read(0).expect("out") else {
+		panic!("unexpected output");
+	};
+	assert_eq!(lit, -1.0, "receiver above 0.6 should prove lit via coarse cells");
+	assert_eq!(umbra, -2.0, "receiver below 0.6 should prove umbra via coarse cells");
+	// At exact seam x = 128.0, left half is occluded (0.6 > 0.5) and right half is lit -> exact 0.5 visibility!
+	assert!((sharp_seam - 0.5).abs() < 1e-4, "sharp_seam={sharp_seam}");
+	assert!((soft_seam - 0.5).abs() < 1e-4, "soft_seam={soft_seam}");
 }

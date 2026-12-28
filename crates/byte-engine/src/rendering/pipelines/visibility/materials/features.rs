@@ -57,7 +57,7 @@ pub(crate) const SHADING_RATE_PIPELINES: [&str; 3] = ["shading-rate", "shading-r
 pub(crate) const SUBSURFACE_PIPELINES: [&str; 1] = ["subsurface"];
 
 /// The compute and raster pipelines and shaders only virtual shadow maps use, named as their assets' stems.
-pub(crate) const VIRTUAL_SHADOW_PIPELINES: [&str; 12] = [
+pub(crate) const VIRTUAL_SHADOW_PIPELINES: [&str; 17] = [
 	"virtual-shadow-free",
 	"virtual-shadow-invalidate",
 	"virtual-shadow-mark",
@@ -65,11 +65,16 @@ pub(crate) const VIRTUAL_SHADOW_PIPELINES: [&str; 12] = [
 	"virtual-shadow-allocate",
 	"virtual-shadow-clear",
 	"virtual-shadow-hierarchy",
+	"virtual-shadow-prepare-dynamic",
 	"virtual-shadow-cells",
+	"virtual-shadow-work-count",
 	"virtual-shadow",
 	"double-sided-virtual-shadow",
 	"virtual-shadow-mesh",
 	"virtual-shadow-fragment",
+	"masked-virtual-shadow",
+	"double-sided-masked-virtual-shadow",
+	"masked-virtual-shadow-mesh",
 ];
 
 /// Surfel GI compute pipelines in recording order (ray shade comes from [`super::super::ray_tracing::HitShading`]).
@@ -264,6 +269,10 @@ impl UberVariant {
 
 /// Assembled masked coverage shaders (visibility, then depth) used by every mode.
 pub(crate) const COVERAGE_SHADERS: [&str; 2] = [ASSEMBLED_SHADERS[0], ASSEMBLED_SHADERS[1]];
+
+/// Assembled masked coverage shader for virtual shadow maps, baked only when [`VisibilityFeatures::virtual_shadows`] is enabled.
+pub(crate) const VIRTUAL_SHADOW_COVERAGE_SHADER: &str =
+	"byte_engine/rendering/visibility/masked-virtual-shadow-coverage.uber";
 
 /// Assembled `Impostor` raster shaders (visibility, then depth) used by every mode.
 pub(crate) const IMPOSTOR_SHADERS: [&str; 2] = [ASSEMBLED_SHADERS[2], ASSEMBLED_SHADERS[3]];
@@ -478,7 +487,7 @@ impl VisibilityFeatures {
 	}
 
 	/// Maps `(member_or_prefix, asset_dir, asset_stems, built_in)` for shader stripping and asset exclusion.
-	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 24] {
+	fn table(&self) -> [(&'static str, &'static str, &'static [&'static str], bool); 25] {
 		use super::super::ray_tracing::{DEFAULT_HIT_SHADERS, PROBE_SHADING_SHADERS, SURFEL_SHADING_SHADERS};
 		[
 			("gtao", "visibility/", &GTAO_PIPELINES, self.gtao),
@@ -529,6 +538,13 @@ impl VisibilityFeatures {
 			),
 			("LIGHT_FLAG_VIRTUAL_SHADOW", "visibility/", &[], self.virtual_shadows),
 			("OCCLUSION_PAGES", "visibility/", &[], self.virtual_shadows),
+			// Strips cascade resolve code from `sun-visibility` for single-sun VSM projects to avoid register spills.
+			(
+				"cascade_shadows",
+				"visibility/",
+				&[],
+				!self.virtual_shadows || self.shadowed_suns > 1,
+			),
 			// Material evaluation's subsurface outputs and images all start with this prefix.
 			("subsurface_", "visibility/", &SUBSURFACE_PIPELINES, self.subsurface),
 			// The decal block's locals, and the table and masks it reads, all start with this prefix.
@@ -571,14 +587,20 @@ impl VisibilityFeatures {
 	}
 
 	/// Assembled shader IDs baked after all materials every run (freshness cannot track material-set changes).
-	pub fn assembled_resources(&self) -> &'static [&'static str] {
-		match self.material_evaluation {
+	pub fn assembled_resources(&self) -> Vec<&'static str> {
+		let base = match self.material_evaluation {
 			MaterialEvaluationMode::Pipelines | MaterialEvaluationMode::PipelineTiles { .. } => {
 				&ASSEMBLED_SHADERS[..EVERY_MODE_SHADERS]
 			}
 			MaterialEvaluationMode::Uber => &ASSEMBLED_SHADERS[..UBER_MODE_SHADERS],
-			MaterialEvaluationMode::Deferred => &ASSEMBLED_SHADERS,
+			MaterialEvaluationMode::Deferred => &ASSEMBLED_SHADERS[..],
+		};
+		let mut resources = Vec::with_capacity(base.len() + usize::from(self.virtual_shadows));
+		resources.extend_from_slice(base);
+		if self.virtual_shadows {
+			resources.push(VIRTUAL_SHADOW_COVERAGE_SHADER);
 		}
+		resources
 	}
 
 	/// Removes the code of every left-out feature from `statements`, so a shader carries none of it, and calls `read`
@@ -651,13 +673,15 @@ impl ProgramTransform for CommonShaderGenerator {
 		if let Some(besl::parser::Nodes::Function { statements, .. }) = root.get_mut("main").map(|main| main.node_mut()) {
 			self.features.remove_left_out_code(statements, read);
 		}
-		// Virtual shadow guards also live inside shared sun-shadow and fog helpers.
+		// Virtual shadow and cascade resolve guards also live inside shared sun-shadow and fog helpers.
 		if let Nodes::Scope { children, .. } = root.node_mut() {
+			let cascade_shadows = !self.features.virtual_shadows || self.features.shadowed_suns > 1;
 			for child in children {
 				if let Nodes::Function { statements, .. } = child.node_mut() {
 					for member in ["virtual_shadows", "LIGHT_FLAG_VIRTUAL_SHADOW"] {
 						keep_statements_reading(statements, member, self.features.virtual_shadows, read);
 					}
+					keep_statements_reading(statements, "cascade_shadows", cascade_shadows, read);
 				}
 			}
 		}
@@ -700,6 +724,10 @@ fn feature_parameters(member: &str) -> &'static [&'static str] {
 		"virtual_shadows" | "LIGHT_FLAG_VIRTUAL_SHADOW" | "OCCLUSION_PAGES" => {
 			&[super::super::DIRECTIONAL_SHADOW_TECHNIQUE_PARAMETER]
 		}
+		"cascade_shadows" => &[
+			super::super::DIRECTIONAL_SHADOW_TECHNIQUE_PARAMETER,
+			DIRECTIONAL_LIGHTS_MAX_PARAMETER,
+		],
 		"subsurface_" => &[SUBSURFACE_ENABLED_PARAMETER],
 		"decal_" => &[DECALS_ENABLED_PARAMETER],
 		"shading_rate" => &[SHADING_RATE_ENABLED_PARAMETER],

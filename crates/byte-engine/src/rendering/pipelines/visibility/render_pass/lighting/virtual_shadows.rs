@@ -2,9 +2,11 @@
 //! sun that `render.directional-shadows.technique = virtual` shadows.
 //!
 //! [`VirtualShadowMaps`] owns the state every sink's sun visibility samples, and records each frame's page passes with
-//! the sink that records the frame-wide work: it frees the pages the levels scrolled past and the pages under casters
-//! that changed, marks the pages that sink's receivers need, gives them physical pages, draws casters into the dirty
-//! ones, and reduces their cells. See the [design note](/docs/develop/rendering/visibility/virtual-shadow-maps).
+//! the sink that records the frame-wide work: it frees the pages the levels scrolled past and static pages under static
+//! casters that changed, marks dynamic-dirty pages under deformed casters without discarding cached static depth, marks
+//! the pages that sink's receivers need, allocates physical pages, draws static casters only into newly-allocated pages,
+//! bridges static backups to active pages, draws only dynamic casters into dynamic-dirty pages, and reduces their fine
+//! and coarse cells. See the [design note](/docs/develop/rendering/visibility/virtual-shadow-maps).
 //!
 //! Under cascades the state is still created, with a one-page pool, so the sun visibility resolve binds the same sets
 //! either way; nothing records.
@@ -18,7 +20,8 @@ use ghi::TransferRecording as _;
 use ghi::context::ContextCreate as _;
 use utils::Extent;
 
-use super::super::super::geometry::mesh_dispatch::PhaseDispatches;
+use super::super::super::geometry::mesh_dispatch::ShadowWorkDispatch;
+use super::super::super::loader::CoveragePipelines;
 use super::super::super::shadows::virtual_shadows::{
 	ShaderVirtualShadowFrame, VIRTUAL_SHADOW_LEVELS, VIRTUAL_SHADOW_PAGE_TEXELS, VIRTUAL_SHADOW_PAGES,
 	VIRTUAL_SHADOW_RESOLUTION, VirtualShadowSettings,
@@ -35,13 +38,13 @@ use crate::rendering::{PipelineManagerClient, Sink};
 const TABLE_ENTRIES: usize = VIRTUAL_SHADOW_LEVELS * (VIRTUAL_SHADOW_PAGES * VIRTUAL_SHADOW_PAGES) as usize;
 /// Each level's hierarchy of dirty pages: 32x32, 16x16, 8x8, 4x4, 2x2, and 1x1 entries, a geometric series.
 const HIERARCHY_ENTRIES: usize = (4 * (VIRTUAL_SHADOW_PAGES * VIRTUAL_SHADOW_PAGES) as usize - 1) / 3;
-/// Each physical page's min and max depth cells, one per 8x8 texels.
-const PAGE_CELLS: usize = (VIRTUAL_SHADOW_PAGE_TEXELS as usize / 8).pow(2);
+/// Each physical page's min and max depth cells: 16x16 fine (8x8 texels) + 4x4 coarse (32x32 texels).
+const PAGE_CELLS: usize = (VIRTUAL_SHADOW_PAGE_TEXELS as usize / 8).pow(2) + (VIRTUAL_SHADOW_PAGE_TEXELS as usize / 32).pow(2);
 /// Workgroup width of the line-shaped page passes.
 const LINE_WORKGROUP: u32 = 64;
 
-/// The page passes' pipelines, in the order [`VirtualShadowMaps::prepare`] records them.
-const PAGE_PIPELINES: [&str; 8] = [
+/// The page passes' pipelines, in the order [`VirtualShadowMaps::prepare`] uses them.
+const PAGE_PIPELINES: [&str; 10] = [
 	"virtual-shadow-free",
 	"virtual-shadow-invalidate",
 	"virtual-shadow-mark",
@@ -49,15 +52,18 @@ const PAGE_PIPELINES: [&str; 8] = [
 	"virtual-shadow-allocate",
 	"virtual-shadow-clear",
 	"virtual-shadow-hierarchy",
+	"virtual-shadow-prepare-dynamic",
 	"virtual-shadow-cells",
+	"virtual-shadow-work-count",
 ];
 
-/// The indirect dispatch records the find-free pass writes: the allocation, the clear, and the cells. They match
+/// The indirect dispatch records the find-free pass writes: allocate, clear, prepare-dynamic, and cells. They match
 /// `VIRTUAL_SHADOW_*_DISPATCH` in `layouts/virtual_shadows.besl`.
-type Dispatches = [[u32; 3]; 3];
+type Dispatches = [[u32; 3]; 4];
 const ALLOCATE_DISPATCH: usize = 0;
 const CLEAR_DISPATCH: usize = 1;
-const CELLS_DISPATCH: usize = 2;
+const PREPARE_DYNAMIC_DISPATCH: usize = 2;
+const CELLS_DISPATCH: usize = 3;
 
 /// The `VirtualShadowMark` struct is one sink's view of its receivers for the marking: its depth and its camera.
 ///
@@ -83,17 +89,21 @@ pub(crate) struct VirtualShadowMaps {
 	pub(crate) page_hierarchy: ghi::BaseBufferHandle,
 	frame: ghi::BufferHandle<ShaderVirtualShadowFrame>,
 	dispatches: ghi::BufferHandle<Dispatches>,
-	/// The buffers that must start at zero: the page table, the owners, the request count, the page lists, and the
-	/// casters' bounds. The passes keep them consistent from then on.
-	zeroed: [ghi::BaseBufferHandle; 6],
+	/// The buffers that must start at zero: page table, static backup table, owners, requests, page lists, and casters'
+	/// stored bounds and levels. The passes keep them consistent from then on.
+	zeroed: [ghi::BaseBufferHandle; 7],
 	/// Set once a recording cleared them. The recording sets it, so a frame given up after preparing clears them again.
 	cleared: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	/// Hash of the last resolved masked virtual shadow pipelines; when they first compile or rebuild, static pages re-render.
+	masked_pipelines_key: std::sync::atomic::AtomicU64,
+	/// Set when a masked material texture finishes streaming finer mips so cached static pages re-render with sharp alpha.
+	invalidate_pending: std::sync::atomic::AtomicBool,
 }
 
 /// The `VirtualShadowPages` struct holds what the page passes and the page draw run with, which only an enabled map has.
 struct VirtualShadowPages {
 	descriptor_set: ghi::DescriptorSetHandle,
-	pipelines: Pipelines<8>,
+	pipelines: Pipelines<10>,
 	draw_pipelines: Pipelines<2>,
 }
 
@@ -119,12 +129,13 @@ impl VirtualShadowMaps {
 		let device =
 			|name| ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::TransferDestination).name(name);
 		let page_table = context.build_buffer::<[u32; TABLE_ENTRIES]>(device("Virtual Shadow Page Table"));
+		let page_static = context.build_buffer::<[u32; TABLE_ENTRIES]>(device("Virtual Shadow Static Page Table"));
 		let page_owners = context.build_buffer::<[u32; TABLE_ENTRIES]>(device("Virtual Shadow Page Owners"));
 		let page_origins = context.build_buffer::<[f32; TABLE_ENTRIES]>(device("Virtual Shadow Page Origins"));
-		// The request count and total, then one slot per request.
-		let requests = context.build_buffer::<[u32; 2 + TABLE_ENTRIES]>(device("Virtual Shadow Page Requests"));
-		// The free and unvisited counts, then each list.
-		let page_lists = context.build_buffer::<[u32; 2 + 2 * TABLE_ENTRIES]>(device("Virtual Shadow Page Lists"));
+		// New request count/total, dynamic request count/total, then both slot lists.
+		let requests = context.build_buffer::<[u32; 4 + 2 * TABLE_ENTRIES]>(device("Virtual Shadow Page Requests"));
+		// Free count, unvisited count, allocation cursor, pad, then both page lists.
+		let page_lists = context.build_buffer::<[u32; 4 + 2 * TABLE_ENTRIES]>(device("Virtual Shadow Page Lists"));
 		let dispatches = context.build_buffer::<Dispatches>(
 			ghi::resources::buffer::Builder::new(ghi::Uses::Storage | ghi::Uses::Indirect)
 				.name("Virtual Shadow Page Dispatches"),
@@ -171,10 +182,12 @@ impl VirtualShadowMaps {
 						set.buffer("caster_bounds", caster_bounds),
 						set.buffer("caster_levels", caster_levels),
 						set.image("pool", pool),
+						set.buffer("page_static", page_static),
 					]
 				},
 			),
 		});
+		let pool_sampler = context.build_sampler(super::super::point_sampler());
 		let sampling_descriptor_set = layouts.create_set(
 			context,
 			set_layouts::VIRTUAL_SHADOW_SAMPLING,
@@ -185,7 +198,7 @@ impl VirtualShadowMaps {
 					set.buffer("sampled_page_origins", page_origins),
 					set.buffer("sampled_page_cells", page_cells),
 					set.buffer("sampled_frame", frame),
-					set.image("sampled_pool", pool),
+					set.sampled("sampled_pool", pool, pool_sampler),
 				]
 			},
 		);
@@ -198,6 +211,7 @@ impl VirtualShadowMaps {
 			dispatches,
 			zeroed: [
 				page_table.into(),
+				page_static.into(),
 				page_owners.into(),
 				requests.into(),
 				page_lists.into(),
@@ -205,12 +219,20 @@ impl VirtualShadowMaps {
 				caster_levels.into(),
 			],
 			cleared: Default::default(),
+			masked_pipelines_key: std::sync::atomic::AtomicU64::new(0),
+			invalidate_pending: std::sync::atomic::AtomicBool::new(false),
 		}
 	}
 
 	/// Returns whether the sun samples this map instead of cascades.
 	pub(crate) fn enabled(&self) -> bool {
 		self.pages.is_some()
+	}
+
+	/// Forces every cached page to re-render on the next frame (e.g. after a masked material's opacity texture refines).
+	pub(crate) fn invalidate_all(&self) {
+		self.invalidate_pending
+			.store(true, std::sync::atomic::Ordering::Relaxed);
 	}
 
 	/// Creates one sink's marking state, which reads `depth`, the sink's opaque depth. Hand it to [`Self::prepare`]
@@ -232,12 +254,13 @@ impl VirtualShadowMaps {
 		VirtualShadowMark { descriptor_set, view }
 	}
 
-	/// Uploads this frame's placement and changed records, and returns the page passes and the page draw, or `None` while
+	/// Uploads this frame's placement and changed records, and returns the page passes and the page draws, or `None` while
 	/// a pipeline is still compiling or the map is disabled.
 	///
 	/// `mark` and `sink` are the recording sink's marking state and sink, whose receivers get pages. `meshlet_sets` are
 	/// its base set and occlusion set, which the shared task shader declares. `counter` times the whole stage. Record
 	/// the result after the sink's depth pyramid and before its sun visibility resolve, which samples the map.
+	#[expect(clippy::too_many_arguments, reason = "Collects frame data, work dispatch, and coverage pipelines for one stage.")]
 	pub(in super::super) fn prepare(
 		&self,
 		frame: &mut ghi::implementation::Frame,
@@ -245,17 +268,51 @@ impl VirtualShadowMaps {
 		data: ShaderVirtualShadowFrame,
 		mark: &VirtualShadowMark,
 		sink: &Sink,
-		dispatches: PhaseDispatches,
+		shadow_work_dispatch: ShadowWorkDispatch,
 		meshlet_sets: [ghi::DescriptorSetHandle; 2],
 		counter: ghi::CounterHandle,
+		coverage: Option<CoveragePipelines<ghi::PipelineHandle>>,
 	) -> Option<impl RenderPassFunction + use<>> {
 		use ghi::submission::frame::Frame as _;
 
 		let pages = self.pages.as_ref()?;
-		let [free, invalidate, mark_pipeline, find_free, allocate, clear, hierarchy, cells] =
-			pages.pipelines.resolve(pipelines)?;
+		let [
+			free,
+			invalidate,
+			mark_pipeline,
+			find_free,
+			allocate,
+			clear,
+			hierarchy,
+			prepare_dynamic,
+			cells,
+			vsm_work_count,
+		] = pages.pipelines.resolve(pipelines)?;
 		let [solid, double_sided] = pages.draw_pipelines.resolve(pipelines)?;
 
+		let masked_pipelines = coverage.and_then(|coverage| coverage.virtual_shadow);
+		let masked_key = match masked_pipelines {
+			Some(handles) => {
+				use std::hash::{Hash as _, Hasher as _};
+				let mut hasher = std::collections::hash_map::DefaultHasher::new();
+				handles.hash(&mut hasher);
+				hasher.finish() | 1
+			}
+			None => 0,
+		};
+		let previous_key = self
+			.masked_pipelines_key
+			.swap(masked_key, std::sync::atomic::Ordering::Relaxed);
+		let mut data = data;
+		// When masked VSM pipelines first finish compiling (or rebuild after new masked materials load), or when a
+		// streamed texture refines, invalidate static pages once so masked foliage draws into every cached page.
+		if (masked_key != 0 && masked_key != previous_key)
+			|| self
+				.invalidate_pending
+				.swap(false, std::sync::atomic::Ordering::Relaxed)
+		{
+			data.free_all = 1;
+		}
 		let changed_records = data.changed_end.saturating_sub(data.changed_first);
 		*frame.map(self.frame) = data;
 		*frame.map(mark.view) = screen_view_data(sink, sink.extent());
@@ -267,10 +324,11 @@ impl VirtualShadowMaps {
 		let indirect = self.dispatches;
 		let pool_pages = self.pool_pages;
 		let extent = sink.extent();
+		let mark_extent = Extent::rectangle(extent.width().div_ceil(2), extent.height().div_ceil(2));
 		let [scene, occlusion] = meshlet_sets;
-		// Masked casters draw solid: the page draw has no alpha test yet. Impostors cast no page shadow, since drawn solid
-		// they would cast their proxy box's.
-		let draw_pipelines = opaque_layer_pipelines([solid, double_sided], Some([solid, double_sided]));
+		// Masked casters draw through the masked virtual shadow coverage shader so foliage casts crisp shadows.
+		// Impostors cast no page shadow, since drawn solid they would cast their proxy box's.
+		let draw_pipelines = opaque_layer_pipelines([solid, double_sided], masked_pipelines);
 		let minimum_caster_extent = 2.0 * MIN_CASTER_TEXELS / VIRTUAL_SHADOW_RESOLUTION as f32;
 
 		Some(move |c: &mut ghi::implementation::CommandBufferRecording| {
@@ -298,7 +356,45 @@ impl VirtualShadowMaps {
 				c.indirect_dispatch(indirect, record);
 				c.end_region();
 			};
+			let invalidate_pass =
+				|c: &mut ghi::implementation::CommandBufferRecording, label: &str, mode: u32, count: u32| {
+					c.start_region(|region| region.write_str(label));
+					let c = c.bind_compute_pipeline(invalidate);
+					c.bind_descriptor_sets(&[scene, pages]);
+					c.write_push_constant(0, [mode]);
+					c.dispatch(ghi::DispatchExtent::new(Extent::line(count), Extent::line(LINE_WORKGROUP)));
+					c.end_region();
+				};
 			let line = Extent::line(LINE_WORKGROUP);
+			let culled_dispatches = shadow_work_dispatch.dispatches;
+
+			let draw_pages =
+				|c: &mut ghi::implementation::CommandBufferRecording, label: &str, dirty_mask: u32, phase| {
+					shadow_work_dispatch.record_virtual_shadow(
+						c,
+						vsm_work_count,
+						occlusion,
+						dirty_mask,
+						minimum_caster_extent,
+						VIRTUAL_SHADOW_RESOLUTION as f32,
+					);
+					c.start_region(|region| region.write_str(label));
+					let r = c.start_render_pass(Extent::square(VIRTUAL_SHADOW_RESOLUTION), &[]);
+					record_meshlet_dispatches(
+						r,
+						&[scene, occlusion, pages],
+						phase,
+						culled_dispatches.opaque_layer.into_iter().zip(draw_pipelines),
+						1,
+						VIRTUAL_SHADOW_LEVELS,
+						minimum_caster_extent,
+						VIRTUAL_SHADOW_RESOLUTION as f32,
+						Extent::square(VIRTUAL_SHADOW_RESOLUTION),
+						None,
+					);
+					r.end_render_pass();
+					c.end_region();
+				};
 
 			c.counter(counter, |c| {
 				c.start_region(|region| region.write_str("Virtual Shadow Maps"));
@@ -307,41 +403,29 @@ impl VirtualShadowMaps {
 				}
 				direct(c, "Free Pages", free, &[pages], Extent::line(TABLE_ENTRIES as u32), line);
 				if changed_records > 0 {
-					let threads = Extent::line(changed_records);
-					direct(c, "Invalidate Pages", invalidate, &[scene, pages], threads, line);
+					invalidate_pass(c, "Invalidate Pages", 0, changed_records);
 				}
 				direct(
 					c,
 					"Mark Pages",
 					mark_pipeline,
 					&[scene, pages, mark_set],
-					extent,
+					mark_extent,
 					Extent::new(8, 8, 1),
 				);
 				direct(c, "Find Free Pages", find_free, &[pages], Extent::line(pool_pages), line);
 				indirect_pass(c, "Allocate Pages", allocate, ALLOCATE_DISPATCH);
 				indirect_pass(c, "Clear Pages", clear, CLEAR_DISPATCH);
+				if changed_records > 0 {
+					invalidate_pass(c, "Tag Dynamic Pages", 1, changed_records);
+				}
 				let hierarchy_threads = Extent::line(VIRTUAL_SHADOW_LEVELS as u32 * 256);
 				direct(c, "Page Hierarchy", hierarchy, &[pages], hierarchy_threads, Extent::line(256));
-
-				// Every level draws in one pass without attachments: the fragments write the pool through atomics.
-				c.start_region(|region| region.write_str("Draw Pages"));
-				let r = c.start_render_pass(Extent::square(VIRTUAL_SHADOW_RESOLUTION), &[]);
-				record_meshlet_dispatches(
-					r,
-					&[scene, occlusion, pages],
-					OcclusionPhase::Pages,
-					dispatches.opaque_layer.into_iter().zip(draw_pipelines),
-					1,
-					VIRTUAL_SHADOW_LEVELS,
-					minimum_caster_extent,
-					VIRTUAL_SHADOW_RESOLUTION as f32,
-					Extent::square(VIRTUAL_SHADOW_RESOLUTION),
-					None,
-				);
-				r.end_render_pass();
-				c.end_region();
-
+				// Static draw culls static casters against static-dirty pages (bit 0); dynamic draw culls deformed
+				// casters against dynamic-dirty pages (bit 1) after `prepare_dynamic` backs up / restores static depth.
+				draw_pages(c, "Draw Static Pages", 1, OcclusionPhase::Pages);
+				indirect_pass(c, "Prepare Dynamic Pages", prepare_dynamic, PREPARE_DYNAMIC_DISPATCH);
+				draw_pages(c, "Draw Dynamic Pages", 2, OcclusionPhase::PagesDynamic);
 				indirect_pass(c, "Page Cells", cells, CELLS_DISPATCH);
 				c.end_region();
 			});

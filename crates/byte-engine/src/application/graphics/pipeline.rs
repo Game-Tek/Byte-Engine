@@ -96,6 +96,7 @@ impl GraphicsApplication {
 			&geometry,
 			pipeline_manager.clone(),
 			visibility_pipeline_settings.features().material_evaluation,
+			visibility_pipeline_settings.features().virtual_shadows,
 		);
 
 		self.run_on_loading_thread(visibility_loader_lanes.into_iter().map(|lane| lane.run()));

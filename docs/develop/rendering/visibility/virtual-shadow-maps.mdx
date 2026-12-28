@@ -33,13 +33,14 @@ given:
 | --- | --- |
 | A receiver needs pages in its level and the next two coarser levels, within 16 texels of it. The chapter needs one page at one level. | The penumbra filter picks its level by the penumbra's width, which only the map can tell, and its blocker search and tent reach 16 texels. Without the coarser pages, a wide penumbra has nothing to read. |
 | A receiver whose level lacks a page falls back to the next coarser level that holds it, and is lit when none does. The chapter's code reads such a page as lit. | A full pool leaves single pages out. Falling back keeps a shadow there, only blurrier. |
-| The free-wrapped pass also clears each page's per-frame bits, and the cells pass clears each drawn page's dirty bit. The chapter's code clears them in passes of their own. | Fewer passes over the page table, with the same result. |
+| The free-wrapped pass also clears each page's per-frame bits, and the cells pass clears each drawn page's dirty bits. The chapter's code clears them in passes of their own. | Fewer passes over the page table, with the same result. |
 | A request the pool can't serve leaves its entry requested but unallocated. The chapter's code marks it with an allocation-failed bit. | Nothing reads that bit: an entry without `ALLOCATED` already tells the sampler to fall back. |
-| Marking reads a page's entry before its atomic, and skips a page already visited this frame. The chapter elects one lane per page in each subgroup. | Most receivers then do no atomic at all, with no assumption about subgroup width. |
+| Marking processes screen depth in 2 × 2 quads with one hardware gather, a planar fast path, and subgroup deduplication, skipping pages already visited this frame. | Cuts marking work by up to 4 × on smooth surfaces and avoids redundant page table atomics. |
 | Finding free pages appends to its two lists with plain atomics. The chapter's code counts each subgroup's pages with a ballot. | The lists' order doesn't matter, and the pass is small. |
-| Invalidation compares each instance record's bounds and level word with the ones it stored, over the records the CPU rewrote. The thesis frees under a list of spheres the CPU builds. | The CPU already knows which records it rewrote, but not their bounds; the records hold those. |
-| Each drawn page also gets min and max depth cells of 8 × 8 texels, and the blocker search and probes read them. **[own]** | The cascades read reduction-sampled pyramids, whose 2 × 2 footprint can cross a page edge. |
-| Depth is stored as a fraction of 4,294,967,040 rather than the float's bits. | BESL has no bit cast. The code orders like the depth, so an atomic max still keeps the nearest. |
+| Invalidation compares each instance record's bounds and level word with the ones it stored, over the records the CPU rewrote, and splits static changes from dynamic (deformed) updates. | The CPU already knows which records it rewrote, but not their bounds; keeping static depth backups in `page_static` lets deformed casters redraw without re-rendering static terrain and foliage. |
+| Bounded-displacement casters (such as wind-swaying foliage) stay dynamic only at levels where their displacement bound exceeds 12 texels. **[own]** | Coarser levels cache the caster's rest mesh as static geometry once and never redraw it each frame. |
+| Each drawn page gets 16 × 16 fine cells (8 × 8 texels) and 4 × 4 coarse cells (32 × 32 texels) of min and max depth. **[own]** | The cascades read reduction-sampled pyramids, whose 2 × 2 footprint can cross a page edge; coarse cells let the blocker search and probes skip uniform 32 × 32 regions in one read. |
+| Depth is stored directly as 32-bit float bits (`float_bits_to_uint` / `uint_bits_to_float`). | Reversed depth in `[0, 1]` preserves unsigned integer ordering, so an atomic max keeps the nearest depth at full precision with zero-cost bit reinterpretation. |
 
 ## Pages live in one pool
 
@@ -51,17 +52,23 @@ doubles the side of the one before it. Each level is cut into 32 × 32 pages of
 
 - **Page table:** 16,384 `u32` entries, 32 × 32 per level. An entry holds the
   physical page in bits 0 to 15, and the flags `ALLOCATED` (bit 31),
-  `REQUESTED` (30), `DIRTY` (28), and `VISITED` (27).
+  `REQUESTED` (30), `DYNAMIC_DIRTY` (29), `DIRTY` (28), `VISITED` (27), and
+  `STATIC_DIRTY` (26).
+- **Static page table:** 16,384 `u32` entries (`page_static`), each holding an
+  optional backup physical page containing pure static depth (`PAGE_ALLOCATED`
+  and its physical index) so dynamic updates can restore static depth without
+  re-rendering static casters.
 - **Page owners:** one entry per physical page, holding `ALLOCATED` (bit 31),
-  `VISITED` (29), and its page table slot.
-- **Pool:** one `U32` storage image of physical pages, each texel a depth code.
+  `STATIC_BACKUP` (30), `VISITED` (29), and its page table slot.
+- **Pool:** one `U32` storage and sampled image of physical pages, each texel
+  holding reversed depth as 32-bit float bits.
 - **Page origins:** one float per physical page, the near plane's position
   along the light when the page was drawn.
 - **Page hierarchy:** per level, 1,365 entries in mips of 32 × 32 down to
-  1 × 1, each the OR of the `DIRTY` flags below it, in the level's own page
-  coordinates.
-- **Page cells:** per physical page, 16 × 16 cells of the nearest and farthest
-  depth of their 8 × 8 texels.
+  1 × 1, each a 2-bit OR of the dirty flags below it (bit 0 for static dirty,
+  bit 1 for dynamic dirty), in the level's own page coordinates.
+- **Page cells:** per physical page, 272 min/max depth cells: 16 × 16 fine
+  cells (8 × 8 texels) followed by 4 × 4 coarse cells (32 × 32 texels).
 - **Caster bounds and levels:** per instance record, the world bounding sphere
   and level word the invalidation last saw.
 
@@ -69,54 +76,83 @@ Each level's view snaps to whole pages of its own world-fixed grid, so moving
 the camera scrolls pages instead of moving texels. The table addresses pages
 toroidally: grid page `p` sits in slot `p mod 32`. Grid coordinates carry a
 bias of 2<sup>20</sup>, a multiple of 32, so they stay positive on the GPU.
+`VirtualShadowFrame` also carries the shared light-rotation rows
+(`light_row_x`, `light_row_y`, `light_row_z`) so shaders project world points
+into light space once instead of multiplying a 4 × 4 matrix per level.
 
 ## A frame keeps what it can
 
 The first sink records the `virtual-shadow-maps` stage after its depth pyramid,
 where cascades record their fit:
 
-1. Free: frees the pages each level's scroll brought in, or every page when the
-   sun turned, and clears every page's per-frame flags.
-2. Invalidate: for each instance record the CPU rewrote since the stage last
+1. **Free:** frees the pages each level's scroll brought in (along with any
+   `page_static` backup), or every page when the sun turned or masked material
+   textures refined to finer detail, and clears every page's per-frame flags.
+2. **Invalidate:** for each instance record the CPU rewrote since the stage last
    recorded, and each record that appeared or left, compares its world bounds
-   and level word with the stored ones. When they differ, it frees the pages
-   under the old and the new bounds at every level, and stores the new ones.
-3. Mark: gives each receiver within the shadow distance its level and sets
-   `REQUESTED` and `VISITED` on the pages it needs. The first requester of a
-   page without memory appends an allocation request, and the first visitor of
-   a page with memory marks its owner `VISITED`.
-4. Find free: lists the free physical pages, then the ones nothing visited
-   this frame, and writes the indirect dispatch arguments.
-5. Allocate: gives each request a free page, then an unvisited page, taken
-   from the slot that held it. A request past both waits for a later frame. It
-   records the page's origin.
-6. Clear: zeroes each new page and sets `DIRTY`.
-7. Hierarchy: reduces the `DIRTY` flags into the page hierarchy.
-8. Draw: draws the casters of every level into its dirty pages.
-9. Cells: writes the cells of each new page and clears its `DIRTY`.
+   and level word with the stored ones. Static changes free pages (and their
+   backups) under the old and new bounds. Deformed casters mark covered cached
+   pages `DYNAMIC_DIRTY` without freeing them at levels where the caster stays
+   dynamic (displacement bound above 12 texels, or unbounded).
+3. **Mark:** processes screen depth in 2 × 2 quads, assigns each receiver within
+   the shadow distance its level, and sets `REQUESTED` and `VISITED` on the
+   pages it needs (marking `page_static` backup owners `VISITED` too so they
+   aren't evicted). Unallocated pages append to the new-request list; cached
+   pages marked `DYNAMIC_DIRTY` append to the dynamic-request list.
+4. **Find free:** lists the free physical pages, then the unvisited non-backup
+   pages, initializes the shared `alloc_cursor`, and writes four indirect
+   dispatch records (`allocate`, `clear`, `prepare-dynamic`, `cells`).
+5. **Allocate:** assigns each new request a physical page, records its origin,
+   and flags it `DIRTY | STATIC_DIRTY`.
+6. **Clear:** zeroes each newly allocated page using 256-thread coalesced row
+   stores.
+7. **Hierarchy:** reduces each level's `STATIC_DIRTY` and `DYNAMIC_DIRTY` bits
+   into the 2-bit page hierarchy.
+8. **Work count:** runs `virtual-shadow-work-count.besl` to skip batches whose
+   levels have no dirty pages and build compact indirect meshlet draw arguments
+   separately for the static and dynamic passes.
+9. **Draw static pages:** draws static casters (and bounded-deformed casters at
+   levels coarse enough to stay static) into `STATIC_DIRTY` pages
+   (`OcclusionPhase::Pages`).
+10. **Prepare dynamic:** runs `virtual-shadow-prepare-dynamic.besl` between the
+    two draws. For newly allocated pages that also need dynamic casters, it
+    allocates a `page_static` backup and copies the fresh static depth into it.
+    For cached pages hit by dynamic casters, it restores depth from
+    `page_static` with near-plane depth rebasing (or zeroes the page if it has
+    no backup).
+11. **Draw dynamic pages:** draws only dynamic casters into `DYNAMIC_DIRTY`
+    pages (`OcclusionPhase::PagesDynamic`).
+12. **Cells:** reduces each drawn page's 128 × 128 texels with coalesced loads
+    and subgroup reductions into its 16 × 16 fine and 4 × 4 coarse cells, and
+    clears its dirty flags.
 
 A page nothing changes draws once and stays, so a still camera over a still
-scene draws nothing at all.
+scene draws nothing at all, and a scene with swaying foliage over static
+terrain redraws only the dynamic casters into the affected fine-level pages.
 
 ## Depth goes through atomics
 
-The draw is one render pass with no attachments, 4,096 texels on a side. It
-goes through `record_meshlet_dispatches` with `OcclusionPhase::Pages`, which
-makes the shared task shader keep an instance or meshlet only where its sphere
-covers a dirty page of the level: it reads the hierarchy mip where the
-sphere's page rectangle spans at most two entries a side. A batch whose levels
-have no dirty page at the hierarchy's root returns before it reads an
-instance. The page hierarchy
-sits in the occlusion layer for that reason. `virtual-shadow-mesh.besl` passes
-each vertex's level and its position in the level, in texels and depth, and
-`virtual-shadow-fragment.besl` looks the page up and, when it's allocated and
-dirty, writes the depth code with an atomic max into the pool. Writing only
-dirty pages is what lets clean pages keep their depth through the same draw.
+Both page draws are render passes with no attachments, 4,096 texels on a side.
+They go through `record_meshlet_dispatches` with `OcclusionPhase::Pages` for
+static pages and `OcclusionPhase::PagesDynamic` for dynamic pages. Before each
+draw, `virtual-shadow-work-count.besl` reads the hierarchy root and skips
+instances and levels with no matching dirty pages. The shared task shader then
+tests each meshlet's sphere against the hierarchy mip where its page rectangle
+spans at most two entries a side, and the mesh shaders
+(`virtual-shadow-mesh.besl` and `masked-virtual-shadow-mesh.besl`) cull
+individual triangles whose screen bounds cover no matching dirty page.
 
-With no depth attachment there is no early depth test, so every covered
-fragment of a dirty page runs. Culling by the page hierarchy keeps that work to
-the casters over new pages. Masked casters draw through the same pipelines,
-solid.
+Opaque casters run `virtual-shadow-mesh.besl` and `virtual-shadow-fragment.besl`,
+which checks the page table entry and writes the encoded depth with an atomic
+max after a pre-check load. Masked casters run `masked-virtual-shadow-mesh.besl`
+with the assembled coverage fragment shader (`masked-virtual-shadow-coverage.uber`):
+it rejects clean or unallocated pages before evaluating the material graph,
+samples opacity isotropically at explicit mip LOD with mip-proportional
+compensation (`1.0 + lod * 0.75`) so thin foliage blades resist box-filtered
+mipmap erosion while zero-alpha texels stay zero, discards fragments below the
+material's `alpha_cutoff`, and writes depth with an atomic max. When a masked
+material's texture later streams finer detail levels, `VisibilityWorld` triggers
+a one-shot invalidation so cached static pages redraw with the sharp alpha mask.
 
 ## Pages keep their origin
 
@@ -130,12 +166,26 @@ pages.
 
 ## Sampling reads through the page table
 
-`sample_virtual_shadow` in `sun-visibility.besl` resolves the opaque pixels,
-with the helpers in `layouts/virtual_shadows.besl`. It keeps the cascades'
-structure: a receiver's level, a search level, the blocker search and probes,
-then the penumbra level and fade. The filter reads every texel under its tent
-one at a time, through the entries of the 2 × 2 pages its reach can cross. The
-cascades' block gathers are a later optimization.
+`sample_virtual_shadow` and `sample_virtual_shadow_quad` in `sun-visibility.besl`
+resolve opaque pixels, with the helpers in `layouts/virtual_shadows.besl`. They
+keep the cascades' structure: a receiver's level, a search level, coarse-first
+cell probes and blocker search, then the penumbra level and fade.
+
+- **2 × 2 planar quad fast path:** when a 2 × 2 screen quad lies on a single
+  continuous surface at the same level, `sample_virtual_shadow_quad` shares one
+  light-space projection, one page-quad lookup, one depth-shift calculation, and
+  one blocker search across all 4 pixels before filtering each pixel.
+- **Coarse-first cell skips:** probes and blocker searches test the 4 × 4
+  coarse cells before stepping through the 16 × 16 fine cells, resolving fully
+  lit and fully shadowed areas without touching the pool image.
+- **Hardware-gathered penumbra filter:** the pool is sampled as a `Texture2D`
+  with a point sampler so interior 2 × 2 texel blocks read four depths in one
+  hardware `gather`. Small penumbrae (`r <= 2` texels) evaluate a 4-gather
+  4 × 4 tent; wider penumbrae evaluate rotated antipodal bilinear
+  percentage-closer filtering gathers dithered by screen noise.
+- **Single-sun cascade stripping:** when virtual shadows are active with only
+  one shadowed sun, `sun-visibility.besl` strips the cascade sampling branch
+  through its `cascade_shadows` feature flag.
 
 Transparent receivers and the fog march don't sample the map yet: the
 virtual sun's light record sets its `virtual_shadow` flag, and both skip the

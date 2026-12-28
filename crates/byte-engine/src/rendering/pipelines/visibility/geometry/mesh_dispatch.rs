@@ -143,6 +143,18 @@ struct ShadowWorkCountPushConstant {
 	view_texels: f32,
 }
 
+/// Push constant passed to `virtual-shadow-work-count.besl`: instance entries, transparent span, dirty-bit mask, and caster cull parameters.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct VirtualShadowWorkCountPushConstant {
+	entry_count: u32,
+	transparent_start: u32,
+	transparent_end: u32,
+	dirty_mask: u32,
+	minimum_caster_extent: f32,
+	view_texels: f32,
+}
+
 /// One workgroup scans all six phases. Matches the workgroup in `work-ranges.besl.bead`.
 pub(in super::super) const RANGE_LANES: u32 = 64;
 /// The raster phases, each a run of the instance list.
@@ -176,12 +188,8 @@ impl ShadowWorkDispatch {
 			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
 		};
 
-		let [count, ranges, scatter] = self.pipelines;
-		let entries = self.phase_ends[PHASES - 1] * GROUP_ENTRIES as u32;
-		let transparent_start = self.phase_ends[3];
-		let transparent_end = self.phase_ends[4];
-		let groups =
-			|| ghi::DispatchExtent::new(utils::Extent::line(entries.max(1)), utils::Extent::line(GROUP_ENTRIES as u32));
+		let [count, _, _] = self.pipelines;
+		let (entries, transparent_start, transparent_end) = self.work_layout();
 		c.start_region(|label| label.write_str("Shadow Work"));
 		let bound = c.bind_compute_pipeline(count);
 		bound.bind_descriptor_sets(&[self.descriptor_set]);
@@ -197,7 +205,71 @@ impl ShadowWorkDispatch {
 				view_texels,
 			},
 		);
-		bound.dispatch(groups());
+		bound.dispatch(Self::work_groups(entries));
+		self.record_ranges_and_scatter(c, entries, transparent_start, transparent_end);
+		c.end_region();
+	}
+
+	/// Records the compute passes that cull shadow casters against virtual shadow map dirty pages (`dirty_mask`: `1`
+	/// for static casters into static-dirty pages, `2` for dynamic casters into dynamic-dirty pages) and write compact
+	/// shadow work items and indirect dispatch counts for the following page draw.
+	pub(crate) fn record_virtual_shadow(
+		self,
+		c: &mut ghi::implementation::CommandBufferRecording,
+		count_pipeline: ghi::PipelineHandle,
+		occlusion_set: ghi::DescriptorSetHandle,
+		dirty_mask: u32,
+		minimum_caster_extent: f32,
+		view_texels: f32,
+	) {
+		use ghi::submission::command_buffer::{
+			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
+		};
+
+		let (entries, transparent_start, transparent_end) = self.work_layout();
+		c.start_region(|label| label.write_str("Virtual Shadow Work"));
+		let bound = c.bind_compute_pipeline(count_pipeline);
+		bound.bind_descriptor_sets(&[self.descriptor_set, occlusion_set]);
+		bound.write_push_constant(
+			0,
+			VirtualShadowWorkCountPushConstant {
+				entry_count: entries,
+				transparent_start,
+				transparent_end,
+				dirty_mask,
+				minimum_caster_extent,
+				view_texels,
+			},
+		);
+		bound.dispatch(Self::work_groups(entries));
+		self.record_ranges_and_scatter(c, entries, transparent_start, transparent_end);
+		c.end_region();
+	}
+
+	fn work_layout(self) -> (u32, u32, u32) {
+		let entries = self.phase_ends[PHASES - 1] * GROUP_ENTRIES as u32;
+		(entries, self.phase_ends[3], self.phase_ends[4])
+	}
+
+	fn work_groups(entries: u32) -> ghi::DispatchExtent {
+		ghi::DispatchExtent::new(
+			utils::Extent::line(entries.max(1)),
+			utils::Extent::line(GROUP_ENTRIES as u32),
+		)
+	}
+
+	fn record_ranges_and_scatter(
+		self,
+		c: &mut ghi::implementation::CommandBufferRecording,
+		entries: u32,
+		transparent_start: u32,
+		transparent_end: u32,
+	) {
+		use ghi::submission::command_buffer::{
+			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommonCommandBufferMode as _,
+		};
+
+		let [_, ranges, scatter] = self.pipelines;
 		let bound = c.bind_compute_pipeline(ranges);
 		bound.bind_descriptor_sets(&[self.descriptor_set]);
 		let [opaque, masked, double_sided, double_sided_masked, transparent, impostor] = self.phase_ends;
@@ -219,8 +291,7 @@ impl ShadowWorkDispatch {
 		let bound = c.bind_compute_pipeline(scatter);
 		bound.bind_descriptor_sets(&[self.descriptor_set]);
 		bound.write_push_constant(0, [entries, transparent_start, transparent_end, self.total_capacity]);
-		bound.dispatch(groups());
-		c.end_region();
+		bound.dispatch(Self::work_groups(entries));
 	}
 }
 

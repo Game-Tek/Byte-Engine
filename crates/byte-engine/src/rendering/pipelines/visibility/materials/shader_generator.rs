@@ -37,7 +37,8 @@ use super::super::layout::{
 use super::features::{
 	COVERAGE_SHADERS, DECALS_ENABLED_PARAMETER, DISPLACEMENT_SHADER, HIT_SHADER_PARAMETERS, IMPOSTOR_BAKE_SHADER,
 	IMPOSTOR_SHADERS, LIGHTING_COMPACT_SHADER, LIGHTING_LOCAL_SHADER, LIGHTING_SHADER, MATERIAL_EVALUATION_PARAMETER,
-	MaterialEvaluationMode, PROXY_TRANSFER_HIT_SHADER, UBER_MATERIAL_SHADERS, UberVariant, generator_identity, report,
+	MaterialEvaluationMode, PROXY_TRANSFER_HIT_SHADER, UBER_MATERIAL_SHADERS, UberVariant,
+	VIRTUAL_SHADOW_COVERAGE_SHADER, generator_identity, report,
 };
 use crate::rendering::decal::DECAL_DOMAIN;
 use crate::rendering::shaders::common_shader_generator::common_shader_module;
@@ -117,6 +118,21 @@ const COVERAGE_MODULES: [&str; 2] = [
 	"::byte_engine::rendering::visibility::layouts::scene",
 ];
 
+/// Layers for the masked virtual shadow coverage shader (`Scene`, `Occlusion`, and `VirtualShadowPages`).
+const VIRTUAL_SHADOW_COVERAGE_LAYERS: [(&str, &str); 3] = [
+	("scene", "Scene"),
+	("occlusion", "Occlusion"),
+	("pages", "VirtualShadowPages"),
+];
+
+/// BESL modules imported by the masked virtual shadow coverage shader.
+const VIRTUAL_SHADOW_COVERAGE_MODULES: [&str; 4] = [
+	"::byte_engine::rendering::visibility::layouts::scene_records",
+	"::byte_engine::rendering::visibility::layouts::scene",
+	"::byte_engine::rendering::visibility::layouts::occlusion",
+	"::byte_engine::rendering::visibility::layouts::virtual_shadows",
+];
+
 /// Displacement shader layers: scene set + output vertex streams.
 const DISPLACEMENT_LAYERS: [(&str, &str); 2] = [("scene", "Scene"), ("vertices", "DisplacementVertices")];
 
@@ -189,11 +205,12 @@ pub(crate) const MESHLET_DRAW_PUSH_CONSTANT_MEMBERS: [(&str, &str); 10] = [
 /// The bytes of [`MESHLET_DRAW_PUSH_CONSTANT_MEMBERS`], where a transparent shader's material evaluation members start.
 pub(in super::super) const MESHLET_DRAW_PUSH_CONSTANT_SIZE: u32 = MESHLET_DRAW_PUSH_CONSTANT_MEMBERS.len() as u32 * 4;
 
-const MODULE_SETS: [&[&str]; 7] = [
+const MODULE_SETS: [&[&str]; 8] = [
 	&MATERIAL_EVALUATION_MODULES,
 	&LIGHTING_MODULES,
 	&FORWARD_MODULES,
 	&COVERAGE_MODULES,
+	&VIRTUAL_SHADOW_COVERAGE_MODULES,
 	&MATERIAL_HIT_MODULES,
 	&DISPLACEMENT_MODULES,
 	&PROXY_TRANSFER_HIT_MODULES,
@@ -720,23 +737,44 @@ impl VisibilityShaderGenerator {
 		arms: &'a [AssembledArm<'a>],
 		modules: &'a ProgramModules,
 	) -> Result<Node<'a>, String> {
-		let mut main = match pass {
-			CoveragePass::Visibility => parse_besl_function(COVERAGE_VISIBILITY_SOURCE),
-			CoveragePass::Depth => parse_besl_function(COVERAGE_DEPTH_SOURCE),
+		let (source, arms_position, layers, module_names): (_, _, &[(&str, &str)], &[&str]) = match pass {
+			CoveragePass::Visibility => (
+				COVERAGE_VISIBILITY_SOURCE,
+				COVERAGE_ARMS_POSITION,
+				&COVERAGE_LAYERS,
+				&COVERAGE_MODULES,
+			),
+			CoveragePass::Depth => (
+				COVERAGE_DEPTH_SOURCE,
+				COVERAGE_ARMS_POSITION,
+				&COVERAGE_LAYERS,
+				&COVERAGE_MODULES,
+			),
+			CoveragePass::VirtualShadow => (
+				COVERAGE_VIRTUAL_SHADOW_SOURCE,
+				COVERAGE_VIRTUAL_SHADOW_ARMS_POSITION,
+				&VIRTUAL_SHADOW_COVERAGE_LAYERS,
+				&VIRTUAL_SHADOW_COVERAGE_MODULES,
+			),
 		};
+		let mut main = parse_besl_function(source);
 
-		// The runtime draws a masked material only once both coverage shaders hold its arm, so no fragment reaches the wildcard.
+		// The runtime draws a masked material only once every coverage shader holds its arm, so no fragment reaches the wildcard.
 		let dispatch = arm_dispatch(
 			Node::member_expression("coverage_arm"),
 			arms.iter().map(|arm| (arm, ())),
 			|arm, ()| material::coverage_body(arm.material.graph, arm.material.parameters).map_err(|error| error.to_string()),
 			Vec::new(),
 		)?;
-		splice_main_dispatch(&mut main, COVERAGE_ARMS_POSITION, dispatch);
+		splice_main_dispatch(&mut main, arms_position, dispatch);
 
-		let mut root = layered_program(main, &COVERAGE_LAYERS, &COVERAGE_MODULES, modules.get(&COVERAGE_MODULES))?;
+		let mut root = layered_program(main, layers, module_names, modules.get(module_names))?;
 		root.add(self.common.to_vec());
-		root.add(vec![parse_besl_function(COVERAGE_SAMPLE_SOURCE)]);
+		let sample_source = match pass {
+			CoveragePass::VirtualShadow => COVERAGE_VIRTUAL_SHADOW_SAMPLE_SOURCE,
+			CoveragePass::Visibility | CoveragePass::Depth => COVERAGE_SAMPLE_SOURCE,
+		};
+		root.add(vec![parse_besl_function(sample_source)]);
 		Ok(root)
 	}
 
@@ -749,7 +787,7 @@ impl VisibilityShaderGenerator {
 	) -> Result<Node<'a>, String> {
 		let mut main = match pass {
 			CoveragePass::Visibility => parse_besl_function(IMPOSTOR_VISIBILITY_SOURCE),
-			CoveragePass::Depth => parse_besl_function(IMPOSTOR_DEPTH_SOURCE),
+			CoveragePass::Depth | CoveragePass::VirtualShadow => parse_besl_function(IMPOSTOR_DEPTH_SOURCE),
 		};
 
 		// Runtime waits until both impostor shaders publish an arm, so the wildcard is unreachable.
@@ -821,6 +859,8 @@ pub(crate) enum CoveragePass {
 	Visibility,
 	/// The masked shadow passes, whose fragment writes only depth.
 	Depth,
+	/// The masked virtual shadow map page draw, whose fragment writes depth into the physical page pool.
+	VirtualShadow,
 }
 
 /// The workgroup of uber material evaluation shaders: one 8 x 8-pixel tile of the sink.
@@ -885,6 +925,9 @@ impl AssembledShader {
 			Some(0) => return Ok(Self::Impostor(CoveragePass::Visibility)),
 			Some(_) => return Ok(Self::Impostor(CoveragePass::Depth)),
 			None => {}
+		}
+		if id == VIRTUAL_SHADOW_COVERAGE_SHADER {
+			return Ok(Self::Coverage(CoveragePass::VirtualShadow));
 		}
 		match COVERAGE_SHADERS.iter().position(|shader| *shader == id) {
 			Some(0) => Ok(Self::Coverage(CoveragePass::Visibility)),
@@ -1497,6 +1540,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 				let name = match pass {
 					CoveragePass::Visibility => "masked_visibility_coverage",
 					CoveragePass::Depth => "masked_depth_coverage",
+					CoveragePass::VirtualShadow => "masked_virtual_shadow_coverage",
 				};
 				(
 					self.coverage_program(pass, arms, modules)?,
@@ -1506,7 +1550,7 @@ impl ProgramGenerator for VisibilityShaderGenerator {
 			AssembledShader::Impostor(pass) => {
 				let name = match pass {
 					CoveragePass::Visibility => "impostor_visibility",
-					CoveragePass::Depth => "impostor_depth",
+					CoveragePass::Depth | CoveragePass::VirtualShadow => "impostor_depth",
 				};
 				(
 					self.impostor_raster_program(pass, arms, modules)?,

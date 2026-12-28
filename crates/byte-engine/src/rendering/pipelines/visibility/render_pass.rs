@@ -1033,6 +1033,7 @@ impl VisibilityRenderPass {
 		let virtual_shadows = match (frame_work, &self.virtual_shadow_mark) {
 			(
 				Some(FrameWork {
+					mesh_work,
 					virtual_shadows: Some((virtual_maps, data)),
 					..
 				}),
@@ -1043,9 +1044,10 @@ impl VisibilityRenderPass {
 				data,
 				mark,
 				sink,
-				dispatches,
+				mesh_work.shadow_work(&pipelines)?,
 				self.visibility.descriptor_sets,
 				self.stage_counters.virtual_shadow_maps,
+				render_info.coverage_pipelines,
 			)?),
 			_ => None,
 		};

@@ -1071,6 +1071,8 @@ struct VisibilityWorld {
 	/// Instance range and prior count changed since the last VSM update so removals also invalidate pages.
 	virtual_shadow_changes: std::ops::Range<usize>,
 	virtual_shadow_records: usize,
+	/// Bindless texture slots sampled by masked materials; mip refinements on these slots invalidate static VSM pages.
+	masked_texture_slots: HashSet<u32>,
 	/// Set whenever world creation messages arrive in [`Self::update`] so static scene caching invalidates.
 	scene_dirty: bool,
 	/// Frame key already adopted by [`Self::adopt_and_check_dirty`] so [`Self::prepare`] avoids double-adopting it.
@@ -1383,6 +1385,7 @@ impl VisibilityPipelineManager {
 				virtual_shadow_levels: None,
 				virtual_shadow_changes: 0..0,
 				virtual_shadow_records: 0,
+				masked_texture_slots: HashSet::default(),
 				runtime_settings,
 				ray_tracing,
 				surfel_pool,

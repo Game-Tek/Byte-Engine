@@ -1,0 +1,199 @@
+// Bridges Static Draw and Dynamic Draw for every newly-allocated or cached dynamic-dirty page (`total + dynamic_total`
+// workgroups of 256 threads):
+// 1. Newly-allocated static-only page (`PAGE_STATIC_DIRTY`, no `PAGE_DYNAMIC_DIRTY`): clears `PAGE_DIRTY` and exits.
+// 2. Newly-allocated page overlapped by a dynamic caster (`PAGE_STATIC_DIRTY | PAGE_DYNAMIC_DIRTY`): allocates a static
+//    backup page from `page_lists`, copies the pure static depth `physical -> backup`, and leaves `PAGE_DIRTY` set.
+// 3. Cached page touched by a dynamic caster (`PAGE_DYNAMIC_DIRTY`, no `PAGE_STATIC_DIRTY`): promotes its pure static
+//    page to a backup (allocating a fresh active page) if it has no backup yet, copies `backup -> physical` (re-basing
+//    stored depths if the near plane shifted since the static page was drawn), and sets `PAGE_DIRTY` for Dynamic Draw.
+
+use ::byte_engine::rendering::visibility::layouts::virtual_shadows::*;
+
+// Shared per-workgroup transfer plan broadcast from lane 0:
+// `[0]` = action (0 = none, 1 = copy `src -> dst` verbatim, 2 = copy `src -> dst` with depth shift)
+// `[1]` = source physical page
+// `[2]` = destination physical page
+plan_u32: workgroup<u32, 3>;
+plan_shift: workgroup<f32, 1>;
+
+// Takes one physical page from `free_pages` then `unvisited_pages` via the shared `alloc_cursor`, evicting the old
+// slot (and its backup, if any) when taking an unvisited page. Returns `PAGE_ALLOCATED | physical`, or 0 when full.
+take_physical_page: fn (pages: VirtualShadowPages) -> u32 {
+	let idx: u32 = atomic_add(pages.page_lists.alloc_cursor, 1);
+	let free_count: u32 = atomic_load(pages.page_lists.free_count);
+	when idx < free_count {
+		true => {
+			return PAGE_ALLOCATED | pages.page_lists.free_pages[idx];
+		}
+		false => {}
+	}
+	let unvisited_idx: u32 = idx - free_count;
+	when unvisited_idx < atomic_load(pages.page_lists.unvisited_count) {
+		true => {
+			let physical: u32 = pages.page_lists.unvisited_pages[unvisited_idx];
+			let prev_slot: u32 = atomic_load(pages.page_owners.owners[physical]) & OWNER_SLOT_MASK;
+			let prev_backup: u32 = atomic_load(pages.page_static.entries[prev_slot]);
+			when (prev_backup & PAGE_ALLOCATED) != 0 {
+				true => {
+					atomic_store(pages.page_owners.owners[prev_backup & PAGE_PHYSICAL_MASK], 0);
+					atomic_store(pages.page_static.entries[prev_slot], 0);
+				}
+				false => {}
+			}
+			atomic_store(pages.page_table.entries[prev_slot], 0);
+			return PAGE_ALLOCATED | physical;
+		}
+		false => {}
+	}
+	return 0;
+}
+
+main: fn (input: StageInput, pages: VirtualShadowPages) -> void {
+	let group: u32 = threadgroup_position();
+	let lane: u32 = input.thread_idx;
+	let new_total: u32 = pages.requests.total;
+	let slot: u32 = when group < new_total {
+		true => { pages.requests.slots[group] }
+		false => { pages.requests.dynamic_slots[group - new_total] }
+	};
+	when lane == 0 {
+		true => {
+			plan_u32[0] = 0;
+			plan_u32[1] = 0;
+			plan_u32[2] = 0;
+			plan_shift[0] = 0.0;
+			let entry: u32 = atomic_load(pages.page_table.entries[slot]);
+			when (entry & PAGE_ALLOCATED) != 0 {
+				true => {
+					let physical: u32 = entry & PAGE_PHYSICAL_MASK;
+					let is_static_dirty: bool = (entry & PAGE_STATIC_DIRTY) != 0;
+					let is_dynamic_dirty: bool = (entry & PAGE_DYNAMIC_DIRTY) != 0;
+					when is_static_dirty {
+						true => {
+							when is_dynamic_dirty {
+								true => {
+									// Save freshly rendered pure static depth into a static backup page; keep PAGE_DIRTY for Dynamic Draw.
+									let taken: u32 = take_physical_page(pages);
+									when (taken & PAGE_ALLOCATED) != 0 {
+										true => {
+											let backup: u32 = taken & PAGE_PHYSICAL_MASK;
+											atomic_store(pages.page_static.entries[slot], PAGE_ALLOCATED | backup);
+											atomic_store(pages.page_owners.owners[backup], OWNER_ALLOCATED | OWNER_STATIC_BACKUP | slot);
+											pages.page_origins.origins[backup] = pages.page_frame.constants.z;
+											plan_u32[0] = 1;
+											plan_u32[1] = physical;
+											plan_u32[2] = backup;
+										}
+										false => {}
+									}
+								}
+								false => {
+									// Static-only page: clear PAGE_DIRTY so Dynamic Draw never writes to it.
+									atomic_and(pages.page_table.entries[slot], 4294967295 - PAGE_DIRTY);
+								}
+							}
+						}
+						false => when is_dynamic_dirty {
+							true => {
+								let backup_entry: u32 = atomic_load(pages.page_static.entries[slot]);
+								let src_static: u32 = 0;
+								let dst_active: u32 = physical;
+								let ok: bool = false;
+								when (backup_entry & PAGE_ALLOCATED) != 0 {
+									true => {
+										src_static = backup_entry & PAGE_PHYSICAL_MASK;
+										ok = true;
+									}
+									false => {
+										// First time a dynamic caster entered this cached static-only page:
+										// promote its existing pure-static `physical` to backup and allocate a fresh active page.
+										let taken: u32 = take_physical_page(pages);
+										when (taken & PAGE_ALLOCATED) != 0 {
+											true => {
+												dst_active = taken & PAGE_PHYSICAL_MASK;
+												src_static = physical;
+												atomic_store(pages.page_static.entries[slot], PAGE_ALLOCATED | src_static);
+												atomic_store(pages.page_owners.owners[src_static], OWNER_ALLOCATED | OWNER_STATIC_BACKUP | slot);
+												atomic_store(pages.page_owners.owners[dst_active], OWNER_ALLOCATED | OWNER_VISITED | slot);
+												atomic_store(
+													pages.page_table.entries[slot],
+													PAGE_ALLOCATED | PAGE_REQUESTED | PAGE_VISITED | PAGE_DYNAMIC_DIRTY | PAGE_DIRTY | dst_active
+												);
+												ok = true;
+											}
+											false => {
+												// Pool completely full: free the page so the next frame reallocates it cleanly.
+												atomic_store(pages.page_owners.owners[physical], 0);
+												atomic_store(pages.page_table.entries[slot], 0);
+											}
+										}
+									}
+								}
+								when ok {
+									true => {
+										let old_front: f32 = pages.page_origins.origins[src_static];
+										let new_front: f32 = pages.page_frame.constants.z;
+										pages.page_origins.origins[dst_active] = new_front;
+										atomic_or(pages.page_table.entries[slot], PAGE_DIRTY);
+										let shift: f32 = (old_front - new_front) / pages.page_frame.constants.w;
+										plan_u32[1] = src_static;
+										plan_u32[2] = dst_active;
+										when shift == 0.0 {
+											true => {
+												plan_u32[0] = 1;
+											}
+											false => {
+												plan_u32[0] = 2;
+												plan_shift[0] = shift;
+											}
+										}
+									}
+									false => {}
+								}
+							}
+							false => {}
+						}
+					}
+				}
+				false => {}
+			}
+		}
+		false => {}
+	}
+	workgroup_barrier();
+
+	let action: u32 = plan_u32[0];
+	when action == 0 {
+		true => {
+			return;
+		}
+		false => {}
+	}
+	let pages_per_row: u32 = pages.page_frame.pool_pages_per_row;
+	let src_origin: vec2u = virtual_shadow_physical_origin(pages_per_row, plan_u32[1]);
+	let dst_origin: vec2u = virtual_shadow_physical_origin(pages_per_row, plan_u32[2]);
+	let lx: u32 = lane & 127;
+	let ly: u32 = lane >> 7;
+	when action == 1 {
+		true => {
+			for (let row: u32 = ly; row < VIRTUAL_SHADOW_PAGE_TEXELS; row = row + 2) {
+				let code: u32 = image_load_u32(pages.pool, src_origin + vec2u(lx, row));
+				write_u32(pages.pool, dst_origin + vec2u(lx, row), code);
+			}
+		}
+		false => {
+			let shift: f32 = plan_shift[0];
+			for (let row: u32 = ly; row < VIRTUAL_SHADOW_PAGE_TEXELS; row = row + 2) {
+				let code: u32 = image_load_u32(pages.pool, src_origin + vec2u(lx, row));
+				let out_code: u32 = 0;
+				when code != 0 {
+					true => {
+						out_code = encode_virtual_shadow_depth(decode_virtual_shadow_depth(code) - shift);
+					}
+					false => {}
+				}
+				write_u32(pages.pool, dst_origin + vec2u(lx, row), out_code);
+			}
+		}
+	}
+}

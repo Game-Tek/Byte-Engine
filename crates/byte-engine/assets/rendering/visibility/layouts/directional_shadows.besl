@@ -45,6 +45,8 @@ SunVisibilityParameters: struct {
 	camera_view: u32,
 	// Nonzero when no active opaque material is translucent or subsurface, allowing N·L <= 0 back-face early-out.
 	backface_early_out: u32,
+	// Nonzero when any sun resolves through directional cascades (`!virtual_shadows || sun_count > 1`).
+	cascade_shadows: u32,
 }
 
 // Reduction sampling gives the fully-shadowed probe the farthest occluder of four pyramid cells in one read: the 2x2

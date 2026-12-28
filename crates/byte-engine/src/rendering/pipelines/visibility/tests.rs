@@ -315,6 +315,11 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 		("impostor_shadow_mesh", asset_source!("impostor-shadow-mesh.besl"), mesh()),
 		("virtual_shadow_mesh", asset_source!("virtual-shadow-mesh.besl"), mesh()),
 		(
+			"masked_virtual_shadow_mesh",
+			asset_source!("masked-virtual-shadow-mesh.besl"),
+			mesh(),
+		),
+		(
 			"virtual_shadow_fragment",
 			asset_source!("virtual-shadow-fragment.besl"),
 			Settings::fragment(),
@@ -500,16 +505,30 @@ async fn visibility_assets_lower_to_the_platform_shader_language() {
 			asset_source!("virtual-shadow-allocate.besl"),
 			line(),
 		),
-		("virtual_shadow_clear", asset_source!("virtual-shadow-clear.besl"), line()),
+		(
+			"virtual_shadow_clear",
+			asset_source!("virtual-shadow-clear.besl"),
+			Settings::compute(Extent::line(256)),
+		),
 		(
 			"virtual_shadow_hierarchy",
 			asset_source!("virtual-shadow-hierarchy.besl"),
 			Settings::compute(Extent::line(256)),
 		),
 		(
+			"virtual_shadow_prepare_dynamic",
+			asset_source!("virtual-shadow-prepare-dynamic.besl"),
+			Settings::compute(Extent::line(256)),
+		),
+		(
 			"virtual_shadow_cells",
 			asset_source!("virtual-shadow-cells.besl"),
 			Settings::compute(Extent::line(256)),
+		),
+		(
+			"virtual_shadow_work_count",
+			asset_source!("virtual-shadow-work-count.besl"),
+			Settings::compute(Extent::line(128)),
 		),
 	] {
 		let mut root = crate::rendering::shaders::shader_vm_test::with_engine_modules(&source);

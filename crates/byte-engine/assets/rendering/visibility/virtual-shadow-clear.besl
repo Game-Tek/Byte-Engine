@@ -1,5 +1,6 @@
-// Empties each newly allocated page and marks it dirty, so the page draw writes its depth. One workgroup per request,
-// each thread clearing a column of 256 texels.
+// Empties each newly allocated page and marks it `PAGE_DIRTY` so the static page draw writes its depth.
+// One 256-thread workgroup per request: lanes `(lx = 0..127, ly = 0..1)` clear 2 contiguous rows per iteration (64
+// coalesced writes per thread).
 
 use ::byte_engine::rendering::visibility::layouts::virtual_shadows::*;
 
@@ -15,10 +16,10 @@ main: fn (input: StageInput, pages: VirtualShadowPages) -> void {
 	}
 	let origin: vec2u = virtual_shadow_physical_origin(pages.page_frame.pool_pages_per_row, entry & PAGE_PHYSICAL_MASK);
 	let lane: u32 = input.thread_idx;
-	// Lanes 0..63 clear columns lane and lane + 64 of every row.
-	for (let row: u32 = 0; row < VIRTUAL_SHADOW_PAGE_TEXELS; row = row + 1) {
-		write_u32(pages.pool, origin + vec2u(lane, row), 0);
-		write_u32(pages.pool, origin + vec2u(lane + VIRTUAL_SHADOW_LINE_WORKGROUP, row), 0);
+	let lx: u32 = lane & 127;
+	let ly: u32 = lane >> 7;
+	for (let row: u32 = ly; row < VIRTUAL_SHADOW_PAGE_TEXELS; row = row + 2) {
+		write_u32(pages.pool, origin + vec2u(lx, row), 0);
 	}
 	when lane == 0 {
 		true => {

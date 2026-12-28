@@ -297,8 +297,14 @@ impl VisibilityWorld {
 			return false;
 		}
 		// A finer image replacing a coarse one, or a texture whose materials still wait on other resources, changes no
-		// material's readiness, so the material lists stay.
-		self.readiness.set_texture_ready(index, true)
+		// material's readiness, so the material lists stay. When a masked material's coarse opacity mip refines to its
+		// full mip chain, cached static VSM pages must redraw so alpha-tested foliage shadows sharpen instead of staying
+		// baked from the 128x128 coarse mip.
+		let became_ready = self.readiness.set_texture_ready(index, true);
+		if !became_ready && self.virtual_shadow_maps.enabled() && self.masked_texture_slots.contains(&index) {
+			self.virtual_shadow_maps.invalidate_all();
+		}
+		became_ready
 	}
 
 	/// Records IES profile `id`, resident in `ies_profiles` slot `index`, for the lights that name it, or reports a
@@ -411,6 +417,9 @@ impl VisibilityWorld {
 
 		let name: Arc<str> = id.into();
 		let covered = self.drawable(evaluation, alpha_mode, coverage_arm, displacement, &name);
+		if matches!(alpha_mode, AlphaMode::Mask(_)) {
+			self.masked_texture_slots.extend(textures.iter().flatten().copied());
+		}
 		self.readiness.set_material(index, textures.into_iter().flatten(), covered);
 		let slot = index as usize;
 		if slot >= self.loaded_materials.len() {

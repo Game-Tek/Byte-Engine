@@ -1,7 +1,6 @@
-// Lists the physical pages a request may take, as the chapter's find-free pass does: first the pages that hold
-// nothing, then the pages no receiver needed this frame, which hold cached depth that may be given up. One thread per
-// physical page. The first thread also takes the sink's request count, writes the dispatches of the passes that run per
-// request, and starts the count over for the next sink.
+// Lists the physical pages a request may take: first empty pages, then unvisited primary pages (skipping static backup
+// pages, which are freed together with their primary page so eviction is race-free). Thread 0 snapshots the frame's
+// new-page and cached-dynamic request counts, initializes the post-allocation cursor, and writes all indirect dispatches.
 
 use ::byte_engine::rendering::visibility::layouts::virtual_shadows::*;
 
@@ -10,16 +9,25 @@ main: fn (input: StageInput, pages: VirtualShadowPages) -> void {
 	when physical == 0 {
 		true => {
 			let requested: u32 = min(atomic_load(pages.requests.count), VIRTUAL_SHADOW_TABLE_ENTRIES);
+			let dynamic_requested: u32 = min(atomic_load(pages.requests.dynamic_count), VIRTUAL_SHADOW_TABLE_ENTRIES);
 			pages.requests.total = requested;
+			pages.requests.dynamic_total = dynamic_requested;
 			atomic_store(pages.requests.count, 0);
+			atomic_store(pages.requests.dynamic_count, 0);
+			// `allocate` consumes indices `0..requested`; `prepare-dynamic` allocates backup pages from `requested` onward.
+			atomic_store(pages.page_lists.alloc_cursor, requested);
 			let groups: u32 = (requested + VIRTUAL_SHADOW_LINE_WORKGROUP - 1) / VIRTUAL_SHADOW_LINE_WORKGROUP;
+			let total_work: u32 = requested + dynamic_requested;
 			pages.dispatches.arguments[VIRTUAL_SHADOW_ALLOCATE_DISPATCH] = groups;
 			pages.dispatches.arguments[VIRTUAL_SHADOW_ALLOCATE_DISPATCH + 1] = 1;
 			pages.dispatches.arguments[VIRTUAL_SHADOW_ALLOCATE_DISPATCH + 2] = 1;
 			pages.dispatches.arguments[VIRTUAL_SHADOW_CLEAR_DISPATCH] = requested;
 			pages.dispatches.arguments[VIRTUAL_SHADOW_CLEAR_DISPATCH + 1] = 1;
 			pages.dispatches.arguments[VIRTUAL_SHADOW_CLEAR_DISPATCH + 2] = 1;
-			pages.dispatches.arguments[VIRTUAL_SHADOW_CELLS_DISPATCH] = requested;
+			pages.dispatches.arguments[VIRTUAL_SHADOW_PREPARE_DYNAMIC_DISPATCH] = total_work;
+			pages.dispatches.arguments[VIRTUAL_SHADOW_PREPARE_DYNAMIC_DISPATCH + 1] = 1;
+			pages.dispatches.arguments[VIRTUAL_SHADOW_PREPARE_DYNAMIC_DISPATCH + 2] = 1;
+			pages.dispatches.arguments[VIRTUAL_SHADOW_CELLS_DISPATCH] = total_work;
 			pages.dispatches.arguments[VIRTUAL_SHADOW_CELLS_DISPATCH + 1] = 1;
 			pages.dispatches.arguments[VIRTUAL_SHADOW_CELLS_DISPATCH + 2] = 1;
 		}
@@ -36,7 +44,7 @@ main: fn (input: StageInput, pages: VirtualShadowPages) -> void {
 		true => {
 			pages.page_lists.free_pages[atomic_add(pages.page_lists.free_count, 1)] = physical;
 		}
-		false => when (owner & OWNER_VISITED) == 0 {
+		false => when (owner & (OWNER_VISITED | OWNER_STATIC_BACKUP)) == 0 {
 			true => {
 				pages.page_lists.unvisited_pages[atomic_add(pages.page_lists.unvisited_count, 1)] = physical;
 			}

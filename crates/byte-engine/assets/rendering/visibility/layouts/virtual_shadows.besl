@@ -17,35 +17,48 @@ VIRTUAL_SHADOW_TABLE_ENTRIES: const u32 = 16384;
 // Each level's page hierarchy: 32x32, 16x16, 8x8, 4x4, 2x2, and 1x1 entries, finest first.
 VIRTUAL_SHADOW_HIERARCHY_ENTRIES: const u32 = 1365;
 VIRTUAL_SHADOW_HIERARCHY_MIPS: const u32 = 6;
-// Each page's min and max depth cells cover 8x8 texels, 16x16 cells a page.
+// Each page's min and max depth cells: 16x16 fine cells (8x8 texels) followed by 4x4 coarse cells (32x32 texels).
 VIRTUAL_SHADOW_CELL_TEXELS: const u32 = 8;
 VIRTUAL_SHADOW_PAGE_CELLS: const u32 = 16;
+VIRTUAL_SHADOW_COARSE_CELL_TEXELS: const u32 = 32;
+VIRTUAL_SHADOW_PAGE_COARSE_CELLS: const u32 = 4;
+VIRTUAL_SHADOW_PAGE_FINE_COUNT: const u32 = 256;
+VIRTUAL_SHADOW_PAGE_TOTAL_CELLS: const u32 = 272;
 // How far around a receiver its blocker search and penumbra filter read, in texels of a level.
 VIRTUAL_SHADOW_RECEIVER_REACH: const f32 = 16.0;
 // Workgroup width of the line-shaped page passes.
 VIRTUAL_SHADOW_LINE_WORKGROUP: const u32 = 64;
+// Origin grid bias as an exact f32 power of two (2^20) for fast light-space to virtual texel projection.
+VIRTUAL_SHADOW_ORIGIN_BIAS_F: const f32 = 1048576.0;
+// Matches `MIN_CASTER_TEXELS` in directional shadow maps: casters narrower than 32 texels are culled.
+VIRTUAL_SHADOW_MIN_CASTER_TEXELS: const f32 = 32.0;
+// Bounded vertex displacement (e.g. wind sway) stays dynamic only at levels fine enough for its bound to exceed this
+// many texels; coarser levels cache its static rest mesh with normal shadow LOD stepping once and never redraw it.
+VIRTUAL_SHADOW_DYNAMIC_TEXELS: const f32 = 12.0;
 
-// A page table entry: flags in the top bits and the physical page in the low sixteen. These follow the chapter's code.
+// A page table entry: flags in the top bits and the physical page in the low sixteen.
 PAGE_ALLOCATED: const u32 = 2147483648;
 PAGE_REQUESTED: const u32 = 1073741824;
+PAGE_DYNAMIC_DIRTY: const u32 = 536870912;
 PAGE_DIRTY: const u32 = 268435456;
 PAGE_VISITED: const u32 = 134217728;
+PAGE_STATIC_DIRTY: const u32 = 67108864;
 PAGE_PHYSICAL_MASK: const u32 = 65535;
-// A physical page's owner: whether it holds a page, whether a receiver needed it this frame, and its page table slot.
+// A physical page's owner: allocated, static backup (never independently evicted), visited this frame, and its slot.
 OWNER_ALLOCATED: const u32 = 2147483648;
+OWNER_STATIC_BACKUP: const u32 = 1073741824;
 OWNER_VISITED: const u32 = 536870912;
 OWNER_SLOT_MASK: const u32 = 65535;
 
-// Pool texels hold depth, which is reversed and lies in 0..1, as a fraction of the largest f32 below 2^32. The code
-// orders like the depth, so an atomic max keeps the depth nearest the light, and its steps are finer than f32 depth
-// near 1. BESL has no bit cast, which would store the f32 itself.
-VIRTUAL_SHADOW_DEPTH_CODE_SCALE: const f32 = 4294967040.0;
+// Pool texels store reversed depth in [0, 1] directly as IEEE-754 float bits. Non-negative floats preserve strict
+// unsigned integer ordering, so `0u` represents an empty texel, `image_atomic_max` keeps the nearest occluder at full
+// f32 precision, and decoding is a zero-cost bit reinterpret.
 
-// The indirect dispatch records the find-free pass writes for the passes that run once per request: the allocation,
-// the clear, and the cells, three words each.
+// The indirect dispatch records the find-free pass writes: allocate, clear, prepare-dynamic, and cells, three words each.
 VIRTUAL_SHADOW_ALLOCATE_DISPATCH: const u32 = 0;
 VIRTUAL_SHADOW_CLEAR_DISPATCH: const u32 = 3;
-VIRTUAL_SHADOW_CELLS_DISPATCH: const u32 = 6;
+VIRTUAL_SHADOW_PREPARE_DYNAMIC_DISPATCH: const u32 = 6;
+VIRTUAL_SHADOW_CELLS_DISPATCH: const u32 = 9;
 
 // Must match `ShaderVirtualShadowFrame` in `virtual_shadows.rs`.
 VirtualShadowFrame: struct {
@@ -56,6 +69,10 @@ VirtualShadowFrame: struct {
 	// The first level's size in meters, the level bias, the light-space depth of every level's near plane, and the
 	// depth range in meters.
 	constants: vec4f,
+	// Shared light-rotation rows (x, y, z) so shaders project world points once instead of per level.
+	light_row_x: vec4f,
+	light_row_y: vec4f,
+	light_row_z: vec4f,
 	free_all: u32,
 	pool_pages_per_row: u32,
 	pool_pages: u32,
@@ -72,6 +89,11 @@ VirtualShadowPageTable: struct {
 	entries: atomicu32[16384],
 }
 
+VirtualShadowPageStatic: struct {
+	// Optional static backup physical page per virtual slot (`PAGE_ALLOCATED | static_physical`, or 0 when absent).
+	entries: atomicu32[16384],
+}
+
 VirtualShadowPageOwners: struct {
 	owners: atomicu32[16384],
 }
@@ -82,23 +104,29 @@ VirtualShadowPageOrigins: struct {
 }
 
 VirtualShadowRequests: struct {
-	// Requests this sink's marking appended so far.
+	// Requests for unallocated pages appended so far, then snapshotted for allocation/clear.
 	count: atomicu32,
-	// The requests the allocation serves: the count when marking ended.
 	total: u32,
+	// Requests for cached pages marked `PAGE_DYNAMIC_DIRTY` and visited this frame.
+	dynamic_count: atomicu32,
+	dynamic_total: u32,
 	// Each request's page table slot.
 	slots: u32[16384],
+	dynamic_slots: u32[16384],
 }
 
 VirtualShadowPageLists: struct {
 	free_count: atomicu32,
 	unvisited_count: atomicu32,
+	// Shared allocation cursor into `free_pages` + `unvisited_pages` used by `prepare-dynamic` after `allocate`.
+	alloc_cursor: atomicu32,
+	_padding: u32,
 	free_pages: u32[16384],
 	unvisited_pages: u32[16384],
 }
 
 VirtualShadowDispatches: struct {
-	arguments: u32[9],
+	arguments: u32[12],
 }
 
 // Read-only views of the same buffers, for the shaders that only sample.
@@ -113,9 +141,9 @@ VirtualShadowPages: layer {
 	requests: descriptor<{ type: VirtualShadowRequests, binding: 3, access: read_write, memory: device }>;
 	page_lists: descriptor<{ type: VirtualShadowPageLists, binding: 4, access: read_write, memory: device }>;
 	dispatches: descriptor<{ type: VirtualShadowDispatches, binding: 5, access: read_write, memory: device }>;
-	// Each level's hierarchy of dirty flags, VIRTUAL_SHADOW_HIERARCHY_ENTRIES per level.
+	// Each level's 2-bit hierarchy of dirty flags, VIRTUAL_SHADOW_HIERARCHY_ENTRIES per level (bit 0 = static, bit 1 = dynamic).
 	page_hierarchy: descriptor<{ type: u32[], binding: 6, access: read_write, memory: device }>;
-	// Each physical page's 16x16 cells, the depth nearest the light in x and the farthest in y.
+	// Each physical page's 16x16 fine cells + 4x4 coarse cells (`VIRTUAL_SHADOW_PAGE_TOTAL_CELLS` per page), nearest in x and farthest in y.
 	page_cells: descriptor<{ type: vec2f[], binding: 7, access: read_write, memory: device }>;
 	page_frame: descriptor<{ type: VirtualShadowFrame, binding: 8, access: read }>;
 	// Each instance record's world-space bounding sphere when the pages last saw it, center in xyz and radius in w.
@@ -123,6 +151,8 @@ VirtualShadowPages: layer {
 	pool: descriptor<{ type: StorageImage<r32ui>, binding: 10, access: read_write }>;
 	// Each instance record's level word when the pages last saw it.
 	caster_levels: descriptor<{ type: u32[], binding: 11, access: read_write, memory: device }>;
+	// Optional static backup physical page per virtual slot for pages overlapped by dynamic/deformed casters.
+	page_static: descriptor<{ type: VirtualShadowPageStatic, binding: 12, access: read_write, memory: device }>;
 }
 
 VirtualShadowSampling: layer {
@@ -130,7 +160,7 @@ VirtualShadowSampling: layer {
 	sampled_page_origins: descriptor<{ type: VirtualShadowPageOrigins, binding: 1, access: read }>;
 	sampled_page_cells: descriptor<{ type: vec2f[], binding: 2, access: read }>;
 	sampled_frame: descriptor<{ type: VirtualShadowFrame, binding: 3, access: read }>;
-	sampled_pool: descriptor<{ type: StorageImage<r32ui>, binding: 4, access: read }>;
+	sampled_pool: descriptor<{ type: Texture2D<r32ui>, binding: 4, access: read }>;
 }
 
 // One sink's receivers, which its marking reads: its opaque depth, and the camera constants that turn a pixel and its
@@ -174,20 +204,28 @@ virtual_shadow_physical_origin: fn (pages_per_row: u32, physical: u32) -> vec2u 
 	return vec2u((physical % pages_per_row) * VIRTUAL_SHADOW_PAGE_TEXELS, (physical / pages_per_row) * VIRTUAL_SHADOW_PAGE_TEXELS);
 }
 
-// Returns where a world position lies in a level: its virtual texel position, where integers are texel corners, in xy,
-// and its depth in z.
-virtual_shadow_level_position: fn (view_projection: mat4f, position: vec3f) -> vec3f {
-	let clip: vec4f = view_projection * vec4f(position.x, position.y, position.z, 1.0);
-	let texels: f32 = f32(VIRTUAL_SHADOW_RESOLUTION);
-	return vec3f((clip.x * 0.5 + 0.5) * texels, (0.5 - clip.y * 0.5) * texels, clip.z);
+// Projects a world position into world-fixed light space once using the frame's shared light-rotation rows.
+virtual_shadow_light_position: fn (row_x: vec4f, row_y: vec4f, row_z: vec4f, world: vec3f) -> vec3f {
+	return vec3f(
+		dot(vec3f(row_x.x, row_x.y, row_x.z), world),
+		dot(vec3f(row_y.x, row_y.y, row_y.z), world),
+		dot(vec3f(row_z.x, row_z.y, row_z.z), world)
+	);
+}
+
+// Converts world-fixed light-space XY coordinates into virtual texels of `level` without a per-level matrix multiply.
+virtual_shadow_texel_from_light: fn (origin: vec4u, texels_per_meter: f32, light_xy: vec2f) -> vec2f {
+	let ox: f32 = (f32(origin.x) - VIRTUAL_SHADOW_ORIGIN_BIAS_F) * f32(VIRTUAL_SHADOW_PAGE_TEXELS);
+	let oy: f32 = (f32(origin.y) - VIRTUAL_SHADOW_ORIGIN_BIAS_F) * f32(VIRTUAL_SHADOW_PAGE_TEXELS);
+	return vec2f(light_xy.x * texels_per_meter - ox, (0.0 - light_xy.y) * texels_per_meter - oy);
 }
 
 encode_virtual_shadow_depth: fn (depth: f32) -> u32 {
-	return u32(clamp(depth, 0.0, 1.0) * VIRTUAL_SHADOW_DEPTH_CODE_SCALE);
+	return float_bits_to_uint(clamp(depth, 0.0, 1.0));
 }
 
 decode_virtual_shadow_depth: fn (code: u32) -> f32 {
-	return f32(code) / VIRTUAL_SHADOW_DEPTH_CODE_SCALE;
+	return uint_bits_to_float(code);
 }
 
 // Returns a level's virtual texels per meter.
@@ -195,66 +233,81 @@ virtual_shadow_texels_per_meter: fn (constants: vec4f, level: u32) -> f32 {
 	return f32(VIRTUAL_SHADOW_RESOLUTION) / virtual_shadow_level_size(constants, level);
 }
 
-// Returns whether a level can shadow a receiver at virtual texel position `center` and depth `depth`: the receiver lies
-// inside the level, at least ten texels plus VIRTUAL_SHADOW_RECEIVER_REACH from its edge, so every texel the sampler
-// reads lies inside it, within the level's depth range, and every page under that reach holds depth. A page the pool
-// had no room for leaves the receiver to a coarser level.
-virtual_shadow_level_holds: fn (sampling: VirtualShadowSampling, level: u32, center: vec2f, depth: f32) -> bool {
-	let margin: f32 = 10.0 + VIRTUAL_SHADOW_RECEIVER_REACH;
-	let side: f32 = f32(VIRTUAL_SHADOW_RESOLUTION);
-	when center.x < margin || center.y < margin || center.x > side - margin || center.y > side - margin {
+// Returns whether a caster with deformation flags `(deformed, unbounded, bound)` must draw dynamically at `level`
+// (per-frame invalidation + deformed vertices) vs caching statically at `level` (rest mesh + shadow LOD stepping).
+virtual_shadow_is_dynamic_at_level: fn (constants: vec4f, level: u32, deformed: bool, unbounded: bool, bound: f32) -> bool {
+	when deformed == false {
 		true => {
 			return false;
 		}
 		false => {}
 	}
-	when depth < 0.0 || depth > 1.0 {
+	when unbounded {
 		true => {
-			return false;
+			return true;
 		}
 		false => {}
 	}
-	let page_texels: f32 = f32(VIRTUAL_SHADOW_PAGE_TEXELS);
-	let first_column: u32 = u32(floor((center.x - VIRTUAL_SHADOW_RECEIVER_REACH) / page_texels));
-	let first_row: u32 = u32(floor((center.y - VIRTUAL_SHADOW_RECEIVER_REACH) / page_texels));
-	let last_column: u32 = u32(floor((center.x + VIRTUAL_SHADOW_RECEIVER_REACH) / page_texels));
-	let last_row: u32 = u32(floor((center.y + VIRTUAL_SHADOW_RECEIVER_REACH) / page_texels));
-	for (let row: u32 = first_row; row <= last_row; row = row + 1) {
-		for (let column: u32 = first_column; column <= last_column; column = column + 1) {
-			let slot: u32 = virtual_shadow_slot(sampling.sampled_frame.origin_pages[level], level, vec2u(column, row));
-			when (sampling.sampled_page_table.entries[slot] & PAGE_ALLOCATED) == 0 {
-				true => {
-					return false;
-				}
-				false => {}
-			}
-		}
-	}
-	return true;
+	return bound * virtual_shadow_texels_per_meter(constants, level) > VIRTUAL_SHADOW_DYNAMIC_TEXELS;
 }
 
-// Returns the page table entries of the 2x2 pages of a level from `first_page`: the page itself in x, the one to its
-// right in y, the one below in z, and the one below and right in w. A sampler's reach is far smaller than a page, so
-// these four hold every texel it reads. A page past the level's last reads as empty.
-virtual_shadow_page_quad: fn (sampling: VirtualShadowSampling, level: u32, first_page: vec2u) -> vec4u {
+// Returns whether every page covered by `[first_page, last_page]` (at most 2x2) in `entries` is allocated.
+virtual_shadow_quad_allocated: fn (entries: vec4u, first_page: vec2u, last_page: vec2u) -> bool {
+	let cross_x: bool = last_page.x > first_page.x;
+	let cross_y: bool = last_page.y > first_page.y;
+	let ok: u32 = entries.x;
+	when cross_x {
+		true => {
+			ok = ok & entries.y;
+		}
+		false => {}
+	}
+	when cross_y {
+		true => {
+			ok = ok & entries.z;
+		}
+		false => {}
+	}
+	when cross_x && cross_y {
+		true => {
+			ok = ok & entries.w;
+		}
+		false => {}
+	}
+	return (ok & PAGE_ALLOCATED) != 0;
+}
+
+// Returns the page table entries of the pages spanned by `[first_page, last_page]` (at most a 2x2 quad): `first_page`
+// in x, `(first_page.x + 1, first_page.y)` in y when `last_page.x > first_page.x`, `(first_page.x, first_page.y + 1)`
+// in z when `last_page.y > first_page.y`, and `(first_page.x + 1, first_page.y + 1)` in w when both axes cross a page
+// edge. Most searches and filters stay inside a single page, avoiding three page-table and origin reads.
+virtual_shadow_page_quad_bounded: fn (
+	sampling: VirtualShadowSampling,
+	level: u32,
+	first_page: vec2u,
+	last_page: vec2u
+) -> vec4u {
 	let entries: vec4u = vec4u(0, 0, 0, 0);
+	let origin: vec4u = sampling.sampled_frame.origin_pages[level];
 	let last: u32 = VIRTUAL_SHADOW_PAGES - 1;
-	entries.x = sampling.sampled_page_table.entries[virtual_shadow_slot(sampling.sampled_frame.origin_pages[level], level, first_page)];
-	when first_page.x < last {
+	let cross_x: bool = last_page.x > first_page.x && first_page.x < last;
+	let cross_y: bool = last_page.y > first_page.y && first_page.y < last;
+	entries.x = sampling.sampled_page_table.entries[virtual_shadow_slot(origin, level, first_page)];
+	when cross_x {
 		true => {
-			entries.y = sampling.sampled_page_table.entries[virtual_shadow_slot(sampling.sampled_frame.origin_pages[level], level, first_page + vec2u(1, 0))];
+			entries.y = sampling.sampled_page_table.entries[virtual_shadow_slot(origin, level, first_page + vec2u(1, 0))];
 		}
 		false => {}
 	}
-	when first_page.y < last {
+	when cross_y {
 		true => {
-			entries.z = sampling.sampled_page_table.entries[virtual_shadow_slot(sampling.sampled_frame.origin_pages[level], level, first_page + vec2u(0, 1))];
+			entries.z = sampling.sampled_page_table.entries[virtual_shadow_slot(origin, level, first_page + vec2u(0, 1))];
 		}
 		false => {}
 	}
-	when first_page.x < last && first_page.y < last {
+	when cross_x && cross_y {
 		true => {
-			entries.w = sampling.sampled_page_table.entries[virtual_shadow_slot(sampling.sampled_frame.origin_pages[level], level, first_page + vec2u(1, 1))];
+			entries.w = sampling.sampled_page_table.entries[virtual_shadow_slot(origin, level, first_page + vec2u(1, 1))];
 		}
 		false => {}
 	}
@@ -263,7 +316,7 @@ virtual_shadow_page_quad: fn (sampling: VirtualShadowSampling, level: u32, first
 
 // Returns which of a page quad's entries holds a texel.
 virtual_shadow_quad_entry: fn (entries: vec4u, first_page: vec2u, texel: vec2u) -> u32 {
-	let page: vec2u = vec2u(texel.x / VIRTUAL_SHADOW_PAGE_TEXELS, texel.y / VIRTUAL_SHADOW_PAGE_TEXELS);
+	let page: vec2u = vec2u(texel.x >> 7, texel.y >> 7);
 	when page.y == first_page.y {
 		true => {
 			when page.x == first_page.x {
@@ -285,17 +338,84 @@ virtual_shadow_quad_entry: fn (entries: vec4u, first_page: vec2u, texel: vec2u) 
 	return entries.w;
 }
 
-// Returns how much a physical page's stored depths must shift to compare with a receiver projected by this frame's
-// level views. A page keeps the near plane it was drawn with, and depth moves by the near plane's change over the
-// depth range.
-virtual_shadow_page_shift: fn (sampling: VirtualShadowSampling, physical: u32) -> f32 {
-	let constants: vec4f = sampling.sampled_frame.constants;
-	return (sampling.sampled_page_origins.origins[physical] - constants.z) / constants.w;
+// Returns the precomputed depth shift for whichever page of a quad holds `texel`.
+virtual_shadow_quad_shift: fn (shifts: vec4f, first_page: vec2u, texel: vec2u) -> f32 {
+	let page: vec2u = vec2u(texel.x >> 7, texel.y >> 7);
+	when page.y == first_page.y {
+		true => {
+			when page.x == first_page.x {
+				true => {
+					return shifts.x;
+				}
+				false => {}
+			}
+			return shifts.y;
+		}
+		false => {}
+	}
+	when page.x == first_page.x {
+		true => {
+			return shifts.z;
+		}
+		false => {}
+	}
+	return shifts.w;
 }
 
-// Returns the depth a level's texel holds, nearest the light, in this frame's depth, or -1 where no caster covers it
-// or no page backs it, which lights every receiver.
-virtual_shadow_texel_depth: fn (sampling: VirtualShadowSampling, entries: vec4u, first_page: vec2u, texel: vec2u) -> f32 {
+// Precomputes depth shifts once for every allocated page in `entries`.
+virtual_shadow_page_shifts: fn (sampling: VirtualShadowSampling, entries: vec4u) -> vec4f {
+	let constants: vec4f = sampling.sampled_frame.constants;
+	let inv_range: f32 = 1.0 / constants.w;
+	let shift_x: f32 = 0.0;
+	when (entries.x & PAGE_ALLOCATED) != 0 {
+		true => {
+			shift_x = (sampling.sampled_page_origins.origins[entries.x & PAGE_PHYSICAL_MASK] - constants.z) * inv_range;
+		}
+		false => {}
+	}
+	let shift_y: f32 = 0.0;
+	when (entries.y & PAGE_ALLOCATED) != 0 {
+		true => {
+			shift_y = (sampling.sampled_page_origins.origins[entries.y & PAGE_PHYSICAL_MASK] - constants.z) * inv_range;
+		}
+		false => {}
+	}
+	let shift_z: f32 = 0.0;
+	when (entries.z & PAGE_ALLOCATED) != 0 {
+		true => {
+			shift_z = (sampling.sampled_page_origins.origins[entries.z & PAGE_PHYSICAL_MASK] - constants.z) * inv_range;
+		}
+		false => {}
+	}
+	let shift_w: f32 = 0.0;
+	when (entries.w & PAGE_ALLOCATED) != 0 {
+		true => {
+			shift_w = (sampling.sampled_page_origins.origins[entries.w & PAGE_PHYSICAL_MASK] - constants.z) * inv_range;
+		}
+		false => {}
+	}
+	return vec4f(shift_x, shift_y, shift_z, shift_w);
+}
+
+// Decodes one pool texel depth code into this frame's depth space, mapping empty (`0`) to `-1` regardless of shift.
+virtual_shadow_decode_shifted: fn (code: u32, shift: f32) -> f32 {
+	when code == 0 {
+		true => {
+			return 0.0 - 1.0;
+		}
+		false => {}
+	}
+	return decode_virtual_shadow_depth(code) - shift;
+}
+
+// Returns the depth of one virtual texel using precomputed quad entries and shifts, or -1 when empty/unallocated.
+virtual_shadow_texel_depth_shifted: fn (
+	sampling: VirtualShadowSampling,
+	entries: vec4u,
+	shifts: vec4f,
+	first_page: vec2u,
+	texel: vec2u
+) -> f32 {
 	let entry: u32 = virtual_shadow_quad_entry(entries, first_page, texel);
 	when (entry & PAGE_ALLOCATED) == 0 {
 		true => {
@@ -304,24 +424,87 @@ virtual_shadow_texel_depth: fn (sampling: VirtualShadowSampling, entries: vec4u,
 		false => {}
 	}
 	let physical: u32 = entry & PAGE_PHYSICAL_MASK;
-	let code: u32 = image_load_u32(
+	let code: u32 = fetch(
 		sampling.sampled_pool,
 		virtual_shadow_physical_origin(sampling.sampled_frame.pool_pages_per_row, physical)
-			+ vec2u(texel.x % VIRTUAL_SHADOW_PAGE_TEXELS, texel.y % VIRTUAL_SHADOW_PAGE_TEXELS)
-	);
-	when code == 0 {
+			+ vec2u(texel.x & 127, texel.y & 127)
+	).x;
+	let shift: f32 = virtual_shadow_quad_shift(shifts, first_page, texel);
+	return virtual_shadow_decode_shifted(code, shift);
+}
+
+// Gathers the 2x2 virtual texels starting at top-left `q` in hardware `gather` component order:
+// w = (q.x, q.y), z = (q.x + 1, q.y), x = (q.x, q.y + 1), y = (q.x + 1, q.y + 1).
+// Quads wholly inside one 128x128 page (~98.4%) execute a single hardware texture `gather`; quads straddling a page
+// seam fall back to four cached `fetch` reads across the neighboring pages.
+virtual_shadow_gather_quad: fn (
+	sampling: VirtualShadowSampling,
+	entries: vec4u,
+	shifts: vec4f,
+	first_page: vec2u,
+	pool_inv_extent: f32,
+	q: vec2u
+) -> vec4f {
+	let local_x: u32 = q.x & 127;
+	let local_y: u32 = q.y & 127;
+	when local_x != 127 && local_y != 127 {
 		true => {
-			return 0.0 - 1.0;
+			let entry: u32 = virtual_shadow_quad_entry(entries, first_page, q);
+			when (entry & PAGE_ALLOCATED) == 0 {
+				true => {
+					return vec4f(0.0 - 1.0, 0.0 - 1.0, 0.0 - 1.0, 0.0 - 1.0);
+				}
+				false => {}
+			}
+			let physical: u32 = entry & PAGE_PHYSICAL_MASK;
+			let origin: vec2u = virtual_shadow_physical_origin(sampling.sampled_frame.pool_pages_per_row, physical);
+			let uv: vec2f = vec2f(f32(origin.x + local_x + 1), f32(origin.y + local_y + 1)) * pool_inv_extent;
+			let codes: vec4u = gather(sampling.sampled_pool, uv);
+			let shift: f32 = virtual_shadow_quad_shift(shifts, first_page, q);
+			return vec4f(
+				virtual_shadow_decode_shifted(codes.x, shift),
+				virtual_shadow_decode_shifted(codes.y, shift),
+				virtual_shadow_decode_shifted(codes.z, shift),
+				virtual_shadow_decode_shifted(codes.w, shift)
+			);
 		}
 		false => {}
 	}
-	return decode_virtual_shadow_depth(code) - virtual_shadow_page_shift(sampling, physical);
+	let tl: f32 = virtual_shadow_texel_depth_shifted(sampling, entries, shifts, first_page, q);
+	let tr: f32 = virtual_shadow_texel_depth_shifted(sampling, entries, shifts, first_page, q + vec2u(1, 0));
+	let bl: f32 = virtual_shadow_texel_depth_shifted(sampling, entries, shifts, first_page, q + vec2u(0, 1));
+	let br: f32 = virtual_shadow_texel_depth_shifted(sampling, entries, shifts, first_page, q + vec2u(1, 1));
+	return vec4f(bl, br, tr, tl);
 }
 
-// Returns a level cell's depth nearest the light in x and farthest in y, in this frame's depth. A cell no page backs
-// reads as empty: nearest -1, which proves it lit, and farthest -1.
-virtual_shadow_cell: fn (sampling: VirtualShadowSampling, entries: vec4u, first_page: vec2u, cell: vec2u) -> vec2f {
-	let texel: vec2u = vec2u(cell.x * VIRTUAL_SHADOW_CELL_TEXELS, cell.y * VIRTUAL_SHADOW_CELL_TEXELS);
+// Shifts a stored cell's `(max, min)` pair into this frame's depth space, mapping empty (`0`) to `-1`.
+virtual_shadow_shift_cell: fn (depths: vec2f, shift: f32) -> vec2f {
+	let nearest: f32 = 0.0 - 1.0;
+	when depths.x > 0.0 {
+		true => {
+			nearest = depths.x - shift;
+		}
+		false => {}
+	}
+	let farthest: f32 = 0.0 - 1.0;
+	when depths.y > 0.0 {
+		true => {
+			farthest = depths.y - shift;
+		}
+		false => {}
+	}
+	return vec2f(nearest, farthest);
+}
+
+// Returns a level's 32x32-texel coarse cell `(max, min)` depth in this frame's depth space, or `(-1, -1)` if unallocated.
+virtual_shadow_coarse_cell: fn (
+	sampling: VirtualShadowSampling,
+	entries: vec4u,
+	shifts: vec4f,
+	first_page: vec2u,
+	coarse: vec2u
+) -> vec2f {
+	let texel: vec2u = vec2u(coarse.x << 5, coarse.y << 5);
 	let entry: u32 = virtual_shadow_quad_entry(entries, first_page, texel);
 	when (entry & PAGE_ALLOCATED) == 0 {
 		true => {
@@ -330,27 +513,45 @@ virtual_shadow_cell: fn (sampling: VirtualShadowSampling, entries: vec4u, first_
 		false => {}
 	}
 	let physical: u32 = entry & PAGE_PHYSICAL_MASK;
-	let local: vec2u = vec2u(
-		(texel.x % VIRTUAL_SHADOW_PAGE_TEXELS) / VIRTUAL_SHADOW_CELL_TEXELS,
-		(texel.y % VIRTUAL_SHADOW_PAGE_TEXELS) / VIRTUAL_SHADOW_CELL_TEXELS
-	);
+	let local: vec2u = vec2u(coarse.x & 3, coarse.y & 3);
 	let depths: vec2f = sampling.sampled_page_cells[
-		physical * VIRTUAL_SHADOW_PAGE_CELLS * VIRTUAL_SHADOW_PAGE_CELLS + local.y * VIRTUAL_SHADOW_PAGE_CELLS + local.x
+		physical * VIRTUAL_SHADOW_PAGE_TOTAL_CELLS + VIRTUAL_SHADOW_PAGE_FINE_COUNT + local.y * VIRTUAL_SHADOW_PAGE_COARSE_CELLS + local.x
 	];
-	let shift: f32 = virtual_shadow_page_shift(sampling, physical);
-	// An empty texel stores zero, which shifts with its page but still lies past every receiver.
-	return vec2f(depths.x - shift, depths.y - shift);
+	return virtual_shadow_shift_cell(depths, virtual_shadow_quad_shift(shifts, first_page, texel));
 }
 
-// Searches the cells around a receiver for occluders, as the cascades' blocker search reads their depth pyramids.
-// Returns how far above the receiver they are, in meters along the light: -2 when every cell lies wholly above the
-// receiver's plane, so it is fully shadowed; -1 when none rises above it, so it is fully lit; zero when the cells
-// rise above it only within the plane's slope; and the occluders' mean height otherwise. `depth_gradient` is the
-// receiver plane's depth change per texel. This reads the cells within 12 texels, the reach the cascades' search
-// covers.
-virtual_shadow_occluder_distance: fn (
+// Returns a level's 8x8-texel fine cell `(max, min)` depth in this frame's depth space using precomputed shifts.
+virtual_shadow_cell_shifted: fn (
 	sampling: VirtualShadowSampling,
-	level: u32,
+	entries: vec4u,
+	shifts: vec4f,
+	first_page: vec2u,
+	cell: vec2u
+) -> vec2f {
+	let texel: vec2u = vec2u(cell.x << 3, cell.y << 3);
+	let entry: u32 = virtual_shadow_quad_entry(entries, first_page, texel);
+	when (entry & PAGE_ALLOCATED) == 0 {
+		true => {
+			return vec2f(0.0 - 1.0, 0.0 - 1.0);
+		}
+		false => {}
+	}
+	let physical: u32 = entry & PAGE_PHYSICAL_MASK;
+	let local: vec2u = vec2u(cell.x & 15, cell.y & 15);
+	let depths: vec2f = sampling.sampled_page_cells[
+		physical * VIRTUAL_SHADOW_PAGE_TOTAL_CELLS + local.y * VIRTUAL_SHADOW_PAGE_CELLS + local.x
+	];
+	return virtual_shadow_shift_cell(depths, virtual_shadow_quad_shift(shifts, first_page, texel));
+}
+
+// Searches the cells around a receiver using pre-fetched page quad `entries`, `shifts`, and `first_page`.
+// Stage 1 checks the 1-4 coarse 32x32-texel cells covering the search box so open lit ground and deep umbra exit
+// immediately. Only boundary pixels fall through to Stage 2's fine 8x8-texel blocker search.
+virtual_shadow_occluder_distance_cached: fn (
+	sampling: VirtualShadowSampling,
+	entries: vec4u,
+	shifts: vec4f,
+	first_page: vec2u,
 	center: vec2f,
 	receiver_depth: f32,
 	depth_gradient: vec2f
@@ -359,20 +560,42 @@ virtual_shadow_occluder_distance: fn (
 	let cell_texels: f32 = f32(VIRTUAL_SHADOW_CELL_TEXELS);
 	let first_cell: vec2u = vec2u(u32(floor((center.x - reach) / cell_texels)), u32(floor((center.y - reach) / cell_texels)));
 	let last_cell: vec2u = vec2u(u32(floor((center.x + reach) / cell_texels)), u32(floor((center.y + reach) / cell_texels)));
-	let first_page: vec2u = vec2u(
-		first_cell.x * VIRTUAL_SHADOW_CELL_TEXELS / VIRTUAL_SHADOW_PAGE_TEXELS,
-		first_cell.y * VIRTUAL_SHADOW_CELL_TEXELS / VIRTUAL_SHADOW_PAGE_TEXELS
-	);
-	let entries: vec4u = virtual_shadow_page_quad(sampling, level, first_page);
-	// The plane departs from the receiver's depth by at most this much at the far corner of any cell read.
+	// The plane departs from the receiver's depth by at most this much at the far corner of any fine cell read.
 	let slope: f32 = (abs(depth_gradient.x) + abs(depth_gradient.y)) * (reach + cell_texels);
+
+	// Stage 1: 1-4 coarse 32x32-texel cells prove open ground lit or deep umbra shadowed without reading fine cells.
+	let first_coarse: vec2u = vec2u(first_cell.x >> 2, first_cell.y >> 2);
+	let last_coarse: vec2u = vec2u(last_cell.x >> 2, last_cell.y >> 2);
+	let coarse_max: f32 = 0.0 - 1.0;
+	let coarse_min: f32 = 2.0;
+	for (let cy: u32 = first_coarse.y; cy <= last_coarse.y; cy = cy + 1) {
+		for (let cx: u32 = first_coarse.x; cx <= last_coarse.x; cx = cx + 1) {
+			let coarse: vec2f = virtual_shadow_coarse_cell(sampling, entries, shifts, first_page, vec2u(cx, cy));
+			coarse_max = max(coarse_max, coarse.x);
+			coarse_min = min(coarse_min, coarse.y);
+		}
+	}
+	when coarse_max <= receiver_depth - slope {
+		true => {
+			return 0.0 - 1.0;
+		}
+		false => {}
+	}
+	when coarse_min > receiver_depth + slope {
+		true => {
+			return 0.0 - 2.0;
+		}
+		false => {}
+	}
+
+	// Stage 2: fine 8x8-texel blocker search for shadow-edge pixels, reusing `entries` and `shifts`.
 	let all_above: bool = true;
 	let blocker_sum: f32 = 0.0;
 	let blocker_count: f32 = 0.0;
 	let any_above_plane: bool = false;
 	for (let y: u32 = first_cell.y; y <= last_cell.y; y = y + 1) {
 		for (let x: u32 = first_cell.x; x <= last_cell.x; x = x + 1) {
-			let cell: vec2f = virtual_shadow_cell(sampling, entries, first_page, vec2u(x, y));
+			let cell: vec2f = virtual_shadow_cell_shifted(sampling, entries, shifts, first_page, vec2u(x, y));
 			when cell.y <= receiver_depth + slope {
 				true => {
 					all_above = false;
@@ -382,7 +605,6 @@ virtual_shadow_occluder_distance: fn (
 			when cell.x > receiver_depth - slope {
 				true => {
 					any_above_plane = true;
-					// The plane's depth at the cell's center, which an occluder must rise above to shade the receiver.
 					let offset: vec2f = (vec2f(f32(x), f32(y)) + vec2f(0.5, 0.5)) * cell_texels - center;
 					let plane: f32 = receiver_depth + dot(depth_gradient, offset);
 					when cell.x > plane {
@@ -418,56 +640,133 @@ virtual_shadow_occluder_distance: fn (
 	return max(blocker_sum / blocker_count - receiver_depth, 0.0) * sampling.sampled_frame.constants.w;
 }
 
-// Filters a receiver's shadow in one level with a tent `penumbra_radius` texels wide, from two to eight, over every
-// texel whose center lies within it on both axes, as the cascades' penumbra filter does. Each texel compares with the
-// receiver's plane at its center. Texels are read one by one through their pages; the receiver's level holds every
-// page the filter reads.
-virtual_shadow_penumbra: fn (
+// Searches the cells around a receiver for occluders, fetching the covered page quad first.
+virtual_shadow_occluder_distance: fn (
+	sampling: VirtualShadowSampling,
+	level: u32,
+	center: vec2f,
+	receiver_depth: f32,
+	depth_gradient: vec2f
+) -> f32 {
+	let reach: f32 = 12.0;
+	let page_texels: f32 = f32(VIRTUAL_SHADOW_PAGE_TEXELS);
+	let first_page: vec2u = vec2u(u32(floor((center.x - reach) / page_texels)), u32(floor((center.y - reach) / page_texels)));
+	let last_page: vec2u = vec2u(u32(floor((center.x + reach) / page_texels)), u32(floor((center.y + reach) / page_texels)));
+	let entries: vec4u = virtual_shadow_page_quad_bounded(sampling, level, first_page, last_page);
+	let shifts: vec4f = virtual_shadow_page_shifts(sampling, entries);
+	return virtual_shadow_occluder_distance_cached(sampling, entries, shifts, first_page, center, receiver_depth, depth_gradient);
+}
+
+// Filters a receiver's shadow using pre-fetched page quad `entries`, `shifts`, and `first_page` (whose footprint must
+// cover `center +- radius`), avoiding repeated page-table and origin reads after blocker search.
+virtual_shadow_penumbra_dithered_cached: fn (
+	sampling: VirtualShadowSampling,
+	entries: vec4u,
+	shifts: vec4f,
+	first_page: vec2u,
+	center: vec2f,
+	receiver_depth: f32,
+	depth_gradient: vec2f,
+	penumbra_radius: f32,
+	dither: f32
+) -> f32 {
+	let radius: f32 = clamp(penumbra_radius, 2.0, 8.0);
+	let pool_inv_extent: f32 = 1.0 / f32(sampling.sampled_frame.pool_pages_per_row * VIRTUAL_SHADOW_PAGE_TEXELS);
+	let step_x: f32 = depth_gradient.x;
+	let step_y: f32 = depth_gradient.y;
+
+	// Sharp contact penumbra fast path: exact 4-gather 4x4 tent (16 texels, deterministic).
+	when radius <= 2.0 {
+		true => {
+			let first_texel: vec2f = vec2f(floor(center.x - 1.5), floor(center.y - 1.5));
+			let first_offset: vec2f = first_texel + vec2f(0.5, 0.5) - center;
+			let first: vec2u = vec2u(u32(first_texel.x), u32(first_texel.y));
+			let top_left: vec4f = virtual_shadow_gather_quad(sampling, entries, shifts, first_page, pool_inv_extent, first);
+			let top_right: vec4f = virtual_shadow_gather_quad(sampling, entries, shifts, first_page, pool_inv_extent, first + vec2u(2, 0));
+			let bottom_left: vec4f = virtual_shadow_gather_quad(sampling, entries, shifts, first_page, pool_inv_extent, first + vec2u(0, 2));
+			let bottom_right: vec4f = virtual_shadow_gather_quad(sampling, entries, shifts, first_page, pool_inv_extent, first + vec2u(2, 2));
+			let weight_x0: f32 = max(2.0 - abs(first_offset.x), 0.0);
+			let weight_x1: f32 = max(2.0 - abs(first_offset.x + 1.0), 0.0);
+			let weight_x2: f32 = max(2.0 - abs(first_offset.x + 2.0), 0.0);
+			let weight_x3: f32 = max(2.0 - abs(first_offset.x + 3.0), 0.0);
+			let weight_y0: f32 = max(2.0 - abs(first_offset.y), 0.0);
+			let weight_y1: f32 = max(2.0 - abs(first_offset.y + 1.0), 0.0);
+			let weight_y2: f32 = max(2.0 - abs(first_offset.y + 2.0), 0.0);
+			let weight_y3: f32 = max(2.0 - abs(first_offset.y + 3.0), 0.0);
+			let depth0: f32 = receiver_depth + step_x * first_offset.x + step_y * first_offset.y;
+			let depth1: f32 = depth0 + step_x;
+			let depth2: f32 = depth1 + step_x;
+			let depth3: f32 = depth2 + step_x;
+			let lit: f32 =
+				weight_y0 * (weight_x0 * step(top_left.w, depth0) + weight_x1 * step(top_left.z, depth1)
+					+ weight_x2 * step(top_right.w, depth2) + weight_x3 * step(top_right.z, depth3))
+				+ weight_y1 * (weight_x0 * step(top_left.x, depth0 + step_y) + weight_x1 * step(top_left.y, depth1 + step_y)
+					+ weight_x2 * step(top_right.x, depth2 + step_y) + weight_x3 * step(top_right.y, depth3 + step_y))
+				+ weight_y2 * (weight_x0 * step(bottom_left.w, depth0 + 2.0 * step_y)
+					+ weight_x1 * step(bottom_left.z, depth1 + 2.0 * step_y)
+					+ weight_x2 * step(bottom_right.w, depth2 + 2.0 * step_y)
+					+ weight_x3 * step(bottom_right.z, depth3 + 2.0 * step_y))
+				+ weight_y3 * (weight_x0 * step(bottom_left.x, depth0 + 3.0 * step_y)
+					+ weight_x1 * step(bottom_left.y, depth1 + 3.0 * step_y)
+					+ weight_x2 * step(bottom_right.x, depth2 + 3.0 * step_y)
+					+ weight_x3 * step(bottom_right.y, depth3 + 3.0 * step_y));
+			return lit / ((weight_x0 + weight_x1 + weight_x2 + weight_x3) * (weight_y0 + weight_y1 + weight_y2 + weight_y3));
+		}
+		false => {}
+	}
+
+	// Soft penumbra path: 2 antipodal pairs (4 bilinear-PCF gathers = 16 shadow texels) on a stratified disk.
+	let disk_radius: f32 = radius - 0.5;
+	let sc: vec2f = sincos(dither * 6.2831853);
+	let cos_a: f32 = sc.y;
+	let sin_a: f32 = sc.x;
+	let lit: f32 = 0.0;
+	for (let pair: u32 = 0; pair < 2; pair = pair + 1) {
+		let base: vec2f = vec2f(0.652542, 0.304285);
+		when pair == 1 {
+			true => {
+				base = vec2f(0.0 - 0.253643, 0.946607);
+			}
+			false => {}
+		}
+		let offset: vec2f = vec2f(base.x * cos_a - base.y * sin_a, base.x * sin_a + base.y * cos_a) * disk_radius;
+		let pos_p: vec2f = center + offset;
+		let neg_p: vec2f = center - offset;
+		let q_pos_f: vec2f = vec2f(floor(pos_p.x - 0.5), floor(pos_p.y - 0.5));
+		let q_neg_f: vec2f = vec2f(floor(neg_p.x - 0.5), floor(neg_p.y - 0.5));
+		let d_pos: vec4f = virtual_shadow_gather_quad(sampling, entries, shifts, first_page, pool_inv_extent, vec2u(u32(q_pos_f.x), u32(q_pos_f.y)));
+		let d_neg: vec4f = virtual_shadow_gather_quad(sampling, entries, shifts, first_page, pool_inv_extent, vec2u(u32(q_neg_f.x), u32(q_neg_f.y)));
+		let f_pos: vec2f = pos_p - (q_pos_f + vec2f(0.5, 0.5));
+		let z_pos: f32 = receiver_depth + step_x * (q_pos_f.x + 0.5 - center.x) + step_y * (q_pos_f.y + 0.5 - center.y);
+		let top_pos: f32 = mix(step(d_pos.w, z_pos), step(d_pos.z, z_pos + step_x), f_pos.x);
+		let bot_pos: f32 = mix(step(d_pos.x, z_pos + step_y), step(d_pos.y, z_pos + step_x + step_y), f_pos.x);
+		let f_neg: vec2f = neg_p - (q_neg_f + vec2f(0.5, 0.5));
+		let z_neg: f32 = receiver_depth + step_x * (q_neg_f.x + 0.5 - center.x) + step_y * (q_neg_f.y + 0.5 - center.y);
+		let top_neg: f32 = mix(step(d_neg.w, z_neg), step(d_neg.z, z_neg + step_x), f_neg.x);
+		let bot_neg: f32 = mix(step(d_neg.x, z_neg + step_y), step(d_neg.y, z_neg + step_x + step_y), f_neg.x);
+		lit = lit + mix(top_pos, bot_pos, f_pos.y) + mix(top_neg, bot_neg, f_neg.y);
+	}
+	return lit * 0.25;
+}
+
+// Filters a receiver's shadow in one virtual shadow level, fetching the covered page quad first.
+virtual_shadow_penumbra_dithered: fn (
 	sampling: VirtualShadowSampling,
 	level: u32,
 	center: vec2f,
 	receiver_depth: f32,
 	depth_gradient: vec2f,
-	penumbra_radius: f32
+	penumbra_radius: f32,
+	dither: f32
 ) -> f32 {
 	let radius: f32 = clamp(penumbra_radius, 2.0, 8.0);
-	let blocks: u32 = u32(ceil(radius * 0.5));
-	let reach: f32 = f32(blocks * 2);
-	let first_texel: vec2f = vec2f(floor(center.x - reach + 0.5), floor(center.y - reach + 0.5));
-	let first_offset: vec2f = first_texel + vec2f(0.5, 0.5) - center;
-	let first: vec2u = vec2u(u32(first_texel.x), u32(first_texel.y));
-	let first_page: vec2u = vec2u(first.x / VIRTUAL_SHADOW_PAGE_TEXELS, first.y / VIRTUAL_SHADOW_PAGE_TEXELS);
-	let entries: vec4u = virtual_shadow_page_quad(sampling, level, first_page);
-	let side: u32 = blocks * 4;
-	let lit: f32 = 0.0;
-	let column_weight_sum: f32 = 0.0;
-	let row_weight_sum: f32 = 0.0;
-	for (let row: u32 = 0; row < side; row = row + 1) {
-		let row_offset: f32 = first_offset.y + f32(row);
-		let weight_y: f32 = max(radius - abs(row_offset), 0.0);
-		row_weight_sum = row_weight_sum + weight_y;
-		// The block grid reaches past the tent, so its outer rows and columns weigh nothing and read no texel.
-		when weight_y > 0.0 {
-			true => {
-				column_weight_sum = 0.0;
-				let row_lit: f32 = 0.0;
-				for (let column: u32 = 0; column < side; column = column + 1) {
-					let column_offset: f32 = first_offset.x + f32(column);
-					let weight_x: f32 = max(radius - abs(column_offset), 0.0);
-					column_weight_sum = column_weight_sum + weight_x;
-					when weight_x > 0.0 {
-						true => {
-							let plane: f32 = receiver_depth + depth_gradient.x * column_offset + depth_gradient.y * row_offset;
-							let stored: f32 = virtual_shadow_texel_depth(sampling, entries, first_page, first + vec2u(column, row));
-							row_lit = row_lit + weight_x * step(stored, plane);
-						}
-						false => {}
-					}
-				}
-				lit = lit + weight_y * row_lit;
-			}
-			false => {}
-		}
-	}
-	return lit / (column_weight_sum * row_weight_sum);
+	let min_texel: vec2u = vec2u(u32(floor(center.x - radius - 0.5)), u32(floor(center.y - radius - 0.5)));
+	let max_texel: vec2u = vec2u(u32(floor(center.x + radius + 1.5)), u32(floor(center.y + radius + 1.5)));
+	let first_page: vec2u = vec2u(min_texel.x >> 7, min_texel.y >> 7);
+	let last_page: vec2u = vec2u(max_texel.x >> 7, max_texel.y >> 7);
+	let entries: vec4u = virtual_shadow_page_quad_bounded(sampling, level, first_page, last_page);
+	let shifts: vec4f = virtual_shadow_page_shifts(sampling, entries);
+	return virtual_shadow_penumbra_dithered_cached(
+		sampling, entries, shifts, first_page, center, receiver_depth, depth_gradient, radius, dither
+	);
 }

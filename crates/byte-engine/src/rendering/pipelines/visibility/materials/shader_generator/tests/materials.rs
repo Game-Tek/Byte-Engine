@@ -464,7 +464,11 @@ pub(super) fn coverage_shaders_produce_valid_besl() {
 		material: &mats[i],
 	});
 	for arms in [&arms[..], &[]] {
-		for pass in [CoveragePass::Visibility, CoveragePass::Depth] {
+		for pass in [
+			CoveragePass::Visibility,
+			CoveragePass::Depth,
+			CoveragePass::VirtualShadow,
+		] {
 			let program = generator.coverage_program(pass, arms, &modules).expect("coverage program");
 			besl::lex(&builtins, program).unwrap_or_else(|e| panic!("{pass:?} coverage link: {e:?}"));
 		}

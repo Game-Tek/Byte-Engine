@@ -18,11 +18,71 @@ Occlusion: layer {
 	// Previous frame's unoccluded-meshlet table, keyed by stable `occlusion_slot(first_item, shared, frame.occlusion_mask)`.
 	// Read-only during both the early and late passes so colliding slots never race.
 	occlusion_visibility: descriptor<{ type: u32[], binding: 1, access: read_write, memory: device }>;
-	// The virtual shadow map's hierarchy of dirty pages, which the page draw culls against. Each level holds 1,365
-	// entries: 32x32, 16x16, 8x8, 4x4, 2x2, and 1x1, finest first. Only `OCCLUSION_PAGES` reads it.
+	// The virtual shadow map's hierarchy of dirty pages, which the page draws cull against. Each level holds 1,365
+	// entries: 32x32, 16x16, 8x8, 4x4, 2x2, and 1x1, finest first. Only `OCCLUSION_PAGES` and `OCCLUSION_PAGES_DYNAMIC` read it.
 	page_hierarchy: descriptor<{ type: u32[], binding: 2, access: read }>;
 	// Written only in a frame whose `Frame::counts_meshlets` is set, and read back by the host.
 	kept_meshlets: descriptor<{ type: KeptMeshlets, binding: 3, access: read_write, memory: device }>;
 	// Current frame's unoccluded-meshlet table, written by the late pass and swapped with `occlusion_visibility` next frame.
 	occlusion_visibility_next: descriptor<{ type: u32[], binding: 4, access: read_write, memory: device }>;
+}
+
+// Returns whether any page in the inclusive rectangle `[first_x..last_x] x [first_y..last_y]` of virtual shadow level
+// `level` matches `dirty_mask` (bit 0 = static dirty, bit 1 = dynamic dirty). Reads a single base-mip entry when the
+// rectangle fits in one page, otherwise walks up to the mip where the rectangle spans at most 2x2 entries.
+occlusion_page_rect_is_dirty: fn (
+	occlusion: Occlusion,
+	level: u32,
+	first_x: u32,
+	first_y: u32,
+	last_x: u32,
+	last_y: u32,
+	dirty_mask: u32
+) -> bool {
+	let offset: u32 = level * 1365;
+	when first_x == last_x && first_y == last_y {
+		true => {
+			return (occlusion.page_hierarchy[offset + first_y * 32 + first_x] & dirty_mask) != 0;
+		}
+		false => {}
+	}
+	let side: u32 = 32;
+	for (let mip: u32 = 0; mip < 6; mip = mip + 1) {
+		let x0: u32 = first_x >> mip;
+		let y0: u32 = first_y >> mip;
+		let x1: u32 = last_x >> mip;
+		let y1: u32 = last_y >> mip;
+		when x1 - x0 <= 1 && y1 - y0 <= 1 {
+			true => {
+				return ((occlusion.page_hierarchy[offset + y0 * side + x0]
+					| occlusion.page_hierarchy[offset + y0 * side + x1]
+					| occlusion.page_hierarchy[offset + y1 * side + x0]
+					| occlusion.page_hierarchy[offset + y1 * side + x1]) & dirty_mask) != 0;
+			}
+			false => {}
+		}
+		offset = offset + side * side;
+		side = side >> 1;
+	}
+	return true;
+}
+
+// Returns whether a surviving triangle's NDC bounding box overlaps at least one dirty page of `level`.
+occlusion_triangle_covers_dirty_pages: fn (
+	occlusion: Occlusion,
+	level: u32,
+	p0: vec2f,
+	p1: vec2f,
+	p2: vec2f,
+	dirty_mask: u32
+) -> bool {
+	let min_x: f32 = min(min(p0.x, p1.x), p2.x);
+	let max_x: f32 = max(max(p0.x, p1.x), p2.x);
+	let min_y: f32 = min(min(p0.y, p1.y), p2.y);
+	let max_y: f32 = max(max(p0.y, p1.y), p2.y);
+	let first_x: u32 = u32(clamp(floor((min_x * 0.5 + 0.5) * 32.0), 0.0, 31.0));
+	let last_x: u32 = u32(clamp(floor((max_x * 0.5 + 0.5) * 32.0), 0.0, 31.0));
+	let first_y: u32 = u32(clamp(floor((0.5 - max_y * 0.5) * 32.0), 0.0, 31.0));
+	let last_y: u32 = u32(clamp(floor((0.5 - min_y * 0.5) * 32.0), 0.0, 31.0));
+	return occlusion_page_rect_is_dirty(occlusion, level, first_x, first_y, last_x, last_y, dirty_mask);
 }

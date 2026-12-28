@@ -262,7 +262,13 @@ pub(super) fn virtual_shadows_feature_strips_vsm_code_and_bindings_when_disabled
 	for (shader, symbols) in [
 		(
 			asset_source!("sun-visibility.besl"),
-			&["sample_virtual_shadow", "sampled_page_table", "sampled_pool", "sampled_frame"][..],
+			&[
+				"sample_virtual_shadow",
+				"sample_virtual_shadow_quad",
+				"sampled_page_table",
+				"sampled_pool",
+				"sampled_frame",
+			][..],
 		),
 		(
 			asset_source!("meshlet-task.besl"),
@@ -275,6 +281,19 @@ pub(super) fn virtual_shadows_feature_strips_vsm_code_and_bindings_when_disabled
 				"{sym}"
 			);
 		}
+	}
+	// Single-sun VSM strips cascade resolve code and bindings to keep register pressure low.
+	let sun_vis = asset_source!("sun-visibility.besl");
+	for sym in [
+		"sample_directional_shadow",
+		"sample_directional_shadow_quad",
+		"directional_shadow_map",
+		"shared_cascade_texels_per_meter",
+	] {
+		assert!(
+			reaches_symbol(&sun_vis, cascades, sym) && !reaches_symbol(&sun_vis, vsm, sym),
+			"{sym}"
+		);
 	}
 	for asset in [
 		"byte_engine/rendering/visibility/virtual-shadow-mark.pipeline",
@@ -355,6 +374,7 @@ pub(super) fn run_sun_visibility_program(
 		("depth_unproject_numerator", Value::F32(GTAO_DEPTH_NUMERATOR)),
 		("depth_unproject_denominator_offset", Value::F32(GTAO_DEPTH_OFFSET)),
 		("camera_view", Value::U32(camera_view as u32)),
+		("cascade_shadows", Value::U32(1)),
 	] {
 		params.write(m, v).expect(m);
 	}

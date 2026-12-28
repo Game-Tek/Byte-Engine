@@ -55,9 +55,10 @@ OCCLUSION_EARLY: const u32 = 1;
 OCCLUSION_LATE: const u32 = 2;
 // Tests every meshlet against this frame's occlusion pyramid, as transparent geometry does.
 OCCLUSION_TEST: const u32 = 3;
-// Draws the levels of a virtual shadow map, view `1 + l` for level `l`: keeps only what covers a dirty page, as the
-// chapter's page draw culls against its hierarchical page buffer.
+// Draws static casters into newly allocated/invalidated virtual shadow map pages (hierarchy bit 0).
 OCCLUSION_PAGES: const u32 = 4;
+// Draws dynamic/deformed casters into dynamic-dirty virtual shadow map pages (hierarchy bit 1).
+OCCLUSION_PAGES_DYNAMIC: const u32 = 5;
 
 MAX_TASK_VIEWS: const u32 = 6;
 // The coarsest occlusion pyramid level. Keep it one below `MAX_DEPTH_PYRAMID_MIP_COUNT`.
@@ -215,7 +216,7 @@ sphere_is_occluded: fn(occlusion: Occlusion, view: View, sphere: vec4f) -> bool 
 // Returns whether a world-space sphere covers a dirty page of virtual shadow map level `level`, whose orthographic
 // `view_projection` drew it. It reads the hierarchy mip where the sphere's page rectangle spans at most two entries a
 // side, at most four entries, as the chapter's culling does.
-sphere_covers_dirty_pages: fn(occlusion: Occlusion, view_projection: mat4f, level: u32, sphere: vec4f) -> bool {
+sphere_covers_dirty_pages: fn(occlusion: Occlusion, view_projection: mat4f, level: u32, sphere: vec4f, dirty_mask: u32) -> bool {
 	let clip: vec4f = view_projection * vec4f(sphere.x, sphere.y, sphere.z, 1.0);
 	let row_x: vec3f = vec3f(view_projection[0].x, view_projection[1].x, view_projection[2].x);
 	// A level's pages span the two normalized device units across it.
@@ -227,24 +228,7 @@ sphere_covers_dirty_pages: fn(occlusion: Occlusion, view_projection: mat4f, leve
 	let first_y: u32 = u32(clamp(floor(center_y - radius), 0.0, pages - 1.0));
 	let last_x: u32 = u32(clamp(floor(center_x + radius), 0.0, pages - 1.0));
 	let last_y: u32 = u32(clamp(floor(center_y + radius), 0.0, pages - 1.0));
-	let offset: u32 = level * VIRTUAL_SHADOW_HIERARCHY_ENTRIES;
-	let side: u32 = VIRTUAL_SHADOW_PAGES;
-	for (let mip: u32 = 0; mip < VIRTUAL_SHADOW_HIERARCHY_MIPS; mip = mip + 1) {
-		let x0: u32 = first_x >> mip;
-		let y0: u32 = first_y >> mip;
-		let x1: u32 = last_x >> mip;
-		let y1: u32 = last_y >> mip;
-		when x1 - x0 <= 1 && y1 - y0 <= 1 {
-			true => {
-				return (occlusion.page_hierarchy[offset + y0 * side + x0] | occlusion.page_hierarchy[offset + y0 * side + x1]
-					| occlusion.page_hierarchy[offset + y1 * side + x0] | occlusion.page_hierarchy[offset + y1 * side + x1]) != 0;
-			}
-			false => {}
-		}
-		offset = offset + side * side;
-		side = side / 2;
-	}
-	return true;
+	return occlusion_page_rect_is_dirty(occlusion, level, first_x, first_y, last_x, last_y, dirty_mask);
 }
 
 // Returns the world-space error a detail level may show at a world-space sphere in the view `view_projection`
@@ -323,14 +307,16 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 	let drawn_early: bool = ((previously_unoccluded >> lane) & 1) != 0;
 	let draws: bool = phase != OCCLUSION_EARLY || drawn_early;
 
-	// A page draw draws only into dirty pages. Bit `v` marks view `view_base + v` as a level with any, from the root of
-	// its page hierarchy; every lane reads the same words, so a batch with none leaves before it reads its instance.
+	// A page draw draws only into dirty pages (bit 0 = static dirty, bit 1 = dynamic dirty). Bit `v` marks view
+	// `view_base + v` as a level with any matching dirty page, from the root of its page hierarchy; every lane reads
+	// the same words, so a batch with none leaves before it reads its instance.
 	let dirty_views: u32 = 0;
-	when phase == OCCLUSION_PAGES {
+	when phase == OCCLUSION_PAGES || phase == OCCLUSION_PAGES_DYNAMIC {
 		true => {
+			let page_dirty_mask: u32 = when phase == OCCLUSION_PAGES_DYNAMIC { true => { 2 } false => { 1 } };
 			for (let view_offset: u32 = 0; view_offset < view_count; view_offset = view_offset + 1) {
 				let root: u32 = (push_constant.view_base + view_offset) * VIRTUAL_SHADOW_HIERARCHY_ENTRIES - 1;
-				when occlusion.page_hierarchy[root] != 0 {
+				when (occlusion.page_hierarchy[root] & page_dirty_mask) != 0 {
 					true => {
 						dirty_views = dirty_views | (1 << view_offset);
 					}
@@ -406,7 +392,19 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 	// coarser level or culls its meshlets by their rest normals.
 	let deformed: bool = (mesh_instance.level & MESH_INSTANCE_FLAG_DEFORMED) != 0;
 	let unbounded: bool = deformation_is_unbounded(mesh_instance.level, mesh_instance.surface);
-	let bound: f32 = deformation_bound(mesh_instance.level, mesh_instance.surface);
+	// In the static VSM pass (`OCCLUSION_PAGES`), bounded-deformed casters are drawn from their static rest mesh with
+	// normal shadow LOD stepping at coarse levels where their displacement is below `VIRTUAL_SHADOW_DYNAMIC_TEXELS`.
+	let static_vsm_rest: bool = false;
+	let keep_unbounded: bool = unbounded;
+	when phase == OCCLUSION_PAGES {
+		true => {
+			static_vsm_rest = deformed && unbounded == false;
+			keep_unbounded = false;
+		}
+		false => {}
+	}
+	let raw_bound: f32 = deformation_bound(mesh_instance.level, mesh_instance.surface);
+	let bound: f32 = when static_vsm_rest { true => { 0.0 } false => { raw_bound } };
 	// Both faces of a double-sided material are visible, so no view direction culls its meshlets.
 	let double_sided: bool = (mesh_instance.level & MESH_INSTANCE_FLAG_DOUBLE_SIDED) != 0;
 	let tests_occlusion: bool = (phase == OCCLUSION_LATE || phase == OCCLUSION_TEST) && unbounded == false;
@@ -422,7 +420,7 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 			// two units across the view's target. Zero draws the level the instance record names: in the camera's views, for a
 			// deformed instance, whose vertices are its own level's, and in a frame that draws the camera's levels everywhere.
 			let device_error: f32 = 0.0;
-			when push_constant.view_texels > 0.0 && deformed == false {
+			when push_constant.view_texels > 0.0 && (deformed == false || static_vsm_rest) {
 				true => {
 					device_error = scene.frame.shadow_level_error * 2.0 / push_constant.view_texels;
 				}
@@ -494,22 +492,33 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 					}
 					false => {}
 				}
-				// A page draw keeps an instance only over a dirty page; the nested test skips the read for the views it can't
-				// matter for.
-				when shows && phase == OCCLUSION_PAGES {
+				// A page draw keeps an instance only over a dirty page and only in the pass (static vs dynamic) that
+				// owns its level: bounded-deformed casters switch to static rest LODs once their bound falls within
+				// `VIRTUAL_SHADOW_DYNAMIC_TEXELS`.
+				when shows && (phase == OCCLUSION_PAGES || phase == OCCLUSION_PAGES_DYNAMIC) {
 					true => {
 						shows = ((dirty_views >> view_offset) & 1) != 0;
 						when shows {
 							true => {
 								let view_projection: mat4f = scene.views.views[push_constant.view_base + view_offset].view_projection;
-								shows = sphere_covers_dirty_pages(occlusion, view_projection, push_constant.view_base + view_offset - 1, view_sphere);
+								let row_x: vec3f = vec3f(view_projection[0].x, view_projection[1].x, view_projection[2].x);
+								let level_is_dynamic: bool = deformed && (unbounded || raw_bound * sqrt(dot(row_x, row_x)) * 2048.0 > VIRTUAL_SHADOW_DYNAMIC_TEXELS);
+								let wants_dynamic: bool = phase == OCCLUSION_PAGES_DYNAMIC;
+								shows = level_is_dynamic == wants_dynamic;
+								when shows {
+									true => {
+										let page_dirty_mask: u32 = when wants_dynamic { true => { 2 } false => { 1 } };
+										shows = sphere_covers_dirty_pages(occlusion, view_projection, push_constant.view_base + view_offset - 1, view_sphere, page_dirty_mask);
+									}
+									false => {}
+								}
 							}
 							false => {}
 						}
 					}
 					false => {}
 				}
-				when unbounded || shows {
+				when keep_unbounded || shows {
 					true => {
 						instance_views = instance_views | (1 << view_offset);
 					}
@@ -684,10 +693,11 @@ main: fn(scene: Scene, occlusion: Occlusion) -> void {
 									}
 									false => {}
 								}
-								when phase == OCCLUSION_PAGES && unbounded == false {
+								when (phase == OCCLUSION_PAGES || phase == OCCLUSION_PAGES_DYNAMIC) && unbounded == false {
 									true => {
+										let page_dirty_mask: u32 = when phase == OCCLUSION_PAGES_DYNAMIC { true => { 2 } false => { 1 } };
 										let view_projection: mat4f = scene.views.views[push_constant.view_base + view_offset].view_projection;
-										emit = sphere_covers_dirty_pages(occlusion, view_projection, push_constant.view_base + view_offset - 1, world_meshlet_sphere);
+										emit = sphere_covers_dirty_pages(occlusion, view_projection, push_constant.view_base + view_offset - 1, world_meshlet_sphere, page_dirty_mask);
 									}
 									false => {}
 								}

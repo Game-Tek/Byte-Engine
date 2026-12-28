@@ -241,6 +241,38 @@ mod tests {
 	}
 
 	#[test]
+	fn zero_tangents_and_bitangents_import_as_unit_frames_along_the_surface() {
+		// Adds a tangent and a bitangent layer beside the fixture's normals of +Z: the first face's are authored and
+		// the second's are zero, as exporters write them where a face's UVs have no area.
+		let layer = |kind: &str, values: &str, authored: &str| {
+			format!(
+				"LayerElement{kind}: 0 {{\nVersion: 101\nName: \"\"\nMappingInformationType: \"ByPolygonVertex\"\nReferenceInformationType: \"Direct\"\n{values}: *18 {{\na: {authored},{authored},{authored},0,0,0,0,0,0,0,0,0\n}}\n}}\n"
+			)
+		};
+		let entry = |kind: &str| format!("LayerElement: {{\nType: \"LayerElement{kind}\"\nTypedIndex: 0\n}}\n");
+		let layers = layer("Tangent", "Tangents", "1,0,0") + &layer("Binormal", "Binormals", "0,1,0");
+		let source = std::str::from_utf8(SHARED_EDGE_UV_SEAM_FBX)
+			.unwrap()
+			.replace("LayerElementUV: 0 {", &(layers + "LayerElementUV: 0 {"))
+			.replacen("LayerElement: {", &(entry("Tangent") + &entry("Binormal") + "LayerElement: {"), 1);
+		let scene = load(source.as_bytes(), "zero_tangents.fbx");
+
+		let processed = import_test_fbx_meshes(&scene, None, &[], &Global).expect("zero tangents should import");
+
+		let tangents = primitive_f32_values::<4>(&processed, 0, VertexSemantics::Tangent);
+		let bitangents = primitive_f32_values::<3>(&processed, 0, VertexSemantics::BiTangent);
+		assert_eq!([tangents.len(), bitangents.len()], [6; 2]);
+		let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+		for (tangent, bitangent) in tangents.iter().zip(&bitangents) {
+			let tangent = &tangent[..3];
+			assert_close([dot(tangent, tangent), dot(bitangent, bitangent)], [1.0, 1.0]);
+			// Every normal lies along Z.
+			assert_close([tangent[2], bitangent[2]], [0.0, 0.0]);
+			assert_close([dot(tangent, bitangent)], [0.0]);
+		}
+	}
+
+	#[test]
 	fn a_level_file_with_other_materials_takes_over_from_the_levels_before_it() {
 		let scene = load(LEAF_LOD0_FBX, "leaf_LOD0.fbx");
 		let lod1 = load(LEAF_LOD1_FBX, "leaf_LOD1.fbx");

@@ -80,26 +80,23 @@ impl FbxSegment<'_, '_, '_> {
 	}
 
 	/// Returns the corner's normal, tangent, and bitangent in that order, each `None` when the mesh does not store it.
+	///
+	/// Exporters write a zero tangent and bitangent where a polygon's UVs cover no area, because no direction follows
+	/// from them. Any direction along the surface is right there, so the frame is completed with one.
 	fn tangent_frame(&self, corner: usize) -> Result<[Option<Vector<ModelSpace>>; 3], FbxImportError> {
 		let mesh = self.context.mesh;
-		let geometry_to_world = &self.context.node.geometry_to_world;
 		let normal = self.normal(corner)?;
-		let transformed_bitangent = mesh
-			.vertex_bitangent
-			.exists
-			.then(|| normalized_direction(geometry_to_world, mesh.vertex_bitangent[corner]))
-			.transpose()?;
-		let tangent = mesh
-			.vertex_tangent
-			.exists
-			.then(|| normalized_direction(geometry_to_world, mesh.vertex_tangent[corner]))
-			.transpose()?
-			.map(|tangent| match normal {
-				Some(normal) => orthogonalized_direction(tangent, normal),
-				None => Ok(tangent),
-			})
-			.transpose()?;
-		Ok([normal, tangent, transformed_bitangent])
+		let along_surface = |attribute: &ufbx::VertexVec3| {
+			attribute
+				.exists
+				.then(|| surface_direction(&self.context.node.geometry_to_world, attribute[corner], normal))
+				.transpose()
+		};
+		Ok([
+			normal,
+			along_surface(&mesh.vertex_tangent)?,
+			along_surface(&mesh.vertex_bitangent)?,
+		])
 	}
 
 	/// Yields the segment's triangle indices, with each triangle's winding flipped for a mirrored instance.
@@ -242,7 +239,6 @@ impl MeshPrimitiveSource for FbxPrimitiveSource<'_, '_, '_> {
 					let handedness = tangent_handedness(normal, tangent, bitangent);
 					Ok(normal.cross(tangent) * handedness)
 				}
-				[Some(normal), None, Some(bitangent)] => orthogonalized_direction(bitangent, normal),
 				[_, _, Some(bitangent)] => Ok(bitangent),
 				[_, _, None] => Err(FbxImportError::ZeroDirection),
 			},
@@ -1395,25 +1391,38 @@ pub(crate) fn skin_weights(
 
 /// Transforms and normalizes a direction while rejecting degenerate authored values.
 pub(crate) fn normalized_direction(matrix: &ufbx::Matrix, direction: ufbx::Vec3) -> Result<Vector<ModelSpace>, FbxImportError> {
-	let direction = ufbx::transform_direction(matrix, direction);
-
-	normalize_direction(Vector::from_array(vec3_to_f32(direction, "mesh direction")?))
-}
-
-/// Removes the normal component from a transformed tangent-space direction and normalizes the result.
-pub(crate) fn orthogonalized_direction(
-	direction: Vector<ModelSpace>,
-	normal: Vector<ModelSpace>,
-) -> Result<Vector<ModelSpace>, FbxImportError> {
-	normalize_direction(direction - normal * direction.dot(normal))
-}
-
-/// Normalizes an imported vector without allowing zero-length or non-finite shading data.
-fn normalize_direction(direction: Vector<ModelSpace>) -> Result<Vector<ModelSpace>, FbxImportError> {
-	direction
+	transformed_direction(matrix, direction)?
 		.normalized()
 		.map(UnitVector::into_vector)
 		.map_err(|_| FbxImportError::ZeroDirection)
+}
+
+/// Transforms a direction, removes its component along the unit vector `normal`, and normalizes the result.
+///
+/// A direction with nothing left to normalize, because it is zero or parallel to `normal`, becomes an arbitrary unit
+/// vector perpendicular to `normal`, always the same one for the same normal.
+fn surface_direction(
+	matrix: &ufbx::Matrix,
+	direction: ufbx::Vec3,
+	normal: Option<Vector<ModelSpace>>,
+) -> Result<Vector<ModelSpace>, FbxImportError> {
+	let reject = |vector: Vector<ModelSpace>| normal.map_or(vector, |normal| vector - normal * vector.dot(normal));
+	let direction = reject(transformed_direction(matrix, direction)?);
+	// The axis stays far from parallel to the normal, so removing the normal's component leaves a precise direction.
+	let fallback = match normal {
+		Some(normal) if normal.x().abs() > 0.9 => UnitVector::y_axis(),
+		_ => UnitVector::x_axis(),
+	};
+	direction
+		.normalized()
+		.or_else(|_| reject(fallback.into_vector()).normalized())
+		.map(UnitVector::into_vector)
+		.map_err(|_| FbxImportError::ZeroDirection)
+}
+
+/// Transforms a direction without normalizing it, rejecting non-finite values.
+fn transformed_direction(matrix: &ufbx::Matrix, direction: ufbx::Vec3) -> Result<Vector<ModelSpace>, FbxImportError> {
+	vec3_to_f32(ufbx::transform_direction(matrix, direction), "mesh direction").map(Vector::from_array)
 }
 
 /// Computes tangent-space orientation after the node's geometry transform has been applied.

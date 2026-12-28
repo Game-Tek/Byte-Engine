@@ -128,7 +128,7 @@ impl fmt::Display for FbxImportError {
 			),
 			Self::ZeroDirection => write!(
 				formatter,
-				"FBX direction vector is zero. The most likely cause is malformed normal or tangent data."
+				"FBX normal is zero. The most likely cause is malformed normal data on a polygon. Recalculate the mesh's normals in the authoring tool and export the file again."
 			),
 			Self::ZeroRotation(context) => write!(
 				formatter,

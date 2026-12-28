@@ -1114,6 +1114,7 @@ poses are specified in the [animation reference](/docs/reference/animation).
 
 An FBX asset ID that defaults to a mesh bakes every polygon-mesh instance into one `Mesh` resource.
 The importer normalizes axes and authored units, triangulates polygon faces, preserves material parts, transforms instance geometry, and emits position, normal, tangent-frame, color, UV, joint, and weight streams when the source provides them.
+A tangent or bitangent that's zero, or parallel to the normal, becomes a unit vector perpendicular to the normal. A normal that's zero is an error.
 A mesh without normals gets normals only when the file marks edges or faces as smooth; see [Vertex properties](#vertex-properties).
 Polygon corners of one mesh whose position, normal, tangent, bitangent, UV, and color are exactly equal, and in a skinned mesh share a control point, become one vertex. Corners that differ in any of them, as along a UV or normal seam, stay separate vertices.
 

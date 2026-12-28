@@ -13,7 +13,7 @@ use resource_management::resources::geometry::hull::Hull;
 use super::{EntityRef, Loaded, ResourceRef, Spawner};
 use crate::{
 	gameplay::{Name, Segment, Waypoint, pathfinding::NavigationArea},
-	simulation::physics::{Body, BodyTypes, Constraint, LocalSpace, Shapes, build_convex_hull, build_hull_set},
+	simulation::physics::{Body, BodyTypes, Constraint, LocalSpace, Resistance, Shapes, build_convex_hull, build_hull_set},
 };
 
 impl Spawner {
@@ -290,6 +290,17 @@ struct HingePayload {
 	limit: Option<[f32; 2]>,
 	#[serde(default)]
 	elasticity: f32,
+	#[serde(default)]
+	friction: f32,
+	#[serde(default)]
+	resistance: Option<ResistancePayload>,
+}
+
+/// The `ResistancePayload` enum is the authored form of a hinge's [`Resistance`].
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum ResistancePayload {
+	Linear { stiffness: f32 },
 }
 
 fn hinge(hinge: HingePayload) -> Result<Constraint, String> {
@@ -313,9 +324,17 @@ fn hinge(hinge: HingePayload) -> Result<Constraint, String> {
 		None => None,
 	};
 	let elasticity = unit_interval(hinge.elasticity, "elasticity")?;
-	Ok(Constraint::hinge(hinge.first.handle(), hinge.second.handle(), axis, limit)
+	let friction = non_negative(hinge.friction, "friction")?;
+	let constraint = Constraint::hinge(hinge.first.handle(), hinge.second.handle(), axis, limit)
 		.with_anchors(first, second)
-		.with_elasticity(elasticity))
+		.with_elasticity(elasticity)
+		.with_friction(friction);
+	Ok(match hinge.resistance {
+		Some(ResistancePayload::Linear { stiffness }) => constraint.with_resistance(Resistance::Linear {
+			stiffness: non_negative(stiffness, "stiffness")?,
+		}),
+		None => constraint,
+	})
 }
 
 /// Returns `value` when it's finite and above zero, or an error naming the field.

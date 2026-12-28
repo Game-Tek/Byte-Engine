@@ -185,7 +185,7 @@ fn engine_kinds_read_the_payloads_the_reference_specifies() {
 	spawn(&w, r#"{ entities: [
 		{ id: "frame", components: { body: { type: "static", shape: { cube: { half_extents: [0.1, 1, 0.5] } } }, navigation_area: { obstacle: { half_extents: [0.5, 0.5] } } } },
 		{ id: "door", components: { body: { type: "dynamic", shape: { capsule: { radius: 0.2, height: 2 } }, mass: 20, rotates: false } } },
-		{ components: { hinge: { first: { "$entity": "frame" }, second: { "$entity": "door" }, axis: [0, 1, 0], anchors: [[0, 0, 0.5], [0, 0, -0.45]], limit: [-1.5, 1.5], elasticity: 0.4 } } },
+		{ components: { hinge: { first: { "$entity": "frame" }, second: { "$entity": "door" }, axis: [0, 1, 0], anchors: [[0, 0, 0.5], [0, 0, -0.45]], limit: [-1.5, 1.5], elasticity: 0.4, friction: 6, resistance: { linear: { stiffness: 3 } } } } },
 		{ components: { name: "Door", waypoint: {}, transform: { position: [0, 2, -4] } } },
 		{ components: { segment: { proxy: { "$resource": "docks.glb" }, level: { "$resource": "docks.level", on_request: true }, bounds: [[-64, 0, -32], [64, 30, 32]], distance: 150 } } },
 	] }"#).unwrap();

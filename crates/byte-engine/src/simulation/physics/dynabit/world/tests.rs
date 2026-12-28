@@ -894,6 +894,46 @@ fn a_hinge_with_elasticity_bounces_off_either_end_of_its_limit_until_it_is_slow(
 }
 
 #[test]
+fn friction_brings_a_joint_to_rest_as_fast_as_its_torque_can() {
+	const SPIN: f32 = 4.0;
+	const BRAKE: f32 = 2.0;
+	let joints: [fn(Handle, Handle) -> Constraint; 2] = [
+		|post, bar| Constraint::hinge(post, bar, UnitVector::z_axis(), None),
+		|post, bar| Constraint::ball(post, bar, UnitVector::x_axis(), None, None),
+	];
+	for joint in joints {
+		let mut scene = Scene::new(1);
+		scene.world.gravity = Vector::zero();
+		let post = scene.add(fixed_pt(Point::origin()));
+		let b = scene.add(bar(pt(0.5, 0.0, 0.0)).vel(v(0.0, SPIN * 0.5, 0.0)).ang_vel(v(0.0, 0.0, SPIN)));
+		// The bar weighs 1 kg, so about the pin its inertia is its own and that of its middle half a meter away.
+		let inertia = (0.7 * 0.7 + 0.1 * 0.1) / 12.0 + 0.5 * 0.5;
+		let friction = BRAKE * inertia;
+		scene.join(joint(post, b).with_anchors(Point::origin(), bar_end(-1.0)).with_friction(friction));
+
+		scene.run(60);
+		assert_near(scene.body(b).angular_velocity.z(), SPIN - BRAKE, 0.2);
+		scene.run(90);
+		assert!(scene.body(b).angular_velocity.length() < 0.02, "{:?}", scene.body(b).angular_velocity);
+	}
+}
+
+#[test]
+fn friction_holds_a_hinge_against_what_turns_it_less_hard() {
+	// Gravity turns the level bar with its weight, 1 kg, half a meter from the pin.
+	let load = Scene::new(1).world.gravity.length() * 0.5;
+	for (friction, holds) in [(load * 1.2, true), (load * 0.8, false)] {
+		let mut scene = Scene::new(1);
+		let pivot = pt(0.0, 5.0, 0.0);
+		let (post, b) = (scene.add(fixed_pt(pivot)), scene.add(bar(pivot + v(0.5, 0.0, 0.0))));
+		let hinge = Constraint::hinge(post, b, UnitVector::z_axis(), None);
+		scene.join(hinge.with_anchors(Point::origin(), bar_end(-1.0)).with_friction(friction));
+		scene.run(120);
+		assert_eq!(turn_about_z(scene.body(b)).abs() < 0.05, holds, "turned={}", turn_about_z(scene.body(b)));
+	}
+}
+
+#[test]
 fn a_hinge_keeps_its_bodies_turned_as_they_were_when_it_first_held_them() {
 	let mut scene = Scene::new(1);
 	let pivot = pt(0.0, 5.0, 0.0);

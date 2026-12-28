@@ -18,8 +18,8 @@ use crate::{
 	},
 };
 
-/// Max rows per constraint (hinge with limit + resistance: 3 pin, 2 align, 1 limit, 1 resistance).
-const ROWS: usize = 7;
+/// Max rows per constraint (hinge with everything: 3 pin, 2 align, 1 limit, 1 resistance, 1 friction).
+const ROWS: usize = 8;
 
 /// The range of impulses of a row that both pulls and pushes, as far as it takes.
 const BOTH_WAYS: [f32; 2] = [f32::NEG_INFINITY, f32::INFINITY];
@@ -180,6 +180,9 @@ impl Constraints {
 			if let Some(resistance) = held.constraint.resistance() {
 				self.rows.extend(joined.resisted(6, rest, resistance, dt));
 			}
+			let spin = second.angular_velocity - first.angular_velocity;
+			self.rows
+				.extend(joined.rubbed(7, held.constraint.kind(), held.constraint.friction(), spin, dt));
 			for row in &mut self.rows[first_row..] {
 				// A row that only pulls or only pushes may have changed which since it left the impulse.
 				let warm = kept[row.number];
@@ -522,6 +525,31 @@ impl Joined {
 			return None;
 		}
 		self.about(number, to_world(self.turned[0], turn / angle), 0.0, [0.0, most])
+	}
+
+	/// Builds a row that brakes the turn `spin` between the bodies with up to `torque` (`None` without a joint or a torque).
+	///
+	/// A hinge is braked about its pin both ways, which also holds it at rest. The other joints have no one direction to
+	/// turn about, so they are braked about the one they turn in.
+	fn rubbed(&self, number: usize, kind: Kind, torque: f32, spin: Vector, dt: f32) -> Option<Row> {
+		let most = torque * dt;
+		if !most.is_finite() || most <= 0.0 {
+			return None;
+		}
+		match kind {
+			Kind::Distance { .. } => None,
+			Kind::Hinge { axis, .. } => {
+				let pin = to_world(self.turned[0], axis.into_vector());
+				self.about(number, pin, 0.0, [-most, most])
+			}
+			Kind::ConstantVelocity { .. } | Kind::Ball { .. } => {
+				let speed = spin.length();
+				if !speed.is_finite() || speed <= f32::EPSILON {
+					return None;
+				}
+				self.about(number, spin / speed, 0.0, [0.0, most])
+			}
+		}
 	}
 
 	/// Builds a linear row along unit `direction` that closes `closing` within impulse `range`.

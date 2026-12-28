@@ -24,6 +24,7 @@ pub struct Constraint {
 	kind: Kind,
 	resistance: Option<Resistance>,
 	elasticity: f32,
+	friction: f32,
 }
 
 /// The `Resistance` enum tells how hard a [`Constraint`] holds its second body back at an angle from its first pose,
@@ -165,6 +166,7 @@ impl Constraint {
 			kind,
 			resistance: None,
 			elasticity: 0.0,
+			friction: 0.0,
 		}
 	}
 
@@ -185,6 +187,17 @@ impl Constraint {
 			resistance: Some(resistance),
 			..self
 		}
+	}
+
+	/// Returns this constraint with friction in its joint, which brings its bodies to rest relative to each other, as a
+	/// stiff hinge does a door.
+	///
+	/// `torque`, in newton meters, brakes the turn the same at any speed and angle (negative and non-finite values
+	/// become `0`). It also holds a hinge at rest until something turns it harder than that. Unlike
+	/// [`Self::with_resistance`], it brakes a body on its way back too. A [`Self::distance`] constraint does not use it.
+	pub fn with_friction(self, torque: f32) -> Self {
+		let friction = if torque.is_finite() { torque.max(0.0) } else { 0.0 };
+		Self { friction, ..self }
 	}
 
 	/// Returns this constraint with its limits bouncing the second body back, as the stop of a door does.
@@ -228,6 +241,11 @@ impl Constraint {
 	/// Returns whether the constraint keeps its anchors at the same place, so its bodies must be free to overlap there.
 	pub(crate) fn is_joint(&self) -> bool {
 		!matches!(self.kind, Kind::Distance { .. })
+	}
+
+	/// Returns the torque that brakes the joint. See [`Self::with_friction`].
+	pub(crate) fn friction(&self) -> f32 {
+		self.friction
 	}
 
 	/// Returns the share of its speed that a body bounces off the limits with. See [`Self::with_elasticity`].

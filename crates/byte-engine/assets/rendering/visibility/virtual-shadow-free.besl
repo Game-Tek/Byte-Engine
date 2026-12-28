@@ -20,6 +20,12 @@ main: fn (input: StageInput, pages: VirtualShadowPages) -> void {
 		}
 		false => {}
 	}
+	when slot < VIRTUAL_SHADOW_LEVELS {
+		true => {
+			atomic_store(pages.requests.level_counts[slot], 0);
+		}
+		false => {}
+	}
 	when slot >= VIRTUAL_SHADOW_TABLE_ENTRIES {
 		true => {
 			return;

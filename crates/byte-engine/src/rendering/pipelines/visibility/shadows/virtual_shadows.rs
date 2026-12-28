@@ -29,6 +29,9 @@ pub(crate) const MAX_VIRTUAL_SHADOW_POOL_PAGES: u32 = 16384;
 /// The bias added to page grid coordinates on the GPU, a multiple of [`VIRTUAL_SHADOW_PAGES`], so they stay positive and
 /// a page's table slot is the remainder of an unsigned division. It covers grids of a million pages each way.
 pub(crate) const VIRTUAL_SHADOW_ORIGIN_BIAS: i32 = 1 << 20;
+/// Maximum newly requested virtual shadow pages allocated and rendered per frame, prioritized from coarsest to finest
+/// level so moving-camera scroll bursts spread smoothly across frames while receivers always have a coarse fallback.
+pub(crate) const VIRTUAL_SHADOW_MAX_ALLOCATIONS_PER_FRAME: u32 = 32;
 
 /// The `DirectionalShadowTechnique` enum chooses how directional lights cast shadows.
 ///
@@ -317,7 +320,9 @@ pub(crate) struct ShaderVirtualShadowFrame {
 	pub(crate) changed_first: u32,
 	pub(crate) changed_end: u32,
 	pub(crate) instance_count: u32,
-	pub(crate) _padding: [u32; 2],
+	/// Maximum new static pages allocated per frame (0 = unlimited), prioritized coarse-first.
+	pub(crate) max_allocations: u32,
+	pub(crate) _padding: u32,
 }
 
 impl ShaderVirtualShadowFrame {
@@ -355,7 +360,8 @@ impl ShaderVirtualShadowFrame {
 			changed_first: changed.start,
 			changed_end: changed.end,
 			instance_count,
-			_padding: [0; 2],
+			max_allocations: VIRTUAL_SHADOW_MAX_ALLOCATIONS_PER_FRAME,
+			_padding: 0,
 		}
 	}
 }

@@ -97,11 +97,15 @@ where cascades record their fit:
 3. **Mark:** processes screen depth in 2 × 2 quads, assigns each receiver within
    the shadow distance its level, and sets `REQUESTED` and `VISITED` on the
    pages it needs (marking `page_static` backup owners `VISITED` too so they
-   aren't evicted). Unallocated pages append to the new-request list; cached
-   pages marked `DYNAMIC_DIRTY` append to the dynamic-request list.
+   aren't evicted). Unallocated pages append to per-level request buckets
+   (`pending_slots`); cached pages marked `DYNAMIC_DIRTY` append to the
+   dynamic-request list.
 4. **Find free:** lists the free physical pages, then the unvisited non-backup
-   pages, initializes the shared `alloc_cursor`, and writes four indirect
-   dispatch records (`allocate`, `clear`, `prepare-dynamic`, `cells`).
+   pages, compacts up to `max_allocations` (32 per frame) new-page requests
+   coarse-first (`level 15` down to `0`) into `requests.slots`, initializes the
+   shared `alloc_cursor`, and writes four indirect dispatch records (`allocate`,
+   `clear`, `prepare-dynamic`, `cells`). Deferred fine-level pages fall back to
+   already-allocated coarser levels until later frames allocate them.
 5. **Allocate:** assigns each new request a physical page, records its origin,
    and flags it `DIRTY | STATIC_DIRTY`.
 6. **Clear:** zeroes each newly allocated page using 256-thread coalesced row

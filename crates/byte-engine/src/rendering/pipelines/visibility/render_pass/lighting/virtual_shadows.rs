@@ -132,8 +132,10 @@ impl VirtualShadowMaps {
 		let page_static = context.build_buffer::<[u32; TABLE_ENTRIES]>(device("Virtual Shadow Static Page Table"));
 		let page_owners = context.build_buffer::<[u32; TABLE_ENTRIES]>(device("Virtual Shadow Page Owners"));
 		let page_origins = context.build_buffer::<[f32; TABLE_ENTRIES]>(device("Virtual Shadow Page Origins"));
-		// New request count/total, dynamic request count/total, then both slot lists.
-		let requests = context.build_buffer::<[u32; 4 + 2 * TABLE_ENTRIES]>(device("Virtual Shadow Page Requests"));
+		// Selected total, dynamic count/total, pad, 16 per-level counts, then selected/dynamic/pending slot arrays.
+		let requests = context.build_buffer::<[u32; 4 + VIRTUAL_SHADOW_LEVELS + 3 * TABLE_ENTRIES]>(device(
+			"Virtual Shadow Page Requests",
+		));
 		// Free count, unvisited count, allocation cursor, pad, then both page lists.
 		let page_lists = context.build_buffer::<[u32; 4 + 2 * TABLE_ENTRIES]>(device("Virtual Shadow Page Lists"));
 		let dispatches = context.build_buffer::<Dispatches>(

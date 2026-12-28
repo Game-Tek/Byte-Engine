@@ -220,13 +220,13 @@ fn allocation_takes_free_pages_then_unneeded_ones_then_fails() {
 		pages.set_entry(slot, PAGE_REQUESTED | PAGE_VISITED);
 		pages
 			.get_mut("requests")
-			.write(Place::from("slots").at(i), Value::U32(slot))
-			.expect("slot");
+			.write(Place::from("pending_slots").at(i), Value::U32(slot))
+			.expect("pending_slot");
 	}
 	pages
 		.get_mut("requests")
-		.write("count", Value::U32(requested.len() as u32))
-		.expect("count");
+		.write(Place::from("level_counts").at(0), Value::U32(requested.len() as u32))
+		.expect("level_count");
 
 	pages.run_lines(&find_free, 4, LINE_WORKGROUP);
 	pages.run_lines(&allocate, 4, LINE_WORKGROUP);
@@ -247,6 +247,39 @@ fn allocation_takes_free_pages_then_unneeded_ones_then_fails() {
 		(read_u32(pages.get("dispatches"), 0), read_u32(pages.get("dispatches"), 3)),
 		(1, 4)
 	);
+}
+
+#[test]
+fn allocation_cap_prioritizes_coarser_levels_first() {
+	let find_free = program("virtual-shadow-find-free.besl");
+	let allocate = program("virtual-shadow-allocate.besl");
+	let mut pages = Pages::new(&[&find_free, &allocate]);
+	pages
+		.get_mut("page_frame")
+		.write("max_allocations", Value::U32(2))
+		.expect("max_allocations");
+	let fine_slot = 5u32;
+	let mid_slot = 2 * LEVEL_SLOTS + 7;
+	let coarse_slot = 5 * LEVEL_SLOTS + 9;
+	for (level, slot) in [(0usize, fine_slot), (2, mid_slot), (5, coarse_slot)] {
+		pages.set_entry(slot, PAGE_REQUESTED | PAGE_VISITED);
+		pages
+			.get_mut("requests")
+			.write(Place::from("pending_slots").at(level * LEVEL_SLOTS as usize), Value::U32(slot))
+			.expect("pending_slot");
+		pages
+			.get_mut("requests")
+			.write(Place::from("level_counts").at(level), Value::U32(1))
+			.expect("level_count");
+	}
+
+	pages.run_lines(&find_free, 4, LINE_WORKGROUP);
+	pages.run_lines(&allocate, 4, LINE_WORKGROUP);
+
+	assert_ne!(pages.entry(coarse_slot) & PAGE_ALLOCATED, 0, "coarsest level must allocate first");
+	assert_ne!(pages.entry(mid_slot) & PAGE_ALLOCATED, 0, "mid level must allocate second");
+	assert_eq!(pages.entry(fine_slot) & PAGE_ALLOCATED, 0, "finest level must defer past cap");
+	assert_eq!(read_u32(pages.get("dispatches"), 3), 2, "clear dispatch must match capped total");
 }
 
 #[test]

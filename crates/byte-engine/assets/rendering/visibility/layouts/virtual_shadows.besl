@@ -11,6 +11,7 @@ use ::byte_engine::rendering::visibility::layouts::screen_view::*;
 
 VIRTUAL_SHADOW_LEVELS: const u32 = 16;
 VIRTUAL_SHADOW_PAGES: const u32 = 32;
+VIRTUAL_SHADOW_LEVEL_PAGES: const u32 = 1024;
 VIRTUAL_SHADOW_PAGE_TEXELS: const u32 = 128;
 VIRTUAL_SHADOW_RESOLUTION: const u32 = 4096;
 VIRTUAL_SHADOW_TABLE_ENTRIES: const u32 = 16384;
@@ -81,7 +82,8 @@ VirtualShadowFrame: struct {
 	changed_first: u32,
 	changed_end: u32,
 	instance_count: u32,
-	_padding0: u32,
+	// Maximum new static pages allocated per frame (0 = unlimited); coarse levels are allocated first.
+	max_allocations: u32,
 	_padding1: u32,
 }
 
@@ -104,15 +106,20 @@ VirtualShadowPageOrigins: struct {
 }
 
 VirtualShadowRequests: struct {
-	// Requests for unallocated pages appended so far, then snapshotted for allocation/clear.
-	count: atomicu32,
+	// Total new-page allocations selected for this frame (coarse-first, capped by `max_allocations`).
 	total: u32,
 	// Requests for cached pages marked `PAGE_DYNAMIC_DIRTY` and visited this frame.
 	dynamic_count: atomicu32,
 	dynamic_total: u32,
-	// Each request's page table slot.
+	_padding: u32,
+	// Per-level count of unallocated pages appended by `mark` into `pending_slots`, zeroed by `free`.
+	level_counts: atomicu32[16],
+	// Selected coarse-first slots `[0..total]` consumed by `allocate`, `clear`, `prepare-dynamic`, and `cells`.
 	slots: u32[16384],
+	// Visited cached dynamic-dirty slots `[0..dynamic_total]` consumed by `prepare-dynamic` and `cells`.
 	dynamic_slots: u32[16384],
+	// Per-level bucketed slots (`level * 1024 + local`) appended by `mark` and compacted coarse-first by `find-free`.
+	pending_slots: u32[16384],
 }
 
 VirtualShadowPageLists: struct {

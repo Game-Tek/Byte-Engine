@@ -1407,6 +1407,7 @@ impl VisibilityPipelineManager {
 				adopted_frame: None,
 				scene: VisibilityScene {
 					scene_mesh_instances: StableVec::new(),
+					mesh_primitives: Default::default(),
 					deform_states: DeformStates::default(),
 					skinning_poses: HashMap::default(),
 					renderables: Default::default(),
@@ -1651,18 +1652,20 @@ impl VisibilityWorld {
 		if self.refreshed_lods.is_empty() {
 			return;
 		}
-		// Release kept picks so next frame follows and patches only refreshed entities.
-		let (refreshed, loader, kept) = (&self.refreshed_lods, &self.loader, &mut self.instance_kept);
-		for (slot, entity) in self.scene.scene_mesh_instances.indexed_iter_mut() {
-			if !refreshed.contains(&(entity.mesh, entity.primitive)) {
+		// Release kept picks for only the entities whose `(mesh, primitive)` residency changed instead of scanning all
+		// scene instances.
+		for &(mesh, primitive) in &self.refreshed_lods {
+			let Some(lods) = self.loader.primitive_lods(mesh, primitive as usize) else {
 				continue;
-			}
-			if let Some(lods) = loader.primitive_lods(entity.mesh, entity.primitive as usize) {
-				entity.lods = lods;
-			}
-			// An entity added since the last rebuild has no kept slot yet, and the rebuild it waits for picks it.
-			if let Some(kept) = kept.get_mut(slot) {
-				kept.release();
+			};
+			for &handle in self.scene.mesh_primitives.slots((mesh, primitive)) {
+				if let Some(entity) = self.scene.scene_mesh_instances.get_mut(handle) {
+					entity.lods = lods;
+				}
+				// An entity added since the last rebuild has no kept slot yet, and the rebuild it waits for picks it.
+				if let Some(kept) = self.instance_kept.get_mut(handle.index()) {
+					kept.release();
+				}
 			}
 		}
 		self.refreshed_lods.clear();

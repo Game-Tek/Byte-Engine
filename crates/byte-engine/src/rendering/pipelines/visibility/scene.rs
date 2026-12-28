@@ -288,9 +288,49 @@ impl InstanceCapacity {
 	}
 }
 
+/// The `PrimitiveIndex` struct indexes live [`VisibilityScene::scene_mesh_instances`] handles by `(mesh, primitive)`
+/// with O(1) insertion and swap-remove so LOD refreshes visit only affected entities.
+#[derive(Default)]
+pub(crate) struct PrimitiveIndex {
+	slots: HashMap<(MeshKey, u32), Vec<StableVecHandle>>,
+	positions: Vec<u32>,
+}
+
+impl PrimitiveIndex {
+	fn insert(&mut self, key: (MeshKey, u32), handle: StableVecHandle) {
+		let list = self.slots.entry(key).or_default();
+		let pos = list.len() as u32;
+		list.push(handle);
+		let idx = handle.index();
+		if idx >= self.positions.len() {
+			self.positions.resize(idx + 1, 0);
+		}
+		self.positions[idx] = pos;
+	}
+
+	fn remove(&mut self, key: (MeshKey, u32), handle: StableVecHandle) {
+		if let Some(list) = self.slots.get_mut(&key) {
+			let pos = self.positions[handle.index()] as usize;
+			list.swap_remove(pos);
+			if let Some(&moved) = list.get(pos) {
+				self.positions[moved.index()] = pos as u32;
+			}
+			if list.is_empty() {
+				self.slots.remove(&key);
+			}
+		}
+	}
+
+	pub(crate) fn slots(&self, key: (MeshKey, u32)) -> &[StableVecHandle] {
+		self.slots.get(&key).map_or(&[], Vec::as_slice)
+	}
+}
+
 /// The `VisibilityScene` struct owns everything the renderer retains between frames for one visibility world.
 pub struct VisibilityScene {
 	pub(crate) scene_mesh_instances: StableVec<SceneMeshInstance>,
+	/// Resident scene-instance handles indexed by `(mesh, primitive)` for O(instances) LOD refreshes.
+	pub(crate) mesh_primitives: PrimitiveIndex,
 	/// Side table of skinning and deformed-vertex state for skinned or displaced instances.
 	pub(crate) deform_states: DeformStates,
 	/// Retained global poses keyed by renderable handle.
@@ -327,7 +367,9 @@ impl VisibilityScene {
 	/// Registers a renderable primitive and records its scene-instance slot.
 	pub(crate) fn add_render_entity(&mut self, scene_mesh_instance: SceneMeshInstance) {
 		let renderable_handle = scene_mesh_instance.handle;
+		let key = (scene_mesh_instance.mesh, scene_mesh_instance.primitive);
 		let scene_handle = self.scene_mesh_instances.push(scene_mesh_instance);
+		self.mesh_primitives.insert(key, scene_handle);
 		self.renderables.add_primitive(renderable_handle, scene_handle);
 	}
 
@@ -446,6 +488,7 @@ impl VisibilityScene {
 		let mut materials = None;
 		for render_entity_handle in primitives {
 			if let Some(entity) = self.scene_mesh_instances.remove(render_entity_handle) {
+				self.mesh_primitives.remove((entity.mesh, entity.primitive), render_entity_handle);
 				materials.get_or_insert(entity.materials);
 				if let Some(deform) = entity.deform.and_then(|id| self.deform_states.remove(id))
 					&& let OwnVertices::Allocated { range, .. } = deform.own_vertices

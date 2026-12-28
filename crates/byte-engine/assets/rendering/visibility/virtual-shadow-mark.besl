@@ -31,10 +31,10 @@ mark_page: fn (pages: VirtualShadowPages, origin: vec4u, level: u32, page: vec2u
 	let previous: u32 = atomic_or(pages.page_table.entries[slot], PAGE_REQUESTED | PAGE_VISITED);
 	when (previous & (PAGE_REQUESTED | PAGE_ALLOCATED)) == 0 {
 		true => {
-			let request: u32 = atomic_add(pages.requests.count, 1);
-			when request < VIRTUAL_SHADOW_TABLE_ENTRIES {
+			let local: u32 = atomic_add(pages.requests.level_counts[level], 1);
+			when local < VIRTUAL_SHADOW_LEVEL_PAGES {
 				true => {
-					pages.requests.slots[request] = slot;
+					pages.requests.pending_slots[level * VIRTUAL_SHADOW_LEVEL_PAGES + local] = slot;
 				}
 				false => {}
 			}

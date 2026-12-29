@@ -17,6 +17,10 @@ EXR, and save it in your `assets/` directory, such as
 `assets/terrain/valley.png`. An 8-bit PNG also works, but it has only 256
 heights, so its slopes bake into steps.
 
+A raw file of 32-bit floats in meters, such as a `.r32` export, also works
+without conversion: set `samples` to its width and height, and
+`heights = [0, 1]` so each float is a height in meters.
+
 The top of the image becomes the terrain's +Z edge, and its right side the +X
 edge. The darkest value is the lowest height and the brightest the highest.
 
@@ -48,6 +52,42 @@ Set `spacing` and `heights` from the size and height range your terrain tool
 exported. Keep `tile_size` at 64 unless you have a reason to change it: a
 smaller one makes more, smaller nodes, so loading follows the camera more
 closely but more meshes are drawn; a larger one does the opposite.
+
+### Reduce disk space on large maps
+
+By default, every node stores positions to 0.5 mm (`position_step = 0.0005`),
+full 16-bit octahedral normals (`normals = "octahedral"`, under 0.01° error),
+and half-float UVs (`uvs = "half"`). On multi-kilometer height maps (especially
+raw 32-bit float maps), sub-millimeter height and slope jitter fills the low
+bits of both streams with incompressible noise.
+
+Add a `precision` block to trade imperceptible sub-millimeter precision for
+much smaller baked nodes, with no shader or renderer changes:
+
+```json5
+{
+  $schema: "byte_engine/schemas/terrain.bead.schema.json",
+  height_map: "terrain/island.r32",
+  samples: [8400, 12126],
+  material: "terrain/ground.bema",
+  spacing: 1,
+  heights: [0, 1],
+  tile_size: 128,
+  precision: {
+    // 4 mm vertical/horizontal grid step instead of 0.5 mm: drops ~3 noise bits
+    // per vertex while staying well below visual detail at 1 m sample spacing.
+    position_step: 0.004,
+    // Keeps the same `vec2u16` octahedral format, rounded to 10-bit multiples
+    // of 64 (under 0.23° error, ~0.08° typical). Zeroing the low 6 bits lets
+    // vertex compression pack terrain normals dramatically smaller.
+    normals: "compact",
+  },
+}
+```
+
+Set `uvs: "full"` inside `precision` only if a custom renderer or tool reads
+the terrain's `UV` stream at 32-bit float precision; the visibility pipeline
+uploads `vec2f16` UVs regardless.
 
 The image handler also bakes `valley.png` as a texture. If nothing samples it,
 add its path to the [excluded assets](/docs/reference/assets#excluded-assets).

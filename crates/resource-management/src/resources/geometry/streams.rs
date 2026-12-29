@@ -153,7 +153,18 @@ impl MeshletRecord {
 		};
 		// The radius is measured from the center as readers decode it, so rounding the center loses no vertex.
 		let [x, y, z, _] = record.sphere(low, high);
-		let radius = vertices.map(|vertex| distance(vertex, [x, y, z])).fold(0.0, f64::max);
+		let (cx, cy, cz) = (f64::from(x), f64::from(y), f64::from(z));
+		let mut radius_sq = 0.0_f64;
+		for vertex in vertices {
+			let dx = f64::from(vertex[0]) - cx;
+			let dy = f64::from(vertex[1]) - cy;
+			let dz = f64::from(vertex[2]) - cz;
+			let d2 = dx * dx + dy * dy + dz * dz;
+			if d2 > radius_sq {
+				radius_sq = d2;
+			}
+		}
+		let radius = radius_sq.sqrt();
 		let diagonal = f64::from(diagonal(low, high));
 		if diagonal > 0.0 {
 			record.radius = (radius / diagonal * f64::from(u16::MAX)).ceil() as u16;
@@ -218,10 +229,10 @@ fn diagonal(low: [f32; 3], high: [f32; 3]) -> f32 {
 }
 
 fn distance(a: [f32; 3], b: [f32; 3]) -> f64 {
-	(0..3)
-		.map(|axis| (f64::from(a[axis]) - f64::from(b[axis])).powi(2))
-		.sum::<f64>()
-		.sqrt()
+	let dx = f64::from(a[0]) - f64::from(b[0]);
+	let dy = f64::from(a[1]) - f64::from(b[1]);
+	let dz = f64::from(a[2]) - f64::from(b[2]);
+	(dx * dx + dy * dy + dz * dz).sqrt()
 }
 
 /// Calls `visit` with every triangle of one detail level of one primitive, as three of the primitive's vertices, in the

@@ -829,6 +829,43 @@ impl<'a> BakeContext<'a> {
 		Ok(())
 	}
 
+	/// Stores several resources whose payloads were already CPU-compressed on worker threads with one write of the
+	/// store's index.
+	pub(crate) async fn store_group_prepared(
+		&self,
+		resources: Vec<(ProcessedAsset, resource::storage_backend::PreparedOwnedPayload)>,
+	) -> Result<(), LoadErrors> {
+		use utils::r#async::StreamExt as _;
+
+		let storage = self.asset_manager.resource_storage_backend.as_ref();
+		let writes = resources.into_iter().map(|(mut resource, payload)| async move {
+			self.prepare(&mut resource, payload.decoded_size()).await?;
+			let transaction = resource::storage_backend::write_prepared_owned_resource(payload, |size| {
+				storage.begin_resource(ResourceId::new(resource.id()), size)
+			})
+			.await
+			.map_err(|_| LoadErrors::FailedToStore)?;
+			transaction.finish(resource).await.map_err(|_| LoadErrors::FailedToStore)
+		});
+		let written: Vec<Result<_, LoadErrors>> = utils::r#async::stream::iter(writes)
+			.buffered(PAYLOAD_WRITES_AT_ONCE)
+			.collect()
+			.await;
+		let written = written.into_iter().collect::<Result<Vec<_>, _>>()?;
+
+		let stored =
+			resource::ResourceTransaction::commit_all(written, self.allocator).map_err(|_| LoadErrors::FailedToStore)?;
+		for stored in stored {
+			self.record_stored(stored);
+		}
+		Ok(())
+	}
+
+	/// Returns how many worker threads the owning [`AssetManager`] is configured to use.
+	pub(crate) fn worker_count(&self) -> usize {
+		self.asset_manager.worker_count.get()
+	}
+
 	/// Post-processes, tags secondary outputs with this bake's producer ID, and runs project validators before storing.
 	async fn prepare(&self, resource: &mut ProcessedAsset, payload_size: usize) -> Result<(), LoadErrors> {
 		// Post-processes change the resource first, so validators judge what is stored.

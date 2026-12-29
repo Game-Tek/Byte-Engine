@@ -322,11 +322,11 @@ impl ReDBStorageBackend {
 		Ok(())
 	}
 
-	/// Creates and pre-sizes a unique staging file before returning it to a processor.
+	/// Creates a unique staging file before returning it to a processor.
 	async fn reserve_staged_file(&self, resource_id: ResourceId, size: usize) -> Result<ResourceWriter, ()> {
 		self.writable_db().ok_or(())?;
 
-		let file_size = u64::try_from(size).map_err(|_| ())?;
+		let _ = u64::try_from(size).map_err(|_| ())?;
 		loop {
 			let sequence = self.next_staging_file.fetch_add(1, Ordering::Relaxed);
 			let path = self.base_path.join(format!(
@@ -334,9 +334,11 @@ impl ReDBStorageBackend {
 				resource_id,
 				std::process::id()
 			));
+			// Write-only without an upfront `set_len`: on APFS/NTFS a separate ftruncate adds a blocking syscall per
+			// resource without preallocating extents, while `ResourceWriter::finish` still enforces exact written size
+			// and `StagedResourceFile::drop` deletes incomplete files on error.
 			let file = match compio::fs::OpenOptions::new()
 				.create_new(true)
-				.read(true)
 				.write(true)
 				.open(&path)
 				.await
@@ -348,13 +350,6 @@ impl ReDBStorageBackend {
 					return Err(());
 				}
 			};
-
-			// Pre-size so writes within the reservation never grow the file.
-			if file.set_len(file_size).await.is_err() {
-				let _ = file.close().await;
-				let _ = compio::fs::remove_file(path).await;
-				return Err(());
-			}
 
 			return Ok(ResourceWriter::staged_file(file, StagedResourceFile::new(path), size));
 		}

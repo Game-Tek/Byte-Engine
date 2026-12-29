@@ -187,18 +187,27 @@ impl SelectionBounds {
 
 /// Authoring overlay state published by a client (such as the in-game editor or a debug webpage) through
 /// [`crate::inspector::DefaultInspector::set_helpers`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct HelperOverlayState {
 	/// Whether the client overlay is actively showing helpers (e.g. while the editor is open on the scene).
 	pub active: bool,
 	/// Per-category toggles requested while [`Self::active`] is `true`.
 	pub categories: HelperSettings,
-	/// Selected entity handle, rendered highlighted with expanded extents (or a selection wireframe box for meshes).
+	/// Primary selected entity handle, rendered highlighted with expanded extents (or a selection wireframe box for meshes).
 	pub selected: Option<Handle>,
 	/// Hovered entity handle, rendered highlighted with expanded extents.
 	pub hovered: Option<Handle>,
 	/// Optional local-space bounds of [`Self::selected`] (e.g. a stored mesh's AABB) for the viewport selection frame.
 	pub selection_bounds: Option<SelectionBounds>,
+	/// Additional selected entities beyond [`Self::selected`] with their optional local-space bounds.
+	pub extra_selected: Vec<(Handle, Option<SelectionBounds>)>,
+}
+
+impl HelperOverlayState {
+	/// Reports whether `handle` is currently selected (either primary or in [`Self::extra_selected`]).
+	pub fn is_selected(&self, handle: Handle) -> bool {
+		self.selected == Some(handle) || self.extra_selected.iter().any(|(other, _)| *other == handle)
+	}
 }
 
 /// Shared non-blocking bridge for [`HelperOverlayState`] owned by [`crate::inspector::DefaultInspector`] and read by
@@ -223,7 +232,7 @@ impl HelperService {
 
 	/// Returns a copy of the latest overlay state.
 	pub(crate) fn snapshot(&self) -> HelperOverlayState {
-		*self.state.lock()
+		self.state.lock().clone()
 	}
 
 	/// Returns a monotonically increasing revision incremented on every state change.
@@ -310,8 +319,8 @@ pub(crate) struct HelperStore {
 	particles: TrackedSet<ParticleEmitter, ()>,
 	fields: TrackedSet<VectorField, ()>,
 	waypoints: TrackedSet<Waypoint, ()>,
-	/// Latest resolved world transform of [`HelperOverlayState::selected`] for viewport selection framing.
-	selected_transform: Option<(Handle, Transform)>,
+	/// Latest resolved world transforms of selected entities for viewport selection framing.
+	selected_transforms: Vec<(Handle, Transform, Option<SelectionBounds>)>,
 }
 
 impl HelperStore {
@@ -342,7 +351,7 @@ impl HelperStore {
 			particles: TrackedSet::new(world),
 			fields: TrackedSet::new(world),
 			waypoints: TrackedSet::new(world),
-			selected_transform: None,
+			selected_transforms: Vec::new(),
 		}
 	}
 
@@ -423,12 +432,29 @@ impl HelperStore {
 		if settings.show_waypoints() {
 			changed |= self.waypoints.sync_transforms(transforms);
 		}
-		let selected_transform = self
+		// Rebuild `selected_transforms` only when the resolved set differs, avoiding per-frame allocations.
+		let next_selected = self
 			.overlay
 			.selected
-			.and_then(|handle| transforms.get(handle).cloned().map(|transform| (handle, transform)));
-		if self.selected_transform != selected_transform {
-			self.selected_transform = selected_transform;
+			.into_iter()
+			.map(|handle| (handle, self.overlay.selection_bounds))
+			.chain(
+				self.overlay
+					.extra_selected
+					.iter()
+					.copied()
+					.filter(|(handle, _)| self.overlay.selected != Some(*handle)),
+			)
+			.filter_map(|(handle, bounds)| transforms.get(handle).map(|transform| (handle, transform, bounds)));
+		let same = next_selected.clone().count() == self.selected_transforms.len()
+			&& next_selected
+				.clone()
+				.zip(&self.selected_transforms)
+				.all(|((h, t, b), (oh, ot, ob))| h == *oh && *t == *ot && b == *ob);
+		if !same {
+			self.selected_transforms.clear();
+			self.selected_transforms
+				.extend(next_selected.map(|(h, t, b)| (h, t.clone(), b)));
 			changed = true;
 		}
 		changed
@@ -450,12 +476,10 @@ impl HelperStore {
 	pub(crate) fn emit(&self, sink: &Sink, mut visit: impl FnMut(DebugMesh)) {
 		let settings = self.effective_settings();
 		let active_camera = sink.camera();
-		if let Some((selected, transform)) = &self.selected_transform
-			&& self.overlay.selected == Some(*selected)
-			&& active_camera != Some(*selected)
-			&& !self.has_enabled_helper(*selected, settings)
-		{
-			emit_selection_highlight(transform, self.overlay.selection_bounds, &mut visit);
+		for (selected, transform, bounds) in &self.selected_transforms {
+			if active_camera != Some(*selected) && !self.has_enabled_helper(*selected, settings) {
+				emit_selection_highlight(transform, *bounds, &mut visit);
+			}
 		}
 		if !settings.any_enabled() {
 			return;
@@ -468,7 +492,7 @@ impl HelperStore {
 		};
 		let exposure_scale = sink.exposure_scale();
 		let focus_of = |handle: Handle| {
-			let highlighted = self.overlay.selected == Some(handle) || self.overlay.hovered == Some(handle);
+			let highlighted = self.overlay.is_selected(handle) || self.overlay.hovered == Some(handle);
 			Focus {
 				highlighted,
 				expanded: highlighted || settings.extents,
@@ -1245,6 +1269,7 @@ mod tests {
 			selected: Some(dof_camera),
 			hovered: None,
 			selection_bounds: None,
+			extra_selected: Vec::new(),
 		});
 		assert!(harness.store.poll_changes());
 		let with_selection = harness.emit(&test_sink(None));
@@ -1331,6 +1356,7 @@ mod tests {
 			selected: None,
 			hovered: Some(point_handle),
 			selection_bounds: None,
+			extra_selected: Vec::new(),
 		});
 		harness.sync();
 		let hovered = harness.emit(&sink);
@@ -1396,6 +1422,7 @@ mod tests {
 			selected: Some(field),
 			hovered: Some(decal),
 			selection_bounds: None,
+			extra_selected: Vec::new(),
 		});
 		harness.sync();
 
@@ -1456,6 +1483,7 @@ mod tests {
 				center: [0.0, 0.5, 0.0],
 				half_extents: [0.5, 0.5, 0.5],
 			}),
+			extra_selected: Vec::new(),
 		});
 		harness.sync();
 
@@ -1481,5 +1509,35 @@ mod tests {
 		harness.service.set(HelperOverlayState::default());
 		harness.sync();
 		assert!(harness.emit(&sink).is_empty());
+	}
+
+	#[test]
+	fn multi_selection_draws_selection_cages_for_every_selected_entity() {
+		let mut harness = Harness::new();
+		let first = Handle::new();
+		let second = Handle::new();
+		let channel = harness.world.channel::<TransformationUpdate>();
+		channel.send(TransformationUpdate::new(
+			first,
+			Transform::from_position(Point::new(-2.0, 0.0, 0.0)),
+		));
+		channel.send(TransformationUpdate::new(
+			second,
+			Transform::from_position(Point::new(2.0, 0.0, 0.0)),
+		));
+
+		harness.service.set(HelperOverlayState {
+			active: false,
+			categories: HelperSettings::default(),
+			selected: Some(first),
+			hovered: None,
+			selection_bounds: None,
+			extra_selected: vec![(second, None)],
+		});
+		harness.sync();
+
+		let emitted = harness.emit(&test_sink(None));
+		// Two selected entities => 2 × 25 wireframe primitives.
+		assert_eq!(emitted.len(), 50);
 	}
 }

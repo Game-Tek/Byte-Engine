@@ -189,6 +189,11 @@ impl History {
 		self.open = false;
 	}
 
+	/// Reports whether a pointer gesture is currently open.
+	pub(crate) fn in_gesture(&self) -> bool {
+		self.gesture
+	}
+
 	/// Ends the gesture, so what's recorded next starts a step of its own.
 	pub(crate) fn end_gesture(&mut self) {
 		self.gesture = false;

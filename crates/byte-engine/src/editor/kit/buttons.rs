@@ -31,6 +31,8 @@ pub(crate) enum Look {
 	/// color under the pointer, such as red for a button that destroys. It stays clear while chosen, for a row the list
 	/// marks itself, such as with a [`super::Highlight`].
 	Quiet(RGBA),
+	/// A selectable list row: clear at rest, faintly lifted under the pointer, and tinted with the accent while chosen.
+	Row,
 }
 
 /// The `Face` enum is what a [`Button`] shows, which its look colors.
@@ -184,5 +186,6 @@ fn style(look: Look, on: bool, chosen: bool, hovered: bool) -> ([ConcreteLayer; 
 				(true, false) => MUTED,
 			},
 		),
+		Look::Row => (theme::row(chosen, lit), if on { TEXT } else { MUTED }),
 	}
 }

@@ -268,6 +268,21 @@ struct EditorRuntime {
 	closed: bool,
 }
 
+/// Logical-pixel movement past which a viewport press becomes a marquee box drag instead of a click pick.
+const MARQUEE_THRESHOLD_PX: f32 = 4.0;
+
+/// Tracks a left-button press in the 3D viewport that resolves as a click pick or a marquee box selection on release.
+struct Marquee {
+	/// Normalized pointer position where the press started.
+	start: UiPoint,
+	/// Latest normalized pointer position.
+	current: UiPoint,
+	/// Whether the pointer moved past [`MARQUEE_THRESHOLD_PX`] to show the selection box.
+	active: bool,
+	/// Whether Shift or Cmd was held when the gesture started (toggle on click, add on marquee).
+	additive: bool,
+}
+
 /// Shared editor state operating exclusively over [`DefaultInspector`] and [`OverlayClient`].
 pub(crate) struct EditorState {
 	/// Engine debug service handle (entity inspection, mutations, queries, assets, config, logs, viewport).
@@ -296,10 +311,12 @@ pub(crate) struct EditorState {
 	entities: Vec<InspectedEntity>,
 	/// The search the overview's rows were last found for.
 	searched: String,
-	/// The selected entity [`Self::find_shown`] last pinned over the scene overview.
+	/// The selected entity [`Self::find_shown`] last pinned over the scene overview (only when a single entity is selected).
 	raised: Option<Handle>,
-	/// Pending non-blocking screen scene pick response.
-	picking: Option<PickResponse>,
+	/// Pending non-blocking screen scene pick response paired with whether the click was additive (Shift/Cmd).
+	picking: Option<(PickResponse, bool)>,
+	/// Active viewport press/drag that resolves as either a click pick or marquee box selection.
+	marquee: Option<Marquee>,
 	/// Pending non-blocking physics raycast response for carried placement.
 	raycast: Option<RaycastResponse>,
 	/// Gizmo draw state and last-drawn view.
@@ -420,6 +437,7 @@ impl EditorRuntime {
 				searched: String::new(),
 				raised: None,
 				picking: None,
+				marquee: None,
 				raycast: None,
 				gizmo: interaction::gizmo::State::default(),
 				gizmo_sent: None,
@@ -1232,14 +1250,24 @@ impl EditorState {
 					ActionPhase::Started => {
 						let editing = scene && engine.ctx().layers.editing();
 						if !engine.pointer_pressed(pointer) && editing && !self.grab(engine, pointer) {
-							self.pick(engine, pointer);
+							let additive = self.held.contains(interaction::bindings::Key::Shift)
+								|| self.held.contains(interaction::bindings::Key::Cmd);
+							self.marquee = Some(Marquee {
+								start: pointer,
+								current: pointer,
+								active: false,
+								additive,
+							});
 						}
 					}
 					ActionPhase::Updated if self.drag.is_some() => self.drag_to(engine, pointer),
+					ActionPhase::Updated if self.marquee.is_some() => self.update_marquee(engine, pointer),
 					ActionPhase::Updated => {
 						engine.pointer_moved(pointer);
 					}
 					ActionPhase::Ended | ActionPhase::Cancelled if self.drag.is_some() => self.finish_drag(engine),
+					ActionPhase::Ended if self.marquee.is_some() => self.finish_marquee(engine, pointer),
+					ActionPhase::Cancelled if self.marquee.is_some() => self.cancel_marquee(engine),
 					ActionPhase::Ended => {
 						engine.pointer_released(pointer);
 					}
@@ -1378,7 +1406,7 @@ impl EditorState {
 			.find(|(name, _)| *name == "mesh")
 			.and_then(|(_, mesh)| mesh["resource"].as_str())
 			.map(str::to_owned);
-		engine.ctx_mut().selected = Some(entity);
+		engine.ctx_mut().select_one(entity);
 		if let Some(mesh_id) = mesh {
 			self.preparing.frame_entity(&self.inspector, entity, &mesh_id);
 		} else {
@@ -1386,11 +1414,55 @@ impl EditorState {
 		}
 	}
 
-	/// Frames the selected entity, as finding it in the palette does.
+	/// Frames the selected entity or entities, as finding one in the palette does.
 	fn focus(&mut self, engine: &mut Engine<Shell>) {
-		if let Some(selected) = engine.ctx().selected {
-			self.look_at(engine, selected);
-		}
+		let framed = {
+			let mut entities = engine.ctx().selected_entities();
+			let Some(first) = entities.next() else {
+				return;
+			};
+			let Some(second) = entities.next() else {
+				let handle = first.handle;
+				drop(entities);
+				return self.look_at(engine, handle);
+			};
+			let mut min = maths_rs::Vec3f::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+			let mut max = maths_rs::Vec3f::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+			for entity in std::iter::once(first).chain(std::iter::once(second)).chain(entities) {
+				let pos = entity.transform.get_position().into_maths();
+				min = maths_rs::min(min, pos);
+				max = maths_rs::max(max, pos);
+				if let Some(bounds) = self.cached_bounds(entity) {
+					let center = maths_rs::Vec3f::new(bounds.center[0], bounds.center[1], bounds.center[2]);
+					let half =
+						maths_rs::Vec3f::new(bounds.half_extents[0], bounds.half_extents[1], bounds.half_extents[2]);
+					let scale = entity.transform.scale().into_maths();
+					let orientation = entity.transform.get_orientation();
+					for sx in [-1.0_f32, 1.0] {
+						for sy in [-1.0_f32, 1.0] {
+							for sz in [-1.0_f32, 1.0] {
+								let local = center + maths_rs::Vec3f::new(half.x * sx, half.y * sy, half.z * sz);
+								let scaled = crate::math::Vector::<crate::math::WorldSpace>::new(
+									local.x * scale.x,
+									local.y * scale.y,
+									local.z * scale.z,
+								);
+								let world = pos + orientation.rotate_vector(scaled).into_maths();
+								min = maths_rs::min(min, world);
+								max = maths_rs::max(max, world);
+							}
+						}
+					}
+				}
+			}
+			let center = (min + max) * 0.5;
+			let half = (max - min) * 0.5;
+			(
+				Transform::from_position(crate::math::Point::from_maths(center)),
+				([-half.x, -half.y, -half.z], [half.x, half.y, half.z]),
+			)
+		};
+		self.frame_transform(engine, &framed.0, Some(framed.1));
 	}
 
 	/// Glides the editor camera to frame `entity` using optional mesh `bounds`.
@@ -1404,8 +1476,18 @@ impl EditorState {
 			return;
 		};
 		let transform = found.transform.clone();
-		let shell = engine.ctx_mut();
-		shell.selected = Some(entity);
+		engine.ctx_mut().select_one(entity);
+		self.frame_transform(engine, &transform, bounds);
+	}
+
+	/// Glides the editor camera to frame `transform` with optional local-space `bounds`.
+	fn frame_transform(
+		&mut self,
+		engine: &mut Engine<Shell>,
+		transform: &Transform,
+		bounds: Option<([f32; 3], [f32; 3])>,
+	) {
+		let shell = engine.ctx();
 		let window = [shell.viewport.x(), shell.viewport.y()];
 		let fov = self.fov.unwrap_or_else(|| {
 			let settings = shell.game_view().and_then(|game| game.camera.as_ref());
@@ -1413,7 +1495,7 @@ impl EditorState {
 		});
 		let motion = self.motion;
 		self.move_camera(engine, |fly| {
-			let (target, distance) = interaction::fly::subject(&transform, bounds);
+			let (target, distance) = interaction::fly::subject(transform, bounds);
 			let room = shell::open_room(window[0], 1.0, [shell::DRAWERS_WIDTH, 0.0]);
 			let (distance, aside) = interaction::fly::beside(room, window, fov, distance);
 			let framed = fly.framing(target, distance, aside);
@@ -1710,12 +1792,117 @@ impl EditorState {
 		self.held = interaction::bindings::Held::default();
 	}
 
+	/// Updates an in-progress viewport press/drag and publishes the logical marquee rectangle once past threshold.
+	fn update_marquee(&mut self, engine: &mut Engine<Shell>, pointer: UiPoint) {
+		let Some(marquee) = &mut self.marquee else {
+			return;
+		};
+		marquee.current = pointer;
+		let viewport = engine.ctx().viewport;
+		let dx = (marquee.current.x - marquee.start.x) * 0.5 * viewport.x();
+		let dy = (marquee.current.y - marquee.start.y) * 0.5 * viewport.y();
+		if !marquee.active && dx * dx + dy * dy >= MARQUEE_THRESHOLD_PX * MARQUEE_THRESHOLD_PX {
+			marquee.active = true;
+		}
+		if marquee.active {
+			let to_layout = |p: UiPoint| [(p.x + 1.0) * 0.5 * viewport.x(), (1.0 - p.y) * 0.5 * viewport.y()];
+			let [ax, ay] = to_layout(marquee.start);
+			let [bx, by] = to_layout(marquee.current);
+			let rect = [ax.min(bx), ay.min(by), (ax - bx).abs(), (ay - by).abs()];
+			engine.ctx_mut().marquee = Some(rect);
+		}
+	}
+
+	/// Finishes an in-progress viewport press/drag as either a marquee box selection or a click pick.
+	fn finish_marquee(&mut self, engine: &mut Engine<Shell>, pointer: UiPoint) {
+		let Some(mut marquee) = self.marquee.take() else {
+			return;
+		};
+		marquee.current = pointer;
+		engine.ctx_mut().marquee = None;
+		if marquee.active {
+			self.select_marquee(engine, marquee.start, marquee.current, marquee.additive);
+		} else {
+			self.pick(engine, pointer, marquee.additive);
+		}
+	}
+
+	/// Cancels an in-progress viewport press/drag and clears the marquee overlay.
+	fn cancel_marquee(&mut self, engine: &mut Engine<Shell>) {
+		self.marquee = None;
+		engine.ctx_mut().marquee = None;
+	}
+
+	/// Selects every scene entity whose projected world center falls within the normalized box `start..current`.
+	fn select_marquee(&mut self, engine: &mut Engine<Shell>, start: UiPoint, current: UiPoint, additive: bool) {
+		let Some((view, _)) = self.gizmo.view else {
+			return;
+		};
+		let min_x = start.x.min(current.x);
+		let max_x = start.x.max(current.x);
+		let min_y = start.y.min(current.y);
+		let max_y = start.y.max(current.y);
+		let shell = engine.ctx();
+		let active_camera = shell.camera();
+		let mut hits = Vec::new();
+		for entity in &shell.scene {
+			if active_camera == Some(entity.handle) {
+				continue;
+			}
+			let center = self.entity_world_center(entity);
+			let Some(ndc) = view.project(center) else {
+				continue;
+			};
+			if ndc[0] >= min_x && ndc[0] <= max_x && ndc[1] >= min_y && ndc[1] <= max_y {
+				hits.push(entity.handle);
+			}
+		}
+		engine.ctx_mut().select_many(hits, additive);
+	}
+
+	/// Returns the world-space center of `entity`, using its cached mesh bounds center when available.
+	fn entity_world_center(&self, entity: &scene::SceneEntity) -> crate::math::Point {
+		let pos = entity.transform.get_position();
+		let Some(bounds) = self.cached_bounds(entity) else {
+			return pos;
+		};
+		let scale = entity.transform.scale().into_maths();
+		let local = crate::math::Vector::<crate::math::WorldSpace>::new(
+			bounds.center[0] * scale.x,
+			bounds.center[1] * scale.y,
+			bounds.center[2] * scale.z,
+		);
+		let rotated = entity.transform.get_orientation().rotate_vector(local);
+		crate::math::Point::new(pos.x() + rotated.x(), pos.y() + rotated.y(), pos.z() + rotated.z())
+	}
+
+	/// Returns cached local-space mesh bounds for `entity` if it has a stored mesh whose bounds have loaded.
+	fn cached_bounds(&self, entity: &scene::SceneEntity) -> Option<crate::inspector::SelectionBounds> {
+		let mesh_id = entity
+			.properties
+			.iter()
+			.find(|(name, _)| *name == "mesh")
+			.and_then(|(_, mesh)| mesh["resource"].as_str())?;
+		self.mesh_bounds.get(mesh_id).copied().flatten()
+	}
+
+	/// Applies a single pick result to selection: replaces selection normally, or toggles `entity` when `additive`.
+	fn apply_pick(&mut self, engine: &mut Engine<Shell>, entity: Option<Handle>, additive: bool) {
+		let shell = engine.ctx_mut();
+		match (entity, additive) {
+			(Some(handle), true) => shell.toggle_selection(handle),
+			(None, true) => {}
+			(Some(handle), false) => shell.select_one(handle),
+			(None, false) => shell.clear_selection(),
+		}
+	}
+
 	/// Selects the scene helper under `pointer` immediately if one was hit; otherwise issues a non-blocking GPU
 	/// screen pick query through [`DefaultInspector::request_screen_pick`].
-	fn pick(&mut self, engine: &mut Engine<Shell>, pointer: UiPoint) {
+	fn pick(&mut self, engine: &mut Engine<Shell>, pointer: UiPoint, additive: bool) {
 		if let Some(helper) = self.hit_helper(engine, pointer) {
 			self.picking = None;
-			engine.ctx_mut().selected = Some(helper);
+			self.apply_pick(engine, Some(helper), additive);
 			return;
 		}
 		let shell = engine.ctx();
@@ -1726,7 +1913,7 @@ impl EditorState {
 		let [width, height] = [shell.viewport.x() * shell.scale, shell.viewport.y() * shell.scale];
 		let point = [pixel(pointer.x, width), pixel(-pointer.y, height)];
 		if let Ok(pending) = self.inspector.request_screen_pick(camera, point) {
-			self.picking = Some(pending);
+			self.picking = Some((pending, additive));
 		}
 	}
 
@@ -1805,8 +1992,7 @@ impl EditorState {
 		let shell = engine.ctx();
 		let editing_scene = self.host.is_open() && !shell.layers.home() && shell.layers.gym().is_none();
 		let active = editing_scene && self.helpers_visible;
-		let selected = editing_scene.then_some(shell.selected).flatten();
-		let selection_bounds = selected.and_then(|handle| {
+		let mut resolve_bounds = |handle: Handle| -> Option<crate::inspector::SelectionBounds> {
 			let entity = shell.scene.iter().find(|entity| entity.handle == handle)?;
 			let mesh_id = entity
 				.properties
@@ -1820,13 +2006,27 @@ impl EditorState {
 					None
 				}
 			}
-		});
+		};
+		let selected = editing_scene.then(|| shell.primary()).flatten();
+		let selection_bounds = selected.and_then(&mut resolve_bounds);
+		let extra_selected = if editing_scene && shell.selected.len() > 1 {
+			shell
+				.selected
+				.iter()
+				.copied()
+				.filter(|&handle| Some(handle) != selected)
+				.map(|handle| (handle, resolve_bounds(handle)))
+				.collect()
+		} else {
+			Vec::new()
+		};
 		let next = crate::inspector::HelperOverlayState {
 			active,
 			categories: self.helpers,
 			selected,
 			hovered: active.then_some(self.hovered_helper).flatten(),
 			selection_bounds,
+			extra_selected,
 		};
 		if self.inspector.set_helpers(next) {
 			self.waker.wake();
@@ -1835,13 +2035,14 @@ impl EditorState {
 
 	/// Polls any pending screen scene pick response without blocking.
 	fn poll_pick(&mut self, engine: &mut Engine<Shell>) {
-		let Some(pending) = &self.picking else {
+		let Some((pending, additive)) = &self.picking else {
 			return;
 		};
+		let additive = *additive;
 		match pending.try_recv() {
 			Ok(entity) => {
 				self.picking = None;
-				engine.ctx_mut().selected = entity;
+				self.apply_pick(engine, entity, additive);
 			}
 			Err(TryRecvError::Empty) => {}
 			Err(TryRecvError::Disconnected) => self.picking = None,
@@ -1920,14 +2121,14 @@ impl EditorState {
 			return;
 		}
 		let listed = shell
-			.selected
+			.primary()
 			.and_then(|selected| order.iter().position(|shown| *shown == selected));
 		let row = match listed {
 			Some(row) => views::palette::wrapped(row, step, rows),
 			None if step < 0 => rows - 1,
 			None => 0,
 		};
-		shell.selected = Some(order[row]);
+		shell.select_one(order[row]);
 	}
 
 	/// Moves the highlight of the palette, or of the setting it found, by `delta` rows.
@@ -2188,29 +2389,45 @@ impl EditorState {
 		let mut zoom = 0.0_f32;
 		for action in actions {
 			match action {
-				shell::ShellAction::DeleteEntity(handle) => {
-					if self.saving.holds(handle) {
-						self.edit(
-							engine,
-							Operation {
-								entity: handle,
-								action: Action::Delete,
-							},
-						);
-					} else {
-						self.saving.record_unsavable(handle);
-						self.delete(handle);
-					}
+				shell::ShellAction::DeleteEntities(handles) => {
+					self.in_step(|this| {
+						for handle in handles {
+							if this.saving.holds(handle) {
+								this.edit(
+									engine,
+									Operation {
+										entity: handle,
+										action: Action::Delete,
+									},
+								);
+							} else {
+								this.saving.record_unsavable(handle);
+								this.delete(handle);
+							}
+						}
+					});
 				}
-				shell::ShellAction::KeepEntity(handle, personal) => {
-					let entity = self.saving.whole(handle);
-					// Only a move that happened is there to undo.
-					if self.keep(engine, entity, personal) {
-						self.history.record(Operation {
-							entity,
-							action: Action::Keep { personal },
-						});
-					}
+				shell::ShellAction::KeepEntities(handles, personal) => {
+					self.in_step(|this| {
+						let mut seen = Vec::with_capacity(handles.len());
+						for handle in handles {
+							let entity = this.saving.whole(handle);
+							if seen.contains(&entity) {
+								continue;
+							}
+							seen.push(entity);
+							if this.saving.keeps(entity) == Some(personal) || this.saving.keeps(entity).is_none() {
+								continue;
+							}
+							// Only a move that happened is there to undo.
+							if this.keep(engine, entity, personal) {
+								this.history.record(Operation {
+									entity,
+									action: Action::Keep { personal },
+								});
+							}
+						}
+					});
 				}
 				shell::ShellAction::PostMessage(entity, message_type, payload) => {
 					if let Err(error) = self.inspector.queue_message(message_type, entity, &payload) {
@@ -2219,7 +2436,17 @@ impl EditorState {
 						);
 					}
 				}
-				shell::ShellAction::EditEntity(handle, change) => self.apply_entity_edit(engine, handle, change),
+				shell::ShellAction::EditEntities(edits) => {
+					if edits.len() > 1 {
+						self.in_step(|this| {
+							for (handle, change) in edits {
+								this.apply_entity_edit(engine, handle, change);
+							}
+						});
+					} else if let Some((handle, change)) = edits.into_iter().next() {
+						self.apply_entity_edit(engine, handle, change);
+					}
+				}
 				shell::ShellAction::PlaceGym => self.place_from_gym(engine),
 				shell::ShellAction::SaveGraph => self.save_graph(engine, window),
 				shell::ShellAction::EditSetting(edit) => {
@@ -2436,7 +2663,7 @@ impl EditorState {
 				return;
 			}
 		};
-		engine.ctx_mut().selected = Some(entity);
+		engine.ctx_mut().select_one(entity);
 	}
 
 	/// Advances the main screen's ASCII picture and sends its frame parameters to [`OverlayHost`].
@@ -2467,14 +2694,15 @@ impl EditorState {
 		self.host.send(OverlayCommand::SetAscii(request));
 	}
 
-	/// Stands the gizmo at the selection while the editor is open on the scene, and hides it otherwise.
+	/// Stands the gizmo at the selection pivot while the editor is open on the scene, and hides it otherwise.
 	fn place_gizmo(&mut self, engine: &Engine<Shell>) {
 		let shell = engine.ctx();
 		let state = &mut self.gizmo;
 		state.target = shell
-			.selection()
-			.filter(|_| shell.layers.editing())
-			.map(|entity| entity.transform.clone());
+			.layers
+			.editing()
+			.then(|| shell.selection_pivot())
+			.flatten();
 		state.camera = shell.camera();
 		let tool = shell.active_tool();
 		if state.target.is_none() || state.tool != tool {
@@ -2508,7 +2736,7 @@ impl EditorState {
 			self.hovered_helper = None;
 			return;
 		}
-		let target = shell.selection().map(|entity| entity.transform.clone());
+		let target = shell.selection_pivot();
 		let state = &mut self.gizmo;
 		state.hovered = target
 			.and_then(|target| state.placement(&target))
@@ -2522,20 +2750,24 @@ impl EditorState {
 
 	/// Begins dragging the selection by the gizmo part under `pointer`.
 	fn grab(&mut self, engine: &Engine<Shell>, pointer: UiPoint) -> bool {
-		let Some(entity) = engine.ctx().selection() else {
+		let shell = engine.ctx();
+		let Some(target) = shell.selection_pivot() else {
 			return false;
 		};
+		let targets: Vec<_> = shell
+			.selected_entities()
+			.map(|entity| (entity.handle, entity.transform.clone()))
+			.collect();
 		let state = &mut self.gizmo;
-		let target = &entity.transform;
 		let Some(drag) = state
-			.placement(target)
-			.and_then(|placement| placement.grab(target, placement.pixel([pointer.x, pointer.y])))
+			.placement(&target)
+			.and_then(|placement| placement.grab(&target, placement.pixel([pointer.x, pointer.y])))
 		else {
 			return false;
 		};
 		state.active = Some(drag.part);
 		self.drag = Some(interaction::grab::Dragging {
-			entity: entity.handle,
+			targets,
 			drag,
 			grab: None,
 		});
@@ -2577,22 +2809,27 @@ impl EditorState {
 	/// picked. A grab already under way is dropped first, so R during a move turns the entity where it was.
 	fn start_grab(&mut self, engine: &mut Engine<Shell>, tool: interaction::gizmo::Tool) {
 		self.cancel_grab(engine);
-		let Some(entity) = engine.ctx().selection() else {
+		let shell = engine.ctx();
+		let Some(target) = shell.selection_pivot() else {
 			return;
 		};
-		let (target, pointer) = (&entity.transform, self.pointer);
+		let targets: Vec<_> = shell
+			.selected_entities()
+			.map(|entity| (entity.handle, entity.transform.clone()))
+			.collect();
+		let pointer = self.pointer;
 		let state = &mut self.gizmo;
 		state.tool = tool;
-		let Some(placement) = state.placement(target) else {
+		let Some(placement) = state.placement(&target) else {
 			return;
 		};
 		let center = placement.center();
-		let Some(drag) = placement.drag(target, center, tool.free_part()) else {
+		let Some(drag) = placement.drag(&target, center, tool.free_part()) else {
 			return;
 		};
 		state.active = Some(drag.part);
 		self.drag = Some(interaction::grab::Dragging {
-			entity: entity.handle,
+			targets,
 			drag,
 			grab: Some(interaction::grab::Grab::new(placement.pixel([pointer.x, pointer.y]), center)),
 		});
@@ -2628,32 +2865,57 @@ impl EditorState {
 		self.drag_to(engine, self.pointer);
 	}
 
+	/// Runs `f` inside a single undo step unless a pointer gesture is already open.
+	fn in_step(&mut self, f: impl FnOnce(&mut Self)) {
+		let open_batch = !self.history.in_gesture();
+		if open_batch {
+			self.history.begin_gesture();
+		}
+		f(self);
+		if open_batch {
+			self.history.end_gesture();
+		}
+	}
+
 	/// Ends the drag under way where it is. A grab becomes one step of the history; a gizmo drag recorded its own as it
 	/// went.
 	fn finish_drag(&mut self, engine: &Engine<Shell>) {
-		if let Some(operation) = self.grab_operation(engine) {
-			self.history.record(operation);
+		let operations = self.grab_operations(engine);
+		if !operations.is_empty() {
+			self.in_step(|this| {
+				for operation in operations {
+					this.history.record(operation);
+				}
+			});
 		}
 		self.release_gizmo();
 	}
 
 	/// Puts what the grab under way changed back as it was, and records nothing.
 	fn cancel_grab(&mut self, engine: &mut Engine<Shell>) {
-		if let Some(operation) = self.grab_operation(engine) {
+		for operation in self.grab_operations(engine) {
 			self.apply(engine, -operation);
 		}
 		self.release_gizmo();
 	}
 
-	/// What the grab under way did so far, or `None` when it changed nothing or none is.
-	fn grab_operation(&self, engine: &Engine<Shell>) -> Option<Operation> {
-		let dragging = self.drag.as_ref().filter(|dragging| dragging.grab.is_some())?;
-		let entity = engine.ctx().scene.iter().find(|entity| entity.handle == dragging.entity)?;
-		let start = dragging.drag.start();
-		(entity.transform != *start).then(|| Operation {
-			entity: dragging.entity,
-			action: Action::Transform(interaction::history::Delta::between(start, &entity.transform)),
-		})
+	/// What the grab under way did so far for every participating entity, or empty when nothing changed or none is.
+	fn grab_operations(&self, engine: &Engine<Shell>) -> Vec<Operation> {
+		let Some(dragging) = self.drag.as_ref().filter(|dragging| dragging.grab.is_some()) else {
+			return Vec::new();
+		};
+		let scene = &engine.ctx().scene;
+		dragging
+			.targets
+			.iter()
+			.filter_map(|(handle, start)| {
+				let entity = scene.iter().find(|entity| entity.handle == *handle)?;
+				(entity.transform != *start).then(|| Operation {
+					entity: *handle,
+					action: Action::Transform(interaction::history::Delta::between(start, &entity.transform)),
+				})
+			})
+			.collect()
 	}
 
 	/// Turns the gizmo's snapping on or off, and has a drag under way follow it at once.
@@ -2663,7 +2925,7 @@ impl EditorState {
 		self.drag_to(engine, self.pointer);
 	}
 
-	/// Applies the active gizmo drag at `pointer` (with snap/carry modifiers) and posts the updated transform.
+	/// Applies the active gizmo drag at `pointer` (with snap/carry modifiers) and posts the updated transforms.
 	fn drag_to(&mut self, engine: &mut Engine<Shell>, pointer: UiPoint) {
 		let held = self.held;
 		let situation = self.situation(engine, true);
@@ -2674,17 +2936,18 @@ impl EditorState {
 			held.contains(interaction::bindings::Key::Shift),
 		);
 		let carry = holding(&interaction::bindings::CARRY);
-		let Some(interaction::grab::Dragging { entity: handle, drag, grab }) = &mut self.drag else {
+		let prev_pivot = engine.ctx().selection_pivot();
+		let Some(interaction::grab::Dragging { targets, drag, grab }) = &mut self.drag else {
 			return;
 		};
-		let shell = engine.ctx_mut();
-		let Some(entity) = shell.scene.iter_mut().find(|entity| entity.handle == *handle) else {
+		if targets.is_empty() {
 			return;
-		};
+		}
+		let pivot_now_ref = prev_pivot.as_ref().unwrap_or_else(|| drag.start());
 		let state = &mut self.gizmo;
 		// What moved behind the camera has no place on screen, but its start still tells where the pointer aims.
 		let Some(placement) = state
-			.placement(&entity.transform)
+			.placement(pivot_now_ref)
 			.or_else(|| state.placement(drag.start()))
 		else {
 			return;
@@ -2697,28 +2960,46 @@ impl EditorState {
 			grab.amount()
 				.or_else(|| drag.degrees(&placement, grab.swept, snap, snap_config))
 		});
-		let transform = match amount {
+		let pivot_next = match amount {
 			Some(amount) => drag.by(amount),
 			None => drag.transform_with(&placement, pixel, snap, snap_config),
 		};
-		let Some(transform) = transform else {
+		let Some(pivot_next) = pivot_next else {
 			return;
 		};
-		shell.grab = grab.as_ref().map(|grab| {
-			let amount = amount.unwrap_or_else(|| drag.distance(&transform));
+		let grab_label = grab.as_ref().map(|grab| {
+			let amount = amount.unwrap_or_else(|| drag.distance(&pivot_next));
 			(state.tool, grab.label(drag.part, state.local, amount))
 		});
 		state.stretch = drag.stretch_with(pixel, snap, snap_config);
-		let operation = Operation {
-			entity: *handle,
-			action: Action::Transform(interaction::history::Delta::between(&entity.transform, &transform)),
-		};
-		let moved = transform.get_position() - entity.transform.get_position();
-		// A grab is recorded once it's kept, so cancelling leaves the history as it was.
-		if grab.is_none() {
-			self.history.record(operation.clone());
+		let multi = targets.len() > 1;
+		let pivot_start = drag.start().clone();
+		let record = grab.is_none();
+		let mut operations = Vec::with_capacity(targets.len());
+		{
+			let shell = engine.ctx_mut();
+			shell.grab = grab_label;
+			for (handle, start) in targets.iter() {
+				let Some(entity) = shell.scene.iter().find(|entity| entity.handle == *handle) else {
+					continue;
+				};
+				let next = interaction::grab::apply_pivot_transform(&pivot_start, &pivot_next, start, multi);
+				if entity.transform != next {
+					operations.push(Operation {
+						entity: *handle,
+						action: Action::Transform(interaction::history::Delta::between(&entity.transform, &next)),
+					});
+				}
+			}
 		}
-		self.apply(engine, operation);
+		let moved = pivot_next.get_position() - pivot_now_ref.get_position();
+		for operation in operations {
+			// A grab is recorded once it's kept, so cancelling leaves the history as it was.
+			if record {
+				self.history.record(operation.clone());
+			}
+			self.apply(engine, operation);
+		}
 		if carry {
 			self.carry_camera(engine, moved);
 		}
@@ -2861,7 +3142,17 @@ impl EditorState {
 			return;
 		}
 		let shell = engine.ctx();
-		let kept = shell.selected.and_then(|selected| self.saving.keeps(selected));
+		// Show the Visibility toggle if any selected entity can move between files; it reads ON only when all keepable
+		// selected entities are personal, so clicking makes a mixed selection personal first.
+		let mut any_keepable = false;
+		let mut all_personal = true;
+		for &handle in &shell.selected {
+			if let Some(personal) = self.saving.keeps(handle) {
+				any_keepable = true;
+				all_personal &= personal;
+			}
+		}
+		let kept = any_keepable.then_some(all_personal);
 		if kept != shell.kept {
 			engine.ctx_mut().kept = kept;
 		}
@@ -2947,13 +3238,15 @@ impl EditorState {
 	/// Recomputes filtered scene rows when updated or search/selection changed.
 	fn find_shown(&mut self, engine: &mut Engine<Shell>, updated: bool) {
 		let shell = engine.ctx();
-		if !updated && shell.search == self.searched && shell.selected == self.raised {
+		// Pin only a single selected entity over the list so multi-selected rows stay in place for Shift/Cmd selection.
+		let pin = (shell.selected.len() == 1).then(|| shell.selected[0]);
+		if !updated && shell.search == self.searched && pin == self.raised {
 			return;
 		}
 		self.searched.clone_from(&shell.search);
-		self.raised = shell.selected;
+		self.raised = pin;
 		let mut shown = scene::shown(&self.entities, &shell.scene, &shell.search);
-		let row = shown.iter().position(|handle| Some(*handle) == shell.selected);
+		let row = pin.and_then(|pin| shown.iter().position(|handle| *handle == pin));
 		let pinned = row.map(|row| shown.remove(row));
 		if shown != shell.shown || pinned != shell.pinned {
 			let shell = engine.ctx_mut();
@@ -3643,7 +3936,7 @@ mod tests {
 				_commands_rx,
 			};
 			stage.play(stage.actions.toggle, Value::Bool(true), ActionPhase::Started);
-			stage.runtime.ui.engine.ctx_mut().selected = Some(entity);
+			stage.runtime.ui.engine.ctx_mut().select_one(entity);
 			stage.runtime.step();
 			stage
 		}
@@ -3798,7 +4091,7 @@ mod tests {
 		stage.point(0.0, 0.0);
 		assert_moved(&stage, moved.to_array());
 		let shell = stage.runtime.ui.engine.ctx();
-		assert_eq!(shell.selected, Some(stage.entity), "the click picked something else");
+		assert_eq!(shell.selected, vec![stage.entity], "the click picked something else");
 		assert_eq!(shell.active_tool(), interaction::gizmo::Tool::Rotate, "the toolbar's tool changed");
 
 		stage.tap(&[Key::Cmd, Key::Z]);
@@ -3927,7 +4220,7 @@ mod tests {
 
 	#[test]
 	fn editor_enables_helpers_when_open_and_picks_hovered_helpers_in_screen_space() {
-		use crate::rendering::{LightColor, PhotometricIntensity, PointLight, View};
+		use crate::rendering::{LightColor, PhotometricIntensity, PointLight};
 
 		let bus = MessageBus::default();
 		bus.observe().expect("observe bus");
@@ -3958,7 +4251,7 @@ mod tests {
 				.unwrap(),
 			)
 			.handle();
-		let view = View::new_perspective(
+		let view = crate::rendering::View::new_perspective(
 			math::Degrees::new(60.0),
 			16.0 / 9.0,
 			0.1,
@@ -4022,18 +4315,20 @@ mod tests {
 		assert_eq!(inspector.helpers().hovered, Some(light));
 
 		// Clicking at screen center immediately selects `light` without queuing a GPU pick.
-		actions_tx
-			.send(ResolvedAction {
-				action: drag_action,
-				handle: None,
-				value: Value::Vector2(crate::input::Axis2 { x: 0.0, y: 0.0 }),
-				phase: ActionPhase::Started,
-				window: None,
-				press: None,
-			})
-			.expect("click");
+		for phase in [ActionPhase::Started, ActionPhase::Ended] {
+			actions_tx
+				.send(ResolvedAction {
+					action: drag_action,
+					handle: None,
+					value: Value::Vector2(crate::input::Axis2 { x: 0.0, y: 0.0 }),
+					phase,
+					window: None,
+					press: None,
+				})
+				.expect("click");
+		}
 		runtime.step();
-		assert_eq!(runtime.ui.engine.ctx().selected, Some(light));
+		assert_eq!(runtime.ui.engine.ctx().selected, vec![light]);
 		assert_eq!(inspector.helpers().selected, Some(light));
 		assert!(runtime.state.picking.is_none());
 
@@ -4283,7 +4578,7 @@ mod tests {
 		let action = Action::Transform(interaction::history::Delta::between(&Transform::identity(), &offset));
 		runtime.state.edit(&mut runtime.ui.engine, Operation { entity: desk, action });
 		let lamp = find("Lamp").expect("the editor shows it");
-		runtime.ui.engine.ctx_mut().queue(shell::ShellAction::KeepEntity(lamp, false));
+		runtime.ui.engine.ctx_mut().queue(shell::ShellAction::KeepEntities(vec![lamp], false));
 		tick(&mut runtime);
 		assert_eq!(place("Desk"), Some(5.0));
 
@@ -4532,12 +4827,12 @@ mod tests {
 		use interaction::bindings::Key;
 
 		let mut stage = Stage::new("editor-interactions-test");
-		stage.runtime.ui.engine.ctx_mut().selected = None;
+		stage.runtime.ui.engine.ctx_mut().clear_selection();
 		stage.interact(&[]);
 		let second = stage.runtime.ui.engine.ctx().shown[1];
 		let list = r#""sidebar", "content", "scene", "list""#;
 		stage.interact(&[&format!(r#"{{ "Click": {{ "element": [{list}, {{ "item": 1 }}, "row"] }} }}"#)]);
-		assert_eq!(stage.runtime.ui.engine.ctx().selected, Some(second));
+		assert_eq!(stage.runtime.ui.engine.ctx().selected, vec![second]);
 
 		stage.inspector.viewport_service().take_debug_camera();
 		stage.tap(&[Key::K]);
@@ -4660,7 +4955,7 @@ mod tests {
 		);
 		runtime.state.pop(&mut runtime.ui.engine);
 
-		runtime.ui.engine.ctx_mut().selected = Some(lamp);
+		runtime.ui.engine.ctx_mut().select_one(lamp);
 		assert_eq!(offered(&mut runtime, Scope::Place, ""), [], "they place nothing");
 		// Finding was used last, but the selection matters more.
 		let entries = offered(&mut runtime, Scope::All, "");
@@ -4714,5 +5009,173 @@ mod tests {
 			saved.into_iter().collect::<Vec<_>>(),
 			[("render.lod.bias".to_owned(), ConfigurationValue::Float(1.5))]
 		);
+	}
+
+	#[test]
+	fn multi_selection_supports_shift_click_marquee_batch_grab_and_atomic_undo() {
+		let bus = MessageBus::default();
+		bus.observe().expect("observe bus");
+		let world = bus.new_scope("editor-multi-select-test");
+		let inspector = EntityHandle::from(DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		));
+		inspector.register_message(
+			TRANSFORMATION_UPDATE_MESSAGE_TYPE,
+			world.channel::<crate::simulation::space::TransformationUpdate>(),
+		);
+		inspector.register_message(DELETE_MESSAGE_TYPE, world.channel::<DeleteMessage>());
+
+		let camera = world
+			.create(Camera::new())
+			.with(Transform::identity())
+			.handle();
+		let make_light = |name: &'static str, x: f32| {
+			world
+				.create(
+					crate::rendering::PointLight::new(
+						crate::rendering::LightColor::Kelvin(5500.0),
+						crate::rendering::PhotometricIntensity::LuminousIntensity {
+							candela: 100.0,
+							reference_distance_m: 1.0,
+						},
+					)
+					.unwrap(),
+				)
+				.with(crate::gameplay::Name::new(name))
+				.with(Transform::from_position(Point::new(x, 0.0, 5.0)))
+				.handle()
+		};
+		let left = make_light("Left", -1.0);
+		let right = make_light("Right", 1.0);
+		let far = make_light("Far", 8.0);
+		let view = crate::rendering::View::new_perspective(
+			math::Degrees::new(60.0),
+			16.0 / 9.0,
+			0.1,
+			100.0,
+			Point::origin(),
+			math::UnitVector::z_axis(),
+		);
+		inspector.viewport_service().publish(crate::inspector::ViewportSnapshot {
+			window: Some(Handle::new()),
+			game_camera: Some(camera),
+			active_camera: Some(camera),
+			debug_camera_active: false,
+			extent: Some([1280, 720]),
+			view: Some(view),
+		});
+
+		let (client, _events_tx, actions_tx, _commands_rx) = OverlayClient::mock(inspector.event_signal());
+		let toggle = client.actions.toggle;
+		let drag_action = client.actions.drag;
+		let shift_action = client.actions.of(interaction::bindings::Key::Shift).expect("shift");
+		let g_action = client.actions.of(interaction::bindings::Key::G).expect("g");
+		let x_action = client.actions.of(interaction::bindings::Key::X).expect("x");
+		let enter_action = client.actions.of(interaction::bindings::Key::Enter).expect("enter");
+		let cmd_action = client.actions.of(interaction::bindings::Key::Cmd).expect("cmd");
+		let z_action = client.actions.of(interaction::bindings::Key::Z).expect("z");
+		let char_action = client.actions.character;
+
+		let path = persistence::test_path();
+		let mut runtime = EditorRuntime::new(
+			Size::new(1280, 720),
+			inspector.clone(),
+			client,
+			crate::core::execution::waker::LoopWaker::default(),
+			path.clone(),
+		);
+		runtime.state.greeted = true;
+		let send = |action, value, phase| {
+			actions_tx
+				.send(ResolvedAction {
+					action,
+					handle: None,
+					value,
+					phase,
+					window: None,
+					press: None,
+				})
+				.expect("send action");
+		};
+
+		// Open editor.
+		send(toggle, Value::Bool(true), ActionPhase::Started);
+		runtime.step();
+
+		let ndc_of = |pos: Point| {
+			let ndc = view.project(pos).expect("in front of camera");
+			Value::Vector2(crate::input::Axis2 { x: ndc[0], y: ndc[1] })
+		};
+
+		// Click Left helper -> single selection.
+		let left_pt = ndc_of(Point::new(-1.0, 0.0, 5.0));
+		send(drag_action, left_pt, ActionPhase::Started);
+		send(drag_action, left_pt, ActionPhase::Ended);
+		runtime.step();
+		assert_eq!(runtime.ui.engine.ctx().selected, vec![left]);
+
+		// Shift+click Right helper -> both Left and Right are selected, and helper overlay reports both.
+		let right_pt = ndc_of(Point::new(1.0, 0.0, 5.0));
+		send(shift_action, Value::Bool(true), ActionPhase::Started);
+		send(drag_action, right_pt, ActionPhase::Started);
+		send(drag_action, right_pt, ActionPhase::Ended);
+		send(shift_action, Value::Bool(false), ActionPhase::Ended);
+		runtime.step();
+		assert_eq!(runtime.ui.engine.ctx().selected, vec![left, right]);
+		assert!(inspector.helpers().is_selected(left));
+		assert!(inspector.helpers().is_selected(right));
+		assert_eq!(runtime.ui.engine.ctx().pinned, None, "multi-selection unpins rows");
+
+		// G -> X -> "2" -> Enter moves BOTH entities +2 m on X in one undo step.
+		send(g_action, Value::Bool(true), ActionPhase::Started);
+		send(g_action, Value::Bool(false), ActionPhase::Ended);
+		send(x_action, Value::Bool(true), ActionPhase::Started);
+		send(x_action, Value::Bool(false), ActionPhase::Ended);
+		send(char_action, Value::Unicode('2'), ActionPhase::Updated);
+		send(enter_action, Value::Bool(true), ActionPhase::Started);
+		send(enter_action, Value::Bool(false), ActionPhase::Ended);
+		runtime.step();
+
+		let pos_of = |runtime: &EditorRuntime, handle: Handle| {
+			runtime
+				.ui
+				.engine
+				.ctx()
+				.scene
+				.iter()
+				.find(|e| e.handle == handle)
+				.unwrap()
+				.transform
+				.get_position()
+		};
+		assert!((pos_of(&runtime, left).x() - 1.0).abs() < 1e-3);
+		assert!((pos_of(&runtime, right).x() - 3.0).abs() < 1e-3);
+
+		// One Cmd+Z undoes BOTH moves back to (-1, 0, 5) and (1, 0, 5).
+		send(cmd_action, Value::Bool(true), ActionPhase::Started);
+		send(z_action, Value::Bool(true), ActionPhase::Started);
+		send(z_action, Value::Bool(false), ActionPhase::Ended);
+		send(cmd_action, Value::Bool(false), ActionPhase::Ended);
+		runtime.step();
+		assert!((pos_of(&runtime, left).x() - (-1.0)).abs() < 1e-3);
+		assert!((pos_of(&runtime, right).x() - 1.0).abs() < 1e-3);
+
+		// Marquee drag covering the center selects Left and Right, excluding Far.
+		let box_start = Value::Vector2(crate::input::Axis2 { x: -0.5, y: 0.5 });
+		let box_end = Value::Vector2(crate::input::Axis2 { x: 0.5, y: -0.5 });
+		send(drag_action, box_start, ActionPhase::Started);
+		send(drag_action, box_end, ActionPhase::Updated);
+		runtime.step();
+		assert!(runtime.ui.engine.ctx().marquee.is_some(), "marquee box shows while dragging");
+		send(drag_action, box_end, ActionPhase::Ended);
+		runtime.step();
+		assert!(runtime.ui.engine.ctx().marquee.is_none(), "marquee box hides on release");
+		let selected = &runtime.ui.engine.ctx().selected;
+		assert!(selected.contains(&left) && selected.contains(&right) && !selected.contains(&far));
+
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
 	}
 }

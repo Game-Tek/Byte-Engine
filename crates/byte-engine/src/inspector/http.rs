@@ -840,6 +840,7 @@ fn update_helpers_response(
 		selected,
 		hovered,
 		selection_bounds: body.selection_bounds,
+		extra_selected: Vec::new(),
 	};
 	if inspector.set_helpers(next) {
 		waker.wake();

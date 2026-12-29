@@ -7,13 +7,52 @@
 
 use crate::core::handle::Handle;
 use crate::editor::interaction::gizmo::{Drag, Part};
+use crate::math::{Point, Scale, Vector};
+use crate::simulation::space::Transform;
 
-/// The `Dragging` struct is the entity a gizmo drag or a grab changes, from its start until it ends.
+/// The `Dragging` struct is the entities a gizmo drag or a grab changes, from its start until it ends.
 pub(crate) struct Dragging {
-	pub(crate) entity: Handle,
+	/// Every entity participating in the drag and its transform when the drag started.
+	pub(crate) targets: Vec<(Handle, Transform)>,
 	pub(crate) drag: Drag,
 	/// What G or R started, or `None` for a gizmo part held with the pointer's button.
 	pub(crate) grab: Option<Grab>,
+}
+
+/// Applies the transform change of the shared pivot (`pivot_start` -> `pivot_now`) to one entity's `start` transform.
+///
+/// For a single selected entity, returns `pivot_now` directly so single-selection behavior is exact. For multiple
+/// entities, moves by the pivot's offset, orbits and turns around the pivot's center, and scales positions and scales
+/// relative to the pivot.
+pub(crate) fn apply_pivot_transform(
+	pivot_start: &Transform,
+	pivot_now: &Transform,
+	start: &Transform,
+	multi: bool,
+) -> Transform {
+	if !multi {
+		return pivot_now.clone();
+	}
+	let origin = pivot_start.get_position();
+	let offset = pivot_now.get_position() - origin;
+	let turn = pivot_now.get_orientation().compose(pivot_start.get_orientation().inverse());
+	let factor = pivot_now.scale().to_array();
+	let rel = start.get_position() - origin;
+	let scaled_rel = Vector::<crate::math::WorldSpace>::new(rel.x() * factor[0], rel.y() * factor[1], rel.z() * factor[2]);
+	let rotated_rel = turn.rotate_vector(scaled_rel);
+	let position = Point::new(
+		origin.x() + offset.x() + rotated_rel.x(),
+		origin.y() + offset.y() + rotated_rel.y(),
+		origin.z() + offset.z() + rotated_rel.z(),
+	);
+	let start_scale = start.scale().to_array();
+	let scale = Scale::new(
+		start_scale[0] * factor[0],
+		start_scale[1] * factor[1],
+		start_scale[2] * factor[2],
+	);
+	let orientation = turn.compose(start.get_orientation());
+	Transform::new(position, scale, orientation)
 }
 
 /// The `Grab` struct is what a move started with G or a turn started with R keeps besides its [`Drag`].
@@ -169,5 +208,40 @@ mod tests {
 			grab.follow([10.0 * cos, 10.0 * sin], [0.0; 2]);
 		}
 		assert!((grab.swept.to_degrees() - 270.0).abs() < 1e-2, "{}", grab.swept.to_degrees());
+	}
+
+	#[test]
+	fn pivot_transform_moves_orbits_and_scales_multiple_entities_around_their_centroid() {
+		use crate::math::{Orientation, Radians, UnitVector};
+
+		let pivot_start = Transform::from_position(Point::new(0.0, 0.0, 0.0));
+		let entity_start = Transform::from_position(Point::new(2.0, 0.0, 0.0));
+
+		// Move: offsets each entity by the pivot delta.
+		let moved_pivot = Transform::from_position(Point::new(1.0, 2.0, 3.0));
+		let moved = apply_pivot_transform(&pivot_start, &moved_pivot, &entity_start, true);
+		assert_eq!(moved.get_position(), Point::new(3.0, 2.0, 3.0));
+
+		// Rotate 90° around Y: entity at (2, 0, 0) orbits around (0, 0, 0) to (0, 0, -2) (or +2 depending on handedness)
+		// and keeps its distance of 2 m from the pivot.
+		let turn = Orientation::try_from_axis_angle(
+			UnitVector::<crate::math::WorldSpace>::y_axis(),
+			Radians::new(std::f32::consts::FRAC_PI_2),
+		)
+		.unwrap();
+		let rotated_pivot = Transform::new(Point::new(0.0, 0.0, 0.0), Scale::identity(), turn);
+		let rotated = apply_pivot_transform(&pivot_start, &rotated_pivot, &entity_start, true);
+		assert!(rotated.get_position().x().abs() < 1e-4);
+		assert!((rotated.get_position().z().abs() - 2.0).abs() < 1e-4);
+
+		// Scale by (2, 1, 1): entity at (2, 0, 0) moves to (4, 0, 0) and doubles X scale.
+		let scaled_pivot = Transform::new(
+			Point::new(0.0, 0.0, 0.0),
+			Scale::new(2.0, 1.0, 1.0),
+			Orientation::identity(),
+		);
+		let scaled = apply_pivot_transform(&pivot_start, &scaled_pivot, &entity_start, true);
+		assert_eq!(scaled.get_position(), Point::new(4.0, 0.0, 0.0));
+		assert_eq!(scaled.scale(), Scale::new(2.0, 1.0, 1.0));
 	}
 }

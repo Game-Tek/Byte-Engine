@@ -57,10 +57,10 @@ use crate::utils::r#async::{FutureExt as _, select};
 
 /// One-shot commands queued by UI components on [`Shell`] for [`Editor`](crate::editor::Editor) to drain each frame.
 pub(crate) enum ShellAction {
-	EditEntity(Handle, Change),
-	DeleteEntity(Handle),
-	/// Moves the entity to the user's personal file, or back to the shared level.
-	KeepEntity(Handle, bool),
+	EditEntities(Vec<(Handle, Change)>),
+	DeleteEntities(Vec<Handle>),
+	/// Moves the entities to the user's personal file, or back to the shared level.
+	KeepEntities(Vec<Handle>, bool),
 	PostMessage(Handle, &'static str, String),
 	PlaceGym,
 	SaveGraph,
@@ -112,10 +112,12 @@ pub struct Shell {
 	pub(crate) scene: Vec<SceneEntity>,
 	/// Advanced whenever an entity appears, disappears, or is renamed, so the list knows to rebuild.
 	pub(crate) scene_revision: u64,
-	/// The selected entity, which its drawer shows, chosen by clicking its row.
-	pub(crate) selected: Option<Handle>,
-	/// Whether the selected entity is personal, or `None` when it can't be, since no file holds it.
+	/// The selected entities, in selection order (last is primary), chosen by clicking rows or picking in the scene.
+	pub(crate) selected: Vec<Handle>,
+	/// Whether the selected keepable entities are all personal, or `None` when none can be, since no file holds them.
 	pub(crate) kept: Option<bool>,
+	/// Active 3D viewport marquee selection box in logical layout coordinates `[left, top, width, height]`.
+	pub(crate) marquee: Option<[f32; 4]>,
 	/// The entities only the user sees, which the list marks; changes bump `scene_revision`.
 	pub(crate) personal: Vec<Handle>,
 	/// What the search field holds.
@@ -196,8 +198,9 @@ impl Shell {
 			scale: 1.0,
 			scene: Vec::new(),
 			scene_revision: 0,
-			selected: None,
+			selected: Vec::new(),
 			kept: None,
+			marquee: None,
 			personal: Vec::new(),
 			search: String::new(),
 			search_scene: false,
@@ -240,23 +243,126 @@ impl Shell {
 		self.pending.push(action);
 	}
 
-	/// Removes the selected entity from local state immediately and queues its deletion for the game.
+	/// Removes every selected entity from local state immediately and queues their deletion for the game.
 	fn delete_selection(&mut self) {
-		let Some(selected) = self.selected.take() else {
+		if self.selected.is_empty() {
 			return;
-		};
-		self.scene.retain(|entity| entity.handle != selected);
-		self.pinned = None;
-		self.shown.retain(|handle| *handle != selected);
+		}
+		let handles = std::mem::take(&mut self.selected);
+		self.scene.retain(|entity| !handles.contains(&entity.handle));
+		if self.pinned.is_some_and(|handle| handles.contains(&handle)) {
+			self.pinned = None;
+		}
+		self.shown.retain(|handle| !handles.contains(handle));
 		self.scene_revision += 1;
-		self.queue(ShellAction::DeleteEntity(selected));
+		self.queue(ShellAction::DeleteEntities(handles));
 	}
 
-	/// Queues `change` for the selected entity to be applied and posted by the editor.
-	fn edit_selection(&mut self, change: Change) {
-		if let Some(selected) = self.selected {
-			self.queue(ShellAction::EditEntity(selected, change));
+	/// Queues `edits` for the selected entities to be applied and posted by the editor as one step.
+	fn edit_entities(&mut self, edits: Vec<(Handle, Change)>) {
+		if !edits.is_empty() {
+			self.queue(ShellAction::EditEntities(edits));
 		}
+	}
+
+	/// The primary (most recently selected) entity handle, if any.
+	pub(crate) fn primary(&self) -> Option<Handle> {
+		self.selected.last().copied()
+	}
+
+	/// Reports whether `handle` is currently selected.
+	pub(crate) fn is_selected(&self, handle: Handle) -> bool {
+		self.selected.contains(&handle)
+	}
+
+	/// Replaces the current selection with `handle`.
+	pub(crate) fn select_one(&mut self, handle: Handle) {
+		if self.selected.as_slice() != [handle] {
+			self.selected.clear();
+			self.selected.push(handle);
+		}
+	}
+
+	/// Clears the current selection.
+	pub(crate) fn clear_selection(&mut self) {
+		self.selected.clear();
+	}
+
+	/// Toggles `handle` in or out of the current selection.
+	pub(crate) fn toggle_selection(&mut self, handle: Handle) {
+		if let Some(index) = self.selected.iter().position(|other| *other == handle) {
+			self.selected.remove(index);
+		} else {
+			self.selected.push(handle);
+		}
+	}
+
+	/// Replaces or extends the current selection with `handles`, deduplicated.
+	pub(crate) fn select_many(&mut self, handles: impl IntoIterator<Item = Handle>, additive: bool) {
+		if !additive {
+			self.selected.clear();
+		}
+		for handle in handles {
+			if !self.selected.contains(&handle) {
+				self.selected.push(handle);
+			}
+		}
+	}
+
+	/// Selects the contiguous range in the visible scene list from the primary selection to `target`.
+	pub(crate) fn select_range(&mut self, target: Handle) {
+		let Some(anchor) = self.primary() else {
+			self.select_one(target);
+			return;
+		};
+		let order = || self.pinned.into_iter().chain(self.shown.iter().copied());
+		let (Some(a), Some(b)) = (
+			order().position(|handle| handle == anchor),
+			order().position(|handle| handle == target),
+		) else {
+			self.select_one(target);
+			return;
+		};
+		let (start, end) = if a <= b { (a, b) } else { (b, a) };
+		self.selected.clear();
+		for handle in order().skip(start).take(end - start + 1) {
+			if handle != target && !self.selected.contains(&handle) {
+				self.selected.push(handle);
+			}
+		}
+		// Keep `target` as the primary (last) handle in the selection.
+		self.selected.push(target);
+	}
+
+	/// Iterates over every selected entity still present in the scene, in selection order.
+	pub(crate) fn selected_entities(&self) -> impl Iterator<Item = &SceneEntity> + Clone {
+		self.selected
+			.iter()
+			.filter_map(|handle| self.scene.iter().find(|entity| entity.handle == *handle))
+	}
+
+	/// Number of selected entities currently present in the scene.
+	pub(crate) fn selection_count(&self) -> usize {
+		self.selected_entities().count()
+	}
+
+	/// World transform at which the gizmo stands: the single selected entity's transform, or the centroid of multiple
+	/// selected entities with identity orientation and unit scale.
+	pub(crate) fn selection_pivot(&self) -> Option<crate::simulation::space::Transform> {
+		let mut entities = self.selected_entities();
+		let first = entities.next()?;
+		let Some(second) = entities.next() else {
+			return Some(first.transform.clone());
+		};
+		let mut sum = first.transform.get_position().into_maths() + second.transform.get_position().into_maths();
+		let mut count = 2.0_f32;
+		for entity in entities {
+			sum += entity.transform.get_position().into_maths();
+			count += 1.0;
+		}
+		Some(crate::simulation::space::Transform::from_position(
+			crate::math::Point::from_maths(sum / count),
+		))
 	}
 
 	/// Active viewport camera for picking and gizmo rendering: the editor's fly camera if active, else the game's.
@@ -293,10 +399,12 @@ impl Shell {
 		self.grab.as_ref().map_or(self.tool, |(tool, _)| *tool)
 	}
 
-	/// The selected entity, while it is still in the scene.
+	/// The primary selected entity, while it is still in the scene.
 	pub(crate) fn selection(&self) -> Option<&SceneEntity> {
-		let selected = self.selected?;
-		self.scene.iter().find(|entity| entity.handle == selected)
+		self.selected
+			.iter()
+			.rev()
+			.find_map(|handle| self.scene.iter().find(|entity| entity.handle == *handle))
 	}
 }
 
@@ -351,6 +459,10 @@ const SEAM_HANDLE: f32 = SEAM_RADIUS * 0.0909;
 
 /// Builds the chrome, then follows the scene, the selection, and whether the editor is open.
 pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
+	// Under the drawers and toolbars so the marquee box floats over only the 3D viewport.
+	root.element("marquee")
+		.component(async |ctx| marquee_overlay(ctx).await)
+		.await;
 	// The scene drawer goes over the entity's.
 	let (entity, mut fields) = entity_drawer(root).await;
 	let (mut sidebar, mut content) = sidebar(root).await;
@@ -415,16 +527,18 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	let mut gone = true;
 	// Wake only when open state, selection, its panels, or whether it's listed changes.
 	let mut state = root.proactive(|shell: &Shell| {
-		let selection = shell
-			.selection()
-			.map(|entity| (entity.handle, Part::of(entity), shell.panels_of(entity)));
+		let count = shell.selection_count();
+		let single = (count == 1)
+			.then(|| shell.selection().map(|entity| (entity.handle, shell.panels_of(entity))))
+			.flatten();
+		let part = Part::of_selection(shell);
 		// Whether the selected entity's row shows over the list, which the seam then goes around.
 		let listed = shell.pinned.is_some();
 		// Whether the list is empty, and if so whether a search emptied it.
 		let emptied = (shell.shown.is_empty() && !listed).then(|| !shell.search.trim().is_empty());
 		(
 			shell.layers.editing(),
-			(selection, shell.kept.is_some()),
+			(count > 0, single, part, shell.kept.is_some()),
 			listed,
 			emptied,
 			shell.slim(),
@@ -507,6 +621,42 @@ pub(crate) async fn window(root: &mut EvaluationContext<Shell>) {
 	}
 }
 
+/// Translucent accent-tinted rectangle drawn over the 3D viewport while dragging a marquee box selection.
+async fn marquee_overlay(ctx: &mut EvaluationContext<Shell>) {
+	let mut box_el = ctx
+		.element("box")
+		.container(|c| {
+			c.absolute_position(0.0, 0.0)
+				.width(0.0.into())
+				.height(0.0.into())
+				.corner_radius(2.0)
+				.corner_exponent(SQUIRCLE)
+				.hit_testable(false)
+				.opacity(0.0)
+				.style(theme::row(true, false))
+		})
+		.await;
+	let mut marquee = ctx.proactive(|shell: &Shell| shell.marquee);
+	loop {
+		let rect = *marquee.next().await;
+		match rect {
+			Some([left, top, width, height]) => {
+				box_el
+					.update_container(|c| {
+						c.absolute_position(left, top)
+							.width(width.into())
+							.height(height.into())
+							.opacity(1.0)
+					})
+					.await;
+			}
+			None => {
+				box_el.update_container(|c| c.opacity(0.0)).await;
+			}
+		}
+	}
+}
+
 /// Declares the left scene drawer (starts hidden) and returns it with its content, which [`scene_list`] fills
 /// in.
 async fn sidebar(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shell>, EvaluationContext<Shell>) {
@@ -578,7 +728,7 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (EvaluationContex
 							.flow(flow::column)
 					})
 					.await;
-				row(&mut place, handle).await
+				row(&mut place, handle, true).await
 			},
 		)
 		.await;
@@ -604,7 +754,7 @@ async fn scene_list(content: &mut EvaluationContext<Shell>) -> (EvaluationContex
 		})
 		.await;
 	let empty = kit::label(&mut empty_line, "text", "", TextRole::Label).await;
-	list.each(|shell: &Shell| &shell.shown, async |ctx, handle| row(ctx, handle).await)
+	list.each(|shell: &Shell| &shell.shown, async |ctx, handle| row(ctx, handle, false).await)
 		.await;
 	kit::scroll_bar(&mut list, |shell: &mut Shell, bar| shell.scene_bar = bar).await;
 	// The list ends where the search's sheet begins.
@@ -1440,10 +1590,13 @@ fn entity_tint(purpose: &str) -> [RGBA; 2] {
 	}
 }
 
-/// Scene list row button, as wide as its parent, that selects `handle` on click and updates its name/type on
-/// `scene_revision`.
-async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle) {
-	let mut row = kit::Button::declare(ctx, "row", kit::Look::Quiet(TEXT), kit::Face::Empty, |c| {
+/// Scene list row button, as wide as its parent, that selects `handle` on click (supporting Cmd+click toggle and
+/// Shift+click range selection) and updates its name/type on `scene_revision`.
+async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, pinned: bool) {
+	// The pinned row opens into the entity's drawer with the seam recess behind it, so it stays quiet; list rows
+	// highlight in the accent while selected in a multi-selection.
+	let look = if pinned { kit::Look::Quiet(TEXT) } else { kit::Look::Row };
+	let mut row = kit::Button::declare(ctx, "row", look, kit::Face::Empty, |c| {
 		c.width(Sizing::full())
 			.height(ROW_HEIGHT.into())
 			.clip(false)
@@ -1465,13 +1618,21 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle) {
 	let mut kind = kit::label(&mut row.element, "kind", "", TextRole::Detail).await;
 	// The scene's revision, which a rename advances, so the row reads its names only when they may have changed.
 	let mut revision = ctx.proactive(|shell: &Shell| shell.scene_revision);
-	// The selected row opens into the entity's drawer, so a closed box under the pointer would cut it off.
-	let mut selected = ctx.proactive(move |shell: &Shell| shell.selected == Some(handle));
+	let mut selected = ctx.proactive(move |shell: &Shell| shell.is_selected(handle));
 
 	loop {
 		select! {
 			_ = row.clicked() => {
-				ctx.with(move |shell: &mut Shell| shell.selected = Some(handle)).await;
+				ctx.with(move |shell: &mut Shell| {
+					if shell.held.contains(HeldKey::Cmd) {
+						shell.toggle_selection(handle);
+					} else if shell.held.contains(HeldKey::Shift) {
+						shell.select_range(handle);
+					} else {
+						shell.select_one(handle);
+					}
+				})
+				.await;
 			},
 			_ = selected.next() => {},
 			_ = revision.next() => {
@@ -1509,20 +1670,24 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle) {
 	}
 }
 
-/// Identifies an entity's camera or light settings block and bitmask of authored settings.
+/// Identifies a camera or light settings block and bitmask of authored settings for one or multiple selected entities.
 #[derive(Clone, Copy)]
 struct Part {
-	handle: Handle,
+	/// Single selected entity handle, or `None` for a multi-entity shared settings block.
+	handle: Option<Handle>,
 	title: &'static str,
 	settings: &'static [Setting],
-	/// One bit per setting in `settings`, set for those the entity has.
+	/// One bit per setting in `settings`, set for those every selected entity has.
 	shown: u32,
 }
 
 impl Part {
-	/// The key the part's settings block is declared under, unique per entity and part.
+	/// The key the part's settings block is declared under, unique per entity (or multi-selection) and part.
 	fn key(&self) -> String {
-		format!("{} {}", self.title, self.handle.id())
+		match self.handle {
+			Some(handle) => format!("{} {}", self.title, handle.id()),
+			None => format!("{} multi", self.title),
+		}
 	}
 
 	/// The settings block `entity` shows, or `None` for an entity that's neither a camera nor a light.
@@ -1538,7 +1703,44 @@ impl Part {
 			.filter(|(_, setting)| setting.applies(entity))
 			.fold(0, |shown, (index, _)| shown | 1 << index);
 		Some(Self {
-			handle: entity.handle,
+			handle: Some(entity.handle),
+			title,
+			settings,
+			shown,
+		})
+	}
+
+	/// The shared camera or light settings block for `shell`'s selection, or `None` when empty or incompatible.
+	fn of_selection(shell: &Shell) -> Option<Self> {
+		let mut entities = shell.selected_entities();
+		let first = entities.next()?;
+		let Some(second) = entities.next() else {
+			return Self::of(first);
+		};
+		let rest = std::iter::once(first).chain(std::iter::once(second)).chain(entities);
+		let (title, settings) = if rest.clone().all(|entity| entity.camera.is_some()) {
+			("Camera", &CAMERA[..])
+		} else if rest.clone().all(|entity| entity.light.is_some()) {
+			let first_kind = first.light.as_ref()?.kind;
+			let title = if rest
+				.clone()
+				.all(|entity| entity.light.as_ref().is_some_and(|light| light.kind == first_kind))
+			{
+				first_kind.title()
+			} else {
+				"Lights"
+			};
+			(title, &LIGHT[..])
+		} else {
+			return None;
+		};
+		let shown = settings
+			.iter()
+			.enumerate()
+			.filter(|(_, setting)| rest.clone().all(|entity| setting.applies(entity)))
+			.fold(0, |shown, (index, _)| shown | 1 << index);
+		(shown != 0).then_some(Self {
+			handle: None,
 			title,
 			settings,
 			shown,
@@ -1581,25 +1783,37 @@ struct Fields {
 }
 
 impl Fields {
-	/// Shows the selected entity's title and transform block, its settings block while it's a camera or a light, and the application's panels for its component types.
+	/// Shows the selected entity's (or multi-selection's) title and transform block, its settings block while all
+	/// selected are cameras or lights, and the application's panels when a single entity is selected.
 	async fn show(&mut self, root: &mut EvaluationContext<Shell>) {
 		let selection = root
 			.with(|shell: &mut Shell| {
-				let entity = shell.selection()?;
-				let shown = shell.panels_of(entity);
-				// Each panel is started with its own function, so the list is read here, while the shell is at hand.
-				let panels = shell
-					.panels
-					.iter()
-					.enumerate()
-					.filter(|(index, _)| shown & 1 << index != 0)
-					.map(|(_, panel)| (panel.title, Arc::clone(&panel.mount)))
-					.collect::<Vec<_>>();
-				Some((shell.kept.is_some(), Part::of(entity), entity.handle, shown, panels))
+				let count = shell.selection_count();
+				if count == 0 {
+					return None;
+				}
+				let part = Part::of_selection(shell);
+				let (handle, shown, panels) = if count == 1
+					&& let Some(entity) = shell.selection()
+				{
+					let shown = shell.panels_of(entity);
+					// Each panel is started with its own function, so the list is read here, while the shell is at hand.
+					let panels = shell
+						.panels
+						.iter()
+						.enumerate()
+						.filter(|(index, _)| shown & 1 << index != 0)
+						.map(|(_, panel)| (panel.title, Arc::clone(&panel.mount)))
+						.collect::<Vec<_>>();
+					(Some(entity.handle), shown, panels)
+				} else {
+					(None, 0, Vec::new())
+				};
+				Some((shell.kept.is_some(), part, handle, shown, panels))
 			})
 			.await;
 		let (selection, handle, shown_panels, panels) = match selection {
-			Some((kept, part, handle, shown, panels)) => (Some((kept, part)), Some(handle), shown, panels),
+			Some((kept, part, handle, shown, panels)) => (Some((kept, part)), handle, shown, panels),
 			None => (None, None, 0, Vec::new()),
 		};
 
@@ -1794,8 +2008,11 @@ async fn kept_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationContext<
 					Some(kept) => switch.set_on(kept).await,
 					None => {
 						ctx.with(|shell: &mut Shell| {
-							if let Some((entity, kept)) = shell.selected.zip(shell.kept) {
-								shell.queue(ShellAction::KeepEntity(entity, !kept));
+							if let Some(kept) = shell.kept
+								&& !shell.selected.is_empty()
+							{
+								let handles = shell.selected.clone();
+								shell.queue(ShellAction::KeepEntities(handles, !kept));
 							}
 						})
 						.await;
@@ -1872,26 +2089,35 @@ pub(crate) async fn find_icon(ctx: &EvaluationContext<Shell>, purpose: &'static 
 		.await
 }
 
-/// Editable entity name field (shows `–` with no selection; ignores empty submissions).
+/// Editable entity name field (shows `–` with no selection, `{count} entities` for multi-selection; ignores empty submissions).
 async fn name_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	let mut field = kit::Field::declare(ctx, "well", width, true, TextRole::Body, None, |c| c.label("Name")).await;
-	// The entity, what the well shows and typing starts from, and the name it replaces.
+	// Single selected entity (`Ok`), or multi-selection count (`Err(count)`), or `None` when empty.
 	let mut current = ctx.proactive(|shell: &Shell| {
-		shell
-			.selection()
-			.map(|entity| (entity.handle, entity.label().to_owned(), entity.name.clone()))
+		let count = shell.selection_count();
+		match count {
+			0 => None,
+			1 => shell
+				.selection()
+				.map(|entity| Ok((entity.handle, entity.label().to_owned(), entity.name.clone()))),
+			many => Some(Err(many)),
+		}
 	});
 	loop {
 		let clicked = select! {
 			_ = field.clicked() => true,
 			_ = current.next() => false,
 		};
-		let entity = current.latest().cloned().flatten();
+		let state = current.latest().cloned().flatten();
 		if !clicked {
-			field.show(entity.as_ref().map_or("–", |(_, label, _)| label), TEXT).await;
+			match &state {
+				Some(Ok((_, label, _))) => field.show(label, TEXT).await,
+				Some(Err(count)) => field.show(&format!("{count} entities"), MUTED).await,
+				None => field.show("–", TEXT).await,
+			}
 			continue;
 		}
-		let Some((entity, _, name)) = entity else {
+		let Some(Ok((entity, _, name))) = state else {
 			continue;
 		};
 		if let Some(typed) = field
@@ -1901,10 +2127,31 @@ async fn name_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
 			.filter(|typed| !typed.is_empty() && *typed != name)
 		{
 			// The entity that was clicked, since the press that ended the typing may have picked another.
-			ctx.with(move |shell: &mut Shell| shell.queue(ShellAction::EditEntity(entity, Change::Name(typed))))
-				.await;
+			ctx.with(move |shell: &mut Shell| {
+				shell.edit_entities(vec![(entity, Change::Name(typed))]);
+			})
+			.await;
 		}
 	}
+}
+
+/// Returns the common value of `setting` across all selected entities, or `None` when nothing is selected or selected
+/// entities have differing values (shown as `–`).
+fn shared_value(shell: &Shell, setting: &'static Setting) -> Option<Option<f32>> {
+	let mut entities = shell.selected_entities();
+	let first = setting.value(entities.next()?);
+	for entity in entities {
+		let other = setting.value(entity);
+		let same = match (first, other) {
+			(Some(a), Some(b)) => (a - b).abs() < 1e-3,
+			(None, None) => true,
+			_ => false,
+		};
+		if !same {
+			return None;
+		}
+	}
+	Some(first)
 }
 
 /// The field of `setting`, which takes a typed value or a drag. One axis of a vector shares its row's well with the
@@ -1917,12 +2164,12 @@ async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Set
 	})
 	.await;
 
-	// The selection when the pointer pressed, which a scrub measures from, and the setting's value then.
-	let mut pressed: Option<(SceneEntity, Option<f32>)> = None;
-	// The value shown, `None` before the first frame; the inner `None` is no selection or an unset value.
+	// The selected entities when the pointer pressed, which a scrub measures from, and each entity's value then.
+	let mut pressed: Vec<(SceneEntity, Option<f32>)> = Vec::new();
+	// The value shown, `None` before the first frame; the inner `None` is no selection or mixed values.
 	let mut shown: Option<Option<Option<f32>>> = None;
 	let mut text = String::new();
-	let mut current = ctx.proactive(move |shell: &Shell| shell.selection().map(|entity| setting.value(entity)));
+	let mut current = ctx.proactive(move |shell: &Shell| shared_value(shell, setting));
 	let mut linking = ctx.proactive(docs::linking);
 	loop {
 		let event = select! {
@@ -1940,21 +2187,32 @@ async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Set
 			}
 			Some(kit::Scrub::Pressed) => {
 				pressed = ctx
-					.with(move |shell: &mut Shell| shell.selection().map(|entity| (entity.clone(), setting.value(entity))))
+					.with(move |shell: &mut Shell| {
+						shell
+							.selected_entities()
+							.map(|entity| (entity.clone(), setting.value(entity)))
+							.collect()
+					})
 					.await;
 			}
 			Some(kit::Scrub::Dragged(across)) => {
-				// A value the entity refuses, such as a near plane past the far one, leaves it as it was.
-				if let Some((entity, start)) = &pressed
-					&& let Some(change) = setting.with(entity, Some(setting.scrubbed(*start, across)))
-				{
-					ctx.with(move |shell: &mut Shell| shell.edit_selection(change)).await;
+				// A value an entity refuses, such as a near plane past the far one, leaves it as it was.
+				if !pressed.is_empty() {
+					let edits: Vec<_> = pressed
+						.iter()
+						.filter_map(|(entity, start)| {
+							let change = setting.with(entity, Some(setting.scrubbed(*start, across)))?;
+							Some((entity.handle, change))
+						})
+						.collect();
+					ctx.with(move |shell: &mut Shell| shell.edit_entities(edits)).await;
 				}
 			}
-			Some(kit::Scrub::Released) => pressed = None,
+			Some(kit::Scrub::Released) => pressed.clear(),
 			Some(kit::Scrub::Clicked) => {
-				if let Some((entity, _)) = pressed.take() {
-					type_setting(ctx, &mut field, setting, entity.handle).await;
+				if !pressed.is_empty() {
+					let handles: Vec<_> = pressed.drain(..).map(|(entity, _)| entity.handle).collect();
+					type_setting(ctx, &mut field, setting, handles).await;
 				}
 			}
 			None => {}
@@ -1972,22 +2230,26 @@ async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Set
 	}
 }
 
-/// Reads a typed value into `setting` of `entity`, ignoring unparseable or rejected inputs.
+/// Reads a typed value into `setting` of every entity in `entities`, ignoring unparseable or rejected inputs.
 async fn type_setting(
 	ctx: &mut EvaluationContext<Shell>,
 	field: &mut kit::Field<Shell>,
 	setting: &'static Setting,
-	entity: Handle,
+	entities: Vec<Handle>,
 ) {
 	let Some(value) = field.type_text(typing).await.and_then(|typed| setting.parse(&typed)) else {
 		return;
 	};
-	// The entity that was clicked, as it is now, since the press that ended the typing may have picked another.
+	// The entities that were clicked, as they are now, since the press that ended the typing may have picked others.
 	ctx.with(move |shell: &mut Shell| {
-		let current = shell.scene.iter().find(|scene| scene.handle == entity);
-		if let Some(change) = current.and_then(|current| setting.with(current, value)) {
-			shell.queue(ShellAction::EditEntity(entity, change));
-		}
+		let edits: Vec<_> = entities
+			.into_iter()
+			.filter_map(|handle| {
+				let current = shell.scene.iter().find(|scene| scene.handle == handle)?;
+				Some((handle, setting.with(current, value)?))
+			})
+			.collect();
+		shell.edit_entities(edits);
 	})
 	.await;
 }
@@ -2559,21 +2821,21 @@ mod tests {
 			"It's there, empty, before anything is selected."
 		);
 
-		engine.ctx_mut().selected = Some(handle);
+		engine.ctx_mut().select_one(handle);
 		assert_eq!(
 			settle(&mut engine),
 			(edge, true),
 			"It shows the selected entity in the same place."
 		);
 
-		engine.ctx_mut().selected = None;
+		engine.ctx_mut().clear_selection();
 		assert_eq!(
 			settle(&mut engine),
 			(edge, false),
 			"It empties and stays once nothing is selected."
 		);
 
-		engine.ctx_mut().selected = Some(handle);
+		engine.ctx_mut().select_one(handle);
 		settle(&mut engine);
 		engine.ctx_mut().layers.pop();
 		let (drawer, _) = settle(&mut engine);
@@ -2640,7 +2902,7 @@ mod tests {
 		settle(&mut engine);
 		click(&mut engine, at(200.0, 21.0));
 		settle(&mut engine);
-		assert_eq!(engine.ctx().selected, Some(first));
+		assert_eq!(engine.ctx().selected, vec![first]);
 		assert!(
 			!engine.ctx().slim(),
 			"A pick made as the pointer arrives leaves the whole list open."
@@ -2651,7 +2913,7 @@ mod tests {
 		click(&mut engine, name);
 		assert_eq!(
 			engine.ctx().selected,
-			Some(first),
+			vec![first],
 			"The slim list leaves the drawer its clicks."
 		);
 
@@ -2672,7 +2934,7 @@ mod tests {
 		assert!(!engine.ctx().slim(), "It opens as soon as the pointer is on it.");
 		settle(&mut engine);
 		click(&mut engine, name);
-		assert_eq!(engine.ctx().selected, Some(second), "Once it's open, it takes a pick.");
+		assert_eq!(engine.ctx().selected, vec![second], "Once it's open, it takes a pick.");
 		settle(&mut engine);
 		assert!(!engine.ctx().slim(), "It stays open while the pointer is on it.");
 
@@ -2710,7 +2972,7 @@ mod tests {
 			properties: Vec::new(),
 		});
 		shell.scene_revision = 1;
-		shell.selected = Some(handle);
+		shell.select_one(handle);
 		shell.layers.push(Layer::Scene);
 		let mut engine = Engine::with_context(shell);
 		engine.mount(async |ctx| super::shell(ctx).await);
@@ -2877,7 +3139,7 @@ mod tests {
 		engine.evaluate(size, &allocator);
 		engine.pointer_released(row);
 		settle(&mut engine);
-		assert_eq!(engine.ctx().selected, Some(handles[2]));
+		assert_eq!(engine.ctx().selected, vec![handles[2]]);
 		// The editor pins what's selected, as `EditorState::find_shown` does.
 		let shell = engine.ctx_mut();
 		shell.shown.retain(|&handle| handle != handles[2]);
@@ -3155,5 +3417,58 @@ mod tests {
 			}),
 			0
 		);
+	}
+
+	#[test]
+	fn shell_selection_supports_toggle_range_and_centroid_pivot() {
+		use crate::core::handle::Handle;
+		use crate::editor::scene::SceneEntity;
+		use crate::math::Point;
+		use crate::simulation::space::Transform;
+
+		let mut shell = super::Shell::new(crate::ui::Size::new(800, 600), super::icons::defaults());
+		let handles = [Handle::new(), Handle::new(), Handle::new()];
+		for (index, &handle) in handles.iter().enumerate() {
+			shell.scene.push(SceneEntity {
+				handle,
+				name: format!("Prop {index}"),
+				kind: "Mesh".to_owned(),
+				transform: Transform::from_position(Point::new(index as f32 * 2.0, 0.0, 0.0)),
+				camera: None,
+				light: None,
+				types: Vec::new(),
+				properties: Vec::new(),
+			});
+		}
+		shell.shown = handles.to_vec();
+
+		// Select first, then Shift-range to third selects all three.
+		shell.select_one(handles[0]);
+		shell.select_range(handles[2]);
+		assert_eq!(shell.selected, vec![handles[0], handles[1], handles[2]]);
+		assert_eq!(shell.selection_count(), 3);
+		assert_eq!(
+			shell.selection_pivot().map(|t| t.get_position()),
+			Some(Point::new(2.0, 0.0, 0.0)),
+			"centroid of (0,0,0), (2,0,0), (4,0,0) is (2,0,0)"
+		);
+
+		// Cmd+click toggle removes middle entity; pivot stays centered on the remaining pair.
+		shell.toggle_selection(handles[1]);
+		assert_eq!(shell.selected, vec![handles[0], handles[2]]);
+		assert_eq!(
+			shell.selection_pivot().map(|t| t.get_position()),
+			Some(Point::new(2.0, 0.0, 0.0))
+		);
+
+		// Delete selection removes every selected entity and queues one batch DeleteEntities action.
+		shell.delete_selection();
+		assert!(shell.selected.is_empty());
+		assert_eq!(shell.scene.len(), 1);
+		assert_eq!(shell.scene[0].handle, handles[1]);
+		assert!(matches!(
+			shell.pending.as_slice(),
+			[super::ShellAction::DeleteEntities(deleted)] if deleted == &[handles[0], handles[2]]
+		));
 	}
 }

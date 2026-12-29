@@ -1309,7 +1309,7 @@ impl EditorRuntime {
 					let source =
 						serde_json::json!({ "prefab": { "resource": id }, "components": { "transform": transform } });
 					self.state.adopt_placed(root, root, source, false);
-					self.ui.engine.ctx_mut().selected = Some(level_entity_handle_from_root(root, 0));
+					self.ui.engine.ctx_mut().select_one(level_entity_handle_from_root(root, 0));
 				}
 				Err(error) => toast_failure(
 					&mut self.ui.engine,
@@ -1378,12 +1378,19 @@ impl EditorRuntime {
 					}
 					self.state.history.readdress(&moves);
 					interaction::history::readdress(&mut self.state.applying, &moves);
-					self.ui.engine.ctx_mut().selected = Some(level_entity_handle_from_root(root, 0));
+					let restored = level_entity_handle_from_root(root, 0);
+					let more_spawns = self.state.applying.iter().any(|op| matches!(op.action, Action::Spawn));
+					let additive = more_spawns || !self.ui.engine.ctx().selected.is_empty();
+					self.ui.engine.ctx_mut().select_many([restored], additive);
 					self.state.refresh_scene(&mut self.ui.engine);
 					// Continue any remaining operations queued behind this restore in step_history.
 					while !self.state.applying.is_empty() {
 						let op = self.state.applying.remove(0);
+						let async_restore = matches!(op.action, Action::Spawn);
 						self.state.apply(&mut self.ui.engine, op);
+						if async_restore {
+							break;
+						}
 					}
 				}
 				Err(error) => toast_failure(
@@ -1476,9 +1483,8 @@ impl EditorRuntime {
 				Layer::Carry(interaction::carry::Carry { load: interaction::carry::Load::Spawned { root: of, .. }, .. }) if *of == root
 			)
 		});
-		if shell.selected == Some(level_entity_handle_from_root(root, 0)) {
-			shell.selected = None;
-		}
+		let handle = level_entity_handle_from_root(root, 0);
+		shell.selected.retain(|selected| *selected != handle);
 		self.state.delete(root);
 	}
 }

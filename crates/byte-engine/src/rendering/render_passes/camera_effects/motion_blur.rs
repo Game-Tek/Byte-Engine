@@ -572,6 +572,10 @@ mod tests {
 	/// Blurs every pixel of an image whose every row is `columns`, through the three production stages, for a frame
 	/// whose shutter covers `fraction` of the motion.
 	fn blur(columns: &[Column], fraction: f32) -> Vec<[f32; 4]> {
+		blur_with_cap(columns, fraction, MotionBlurPassSettings::default().taps)
+	}
+
+	fn blur_with_cap(columns: &[Column], fraction: f32, taps: u32) -> Vec<[f32; 4]> {
 		assert_eq!(columns.len(), WIDTH as usize);
 		let row = |texel: &dyn Fn(&Column) -> [f32; 4]| -> Vec<[f32; 4]> {
 			(0..HEIGHT).flat_map(|_| columns.iter().map(texel)).collect()
@@ -610,6 +614,7 @@ mod tests {
 		let gather = program("motion_blur/gather.besl");
 		let mut gather_parameters = gather.buffer("parameters");
 		write_parameters(&mut gather_parameters, fraction, full);
+		gather_parameters.write("taps", Value::U32(taps)).expect("The gather tap limit");
 		let mut gather_neighbors = gather.buffer("neighbor_max");
 		for index in 0..tiles.len() {
 			let value = neighbor_max.read(index).expect("A neighbor max value");
@@ -653,6 +658,14 @@ mod tests {
 				assert_rgba_close(*color, halves([0.0, 0.0])[x].color, 1e-6);
 			}
 		}
+	}
+
+	#[test]
+	fn short_streaks_stop_at_pixel_density_and_long_streaks_use_the_extra_taps() {
+		let short = halves([4.0, 0.0]);
+		assert_eq!(blur_with_cap(&short, 1.0, 8), blur_with_cap(&short, 1.0, 4));
+		let long = halves([16.0, 0.0]);
+		assert_ne!(blur_with_cap(&long, 1.0, 8), blur_with_cap(&long, 1.0, 4));
 	}
 
 	/// A camera pan moves every pixel alike, which the old matrix-only blur left sharp.

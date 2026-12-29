@@ -249,6 +249,34 @@ impl Setting {
 		}
 	}
 
+	/// Whether this setting edits an axis of the entity's scale.
+	pub(crate) fn is_scale(&self) -> bool {
+		matches!(self.target, Target::Scale(_))
+	}
+
+	/// Like [`Self::with`], but for scale settings scales all three axes proportionally so their ratios stay intact.
+	pub(crate) fn with_uniform_scale(&self, entity: &SceneEntity, value: Option<f32>) -> Option<Change> {
+		let Target::Scale(axis) = self.target else {
+			return self.with(entity, value);
+		};
+		let next = value.filter(|value| value.is_finite() && *value != 0.0)?;
+		let mut transform = entity.transform.clone();
+		let current = transform.scale().to_array();
+		let base = current[axis];
+		let mut scaled = if base.abs() > 1e-6 {
+			let ratio = next / base;
+			[current[0] * ratio, current[1] * ratio, current[2] * ratio]
+		} else {
+			[next, next, next]
+		};
+		scaled[axis] = next;
+		if scaled.iter().any(|axis| !axis.is_finite() || *axis == 0.0) {
+			return None;
+		}
+		transform.set_scale(Scale::from_array(scaled));
+		Some(Change::Transform(transform))
+	}
+
 	/// Whether `entity` has this setting at all, set or not: a light setting is there when the light's payload has its
 	/// field, which depends on how the light was authored.
 	pub(crate) fn applies(&self, entity: &SceneEntity) -> bool {
@@ -506,6 +534,18 @@ mod tests {
 			panic!()
 		};
 		assert_eq!(transform.scale().to_array(), [1.0, 1.0, 2.0]);
+
+		// Uniform scale lock preserves the entity's proportions across all three axes.
+		let nonuniform = entity(
+			Transform::new(Point::origin(), Scale::new(1.0, 2.0, 4.0), Orientation::identity()),
+			None,
+		);
+		let [x, _, _] = &TRANSFORM[2].1;
+		assert!(x.with_uniform_scale(&nonuniform, Some(0.0)).is_none());
+		let Some(Change::Transform(scaled)) = x.with_uniform_scale(&nonuniform, Some(2.0)) else {
+			panic!()
+		};
+		assert_eq!(scaled.scale().to_array(), [2.0, 4.0, 8.0]);
 	}
 
 	#[test]

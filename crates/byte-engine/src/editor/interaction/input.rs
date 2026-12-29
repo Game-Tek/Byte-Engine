@@ -118,15 +118,6 @@ fn declare(sink: &mut InputSink, collector: &InputCollector) -> Actions {
 		&FLY_KEYS.map(|(key, push)| ActionBindingDescription::new(key).mapped(push().into())),
 		TickPolicy::WhileActive,
 	);
-	// A fly key pressed during a shortcut goes to this action instead, which nothing reads, so it doesn't fly the camera
-	// when the shortcut key is let go first.
-	sink.create_action(
-		collector,
-		"EditorShortcutKeys",
-		Types::Boolean,
-		&FLY_KEYS.map(|(key, _)| ActionBindingDescription::new(key).with("Keyboard.Shortcut")),
-		TickPolicy::OnChange,
-	);
 	// One action for each key the bindings listen for, named after the key.
 	let keys = Key::LISTENED
 		.iter()
@@ -200,8 +191,8 @@ mod tests {
 		SeatHandle, TriggerReference, Value, utils::register_keyboard_device_class, utils::register_pointer_device_class,
 	};
 
-	/// Plays keys through the editor's actions, one per tick, and returns the shortcut keys pressed, and whether the camera
-	/// was ever pushed.
+	/// Plays keys through the editor's actions, one per tick, and returns the shortcut keys pressed, and whether the
+	/// camera was ever pushed.
 	fn play(keys: &[(&'static str, bool)]) -> (Vec<Key>, bool) {
 		let mut collector = InputCollector::new();
 		register_pointer_device_class(&mut collector);
@@ -230,26 +221,22 @@ mod tests {
 	}
 
 	#[test]
-	fn a_key_pressed_with_the_shortcut_key_never_flies_the_camera() {
+	fn fly_keys_emit_fly_vectors_while_editor_state_gates_them_on_right_click() {
 		for (key, _) in FLY_KEYS {
-			let (_, flew) = play(&[
-				("Keyboard.Shortcut", true),
-				(key, true),
-				("Keyboard.Shortcut", false),
-				(key, false),
-			]);
-			assert!(!flew, "{key}");
+			let (_, flew) = play(&[(key, true), (key, false)]);
+			assert!(flew, "{key}");
 		}
 	}
 
 	#[test]
-	fn a_shortcuts_letter_presses_its_key_with_the_shortcut_key_and_flies_without_it() {
-		let shortcut = play(&[
+	fn s_reports_its_key_both_alone_and_with_the_shortcut_modifier() {
+		let (pressed_with_cmd, _) = play(&[
 			("Keyboard.Shortcut", true),
 			("Keyboard.S", true),
 			("Keyboard.Shortcut", false),
 		]);
-		assert_eq!(shortcut, (vec![Key::S], false));
-		assert_eq!(play(&[("Keyboard.S", true)]), (vec![], true));
+		assert_eq!(pressed_with_cmd, vec![Key::S]);
+		let (pressed_alone, _) = play(&[("Keyboard.S", true), ("Keyboard.S", false)]);
+		assert_eq!(pressed_alone, vec![Key::S]);
 	}
 }

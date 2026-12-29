@@ -61,6 +61,7 @@ pub(super) async fn hint_bar(ctx: &mut EvaluationContext<Shell>) {
 					scene: true,
 					dragging: dragged.is_some(),
 					grabbing: shell.grab.is_some(),
+					looking: false,
 					tool: shell.active_tool(),
 					selected: shell.selection().is_some(),
 				};

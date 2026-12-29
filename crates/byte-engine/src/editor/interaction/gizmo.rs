@@ -842,7 +842,7 @@ impl Drag {
 	}
 
 	/// The selection changed by exactly `amount`: moved that many meters along the drag's first free axis, which is X
-	/// for the center, or turned that many degrees around a ring's. `None` for a drag that scales.
+	/// for the center, turned that many degrees around a ring's axis, or scaled by that factor along the masked axes.
 	pub(crate) fn by(&self, amount: f32) -> Option<Transform> {
 		let mut transform = self.start.clone();
 		let along = match self.motion {
@@ -852,7 +852,13 @@ impl Drag {
 				transform.set_orientation(turned(self.start.get_orientation(), axis, amount.to_radians())?);
 				return Some(transform);
 			}
-			Motion::Stretch { .. } => return None,
+			Motion::Stretch { mask, .. } => {
+				let factor = amount.max(MIN_STRETCH);
+				let scale = self.start.scale().into_maths();
+				let scaled = Vec3f::new(1.0, 1.0, 1.0) + mask * (factor - 1.0);
+				transform.set_scale(Scale::from_maths(scale * scaled));
+				return Some(transform);
+			}
 		};
 		let position = self.start.get_position().into_maths() + along * amount;
 		transform.set_position(Point::from_maths(position));
@@ -871,14 +877,32 @@ impl Drag {
 		Some(snap.round(degrees, config.step(Tool::Rotate)))
 	}
 
-	/// How far `to` is from where the drag began, in meters: signed along an axis handle's axis, and in a straight line
-	/// for a plane or the center.
+	/// How far `to` is from where the drag began: meters for a move, or scale factor for a scale drag.
 	pub(crate) fn distance(&self, to: &Transform) -> f32 {
+		if let Motion::Stretch { mask, .. } = self.motion {
+			let start = self.start.scale().to_array();
+			let now = to.scale().to_array();
+			for axis in 0..3 {
+				if mask[axis] > 0.5 && start[axis].abs() > 1e-6 {
+					return now[axis] / start[axis];
+				}
+			}
+			return 1.0;
+		}
 		let moved = to.get_position().into_maths() - self.start.get_position().into_maths();
 		match self.motion {
 			Motion::Axis { axis, .. } => maths_rs::dot(moved, axis),
 			_ => maths_rs::length(moved),
 		}
+	}
+
+	/// Per-axis handle stretch for a typed scale `factor`, or `None` for non-scale drags.
+	pub(crate) fn stretch_by(&self, factor: f32) -> Option<[f32; 3]> {
+		let Motion::Stretch { mask, .. } = self.motion else {
+			return None;
+		};
+		let factor = factor.max(MIN_STRETCH);
+		Some([0, 1, 2].map(|axis| 1.0 + mask[axis] * (factor - 1.0)))
 	}
 
 	/// Per-axis handle stretch for [`State::stretch`] while scaling with default step size, or `None` for other tools.
@@ -964,23 +988,36 @@ impl Placement {
 				let direction = projected / maths_rs::length(projected).max(0.0001);
 				let mut mask = Vec3f::new(0.0, 0.0, 0.0);
 				mask[axis] = 1.0;
+				let distance = maths_rs::length(from_center);
+				// A keyboard grab starts at the center, where one arrow length doubles scale.
+				let base = if distance < MIN_STRETCH_PIXELS {
+					ARROW_PIXELS
+				} else {
+					maths_rs::dot(from_center, direction).max(MIN_STRETCH_PIXELS)
+				};
 				Motion::Stretch {
 					mask,
 					pixel: p,
 					direction,
-					base: maths_rs::dot(from_center, direction).max(MIN_STRETCH_PIXELS),
+					base,
 				}
 			}
-			// A plane handle scales its two axes by how far the pointer moves away from the center.
+			// A plane handle scales its two axes by how far the pointer moves away from the center; a keyboard grab
+			// starts at the center and uses the same right/up diagonal as the center dot.
 			(Tool::Scale, Part::PlaneX | Part::PlaneY | Part::PlaneZ) => {
 				let mut mask = Vec3f::new(1.0, 1.0, 1.0);
 				mask[axis] = 0.0;
 				let distance = maths_rs::length(from_center);
+				let (direction, base) = if distance < MIN_STRETCH_PIXELS {
+					(Vec2f::new(FRAC_1_SQRT_2, -FRAC_1_SQRT_2), ARROW_PIXELS * FRAC_1_SQRT_2)
+				} else {
+					(from_center / distance, distance)
+				};
 				Motion::Stretch {
 					mask,
 					pixel: p,
-					direction: from_center / distance.max(0.0001),
-					base: distance.max(MIN_STRETCH_PIXELS),
+					direction,
+					base,
 				}
 			}
 			// Center dot scales uniformly along right/up; moving one arrow length doubles scale.

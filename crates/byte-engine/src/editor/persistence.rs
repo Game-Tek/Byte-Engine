@@ -36,6 +36,8 @@ pub(crate) struct PersistentState {
 pub(crate) struct GizmoSettings {
 	/// What the gizmo does to the selection.
 	pub(crate) tool: Tool,
+	/// Whether Move and Rotate gizmos use the selection's local axes instead of the world's.
+	pub(crate) local: bool,
 	/// How its drags snap.
 	pub(crate) snap: SnapConfig,
 }
@@ -156,6 +158,7 @@ mod tests {
 		Tool::ALL.into_iter().for_each(|tool| snap.cycle_step(tool));
 		GizmoSettings {
 			tool: Tool::Rotate,
+			local: true,
 			snap,
 		}
 	}

@@ -38,6 +38,10 @@ pub(crate) enum Key {
 	X,
 	Y,
 	Z,
+	Num1,
+	Num2,
+	Num3,
+	Delete,
 	Tab,
 	Up,
 	Down,
@@ -51,7 +55,7 @@ pub(crate) enum Key {
 
 impl Key {
 	/// Every key the editor makes an action for, the ones with a [`Self::binding`].
-	pub(crate) const LISTENED: [Key; 24] = [
+	pub(crate) const LISTENED: [Key; 28] = [
 		Key::Cmd,
 		Key::Shift,
 		Key::Alt,
@@ -70,6 +74,10 @@ impl Key {
 		Key::X,
 		Key::Y,
 		Key::Z,
+		Key::Num1,
+		Key::Num2,
+		Key::Num3,
+		Key::Delete,
 		Key::Tab,
 		Key::Up,
 		Key::Down,
@@ -79,7 +87,7 @@ impl Key {
 	];
 
 	/// What the key's action binds, or `None` for the release and the click, which the drag answers. The keys only
-	/// shortcuts use bind as combinations with [`Self::Cmd`], which keeps them from also flying the camera.
+	/// shortcuts use bind as combinations with [`Self::Cmd`].
 	pub(crate) fn binding(self) -> Option<ActionBindingDescription> {
 		let shortcut = |input: &'static str| ActionBindingDescription::new(input).with("Keyboard.Shortcut");
 		Some(match self {
@@ -90,18 +98,22 @@ impl Key {
 			Key::C => shortcut("Keyboard.C"),
 			Key::D => shortcut("Keyboard.D"),
 			Key::E => shortcut("Keyboard.E"),
-			// These work alone too, and none is a fly key.
+			// These work alone too; fly keys require right-click held on the viewport.
 			Key::K => ActionBindingDescription::new("Keyboard.K"),
 			Key::P => ActionBindingDescription::new("Keyboard.P"),
 			Key::F => ActionBindingDescription::new("Keyboard.F"),
 			Key::G => ActionBindingDescription::new("Keyboard.G"),
 			Key::R => ActionBindingDescription::new("Keyboard.R"),
+			Key::S => ActionBindingDescription::new("Keyboard.S"),
 			Key::X => ActionBindingDescription::new("Keyboard.X"),
 			Key::Y => ActionBindingDescription::new("Keyboard.Y"),
 			Key::Z => ActionBindingDescription::new("Keyboard.Z"),
+			Key::Num1 => ActionBindingDescription::new("Keyboard.Num1"),
+			Key::Num2 => ActionBindingDescription::new("Keyboard.Num2"),
+			Key::Num3 => ActionBindingDescription::new("Keyboard.Num3"),
+			Key::Delete => ActionBindingDescription::new("Keyboard.Delete"),
 			Key::Tab => ActionBindingDescription::new("Keyboard.Tab"),
 			Key::Period => shortcut("Keyboard.Period"),
-			Key::S => shortcut("Keyboard.S"),
 			Key::V => shortcut("Keyboard.V"),
 			Key::Up => ActionBindingDescription::new("Keyboard.Up"),
 			Key::Down => ActionBindingDescription::new("Keyboard.Down"),
@@ -133,6 +145,10 @@ impl Key {
 			Key::X => "X",
 			Key::Y => "Y",
 			Key::Z => "Z",
+			Key::Num1 => "1",
+			Key::Num2 => "2",
+			Key::Num3 => "3",
+			Key::Delete => "Del",
 			Key::Tab => "Tab",
 			Key::Up => "Up",
 			Key::Down => "Down",
@@ -149,7 +165,7 @@ impl Key {
 		matches!(self, Key::Cmd | Key::Shift | Key::Alt)
 	}
 
-	fn bit(self) -> u32 {
+	fn bit(self) -> u64 {
 		1 << self as u32
 	}
 }
@@ -157,7 +173,7 @@ impl Key {
 /// The `Held` struct is the set of keys held down, which the editor keeps as their actions report presses and
 /// releases.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Held(u32);
+pub(crate) struct Held(u64);
 
 impl Held {
 	pub(crate) fn of(keys: &[Key]) -> Self {
@@ -195,8 +211,10 @@ pub(crate) struct Situation<'a> {
 	pub(crate) scene: bool,
 	/// Whether a gizmo drag is under way.
 	pub(crate) dragging: bool,
-	/// Whether that drag is a grab G or R started, which follows the pointer with no button held.
+	/// Whether that drag is a grab G, R, or S started, which follows the pointer with no button held.
 	pub(crate) grabbing: bool,
+	/// Whether the user is holding right-click on the viewport to steer the camera.
+	pub(crate) looking: bool,
 	/// The gizmo's tool.
 	pub(crate) tool: Tool,
 	/// Whether an entity of the scene is selected.
@@ -210,7 +228,7 @@ impl Situation<'_> {
 
 	/// Whether the main window's scene takes the keys.
 	fn on_scene(&self) -> bool {
-		self.scene && matches!(self.top(), Some(Layer::Scene))
+		self.scene && !self.looking && matches!(self.top(), Some(Layer::Scene))
 	}
 }
 
@@ -321,8 +339,8 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 	&SNAP_FINELY,
 	&CARRY,
 	&shows(&[Key::Release], "Finish", |s| dragging(s) && !s.grabbing),
-	// A move or a turn without the gizmo, with Blender's keys. Each key also takes over from the other. The rows that
-	// only show stand for the ones that run, so the hint bar lists the axes' keys together.
+	// A move, turn, or scale without the gizmo, with Blender's keys. Each key also takes over from the others. The rows
+	// that only show stand for the ones that run, so the hint bar lists the axes' keys together.
 	&runs(
 		&[Key::G],
 		"Move",
@@ -335,8 +353,39 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 		|s| grabs(s, Tool::Rotate),
 		|editor, engine| editor.start_grab(engine, Tool::Rotate),
 	),
+	&runs(
+		&[Key::S],
+		"Scale",
+		|s| grabs(s, Tool::Scale),
+		|editor, engine| editor.start_grab(engine, Tool::Scale),
+	),
 	&shows(&[Key::X, Key::Y, Key::Z], "Axis", grabbing),
-	&shows(&[Key::Shift, Key::X, Key::Y, Key::Z], "Plane", |s| grabbing(s) && s.tool == Tool::Move),
+	&shows(&[Key::Shift, Key::X, Key::Y, Key::Z], "Plane", |s| grabbing(s) && s.tool != Tool::Rotate),
+	// Gizmo tool shortcuts (1 Move, 2 Rotate, 3 Scale) and entity deletion while not dragging or typing.
+	&runs(
+		&[Key::Num1],
+		"Move tool",
+		|s| s.on_scene() && !s.dragging,
+		|_, engine| engine.ctx_mut().tool = Tool::Move,
+	),
+	&runs(
+		&[Key::Num2],
+		"Rotate tool",
+		|s| s.on_scene() && !s.dragging,
+		|_, engine| engine.ctx_mut().tool = Tool::Rotate,
+	),
+	&runs(
+		&[Key::Num3],
+		"Scale tool",
+		|s| s.on_scene() && !s.dragging,
+		|_, engine| engine.ctx_mut().tool = Tool::Scale,
+	),
+	&runs(
+		&[Key::Delete],
+		"Delete",
+		|s| s.on_scene() && !s.dragging && s.selected,
+		|_, engine| engine.ctx_mut().delete_selection(),
+	),
 	&shows(&[Key::Shift, Key::Tab], "Snap on/off", grabbing),
 	&shows(&[Key::Click], "Finish", grabbing),
 	&shows(&[Key::Escape], "Cancel", grabbing),
@@ -658,6 +707,7 @@ mod tests {
 			scene: true,
 			dragging: false,
 			grabbing: false,
+			looking: false,
 			tool: Tool::Move,
 			selected: false,
 		}

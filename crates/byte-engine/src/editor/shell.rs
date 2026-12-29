@@ -99,6 +99,7 @@ pub(crate) enum ShellAction {
 	StepFrame,
 	ToggleSnap,
 	ToggleSnapGrid,
+	ToggleSpace,
 	CycleSnapStep,
 }
 
@@ -138,6 +139,10 @@ pub struct Shell {
 	pub(crate) layers: Layers,
 	/// What the gizmo does to the selection, as the toolbar picked it.
 	pub(crate) tool: Tool,
+	/// Whether Move and Rotate gizmos use the selection's local axes instead of the world's.
+	pub(crate) local: bool,
+	/// Whether editing one axis of Scale in the entity drawer scales X, Y, and Z proportionally.
+	pub(crate) scale_locked: bool,
 	/// Persistent gizmo snap settings (toggle, world-grid mode, and per-tool step preset).
 	pub(crate) snap: SnapConfig,
 	/// Whether world simulation time is currently paused, synced from [`DefaultInspector::time`].
@@ -211,6 +216,8 @@ impl Shell {
 			shown: Vec::new(),
 			layers: Layers::default(),
 			tool: Tool::Move,
+			local: false,
+			scale_locked: false,
 			snap: SnapConfig::default(),
 			paused: false,
 			pending: smallvec::SmallVec::new(),
@@ -244,7 +251,7 @@ impl Shell {
 	}
 
 	/// Removes every selected entity from local state immediately and queues their deletion for the game.
-	fn delete_selection(&mut self) {
+	pub(crate) fn delete_selection(&mut self) {
 		if self.selected.is_empty() {
 			return;
 		}
@@ -432,6 +439,8 @@ const SEARCH_HEIGHT: f32 = FIELD_HEIGHT + INSET * 2.0;
 const DELETE_SIZE: f32 = 24.0;
 /// The width of the name before each row of the transform block, with the gap after it.
 const ROW_LABEL_WIDTH: f32 = 54.0;
+/// The size of the uniform-scale lock toggle beside the Scale label.
+const SCALE_LOCK_SIZE: f32 = 20.0;
 /// The size of the icon on a list's row.
 const ICON_SIZE: f32 = 14.0;
 const TOOL_WIDTH: f32 = 64.0;
@@ -440,10 +449,14 @@ pub(crate) const TOOL_HEIGHT: f32 = 26.0;
 const TOOLBAR_INSET: f32 = 4.0;
 const TOOLBAR_HEIGHT: f32 = TOOL_HEIGHT + TOOLBAR_INSET * 2.0;
 /// The width of one of the gizmo toolbar's buttons, which fill it edge to edge.
-const TOOL_TAB_WIDTH: f32 = 72.0;
+const TOOL_TAB_WIDTH: f32 = 88.0;
 /// The size of the gizmo toolbar without its name: its tools side by side, over the pane the chosen one opens into.
 const TOOLS_WIDTH: f32 = TOOL_TAB_WIDTH * Tool::ALL.len() as f32;
 const TOOLS_HEIGHT: f32 = TOOLBAR_HEIGHT + OPTIONS_HEIGHT;
+/// Gap between buttons in the gizmo toolbar's options pane.
+const OPTION_GAP: f32 = 4.0;
+/// Width of each of the four option buttons (`Snap`, step, `World`/`Local`, `Rel`/`Grid`) inside the options pane.
+const OPTION_WIDTH: f32 = (TOOLS_WIDTH - TOOLBAR_INSET * 2.0 - OPTION_GAP * 3.0) / 4.0;
 /// The height of a button in the gizmo toolbar's pane, which leaves room under its label for [`toggle_bars`].
 const OPTION_HEIGHT: f32 = 34.0;
 /// The height of the gizmo toolbar's pane, with the same room around its buttons as a toolbar has.
@@ -1956,7 +1969,18 @@ async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationCon
 			.element(("row", row))
 			.container(|c| c.width(width.into()).height(FIELD_HEIGHT.into()))
 			.await;
-		let mut line = docs::labelled_row(&mut place, label, settings[0].docs(), [width, FIELD_HEIGHT], ROW_LABEL_WIDTH).await;
+		let is_scale = settings[0].is_scale();
+		let label_width = if is_scale {
+			ROW_LABEL_WIDTH - SCALE_LOCK_SIZE
+		} else {
+			ROW_LABEL_WIDTH
+		};
+		let mut line = docs::labelled_row(&mut place, label, settings[0].docs(), [width, FIELD_HEIGHT], label_width).await;
+		if is_scale {
+			line.element("lock")
+				.component(async |ctx| scale_lock_button(ctx).await)
+				.await;
+		}
 		let mut vector = line
 			.element("vector")
 			.container(|c| {
@@ -2198,14 +2222,19 @@ async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Set
 			Some(kit::Scrub::Dragged(across)) => {
 				// A value an entity refuses, such as a near plane past the far one, leaves it as it was.
 				if !pressed.is_empty() {
-					let edits: Vec<_> = pressed
-						.iter()
-						.filter_map(|(entity, start)| {
-							let change = setting.with(entity, Some(setting.scrubbed(*start, across)))?;
-							Some((entity.handle, change))
-						})
-						.collect();
-					ctx.with(move |shell: &mut Shell| shell.edit_entities(edits)).await;
+					let edits_ref = &pressed;
+					ctx.with(move |shell: &mut Shell| {
+						let uniform = shell.scale_locked;
+						let edits: Vec<_> = edits_ref
+							.iter()
+							.filter_map(|(entity, start)| {
+								let next = Some(setting.scrubbed(*start, across));
+								Some((entity.handle, setting_change(setting, entity, next, uniform)?))
+							})
+							.collect();
+						shell.edit_entities(edits);
+					})
+					.await;
 				}
 			}
 			Some(kit::Scrub::Released) => pressed.clear(),
@@ -2242,16 +2271,48 @@ async fn type_setting(
 	};
 	// The entities that were clicked, as they are now, since the press that ended the typing may have picked others.
 	ctx.with(move |shell: &mut Shell| {
+		let uniform = shell.scale_locked;
 		let edits: Vec<_> = entities
 			.into_iter()
 			.filter_map(|handle| {
 				let current = shell.scene.iter().find(|scene| scene.handle == handle)?;
-				Some((handle, setting.with(current, value)?))
+				Some((handle, setting_change(setting, current, value, uniform)?))
 			})
 			.collect();
 		shell.edit_entities(edits);
 	})
 	.await;
+}
+
+/// Computes the entity change for `setting`, applying proportional uniform scaling when `scale_locked` is enabled.
+fn setting_change(setting: &Setting, entity: &SceneEntity, value: Option<f32>, scale_locked: bool) -> Option<Change> {
+	if scale_locked && setting.is_scale() {
+		setting.with_uniform_scale(entity, value)
+	} else {
+		setting.with(entity, value)
+	}
+}
+
+/// Toggle button on the Scale row locking uniform proportional scaling across X, Y, and Z.
+async fn scale_lock_button(ctx: &mut EvaluationContext<Shell>) {
+	let icon = find_icon(ctx, icons::LOCK_SCALE).await;
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Icon(&icon, 12.0), |c| {
+		c.width(SCALE_LOCK_SIZE.into())
+			.height(FIELD_HEIGHT.into())
+			.label("Lock uniform scale")
+	})
+	.await;
+	let mut locked = ctx.proactive(|shell: &Shell| shell.scale_locked);
+	loop {
+		let now = select! {
+			_ = button.clicked() => None,
+			locked = locked.next() => Some(*locked),
+		};
+		match now {
+			None => ctx.with(|shell: &mut Shell| shell.scale_locked = !shell.scale_locked).await,
+			Some(on) => button.set_chosen(on).await,
+		}
+	}
 }
 
 /// Floating gizmo toolbar that slides in while an entity is selected and out otherwise; see [`drawer::head`]. Its name
@@ -2317,8 +2378,7 @@ async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 			c.width(Sizing::full())
 				.height(OPTIONS_HEIGHT.into())
 				.padding(TOOLBAR_INSET, 0.0)
-				// Each button is centered under the tool over it.
-				.flow(flow::centered_row_with_gap(TOOL_TAB_WIDTH - TOOL_WIDTH))
+				.flow(flow::centered_row_with_gap(OPTION_GAP as u32))
 		})
 		.await;
 	options
@@ -2328,6 +2388,10 @@ async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 	options
 		.element("snap_step")
 		.component(async |ctx| snap_step_button(ctx).await)
+		.await;
+	options
+		.element("space_toggle")
+		.component(async |ctx| space_toggle_button(ctx).await)
 		.await;
 	options
 		.element("snap_grid")
@@ -2526,7 +2590,7 @@ async fn step_button(ctx: &mut EvaluationContext<Shell>) {
 /// now, so holding Cmd, which inverts the setting, inverts the button too until it's let go.
 async fn snap_toggle_button(ctx: &mut EvaluationContext<Shell>) {
 	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Label("Snap"), |c| {
-		c.width(TOOL_WIDTH.into()).height(OPTION_HEIGHT.into())
+		c.width(OPTION_WIDTH.into()).height(OPTION_HEIGHT.into())
 	})
 	.await;
 	let mut bars = toggle_bars(&mut button.element).await;
@@ -2588,7 +2652,7 @@ async fn toggle_bars(button: &mut EvaluationContext<Shell>) -> [EvaluationContex
 /// Step-size cycler inside [`toolbar`] showing and cycling the active tool's snap increment.
 async fn snap_step_button(ctx: &mut EvaluationContext<Shell>) {
 	let mut button = kit::Button::declare(ctx, "button", kit::Look::Quiet(TEXT), kit::Face::Label("1 m"), |c| {
-		c.width(TOOL_WIDTH.into()).height(OPTION_HEIGHT.into())
+		c.width(OPTION_WIDTH.into()).height(OPTION_HEIGHT.into())
 	})
 	.await;
 	let mut label = ctx.proactive(|shell: &Shell| shell.snap.step_label(shell.active_tool()));
@@ -2604,11 +2668,38 @@ async fn snap_step_button(ctx: &mut EvaluationContext<Shell>) {
 	}
 }
 
+/// Toggle button inside [`toolbar`] switching Move and Rotate gizmos between World and Local axes.
+/// Hidden while Scale is active, since Scale always operates along the selection's local axes.
+async fn space_toggle_button(ctx: &mut EvaluationContext<Shell>) {
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Label("World"), |c| {
+		c.width(OPTION_WIDTH.into()).height(OPTION_HEIGHT.into())
+	})
+	.await;
+	let mut space = ctx.proactive(|shell: &Shell| (shell.local, shell.active_tool() != Tool::Scale));
+	loop {
+		let now = select! {
+			_ = button.clicked() => None,
+			space = space.next() => Some(*space),
+		};
+		match now {
+			None => ctx.with(|shell: &mut Shell| shell.queue(ShellAction::ToggleSpace)).await,
+			Some((local, shown)) => {
+				button.set_label(if local { "Local" } else { "World" }).await;
+				button.set_chosen(local).await;
+				button
+					.element
+					.update_container(|c| c.opacity(if shown { 1.0 } else { 0.0 }).hit_testable(shown))
+					.await;
+			}
+		}
+	}
+}
+
 /// Toggle button inside [`toolbar`] switching Move snapping between absolute world grid (`Grid`) and relative steps
 /// (`Rel`). Only the Move tool's pane shows it, since the other tools have no grid.
 async fn snap_grid_button(ctx: &mut EvaluationContext<Shell>) {
 	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Label("Rel"), |c| {
-		c.width(TOOL_WIDTH.into()).height(OPTION_HEIGHT.into())
+		c.width(OPTION_WIDTH.into()).height(OPTION_HEIGHT.into())
 	})
 	.await;
 	let mut grid = ctx.proactive(|shell: &Shell| (shell.snap.grid, shell.active_tool() == Tool::Move));

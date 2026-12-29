@@ -6,7 +6,7 @@
 //! rules are specified in [Moving and rotating with the keyboard](/docs/reference/editor/keyboard-transform).
 
 use crate::core::handle::Handle;
-use crate::editor::interaction::gizmo::{Drag, Part};
+use crate::editor::interaction::gizmo::{Drag, Part, Tool};
 use crate::math::{Point, Scale, Vector};
 use crate::simulation::space::Transform;
 
@@ -120,14 +120,14 @@ impl Grab {
 		(!self.typed.is_empty()).then(|| self.typed.parse().unwrap_or(0.0))
 	}
 
-	/// What the grab does, as the shell says it, such as `Move 1.25 m along X` or `Rotate 45.0° around Y`. `amount` is
-	/// in meters or degrees, and the axes are the entity's own when `local`.
-	pub(crate) fn label(&self, part: Part, local: bool, amount: f32) -> String {
-		let turns = matches!(part, Part::RingX | Part::RingY | Part::RingZ | Part::RingView);
-		let (verb, unit, along, decimals) = if turns {
-			("Rotate", "°", "around", 1)
-		} else {
-			("Move", " m", "along", 2)
+	/// What the grab does, as the shell says it, such as `Move 1.25 m along X`, `Rotate 45.0° around Y`, or
+	/// `Scale 1.50× along X`. `amount` is in meters, degrees, or scale factor, and the axes are the entity's own when
+	/// `local`.
+	pub(crate) fn label(&self, tool: Tool, part: Part, local: bool, amount: f32) -> String {
+		let (verb, unit, along, decimals) = match tool {
+			Tool::Rotate => ("Rotate", "°", "around", 1),
+			Tool::Move => ("Move", " m", "along", 2),
+			Tool::Scale => ("Scale", "×", "along", 2),
 		};
 		let typed = !self.typed.is_empty();
 		let amount = if typed {
@@ -142,23 +142,34 @@ impl Grab {
 			Part::PlaneX => "Y and Z",
 			Part::PlaneY => "X and Z",
 			Part::PlaneZ => "X and Y",
-			// A typed distance needs a direction, and an unlocked move takes X.
-			Part::Center if typed => "X",
+			// A typed move distance needs a direction (X); a typed scale scales uniformly.
+			Part::Center if typed && tool == Tool::Move => "X",
 			Part::Center | Part::RingView => return format!("{verb} {amount}{unit}"),
 		};
-		let local = if local { "local " } else { "" };
+		let local = if local && tool != Tool::Scale { "local " } else { "" };
 		format!("{verb} {amount}{unit} {along} {local}{axes}")
 	}
 }
 
-/// What locking a grab to `asked` does while it's locked to `part`, along the entity's own axes when `local`: the
-/// part it drags next, and whether along the entity's own axes. Asking again goes from the world's axes to the
-/// entity's, and then back to `free`, the part of no lock.
-pub(crate) fn next_lock(part: Part, local: bool, asked: Part, free: Part) -> (Part, bool) {
-	match (part == asked, local) {
-		(false, _) => (asked, false),
-		(true, false) => (asked, true),
-		(true, true) => (free, false),
+/// What locking a grab of `tool` to `asked` does while it's locked to `part`, along the entity's own axes when
+/// `local`, with toolbar default `base_local`: the part it drags next, and whether along the entity's own axes.
+/// For Move and Rotate, asking again toggles between `base_local` and its opposite, then back to `free`.
+/// For Scale (which always scales along local axes), asking again unlocks back to `free`.
+pub(crate) fn next_lock(
+	tool: Tool,
+	part: Part,
+	local: bool,
+	asked: Part,
+	free: Part,
+	base_local: bool,
+) -> (Part, bool) {
+	if tool == Tool::Scale {
+		return if part == asked { (free, base_local) } else { (asked, base_local) };
+	}
+	match (part == asked, local == base_local) {
+		(false, _) => (asked, base_local),
+		(true, true) => (asked, !base_local),
+		(true, false) => (free, base_local),
 	}
 }
 
@@ -189,15 +200,34 @@ mod tests {
 
 	#[test]
 	fn a_lock_goes_from_the_worlds_axis_to_the_entitys_to_none() {
-		let world = next_lock(Part::Center, false, Part::AxisX, Part::Center);
+		let world = next_lock(Tool::Move, Part::Center, false, Part::AxisX, Part::Center, false);
 		assert_eq!(world, (Part::AxisX, false));
-		let own = next_lock(world.0, world.1, Part::AxisX, Part::Center);
+		let own = next_lock(Tool::Move, world.0, world.1, Part::AxisX, Part::Center, false);
 		assert_eq!(own, (Part::AxisX, true));
-		assert_eq!(next_lock(own.0, own.1, Part::AxisX, Part::Center), (Part::Center, false));
 		assert_eq!(
-			next_lock(own.0, own.1, Part::PlaneY, Part::Center),
+			next_lock(Tool::Move, own.0, own.1, Part::AxisX, Part::Center, false),
+			(Part::Center, false)
+		);
+		assert_eq!(
+			next_lock(Tool::Move, own.0, own.1, Part::PlaneY, Part::Center, false),
 			(Part::PlaneY, false),
 			"another key starts over"
+		);
+		// Starting from toolbar Local space goes Local -> World -> unlocked Local.
+		let local_first = next_lock(Tool::Move, Part::Center, true, Part::AxisX, Part::Center, true);
+		assert_eq!(local_first, (Part::AxisX, true));
+		let world_second = next_lock(Tool::Move, local_first.0, local_first.1, Part::AxisX, Part::Center, true);
+		assert_eq!(world_second, (Part::AxisX, false));
+		assert_eq!(
+			next_lock(Tool::Move, world_second.0, world_second.1, Part::AxisX, Part::Center, true),
+			(Part::Center, true)
+		);
+		// Scale always uses local axes, so pressing the same axis twice unlocks immediately.
+		let scale_x = next_lock(Tool::Scale, Part::Center, false, Part::AxisX, Part::Center, false);
+		assert_eq!(scale_x, (Part::AxisX, false));
+		assert_eq!(
+			next_lock(Tool::Scale, scale_x.0, scale_x.1, Part::AxisX, Part::Center, false),
+			(Part::Center, false)
 		);
 	}
 

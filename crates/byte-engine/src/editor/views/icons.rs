@@ -15,6 +15,8 @@ pub type Icons<'a> = &'a [(&'static str, &'static str)];
 
 /// The button in the scene panel that deletes the selected entity.
 pub const DELETE_ENTITY: &str = "delete-entity";
+/// The button on the Scale row that locks uniform scaling across X, Y, and Z.
+pub const LOCK_SCALE: &str = "lock-scale";
 /// The button that dismisses a toast.
 pub const CLOSE_TOAST: &str = "close-toast";
 /// The button on a graph node that removes the node.
@@ -89,8 +91,9 @@ pub const FIND_ENTITY: &str = "find-entity";
 pub const FOCUS_ENTITY: &str = "focus-entity";
 
 /// Every purpose the editor draws an icon for.
-pub const PURPOSES: [&str; 37] = [
+pub const PURPOSES: [&str; 38] = [
 	DELETE_ENTITY,
+	LOCK_SCALE,
 	CLOSE_TOAST,
 	REMOVE_NODE,
 	TOAST_DONE,
@@ -162,6 +165,7 @@ pub(crate) fn find<'a>(icons: &'a [(&'static str, Vector)], purpose: &str) -> &'
 pub(crate) fn own(purpose: &str) -> Vector {
 	match purpose {
 		DELETE_ENTITY => trash_can(),
+		LOCK_SCALE => padlock(),
 		CLOSE_TOAST | REMOVE_NODE => cross(),
 		TOAST_DONE => badge(
 			&rectangle([1.0, 1.0, 23.0, 23.0], 11.0),
@@ -206,6 +210,15 @@ pub(crate) fn own(purpose: &str) -> Vector {
 		SEARCH_SCENE => magnifier(),
 		_ => tiles(),
 	}
+}
+
+/// A padlock: a shackle in the place's color behind a glass body.
+fn padlock() -> Vector {
+	let mut shackle = Vec::new();
+	outline(&mut shackle, &rectangle([6.5, 2.0, 17.5, 13.0], 5.5), 0.0);
+	outline(&mut shackle, &rectangle([9.0, 4.5, 15.0, 13.0], 3.0), 0.0);
+	let body = rectangle([4.0, 10.5, 20.0, 22.0], 3.0);
+	picture(VectorLayer::plain(shackle, FillRule::EvenOdd), glass(&body, &[], CLEAR))
 }
 
 /// A trash can: a lid with a handle, in the place's color, behind a glass can with two slats cut out of it.

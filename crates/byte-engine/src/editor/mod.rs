@@ -423,8 +423,9 @@ impl EditorRuntime {
 		let default_icons = views::icons::defaults();
 		let mut engine = Engine::with_context(Shell::new(viewport, default_icons.clone()));
 		engine.set_waker(waker.clone().into());
-		let GizmoSettings { tool, snap } = persistent.gizmo;
-		(engine.ctx_mut().tool, engine.ctx_mut().snap) = (tool, snap);
+		let GizmoSettings { tool, local, snap } = persistent.gizmo;
+		let shell = engine.ctx_mut();
+		(shell.tool, shell.local, shell.snap) = (tool, local, snap);
 		engine.mount(async |root| shell::shell(root).await);
 		Self {
 			ui: WindowUi::new(engine),
@@ -1223,7 +1224,7 @@ impl EditorState {
 			Value::Vector3(push) if handle == self.host.actions.fly => {
 				if matches!(action.phase, ActionPhase::Ended | ActionPhase::Cancelled) {
 					self.thrust = [0.0; 3];
-				} else if scene && self.flies(engine) {
+				} else if scene && self.flies(engine) && self.look.is_some() {
 					self.thrust = [push.x, push.y, push.z];
 				} else {
 					self.thrust = [0.0; 3];
@@ -1232,14 +1233,19 @@ impl EditorState {
 			Value::Vector2(v) if handle == self.host.actions.look => {
 				let pointer = UiPoint::new(v.x, v.y);
 				match action.phase {
-					ActionPhase::Started => self.look = (scene && self.flies(engine)).then_some(pointer),
+					ActionPhase::Started => {
+						self.look = (scene && self.flies(engine) && engine.hit(pointer).is_none()).then_some(pointer);
+					}
 					ActionPhase::Updated => {
 						if let Some(last) = self.look.replace(pointer) {
 							self.turned[0] += pointer.x - last.x;
 							self.turned[1] += pointer.y - last.y;
 						}
 					}
-					ActionPhase::Ended | ActionPhase::Cancelled => self.look = None,
+					ActionPhase::Ended | ActionPhase::Cancelled => {
+						self.look = None;
+						self.thrust = [0.0; 3];
+					}
 					ActionPhase::Repeated => {}
 				}
 			}
@@ -1323,7 +1329,18 @@ impl EditorState {
 					engine.update_key_state(Key::Backspace, down);
 				}
 				if down {
-					engine.delete_text_backward();
+					if !repeat
+						&& scene
+						&& self.drag.is_none()
+						&& self.look.is_none()
+						&& self.held.modifiers() == interaction::bindings::Held::default()
+						&& matches!(engine.ctx().layers.top(), Some(Layer::Scene))
+						&& engine.ctx().selection().is_some()
+					{
+						engine.ctx_mut().delete_selection();
+					} else {
+						engine.delete_text_backward();
+					}
 				}
 			}
 			_ => {}
@@ -1646,7 +1663,7 @@ impl EditorState {
 			.map_or(0.0, |flown| now.duration_since(flown).as_secs_f32())
 			.min(0.1);
 		self.flown = Some(now);
-		if !self.flies(engine) {
+		if !self.flies(engine) || self.look.is_none() {
 			self.thrust = [0.0; 3];
 		}
 		let thrust = self.thrust;
@@ -1773,6 +1790,7 @@ impl EditorState {
 		let shell = engine.ctx();
 		let gizmo = GizmoSettings {
 			tool: shell.tool,
+			local: shell.local,
 			snap: shell.snap,
 		};
 		if self.persistent.gizmo != gizmo {
@@ -2173,6 +2191,7 @@ impl EditorState {
 			scene,
 			dragging,
 			grabbing: self.drag.as_ref().is_some_and(|dragging| dragging.grab.is_some()),
+			looking: self.look.is_some(),
 			tool: shell.active_tool(),
 			selected: shell.selection().is_some(),
 		}
@@ -2552,6 +2571,9 @@ impl EditorState {
 				shell::ShellAction::ToggleSnapGrid => {
 					engine.ctx_mut().snap.grid = engine.ctx().snap.grid.toggled();
 				}
+				shell::ShellAction::ToggleSpace => {
+					engine.ctx_mut().local = !engine.ctx().local;
+				}
 				shell::ShellAction::CycleSnapStep => {
 					let tool = engine.ctx().tool;
 					engine.ctx_mut().snap.cycle_step(tool);
@@ -2719,6 +2741,10 @@ impl EditorState {
 			state.hovered = None;
 		}
 		state.tool = tool;
+		// Keep the toolbar's Local/World space unless a keyboard grab has temporarily overridden it.
+		if self.drag.as_ref().is_none_or(|dragging| dragging.grab.is_none()) {
+			state.local = shell.local;
+		}
 	}
 
 	/// Sends gizmo draw state to [`OverlayHost`] only when changed.
@@ -2923,9 +2949,11 @@ impl EditorState {
 			.selected_entities()
 			.map(|entity| (entity.handle, entity.transform.clone()))
 			.collect();
+		let local = shell.local;
 		let pointer = self.pointer;
 		let state = &mut self.gizmo;
 		state.tool = tool;
+		state.local = local;
 		let Some(placement) = state.placement(&target) else {
 			return;
 		};
@@ -2946,6 +2974,7 @@ impl EditorState {
 	/// Locks the grab under way to the axis or plane of `asked`, or takes the lock off; see
 	/// [`interaction::grab::next_lock`]. A lock the view can't follow the pointer along changes nothing.
 	fn lock_grab(&mut self, engine: &mut Engine<Shell>, asked: interaction::gizmo::Part) {
+		let base_local = engine.ctx().local;
 		let Some(interaction::grab::Dragging {
 			drag, grab: Some(grab), ..
 		}) = &mut self.drag
@@ -2955,7 +2984,7 @@ impl EditorState {
 		let state = &mut self.gizmo;
 		let unlocked = state.local;
 		let (asked, free) = (state.tool.locked_part(asked), state.tool.free_part());
-		let (part, local) = interaction::grab::next_lock(drag.part, state.local, asked, free);
+		let (part, local) = interaction::grab::next_lock(state.tool, drag.part, state.local, asked, free, base_local);
 		state.local = local;
 		let locked = state.placement(drag.start()).and_then(|placement| {
 			let center = placement.center();
@@ -3077,9 +3106,11 @@ impl EditorState {
 		};
 		let grab_label = grab.as_ref().map(|grab| {
 			let amount = amount.unwrap_or_else(|| drag.distance(&pivot_next));
-			(state.tool, grab.label(drag.part, state.local, amount))
+			(state.tool, grab.label(state.tool, drag.part, state.local, amount))
 		});
-		state.stretch = drag.stretch_with(pixel, snap, snap_config);
+		state.stretch = amount
+			.and_then(|factor| drag.stretch_by(factor))
+			.or_else(|| drag.stretch_with(pixel, snap, snap_config));
 		let multi = targets.len() > 1;
 		let pivot_start = drag.start().clone();
 		let record = grab.is_none();
@@ -3312,7 +3343,6 @@ impl EditorState {
 		let state = &mut self.gizmo;
 		state.active = None;
 		state.stretch = None;
-		state.local = false;
 	}
 
 	/// Loads a full entity snapshot and level origins from [`DefaultInspector`].
@@ -3932,6 +3962,7 @@ mod tests {
 		let (client, _events_tx, actions_tx, _commands_rx) = OverlayClient::mock(inspector.event_signal());
 		let toggle = client.actions.toggle;
 		let fly = client.actions.fly;
+		let look = client.actions.look;
 		let mut runtime = EditorRuntime::new(
 			Size::new(1280, 720),
 			inspector.clone(),
@@ -3953,7 +3984,31 @@ mod tests {
 			.expect("open editor");
 		runtime.step();
 
-		// Press forward once; subsequent editor steps with no new input events must keep applying thrust.
+		// Pressing a fly key without holding right-click on the viewport must not move the camera.
+		actions_tx
+			.send(ResolvedAction {
+				action: fly,
+				handle: None,
+				value: Value::Vector3(crate::input::Axis3 { x: 0.0, y: 0.0, z: 1.0 }),
+				phase: ActionPhase::Started,
+				window: None,
+				press: None,
+			})
+			.expect("fly without rmb");
+		runtime.step();
+		assert_eq!(runtime.state.thrust, [0.0, 0.0, 0.0]);
+
+		// Hold right-click on the open viewport, then press forward; subsequent editor steps must keep applying thrust.
+		actions_tx
+			.send(ResolvedAction {
+				action: look,
+				handle: None,
+				value: Value::Vector2(crate::input::Axis2 { x: 0.5, y: 0.0 }),
+				phase: ActionPhase::Started,
+				window: None,
+				press: None,
+			})
+			.expect("hold rmb on viewport");
 		actions_tx
 			.send(ResolvedAction {
 				action: fly,
@@ -5488,5 +5543,81 @@ mod tests {
 		assert_eq!(lamps_after_undo, 2, "one undo removes both pasted clones");
 
 		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+	}
+
+	#[test]
+	fn s_grab_tool_shortcuts_local_space_toggle_and_delete_shortcut_work_together() {
+		use interaction::bindings::Key;
+		use interaction::gizmo::Tool;
+
+		let mut stage = Stage::new("editor-scale-space-shortcuts-test");
+
+		// 1, 2, 3 switch gizmo tools.
+		stage.tap(&[Key::Num2]);
+		assert_eq!(stage.runtime.ui.engine.ctx().tool, Tool::Rotate);
+		stage.tap(&[Key::Num3]);
+		assert_eq!(stage.runtime.ui.engine.ctx().tool, Tool::Scale);
+		stage.tap(&[Key::Num1]);
+		assert_eq!(stage.runtime.ui.engine.ctx().tool, Tool::Move);
+
+		// Local / World toolbar toggle updates gizmo.local and survives a keyboard grab.
+		assert!(!stage.runtime.state.gizmo.local);
+		stage.runtime.ui.engine.ctx_mut().queue(shell::ShellAction::ToggleSpace);
+		stage.runtime.step();
+		assert!(stage.runtime.ui.engine.ctx().local);
+		assert!(stage.runtime.state.gizmo.local);
+		stage.tap(&[Key::G]);
+		stage.tap(&[Key::X]);
+		assert!(stage.runtime.state.gizmo.local, "first axis lock follows toolbar Local space");
+		stage.tap(&[Key::X]);
+		assert!(!stage.runtime.state.gizmo.local, "second press toggles to World space");
+		stage.tap(&[Key::Escape]);
+		assert!(stage.runtime.state.gizmo.local, "canceling grab restores toolbar Local space");
+
+		// S starts a Scale grab: typing 2 scales uniformly, S+X+0.5 scales only X, S+Shift+Y+2 scales X and Z.
+		stage.tap(&[Key::S]);
+		stage.type_text("2");
+		assert_eq!(stage.label(), "Scale 2×");
+		stage.tap(&[Key::Enter]);
+		assert_eq!(stage.transform().scale().to_array(), [2.0, 2.0, 2.0]);
+
+		stage.tap(&[Key::S]);
+		stage.tap(&[Key::X]);
+		stage.type_text("0.5");
+		assert_eq!(stage.label(), "Scale 0.5× along X");
+		stage.tap(&[Key::Enter]);
+		assert_eq!(stage.transform().scale().to_array(), [1.0, 2.0, 2.0]);
+
+		stage.tap(&[Key::S]);
+		stage.tap(&[Key::Shift, Key::Y]);
+		stage.type_text("2");
+		assert_eq!(stage.label(), "Scale 2× along X and Z");
+		stage.tap(&[Key::Enter]);
+		assert_eq!(stage.transform().scale().to_array(), [2.0, 2.0, 4.0]);
+
+		// Undo reverts the last scale grab in one step.
+		stage.tap(&[Key::Cmd, Key::Z]);
+		assert_eq!(stage.transform().scale().to_array(), [1.0, 2.0, 2.0]);
+
+		// Backspace does NOT delete the entity while typing in a text field.
+		stage.runtime.ui.engine.ctx_mut().layers.push(Layer::Typing);
+		stage.play(stage.actions.backspace, Value::Bool(true), ActionPhase::Started);
+		stage.play(stage.actions.backspace, Value::Bool(false), ActionPhase::Ended);
+		assert_eq!(stage.runtime.ui.engine.ctx().selected, vec![stage.entity]);
+		stage.runtime.ui.engine.ctx_mut().layers.stop_typing();
+
+		// Delete key removes the selected entity when on the scene.
+		stage.tap(&[Key::Delete]);
+		assert!(stage.runtime.ui.engine.ctx().selected.is_empty());
+		assert!(
+			!stage
+				.runtime
+				.ui
+				.engine
+				.ctx()
+				.scene
+				.iter()
+				.any(|entity| entity.handle == stage.entity)
+		);
 	}
 }

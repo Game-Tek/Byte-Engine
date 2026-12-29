@@ -293,16 +293,20 @@ pub(crate) struct OverlayHost {
 	/// The open file dialog, whose answer [`OverlayCommand::PickFile`] waits for.
 	file_dialog: Option<DialogId>,
 	close_events: DefaultListener<AppEvents>,
+	/// Whether the editor is currently open (used to apply editor window features as soon as the main window arrives).
+	open: bool,
 	closed: bool,
 }
 
 impl OverlayHost {
 	/// Installs the overlay host onto `app`, returning the decoupled [`OverlayClient`] for the editor thread and a
-	/// channel sender for registering custom component panels.
+	/// channel sender for registering custom component panels. When `start_open` is `true`, the editor render pass and
+	/// input capture start active immediately.
 	pub(crate) fn install(
 		app: &mut GraphicsApplication,
 		fonts: &[&'static str],
 		icons: Icons<'_>,
+		start_open: bool,
 	) -> (OverlayClient, Sender<HostEvent>) {
 		icons::warn_unknown(icons);
 		let default_icons = icons::defaults();
@@ -310,11 +314,13 @@ impl OverlayHost {
 		let gizmo_feature = gizmo::register(app.renderer_mut());
 		let ascii_feature = ascii::register(app.renderer_mut());
 		let overlay_feature = app.setup_ui_render_pass(None, "editor", &main_renders, &[]);
-		app.inspector()
-			.update_configuration("render.pass.editor", ConfigurationValue::from("bypassed"));
+		app.inspector().update_configuration(
+			"render.pass.editor",
+			ConfigurationValue::from(if start_open { "enabled" } else { "bypassed" }),
+		);
 
 		let signal = app.inspector().event_signal();
-		let capturing = Arc::new(AtomicBool::new(false));
+		let capturing = Arc::new(AtomicBool::new(start_open));
 		let (commands_tx, commands_rx) = channel();
 		let (events_tx, events_rx) = channel();
 		let (actions_tx, actions_rx) = channel();
@@ -374,6 +380,7 @@ impl OverlayHost {
 			pending_preview_picks: Vec::new(),
 			file_dialog: None,
 			close_events: app.close_listener(),
+			open: start_open,
 			closed: false,
 		};
 
@@ -475,12 +482,29 @@ impl OverlayHost {
 		sent
 	}
 
+	/// Applies editor window features (releasing cursor capture and enabling file drops) when `open`, or restores
+	/// the game's original features when closed.
+	fn apply_window_features(&self, window: Handle, features: Features, open: bool) {
+		// Files are only taken while the editor is open, so a game that runs never gets one.
+		let features = if open {
+			(features - Features::CAPTURE_CURSOR) | Features::FILE_DROPS
+		} else {
+			features
+		};
+		self.window_features.send(SetWindowFeatures::new(window, features));
+	}
+
 	/// Tracks window creation, resizing, closing, preferences, and accessibility events.
 	fn follow_windows(&mut self, app: &GraphicsApplication) -> bool {
 		let mut sent = false;
 		while let Some(message) = self.windows.read() {
 			if self.main_window.is_none() && message.data().camera().is_some() {
-				self.main_window = Some((message.handle(), message.data().features()));
+				let window = message.handle();
+				let features = message.data().features();
+				self.main_window = Some((window, features));
+				if self.open {
+					self.apply_window_features(window, features, true);
+				}
 			}
 		}
 		for resource in self.resource_windows.iter_mut().filter(|r| r.id.is_none()) {
@@ -586,14 +610,9 @@ impl OverlayHost {
 		while let Ok(command) = self.commands.try_recv() {
 			match command {
 				OverlayCommand::SetOpen(open) => {
+					self.open = open;
 					if let Some((window, features)) = self.main_window {
-						// Files are only taken while the editor is open, so a game that runs never gets one.
-						let features = if open {
-							(features - Features::CAPTURE_CURSOR) | Features::FILE_DROPS
-						} else {
-							features
-						};
-						self.window_features.send(SetWindowFeatures::new(window, features));
+						self.apply_window_features(window, features, open);
 					}
 					if open {
 						app.actions_mut().1.cancel_seat(SeatHandle::stub());

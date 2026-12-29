@@ -811,7 +811,7 @@ impl Drag {
 					for axis in axes {
 						// The world's grid is stepped over only along the plane, so the entity keeps its distance from it.
 						if config.grid == SnapGrid::Relative || maths_rs::dot(normal, axis).abs() < 0.5 {
-							moved = moved + axis * step_along(axis, maths_rs::dot(free, axis));
+							moved += axis * step_along(axis, maths_rs::dot(free, axis));
 						}
 					}
 				}

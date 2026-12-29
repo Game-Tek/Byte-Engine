@@ -1,0 +1,28 @@
+---
+title: Editor
+description: Look up the startup parameters and reference specifications for the in-game level editor.
+icon: PencilRuler
+---
+
+The in-game editor draws over a running application that installs it. To install
+and use the editor, follow
+[Edit a level in the running game](/docs/use/editor).
+
+## Specifications
+
+- [History management](/docs/reference/editor/history-management)
+- [Keyboard transform](/docs/reference/editor/keyboard-transform)
+- [Personal entities](/docs/reference/editor/personal-entities)
+- [Persistent state](/docs/reference/editor/state)
+
+## Parameters
+
+Set as described in [Startup parameters](/docs/reference/parameters).
+
+| Name | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `editor` | Presence or lenient boolean | `false` | Starts the application with the editor open on its main screen, simulation paused, and input captured. Passing `--editor` with no value counts as `true`; `editor = false` starts closed. |
+
+## Rust API
+
+- [`editor` module](/docs/api/latest/byte_engine/editor)

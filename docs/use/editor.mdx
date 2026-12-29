@@ -67,6 +67,8 @@ The editor picks what you click with a screen scene query, so it needs the visib
    work don't block each other. Dropping `Editor` closes its thread cleanly.
 
 The editor starts closed, and a closed editor costs almost nothing: its render pass forwards the frame unchanged.
+To boot straight into the editor's main screen instead, pass `--editor` on the command line or set `editor = true`
+through any [parameter source](/docs/reference/parameters).
 Its previews draw in a scene of their own, with a visibility pipeline of their own, which holds its GPU memory even
 while the editor is closed.
 

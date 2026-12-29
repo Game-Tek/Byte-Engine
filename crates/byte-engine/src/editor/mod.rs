@@ -115,21 +115,45 @@ impl Drop for Editor {
 	}
 }
 
-/// Installs the decoupled in-game editor over `app` (starts closed) and spawns its dedicated editor thread.
+/// Returns whether the `editor` startup parameter boots straight into the editor (`--editor` or `editor = true`,
+/// not `editor = false`).
+fn start_open(parameters: &[resource_management::parameters::Parameter]) -> bool {
+	use resource_management::parameters::Parameters as _;
+
+	parameters
+		.get_parameter("editor")
+		.is_some_and(|parameter| parameter.value().is_empty() || parameter.as_bool_simple())
+}
+
+/// Installs the decoupled in-game editor over `app` and spawns its dedicated editor thread.
+///
+/// The editor starts closed unless the `editor` startup parameter is enabled (`--editor` or `editor = true`), in
+/// which case it boots straight onto the main screen with simulation paused and input captured.
 ///
 /// Call after game render passes and before the first window or [`GraphicsApplication::launch_deferred_tasks_thread`].
 /// `fonts` names the asset IDs of the fonts for labels, values, and titles, in that order, and `icons` names `(purpose, asset_id)` SVG overrides; both load
 /// asynchronously on the loading thread.
 pub fn install(app: &mut GraphicsApplication, viewport: Size, fonts: &[&'static str], icons: Icons<'_>) -> Editor {
 	let _span = tracing::debug_span!("Editor::install").entered();
-	let (client, events_tx) = OverlayHost::install(app, fonts, icons);
+	let open = start_open(app.parameters());
+	let (client, events_tx) = OverlayHost::install(app, fonts, icons, open);
 	let inspector = app.inspector().clone();
+	let paused_before_open = if open {
+		let was_paused = inspector.time().paused;
+		inspector.set_time_paused(true);
+		was_paused
+	} else {
+		false
+	};
 	let signal = inspector.event_signal();
 	let waker = app.waker();
 	let thread = std::thread::Builder::new()
 		.name("Byte Editor".to_owned())
 		.spawn(move || {
 			let mut runtime = EditorRuntime::new(viewport, inspector, client, waker, PersistentState::path());
+			if open {
+				runtime.open_at_startup(paused_before_open);
+			}
 			runtime.run();
 		})
 		.expect(
@@ -504,6 +528,18 @@ impl EditorRuntime {
 			actions_buf: Vec::new(),
 			closed: false,
 		}
+	}
+
+	/// Opens the editor straight onto the main screen at startup when the `editor` startup parameter is enabled.
+	///
+	/// `paused_before_open` records whether simulation was already paused before [`install`] paused it synchronously,
+	/// so closing the editor restores the application's original playback state. Scene loading is left to the first
+	/// [`Self::poll_inspector_events`] call so the initial snapshot and subsequent event cursor stay atomic.
+	fn open_at_startup(&mut self, paused_before_open: bool) {
+		tracing::info!("Editor opened at startup");
+		self.state.toggle(&mut self.ui.engine);
+		self.state.paused_before_open = paused_before_open;
+		self.ui.engine.ctx_mut().paused = self.state.inspector.time().paused;
 	}
 
 	/// Runs the dedicated editor event loop until the application closes or the [`Editor`] handle drops.
@@ -5944,5 +5980,79 @@ mod tests {
 			.find(|entity| entity.handle == cloned_handle)
 			.expect("duplicated decal appears in scene");
 		assert_eq!(cloned.decal.as_deref(), Some("decals/hole.bema"));
+	}
+
+	#[test]
+	fn editor_startup_parameter_accepts_presence_and_boolean_values() {
+		use resource_management::parameters::Parameter;
+
+		assert!(!start_open(&[]), "absent parameter leaves editor closed");
+		assert!(start_open(&[Parameter::new("editor", "")]), "bare --editor opens it");
+		assert!(start_open(&[Parameter::new("editor", "true")]));
+		assert!(start_open(&[Parameter::new("editor", "TRUE")]));
+		assert!(start_open(&[Parameter::new("editor", "1")]));
+		assert!(!start_open(&[Parameter::new("editor", "false")]));
+		assert!(!start_open(&[Parameter::new("editor", "0")]));
+		assert!(!start_open(&[Parameter::new("editor", "nope")]));
+	}
+
+	#[test]
+	fn editor_boots_straight_onto_main_screen_and_restores_playback_on_close() {
+		let bus = MessageBus::default();
+		bus.observe().expect("observe bus");
+		let world = bus.new_scope("editor-boot-open-test");
+		let inspector = EntityHandle::from(DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		));
+		let prop = world
+			.create(Name::new("Crate"))
+			.with(Transform::identity())
+			.handle();
+
+		let (client, _events_tx, actions_tx, _commands_rx) = OverlayClient::mock(inspector.event_signal());
+		let toggle = client.actions.toggle;
+		// Mirror `install`: capturing starts true and simulation is paused before the editor thread runs.
+		client.set_open(true);
+		let paused_before_open = inspector.time().paused;
+		assert!(!paused_before_open);
+		inspector.set_time_paused(true);
+
+		let mut runtime = EditorRuntime::new(
+			Size::new(1280, 720),
+			inspector.clone(),
+			client,
+			crate::core::execution::waker::LoopWaker::default(),
+			persistence::test_path(),
+		);
+		runtime.open_at_startup(paused_before_open);
+		runtime.step();
+
+		// Opens straight onto Layer::Home (main screen) over Layer::Scene, with scene synced and simulation paused.
+		assert!(runtime.state.host.is_open());
+		assert!(matches!(runtime.ui.engine.ctx().layers.top(), Some(Layer::Home)));
+		assert!(inspector.time().paused);
+		assert!(
+			runtime.ui.engine.ctx().scene.iter().any(|entity| entity.handle == prop),
+			"initial step loads scene entities"
+		);
+
+		// Pressing F5 closes the editor and restores the pre-open running playback state.
+		actions_tx
+			.send(ResolvedAction {
+				action: toggle,
+				handle: None,
+				value: Value::Bool(true),
+				phase: ActionPhase::Started,
+				window: None,
+				press: None,
+			})
+			.expect("send F5");
+		runtime.step();
+		assert!(!runtime.state.host.is_open());
+		assert!(!runtime.ui.engine.ctx().layers.open());
+		assert!(!inspector.time().paused, "closing restores unpaused playback");
 	}
 }

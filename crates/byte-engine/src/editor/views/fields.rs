@@ -565,7 +565,7 @@ pub(crate) fn light_hs(light: &SceneLight) -> Option<[f32; 2]> {
 /// Estimates correlated color temperature (Kelvin) from linear sRGB using McCamy's cubic approximation.
 fn linear_srgb_to_kelvin([r, g, b]: [f32; 3]) -> f32 {
 	let x = 0.412_456_4 * r + 0.357_576_1 * g + 0.180_437_5 * b;
-	let y = 0.212_672_9 * r + 0.715_152_2 * g + 0.072_175_0 * b;
+	let y = 0.212_672_9 * r + 0.715_152 * g + 0.072_175 * b;
 	let z = 0.019_333_9 * r + 0.119_192_0 * g + 0.950_304_1 * b;
 	let sum = x + y + z;
 	if sum <= 1e-6 {

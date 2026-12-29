@@ -1,9 +1,9 @@
 //! In-game level editor installed via [`install`], running on its own dedicated thread as a slim, non-blocking client
-//! over [`DefaultInspector`] and [`host::OverlayClient`].
+//! over [`DefaultInspector`] and the internal overlay client.
 //!
 //! All entity inspection, mutations, spatial queries, asset reads/writes, configuration updates, logs, and debug
 //! camera control flow through [`DefaultInspector`]; only window/UI presentation, input capture, and overlay passes
-//! cross the narrow [`host::OverlayHost`] bridge. See [Edit a level in the running game](/docs/use/editor).
+//! cross the narrow internal overlay host bridge. See [Edit a level in the running game](/docs/use/editor).
 
 #![expect(
 	clippy::disallowed_types,

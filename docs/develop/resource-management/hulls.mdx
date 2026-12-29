@@ -34,7 +34,7 @@ without a change to the format.
   without rendering can bake and load hulls alone.
 - Every piece is convex, with only its corners stored. Readers rely on it:
   the collision search, and any segment test or projection a later reader runs.
-- A `Hull` holds no links and no payload. All of it is in the metadata, so
+- A `Hull` holds no links and no payload. The metadata holds all of it, so
   loading one is a single read.
 - Hull nodes never reach the mesh. Both container formats skip them where they
   list the nodes that draw.
@@ -75,7 +75,7 @@ The work is split into layers so that each one can change alone.
 `hull_set_contacts`, in `dynabit/body.rs`, runs the convex search for every
 pair of parts whose bounding balls are within reach, then `keep_widest` cuts
 the result to four contacts with the reduction from Dirk Gregorius, "Robust
-Contact Creation for Physics Simulations" (GDC 2015): the deepest point, the
+Contact Creation for Physics Simulations" (Game Developers Conference 2015): the deepest point, the
 point furthest from it, the point that makes the largest triangle with those
 two, and the point furthest outside that triangle.
 

@@ -442,7 +442,7 @@ export function DocsPageContent({ data }: { data: DocsPageData }) {
 function MdxDocsContent({ data }: { data: MdxDocsPageData }) {
 	const Content = clientLoader.getComponent(data.path);
 	const markdownUrl = getMarkdownUrl(data.url);
-	const githubUrl = `https://github.com/Game-Tek/Byte-Engine/blob/master/docs/${data.path}`;
+	const githubUrl = `https://github.com/Game-Tek/Byte-Engine/blob/dev/docs/${data.path}`;
 
 	return (
 		<Content
@@ -502,6 +502,7 @@ function RustDocsContent({ data }: { data: RustDocsPageData }) {
 function OpenAPIDocsContent({ data }: { data: OpenAPIDocsPageData }) {
 	const contentRef = useRef<HTMLDivElement>(null);
 	const visibleToc = useVisibleTableOfContents(data.toc, contentRef);
+	const markdownUrl = getMarkdownUrl(data.url);
 
 	return (
 		<DocsPage
@@ -509,6 +510,10 @@ function OpenAPIDocsContent({ data }: { data: OpenAPIDocsPageData }) {
 			toc={visibleToc}
 			footer={{ className: 'be-page-navigation' }}
 		>
+			<div className="flex justify-end gap-2">
+				<MarkdownCopyButton aria-label="Copy Markdown" markdownUrl={markdownUrl} />
+				<ViewOptionsPopover markdownUrl={markdownUrl} />
+			</div>
 			<DocsTitle>{data.title}</DocsTitle>
 			<DocsBody ref={contentRef}>
 				<InspectorOpenAPIPage {...data.openapiProps} />

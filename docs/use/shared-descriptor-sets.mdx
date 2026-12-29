@@ -70,8 +70,8 @@ let binder = layout.binder(set);
 frame.write(&[binder.buffer("frame", self.frame_buffer)]);
 ```
 
-`PipelineManagerServer` publishes a pipeline's `SetLayout`s as soon as its baked shaders are read — before native GPU
-pipeline compilation finishes — so `PipelineManagerClient::layout` becomes available without blocking startup or
+`PipelineManagerServer` publishes a pipeline's `SetLayout`s as soon as its baked shaders are read—before native GPU
+pipeline compilation finishes—so `PipelineManagerClient::layout` becomes available without blocking startup or
 duplicating shader reads.
 
 `binder` writes resources by the names the layer gives them. When a later frame writes more of them, keep the

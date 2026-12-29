@@ -50,7 +50,7 @@ const MAX_CONFIGURATION_PARAMETER_LEN: usize = 256;
 /// Maximum byte length of a text configuration value submitted over HTTP.
 const MAX_CONFIGURATION_TEXT_VALUE_LEN: usize = 4096;
 
-/// HTTP transport over a shared [`DefaultInspector`] exposing entities, messages ([`DefaultInspector::register_message`], [`Transform`](crate::simulation::space::Transform), [`Value`](crate::input::Value)), configuration, screenshots, metrics, assets, levels, and event streaming.
+/// HTTP transport over a shared [`DefaultInspector`] exposing entities, messages ([`DefaultInspector::register_message`], [`Transform`], [`Value`](crate::input::Value)), configuration, screenshots, metrics, assets, levels, and event streaming.
 /// See the [inspector reference](/docs/reference/inspector) for endpoint schemas and limits.
 pub struct HttpInspectorServer {
 	_server: ListeningServer,

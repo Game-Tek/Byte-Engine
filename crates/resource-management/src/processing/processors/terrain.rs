@@ -3,22 +3,21 @@
 //!
 //! The steps are separate so each can be tested alone: decode the samples with [`decode_height_map_in`], scale them to
 //! heights with [`HeightField::from_height_map`], lay out the tree with [`TerrainLayout::new`], measure every node
-//! with [`plan_terrain`], then build each node's primitives with [`NodeGeometry::build`] and pass them to
-//! [`MeshProcessorSession::push_primitive`](super::mesh::MeshProcessorSession::push_primitive). The rules are
+//! with [`plan_terrain`], then build each node's mesh directly with [`TerrainNodeScratch::build_node`]. The rules are
 //! specified in the [terrain reference](/docs/reference/assets/terrain).
 
 pub(crate) mod height_map;
+mod mesh;
 
-use std::convert::Infallible;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub use height_map::{HeightMap, HeightMapError, decode_height_map_in};
-use math::{Point, Vector};
-
-use super::mesh::MeshPrimitiveSource;
-use crate::resources::{
-	ModelSpace,
-	geometry::terrain::{TerrainLevel, TerrainNodeKey, child_keys, node_index},
+pub use height_map::{HeightMap, HeightMapError, decode_height_map_in, decode_raw_height_map_in};
+pub(crate) use height_map::decode_raw_height_map_scaled_in;
+pub use mesh::{
+	TerrainNodeBuild, TerrainNodeContext, TerrainNodeScratch, TerrainNormalPrecision, TerrainPrecision, UvPrecision,
 };
+
+use crate::resources::geometry::terrain::{TerrainLevel, TerrainNodeKey, child_keys, node_index};
 
 /// The `HeightField` struct gives every terrain step the height of any sample, in meters, without knowing where the
 /// samples came from.
@@ -33,10 +32,13 @@ impl<'a> HeightField<'a> {
 	/// reads them as a height field.
 	///
 	/// Next, lay out the terrain with [`TerrainLayout::new`] over [`Self::extent`].
-	pub fn from_height_map(map: &'a mut HeightMap<'_>, heights: [f32; 2]) -> Self {
-		let range = heights[1] - heights[0];
-		for value in &mut map.values {
-			*value = heights[0] + *value * range;
+	pub fn from_height_map<A: std::alloc::Allocator>(map: &'a mut HeightMap<A>, heights: [f32; 2]) -> Self {
+		let [low, high] = heights;
+		if low != 0.0 || high != 1.0 {
+			let range = high - low;
+			for value in &mut map.values {
+				*value = low + *value * range;
+			}
 		}
 		Self::new(map.extent, &map.values)
 	}
@@ -55,8 +57,17 @@ impl<'a> HeightField<'a> {
 	}
 
 	/// Returns the height of the sample at `column` and `row`.
+	#[inline]
 	fn at(&self, column: u32, row: u32) -> f32 {
 		self.heights[row as usize * self.extent[0] as usize + column as usize]
+	}
+
+	/// Returns row `row`'s samples starting at column 0.
+	#[inline]
+	fn row(&self, row: u32) -> &[f32] {
+		let width = self.extent[0] as usize;
+		let start = row as usize * width;
+		&self.heights[start..start + width]
 	}
 }
 
@@ -70,29 +81,29 @@ pub struct TerrainLayout {
 
 /// The `NodeSpan` struct is the rectangle of samples one node covers and the stride its vertices take through it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NodeSpan {
+pub(super) struct NodeSpan {
 	/// The first and last sample column, inclusive.
-	columns: [u32; 2],
+	pub(super) columns: [u32; 2],
 	/// The first and last sample row, inclusive.
-	rows: [u32; 2],
+	pub(super) rows: [u32; 2],
 	/// Samples between neighboring vertices.
-	step: u32,
+	pub(super) step: u32,
 }
 
 impl NodeSpan {
 	/// Returns how many vertex columns, then vertex rows, the node has.
-	fn vertex_counts(&self) -> [u32; 2] {
+	pub(super) fn vertex_counts(&self) -> [u32; 2] {
 		[self.columns, self.rows].map(|[first, last]| (last - first).div_ceil(self.step) + 1)
 	}
 
 	/// Returns the sample column of vertex column `index`: every `step`-th sample from the first, then the last
 	/// sample, which a narrow edge node can hold off that lattice.
-	fn vertex_column(&self, index: u32) -> u32 {
+	pub(super) fn vertex_column(&self, index: u32) -> u32 {
 		(self.columns[0] + index * self.step).min(self.columns[1])
 	}
 
 	/// Returns the sample row of vertex row `index`, as [`Self::vertex_column`] does for columns.
-	fn vertex_row(&self, index: u32) -> u32 {
+	pub(super) fn vertex_row(&self, index: u32) -> u32 {
 		(self.rows[0] + index * self.step).min(self.rows[1])
 	}
 }
@@ -181,7 +192,7 @@ impl TerrainLayout {
 	}
 
 	/// Returns the samples `key` spans. `key` must name a node of this layout.
-	fn span(&self, key: TerrainNodeKey) -> NodeSpan {
+	pub(super) fn span(&self, key: TerrainNodeKey) -> NodeSpan {
 		let size = u64::from(self.tile_size)
 			.checked_shl(key.level)
 			.unwrap_or(u64::MAX);
@@ -225,38 +236,138 @@ pub struct NodeMeasure {
 	pub highest: f32,
 }
 
+/// Target sample count per parallel planning strip so coarse levels (including the root) scale across all workers.
+const PLAN_STRIP_SAMPLES: u64 = 512 * 1024;
+
+/// One independent planning work unit: either a level-0 min/max range or a horizontal strip of quad rows of a coarser
+/// node's surface error.
+#[derive(Clone, Copy)]
+enum PlanWork {
+	Level0Range {
+		node: usize,
+		span: NodeSpan,
+	},
+	SurfaceError {
+		node: usize,
+		span: NodeSpan,
+		quad_rows: [u32; 2],
+	},
+}
+
 /// Measures every node of `layout` over `field`: its error, its lowest and highest sample, and each level's skirt
 /// depth, where `spacing` is the meters between neighboring samples.
 ///
 /// Every level but the finest reads each sample about once, so the cost grows with the samples times the levels.
 pub fn plan_terrain(field: &HeightField<'_>, layout: &TerrainLayout, spacing: f32) -> TerrainPlan {
-	let mut nodes: Vec<NodeMeasure> = Vec::with_capacity(layout.node_count());
-	for key in layout.keys() {
+	plan_terrain_parallel(field, layout, spacing, 1)
+}
+
+/// Measures every node of `layout` over `field` using up to `threads` workers, producing the exact same [`TerrainPlan`]
+/// as [`plan_terrain`].
+pub(crate) fn plan_terrain_parallel(
+	field: &HeightField<'_>,
+	layout: &TerrainLayout,
+	spacing: f32,
+	threads: usize,
+) -> TerrainPlan {
+	let node_count = layout.node_count();
+	let mut work = Vec::with_capacity(node_count);
+	for (node, key) in layout.keys().enumerate() {
 		let span = layout.span(key);
-		let measure = if key.level == 0 {
-			// Level 0 vertices are every sample, so its surface is the height map itself.
-			let (lowest, highest) = sample_range(field, span);
-			NodeMeasure {
-				error: 0.0,
-				lowest,
-				highest,
-			}
+		if key.level == 0 {
+			work.push(PlanWork::Level0Range { node, span });
 		} else {
-			// Children come earlier in key order, and together they span exactly the node's samples.
-			let own = NodeMeasure {
-				error: surface_error(field, span),
-				lowest: f32::INFINITY,
-				highest: f32::NEG_INFINITY,
-			};
-			child_keys(layout.levels(), key)
-				.map(|child| nodes[layout.index(child).expect("children belong to the layout")])
-				.fold(own, |node, child| NodeMeasure {
-					error: node.error.max(child.error),
-					lowest: node.lowest.min(child.lowest),
-					highest: node.highest.max(child.highest),
+			let [_, height] = span.vertex_counts();
+			let quad_rows = height - 1;
+			let row_samples = u64::from(span.columns[1] - span.columns[0] + 1) * u64::from(span.step);
+			let strip_rows = (PLAN_STRIP_SAMPLES / row_samples.max(1)).clamp(1, u64::from(quad_rows)) as u32;
+			let mut start = 0;
+			while start < quad_rows {
+				let end = (start + strip_rows).min(quad_rows);
+				work.push(PlanWork::SurfaceError {
+					node,
+					span,
+					quad_rows: [start, end],
+				});
+				start = end;
+			}
+		}
+	}
+
+	// Each work unit writes only its own slot, avoiding synchronization on partial results.
+	let mut partials = vec![(0.0f32, 0.0f32); work.len()];
+	let workers = threads.max(1).min(work.len().max(1));
+	if workers == 1 || field.heights.len() < 65_536 {
+		for (item, slot) in work.iter().zip(&mut partials) {
+			*slot = run_plan_work(field, *item);
+		}
+	} else {
+		let next = AtomicUsize::new(0);
+		// Store per-worker results locally to keep the shared slice immutable without unsafe aliasing.
+		// TODO: upgrade to a shared compute worker pool instead of spawning per-call scoped threads; see todo.md.
+		let collected = std::thread::scope(|scope| {
+			let handles = (0..workers)
+				.map(|_| {
+					let (work, next) = (&work, &next);
+					scope.spawn(move || {
+						let mut local = Vec::new();
+						loop {
+							let index = next.fetch_add(1, Ordering::Relaxed);
+							if index >= work.len() {
+								break;
+							}
+							local.push((index, run_plan_work(field, work[index])));
+						}
+						local
+					})
 				})
+				.collect::<Vec<_>>();
+			handles
+				.into_iter()
+				.flat_map(|handle| handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+				.collect::<Vec<_>>()
+		});
+		for (index, result) in collected {
+			partials[index] = result;
+		}
+	}
+
+	let mut nodes = vec![
+		NodeMeasure {
+			error: 0.0,
+			lowest: f32::INFINITY,
+			highest: f32::NEG_INFINITY,
 		};
-		nodes.push(measure);
+		node_count
+	];
+	for (item, (a, b)) in work.iter().zip(partials) {
+		match *item {
+			PlanWork::Level0Range { node, .. } => {
+				nodes[node] = NodeMeasure {
+					error: 0.0,
+					lowest: a,
+					highest: b,
+				};
+			}
+			PlanWork::SurfaceError { node, .. } => {
+				nodes[node].error = nodes[node].error.max(a);
+			}
+		}
+	}
+
+	// Propagate children's errors and height bounds bottom-up: children always precede their parents in key order.
+	for (node, key) in layout.keys().enumerate() {
+		if key.level == 0 {
+			continue;
+		}
+		let mut measure = nodes[node];
+		for child in child_keys(layout.levels(), key) {
+			let child = nodes[layout.index(child).expect("children belong to the layout")];
+			measure.error = measure.error.max(child.error);
+			measure.lowest = measure.lowest.min(child.lowest);
+			measure.highest = measure.highest.max(child.highest);
+		}
+		nodes[node] = measure;
 	}
 
 	let level_errors = layout
@@ -277,36 +388,84 @@ pub fn plan_terrain(field: &HeightField<'_>, layout: &TerrainLayout, spacing: f3
 	TerrainPlan { nodes, skirt_depths }
 }
 
-/// Returns the lowest and highest sample in `span`.
-fn sample_range(field: &HeightField<'_>, span: NodeSpan) -> (f32, f32) {
-	(span.rows[0]..=span.rows[1])
-		.flat_map(|row| (span.columns[0]..=span.columns[1]).map(move |column| field.at(column, row)))
-		.fold((f32::INFINITY, f32::NEG_INFINITY), |(lowest, highest), height| {
-			(lowest.min(height), highest.max(height))
-		})
+fn run_plan_work(field: &HeightField<'_>, work: PlanWork) -> (f32, f32) {
+	match work {
+		PlanWork::Level0Range { span, .. } => sample_range(field, span),
+		PlanWork::SurfaceError { span, quad_rows, .. } => (surface_error_rows(field, span, quad_rows), 0.0),
+	}
 }
 
-/// Returns the largest vertical distance between a sample in `span` and the surface of the node's own vertices above
-/// or below it.
-fn surface_error(field: &HeightField<'_>, span: NodeSpan) -> f32 {
-	let [width, height] = span.vertex_counts();
+/// Returns the lowest and highest sample in `span`.
+fn sample_range(field: &HeightField<'_>, span: NodeSpan) -> (f32, f32) {
+	let (c0, c1) = (span.columns[0] as usize, span.columns[1] as usize);
+	let mut lowest = f32::INFINITY;
+	let mut highest = f32::NEG_INFINITY;
+	for row in span.rows[0]..=span.rows[1] {
+		for &height in &field.row(row)[c0..=c1] {
+			if height < lowest {
+				lowest = height;
+			}
+			if height > highest {
+				highest = height;
+			}
+		}
+	}
+	(lowest, highest)
+}
+
+/// Returns the largest vertical distance between a sample in `quad_rows[0]..quad_rows[1]` of `span` and the surface of
+/// the node's own triangles above or below it.
+fn surface_error_rows(field: &HeightField<'_>, span: NodeSpan, quad_rows: [u32; 2]) -> f32 {
+	let [width, _] = span.vertex_counts();
 	let mut error = 0.0f32;
-	for quad_row in 0..height - 1 {
+	for quad_row in quad_rows[0]..quad_rows[1] {
 		let (r0, r1) = (span.vertex_row(quad_row), span.vertex_row(quad_row + 1));
+		let dr = r1 - r0;
+		let inv_dr = 1.0 / dr as f32;
+		let top_row = field.row(r0);
+		let bot_row = field.row(r1);
 		for quad_column in 0..width - 1 {
 			let (c0, c1) = (span.vertex_column(quad_column), span.vertex_column(quad_column + 1));
+			let dc = c1 - c0;
+			let inv_dc = 1.0 / dc as f32;
 			// The quad's corners, named as the triangles `a b c` and `a c d` name them.
-			let (a, b, c, d) = (field.at(c0, r0), field.at(c1, r0), field.at(c1, r1), field.at(c0, r1));
+			let (a, b, c, d) = (
+				top_row[c0 as usize],
+				top_row[c1 as usize],
+				bot_row[c1 as usize],
+				bot_row[c0 as usize],
+			);
+			let ba = b - a;
+			let cb = c - b;
+			let da = d - a;
+			let cd = c - d;
+			let du_right = ba * inv_dc;
+			let du_left = cd * inv_dc;
+
 			for row in r0..=r1 {
-				let v = (row - r0) as f32 / (r1 - r0) as f32;
-				for column in c0..=c1 {
-					let u = (column - c0) as f32 / (c1 - c0) as f32;
-					let surface = if u >= v {
-						a + u * (b - a) + v * (c - b)
-					} else {
-						a + v * (d - a) + u * (c - d)
-					};
-					error = error.max((field.at(column, row) - surface).abs());
+				let v = (row - r0) as f32 * inv_dr;
+				let row_slice = field.row(row);
+				// `u >= v` holds for columns `c0 + col_off` where `col_off * dr >= (row - r0) * dc`.
+				let split_off = ((u64::from(row - r0) * u64::from(dc)).div_ceil(u64::from(dr)) as u32).min(dc + 1);
+				let split_col = c0 + split_off;
+
+				// Lower-left triangle (`a c d`, `u < v`): surface = a + v * (d - a) + u * (c - d).
+				let mut surface = a + v * da;
+				for &sample in &row_slice[c0 as usize..split_col as usize] {
+					let diff = (sample - surface).abs();
+					if diff > error {
+						error = diff;
+					}
+					surface += du_left;
+				}
+				// Upper-right triangle (`a b c`, `u >= v`): surface = a + u * (b - a) + v * (c - b).
+				let mut surface = a + v * cb + (split_off as f32) * du_right;
+				for &sample in &row_slice[split_col as usize..=c1 as usize] {
+					let diff = (sample - surface).abs();
+					if diff > error {
+						error = diff;
+					}
+					surface += du_right;
 				}
 			}
 		}
@@ -318,8 +477,8 @@ fn surface_error(field: &HeightField<'_>, span: NodeSpan) -> f32 {
 /// terrain's center.
 #[derive(Clone, Copy)]
 pub struct TerrainSpace {
-	extent: [u32; 2],
-	spacing: f32,
+	pub(super) extent: [u32; 2],
+	pub(super) spacing: f32,
 }
 
 impl TerrainSpace {
@@ -329,181 +488,37 @@ impl TerrainSpace {
 	}
 
 	/// Returns the X coordinate of sample column `column`.
-	fn x(&self, column: u32) -> f32 {
+	pub(super) fn x(&self, column: u32) -> f32 {
 		(column as f32 - (self.extent[0] - 1) as f32 / 2.0) * self.spacing
 	}
 
 	/// Returns the Z coordinate of sample row `row`. Rows run from the image's top, which faces +Z.
-	fn z(&self, row: u32) -> f32 {
+	pub(super) fn z(&self, row: u32) -> f32 {
 		((self.extent[1] - 1) as f32 / 2.0 - row as f32) * self.spacing
-	}
-}
-
-/// The `NodeGeometry` struct builds one node's surface and skirt primitives in storage it keeps, so a bake that builds
-/// many nodes allocates once.
-#[derive(Default)]
-pub struct NodeGeometry {
-	surface: GridPrimitive,
-	skirt: GridPrimitive,
-}
-
-impl NodeGeometry {
-	/// Creates empty geometry. Next, call [`Self::build`] for each node.
-	pub fn new() -> Self {
-		Self::default()
-	}
-
-	/// Builds `key`'s surface and its skirt, which hangs `skirt_depth` meters below the node's edge.
-	///
-	/// Next, push each of [`Self::primitives`] into a mesh processing session.
-	pub fn build(
-		&mut self,
-		field: &HeightField<'_>,
-		layout: &TerrainLayout,
-		space: TerrainSpace,
-		key: TerrainNodeKey,
-		skirt_depth: f32,
-	) {
-		let span = layout.span(key);
-		let [width, height] = span.vertex_counts();
-		self.surface.clear();
-		self.skirt.clear();
-
-		for row in 0..height {
-			for column in 0..width {
-				let (column, row) = (span.vertex_column(column), span.vertex_row(row));
-				self.surface.push_sample(field, space, span.step, column, row, 0.0);
-			}
-		}
-		for row in 0..height - 1 {
-			for column in 0..width - 1 {
-				let a = row * width + column;
-				let (b, c, d) = (a + 1, a + width + 1, a + width);
-				// Sources wind triangles the other way around from their front faces; mesh processing rewinds them.
-				self.surface.push_triangles([a, c, b, a, d, c]);
-			}
-		}
-
-		// The edge, clockwise seen from above: the top row left to right, the right column down, the bottom row right
-		// to left, and the left column up. Each corner appears once, so the strip closes on itself.
-		let (last_column, last_row) = (width - 1, height - 1);
-		let edge = (0..last_column)
-			.map(|column| (column, 0))
-			.chain((0..last_row).map(|row| (last_column, row)))
-			.chain((1..=last_column).rev().map(|column| (column, last_row)))
-			.chain((1..=last_row).rev().map(|row| (0, row)));
-		for (column, row) in edge {
-			let (column, row) = (span.vertex_column(column), span.vertex_row(row));
-			self.skirt.push_sample(field, space, span.step, column, row, 0.0);
-			self.skirt.push_sample(field, space, span.step, column, row, skirt_depth);
-		}
-		let corners = self.skirt.vertex_count() / 2;
-		for corner in 0..corners {
-			// Even vertices lie on the edge and odd ones below it; this pair and the next make a quad that faces outward
-			// once mesh processing rewinds it.
-			let (top, bottom) = (corner * 2, corner * 2 + 1);
-			let next = (corner + 1) % corners * 2;
-			self.skirt.push_triangles([top, next, next + 1, top, next + 1, bottom]);
-		}
-	}
-
-	/// Returns the node's two primitives: its surface, one vertex per vertex column and row, then its skirt, a strip
-	/// that hangs from its edge.
-	pub fn primitives(&self) -> [&impl MeshPrimitiveSource<Error = Infallible>; 2] {
-		[&self.surface, &self.skirt]
-	}
-}
-
-/// The `GridPrimitive` struct holds one primitive's vertex streams as mesh processing reads them.
-#[derive(Default)]
-struct GridPrimitive {
-	positions: Vec<[f32; 3]>,
-	normals: Vec<[f32; 3]>,
-	tangents: Vec<[f32; 4]>,
-	uvs: Vec<[f32; 2]>,
-	indices: Vec<u32>,
-}
-
-impl GridPrimitive {
-	/// Adds the two triangles of one quad, as six vertex indices.
-	fn push_triangles(&mut self, indices: [u32; 6]) {
-		self.indices.extend(indices);
-	}
-
-	/// Returns how many vertices the primitive holds.
-	fn vertex_count(&self) -> u32 {
-		self.positions.len() as u32
-	}
-
-	fn clear(&mut self) {
-		self.positions.clear();
-		self.normals.clear();
-		self.tangents.clear();
-		self.uvs.clear();
-		self.indices.clear();
-	}
-
-	/// Adds a vertex at the sample at `column` and `row`, `drop` meters below it, shaded by the slope measured `step`
-	/// samples to each side.
-	fn push_sample(&mut self, field: &HeightField<'_>, space: TerrainSpace, step: u32, column: u32, row: u32, drop: f32) {
-		let [width, height] = field.extent();
-		let (left, right) = (column.saturating_sub(step), (column + step).min(width - 1));
-		let (up, down) = (row.saturating_sub(step), (row + step).min(height - 1));
-		// Every map has two samples on each side, so both pairs are distinct.
-		let dx = (field.at(right, row) - field.at(left, row)) / ((right - left) as f32 * space.spacing);
-		// Rows run toward -Z, so the upper row is the farther one along +Z.
-		let dz = (field.at(column, up) - field.at(column, down)) / ((down - up) as f32 * space.spacing);
-
-		self.positions
-			.push([space.x(column), field.at(column, row) - drop, space.z(row)]);
-		self.normals.push(normalize([-dx, 1.0, -dz]));
-		let [x, y, z] = normalize([1.0, dx, 0.0]);
-		// The bitangent follows +V, which runs down the image toward -Z, and the normal times the tangent points there.
-		self.tangents.push([x, y, z, 1.0]);
-		self.uvs
-			.push([column as f32 / (width - 1) as f32, row as f32 / (height - 1) as f32]);
-	}
-}
-
-fn normalize([x, y, z]: [f32; 3]) -> [f32; 3] {
-	let length = (x * x + y * y + z * z).sqrt();
-	[x / length, y / length, z / length]
-}
-
-impl MeshPrimitiveSource for GridPrimitive {
-	type Error = Infallible;
-
-	fn material_slot(&self) -> usize {
-		0
-	}
-
-	fn indices(&self) -> Result<impl ExactSizeIterator<Item = Result<u32, Infallible>> + '_, Infallible> {
-		Ok(self.indices.iter().copied().map(Ok))
-	}
-
-	fn positions(&self) -> Result<impl ExactSizeIterator<Item = Result<Point<ModelSpace>, Infallible>> + '_, Infallible> {
-		Ok(self.positions.iter().map(|&position| Ok(Point::from_array(position))))
-	}
-
-	fn normals(
-		&self,
-	) -> Result<Option<impl ExactSizeIterator<Item = Result<Vector<ModelSpace>, Infallible>> + '_>, Infallible> {
-		Ok(Some(self.normals.iter().map(|&normal| Ok(Vector::from_array(normal)))))
-	}
-
-	fn tangents(&self) -> Result<Option<impl ExactSizeIterator<Item = Result<[f32; 4], Infallible>> + '_>, Infallible> {
-		Ok(Some(self.tangents.iter().copied().map(Ok)))
-	}
-
-	fn uvs(&self) -> Result<Option<impl ExactSizeIterator<Item = Result<[f32; 2], Infallible>> + '_>, Infallible> {
-		Ok(Some(self.uvs.iter().copied().map(Ok)))
 	}
 }
 
 #[cfg(test)]
 mod tests {
-	use super::{GridPrimitive, HeightField, NodeGeometry, TerrainLayout, TerrainSpace, plan_terrain};
-	use crate::resources::geometry::terrain::{TerrainLevel, TerrainNodeKey, child_keys};
+	use exr::prelude::f16;
+
+	use super::{
+		HeightField, TerrainLayout, TerrainNodeContext, TerrainNodeScratch, TerrainNormalPrecision, TerrainPrecision,
+		TerrainSpace, UvPrecision, plan_terrain, plan_terrain_parallel,
+	};
+	use crate::{
+		Link,
+		processing::processors::mesh::ProcessedMesh,
+		resources::{
+			geometry::{
+				mesh::Mesh,
+				streams::MeshletRecord,
+				terrain::{TerrainLevel, TerrainNodeKey, child_keys},
+			},
+			shading::material::VariantModel,
+		},
+		types::{Streams, VertexSemantics},
+	};
 
 	fn key(level: u32, column: u32, row: u32) -> TerrainNodeKey {
 		TerrainNodeKey { level, column, row }
@@ -523,18 +538,64 @@ mod tests {
 		(x * 0.7).sin() * 3.0 + (z * 0.31).cos() * 5.0 + ((x + z) * 0.13).sin() * 8.0
 	}
 
-	/// Builds `key` over `field`, with samples 2 meters apart.
-	fn built(field: &HeightField<'_>, layout: &TerrainLayout, key: TerrainNodeKey, skirt: f32) -> NodeGeometry {
-		let mut geometry = NodeGeometry::new();
-		geometry.build(field, layout, TerrainSpace::new(field.extent(), 2.0), key, skirt);
-		geometry
+	/// Builds `key` over `field`, with samples 2 meters apart, using `precision`.
+	fn built_with(
+		field: &HeightField<'_>,
+		layout: &TerrainLayout,
+		key: TerrainNodeKey,
+		skirt: f32,
+		precision: TerrainPrecision,
+	) -> (Mesh, Box<[u8]>) {
+		let space = TerrainSpace::new(field.extent(), 2.0);
+		let plan = plan_terrain(field, layout, 2.0);
+		let root = plan.nodes[layout.index(TerrainNodeKey {
+			level: (layout.levels().len() - 1) as u32,
+			column: 0,
+			row: 0,
+		})
+		.unwrap()];
+		let position_step = precision.position_step_for_terrain(
+			space,
+			root.lowest - skirt.max(plan.skirt_depths[0]),
+			root.highest,
+		);
+		let material = Link::<VariantModel>::new("ground.bema");
+		let context = TerrainNodeContext {
+			field,
+			layout,
+			space,
+			precision,
+			position_step,
+			material: &material,
+		};
+		let measure = plan.nodes[layout.index(key).unwrap()];
+		let ProcessedMesh { mesh, buffer, .. } =
+			TerrainNodeScratch::new().build_processed_mesh(&context, key, measure, skirt);
+		(
+			Mesh {
+				skeleton: None,
+				skins: mesh.skins,
+				vertex_components: mesh.vertex_components,
+				position_step: mesh.position_step,
+				streams: mesh.streams,
+				materials: mesh.materials,
+				primitives: mesh.primitives,
+			},
+			buffer,
+		)
 	}
 
-	/// Returns each triangle's unnormalized front-face normal once mesh processing rewinds it, and its centroid. A
-	/// source triangle `a b c` becomes `a c b`, whose front face's normal is `(c − a) × (b − a)`.
-	fn faces(primitive: &GridPrimitive) -> impl Iterator<Item = ([f32; 3], [f32; 3])> + '_ {
-		primitive.indices.as_chunks::<3>().0.iter().map(|triangle| {
-			let [a, c, b] = triangle.map(|vertex| primitive.positions[vertex as usize]);
+	fn built(field: &HeightField<'_>, layout: &TerrainLayout, key: TerrainNodeKey, skirt: f32) -> (Mesh, Box<[u8]>) {
+		built_with(field, layout, key, skirt, TerrainPrecision::default())
+	}
+
+	/// Returns each stored triangle's unnormalized front-face normal and centroid for `primitive`.
+	fn faces(mesh: &Mesh, payload: &[u8], primitive_index: usize) -> Vec<([f32; 3], [f32; 3])> {
+		let primitive = &mesh.primitives[primitive_index];
+		let positions: Vec<[f32; 3]> = mesh.positions(primitive, payload, 0).unwrap().collect();
+		let mut out = Vec::new();
+		mesh.visit_triangles(primitive, payload, 0, |[i0, i1, i2]| {
+			let [a, b, c] = [positions[i0 as usize], positions[i1 as usize], positions[i2 as usize]];
 			let (u, v) = (
 				[b[0] - a[0], b[1] - a[1], b[2] - a[2]],
 				[c[0] - a[0], c[1] - a[1], c[2] - a[2]],
@@ -545,8 +606,42 @@ mod tests {
 				u[0] * v[1] - u[1] * v[0],
 			];
 			let centroid = [0, 1, 2].map(|axis| (a[axis] + b[axis] + c[axis]) / 3.0);
-			(normal, centroid)
+			out.push((normal, centroid));
 		})
+		.unwrap();
+		out
+	}
+
+	fn uvs(mesh: &Mesh, payload: &[u8], primitive_index: usize) -> Vec<[f32; 2]> {
+		let primitive = &mesh.primitives[primitive_index];
+		let stream_type = Streams::Vertices(VertexSemantics::UV);
+		let stride = mesh.stream(stream_type, 0).unwrap().stride;
+		let bytes = mesh.stream_bytes(primitive, payload, stream_type, 0).unwrap();
+		if stride == 4 {
+			bytes
+				.as_chunks::<4>()
+				.0
+				.iter()
+				.map(|chunk| {
+					[
+						f16::from_le_bytes([chunk[0], chunk[1]]).to_f32(),
+						f16::from_le_bytes([chunk[2], chunk[3]]).to_f32(),
+					]
+				})
+				.collect()
+		} else {
+			bytes
+				.as_chunks::<8>()
+				.0
+				.iter()
+				.map(|chunk| {
+					[
+						f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+						f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+					]
+				})
+				.collect()
+		}
 	}
 
 	#[test]
@@ -588,6 +683,19 @@ mod tests {
 
 		assert!(plan.nodes.iter().all(|node| node.error.abs() < 1e-4));
 		assert_eq!(plan.skirt_depths, vec![1.0; layout.levels().len()]);
+	}
+
+	#[test]
+	fn parallel_planning_matches_single_threaded_planning() {
+		let samples = heights(260, 260, hills);
+		let field = HeightField::new([260, 260], &samples);
+		let layout = TerrainLayout::new([260, 260], 32);
+
+		let single = plan_terrain(&field, &layout, 1.0);
+		let parallel = plan_terrain_parallel(&field, &layout, 1.0, 4);
+
+		assert_eq!(single.nodes, parallel.nodes);
+		assert_eq!(single.skirt_depths, parallel.skirt_depths);
 	}
 
 	#[test]
@@ -633,15 +741,15 @@ mod tests {
 		let layout = TerrainLayout::new([17, 17], 4);
 
 		for key in layout.keys() {
-			let geometry = built(&field, &layout, key, 3.0);
-			assert!(faces(&geometry.surface).all(|(normal, _)| normal[1] > 0.0));
+			let (mesh, payload) = built(&field, &layout, key, 3.0);
+			assert!(faces(&mesh, &payload, 0).iter().all(|(normal, _)| normal[1] > 0.0));
 
-			let positions = &geometry.surface.positions;
+			let positions: Vec<[f32; 3]> = mesh.positions(&mesh.primitives[0], &payload, 0).unwrap().collect();
 			let center = positions
 				.iter()
 				.fold([0.0; 3], |sum, p| [sum[0] + p[0], sum[1] + p[1], sum[2] + p[2]])
 				.map(|value| value / positions.len() as f32);
-			assert!(faces(&geometry.skirt).all(|(normal, centroid)| {
+			assert!(faces(&mesh, &payload, 1).iter().all(|(normal, centroid)| {
 				normal[0] * (centroid[0] - center[0]) + normal[2] * (centroid[2] - center[2]) > 0.0
 			}));
 		}
@@ -653,16 +761,18 @@ mod tests {
 		let field = HeightField::new([9, 5], &samples);
 		let layout = TerrainLayout::new([9, 5], 4);
 
-		let geometry = built(&field, &layout, key(0, 1, 0), 1.0);
-		let surface = &geometry.surface;
+		let (mesh, payload) = built(&field, &layout, key(0, 1, 0), 1.0);
+		let positions: Vec<[f32; 3]> = mesh.positions(&mesh.primitives[0], &payload, 0).unwrap().collect();
+		let surface_uvs = uvs(&mesh, &payload, 0);
+		let skirt_positions: Vec<[f32; 3]> = mesh.positions(&mesh.primitives[1], &payload, 0).unwrap().collect();
 
 		// Sample (4, 0) is the second node's first vertex. Samples are 2 meters apart around the center sample (4, 2).
-		assert_eq!(surface.positions[0], [0.0, 40.0, 4.0]);
-		assert_eq!(surface.uvs[0], [0.5, 0.0]);
-		assert_eq!(*surface.positions.last().unwrap(), [8.0, 84.0, -4.0]);
-		assert_eq!(*surface.uvs.last().unwrap(), [1.0, 1.0]);
+		assert_eq!(positions[0], [0.0, 40.0, 4.0]);
+		assert_eq!(surface_uvs[0], [0.5, 0.0]);
+		assert_eq!(*positions.last().unwrap(), [8.0, 84.0, -4.0]);
+		assert_eq!(*surface_uvs.last().unwrap(), [1.0, 1.0]);
 		// A skirt's lower vertex hangs straight below its edge vertex.
-		assert_eq!(geometry.skirt.positions[1], [0.0, 39.0, 4.0]);
+		assert_eq!(skirt_positions[1], [0.0, 39.0, 4.0]);
 	}
 
 	#[test]
@@ -672,10 +782,14 @@ mod tests {
 		let field = HeightField::new([11, 3], &samples);
 		let layout = TerrainLayout::new([11, 3], 4);
 
-		let geometry = built(&field, &layout, key(1, 1, 0), 1.0);
-		let columns = geometry.surface.uvs.iter().map(|uv| (uv[0] * 10.0).round() as u32);
+		let (mesh, payload) = built(&field, &layout, key(1, 1, 0), 1.0);
+		// Row 0 runs left-to-right (8, 10) and serpentine row 1 runs right-to-left (10, 8).
+		let columns = uvs(&mesh, &payload, 0)
+			.into_iter()
+			.map(|uv| (uv[0] * 10.0).round() as u32)
+			.collect::<Vec<_>>();
 
-		assert_eq!(columns.take(3).collect::<Vec<_>>(), [8, 10, 8]);
+		assert_eq!(columns, [8, 10, 10, 8]);
 	}
 
 	#[test]
@@ -683,20 +797,22 @@ mod tests {
 		let samples = heights(17, 17, hills);
 		let field = HeightField::new([17, 17], &samples);
 		let layout = TerrainLayout::new([17, 17], 4);
-		let (left, right) = (
-			built(&field, &layout, key(1, 0, 0), 1.0),
-			built(&field, &layout, key(1, 1, 0), 1.0),
-		);
+		let (left_mesh, left_payload) = built(&field, &layout, key(1, 0, 0), 1.0);
+		let (right_mesh, right_payload) = built(&field, &layout, key(1, 1, 0), 1.0);
 
-		// Each node has 5 vertex columns; the left node's last column is the right node's first.
-		let column = |geometry: &NodeGeometry, column: usize| {
-			let surface = &geometry.surface;
-			(0..5)
-				.map(|row| row * 5 + column)
-				.map(|vertex| (surface.positions[vertex], surface.normals[vertex]))
-				.collect::<Vec<_>>()
+		let seam = |mesh: &Mesh, payload: &[u8], x: f32| {
+			let mut edge = mesh
+				.positions(&mesh.primitives[0], payload, 0)
+				.unwrap()
+				.zip(mesh.normals(&mesh.primitives[0], payload, 0).unwrap())
+				.filter(|(pos, _)| pos[0] == x)
+				.collect::<Vec<_>>();
+			edge.sort_by(|a, b| b.0[2].total_cmp(&a.0[2]));
+			edge
 		};
-		assert_eq!(column(&left, 4), column(&right, 0));
+		// Both level-1 nodes meet along sample column 8 (x = 0).
+		assert_eq!(seam(&left_mesh, &left_payload, 0.0), seam(&right_mesh, &right_payload, 0.0));
+		assert_eq!(seam(&left_mesh, &left_payload, 0.0).len(), 5);
 	}
 
 	#[test]
@@ -708,17 +824,13 @@ mod tests {
 		let space = TerrainSpace::new([33, 33], 2.0);
 
 		// Level 0's node (2, 0) borders level 1's node (0, 0) along sample column 8, rows 0 through 4.
-		let (fine, coarse) = (
-			built(&field, &layout, key(0, 2, 0), 0.0),
-			built(&field, &layout, key(1, 0, 0), 0.0),
-		);
-		// Returns the height of `geometry`'s surface along column 8 at `z`, between the edge vertices around it.
-		let edge_height = |geometry: &NodeGeometry, z: f32| {
-			let mut edge = geometry
-				.surface
-				.positions
-				.iter()
-				.filter(|position| position[0] == space.x(8))
+		let (fine_mesh, fine_payload) = built(&field, &layout, key(0, 2, 0), 0.0);
+		let (coarse_mesh, coarse_payload) = built(&field, &layout, key(1, 0, 0), 0.0);
+		let edge_height = |mesh: &Mesh, payload: &[u8], z: f32| {
+			let mut edge = mesh
+				.positions(&mesh.primitives[0], payload, 0)
+				.unwrap()
+				.filter(|position| (position[0] - space.x(8)).abs() <= mesh.position_step)
 				.collect::<Vec<_>>();
 			edge.sort_by(|a, b| b[2].total_cmp(&a[2]));
 			let segment = edge.windows(2).find(|pair| pair[0][2] >= z && z >= pair[1][2]).unwrap();
@@ -727,11 +839,141 @@ mod tests {
 		};
 		let gap = (0..=4)
 			.map(|row| space.z(row))
-			.map(|z| (edge_height(&fine, z) - edge_height(&coarse, z)).abs())
+			.map(|z| (edge_height(&fine_mesh, &fine_payload, z) - edge_height(&coarse_mesh, &coarse_payload, z)).abs())
 			.fold(0.0f32, f32::max);
 
 		assert!(gap > 0.0);
 		assert!(gap <= plan.skirt_depths[0] && gap <= plan.skirt_depths[1]);
+	}
+
+	#[test]
+	fn multi_meshlet_nodes_keep_every_triangle_and_contain_every_vertex() {
+		let samples = heights(33, 33, hills);
+		let field = HeightField::new([33, 33], &samples);
+		let layout = TerrainLayout::new([33, 33], 32);
+
+		let (mesh, payload) = built(&field, &layout, key(0, 0, 0), 4.0);
+		assert_eq!(mesh.primitives.len(), 2);
+		assert_eq!(mesh.primitives[0].vertex_count, 33 * 33);
+		assert_eq!(mesh.primitives[1].vertex_count, 128 * 2);
+		assert_eq!(faces(&mesh, &payload, 0).len(), 32 * 32 * 2);
+		assert_eq!(faces(&mesh, &payload, 1).len(), 128 * 2);
+
+		// Every meshlet's stored bounding sphere contains every vertex its triangles draw.
+		for primitive in &mesh.primitives {
+			let positions: Vec<[f32; 3]> = mesh.positions(primitive, &payload, 0).unwrap().collect();
+			let (low, high) = (
+				primitive.bounding_box.min().to_array(),
+				primitive.bounding_box.max().to_array(),
+			);
+			let mut tris = Vec::new();
+			mesh.visit_triangles(primitive, &payload, 0, |tri| tris.push(tri)).unwrap();
+			let mut tri_iter = tris.into_iter();
+			let records = mesh.stream_bytes(primitive, &payload, Streams::Meshlets, 0).unwrap();
+			for record in records.as_chunks().0 {
+				let record = MeshletRecord::from_bytes(record);
+				let [x, y, z, radius] = record.sphere(low, high);
+				for tri in tri_iter.by_ref().take(record.triangle_count as usize) {
+					for vertex in tri {
+						let [vx, vy, vz] = positions[vertex as usize];
+						let dist = ((vx - x).powi(2) + (vy - y).powi(2) + (vz - z).powi(2)).sqrt();
+						assert!(dist <= radius * 1.000_001);
+					}
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn flat_nodes_collapse_to_one_quad() {
+		let samples = vec![12.0; 33 * 33];
+		let field = HeightField::new([33, 33], &samples);
+		let layout = TerrainLayout::new([33, 33], 16);
+
+		let (mesh, payload) = built(&field, &layout, key(0, 0, 0), 2.0);
+		assert_eq!(mesh.primitives[0].vertex_count, 4);
+		assert_eq!(faces(&mesh, &payload, 0).len(), 2);
+		assert_eq!(mesh.primitives[1].vertex_count, 8);
+		assert_eq!(faces(&mesh, &payload, 1).len(), 8);
+	}
+
+	#[test]
+	fn precision_configures_uv_and_normal_formats() {
+		let samples = heights(9, 9, hills);
+		let field = HeightField::new([9, 9], &samples);
+		let layout = TerrainLayout::new([9, 9], 8);
+
+		let (half_mesh, _) = built(&field, &layout, key(0, 0, 0), 1.0);
+		assert_eq!(
+			half_mesh
+				.vertex_components
+				.iter()
+				.find(|c| c.semantic == VertexSemantics::UV)
+				.unwrap()
+				.format,
+			"vec2f16"
+		);
+		assert!(
+			!half_mesh
+				.vertex_components
+				.iter()
+				.any(|c| c.semantic == VertexSemantics::Tangent)
+		);
+
+		let full_precision = TerrainPrecision {
+			normals: TerrainNormalPrecision::Full,
+			uvs: UvPrecision::Full,
+			..TerrainPrecision::default()
+		};
+		let (full_mesh, full_payload) = built_with(&field, &layout, key(0, 0, 0), 1.0, full_precision);
+		assert_eq!(
+			full_mesh
+				.vertex_components
+				.iter()
+				.find(|c| c.semantic == VertexSemantics::UV)
+				.unwrap()
+				.format,
+			"vec2f"
+		);
+		assert_eq!(
+			full_mesh
+				.vertex_components
+				.iter()
+				.find(|c| c.semantic == VertexSemantics::Normal)
+				.unwrap()
+				.format,
+			"vec3f"
+		);
+
+		let compact_precision = TerrainPrecision {
+			normals: TerrainNormalPrecision::Compact,
+			..TerrainPrecision::default()
+		};
+		let (compact_mesh, compact_payload) = built_with(&field, &layout, key(0, 0, 0), 1.0, compact_precision);
+		assert_eq!(
+			compact_mesh
+				.vertex_components
+				.iter()
+				.find(|c| c.semantic == VertexSemantics::Normal)
+				.unwrap()
+				.format,
+			"vec2u16"
+		);
+		// Every stored u16 coordinate in compact mode keeps its low 6 bits zeroed and stays within 0.25 degrees.
+		let raw_normals = compact_mesh
+			.stream_bytes(&compact_mesh.primitives[0], &compact_payload, Streams::Vertices(VertexSemantics::Normal), 0)
+			.unwrap();
+		for chunk in raw_normals.as_chunks::<2>().0 {
+			assert_eq!(u16::from_le_bytes(*chunk) & 0x3F, 0);
+		}
+		for (exact, compact) in full_mesh
+			.normals(&full_mesh.primitives[0], &full_payload, 0)
+			.unwrap()
+			.zip(compact_mesh.normals(&compact_mesh.primitives[0], &compact_payload, 0).unwrap())
+		{
+			let dot = (exact[0] * compact[0] + exact[1] * compact[1] + exact[2] * compact[2]).clamp(-1.0, 1.0);
+			assert!(dot.acos().to_degrees() < 0.25, "compact normal drifted by {}°", dot.acos().to_degrees());
+		}
 	}
 
 	#[test]

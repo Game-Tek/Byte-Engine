@@ -214,6 +214,64 @@ impl AsyncWrite for ResourceTransaction<'_> {
 	}
 }
 
+/// The `PreparedOwnedPayload` enum carries a complete payload that a worker thread already ran through CPU compression
+/// (or left raw), so [`write_prepared_owned_resource`] writes it without compressing serially on the async task thread.
+pub(crate) enum PreparedOwnedPayload {
+	Raw(Vec<u8>),
+	Cpu(crate::resource::compression::PreparedCompression),
+}
+
+impl PreparedOwnedPayload {
+	/// Runs CPU compression over `data` (preserving `streams` boundaries) according to `policy` into reusable
+	/// `scratch` and returns a self-contained payload ready to write.
+	pub(crate) fn prepare_in(
+		data: &[u8],
+		streams: Option<&[crate::StreamDescription]>,
+		policy: crate::resource::ResourceCompressionPolicy,
+		scratch: &mut Vec<u8>,
+	) -> Self {
+		match crate::resource::compression::prepare_in(data, streams, policy, scratch) {
+			Some(compressed) => Self::Cpu(compressed),
+			None => Self::Raw(data.to_vec()),
+		}
+	}
+
+	/// Returns the uncompressed byte count clients read back.
+	pub(crate) fn decoded_size(&self) -> usize {
+		match self {
+			Self::Raw(bytes) => bytes.len(),
+			Self::Cpu(prepared) => prepared.decoded_size,
+		}
+	}
+}
+
+/// Writes a payload already prepared with [`PreparedOwnedPayload::prepare`] through a caller-selected transaction factory.
+pub(crate) async fn write_prepared_owned_resource<'a, Begin, BeginFuture>(
+	payload: PreparedOwnedPayload,
+	begin: Begin,
+) -> Result<ResourceTransaction<'a>, ()>
+where
+	Begin: FnOnce(usize) -> BeginFuture,
+	BeginFuture: Future<Output = Result<ResourceTransaction<'a>, ()>>,
+{
+	match payload {
+		PreparedOwnedPayload::Cpu(prepared) => {
+			let mut transaction = begin(prepared.bytes.len())
+				.await?
+				.with_compressed_payload(prepared.decoded_size, prepared.decoded_hash);
+			let BufResult(result, _) = compio::io::AsyncWriteExt::write_all(&mut transaction, prepared.bytes).await;
+			result.map_err(|_| ())?;
+			Ok(transaction)
+		}
+		PreparedOwnedPayload::Raw(bytes) => {
+			let mut transaction = begin(bytes.len()).await?;
+			let BufResult(result, _) = compio::io::AsyncWriteExt::write_all(&mut transaction, bytes).await;
+			result.map_err(|_| ())?;
+			Ok(transaction)
+		}
+	}
+}
+
 /// Prepares and writes one complete owned payload through a caller-selected transaction factory.
 ///
 /// `streams` are the payload's named ranges, which CPU compression keeps independently decodable.
@@ -461,6 +519,7 @@ impl ResourceWriteTarget {
 struct AsyncResourceFile {
 	file: compio::fs::File,
 	base_offset: u64,
+	expected_size: usize,
 	flushed_size: usize,
 	buffer: Vec<u8>,
 	desired_buffer_capacity: usize,
@@ -471,6 +530,7 @@ impl AsyncResourceFile {
 		Self {
 			file,
 			base_offset,
+			expected_size,
 			flushed_size: 0,
 			buffer: Vec::new(),
 			desired_buffer_capacity: expected_size.min(FILE_WRITE_BUFFER_SIZE),
@@ -511,10 +571,16 @@ impl AsyncResourceFile {
 		})
 	}
 
-	/// Flushes pending small writes, then submits a large owned buffer directly to its reserved offset.
+	/// Flushes pending small writes, then submits an owned buffer directly to its reserved offset.
 	async fn write_owned<T: IoBuf>(&mut self, buffer: T) -> BufResult<(), T> {
-		if buffer.buf_len() < FILE_WRITE_BUFFER_SIZE {
+		let size = buffer.buf_len();
+		// A complete single-shot write submits straight to the file without allocating or copying into `self.buffer`.
+		let single_shot = self.buffer.is_empty() && self.flushed_size == 0 && size == self.expected_size;
+		if !single_shot && size < FILE_WRITE_BUFFER_SIZE {
 			return BufResult(self.write_all(buffer.as_init()).await, buffer);
+		}
+		if size == 0 {
+			return BufResult(Ok(()), buffer);
 		}
 
 		if let Err(error) = self.flush().await {
@@ -525,7 +591,6 @@ impl AsyncResourceFile {
 			Ok(offset) => offset,
 			Err(error) => return BufResult(Err(error), buffer),
 		};
-		let size = buffer.buf_len();
 		let BufResult(result, buffer) = self.file.write_all_at(buffer, write_offset).await;
 		if result.is_ok() {
 			self.flushed_size += size;

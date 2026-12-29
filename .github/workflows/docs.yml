@@ -80,23 +80,7 @@ jobs:
             ${{ runner.os }}-docs-target-
 
       - name: Install Linux documentation dependencies
-        run: |
-          # Rustdoc analyzes every public feature, including native audio and graphics crates.
-          sudo apt-get update
-          sudo apt-get install -y \
-            cmake \
-            pkg-config \
-            libasound2-dev \
-            libx11-dev \
-            libx11-xcb-dev \
-            libxcb1-dev \
-            libxrandr-dev \
-            libxi-dev \
-            libgl1-mesa-dev \
-            libudev-dev \
-            libxkbcommon-dev \
-            libwayland-dev \
-            libvulkan-dev
+        run: bash install_dependencies.sh
 
       - name: Install documentation dependencies
         working-directory: docs-site

@@ -27,7 +27,7 @@ impl MeshPrecision {
 	///
 	/// It is a power of two, so two meshes with the same step round a position they share to the same place, and a float
 	/// holds every multiple exactly. A small mesh takes a smaller step than asked, to keep its shape.
-	pub(super) fn step(&self, extent: f32, largest: f32) -> f32 {
+	pub(crate) fn step(&self, extent: f32, largest: f32) -> f32 {
 		debug_assert!(self.position_step > 0.0, "a position step should be above zero");
 		let limit = if extent > 0.0 {
 			self.position_step.min(extent / 65_536.0)

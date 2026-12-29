@@ -82,7 +82,7 @@ When a window or render image is removed, every feature drops that sink's pass.
 ## Descriptor set layouts
 
 Descriptor set layouts come directly from the pipelines that already compile the
-shaders taking each layer — there is no separate startup layout-reading thread.
+shaders taking each layer—there is no separate startup layout-reading thread.
 As soon as `PipelineManagerServer` reads a pipeline's baked shaders (before
 native GPU pipeline compilation finishes), it publishes the merged `SetLayout`s
 on that `PipelineRef`, so `PipelineManagerClient::layout` and
@@ -91,8 +91,8 @@ on that `PipelineRef`, so `PipelineManagerClient::layout` and
 | Stage | Where | What happens |
 | --- | --- | --- |
 | Request | `create_pass` or `PipelineManager::new` | The pass or scene pipeline requests its pipelines through `PipelineManagerClient`. |
-| Publish layouts | `PipelineManagerServer` | As soon as a pipeline's baked shaders are read, its merged `SetLayout`s are published on its `PipelineRef` without waiting for GPU PSO compilation. |
-| Create sets | `RenderPass::prepare` or `PipelineManager::try_build` | The pass looks up its layouts via `PipelineManagerClient::layout` and creates/writes its descriptor sets lazily on the first frame they are available. |
+| Publish layouts | `PipelineManagerServer` | As soon as a pipeline's baked shaders are read, its merged `SetLayout`s are published on its `PipelineRef` without waiting for GPU pipeline compilation. |
+| Create sets | `RenderPass::prepare` or `PipelineManager::try_build` | The pass looks up its layouts via `PipelineManagerClient::layout` and creates/writes its descriptor sets lazily on the first frame they're available. |
 
 A change must keep these true:
 

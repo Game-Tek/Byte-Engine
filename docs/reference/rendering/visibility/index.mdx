@@ -162,6 +162,25 @@ camera, as detail levels do.
 | Node renderables | Each drawn node is a renderable of its own, with the detail levels, culling, shadows, and ray tracing of any renderable. Material parameters set on the terrain entity don't reach them, and they have no lightmap. |
 | Transform | A change to the terrain entity's transform moves every node it draws. Deleting the entity removes them. |
 
+### Terrain debug data stream
+
+A renderable terrain entity given a [debug data stream (DDS)](/docs/reference/debug-data-streams) writes one record per frame once its tree has loaded, with `stream` set to `"terrain"` and `data` holding:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `resource` | String | The `Terrain` resource ID the entity draws. |
+| `levels` | Integer | Number of quadtree levels in the terrain's tree. |
+| `wanted` | Integer | Total nodes reached by the wanted cut this frame. |
+| `resident` | Integer | Wanted nodes whose meshes are resident in geometry buffers. |
+| `drawn` | Integer | Leaf nodes drawn this frame. |
+| `wanted_by_level` | Array of integers | Wanted node count for each level, from level 0 (finest) to the root. |
+| `resident_by_level` | Array of integers | Resident wanted node count for each level, from level 0 to the root. |
+| `drawn_by_level` | Array of integers | Drawn leaf node count for each level, from level 0 to the root. |
+| `pending` | Integer | Wanted nodes not yet resident (`wanted - resident`). |
+| `lod_bias` | Number | The active `render.lod.bias` used for the cut. |
+
+With `debug.streams.changes-only = true`, the key is `[wanted_by_level, resident_by_level, drawn_by_level]`, so stationary frames with unchanged residency write no duplicate records.
+
 ## Ray-traced scene
 
 The rays surfel GI and probe GI trace hit the scene as the first sink's frame

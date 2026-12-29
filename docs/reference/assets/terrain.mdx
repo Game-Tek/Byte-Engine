@@ -22,6 +22,8 @@ A `.terrain.bead` file is a JSON5 object with these fields:
 | `spacing` | `1` | Meters between neighboring samples, along X and along Z. Finite and greater than zero. |
 | `heights` | `[0, 100]` | Two heights in meters: the height of a sample whose value is 0, then of one whose value is 1. Finite, with the first lower than the second. |
 | `tile_size` | `64` | Quads along each side of a node: a power of two from 4 through 128. |
+| `samples` | None | The width and height, in samples, of a raw height map. Set it only when `height_map` names a raw file; each side from 2 through 16,384. |
+| `precision` | Default | Object with optional `position_step` (default `0.0005`, meters, above zero), `normals` (`"octahedral"` default, `"compact"`, or `"full"`), and `uvs` (`"half"` default, `vec2f16`, or `"full"`, `vec2f`). `"compact"` writes the same `vec2u16` octahedral format rounded to 10-bit multiples of 64 (under 0.23° error) so vertex compression shrinks noisy height-map normals substantially without changing shader decoding. |
 
 A field that isn't listed, or a value outside its range, fails the bake.
 
@@ -32,8 +34,9 @@ A field that isn't listed, or a value outside its range, fails the bake.
 | Size | At least 2 samples on each side. |
 | PNG samples | Grayscale, grayscale with alpha, RGB, or RGBA, at 8 or 16 bits. The first channel is the sample. Its value is the integer over 255 or 65,535. Other bit depths and palette images fail the bake. |
 | EXR samples | The first layer's `Y` channel, else its `R` channel, else its first channel in name order. Its value is the sample itself. A value that isn't finite fails the bake. |
+| Raw samples | When `samples` is set: headerless little-endian 32-bit floats, row by row from the top row, `samples[0]` per row. The file holds exactly 4 bytes per sample. Each value is the sample itself, as in EXR. |
 | Color metadata | None applies: samples are data, never color. |
-| Height | `heights[0] + value × (heights[1] − heights[0])`. EXR values outside 0 through 1 extend the range. |
+| Height | `heights[0] + value × (heights[1] − heights[0])`. EXR and raw values outside 0 through 1 extend the range, so `heights = [0, 1]` reads them as meters. |
 
 Use 16-bit PNG or EXR height maps. An 8-bit map has 256 heights, so its slopes
 bake into steps.
@@ -74,11 +77,11 @@ Each node's mesh has two primitives, both drawn with the terrain's material.
 | Vertex columns | Every `2^k`-th sample column from the node's first, and its last column when that one falls between them. Vertex rows follow the same rule. |
 | Surface | One vertex at each vertex column and row, at its sample's position. Each quad between four of them, with corners `a` at the lower column and row, `b` at the higher column, `c` at both higher, and `d` at the higher row, makes the triangles `a b c` and `a c d`. Both face +Y. |
 | Normal | Perpendicular to the height map's slope, measured between the samples `2^k` away on each side, or the edge sample where that lies outside the map. Neighboring nodes of one level share their edge vertices' normals. |
-| Tangent | Along +X, following the slope, with a bitangent sign of 1. |
-| UV | `(c / (W − 1), r / (H − 1))` at column `c` and row `r`, so one texture spans the whole terrain and lines up with the height map. |
-| Skirt | The second primitive: a strip along the node's outer edge, from each edge vertex down to a copy of it `d` meters lower, facing away from the node. Its vertices copy their edge vertex's normal, tangent, and UV. |
+| UV | `(c / (W − 1), r / (H − 1))` at column `c` and row `r`, so one texture spans the whole terrain and lines up with the height map. Stored as `vec2f16` by default, or `vec2f` when `precision.uvs` is `"full"`. |
+| Skirt | The second primitive: a strip along the node's outer edge, from each edge vertex down to a copy of it `d` meters lower, facing away from the node. Its vertices copy their edge vertex's normal and UV. |
 | Skirt depth | `d = max(2 × E, spacing)` for every node of a level, where `E` is the largest error of a node one level coarser, or of the root for the root's level. |
-| Detail levels | Each primitive gets [detail levels](/docs/reference/assets#detail-levels) with `lock_borders` set, so a node's edge never moves at any of its levels. |
+| Flat nodes | A node whose samples and 1-ring border all share one exact height collapses to a single quad and four skirt quads. |
+| Detail levels | Each node stores one detail level (`level[0]`); the quadtree handles level-of-detail transitions between nodes. |
 
 ## Errors and bounds
 

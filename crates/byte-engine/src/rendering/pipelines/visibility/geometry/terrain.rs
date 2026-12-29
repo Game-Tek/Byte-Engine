@@ -78,11 +78,13 @@ impl TerrainCuts {
 		}
 	}
 
-	/// Returns the index of every node [`Self::want`] reached, refined or not, whose meshes the camera needs.
+	/// Returns the index of every node [`Self::want`] reached, refined or not, whose meshes the camera needs,
+	/// coarsest first so the root and coarse levels load before fine leaves and the terrain appears immediately.
 	pub(crate) fn wanted(&self) -> impl Iterator<Item = usize> + '_ {
 		self.wanted
 			.iter()
 			.enumerate()
+			.rev()
 			.filter(|(_, cut)| **cut != NodeCut::Outside)
 			.map(|(node, _)| node)
 	}
@@ -266,8 +268,8 @@ pub(crate) struct TerrainStreams {
 }
 
 /// The `TerrainResource` struct is one loaded terrain tree and the mesh of each of its nodes.
-#[derive(Default)]
 struct TerrainResource {
+	id: Arc<str>,
 	terrain: Option<Terrain>,
 	meshes: Vec<NodeMesh>,
 }
@@ -304,6 +306,22 @@ pub(crate) enum TerrainChange {
 	GiveBack(MeshKey),
 }
 
+/// The `TerrainStreamSnapshot` struct summarizes one renderable terrain's node cut and residency for a debug data
+/// stream record.
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub(crate) struct TerrainStreamSnapshot<'a> {
+	pub(crate) resource: &'a str,
+	pub(crate) levels: usize,
+	pub(crate) wanted: u32,
+	pub(crate) resident: u32,
+	pub(crate) drawn: u32,
+	pub(crate) wanted_by_level: Vec<u32>,
+	pub(crate) resident_by_level: Vec<u32>,
+	pub(crate) drawn_by_level: Vec<u32>,
+	pub(crate) pending: u32,
+	pub(crate) lod_bias: f32,
+}
+
 impl TerrainStreams {
 	/// Starts following the terrain entity `entity`, which draws the `Terrain` resource `id`. Returns whether the
 	/// resource is new, so its tree must be requested.
@@ -313,8 +331,12 @@ impl TerrainStreams {
 	pub(crate) fn add(&mut self, entity: Handle, id: Arc<str>, changes: &mut Vec<TerrainChange>) -> bool {
 		self.remove(entity, changes);
 		let new = !self.resource_indices.contains_key(&id);
-		let resource = *self.resource_indices.entry(id).or_insert_with(|| {
-			self.resources.push(TerrainResource::default());
+		let resource = *self.resource_indices.entry(id.clone()).or_insert_with(|| {
+			self.resources.push(TerrainResource {
+				id,
+				terrain: None,
+				meshes: Vec::new(),
+			});
 			self.resources.len() - 1
 		});
 		self.entities.insert(
@@ -359,9 +381,11 @@ impl TerrainStreams {
 				}
 			})
 			.collect();
+		let resource_id = self.resources[resource].id.clone();
 		let replaced = std::mem::replace(
 			&mut self.resources[resource],
 			TerrainResource {
+				id: resource_id,
 				terrain: Some(terrain),
 				meshes,
 			},
@@ -381,6 +405,56 @@ impl TerrainStreams {
 			.get(&entity)
 			.into_iter()
 			.flat_map(|entity| entity.instances.values().copied())
+	}
+
+	/// Summarizes the last [`Self::select`] cut and residency of `entity` for a debug data stream, or returns `None`
+	/// when `entity` is not a loaded terrain.
+	pub(crate) fn snapshot(
+		&self,
+		entity: Handle,
+		lod_bias: f32,
+		resident: impl Fn(MeshKey) -> bool,
+	) -> Option<TerrainStreamSnapshot<'_>> {
+		let entity = self.entities.get(&entity)?;
+		let resource = &self.resources[entity.resource];
+		let terrain = resource.terrain.as_ref()?;
+		let levels = terrain.levels.len();
+		if entity.cuts.wanted.len() != terrain.nodes.len() || entity.cuts.drawn.len() != terrain.nodes.len() {
+			return None;
+		}
+		let mut wanted_by_level = vec![0u32; levels];
+		let mut resident_by_level = vec![0u32; levels];
+		let mut drawn_by_level = vec![0u32; levels];
+		for (level, grid) in terrain.levels.iter().enumerate() {
+			let start = grid.first_node as usize;
+			let end = start + (grid.columns * grid.rows) as usize;
+			for node in start..end {
+				if entity.cuts.wanted[node] != NodeCut::Outside {
+					wanted_by_level[level] += 1;
+					if resident(resource.meshes[node].key) {
+						resident_by_level[level] += 1;
+					}
+				}
+				if entity.cuts.drawn[node] == NodeCut::Leaf {
+					drawn_by_level[level] += 1;
+				}
+			}
+		}
+		let wanted: u32 = wanted_by_level.iter().sum();
+		let resident_total: u32 = resident_by_level.iter().sum();
+		let drawn: u32 = drawn_by_level.iter().sum();
+		Some(TerrainStreamSnapshot {
+			resource: &resource.id,
+			levels,
+			wanted,
+			resident: resident_total,
+			drawn,
+			wanted_by_level,
+			resident_by_level,
+			drawn_by_level,
+			pending: wanted.saturating_sub(resident_total),
+			lod_bias,
+		})
 	}
 
 	/// Selects every terrain's nodes for this frame, `frame`, and asks through `changes` for the instances to add and
@@ -816,5 +890,46 @@ mod tests {
 			})
 			.collect::<HashSet<_>>();
 		assert_eq!(removed, instances);
+	}
+
+	#[test]
+	fn snapshot_reports_wanted_resident_and_drawn_counts_by_level() {
+		let mut streams = TerrainStreams::default();
+		let entity = Handle::new();
+		streams.add(entity, "hills".into(), &mut Vec::new());
+		assert!(streams.snapshot(entity, 1.0, |_| true).is_none());
+
+		streams.adopt("hills", square(), &mut Vec::new());
+		// Only the root is resident: wanted refines below the root, while drawn stays at the root.
+		let root = ids("hills", &["3/0/0"]);
+		select(&mut streams, 0, [0.5, 0.0, 0.5], 0.1, &root);
+		let root_key = MeshSource::Resource("hills#nodes/3/0/0".into()).key();
+		let partial = streams
+			.snapshot(entity, 4.0, |key| key == root_key)
+			.expect("loaded and selected terrain yields a snapshot");
+		assert_eq!(partial.resource, "hills");
+		assert_eq!(partial.levels, 4);
+		assert_eq!(partial.lod_bias, 4.0);
+		assert_eq!(partial.resident, 1);
+		assert_eq!(partial.resident_by_level, vec![0, 0, 0, 1]);
+		assert_eq!(partial.drawn, 1);
+		assert_eq!(partial.drawn_by_level, vec![0, 0, 0, 1]);
+		assert!(partial.wanted > 1);
+		assert_eq!(partial.pending, partial.wanted - 1);
+
+		// Once every node is resident, pending drops to zero and finer levels draw.
+		let everything = streams.resources[0]
+			.meshes
+			.iter()
+			.map(|mesh| mesh.id.to_string())
+			.collect::<HashSet<_>>();
+		select(&mut streams, 1, [0.5, 0.0, 0.5], 0.1, &everything);
+		let full = streams
+			.snapshot(entity, 4.0, |_| true)
+			.expect("fully resident terrain yields a snapshot");
+		assert_eq!(full.pending, 0);
+		assert_eq!(full.resident, full.wanted);
+		assert_eq!(full.drawn_by_level[3], 0);
+		assert!(full.drawn_by_level[0] > 0);
 	}
 }

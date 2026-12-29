@@ -283,7 +283,7 @@ pub struct EventBatch {
 /// The `EventWaitError` enum reports why a request for events was refused.
 #[derive(Debug, PartialEq, Eq)]
 pub enum EventWaitError {
-	/// [`MAX_EVENT_WAITERS`] requests already wait.
+	/// The maximum number of concurrent event waiters is already reached.
 	Busy,
 }
 

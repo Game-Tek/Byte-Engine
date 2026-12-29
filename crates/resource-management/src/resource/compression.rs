@@ -113,6 +113,27 @@ pub(crate) fn prepare(
 	streams: Option<&[StreamDescription]>,
 	policy: ResourceCompressionPolicy,
 ) -> Option<PreparedCompression> {
+	let mut scratch = Vec::new();
+	prepare_into(data, streams, policy, &mut scratch)
+}
+
+/// Like [`prepare`], but compresses into caller-owned `scratch` so repeated calls on a worker thread avoid allocating
+/// a worst-case bound buffer per resource, cloning only the exact compressed output slice when compression wins.
+pub(crate) fn prepare_in(
+	data: &[u8],
+	streams: Option<&[StreamDescription]>,
+	policy: ResourceCompressionPolicy,
+	scratch: &mut Vec<u8>,
+) -> Option<PreparedCompression> {
+	prepare_into(data, streams, policy, scratch)
+}
+
+fn prepare_into(
+	data: &[u8],
+	streams: Option<&[StreamDescription]>,
+	policy: ResourceCompressionPolicy,
+	scratch: &mut Vec<u8>,
+) -> Option<PreparedCompression> {
 	if policy == ResourceCompressionPolicy::Disabled || data.len() < MINIMUM_COMPRESSION_SIZE {
 		return None;
 	}
@@ -141,33 +162,35 @@ pub(crate) fn prepare(
 		);
 		return None;
 	};
-	let mut payload = Vec::new();
-	if payload.try_reserve_exact(maximum_size).is_err() {
+	scratch.clear();
+	if scratch.capacity() < maximum_size && scratch.try_reserve_exact(maximum_size - scratch.len()).is_err() {
 		log::warn!(
 			"Resource compression was skipped. The most likely cause is insufficient memory for the temporary compressed output. Free memory or store the resource with `ResourceCompressionPolicy::Disabled`."
 		);
 		return None;
 	}
 
-	payload.extend_from_slice(&u32::try_from(block_count).ok()?.to_le_bytes());
-	payload.resize(BLOCK_COUNT_SIZE + BLOCK_ENTRY_SIZE * block_count, 0);
+	scratch.extend_from_slice(&u32::try_from(block_count).ok()?.to_le_bytes());
+	scratch.resize(BLOCK_COUNT_SIZE + BLOCK_ENTRY_SIZE * block_count, 0);
 	let mut compressed_any = false;
 	for (index, (segment, coding)) in segments().zip(codings).enumerate() {
 		let decoded_size = segment.len();
-		let (stored_size, element_size) = append_block(&mut payload, &data[segment], coding);
+		let (stored_size, element_size) = append_block(scratch, &data[segment], coding);
 		compressed_any |= stored_size != decoded_size;
 
 		let entry = BLOCK_COUNT_SIZE + BLOCK_ENTRY_SIZE * index;
 		let sizes = [decoded_size, stored_size, element_size].map(|size| (size as u64).to_le_bytes());
-		payload[entry..entry + BLOCK_ENTRY_SIZE].copy_from_slice(sizes.as_flattened());
+		scratch[entry..entry + BLOCK_ENTRY_SIZE].copy_from_slice(sizes.as_flattened());
 	}
 
 	if !compressed_any {
 		return None;
 	}
 
+	// Copy only the tight compressed length out when the caller reuses `scratch`, keeping in-flight memory small.
+	let bytes = scratch.to_vec();
 	Some(PreparedCompression {
-		bytes: payload,
+		bytes,
 		decoded_hash: payload_hash(data),
 		decoded_size: data.len(),
 	})

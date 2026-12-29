@@ -136,6 +136,9 @@
 - Compress generated image mip levels concurrently after mip-chain generation.
 - Drain BELD's buffered task stream directly instead of collecting unit results.
 - Replace formatted mip stream names with typed stream identifiers or prefix-plus-index metadata.
+- Replace ad-hoc per-call `std::thread::scope` worker spawns in asset/resource processors (terrain decode, planning, and node building in `crates/resource-management/src/processing/processors/terrain*` and `asset/handler/implementations/models/terrain.rs`, plus LUT and flipbook processors) with a shared compute/worker pool owned by `AssetManager` / the task system so concurrent bakes never oversubscribe or spawn redundant threads.
+- Add optional fast analytical grid sub-LODs inside terrain node meshes (e.g. 128→64→32 with stitched locked borders, without `meshopt::simplify`) so shadow cascades and progressive base-block streaming can draw coarser levels within a single terrain node while keeping bake time and disk size low.
+- Add lazy on-demand terrain node baking in development builds: baking `<terrain>.terrain.bead` stores the `Terrain` tree metadata (including `skirt_depths`) immediately in <1 s, and individual `<terrain>#nodes/<level>/<column>/<row>` meshes bake on demand as the camera streams them (caching or window-reading the height map instead of re-reading and re-planning the whole map per node); `beld bake` still bakes the full node tree.
 
 # P2 - Platform and feature completeness
 

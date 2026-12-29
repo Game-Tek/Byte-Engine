@@ -3,14 +3,19 @@
 //! The image decoders the rest of the engine uses convert to color formats, such as RGBA16F, that keep fewer bits than
 //! a 16-bit height map holds, so height maps get their own decoder.
 
-use std::{alloc::Allocator, fmt, io::Cursor};
+use std::{
+	alloc::{Allocator, Global},
+	fmt,
+	io::Cursor,
+	sync::atomic::{AtomicBool, Ordering},
+};
 
 use exr::prelude::{ReadChannels as _, ReadImage as _, ReadLayers as _};
 
 /// Maximum width or height accepted for a terrain height map.
 pub(crate) const MAX_HEIGHT_MAP_DIMENSION: u32 = 16_384;
-/// Maximum total samples accepted for a terrain height map (8192 × 8192 = 64M samples).
-const MAX_HEIGHT_MAP_SAMPLES: usize = 64 * 1024 * 1024;
+/// Maximum total samples accepted for a terrain height map (16,384 × 8,192 = 128M samples, 512 MiB as `f32`).
+const MAX_HEIGHT_MAP_SAMPLES: usize = 128 * 1024 * 1024;
 /// Maximum raw decoded pixel buffer accepted from PNG/EXR height-map decoders (512 MiB).
 const MAX_HEIGHT_MAP_DECODE_BYTES: usize = 512 * 1024 * 1024;
 
@@ -18,14 +23,14 @@ const MAX_HEIGHT_MAP_DECODE_BYTES: usize = 512 * 1024 * 1024;
 ///
 /// Decode one with [`decode_height_map_in`], then pass it to
 /// [`HeightField::from_height_map`](super::HeightField::from_height_map).
-pub struct HeightMap<'a> {
+pub struct HeightMap<A: Allocator = Global> {
 	/// Samples along X, then along Z.
 	pub(super) extent: [u32; 2],
 	/// One value per sample, row by row from the image's top row, where 0 and 1 span the source's integer range.
-	pub(super) values: Vec<f32, &'a dyn Allocator>,
+	pub(super) values: Vec<f32, A>,
 }
 
-impl HeightMap<'_> {
+impl<A: Allocator> HeightMap<A> {
 	/// Returns the samples along X, then along Z.
 	pub fn extent(&self) -> [u32; 2] {
 		self.extent
@@ -43,8 +48,10 @@ pub enum HeightMapError {
 	TooSmall,
 	/// The image exceeds the maximum supported dimensions or sample count.
 	TooLarge,
-	/// An EXR sample is infinite or not a number.
+	/// An EXR or raw sample is infinite or not a number.
 	NonFiniteSample,
+	/// A raw height map's byte count isn't four bytes for each of the samples `samples` declares.
+	RawSizeMismatch,
 	/// The file is malformed or its extension doesn't match its contents.
 	InvalidData,
 }
@@ -62,10 +69,13 @@ impl fmt::Display for HeightMapError {
 				"The height map has fewer than two samples on a side. The most likely cause is a wrong or empty export. Export a height map of at least 2 by 2 samples."
 			}
 			Self::TooLarge => {
-				"The height map dimensions exceed the supported limit. The most likely cause is an oversized or corrupt image header. Export a height map at most 16,384 samples per side and 64 million samples total."
+				"The height map dimensions exceed the supported limit. The most likely cause is an oversized or corrupt image header. Export a height map at most 16,384 samples per side and 128 million samples total."
+			}
+			Self::RawSizeMismatch => {
+				"The raw height map's size isn't 4 bytes times the sample count `samples` declares. The most likely cause is a wrong `samples` width or height, or a file that isn't 32-bit floats. Set `samples` to the map's width and height in samples."
 			}
 			Self::NonFiniteSample => {
-				"The height map EXR holds a sample that isn't a finite number. The most likely cause is an unfilled region in the source. Fill every sample before exporting it."
+				"The height map holds a sample that isn't a finite number. The most likely cause is an unfilled region in the source. Fill every sample before exporting it."
 			}
 			Self::InvalidData => {
 				"The height map couldn't be decoded. The most likely cause is a damaged file or an extension that doesn't match its contents. Export the height map again."
@@ -77,7 +87,7 @@ impl fmt::Display for HeightMapError {
 impl std::error::Error for HeightMapError {}
 
 /// Decodes a PNG or EXR height map into one value per sample, chosen by the file's contents.
-pub fn decode_height_map_in<'a>(encoded: &[u8], allocator: &'a dyn Allocator) -> Result<HeightMap<'a>, HeightMapError> {
+pub fn decode_height_map_in<A: Allocator>(encoded: &[u8], allocator: A) -> Result<HeightMap<A>, HeightMapError> {
 	let map = match image::guess_format(encoded) {
 		Ok(image::ImageFormat::Png) => decode_png_in(encoded, allocator)?,
 		Ok(image::ImageFormat::OpenExr) => decode_exr_in(encoded, allocator)?,
@@ -89,8 +99,108 @@ pub fn decode_height_map_in<'a>(encoded: &[u8], allocator: &'a dyn Allocator) ->
 	Ok(map)
 }
 
+/// Reads a headerless height map of little-endian 32-bit floats, `extent[1]` rows of `extent[0]` samples from the top
+/// row, such as a `.r32` export. Each float is the sample itself, as with EXR.
+pub fn decode_raw_height_map_in<A: Allocator>(
+	encoded: &[u8],
+	extent: [u32; 2],
+	allocator: A,
+) -> Result<HeightMap<A>, HeightMapError> {
+	decode_raw_height_map_scaled_in(encoded, extent, [0.0, 1.0], 1, allocator)
+}
+
+/// Reads a headerless little-endian `f32` height map and scales every sample into meters (`heights[0] + value *
+/// (heights[1] - heights[0])`) in one pass across up to `threads` workers.
+pub(crate) fn decode_raw_height_map_scaled_in<A: Allocator>(
+	encoded: &[u8],
+	extent: [u32; 2],
+	heights: [f32; 2],
+	threads: usize,
+	allocator: A,
+) -> Result<HeightMap<A>, HeightMapError> {
+	if extent.iter().any(|&side| side < 2) {
+		return Err(HeightMapError::TooSmall);
+	}
+	if extent.iter().any(|&side| side > MAX_HEIGHT_MAP_DIMENSION) {
+		return Err(HeightMapError::TooLarge);
+	}
+	let sample_count = extent[0] as usize * extent[1] as usize;
+	if sample_count > MAX_HEIGHT_MAP_SAMPLES {
+		return Err(HeightMapError::TooLarge);
+	}
+	if encoded.len() != sample_count * 4 {
+		return Err(HeightMapError::RawSizeMismatch);
+	}
+	let mut values = Vec::new_in(allocator);
+	values
+		.try_reserve_exact(sample_count)
+		.map_err(|_| HeightMapError::TooLarge)?;
+	values.resize(sample_count, 0.0);
+
+	// Only fan out when the map is large enough to repay spawning scoped threads.
+	const MIN_PARALLEL_SAMPLES: usize = 65_536;
+	let workers = threads.max(1);
+	if workers == 1 || sample_count < MIN_PARALLEL_SAMPLES {
+		if !decode_raw_chunk(encoded, &mut values, heights) {
+			return Err(HeightMapError::NonFiniteSample);
+		}
+		return Ok(HeightMap { extent, values });
+	}
+
+	let chunk_samples = sample_count.div_ceil(workers);
+	let non_finite = AtomicBool::new(false);
+	// TODO: upgrade to a shared compute worker pool instead of spawning per-call scoped threads; see todo.md.
+	std::thread::scope(|scope| {
+		for (out_chunk, in_chunk) in values.chunks_mut(chunk_samples).zip(encoded.chunks(chunk_samples * 4)) {
+			let non_finite = &non_finite;
+			scope.spawn(move || {
+				if non_finite.load(Ordering::Relaxed) {
+					return;
+				}
+				if !decode_raw_chunk(in_chunk, out_chunk, heights) {
+					non_finite.store(true, Ordering::Relaxed);
+				}
+			});
+		}
+	});
+	if non_finite.load(Ordering::Relaxed) {
+		return Err(HeightMapError::NonFiniteSample);
+	}
+	Ok(HeightMap { extent, values })
+}
+
+/// Copies little-endian `f32` samples from `encoded` into `out`, checking finiteness and applying `heights` scaling in
+/// one pass. Returns `false` if any sample is non-finite.
+fn decode_raw_chunk(encoded: &[u8], out: &mut [f32], heights: [f32; 2]) -> bool {
+	debug_assert_eq!(encoded.len(), out.len() * 4);
+	#[cfg(target_endian = "little")]
+	{
+		let destination: &mut [u8] = bytemuck::cast_slice_mut(out);
+		destination.copy_from_slice(encoded);
+	}
+	#[cfg(not(target_endian = "little"))]
+	{
+		for (slot, bytes) in out.iter_mut().zip(encoded.as_chunks::<4>().0) {
+			*slot = f32::from_le_bytes(*bytes);
+		}
+	}
+	let [low, high] = heights;
+	if low == 0.0 && high == 1.0 {
+		out.iter().all(|value| value.is_finite())
+	} else {
+		let range = high - low;
+		for value in out {
+			if !value.is_finite() {
+				return false;
+			}
+			*value = low + *value * range;
+		}
+		true
+	}
+}
+
 /// Reads the first channel of every PNG pixel as a fraction of the bit depth's largest integer.
-fn decode_png_in<'a>(encoded: &[u8], allocator: &'a dyn Allocator) -> Result<HeightMap<'a>, HeightMapError> {
+fn decode_png_in<A: Allocator>(encoded: &[u8], allocator: A) -> Result<HeightMap<A>, HeightMapError> {
 	// No transformations: a 16-bit map must keep all 16 bits, and the decoder would otherwise expand palettes.
 	let limits = png::Limits {
 		bytes: MAX_HEIGHT_MAP_DECODE_BYTES,
@@ -153,7 +263,7 @@ fn decode_png_in<'a>(encoded: &[u8], allocator: &'a dyn Allocator) -> Result<Hei
 }
 
 /// Reads the height channel of an EXR's first layer: `Y`, else `R`, else the first channel in name order.
-fn decode_exr_in<'a>(encoded: &[u8], allocator: &'a dyn Allocator) -> Result<HeightMap<'a>, HeightMapError> {
+fn decode_exr_in<A: Allocator>(encoded: &[u8], allocator: A) -> Result<HeightMap<A>, HeightMapError> {
 	// Inspect EXR header dimensions before allocating any channel buffers to block dimension bombs.
 	let meta = exr::meta::MetaData::read_from_buffered(Cursor::new(encoded), false)
 		.map_err(|_| HeightMapError::InvalidData)?;
@@ -287,6 +397,18 @@ pub(crate) mod tests {
 		let map = decode_height_map_in(&bytes, &Global).unwrap();
 
 		assert_eq!(*map.values, [1.0, 0.0, 0.0, 1.0]);
+	}
+
+	#[test]
+	fn raw_samples_read_little_endian_floats_as_is() {
+		let bytes = [1.5f32, -2.0, 300.25, 0.0].iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
+		let map = super::decode_raw_height_map_in(&bytes, [2, 2], &Global).unwrap();
+		assert_eq!(map.extent(), [2, 2]);
+		assert_eq!(map.values.as_slice(), &[1.5, -2.0, 300.25, 0.0]);
+		assert_eq!(
+			super::decode_raw_height_map_in(&bytes, [3, 2], &Global).err(),
+			Some(HeightMapError::RawSizeMismatch)
+		);
 	}
 
 	#[test]

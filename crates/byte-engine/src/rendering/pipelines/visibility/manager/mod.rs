@@ -965,6 +965,9 @@ struct VisibilityWorld {
 	decal_listener: DefaultListener<CreateMessage<Decal>>,
 	mesh_listener: DefaultListener<CreateMessage<RenderableMesh>>,
 	terrain_listener: DefaultListener<CreateMessage<RenderableTerrain>>,
+	/// Debug data stream writers attached to renderable terrain entities.
+	terrain_debug_stream_listener: DefaultListener<CreateMessage<crate::inspector::DebugDataStreamWriter>>,
+	terrain_debug_streams: Vec<(Handle, crate::inspector::DebugDataStreamWriter)>,
 	/// Every renderable terrain, the nodes each one draws, and when each node mesh was last needed.
 	terrains: TerrainStreams,
 	/// The scene changes terrains asked for, kept so frames reuse the room.
@@ -1173,6 +1176,7 @@ impl VisibilityPipelineManager {
 		let decal_listener = world.factory::<Decal>().listener();
 		let mesh_listener = world.factory::<RenderableMesh>().listener();
 		let terrain_listener = world.factory::<RenderableTerrain>().listener();
+		let terrain_debug_stream_listener = world.factory::<crate::inspector::DebugDataStreamWriter>().listener();
 		let environment_listener = world.factory::<Environment>().listener();
 		let lightmap_listener = world.factory::<Lightmap>().listener();
 		let screen_query_listener = world.factory::<crate::rendering::ScreenSceneQuery>().listener();
@@ -1318,6 +1322,8 @@ impl VisibilityPipelineManager {
 				decal_listener,
 				mesh_listener,
 				terrain_listener,
+				terrain_debug_stream_listener,
+				terrain_debug_streams: Vec::new(),
 				terrains: TerrainStreams::default(),
 				terrain_changes: Vec::new(),
 				terrain_requests: Vec::new(),
@@ -1474,6 +1480,8 @@ impl VisibilityWorld {
 		while let Some(message) = self.deletions_listener.read() {
 			changed = true;
 			let handle = message.into_handle();
+			self.terrain_debug_streams
+				.retain(|(owner, writer)| *owner != handle && writer.entity() != handle);
 			self.terrains.remove(handle, &mut self.terrain_changes);
 			self.scene.remove_light(handle);
 			self.scene.remove_decal(handle);
@@ -1739,8 +1747,17 @@ impl VisibilityWorld {
 	}
 
 	/// Selects every terrain's nodes for frame `frame` from `lod_view`'s camera, adds and removes their instances,
-	/// and requests the node meshes they want.
+	/// requests the node meshes they want, and writes any open terrain debug data streams.
 	fn stream_terrains(&mut self, frame: u64, lod_view: Option<LodView>, transforms: &ShownTransforms) {
+		while let Some(created) = self.terrain_debug_stream_listener.read() {
+			let owner = created.handle();
+			let writer = created.data().clone();
+			if let Some(existing) = self.terrain_debug_streams.iter_mut().find(|(handle, _)| *handle == owner) {
+				existing.1 = writer;
+			} else {
+				self.terrain_debug_streams.push((owner, writer));
+			}
+		}
 		let Some(lod_view) = lod_view else {
 			return;
 		};
@@ -1753,6 +1770,21 @@ impl VisibilityWorld {
 			|key| loader.mesh(key).is_some(),
 			&mut self.terrain_changes,
 		);
+		if !self.terrain_debug_streams.is_empty() {
+			let lod_bias = self.runtime_settings.lod.settings().bias;
+			for (_, writer) in &mut self.terrain_debug_streams {
+				if let Some(snapshot) = self
+					.terrains
+					.snapshot(writer.entity(), lod_bias, |key| loader.mesh(key).is_some())
+				{
+					writer.write(
+						"terrain",
+						&(&snapshot.wanted_by_level, &snapshot.resident_by_level, &snapshot.drawn_by_level),
+						&snapshot,
+					);
+				}
+			}
+		}
 		// A wanted node uses its mesh without an instance, since it may be refined or still loading.
 		for source in requests.drain(..) {
 			let mesh = self.loader.request_mesh(source);

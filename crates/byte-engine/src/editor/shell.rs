@@ -109,7 +109,7 @@ pub(crate) enum ShellAction {
 	RemoveSwatch(usize),
 }
 
-/// Reactive UI state updated by [`Editor::frame`](crate::editor::Editor::frame); custom app panels access it via [`Panel`](crate::editor::Panel) inside [`EvaluationContext`].
+/// Reactive UI state updated each editor frame; custom app panels access it via [`Panel`](crate::editor::Panel) inside [`EvaluationContext`].
 pub struct Shell {
 	/// The window's layout size, its pixels over [`Self::scale`]; see [Scale](/docs/reference/gui#scale).
 	pub(crate) viewport: Size,

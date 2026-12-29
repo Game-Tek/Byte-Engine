@@ -19,10 +19,12 @@ vertices whatever area it covers.
 | Choice | Reason |
 | --- | --- |
 | One mesh per node | Streaming needs a unit the loader already moves. A node mesh loads, becomes resident, and is released through the same path as any mesh, so terrains need no geometry format, loader lane, or residency rules of their own. |
-| A tree of coarser nodes | Mesh detail levels shrink what each mesh draws, but not how many meshes there are. A 4,097-sample map has 4,096 level 0 nodes; the tree draws the distance with a few large nodes instead, and leaves the fine nodes unloaded. |
-| Detail levels inside each node | The tree changes detail in steps of a whole level. The mesh processor's detail levels refine between those steps for free, through the renderer's existing level selection. `lock_borders` keeps each node's edge where the tree put it, so the levels never open a seam. |
+| A tree of coarser nodes | A 4,097-sample map has 4,096 level 0 nodes; the tree draws the distance with a few large nodes instead, and leaves the fine nodes unloaded. |
+| Direct regular-grid meshlets | Each node is a regular grid, so `TerrainNodeScratch` packs serpentine 7×7-quad surface meshlets (64 vertices, 98 triangles) and 31-quad skirt meshlets directly without `MeshProcessorSession`, vertex-cache optimization, clusterization, or mesh simplification. Precomputed `const` triangle templates repeat one local triangle layout, serpentine row order eliminates backward X jumps on row wraps, and skirts copy already-encoded surface edge normals and UVs. |
+| Quadtree-only detail levels | Each node stores one detail level (`level[0]`); the quadtree drives LOD selection without running per-node mesh simplification. |
+| Flat-node collapse | A node whose samples and 1-ring normal border share one exact height collapses losslessly to a single 1×1 quad and four skirt quads, avoiding dense geometry across flat regions such as ocean floors. |
+| No tangent stream, `vec2f16` UVs, and optional compact normals | The visibility pipeline derives tangent frames in shaders and uploads `vec2f16` UVs directly. Omitting tangents and storing `vec2f16` UVs (configurable to `vec2f` via `precision.uvs`) cuts disk size and load conversion work. Setting `precision.normals` to `"compact"` rounds each `vec2u16` octahedral coordinate to a 10-bit multiple of 64 (zeroing the bottom 6 bits) so `meshopt`'s vertex codec compresses noisy height-map normals far smaller while staying wire-compatible with the existing `vec2u16` shader decoder. |
 | Skirts | A seam between nodes of different levels can be closed by stitching edges or by hiding the gap. Stitching makes a node's indices depend on which neighbors are drawn, so nodes couldn't load or draw on their own. A skirt depends only on the node. |
-| The skirt is its own primitive | Joined to the surface, the skirt would make the surface edge an interior edge, which `lock_borders` no longer holds. As a separate primitive, every skirt vertex lies on a border, so the skirt never simplifies, and the surface keeps an open border to lock. |
 | Errors against the height map | Each node's error is measured against every sample it covers, not against its children's surfaces, so errors don't add up level by level. Taking the larger of its own error and its children's keeps errors from falling toward the root, so a renderer that refines a node never finds a child that needs less. |
 | Skirt depth per level | The gap to a neighbor one level coarser is at most both nodes' errors. That neighbor may not be the node's parent, so the depth uses the largest error of the coarser level. |
 | A decoder of its own | The image decoders convert to color formats such as RGBA16F, which keep 11 bits of a 16-bit sample. A height map needs every bit. |
@@ -30,23 +32,32 @@ vertices whatever area it covers.
 ## How a bake runs
 
 1. The handler reads the `.terrain.bead` file, bakes the material variant as a
-   dependency, and decodes the height map with `decode_height_map_in`.
-2. `HeightField::from_height_map` scales the samples to meters in place.
+   dependency, and decodes the height map (`decode_raw_height_map_scaled_in`
+   decodes and scales raw maps in one parallel pass; `decode_height_map_in`
+   handles PNG and EXR).
+2. `HeightField::from_height_map` scales non-raw samples to meters in place.
 3. `TerrainLayout::new` fixes the tree: each level's grid and each node's span.
-4. `plan_terrain` measures every node, finest first, and each level's skirt
-   depth. Every request measures the whole tree, even a request for one node,
-   because a skirt's depth depends on the next coarser level's errors.
-5. `NodeGeometry::build` fills one node's surface and skirt, and the mesh
-   processor turns them into a mesh with detail levels.
-6. The handler stores each mesh, then the `Terrain` resource that lists them.
+4. `plan_terrain_parallel` measures every node in parallel (splitting coarse
+   levels into horizontal strips so the root also scales across cores), then
+   propagates children's errors and bounds bottom-up and computes each level's
+   skirt depth.
+5. `TerrainNodeScratch::build_node` packs each node's 7×7-quad surface meshlets
+   and 31-quad skirt meshlets directly into reusable per-worker scratch, sharing
+   one terrain-wide `position_step`, and CPU-compresses the payload on the
+   worker thread.
+6. The handler stores nodes in groups of up to `STORE_GROUP_RESOURCES` (256)
+   through `BakeContext::store_group_prepared` (one store index write per
+   group), then stores the `Terrain` resource that lists them.
 
-A whole-terrain bake builds node meshes on every core with `std::thread::scope`,
-in batches of four nodes per thread, and stores each batch before it builds the
-next, so finished meshes waiting for storage stay bounded. The `BakeContext`
-can't move between threads, so worker threads return error text that the bake
-thread reports. On a 10-core Apple M4, a debug build bakes a 1,025-sample map
-with 64-quad nodes, 341 of them, in 9.2 seconds this way, against 29.5 seconds
-on one thread.
+A whole-terrain bake transfers ownership of the decoded height map and plan to
+a coordinator thread that runs one persistent `std::thread::scope` across all
+nodes with dynamic work-stealing and reusable per-worker mesh + compression
+scratch buffers. Workers stream completed compressed nodes through a bounded
+channel (two store groups deep) while the async bake task drains groups of up
+to `STORE_GROUP_RESOURCES` (256) into `BakeContext::store_group_prepared`,
+overlapping disk writes and `redb` index commits with node building and
+compression. Those ad-hoc threads are flagged to move onto a shared compute
+worker pool (`todo.md`).
 
 ## Rules a change must keep
 

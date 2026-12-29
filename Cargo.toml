@@ -32,6 +32,17 @@ lto = "off"
 # Linux, linking it took about 50 s of every sandbox rebuild.
 split-debuginfo = "unpacked"
 
+# Pure-compute compression and hashing crates run in tight loops during asset baking; optimizing only these leaf
+# dependencies avoids 10x debug bake slowdowns without affecting engine debuggability or rebuild times.
+[profile.dev.package.meshopt]
+opt-level = 3
+
+[profile.dev.package.lz4_flex]
+opt-level = 3
+
+[profile.dev.package.rapidhash]
+opt-level = 3
+
 [profile.bench]
 debug = true
 # This nightly corrupts macOS proc-macro dylibs when the bench profile inherits release stripping.

@@ -22,7 +22,10 @@ export const Route = createRootRoute({
 				title: 'Byte Engine Docs',
 			},
 		],
-		links: [{ rel: 'stylesheet', href: appCss }],
+		links: [
+			{ rel: 'stylesheet', href: appCss },
+			{ rel: 'alternate', type: 'text/plain', title: 'llms.txt', href: '/llms.txt' },
+		],
 	}),
 	component: RootComponent,
 });

@@ -100,6 +100,15 @@ pub(super) fn variants<'a>(assets: &'a [Asset], headers: &'a [MaterialHeader]) -
 	})
 }
 
+/// The `Decal`-domain materials and variants among `assets` matching pre-parsed `headers`.
+pub(super) fn decal_materials<'a>(assets: &'a [Asset], headers: &'a [MaterialHeader]) -> impl Iterator<Item = &'a Asset> {
+	assets.iter().filter(move |asset| {
+		headers
+			.iter()
+			.any(|header| header.id == asset.id && header.is_decal)
+	})
+}
+
 /// Parses a `.bema` source from raw UTF-8 bytes.
 pub(super) fn parse_material(id: &str, bytes: &[u8]) -> Result<Value, String> {
 	let text = std::str::from_utf8(bytes).map_err(|_| {

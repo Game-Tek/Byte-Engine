@@ -54,9 +54,9 @@ use crate::editor::views::preview::Framing;
 use crate::gameplay::level::level_entity_handle_from_root;
 use crate::input::{ActionPhase, ResolvedAction, Value};
 use crate::inspector::{
-	CAMERA_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE, DebugCameraCommand, DefaultInspector, Event as InspectorEvent,
-	EventCursor, EventFilter, EventSignal, InspectedEntity, NAME_UPDATE_MESSAGE_TYPE, PickResponse, RaycastResponse,
-	TRANSFORMATION_UPDATE_MESSAGE_TYPE, ViewportSnapshot,
+	CAMERA_UPDATE_MESSAGE_TYPE, DECAL_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE, DebugCameraCommand, DefaultInspector,
+	Event as InspectorEvent, EventCursor, EventFilter, EventSignal, InspectedEntity, NAME_UPDATE_MESSAGE_TYPE,
+	PickResponse, RaycastResponse, TRANSFORMATION_UPDATE_MESSAGE_TYPE, ViewportSnapshot,
 };
 use crate::math::{Point, Vector};
 use crate::rendering::{Camera, DetailLevel};
@@ -1608,7 +1608,15 @@ impl EditorState {
 		match pick.asset {
 			gym::Asset::Prefab(id) => self.carry_prefab(engine, &id, false),
 			gym::Asset::Mesh(settings) => {
-				self.carry_spawned(&pick.name, None, "mesh", settings, false, None, true);
+				self.carry_spawned(
+					&pick.name,
+					interaction::carry::Style::Upright,
+					"mesh",
+					settings,
+					false,
+					None,
+					true,
+				);
 			}
 		}
 	}
@@ -2327,25 +2335,31 @@ impl EditorState {
 
 	/// Starts carrying `entry` at the ground under the pointer (`held` if dragged).
 	fn spawn_carry(&mut self, engine: &mut Engine<Shell>, entry: &views::palette::Entry, held: bool) {
-		let (light, kind, settings, asset_id) = match entry.kind {
+		let (style, kind, settings, asset_id) = match entry.kind {
 			views::palette::Kind::Prefab => {
 				self.carry_prefab(engine, &entry.label, held);
 				return;
 			}
+			views::palette::Kind::Decal => (
+				interaction::carry::Style::Decal,
+				"decal",
+				serde_json::json!({ "$resource": entry.label }),
+				None,
+			),
 			views::palette::Kind::Light(light) => {
 				let settings = serde_json::from_str(light.settings).expect(
 					"A light's settings failed to parse. The most likely cause is a typo in the editor's light presets. Check `interaction::carry::LIGHTS`.",
 				);
-				(Some(light), light.kind, settings, None)
+				(interaction::carry::Style::Light(light), light.kind, settings, None)
 			}
 			_ => (
-				None,
+				interaction::carry::Style::Upright,
 				"mesh",
 				serde_json::json!({ "resource": { "$resource": entry.label } }),
 				Some(entry.label.clone()),
 			),
 		};
-		self.carry_spawned(entry.name(), light, kind, settings, held, asset_id, entry.baked);
+		self.carry_spawned(entry.name(), style, kind, settings, held, asset_id, entry.baked);
 	}
 
 	/// Starts carrying prefab `id`, loading it off-thread meanwhile.
@@ -2355,12 +2369,12 @@ impl EditorState {
 		engine.ctx_mut().layers.push(Layer::Carry(carry));
 	}
 
-	/// Queues spawning a carried mesh or light entity via [`DefaultInspector::request_level`] without blocking.
+	/// Queues spawning a carried mesh, decal, or light entity via [`DefaultInspector::request_level`] without blocking.
 	#[expect(clippy::too_many_arguments)]
 	fn carry_spawned(
 		&mut self,
 		name: &str,
-		light: Option<&'static interaction::carry::Light>,
+		style: interaction::carry::Style,
 		kind: &str,
 		settings: serde_json::Value,
 		held: bool,
@@ -2368,14 +2382,29 @@ impl EditorState {
 		baked: bool,
 	) {
 		let position = self.pointed_ground();
-		let entity = interaction::carry::level_entity(name, &interaction::carry::placed(position, light), kind, settings);
+		let normal = interaction::carry::ground_normal();
+		let entity = interaction::carry::level_entity(
+			name,
+			&interaction::carry::placed(position, normal, style),
+			kind,
+			settings,
+		);
 		match self
 			.inspector
 			.request_level(interaction::carry::level_source(&entity))
 		{
 			Ok(response) => {
-				self.preparing
-					.spawn_carried(name.to_owned(), light, entity, position, held, asset_id, baked, response);
+				self.preparing.spawn_carried(
+					name.to_owned(),
+					style,
+					entity,
+					position,
+					normal,
+					held,
+					asset_id,
+					baked,
+					response,
+				);
 			}
 			Err(_) => log::warn!("The editor couldn't place '{name}'. The engine spawn queue is full."),
 		}
@@ -2400,8 +2429,16 @@ impl EditorState {
 				Ok(hit) => {
 					self.raycast = None;
 					target = Some(
-						hit.map(|hit| Point::new(hit.point[0], hit.point[1], hit.point[2]))
-							.or_else(|| interaction::carry::ground_point(ray)),
+						hit.map(|hit| {
+							(
+								Point::new(hit.point[0], hit.point[1], hit.point[2]),
+								Vector::new(hit.normal[0], hit.normal[1], hit.normal[2]),
+							)
+						})
+						.or_else(|| {
+							interaction::carry::ground_point(ray)
+								.map(|point| (point, interaction::carry::ground_normal()))
+						}),
 					);
 				}
 				Err(TryRecvError::Empty) => {}
@@ -2413,14 +2450,15 @@ impl EditorState {
 		{
 			self.raycast = Some(pending);
 		}
-		if let Some(Some(position)) = target
-			&& position != carry.position
+		if let Some(Some((position, normal))) = target
+			&& (position != carry.position || normal != carry.normal)
 		{
 			carry.position = position;
+			carry.normal = normal;
 			let interaction::carry::Load::Spawned { entity, .. } = carry.load else {
 				return;
 			};
-			let transform = interaction::carry::placed(position, carry.light);
+			let transform = interaction::carry::placed(position, normal, carry.style);
 			let payload = serde_json::to_string(&transform).expect(
 				"Transform failed to serialize. The most likely cause is a non-finite component. Check the pointer's ray.",
 			);
@@ -2429,7 +2467,7 @@ impl EditorState {
 				TRANSFORMATION_UPDATE_MESSAGE_TYPE,
 				entity,
 				&payload,
-				"The editor couldn't move the carried mesh.",
+				"The editor couldn't move the carried entity.",
 			);
 		}
 	}
@@ -2715,11 +2753,21 @@ impl EditorState {
 				};
 				setting(light.kind.property(), Ok(from.payload.clone()), Ok(light.payload))
 			}
+			views::fields::Change::Decal(material) => {
+				let Some(from) = entity.decal.as_deref() else {
+					return;
+				};
+				setting(
+					"decal",
+					Ok(serde_json::json!({ "$resource": from })),
+					Ok(serde_json::json!({ "$resource": material })),
+				)
+			}
 		};
 		self.edit(engine, Operation { entity: handle, action });
 	}
 
-	/// Finalizes and selects a carried mesh/light, or leaves a carried prefab to spawn at its position once loaded.
+	/// Finalizes and selects a carried mesh/decal/light, or leaves a carried prefab to spawn at its position once loaded.
 	fn place_carry(&mut self, engine: &mut Engine<Shell>) {
 		let layers = &mut engine.ctx_mut().layers;
 		if layers.carry_mut().is_none() {
@@ -2734,7 +2782,7 @@ impl EditorState {
 				entity,
 				mut source,
 			} => {
-				let transform = interaction::carry::placed(carry.position, carry.light);
+				let transform = interaction::carry::placed(carry.position, carry.normal, carry.style);
 				source["components"]["transform"] = saving::transform_payload(&transform);
 				self.adopt_placed(root, entity, source, false);
 				entity
@@ -3476,6 +3524,9 @@ fn scene_entity_source(entity: &scene::SceneEntity) -> serde_json::Value {
 	if let Some(light) = &entity.light {
 		components.insert(light.kind.property().to_owned(), light.payload.clone());
 	}
+	if let Some(decal) = &entity.decal {
+		components.insert("decal".to_owned(), serde_json::json!({ "$resource": decal }));
+	}
 	if let Some(mesh_id) = entity
 		.properties
 		.iter()
@@ -3541,6 +3592,22 @@ fn post(inspector: &DefaultInspector, entity: &mut scene::SceneEntity, action: &
 			let payload = serde_json::to_string(&camera).expect(PLAIN);
 			entity.camera = Some(camera);
 			(CAMERA_UPDATE_MESSAGE_TYPE, payload)
+		}
+		Action::Setting {
+			kind: "decal",
+			to,
+			..
+		} => {
+			let material = to
+				.get("$resource")
+				.and_then(serde_json::Value::as_str)
+				.filter(|material| !material.is_empty())
+				.ok_or_else(|| refused("decal"))?;
+			entity.decal = Some(material.to_owned());
+			(
+				DECAL_UPDATE_MESSAGE_TYPE,
+				serde_json::to_string(&crate::rendering::Decal::new(material)).expect(PLAIN),
+			)
 		}
 		Action::Setting { kind, from, to } => {
 			let light = entity.light.as_mut().filter(|light| light.kind.property() == *kind);
@@ -3683,6 +3750,10 @@ fn start_palette_load(
 		Scope::Textures(_) => {
 			load.assets = Some(inspector.assets_async(&["Image", "Flipbook"]));
 		}
+		Scope::DecalMaterial => {
+			load.assets = Some(inspector.assets_async(&["Variant"]));
+			load.headers = Some(inspector.material_headers_async());
+		}
 		Scope::Gyms => {
 			load.sources = Some(inspector.source_assets_async("level"));
 		}
@@ -3700,7 +3771,8 @@ fn start_palette_load(
 			load.headers = Some(inspector.material_headers_async());
 		}
 		Scope::Place => {
-			load.assets = Some(inspector.assets_async(&["Mesh", "Prefab"]));
+			load.assets = Some(inspector.assets_async(&["Mesh", "Prefab", "Variant"]));
+			load.headers = Some(inspector.material_headers_async());
 		}
 		Scope::Configure | Scope::Waypoints | Scope::Entities | Scope::Mesh { .. } | Scope::Import(_) => {}
 	}
@@ -3780,6 +3852,11 @@ fn build_loaded_palette(
 				.collect();
 		}
 		Scope::Textures(_) => return textures(assets).collect(),
+		Scope::DecalMaterial => {
+			return create::decal_materials(assets, headers)
+				.map(|asset| Entry::asset(asset, Kind::Decal))
+				.collect();
+		}
 		Scope::Gyms => {
 			return listed(&load.sources_done, "levels", Kind::Gym);
 		}
@@ -3805,6 +3882,13 @@ fn build_loaded_palette(
 	};
 	entries.extend(of_class(assets, "Mesh").map(|asset| Entry::asset(asset, mesh)));
 	entries.extend(of_class(assets, "Prefab").map(|asset| Entry::asset(asset, Kind::Prefab)));
+	entries.extend(create::decal_materials(assets, headers).map(|asset| {
+		let mut entry = Entry::asset(asset, Kind::Decal);
+		if load.scope == Scope::All {
+			entry.detail = "Place decal".to_owned();
+		}
+		entry
+	}));
 	entries.extend(
 		interaction::carry::LIGHTS
 			.iter()
@@ -5716,5 +5800,149 @@ mod tests {
 		stage.type_text("2");
 		stage.tap(&[Key::Enter]);
 		assert_moved(&stage, [2.0, 0.0, 0.0]);
+	}
+
+	#[test]
+	fn decals_can_be_placed_onto_surfaces_swapped_undone_and_duplicated() {
+		use interaction::bindings::Key;
+		use views::palette::{Entry, Kind, Scope};
+
+		let mut stage = Stage::new("editor-decal-test");
+		stage.inspector.register_message(
+			DECAL_UPDATE_MESSAGE_TYPE,
+			stage.world.channel::<crate::rendering::DecalUpdate>(),
+		);
+		stage
+			.inspector
+			.set_spawner(Arc::new(crate::gameplay::Spawner::with_engine_kinds()));
+		stage.world.create(crate::gameplay::level::LevelOrigin {
+			id: "levels/arena.level".to_owned(),
+			entities: 0,
+			transform: Transform::identity(),
+		});
+		let mut alley = crate::core::execution::alley::Alley::with_parallelism(1);
+
+		// Start carrying a decal from the Place palette, resolve its queued level spawn, and drain raycast onto a wall.
+		let entry = Entry::new("decals/hole.bema", Kind::Decal);
+		stage
+			.runtime
+			.state
+			.spawn_carry(&mut stage.runtime.ui.engine, &entry, false);
+		stage.inspector.spawn_requested_levels(&mut alley);
+		stage.runtime.step();
+		assert!(matches!(
+			stage.runtime.ui.engine.ctx().layers.top(),
+			Some(Layer::Carry(carry)) if carry.style == interaction::carry::Style::Decal
+		));
+
+		// Move pointer so move_carry submits a raycast, then answer it with a vertical wall hit (+X normal).
+		stage.point(0.0, 0.0);
+		for request in stage.inspector.query_broker().drain_raycasts() {
+			request.complete(Some(crate::inspector::RayHitInfo {
+				body: 0,
+				distance: 4.0,
+				point: [3.0, 1.5, -2.0],
+				normal: [1.0, 0.0, 0.0],
+			}));
+		}
+		stage.runtime.step();
+		stage.inspector.deliver_queued_messages();
+		stage.runtime.state.place_carry(&mut stage.runtime.ui.engine);
+		for _ in 0..2 {
+			stage.runtime.step();
+		}
+
+		// Placed decal is selected, aligned to +X normal, scaled to DECAL_SCALE, and recognized as a decal entity.
+		let decal_handle = stage
+			.runtime
+			.ui
+			.engine
+			.ctx()
+			.selected
+			.first()
+			.copied()
+			.expect("placed decal is selected");
+		let decal_entity = stage
+			.runtime
+			.ui
+			.engine
+			.ctx()
+			.scene
+			.iter()
+			.find(|entity| entity.handle == decal_handle)
+			.expect("placed decal appears in scene");
+		assert_eq!(decal_entity.decal.as_deref(), Some("decals/hole.bema"));
+		assert_eq!(decal_entity.icon(), views::icons::DECAL_ENTITY);
+		assert_eq!(decal_entity.helper_kind(), Some(scene::HelperKind::Decal));
+		assert_eq!(decal_entity.transform.get_position(), Point::new(3.0, 1.5, -2.0));
+		assert_eq!(decal_entity.transform.scale().to_array(), interaction::carry::DECAL_SCALE);
+		let plus_z: Vector = decal_entity
+			.transform
+			.get_orientation()
+			.rotate_vector(Vector::new(0.0, 0.0, 1.0));
+		assert!(plus_z.x() > 0.999, "placed decal +Z aligns to wall normal, got {plus_z:?}");
+
+		// Swapping material via Scope::DecalMaterial posts DecalUpdate and supports undo.
+		let swap = Entry::new("decals/scorch.bema", Kind::Decal);
+		let palette = views::palette::State::new(Scope::DecalMaterial, vec![swap.clone()], &[]);
+		stage.runtime.ui.engine.ctx_mut().layers.push(Layer::Palette(palette));
+		stage.runtime.state.pick_entry(&mut stage.runtime.ui.engine, &swap);
+		stage.runtime.step();
+		stage.inspector.deliver_queued_messages();
+		stage.runtime.step();
+		assert_eq!(
+			stage
+				.runtime
+				.ui
+				.engine
+				.ctx()
+				.scene
+				.iter()
+				.find(|entity| entity.handle == decal_handle)
+				.and_then(|entity| entity.decal.as_deref()),
+			Some("decals/scorch.bema")
+		);
+
+		// Undo reverts the decal material to decals/hole.bema.
+		stage.tap(&[Key::Cmd, Key::Z]);
+		stage.inspector.deliver_queued_messages();
+		stage.runtime.step();
+		assert_eq!(
+			stage
+				.runtime
+				.ui
+				.engine
+				.ctx()
+				.scene
+				.iter()
+				.find(|entity| entity.handle == decal_handle)
+				.and_then(|entity| entity.decal.as_deref()),
+			Some("decals/hole.bema")
+		);
+
+		// Duplicate (Cmd+D) clones the decal with its material and transform intact.
+		stage.tap(&[Key::Cmd, Key::D]);
+		stage.inspector.spawn_requested_levels(&mut alley);
+		stage.runtime.step();
+		let cloned_handle = stage
+			.runtime
+			.ui
+			.engine
+			.ctx()
+			.selected
+			.first()
+			.copied()
+			.expect("duplicated decal is selected");
+		assert_ne!(cloned_handle, decal_handle);
+		let cloned = stage
+			.runtime
+			.ui
+			.engine
+			.ctx()
+			.scene
+			.iter()
+			.find(|entity| entity.handle == cloned_handle)
+			.expect("duplicated decal appears in scene");
+		assert_eq!(cloned.decal.as_deref(), Some("decals/hole.bema"));
 	}
 }

@@ -48,7 +48,7 @@ pub use debug::{
 	DebugDepthMode, DebugMesh, DebugMeshRenderPass, DebugSceneManager, DebugShape, HelperOverlayState, HelperSettings,
 	SelectionBounds,
 };
-pub use decal::Decal;
+pub use decal::{Decal, DecalUpdate};
 pub use device::GraphicsDevice;
 pub use fields::{Fields, SetVectorFieldTexels, VectorField};
 pub use lighting::environment::Environment;

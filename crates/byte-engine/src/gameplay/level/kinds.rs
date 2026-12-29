@@ -45,6 +45,7 @@ impl Spawner {
 				.register::<crate::rendering::PointLight>("point_light")
 				.expect(DISTINCT);
 			spawner.register::<crate::rendering::ConeLight>("cone_light").expect(DISTINCT);
+			spawner.register_with("decal", rendering::decal).expect(DISTINCT);
 			spawner.register_with("lightmap", rendering::lightmap).expect(DISTINCT);
 			spawner.register_with("terrain", rendering::terrain).expect(DISTINCT);
 		}
@@ -55,6 +56,7 @@ impl Spawner {
 			"directional_light",
 			"point_light",
 			"cone_light",
+			"decal",
 			"lightmap",
 			"terrain",
 		] {
@@ -384,7 +386,7 @@ mod rendering {
 	use super::positive;
 	use crate::gameplay::ResourceRef;
 	use crate::rendering::{
-		Lightmap, RenderableMesh, RenderableTerrain,
+		Decal, Lightmap, RenderableMesh, RenderableTerrain,
 		mesh::generator::{BoxMeshGenerator, CapsuleMeshGenerator, SphereMeshGenerator},
 	};
 
@@ -448,6 +450,11 @@ mod rendering {
 				RenderableMesh::generated(Box::new(generator))
 			}
 		})
+	}
+
+	/// Turns the decal material variant a `decal` kind references into the component that projects it.
+	pub(super) fn decal(decal: ResourceRef) -> Result<Decal, String> {
+		Ok(Decal::new(decal.into_id()))
 	}
 
 	/// Turns the lightmap a `lightmap` kind references into the component that loads it.

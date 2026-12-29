@@ -49,6 +49,19 @@ impl EditorState {
 					serde_json::Value::String(entry.label.clone()),
 				));
 			}
+			// The decal material palette swaps the material on all unlocked selected decal entities.
+			Some(views::palette::Scope::DecalMaterial) => {
+				let material = entry.label.clone();
+				let edits: Vec<_> = engine
+					.ctx()
+					.unlocked_selected_entities()
+					.filter(|entity| entity.decal.is_some())
+					.map(|entity| (entity.handle, views::fields::Change::Decal(material.clone())))
+					.collect();
+				if !edits.is_empty() {
+					engine.ctx_mut().queue(shell::ShellAction::EditEntities(edits));
+				}
+			}
 			Some(views::palette::Scope::Folders(what)) => {
 				let folder = entry.label.clone();
 				self.open_palette(engine, self.active_window, views::palette::Scope::Name { what, folder });

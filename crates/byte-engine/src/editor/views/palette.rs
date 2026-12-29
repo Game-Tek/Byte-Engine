@@ -69,6 +69,8 @@ pub(crate) enum Scope {
 	Import(Import),
 	/// The textures the open variant's `Texture2D` parameter this names can show, opened by clicking its value.
 	Textures(String),
+	/// The `Decal`-domain materials the selected decal entity (or entities) can project, opened from the entity drawer.
+	DecalMaterial,
 	/// The levels to browse as a gym, opened by the Browse gym command.
 	Gyms,
 	/// The waypoints of the scene, or of the gym being browsed, to go to, opened with Cmd+G.
@@ -189,7 +191,7 @@ impl Scope {
 				});
 			}
 			Self::All => "Find something to place, a resource to open, or a setting",
-			Self::Place => "Find a mesh, prefab, or light to place",
+			Self::Place => "Find a mesh, prefab, decal, or light to place",
 			Self::Explore => "Find a material, variant, or texture to open",
 			Self::Configure => "Find a setting to show or change",
 			Self::Nodes => "Find a node to add",
@@ -201,6 +203,7 @@ impl Scope {
 			Self::Name { what: Create::Material, .. } => "Name the new material",
 			Self::Name { what: Create::Variant(_), .. } => "Name the new variant",
 			Self::Textures(_) => "Find the texture the parameter shows",
+			Self::DecalMaterial => "Find a decal material",
 			Self::Gyms => "Find the level to pick an asset from",
 			Self::Waypoints => "Find the waypoint to go to",
 			Self::Entities => "Find an entity to look at",
@@ -302,6 +305,8 @@ pub(crate) enum Kind {
 	Mesh,
 	/// Places the prefab the label names.
 	Prefab,
+	/// Places a decal using the material resource the label names.
+	Decal,
 	/// Places a light of this kind.
 	Light(&'static Light),
 	/// Opens the material graph source the label names on the canvas.
@@ -378,6 +383,7 @@ impl Kind {
 		match self {
 			Self::Mesh | Self::Place => PLACE_MESH,
 			Self::Prefab => PLACE_PREFAB,
+			Self::Decal => PLACE_DECAL,
 			Self::Light(light) => light.icon,
 			Self::Graph => OPEN_GRAPH,
 			Self::Texture => PREVIEW_TEXTURE,
@@ -428,7 +434,7 @@ impl Kind {
 
 	/// Whether choosing the entry places something in the scene.
 	pub(crate) fn places(self) -> bool {
-		matches!(self, Self::Mesh | Self::Prefab | Self::Light(_))
+		matches!(self, Self::Mesh | Self::Prefab | Self::Decal | Self::Light(_))
 	}
 
 	/// Whether choosing the entry acts in the scene, which then has to show, so the main screen closes.
@@ -496,7 +502,7 @@ impl Entry {
 		self.baked
 			&& matches!(
 				self.kind,
-				Kind::Mesh | Kind::MeshPreview | Kind::Texture | Kind::Variant | Kind::Material
+				Kind::Mesh | Kind::MeshPreview | Kind::Decal | Kind::Texture | Kind::Variant | Kind::Material
 			)
 	}
 
@@ -565,6 +571,7 @@ impl Entry {
 			Kind::Mesh
 			| Kind::MeshPreview
 			| Kind::Prefab
+			| Kind::Decal
 			| Kind::Graph
 			| Kind::Texture
 			| Kind::Variant

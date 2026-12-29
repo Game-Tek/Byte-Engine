@@ -83,6 +83,7 @@ these:
 | `directional_light` | `color`, `intensity`, and optionally `angular_radius` in radians and [`blinds`](/docs/reference/rendering/lighting#blinds). | A directional light; see [lighting](/docs/reference/rendering/lighting). |
 | `point_light` | `color`, `intensity`, and optionally `shadow_near`, `shadow_far`, and [`blinds`](/docs/reference/rendering/lighting#blinds). | A point light. |
 | `cone_light` | `color`, `intensity`, `inner_angle` and `outer_angle` as half angles in radians from the transform's +Z, and optionally `shadow_near`, `shadow_far`, and [`blinds`](/docs/reference/rendering/lighting#blinds). | A cone light. |
+| `decal` | A [resource reference](#resource-references) to a [decal](/docs/reference/rendering/visibility/materials#decals) material variant. | A decal, which projects onto surfaces inside the entity's transform box along its −Z. |
 | `lightmap` | A [resource reference](#resource-references) to a [lightmap](/docs/reference/assets#lightmaps) baked from this level. | A lightmap, which lights the meshes of the same spawn; see [lightmaps](#lightmaps). |
 | `terrain` | A [resource reference](#resource-references) to a [terrain](/docs/reference/assets/terrain) asset. | A renderable terrain; see [terrains](/docs/reference/rendering/visibility#terrains). |
 | `segment` | `proxy`, `level`, `bounds`, and `distance`. | A [segment](#segments) of the world. |
@@ -185,7 +186,7 @@ The engine's kinds reject fields they don't define. An application kind accepts 
 | Publish | The root's scene, then each entity's scene membership, parents before children, then each kind's components in entity order, one kind after another. |
 | Unload | Deleting the root deletes every entity of the level through the scene graph. |
 | Consumers | Only systems created before the spawn see its components. A kind that no system follows is published and never read. |
-| Ignored kinds | A kind the spawner ignores is skipped: its components are neither decoded nor published. A build without rendering ignores `mesh`, `camera`, `directional_light`, `point_light`, `cone_light`, `lightmap`, and `terrain`. |
+| Ignored kinds | A kind the spawner ignores is skipped: its components are neither decoded nor published. A build without rendering ignores `mesh`, `camera`, `directional_light`, `point_light`, `cone_light`, `decal`, `lightmap`, and `terrain`. |
 | Lanes | Each kind's components decode in runs of up to 1,024. A level of more than one run decodes its runs on every lane of the alley the spawn is given, and a level of one run, or an alley of one lane, on the calling thread. Publishing happens on the calling thread, in the order above, before the spawn returns. |
 
 ## Baking

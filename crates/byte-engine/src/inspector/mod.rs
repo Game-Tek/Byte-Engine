@@ -62,10 +62,10 @@ pub use crate::rendering::{HelperOverlayState, HelperSettings, SelectionBounds};
 pub use crate::simulation::time::{TimeController, TimeSink, TimeSource, TimeState};
 use message::{PendingMessages, SerializableMessage};
 pub use message::{
-	CAMERA_UPDATE_MESSAGE_TYPE, CONE_LIGHT_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE, DESTROY_MESSAGE_TYPE,
-	DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE, NAME_UPDATE_MESSAGE_TYPE, POINT_LIGHT_UPDATE_MESSAGE_TYPE,
-	RegisteredMessageType, TRANSFORMATION_UPDATE_MESSAGE_TYPE, TRIGGER_ACTION_MESSAGE_TYPE,
-	UI_INTERACTION_MESSAGE_TYPE,
+	CAMERA_UPDATE_MESSAGE_TYPE, CONE_LIGHT_UPDATE_MESSAGE_TYPE, DECAL_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE,
+	DESTROY_MESSAGE_TYPE, DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE, NAME_UPDATE_MESSAGE_TYPE,
+	POINT_LIGHT_UPDATE_MESSAGE_TYPE, RegisteredMessageType, TRANSFORMATION_UPDATE_MESSAGE_TYPE,
+	TRIGGER_ACTION_MESSAGE_TYPE, UI_INTERACTION_MESSAGE_TYPE,
 };
 use properties::Properties;
 #[cfg(feature = "headed")]
@@ -564,11 +564,12 @@ fn watch_properties(messages: &MessageScope, properties: &Arc<Properties>, obser
 	// Each light property is named after the level kind whose payload it has.
 	#[cfg(feature = "headed")]
 	{
-		use crate::rendering::{ConeLightUpdate, DirectionalLightUpdate, PointLightUpdate, RenderableMesh};
+		use crate::rendering::{ConeLightUpdate, DecalUpdate, DirectionalLightUpdate, PointLightUpdate, RenderableMesh};
 		watch(properties, "camera", &messages.channel::<crate::rendering::CameraUpdate>());
 		watch(properties, "point_light", &messages.channel::<PointLightUpdate>());
 		watch(properties, "cone_light", &messages.channel::<ConeLightUpdate>());
 		watch(properties, "directional_light", &messages.channel::<DirectionalLightUpdate>());
+		watch(properties, "decal", &messages.channel::<DecalUpdate>());
 		watch(properties, "mesh", &messages.channel::<CreateMessage<RenderableMesh>>());
 	}
 	let deleted = Arc::clone(properties);
@@ -901,6 +902,52 @@ mod tests {
 				.post_message(super::NAME_UPDATE_MESSAGE_TYPE, handle, r#""""#)
 				.is_err(),
 			"empty name must be rejected"
+		);
+	}
+
+	#[test]
+	fn decal_property_and_update_message_reflect_latest_material_and_reject_empty() {
+		let message_bus = MessageBus::default();
+		message_bus.observe().expect("observe bus");
+		let world = message_bus.new_scope("inspected-decal-update-world");
+		let inspector = DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		);
+		inspector.register_message(
+			super::DECAL_UPDATE_MESSAGE_TYPE,
+			world.channel::<crate::rendering::DecalUpdate>(),
+		);
+
+		let handle: Handle = world
+			.create(crate::rendering::Decal::new("decals/hole.bema"))
+			.with(Transform::identity())
+			.handle();
+		let read = || {
+			inspector
+				.entities(None, None)
+				.into_iter()
+				.find(|entity| entity.handle() == handle)
+				.and_then(|entity| entity.property("decal").cloned())
+		};
+		assert_eq!(read(), Some(serde_json::json!({ "material": "decals/hole.bema" })));
+
+		inspector
+			.post_message(
+				super::DECAL_UPDATE_MESSAGE_TYPE,
+				handle,
+				r#"{ "material": "decals/scorch.bema" }"#,
+			)
+			.expect("update decal material via DecalUpdate");
+		assert_eq!(read(), Some(serde_json::json!({ "material": "decals/scorch.bema" })));
+
+		assert!(
+			inspector
+				.post_message(super::DECAL_UPDATE_MESSAGE_TYPE, handle, r#"{ "material": "" }"#)
+				.is_err(),
+			"empty decal material must be rejected"
 		);
 	}
 

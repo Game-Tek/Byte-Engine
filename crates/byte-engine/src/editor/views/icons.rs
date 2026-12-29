@@ -39,12 +39,16 @@ pub const CAMERA_ENTITY: &str = "camera-entity";
 pub const LIGHT_ENTITY: &str = "light-entity";
 /// The mark on the scene list's row of an entity that draws a mesh.
 pub const MESH_ENTITY: &str = "mesh-entity";
+/// The mark on the scene list's row of an entity that projects a decal.
+pub const DECAL_ENTITY: &str = "decal-entity";
 /// The mark in the scene list's search field.
 pub const SEARCH_SCENE: &str = "search-scene";
 /// The palette entry that places a mesh.
 pub const PLACE_MESH: &str = "place-mesh";
 /// The palette entry that places a prefab.
 pub const PLACE_PREFAB: &str = "place-prefab";
+/// The palette entry that places a decal.
+pub const PLACE_DECAL: &str = "place-decal";
 /// The palette entry that places a point light, which shines every way from one point.
 pub const PLACE_POINT_LIGHT: &str = "place-point-light";
 /// The palette entry that places a cone light, which shines one way in a cone.
@@ -93,7 +97,7 @@ pub const FIND_ENTITY: &str = "find-entity";
 pub const FOCUS_ENTITY: &str = "focus-entity";
 
 /// Every purpose the editor draws an icon for.
-pub const PURPOSES: [&str; 39] = [
+pub const PURPOSES: [&str; 41] = [
 	DELETE_ENTITY,
 	LOCK_ENTITY,
 	LOCK_SCALE,
@@ -107,9 +111,11 @@ pub const PURPOSES: [&str; 39] = [
 	CAMERA_ENTITY,
 	LIGHT_ENTITY,
 	MESH_ENTITY,
+	DECAL_ENTITY,
 	SEARCH_SCENE,
 	PLACE_MESH,
 	PLACE_PREFAB,
+	PLACE_DECAL,
 	PLACE_POINT_LIGHT,
 	PLACE_CONE_LIGHT,
 	PLACE_DIRECTIONAL_LIGHT,
@@ -210,6 +216,7 @@ pub(crate) fn own(purpose: &str) -> Vector {
 		CAMERA_ENTITY => camera(),
 		LIGHT_ENTITY => bulb(),
 		MESH_ENTITY => cube(),
+		DECAL_ENTITY | PLACE_DECAL => stamp(),
 		SEARCH_SCENE => magnifier(),
 		_ => tiles(),
 	}
@@ -222,6 +229,15 @@ fn padlock() -> Vector {
 	outline(&mut shackle, &rectangle([9.0, 4.5, 15.0, 13.0], 3.0), 0.0);
 	let body = rectangle([4.0, 10.5, 20.0, 22.0], 3.0);
 	picture(VectorLayer::plain(shackle, FillRule::EvenOdd), glass(&body, &[], CLEAR))
+}
+
+/// A stamp: a handle in the place's color behind a rounded glass base pad.
+fn stamp() -> Vector {
+	let mut handle = Vec::new();
+	outline(&mut handle, &rectangle([8.5, 2.0, 15.5, 9.0], 3.5), 0.0);
+	outline(&mut handle, &rectangle([10.0, 7.0, 14.0, 15.0], 1.5), 0.0);
+	let base = rectangle([3.0, 13.5, 21.0, 21.5], 3.0);
+	picture(VectorLayer::plain(handle, FillRule::NonZero), glass(&base, &[], CLEAR))
 }
 
 /// A trash can: a lid with a handle, in the place's color, behind a glass can with two slats cut out of it.

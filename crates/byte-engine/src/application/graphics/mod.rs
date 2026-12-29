@@ -429,6 +429,7 @@ impl GraphicsApplication {
 							DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE,
 							scope.channel::<rendering::DirectionalLightUpdate>(),
 						);
+						inspector.register_message(DECAL_UPDATE_MESSAGE_TYPE, scope.channel::<rendering::DecalUpdate>());
 						inspector.register_actions(world_messages.channel());
 						let screen_hits = scope.factory::<rendering::ScreenSceneHit>().listener();
 						let ray_responses = scope.factory::<crate::simulation::physics::RayQueryResponse>().listener();
@@ -2146,8 +2147,8 @@ use crate::{
 	},
 	input::Action,
 	inspector::{
-		CAMERA_UPDATE_MESSAGE_TYPE, CONE_LIGHT_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE, DESTROY_MESSAGE_TYPE,
-		DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE, DefaultInspector, NAME_UPDATE_MESSAGE_TYPE,
+		CAMERA_UPDATE_MESSAGE_TYPE, CONE_LIGHT_UPDATE_MESSAGE_TYPE, DECAL_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE,
+		DESTROY_MESSAGE_TYPE, DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE, DefaultInspector, NAME_UPDATE_MESSAGE_TYPE,
 		POINT_LIGHT_UPDATE_MESSAGE_TYPE, TRANSFORMATION_UPDATE_MESSAGE_TYPE, UI_INTERACTION_MESSAGE_TYPE,
 		http::HttpInspectorServer,
 	},

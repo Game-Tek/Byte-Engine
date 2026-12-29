@@ -139,12 +139,13 @@ enum Job {
 	},
 	/// Waits for a tick-queued prefab spawn to complete.
 	SpawnPrefab { id: String, at: Point, response: LevelResponse },
-	/// Waits for a tick-queued carried mesh/light spawn to complete.
+	/// Waits for a tick-queued carried mesh, decal, or light spawn to complete.
 	SpawnCarried {
 		name: String,
-		light: Option<&'static interaction::carry::Light>,
+		style: interaction::carry::Style,
 		source: serde_json::Value,
 		position: Point,
+		normal: Vector,
 		held: bool,
 		asset_id: Option<String>,
 		baked: bool,
@@ -420,14 +421,15 @@ impl Preparing {
 		}
 	}
 
-	/// Tracks a non-blocking carried mesh/light spawn request.
+	/// Tracks a non-blocking carried mesh, decal, or light spawn request.
 	#[expect(clippy::too_many_arguments)]
 	pub(super) fn spawn_carried(
 		&mut self,
 		name: String,
-		light: Option<&'static interaction::carry::Light>,
+		style: interaction::carry::Style,
 		source: serde_json::Value,
 		position: Point,
+		normal: Vector,
 		held: bool,
 		asset_id: Option<String>,
 		baked: bool,
@@ -435,9 +437,10 @@ impl Preparing {
 	) {
 		self.jobs.push(Job::SpawnCarried {
 			name,
-			light,
+			style,
 			source,
 			position,
+			normal,
 			held,
 			asset_id,
 			baked,
@@ -1345,16 +1348,17 @@ impl EditorRuntime {
 			},
 			Job::SpawnCarried {
 				name,
-				light,
+				style,
 				source,
 				position,
+				normal,
 				held,
 				asset_id,
 				baked,
 				..
 			} => match flattened {
 				Ok(root) => {
-					let carry = interaction::carry::Carry::spawned(root, source, position, light, held);
+					let carry = interaction::carry::Carry::spawned(root, source, position, normal, style, held);
 					self.ui.engine.ctx_mut().layers.push(Layer::Carry(carry));
 					if !baked
 						&& let Some(asset_id) = asset_id

@@ -1626,6 +1626,7 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		| palette::Kind::FindEntity => [ACCENT_LIGHT, ACCENT],
 		palette::Kind::Entity(_, icon) => entity_tint(icon),
 		palette::Kind::Prefab => [hex(0x8A93F0, 1.0), hex(0x5E6AD2, 1.0)],
+		palette::Kind::Decal => [hex(0x6EE7B7, 1.0), hex(0x10B981, 1.0)],
 		palette::Kind::Light(_) => [hex(0xFFD27A, 1.0), hex(0xF5A524, 1.0)],
 		palette::Kind::Graph
 		| palette::Kind::Variant
@@ -1661,6 +1662,7 @@ fn entity_tint(purpose: &str) -> [RGBA; 2] {
 	match purpose {
 		icons::CAMERA_ENTITY => [hex(0x8CC4FF, 1.0), hex(0x3D8BE0, 1.0)],
 		icons::LIGHT_ENTITY => [hex(0xFFE08A, 1.0), hex(0xF5A524, 1.0)],
+		icons::DECAL_ENTITY => [hex(0x6EE7B7, 1.0), hex(0x10B981, 1.0)],
 		icons::MESH_ENTITY => [ACCENT_LIGHT, ACCENT],
 		_ => [hex(0xB9BCC4, 1.0), hex(0x6E737C, 1.0)],
 	}
@@ -1771,6 +1773,8 @@ struct Part {
 	allows_ies: bool,
 	/// Whether all selected lights currently use an IES profile.
 	is_ies: bool,
+	/// Whether this block edits decal entities (enables the decal material picker).
+	is_decal: bool,
 }
 
 impl Part {
@@ -1782,10 +1786,10 @@ impl Part {
 		}
 	}
 
-	/// The settings block `entity` shows, or `None` for an entity that's neither a camera nor a light.
+	/// The settings block `entity` shows, or `None` for an entity that's neither a camera, light, nor decal.
 	fn of(entity: &SceneEntity) -> Option<Self> {
-		let (title, settings, is_light, allows_ies, is_ies) = match &entity.light {
-			_ if entity.camera.is_some() => ("Camera", &CAMERA[..], false, false, false),
+		let (title, settings, is_light, allows_ies, is_ies, is_decal) = match &entity.light {
+			_ if entity.camera.is_some() => ("Camera", &CAMERA[..], false, false, false, false),
 			Some(light) => (
 				light.kind.title(),
 				&LIGHT[..],
@@ -1793,7 +1797,9 @@ impl Part {
 				light.kind != LightKind::Directional,
 				crate::editor::views::fields::IntensityUnit::of(light)
 					== Some(crate::editor::views::fields::IntensityUnit::Ies),
+				false,
 			),
+			None if entity.decal.is_some() => ("Decal", &[][..], false, false, false, true),
 			None => return None,
 		};
 		let shown = settings
@@ -1809,10 +1815,11 @@ impl Part {
 			is_light,
 			allows_ies,
 			is_ies,
+			is_decal,
 		})
 	}
 
-	/// The shared camera or light settings block for `shell`'s selection, or `None` when empty or incompatible.
+	/// The shared camera, light, or decal settings block for `shell`'s selection, or `None` when empty or incompatible.
 	fn of_selection(shell: &Shell) -> Option<Self> {
 		let mut entities = shell.selected_entities();
 		let first = entities.next()?;
@@ -1820,8 +1827,8 @@ impl Part {
 			return Self::of(first);
 		};
 		let rest = std::iter::once(first).chain(std::iter::once(second)).chain(entities);
-		let (title, settings, is_light, allows_ies, is_ies) = if rest.clone().all(|entity| entity.camera.is_some()) {
-			("Camera", &CAMERA[..], false, false, false)
+		let (title, settings, is_light, allows_ies, is_ies, is_decal) = if rest.clone().all(|entity| entity.camera.is_some()) {
+			("Camera", &CAMERA[..], false, false, false, false)
 		} else if rest.clone().all(|entity| entity.light.is_some()) {
 			let first_kind = first.light.as_ref()?.kind;
 			let title = if rest
@@ -1841,7 +1848,9 @@ impl Part {
 						== Some(crate::editor::views::fields::IntensityUnit::Ies)
 				})
 			});
-			(title, &LIGHT[..], true, allows_ies, is_ies)
+			(title, &LIGHT[..], true, allows_ies, is_ies, false)
+		} else if rest.clone().all(|entity| entity.decal.is_some()) {
+			("Decal", &[][..], false, false, false, true)
 		} else {
 			return None;
 		};
@@ -1850,7 +1859,7 @@ impl Part {
 			.enumerate()
 			.filter(|(_, setting)| rest.clone().all(|entity| setting.applies(entity)))
 			.fold(0, |shown, (index, _)| shown | 1 << index);
-		(shown != 0 || is_light).then_some(Self {
+		(shown != 0 || is_light || is_decal).then_some(Self {
 			handle: None,
 			title,
 			settings,
@@ -1858,6 +1867,7 @@ impl Part {
 			is_light,
 			allows_ies,
 			is_ies,
+			is_decal,
 		})
 	}
 
@@ -1881,6 +1891,7 @@ impl PartialEq for Part {
 			&& self.is_light == other.is_light
 			&& self.allows_ies == other.allows_ies
 			&& self.is_ies == other.is_ies
+			&& self.is_decal == other.is_decal
 	}
 }
 
@@ -2159,13 +2170,16 @@ async fn kept_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	block.element
 }
 
-/// A camera's or light's settings block: a row for each of the part's settings, its name and then its field.
+/// A camera's, light's, or decal's settings block: a row for each setting, its name and then its field.
 async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> EvaluationContext<Shell> {
 	const LABEL_WIDTH: f32 = ROWS_WIDTH - model_settings::CONTROL_WIDTH;
 	let key = part.key();
 	let mut block = docs::section(blocks, key.as_str(), part.title, None, CONTENT_WIDTH).await;
 	if part.is_light {
 		light_controls::declare(&mut block.rows, ROWS_WIDTH, part.allows_ies, part.is_ies).await;
+	}
+	if part.is_decal {
+		decal_material_row(&mut block.rows).await;
 	}
 	for setting in part.settings().filter(|setting| !part.is_light || !setting.is_light_color()) {
 		block
@@ -2179,6 +2193,59 @@ async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> Ev
 			.await;
 	}
 	block.element
+}
+
+/// A decal's material picker row: shows the shared decal material name (or `"–"` when mixed) and opens the decal
+/// material palette on click to swap the material across all unlocked selected decals.
+async fn decal_material_row(rows: &mut EvaluationContext<Shell>) {
+	const LABEL_WIDTH: f32 = ROWS_WIDTH - model_settings::CONTROL_WIDTH;
+	rows.element("decal_material")
+		.component(async move |ctx| {
+			let size = [ROWS_WIDTH, FIELD_HEIGHT];
+			let mut line =
+				docs::labelled_row(ctx, "Material", "use/decals#write-a-decal-material", size, LABEL_WIDTH).await;
+			let mut field = kit::Field::declare(
+				&mut line,
+				"well",
+				model_settings::CONTROL_WIDTH,
+				true,
+				TextRole::Value,
+				None,
+				|c| c.label("Decal material"),
+			)
+			.await;
+			let mut current = ctx.proactive(|shell: &Shell| {
+				let mut materials = shell.selected_entities().filter_map(|entity| entity.decal.as_deref());
+				let first = materials.next()?;
+				if materials.all(|material| material == first) {
+					Some(palette::entity_name(first).to_owned())
+				} else {
+					Some("–".to_owned())
+				}
+			});
+			let mut shown = None;
+			loop {
+				let clicked = select! {
+					_ = current.next() => false,
+					_ = field.clicked() => true,
+				};
+				if clicked {
+					ctx.with(|shell: &mut Shell| {
+						if !shell.selection_locked() {
+							shell.queue(ShellAction::OpenPalette(palette::Scope::DecalMaterial));
+						}
+					})
+					.await;
+				}
+				let next = current.latest().cloned().flatten();
+				if shown != Some(next.clone()) {
+					let text = next.as_deref().unwrap_or("–");
+					field.show(text, TEXT).await;
+					shown = Some(next);
+				}
+			}
+		})
+		.await;
 }
 
 /// Mounts a titled app-registered panel block running `mount` for `entity` until removed.
@@ -3029,6 +3096,7 @@ mod tests {
 			transform: Transform::identity(),
 			camera: None,
 			light: None,
+			decal: None,
 			types: Vec::new(),
 			properties: Vec::new(),
 		});
@@ -3107,6 +3175,7 @@ mod tests {
 				transform: Transform::identity(),
 				camera: None,
 				light: None,
+				decal: None,
 				types: Vec::new(),
 				properties: Vec::new(),
 			});
@@ -3208,6 +3277,7 @@ mod tests {
 			transform: Transform::identity(),
 			camera: None,
 			light: None,
+			decal: None,
 			types: Vec::new(),
 			properties: Vec::new(),
 		});
@@ -3299,6 +3369,7 @@ mod tests {
 				transform: Transform::identity(),
 				camera: Some(Camera::default()),
 				light: None,
+				decal: None,
 				types: Vec::new(),
 				properties: Vec::new(),
 			});
@@ -3642,6 +3713,7 @@ mod tests {
 			transform: Transform::identity(),
 			camera: None,
 			light: None,
+			decal: None,
 			types: vec!["game::Health", "game::Npc"],
 			properties: Vec::new(),
 		};
@@ -3676,6 +3748,7 @@ mod tests {
 				transform: Transform::from_position(Point::new(index as f32 * 2.0, 0.0, 0.0)),
 				camera: None,
 				light: None,
+				decal: None,
 				types: Vec::new(),
 				properties: Vec::new(),
 			});

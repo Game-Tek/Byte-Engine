@@ -97,7 +97,21 @@ impl<T> Drop for AsyncRequest<T> {
 	}
 }
 
-/// Summary of one `.bema` material source file's header (root graph vs. variant).
+/// Extracts `(domain, parent, graph)` from raw `.bema` JSON5 bytes; `graph` is `None` for variants.
+fn parse_bema_header(bytes: &[u8]) -> Option<(Option<String>, Option<String>, Option<String>)> {
+	let text = std::str::from_utf8(bytes).ok()?;
+	let value = resource_management::asset::parse_json(text).ok()?;
+	let domain = value.get("domain").and_then(serde_json::Value::as_str).map(str::to_owned);
+	let parent = value.get("parent").and_then(serde_json::Value::as_str).map(str::to_owned);
+	let graph = if parent.is_some() {
+		None
+	} else {
+		value.get("graph").and_then(serde_json::Value::as_str).map(str::to_owned)
+	};
+	Some((domain, parent, graph))
+}
+
+/// Summary of one `.bema` material source file's header (root graph, variant flag, and decal domain).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct MaterialHeader {
 	/// Asset ID of the `.bema` file.
@@ -106,6 +120,8 @@ pub struct MaterialHeader {
 	pub graph: Option<String>,
 	/// Whether the `.bema` file declares a `parent` (making it a material variant).
 	pub is_variant: bool,
+	/// Whether this material or variant resolves to the `Decal` material domain.
+	pub is_decal: bool,
 }
 
 /// One queued job executed on [`AssetWorker`]'s persistent `compio` runtime.
@@ -791,31 +807,57 @@ impl DefaultInspector {
 		)
 	}
 
-	/// Lists `.bema` material headers (root graph vs. variant) off-thread so palettes never parse source files on a UI thread.
+	/// Lists `.bema` material headers (root graph, variant status, and decal domain) off-thread so palettes never parse source files on a UI thread.
 	pub fn material_headers_async(&self) -> AsyncRequest<Vec<MaterialHeader>> {
 		self.submit_assets(
 			AssetPriority::Interactive,
 			"Material headers could not be listed.",
 			async move |assets| {
 				let ids = assets.sources().await?;
-				let mut headers = Vec::new();
+				let mut raw = Vec::new();
+				let mut links = std::collections::HashMap::<String, (Option<String>, Option<String>)>::new();
 				for id in ids.into_iter().filter(|id| id.ends_with(".bema")) {
 					let Ok(bytes) = assets.read_source(&id).await else {
 						continue;
 					};
-					let Ok(text) = std::str::from_utf8(&bytes) else {
+					let Some((domain, parent, graph)) = parse_bema_header(&bytes) else {
 						continue;
 					};
-					let Ok(value) = resource_management::asset::parse_json(text) else {
-						continue;
-					};
-					let is_variant = value.get("parent").is_some();
-					let graph = if is_variant {
-						None
-					} else {
-						value.get("graph").and_then(serde_json::Value::as_str).map(str::to_owned)
-					};
-					headers.push(MaterialHeader { id, graph, is_variant });
+					let is_variant = parent.is_some();
+					links.insert(id.clone(), (domain, parent));
+					raw.push((id, graph, is_variant));
+				}
+				let mut headers = Vec::with_capacity(raw.len());
+				for (id, graph, is_variant) in raw {
+					// Walk the variant parent chain (including mounted engine materials such as `byte_engine/rendering/decal.bema`).
+					let mut current = id.clone();
+					let mut is_decal = false;
+					for _ in 0..8 {
+						if !links.contains_key(&current) {
+							let resolved = assets
+								.read_source(&current)
+								.await
+								.ok()
+								.and_then(|bytes| parse_bema_header(&bytes))
+								.map_or((None, None), |(domain, parent, _)| (domain, parent));
+							links.insert(current.clone(), resolved);
+						}
+						let (domain, parent) = &links[&current];
+						if let Some(domain) = domain {
+							is_decal = domain == "Decal";
+							break;
+						}
+						let Some(parent) = parent else {
+							break;
+						};
+						current = parent.clone();
+					}
+					headers.push(MaterialHeader {
+						id,
+						graph,
+						is_variant,
+						is_decal,
+					});
 				}
 				Ok(headers)
 			},

@@ -29,6 +29,8 @@ pub(crate) struct SceneEntity {
 	pub(crate) camera: Option<Camera>,
 	/// The entity's light settings as authored, when it's a light.
 	pub(crate) light: Option<SceneLight>,
+	/// The entity's decal material resource ID, when it's a decal.
+	pub(crate) decal: Option<String>,
 	/// The entity's component types, by Rust type name, which pick the application's panels it shows.
 	pub(crate) types: Vec<&'static str>,
 	/// Every property the inspector tracks for the entity, by name, serialized, which the application's panels read.
@@ -137,6 +139,11 @@ impl SceneEntity {
 		if self.name.is_empty() { &self.kind } else { &self.name }
 	}
 
+	/// Whether this entity projects a decal.
+	fn is_decal(&self) -> bool {
+		self.decal.is_some() || self.types.contains(&std::any::type_name::<crate::rendering::Decal>())
+	}
+
 	/// The scene helper category of this entity, or `None` for regular mesh/non-helper entities.
 	pub(crate) fn helper_kind(&self) -> Option<HelperKind> {
 		if self.camera.is_some() {
@@ -149,7 +156,7 @@ impl SceneEntity {
 				LightKind::Directional => HelperKind::DirectionalLight,
 			});
 		}
-		if self.types.contains(&std::any::type_name::<crate::rendering::Decal>()) {
+		if self.is_decal() {
 			return Some(HelperKind::Decal);
 		}
 		if self
@@ -176,6 +183,8 @@ impl SceneEntity {
 			icons::CAMERA_ENTITY
 		} else if self.light.is_some() {
 			icons::LIGHT_ENTITY
+		} else if self.is_decal() {
+			icons::DECAL_ENTITY
 		} else if self.properties.iter().any(|(name, _)| *name == "mesh") {
 			icons::MESH_ENTITY
 		} else {
@@ -209,6 +218,11 @@ pub(crate) fn collect(entities: &[InspectedEntity]) -> Vec<SceneEntity> {
 			let payload = entity.property(kind.property())?.clone();
 			Some(SceneLight { kind, payload })
 		});
+		let decal = entity
+			.property("decal")
+			.and_then(|decal| decal.get("material"))
+			.and_then(serde_json::Value::as_str)
+			.map(str::to_owned);
 		rows.push(SceneEntity {
 			handle: entity.handle(),
 			name,
@@ -216,6 +230,7 @@ pub(crate) fn collect(entities: &[InspectedEntity]) -> Vec<SceneEntity> {
 			transform,
 			camera,
 			light,
+			decal,
 			types: entity.types().to_vec(),
 			properties: entity.properties().to_vec(),
 		});

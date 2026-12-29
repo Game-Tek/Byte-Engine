@@ -35,6 +35,7 @@
             "camera": { "$ref": "#/$defs/camera" },
             "point_light": { "$ref": "#/$defs/point_light" },
             "cone_light": { "$ref": "#/$defs/cone_light" },
+            "decal": { "description": "A decal material variant to project inside the entity's transform box.", "$ref": "#/$defs/resource_reference" },
             "body": { "$ref": "#/$defs/body" },
             "navigation_area": { "$ref": "#/$defs/navigation_area" },
             "hinge": { "$ref": "#/$defs/hinge" },

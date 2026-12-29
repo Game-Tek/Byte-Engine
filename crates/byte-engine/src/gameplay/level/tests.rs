@@ -212,11 +212,14 @@ fn segments_without_a_box_or_a_distance_fail_the_spawn() {
 #[cfg(feature = "headed")]
 #[test]
 fn rendering_kinds_read_the_payloads_the_reference_specifies() {
-	use crate::rendering::{ConeLight, DirectionalLight, PointLight, RenderableMesh, RenderableTerrain, scene::renderable::mesh::MeshSource};
+	use crate::rendering::{
+		ConeLight, Decal, DirectionalLight, PointLight, RenderableMesh, RenderableTerrain,
+		scene::renderable::mesh::MeshSource,
+	};
 
 	let w = world();
 	let (mut meshes, mut terrains, mut suns) = (listen::<RenderableMesh>(&w), listen::<RenderableTerrain>(&w), listen::<DirectionalLight>(&w));
-	let (mut lamps, mut spots) = (listen::<PointLight>(&w), listen::<ConeLight>(&w));
+	let (mut lamps, mut spots, mut decals) = (listen::<PointLight>(&w), listen::<ConeLight>(&w), listen::<Decal>(&w));
 	spawn(&w, r#"{ entities: [
 		{ components: { mesh: { resource: { "$resource": "props/crate.glb" } } } },
 		{ components: { mesh: { box: { half_extents: [1, 0.5, 1], material: { "$resource": "floor.bema" }, meter_uvs: true } } } },
@@ -227,13 +230,15 @@ fn rendering_kinds_read_the_payloads_the_reference_specifies() {
 		{ components: { point_light: { color: { kelvin: 3000 }, intensity: { ies: { profile: "lamp.ies", dimmer: 0.5 } }, shadow_far: 12 } } },
 		{ components: { cone_light: { color: { kelvin: 4000 }, intensity: { luminous_intensity: { candela: 900 } }, inner_angle: 0.3, outer_angle: 0.5, shadow_near: 0.2, shadow_far: 20, blinds: 1 } } },
 		{ components: { cone_light: { color: { kelvin: 4000 }, intensity: { ies: { profile: "spot.ies", dimmer: 1 } }, inner_angle: 0.6, outer_angle: 0.8 } } },
+		{ components: { decal: { "$resource": "decals/hole.bema" } } },
 		{ components: { terrain: { "$resource": "valley.terrain.bead" } } },
 	] }"#).unwrap();
 
-	let (meshes, terrains, lamps, spots) = (drain(&mut meshes), drain(&mut terrains), drain(&mut lamps), drain(&mut spots));
-	assert_eq!((meshes.len(), terrains.len(), drain(&mut suns).len(), lamps.len(), spots.len()), (4, 1, 1, 2, 2));
+	let (meshes, terrains, lamps, spots, decals) = (drain(&mut meshes), drain(&mut terrains), drain(&mut lamps), drain(&mut spots), drain(&mut decals));
+	assert_eq!((meshes.len(), terrains.len(), drain(&mut suns).len(), lamps.len(), spots.len(), decals.len()), (4, 1, 1, 2, 2, 1));
 	assert!(matches!(meshes[0].1.source(), MeshSource::Resource(id) if &**id == "props/crate.glb"));
 	assert_eq!(&**terrains[0].1.resource_id(), "valley.terrain.bead");
+	assert_eq!(decals[0].1.material(), "decals/hole.bema");
 
 	let bulb = &lamps[1].1.emission;
 	assert_eq!(bulb.ies_profile().map(|p| (p.resource_id(), p.dimmer())), Some(("lamp.ies", 0.5)));
@@ -253,6 +258,7 @@ fn a_resource_named_by_a_plain_string_fails_the_spawn() {
 	for (kind, payload) in [
 		("mesh", r#"mesh: { resource: "props/crate.glb" }"#),
 		("box material", r#"mesh: { box: { half_extents: [1, 1, 1], material: "floor.bema" } }"#),
+		("decal", r#"decal: "decals/hole.bema""#),
 		("lightmap", r#"lightmap: "arena.lightmap.bead""#),
 		("terrain", r#"terrain: "valley.terrain.bead""#),
 	] {

@@ -7,8 +7,27 @@
 use crate::core::handle::Handle;
 use crate::editor::saving::transform_payload;
 use crate::gameplay::level::level_entity_handle_from_root;
-use crate::math::{Orientation, Point, Ray, Vector};
+use crate::math::{Orientation, Point, Ray, Scale, UnitVector, Vector, orientation_from_direction};
 use crate::simulation::space::Transform;
+
+/// Default size of a newly placed decal projection box, in meters (1 m × 1 m footprint, 0.25 m depth).
+pub(crate) const DECAL_SCALE: [f32; 3] = [1.0, 1.0, 0.25];
+
+/// Outward normal of the ground plane used when a pointer ray hits no physical surface.
+pub(crate) fn ground_normal() -> Vector {
+	Vector::new(0.0, 1.0, 0.0)
+}
+
+/// The `Style` enum is how a carried load sits on the surface under the pointer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Style {
+	/// Stands on the hit point with identity orientation and scale (meshes and prefabs).
+	Upright,
+	/// Lifts above the hit point and aims as the light preset specifies.
+	Light(&'static Light),
+	/// Aligns its local +Z axis to the hit surface normal with [`DECAL_SCALE`].
+	Decal,
+}
 
 /// The `Light` struct is one kind of light the palette places, with the settings a new one starts with.
 #[derive(Debug, PartialEq)]
@@ -74,7 +93,7 @@ pub(crate) enum Load {
 	Prefab(String),
 }
 
-/// The `Carry` struct is one mesh, prefab, or light the pointer carries, from the palette until it's placed or
+/// The `Carry` struct is one mesh, prefab, decal, or light the pointer carries, from the palette until it's placed or
 /// cancelled.
 #[derive(Debug)]
 pub(crate) struct Carry {
@@ -84,17 +103,20 @@ pub(crate) struct Carry {
 	pub(crate) held: bool,
 	/// The surface point the pointer last carried the load to.
 	pub(crate) position: Point,
-	/// How high above that point the load sits, and which way it faces; a light's, or none for a mesh or prefab.
-	pub(crate) light: Option<&'static Light>,
+	/// The outward surface normal at [`Self::position`], or [`ground_normal`] over the ground plane.
+	pub(crate) normal: Vector,
+	/// How the load sits on the surface (upright, lifted/aimed light, or surface-normal decal).
+	pub(crate) style: Style,
 }
 
 impl Carry {
-	/// Starts carrying the mesh or `light` that a level holding only `source` spawned under `root`, from `position`.
+	/// Starts carrying the mesh, decal, or light that a level holding only `source` spawned under `root`, from `position`.
 	pub(crate) fn spawned(
 		root: Handle,
 		source: serde_json::Value,
 		position: Point,
-		light: Option<&'static Light>,
+		normal: Vector,
+		style: Style,
 		held: bool,
 	) -> Self {
 		let entity = level_entity_handle_from_root(root, 0);
@@ -102,7 +124,8 @@ impl Carry {
 			load: Load::Spawned { root, entity, source },
 			held,
 			position,
-			light,
+			normal,
+			style,
 		}
 	}
 
@@ -112,18 +135,27 @@ impl Carry {
 			load: Load::Prefab(id.to_string()),
 			held,
 			position,
-			light: None,
+			normal: ground_normal(),
+			style: Style::Upright,
 		}
 	}
 }
 
-/// Where a load sits over the surface point `position`: a `light` lifted and turned as it says, anything else on the
-/// point, facing as authored.
-pub(crate) fn placed(position: Point, light: Option<&Light>) -> Transform {
-	match light {
-		Some(light) => Transform::from_position(position + Vector::new(0.0, light.lift, 0.0))
+/// Where a load sits over the surface point `position` with outward `normal`: a light lifted and turned as it says,
+/// a decal aligned so its local +Z points out of the surface, or anything else upright on the point.
+pub(crate) fn placed(position: Point, normal: Vector, style: Style) -> Transform {
+	match style {
+		Style::Upright => Transform::from_position(position),
+		Style::Light(light) => Transform::from_position(position + Vector::new(0.0, light.lift, 0.0))
 			.rotation(Orientation::from_unit_array_unchecked(light.orientation)),
-		None => Transform::from_position(position),
+		Style::Decal => {
+			let direction = normal.normalized().unwrap_or_else(|_| UnitVector::y_axis());
+			Transform::new(
+				position,
+				Scale::new(DECAL_SCALE[0], DECAL_SCALE[1], DECAL_SCALE[2]),
+				orientation_from_direction(direction),
+			)
+		}
 	}
 }
 
@@ -194,7 +226,7 @@ mod tests {
 		let world = crate::core::messaging::message_bus::MessageScope::standalone("world");
 		let spawner = crate::gameplay::Spawner::with_engine_kinds();
 		for light in &LIGHTS {
-			let transform = placed(Point::origin(), Some(light));
+			let transform = placed(Point::origin(), ground_normal(), Style::Light(light));
 			let settings = serde_json::from_str(light.settings).unwrap();
 			let source = level_source(&level_entity(light.name, &transform, light.kind, settings));
 			let (level, payload, _) = bake_level(source.as_bytes()).unwrap_or_else(|error| panic!("{}: {error}", light.name));
@@ -207,9 +239,46 @@ mod tests {
 				)
 				.unwrap_or_else(|error| panic!("{} didn't spawn: {error}", light.name));
 		}
-		let down: Vector = placed(Point::origin(), Some(&LIGHTS[1]))
+		let down: Vector = placed(Point::origin(), ground_normal(), Style::Light(&LIGHTS[1]))
 			.get_orientation()
 			.rotate_vector(Vector::new(0.0, 0.0, 1.0));
 		assert!(down.y() < -0.999, "the cone light shines down, not along {down:?}");
+	}
+
+	#[test]
+	fn decal_placement_aligns_plus_z_to_surface_normal_and_spawns() {
+		use resource_management::asset::handler::implementations::models::level::bake_level;
+
+		use crate::gameplay::level::{Loaded, Placement};
+
+		let wall_normal = Vector::new(1.0, 0.0, 0.0);
+		let wall_transform = placed(Point::new(2.0, 1.5, -3.0), wall_normal, Style::Decal);
+		let plus_z: Vector = wall_transform.get_orientation().rotate_vector(Vector::new(0.0, 0.0, 1.0));
+		assert!(
+			(plus_z.x() - 1.0).abs() < 1e-4 && plus_z.y().abs() < 1e-4 && plus_z.z().abs() < 1e-4,
+			"decal +Z should match wall normal, got {plus_z:?}"
+		);
+		assert_eq!(wall_transform.scale().to_array(), DECAL_SCALE);
+
+		let floor_transform = placed(Point::origin(), ground_normal(), Style::Decal);
+		let floor_z: Vector = floor_transform.get_orientation().rotate_vector(Vector::new(0.0, 0.0, 1.0));
+		assert!(floor_z.y() > 0.999, "ground decal +Z should point up, got {floor_z:?}");
+
+		let source = level_source(&level_entity(
+			"hole",
+			&wall_transform,
+			"decal",
+			serde_json::json!({ "$resource": "decals/hole.bema" }),
+		));
+		let (level, payload, _) = bake_level(source.as_bytes()).expect("decal level bakes");
+		let world = crate::core::messaging::message_bus::MessageScope::standalone("world");
+		crate::gameplay::Spawner::with_engine_kinds()
+			.spawn(
+				&world,
+				&Loaded::level("decal.level", level, payload),
+				Placement::default(),
+				&mut crate::core::execution::alley::Alley::with_parallelism(1),
+			)
+			.expect("decal entity spawns");
 	}
 }

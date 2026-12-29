@@ -15,6 +15,8 @@ pub type Icons<'a> = &'a [(&'static str, &'static str)];
 
 /// The button in the scene panel that deletes the selected entity.
 pub const DELETE_ENTITY: &str = "delete-entity";
+/// The button in the entity drawer that locks or unlocks the selected entity against viewport selection and transforms.
+pub const LOCK_ENTITY: &str = "lock-entity";
 /// The button on the Scale row that locks uniform scaling across X, Y, and Z.
 pub const LOCK_SCALE: &str = "lock-scale";
 /// The button that dismisses a toast.
@@ -91,8 +93,9 @@ pub const FIND_ENTITY: &str = "find-entity";
 pub const FOCUS_ENTITY: &str = "focus-entity";
 
 /// Every purpose the editor draws an icon for.
-pub const PURPOSES: [&str; 38] = [
+pub const PURPOSES: [&str; 39] = [
 	DELETE_ENTITY,
+	LOCK_ENTITY,
 	LOCK_SCALE,
 	CLOSE_TOAST,
 	REMOVE_NODE,
@@ -165,7 +168,7 @@ pub(crate) fn find<'a>(icons: &'a [(&'static str, Vector)], purpose: &str) -> &'
 pub(crate) fn own(purpose: &str) -> Vector {
 	match purpose {
 		DELETE_ENTITY => trash_can(),
-		LOCK_SCALE => padlock(),
+		LOCK_ENTITY | LOCK_SCALE => padlock(),
 		CLOSE_TOAST | REMOVE_NODE => cross(),
 		TOAST_DONE => badge(
 			&rectangle([1.0, 1.0, 23.0, 23.0], 11.0),

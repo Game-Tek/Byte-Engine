@@ -1895,7 +1895,7 @@ impl EditorState {
 		let active_camera = shell.camera();
 		let mut hits = Vec::new();
 		for entity in &shell.scene {
-			if active_camera == Some(entity.handle) {
+			if active_camera == Some(entity.handle) || shell.is_locked(entity.handle) {
 				continue;
 			}
 			let center = self.entity_world_center(entity);
@@ -1935,9 +1935,11 @@ impl EditorState {
 		self.mesh_bounds.get(mesh_id).copied().flatten()
 	}
 
-	/// Applies a single pick result to selection: replaces selection normally, or toggles `entity` when `additive`.
+	/// Applies a single pick result to selection: ignores locked entities, replaces selection normally, or toggles
+	/// `entity` when `additive`.
 	fn apply_pick(&mut self, engine: &mut Engine<Shell>, entity: Option<Handle>, additive: bool) {
 		let shell = engine.ctx_mut();
+		let entity = entity.filter(|handle| !shell.is_locked(*handle));
 		match (entity, additive) {
 			(Some(handle), true) => shell.toggle_selection(handle),
 			(None, true) => {}
@@ -1987,6 +1989,9 @@ impl EditorState {
 
 		let mut best: Option<(Handle, f32)> = None;
 		for entity in &shell.scene {
+			if shell.is_locked(entity.handle) {
+				continue;
+			}
 			let Some(kind) = entity.helper_kind() else {
 				continue;
 			};
@@ -2770,14 +2775,14 @@ impl EditorState {
 		self.host.send(OverlayCommand::SetAscii(request));
 	}
 
-	/// Stands the gizmo at the selection pivot while the editor is open on the scene, and hides it otherwise.
+	/// Stands the gizmo at the unlocked selection pivot while the editor is open on the scene, and hides it otherwise.
 	fn place_gizmo(&mut self, engine: &Engine<Shell>) {
 		let shell = engine.ctx();
 		let state = &mut self.gizmo;
 		state.target = shell
 			.layers
 			.editing()
-			.then(|| shell.selection_pivot())
+			.then(|| shell.unlocked_selection_pivot())
 			.flatten();
 		state.camera = shell.camera();
 		let tool = shell.active_tool();
@@ -2816,7 +2821,7 @@ impl EditorState {
 			self.hovered_helper = None;
 			return;
 		}
-		let target = shell.selection_pivot();
+		let target = shell.unlocked_selection_pivot();
 		let state = &mut self.gizmo;
 		state.hovered = target
 			.and_then(|target| state.placement(&target))
@@ -2915,15 +2920,15 @@ impl EditorState {
 		}
 	}
 
-	/// Begins dragging the selection by the gizmo part under `pointer`. Holding Alt duplicates the selection in place
-	/// before moving so the original stays behind while the active selection drags away.
+	/// Begins dragging the unlocked selection by the gizmo part under `pointer`. Holding Alt duplicates the selection
+	/// in place before moving so the original stays behind while the active selection drags away.
 	fn grab(&mut self, engine: &mut Engine<Shell>, pointer: UiPoint) -> bool {
 		let shell = engine.ctx();
-		let Some(target) = shell.selection_pivot() else {
+		let Some(target) = shell.unlocked_selection_pivot() else {
 			return false;
 		};
 		let targets: Vec<_> = shell
-			.selected_entities()
+			.unlocked_selected_entities()
 			.map(|entity| (entity.handle, entity.transform.clone()))
 			.collect();
 		let state = &mut self.gizmo;
@@ -2981,16 +2986,16 @@ impl EditorState {
 		true
 	}
 
-	/// Starts moving or turning the selection with the pointer, as G and R do in Blender, whichever tool the toolbar
-	/// picked. A grab already under way is dropped first, so R during a move turns the entity where it was.
+	/// Starts moving, turning, or scaling the unlocked selection with the pointer (G, R, or S), whichever tool the
+	/// toolbar picked. A grab already under way is dropped first, so R during a move turns the entity where it was.
 	fn start_grab(&mut self, engine: &mut Engine<Shell>, tool: interaction::gizmo::Tool) {
 		self.cancel_grab(engine);
 		let shell = engine.ctx();
-		let Some(target) = shell.selection_pivot() else {
+		let Some(target) = shell.unlocked_selection_pivot() else {
 			return;
 		};
 		let targets: Vec<_> = shell
-			.selected_entities()
+			.unlocked_selected_entities()
 			.map(|entity| (entity.handle, entity.transform.clone()))
 			.collect();
 		let local = shell.local;
@@ -3117,7 +3122,7 @@ impl EditorState {
 		);
 		let duplicated = self.drag.as_ref().is_some_and(|dragging| dragging.duplicated);
 		let carry = !duplicated && holding(&interaction::bindings::CARRY);
-		let prev_pivot = engine.ctx().selection_pivot();
+		let prev_pivot = engine.ctx().unlocked_selection_pivot();
 		let Some(interaction::grab::Dragging { targets, drag, grab, .. }) = &mut self.drag else {
 			return;
 		};
@@ -3412,6 +3417,7 @@ impl EditorState {
 		if scene != engine.ctx().scene {
 			let shell = engine.ctx_mut();
 			shell.scene_revision += u64::from(scene::relisted(&shell.scene, &scene));
+			shell.locked.retain(|handle| scene.iter().any(|entity| entity.handle == *handle));
 			shell.scene = scene;
 		}
 		self.find_shown(engine, true);
@@ -5663,5 +5669,52 @@ mod tests {
 				.iter()
 				.any(|entity| entity.handle == stage.entity)
 		);
+	}
+
+	#[test]
+	fn locked_entities_cannot_be_viewport_picked_marquee_selected_transformed_or_deleted() {
+		use interaction::bindings::Key;
+
+		let mut stage = Stage::new("editor-lock-entity-test");
+		let entity = stage.entity;
+
+		// Lock the selected entity via L: gizmo hides and G/Delete have no effect.
+		stage.tap(&[Key::L]);
+		assert!(stage.runtime.ui.engine.ctx().is_locked(entity));
+		assert!(stage.runtime.state.gizmo.target.is_none(), "gizmo hides when selection is locked");
+
+		stage.tap(&[Key::G]);
+		stage.tap(&[Key::X]);
+		stage.type_text("3");
+		stage.tap(&[Key::Enter]);
+		assert_moved(&stage, [0.0, 0.0, 0.0]);
+
+		stage.tap(&[Key::Delete]);
+		assert_eq!(stage.runtime.ui.engine.ctx().selected, vec![entity], "locked entity resists Delete");
+
+		// Viewport pick and marquee ignore locked entities.
+		stage.runtime.ui.engine.ctx_mut().clear_selection();
+		stage.runtime.state.apply_pick(&mut stage.runtime.ui.engine, Some(entity), false);
+		assert!(stage.runtime.ui.engine.ctx().selected.is_empty(), "viewport pick ignores locked entity");
+		stage.runtime.state.select_marquee(
+			&mut stage.runtime.ui.engine,
+			UiPoint::new(-1.0, -1.0),
+			UiPoint::new(1.0, 1.0),
+			false,
+		);
+		assert!(stage.runtime.ui.engine.ctx().selected.is_empty(), "marquee ignores locked entity");
+
+		// Still selectable from the outliner to unlock with L, after which gizmo, grabs, and Delete work again.
+		stage.runtime.ui.engine.ctx_mut().select_one(entity);
+		stage.runtime.step();
+		stage.tap(&[Key::L]);
+		assert!(!stage.runtime.ui.engine.ctx().is_locked(entity));
+		assert!(stage.runtime.state.gizmo.target.is_some());
+
+		stage.tap(&[Key::G]);
+		stage.tap(&[Key::X]);
+		stage.type_text("2");
+		stage.tap(&[Key::Enter]);
+		assert_moved(&stage, [2.0, 0.0, 0.0]);
 	}
 }

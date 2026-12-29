@@ -127,6 +127,8 @@ pub struct Shell {
 	pub(crate) marquee: Option<[f32; 4]>,
 	/// The entities only the user sees, which the list marks; changes bump `scene_revision`.
 	pub(crate) personal: Vec<Handle>,
+	/// Entities locked against viewport picking, marquee selection, transforms, and deletion; still selectable from the outliner.
+	pub(crate) locked: utils::hash::HashSet<Handle>,
 	/// What the search field holds.
 	pub(crate) search: String,
 	/// Whether a key asked the search field to take text, as a click on it does, until the field takes the focus.
@@ -219,6 +221,7 @@ impl Shell {
 			kept: None,
 			marquee: None,
 			personal: Vec::new(),
+			locked: utils::hash::HashSet::default(),
 			search: String::new(),
 			search_scene: false,
 			searching: false,
@@ -265,12 +268,18 @@ impl Shell {
 		self.pending.push(action);
 	}
 
-	/// Removes every selected entity from local state immediately and queues their deletion for the game.
+	/// Removes every unlocked selected entity from local state immediately and queues their deletion for the game.
 	pub(crate) fn delete_selection(&mut self) {
-		if self.selected.is_empty() {
+		let handles: Vec<_> = self
+			.selected
+			.iter()
+			.copied()
+			.filter(|handle| !self.locked.contains(handle))
+			.collect();
+		if handles.is_empty() {
 			return;
 		}
-		let handles = std::mem::take(&mut self.selected);
+		self.selected.retain(|handle| self.locked.contains(handle));
 		self.scene.retain(|entity| !handles.contains(&entity.handle));
 		if self.pinned.is_some_and(|handle| handles.contains(&handle)) {
 			self.pinned = None;
@@ -281,10 +290,43 @@ impl Shell {
 	}
 
 	/// Queues `edits` for the selected entities to be applied and posted by the editor as one step.
-	fn edit_entities(&mut self, edits: Vec<(Handle, Change)>) {
+	/// Transform edits on locked entities are ignored so locked geometry cannot be nudged accidentally.
+	fn edit_entities(&mut self, mut edits: Vec<(Handle, Change)>) {
+		edits.retain(|(handle, change)| !matches!(change, Change::Transform(_)) || !self.locked.contains(handle));
 		if !edits.is_empty() {
 			self.queue(ShellAction::EditEntities(edits));
 		}
+	}
+
+	/// Reports whether `handle` is currently locked against viewport selection and transforms.
+	pub(crate) fn is_locked(&self, handle: Handle) -> bool {
+		self.locked.contains(&handle)
+	}
+
+	/// Reports whether every selected entity is locked (and at least one entity is selected).
+	pub(crate) fn selection_locked(&self) -> bool {
+		!self.selected.is_empty() && self.selected.iter().all(|handle| self.locked.contains(handle))
+	}
+
+	/// Reports whether at least one selected entity is unlocked (and can be transformed or deleted).
+	pub(crate) fn has_unlocked_selection(&self) -> bool {
+		self.selected.iter().any(|handle| !self.locked.contains(handle))
+	}
+
+	/// Toggles lock state across the current selection: unlocks all if every selected entity is locked, otherwise locks all.
+	pub(crate) fn toggle_lock_selection(&mut self) {
+		if self.selected.is_empty() {
+			return;
+		}
+		let unlock = self.selection_locked();
+		for &handle in &self.selected {
+			if unlock {
+				self.locked.remove(&handle);
+			} else {
+				self.locked.insert(handle);
+			}
+		}
+		self.scene_revision += 1;
 	}
 
 	/// The primary (most recently selected) entity handle, if any.
@@ -363,15 +405,21 @@ impl Shell {
 			.filter_map(|handle| self.scene.iter().find(|entity| entity.handle == *handle))
 	}
 
+	/// Iterates over every unlocked selected entity still present in the scene, in selection order.
+	pub(crate) fn unlocked_selected_entities(&self) -> impl Iterator<Item = &SceneEntity> + Clone {
+		self.selected_entities()
+			.filter(|entity| !self.locked.contains(&entity.handle))
+	}
+
 	/// Number of selected entities currently present in the scene.
 	pub(crate) fn selection_count(&self) -> usize {
 		self.selected_entities().count()
 	}
 
-	/// World transform at which the gizmo stands: the single selected entity's transform, or the centroid of multiple
-	/// selected entities with identity orientation and unit scale.
-	pub(crate) fn selection_pivot(&self) -> Option<crate::simulation::space::Transform> {
-		let mut entities = self.selected_entities();
+	/// World transform at which the gizmo stands for the unlocked subset of the selection: exact transform for one
+	/// entity, centroid for multiple, or `None` when every selected entity is locked.
+	pub(crate) fn unlocked_selection_pivot(&self) -> Option<crate::simulation::space::Transform> {
+		let mut entities = self.unlocked_selected_entities();
 		let first = entities.next()?;
 		let Some(second) = entities.next() else {
 			return Some(first.transform.clone());
@@ -1668,10 +1716,11 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, pinned: bool) {
 					.with(move |shell: &mut Shell| {
 						let entity = shell.scene.iter().find(|entity| entity.handle == handle)?;
 						let personal = shell.personal.contains(&handle);
-						Some((entity.label().to_string(), entity.kind.clone(), entity.icon(), personal))
+						let locked = shell.is_locked(handle);
+						Some((entity.label().to_string(), entity.kind.clone(), entity.icon(), personal, locked))
 					})
 					.await;
-				if let Some((name, type_name, purpose, personal)) = names {
+				if let Some((name, type_name, purpose, personal, locked)) = names {
 					if marked.as_ref().is_none_or(|(shown, _)| *shown != purpose) {
 						if let Some((_, mut old)) = marked.take() {
 							old.remove().await;
@@ -1684,11 +1733,20 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, pinned: bool) {
 					label.update_text(|t| t.content(&name)).await;
 					// The type shows beside the name only when it says something the name doesn't.
 					let type_name = if type_name != name { type_name.as_str() } else { "" };
-					let detail = match (personal, type_name) {
-						(false, type_name) => type_name.to_owned(),
-						(true, "") => "Only you".to_owned(),
-						(true, type_name) => format!("Only you · {type_name}"),
-					};
+					let mut detail = String::new();
+					for part in [
+						locked.then_some("Locked"),
+						personal.then_some("Only you"),
+						(!type_name.is_empty()).then_some(type_name),
+					]
+					.into_iter()
+					.flatten()
+					{
+						if !detail.is_empty() {
+							detail.push_str(" · ");
+						}
+						detail.push_str(part);
+					}
 					kind.update_text(|t| t.content(&detail)).await;
 				}
 			},
@@ -1985,7 +2043,7 @@ async fn entity_drawer(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shel
 	(entity, fields)
 }
 
-/// The top row of the entity's drawer: the entity's name and its delete button.
+/// The top row of the entity's drawer: the entity's name, its lock toggle, and its delete button.
 async fn title(panel: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
 	let mut title = panel
 		.element("title")
@@ -1998,8 +2056,9 @@ async fn title(panel: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell>
 		.await;
 	title
 		.element("name")
-		.component(async |ctx| name_field(ctx, CONTENT_WIDTH - DELETE_SIZE - 6.0).await)
+		.component(async |ctx| name_field(ctx, CONTENT_WIDTH - DELETE_SIZE * 2.0 - 12.0).await)
 		.await;
+	title.element("lock").component(async |ctx| lock_button(ctx).await).await;
 	title.element("delete").component(async |ctx| delete_button(ctx).await).await;
 	title
 }
@@ -2140,23 +2199,48 @@ async fn panel_block(
 	block.element
 }
 
-/// Trash button deleting the selected entity; dimmed when nothing is selected.
+/// Padlock toggle locking or unlocking the selected entity(ies) against viewport clicks, marquee selection, and transforms.
+async fn lock_button(ctx: &mut EvaluationContext<Shell>) {
+	let icon = find_icon(ctx, icons::LOCK_ENTITY).await;
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Icon(&icon, 14.0), |c| {
+		c.width(DELETE_SIZE.into())
+			.height(DELETE_SIZE.into())
+			.label("Lock entity")
+	})
+	.await;
+	let mut state = ctx.proactive(|shell: &Shell| (shell.selection().is_some(), shell.selection_locked()));
+	loop {
+		let now = select! {
+			_ = button.clicked() => None,
+			state = state.next() => Some(*state),
+		};
+		match now {
+			None => ctx.with(|shell: &mut Shell| shell.toggle_lock_selection()).await,
+			Some((selected, locked)) => {
+				button.set_on(selected).await;
+				button.set_chosen(locked).await;
+			}
+		}
+	}
+}
+
+/// Trash button deleting the unlocked selected entities; dimmed when nothing unlocked is selected.
 async fn delete_button(ctx: &mut EvaluationContext<Shell>) {
 	let icon = find_icon(ctx, icons::DELETE_ENTITY).await;
 	let mut button = kit::Button::declare(ctx, "button", kit::Look::Quiet(DANGER), kit::Face::Icon(&icon, 14.0), |c| {
 		c.width(DELETE_SIZE.into()).height(DELETE_SIZE.into()).label("Delete entity")
 	})
 	.await;
-	let mut selected = ctx.proactive(|shell: &Shell| shell.selection().is_some());
+	let mut deletable = ctx.proactive(|shell: &Shell| shell.has_unlocked_selection());
 	loop {
 		// The click is handled after the wait, which holds the button.
-		let selected = select! {
+		let deletable = select! {
 			_ = button.clicked() => None,
-			selected = selected.next() => Some(*selected),
+			deletable = deletable.next() => Some(*deletable),
 		};
-		match selected {
+		match deletable {
 			None => ctx.with(|shell: &mut Shell| shell.delete_selection()).await,
-			Some(selected) => button.set_on(selected).await,
+			Some(deletable) => button.set_on(deletable).await,
 		}
 	}
 }
@@ -3604,7 +3688,7 @@ mod tests {
 		assert_eq!(shell.selected, vec![handles[0], handles[1], handles[2]]);
 		assert_eq!(shell.selection_count(), 3);
 		assert_eq!(
-			shell.selection_pivot().map(|t| t.get_position()),
+			shell.unlocked_selection_pivot().map(|t| t.get_position()),
 			Some(Point::new(2.0, 0.0, 0.0)),
 			"centroid of (0,0,0), (2,0,0), (4,0,0) is (2,0,0)"
 		);
@@ -3613,7 +3697,7 @@ mod tests {
 		shell.toggle_selection(handles[1]);
 		assert_eq!(shell.selected, vec![handles[0], handles[2]]);
 		assert_eq!(
-			shell.selection_pivot().map(|t| t.get_position()),
+			shell.unlocked_selection_pivot().map(|t| t.get_position()),
 			Some(Point::new(2.0, 0.0, 0.0))
 		);
 

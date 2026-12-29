@@ -30,6 +30,7 @@ pub(crate) enum Key {
 	E,
 	F,
 	G,
+	L,
 	P,
 	Period,
 	R,
@@ -55,7 +56,7 @@ pub(crate) enum Key {
 
 impl Key {
 	/// Every key the editor makes an action for, the ones with a [`Self::binding`].
-	pub(crate) const LISTENED: [Key; 28] = [
+	pub(crate) const LISTENED: [Key; 29] = [
 		Key::Cmd,
 		Key::Shift,
 		Key::Alt,
@@ -66,6 +67,7 @@ impl Key {
 		Key::E,
 		Key::F,
 		Key::G,
+		Key::L,
 		Key::P,
 		Key::Period,
 		Key::R,
@@ -103,6 +105,7 @@ impl Key {
 			Key::P => ActionBindingDescription::new("Keyboard.P"),
 			Key::F => ActionBindingDescription::new("Keyboard.F"),
 			Key::G => ActionBindingDescription::new("Keyboard.G"),
+			Key::L => ActionBindingDescription::new("Keyboard.L"),
 			Key::R => ActionBindingDescription::new("Keyboard.R"),
 			Key::S => ActionBindingDescription::new("Keyboard.S"),
 			Key::X => ActionBindingDescription::new("Keyboard.X"),
@@ -137,6 +140,7 @@ impl Key {
 			Key::E => "E",
 			Key::F => "F",
 			Key::G => "G",
+			Key::L => "L",
 			Key::P => "P",
 			Key::Period => ".",
 			Key::R => "R",
@@ -385,6 +389,12 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 		"Delete",
 		|s| s.on_scene() && !s.dragging && s.selected,
 		|_, engine| engine.ctx_mut().delete_selection(),
+	),
+	&runs(
+		&[Key::L],
+		"Lock / Unlock",
+		|s| s.on_scene() && !s.dragging && s.selected,
+		|_, engine| engine.ctx_mut().toggle_lock_selection(),
 	),
 	&shows(&[Key::Shift, Key::Tab], "Snap on/off", grabbing),
 	&shows(&[Key::Click], "Finish", grabbing),

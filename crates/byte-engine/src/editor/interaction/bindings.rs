@@ -25,6 +25,8 @@ pub(crate) enum Key {
 	Alt,
 	K,
 	A,
+	C,
+	D,
 	E,
 	F,
 	G,
@@ -32,6 +34,7 @@ pub(crate) enum Key {
 	Period,
 	R,
 	S,
+	V,
 	X,
 	Y,
 	Z,
@@ -48,12 +51,14 @@ pub(crate) enum Key {
 
 impl Key {
 	/// Every key the editor makes an action for, the ones with a [`Self::binding`].
-	pub(crate) const LISTENED: [Key; 21] = [
+	pub(crate) const LISTENED: [Key; 24] = [
 		Key::Cmd,
 		Key::Shift,
 		Key::Alt,
 		Key::K,
 		Key::A,
+		Key::C,
+		Key::D,
 		Key::E,
 		Key::F,
 		Key::G,
@@ -61,6 +66,7 @@ impl Key {
 		Key::Period,
 		Key::R,
 		Key::S,
+		Key::V,
 		Key::X,
 		Key::Y,
 		Key::Z,
@@ -81,6 +87,8 @@ impl Key {
 			Key::Shift => ActionBindingDescription::new("Keyboard.Shift"),
 			Key::Alt => ActionBindingDescription::new("Keyboard.Alt"),
 			Key::A => shortcut("Keyboard.A"),
+			Key::C => shortcut("Keyboard.C"),
+			Key::D => shortcut("Keyboard.D"),
 			Key::E => shortcut("Keyboard.E"),
 			// These work alone too, and none is a fly key.
 			Key::K => ActionBindingDescription::new("Keyboard.K"),
@@ -94,6 +102,7 @@ impl Key {
 			Key::Tab => ActionBindingDescription::new("Keyboard.Tab"),
 			Key::Period => shortcut("Keyboard.Period"),
 			Key::S => shortcut("Keyboard.S"),
+			Key::V => shortcut("Keyboard.V"),
 			Key::Up => ActionBindingDescription::new("Keyboard.Up"),
 			Key::Down => ActionBindingDescription::new("Keyboard.Down"),
 			Key::Enter => ActionBindingDescription::new("Keyboard.Enter"),
@@ -111,6 +120,8 @@ impl Key {
 			Key::Alt => "Alt",
 			Key::K => "K",
 			Key::A => "A",
+			Key::C => "C",
+			Key::D => "D",
 			Key::E => "E",
 			Key::F => "F",
 			Key::G => "G",
@@ -118,6 +129,7 @@ impl Key {
 			Key::Period => ".",
 			Key::R => "R",
 			Key::S => "S",
+			Key::V => "V",
 			Key::X => "X",
 			Key::Y => "Y",
 			Key::Z => "Z",
@@ -381,6 +393,24 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 	&runs(&[Key::Cmd, Key::Period], "Settings", palette_opens, |editor, engine| {
 		editor.toggle_palette(engine, Scope::Configure)
 	}),
+	&runs(
+		&[Key::Cmd, Key::D],
+		"Duplicate",
+		|s| s.on_scene() && !s.dragging && s.selected,
+		|editor, engine| editor.duplicate(engine),
+	),
+	&runs(
+		&[Key::Cmd, Key::C],
+		"Copy",
+		|s| s.on_scene() && !s.dragging && s.selected,
+		|editor, engine| editor.copy(engine),
+	),
+	&runs(
+		&[Key::Cmd, Key::V],
+		"Paste",
+		|s| s.on_scene() && !s.dragging,
+		|editor, engine| editor.paste(engine),
+	),
 	&runs(&[Key::Cmd, Key::Z], "Undo", undoes, |editor, engine| {
 		editor.step_history(engine, false)
 	}),

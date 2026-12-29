@@ -157,6 +157,14 @@ enum Job {
 		personal: bool,
 		response: LevelResponse,
 	},
+	/// Waits for a tick-queued duplicate/paste/Alt+Drag clone spawn to complete.
+	SpawnClone {
+		source: serde_json::Value,
+		personal: bool,
+		select: bool,
+		first_in_batch: bool,
+		response: LevelResponse,
+	},
 	/// Waits for the personal entities of a level to spawn.
 	ShowPersonal {
 		showing: saving::Showing,
@@ -447,6 +455,24 @@ impl Preparing {
 		});
 	}
 
+	/// Tracks a non-blocking duplicate/paste/Alt+Drag clone spawn request.
+	pub(super) fn spawn_clone(
+		&mut self,
+		source: serde_json::Value,
+		personal: bool,
+		select: bool,
+		first_in_batch: bool,
+		response: LevelResponse,
+	) {
+		self.jobs.push(Job::SpawnClone {
+			source,
+			personal,
+			select,
+			first_in_batch,
+			response,
+		});
+	}
+
 	/// Tracks the spawn of a level's personal entities.
 	pub(super) fn show_personal(&mut self, showing: saving::Showing, response: LevelResponse) {
 		self.jobs.push(Job::ShowPersonal { showing, response });
@@ -679,6 +705,7 @@ impl EditorRuntime {
 				Job::SpawnPrefab { response, .. }
 				| Job::SpawnCarried { response, .. }
 				| Job::SpawnView { response, .. }
+				| Job::SpawnClone { response, .. }
 				| Job::ShowPersonal { response, .. }
 				| Job::RestoreEntity { response, .. } => match response.try_recv() {
 					Ok(res) => {
@@ -1350,6 +1377,39 @@ impl EditorRuntime {
 					);
 				}
 				Err(error) => log::warn!("The editor couldn't mark the view. {error}"),
+			},
+			Job::SpawnClone {
+				source,
+				personal,
+				select,
+				first_in_batch,
+				..
+			} => match flattened {
+				Ok(root) => {
+					let entity = level_entity_handle_from_root(root, 0);
+					self.state.saving.place(root, entity, source, personal);
+					let op = Operation {
+						entity,
+						action: Action::Spawn,
+					};
+					if first_in_batch {
+						self.state.history.record(op);
+					} else {
+						self.state.history.record_grouped(op);
+					}
+					if select {
+						if first_in_batch {
+							self.ui.engine.ctx_mut().select_one(entity);
+						} else {
+							self.ui.engine.ctx_mut().select_many([entity], true);
+						}
+					}
+					self.state.refresh_scene(&mut self.ui.engine);
+				}
+				Err(error) => toast_failure(
+					&mut self.ui.engine,
+					&format!("The editor couldn't duplicate the entity. {error}"),
+				),
 			},
 			Job::ShowPersonal { showing, .. } => match flattened {
 				Ok(root) => {

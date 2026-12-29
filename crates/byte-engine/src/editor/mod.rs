@@ -283,6 +283,13 @@ struct Marquee {
 	additive: bool,
 }
 
+/// Level-format snapshot of one entity held in the editor's clipboard for copy/paste and duplication.
+#[derive(Clone)]
+struct ClonedEntity {
+	source: serde_json::Value,
+	personal: bool,
+}
+
 /// Shared editor state operating exclusively over [`DefaultInspector`] and [`OverlayClient`].
 pub(crate) struct EditorState {
 	/// Engine debug service handle (entity inspection, mutations, queries, assets, config, logs, viewport).
@@ -353,6 +360,8 @@ pub(crate) struct EditorState {
 	history: interaction::history::History,
 	/// What the editor changed since the last save, and the levels it saves into.
 	saving: saving::Saving,
+	/// Cloned entity snapshots copied with Cmd+C and pasted with Cmd+V.
+	clipboard: Vec<ClonedEntity>,
 	/// Reads palette thumbnails on the inspector's background lane.
 	thumbnails: thumbnails::ThumbnailLoader,
 	/// Scratch buffer of thumbnail IDs that arrived this iteration.
@@ -456,6 +465,7 @@ impl EditorRuntime {
 				applying: Vec::new(),
 				history: interaction::history::History::default(),
 				saving: saving::Saving::new(persistent_path.with_file_name("personal")),
+				clipboard: Vec::new(),
 				thumbnails: thumbnails::ThumbnailLoader::default(),
 				thumbnail_arrived: Vec::new(),
 				preparing: preparing::Preparing::default(),
@@ -2748,8 +2758,96 @@ impl EditorState {
 		};
 	}
 
-	/// Begins dragging the selection by the gizmo part under `pointer`.
-	fn grab(&mut self, engine: &Engine<Shell>, pointer: UiPoint) -> bool {
+	/// Copies the selected entities into the editor's clipboard (Cmd+C).
+	fn copy(&mut self, engine: &mut Engine<Shell>) {
+		let clones = self.snapshot_selected(engine);
+		if clones.is_empty() {
+			return;
+		}
+		let count = clones.len();
+		self.clipboard = clones;
+		let noun = if count == 1 { "entity" } else { "entities" };
+		engine
+			.ctx_mut()
+			.toasts
+			.post(log::Level::Info, &format!("Copied {count} {noun}."));
+	}
+
+	/// Pastes the entities in the editor's clipboard into the scene and selects them (Cmd+V).
+	fn paste(&mut self, engine: &mut Engine<Shell>) {
+		if self.clipboard.is_empty() {
+			engine.ctx_mut().toasts.post(log::Level::Info, "Nothing to paste.");
+			return;
+		}
+		let clones = self.clipboard.clone();
+		self.spawn_clones(engine, clones, true);
+	}
+
+	/// Duplicates the selected entities in place and selects the duplicates (Cmd+D).
+	fn duplicate(&mut self, engine: &mut Engine<Shell>) {
+		let clones = self.snapshot_selected(engine);
+		if !clones.is_empty() {
+			self.spawn_clones(engine, clones, true);
+		}
+	}
+
+	/// Builds cloneable `.level` JSON snapshots for every currently selected entity, preserving current transforms,
+	/// names, and component settings (and stripping `id` fields so saved levels never collide).
+	fn snapshot_selected(&mut self, engine: &Engine<Shell>) -> Vec<ClonedEntity> {
+		let selected: Vec<_> = engine.ctx().selected_entities().cloned().collect();
+		let mut clones = Vec::with_capacity(selected.len());
+		let mut seen_roots = Vec::with_capacity(selected.len());
+		for entity in &selected {
+			let personal = self.saving.keeps(entity.handle) == Some(true);
+			let source = if self.saving.holds(entity.handle) {
+				let whole = self.saving.whole(entity.handle);
+				if seen_roots.contains(&whole) {
+					continue;
+				}
+				seen_roots.push(whole);
+				let read = self.saving.reader(&self.inspector);
+				self.saving
+					.source(whole, read)
+					.ok()
+					.and_then(|mut sources| sources.drain(..).next())
+					.unwrap_or_else(|| scene_entity_source(entity))
+			} else {
+				scene_entity_source(entity)
+			};
+			let mut source = source;
+			// Strip authored `id` and `parent` so the clone spawns and saves independently without ID collisions.
+			if let Some(fields) = source.as_object_mut() {
+				fields.remove("id");
+				fields.remove("parent");
+			}
+			clones.push(ClonedEntity { source, personal });
+		}
+		clones
+	}
+
+	/// Queues asynchronous level spawns for each entity in `clones`. When `select` is true, the spawned clones replace
+	/// the current selection once they arrive.
+	fn spawn_clones(&mut self, engine: &mut Engine<Shell>, clones: Vec<ClonedEntity>, select: bool) {
+		for (index, ClonedEntity { source, personal }) in clones.into_iter().enumerate() {
+			let level = interaction::carry::level_source(&source);
+			match self.inspector.request_level(level) {
+				Ok(response) => self
+					.preparing
+					.spawn_clone(source, personal, select, index == 0, response),
+				Err(_) => {
+					toast_failure(
+						engine,
+						"The editor couldn't duplicate the selection. The engine spawn queue is full.",
+					);
+					break;
+				}
+			}
+		}
+	}
+
+	/// Begins dragging the selection by the gizmo part under `pointer`. Holding Alt duplicates the selection in place
+	/// before moving so the original stays behind while the active selection drags away.
+	fn grab(&mut self, engine: &mut Engine<Shell>, pointer: UiPoint) -> bool {
 		let shell = engine.ctx();
 		let Some(target) = shell.selection_pivot() else {
 			return false;
@@ -2765,11 +2863,19 @@ impl EditorState {
 		else {
 			return false;
 		};
-		state.active = Some(drag.part);
+		let duplicated = self.held.contains(interaction::bindings::Key::Alt);
+		if duplicated {
+			let clones = self.snapshot_selected(engine);
+			if !clones.is_empty() {
+				self.spawn_clones(engine, clones, false);
+			}
+		}
+		self.gizmo.active = Some(drag.part);
 		self.drag = Some(interaction::grab::Dragging {
 			targets,
 			drag,
 			grab: None,
+			duplicated,
 		});
 		true
 	}
@@ -2832,6 +2938,7 @@ impl EditorState {
 			targets,
 			drag,
 			grab: Some(interaction::grab::Grab::new(placement.pixel([pointer.x, pointer.y]), center)),
+			duplicated: false,
 		});
 		self.drag_to(engine, pointer);
 	}
@@ -2935,9 +3042,10 @@ impl EditorState {
 			held.contains(interaction::bindings::Key::Cmd),
 			held.contains(interaction::bindings::Key::Shift),
 		);
-		let carry = holding(&interaction::bindings::CARRY);
+		let duplicated = self.drag.as_ref().is_some_and(|dragging| dragging.duplicated);
+		let carry = !duplicated && holding(&interaction::bindings::CARRY);
 		let prev_pivot = engine.ctx().selection_pivot();
-		let Some(interaction::grab::Dragging { targets, drag, grab }) = &mut self.drag else {
+		let Some(interaction::grab::Dragging { targets, drag, grab, .. }) = &mut self.drag else {
 			return;
 		};
 		if targets.is_empty() {
@@ -3268,6 +3376,41 @@ impl EditorState {
 			);
 		}
 	}
+}
+
+/// Builds a `.level`-format JSON entity snapshot from a live [`scene::SceneEntity`] when no saved level source owns it.
+fn scene_entity_source(entity: &scene::SceneEntity) -> serde_json::Value {
+	let mut components = serde_json::Map::new();
+	if !entity.name.is_empty() {
+		components.insert("name".to_owned(), serde_json::Value::String(entity.name.clone()));
+	}
+	components.insert("transform".to_owned(), saving::transform_payload(&entity.transform));
+	if let Some(camera) = &entity.camera
+		&& let Ok(mut settings) = serde_json::to_value(camera)
+	{
+		if let Some(map) = settings.as_object_mut() {
+			map.retain(|_, value| !value.is_null());
+		}
+		components.insert("camera".to_owned(), saving::shortened(settings));
+	}
+	if let Some(light) = &entity.light {
+		components.insert(light.kind.property().to_owned(), light.payload.clone());
+	}
+	if let Some(mesh_id) = entity
+		.properties
+		.iter()
+		.find(|(name, _)| *name == "mesh")
+		.and_then(|(_, mesh)| mesh["resource"].as_str())
+	{
+		components.insert(
+			"mesh".to_owned(),
+			serde_json::json!({ "resource": { "$resource": mesh_id } }),
+		);
+	}
+	if entity.types.contains(&std::any::type_name::<crate::gameplay::Waypoint>()) {
+		components.insert("waypoint".to_owned(), serde_json::json!({}));
+	}
+	serde_json::json!({ "components": components })
 }
 
 /// Posts a warning toast flattened onto one line.
@@ -5175,6 +5318,174 @@ mod tests {
 		assert!(runtime.ui.engine.ctx().marquee.is_none(), "marquee box hides on release");
 		let selected = &runtime.ui.engine.ctx().selected;
 		assert!(selected.contains(&left) && selected.contains(&right) && !selected.contains(&far));
+
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+	}
+
+	#[test]
+	fn duplicate_copy_paste_and_alt_drag_clone_entities_with_transform_and_settings() {
+		let bus = MessageBus::default();
+		bus.observe().expect("observe bus");
+		let world = bus.new_scope("editor-clone-test");
+		let inspector = EntityHandle::from(DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		));
+		inspector.register_message(
+			TRANSFORMATION_UPDATE_MESSAGE_TYPE,
+			world.channel::<crate::simulation::space::TransformationUpdate>(),
+		);
+		inspector.register_message(DELETE_MESSAGE_TYPE, world.channel::<DeleteMessage>());
+
+		inspector.set_spawner(Arc::new(crate::gameplay::level::Spawner::with_engine_kinds()));
+
+		let camera = world
+			.create(Camera::new())
+			.with(Transform::identity())
+			.handle();
+		let lamp_transform = Transform::new(
+			Point::new(1.5, 2.0, 5.0),
+			math::Scale::new(1.2, 1.5, 1.8),
+			math::Orientation::identity(),
+		);
+		let lamp = world
+			.create(
+				crate::rendering::PointLight::new(
+					crate::rendering::LightColor::Kelvin(3200.0),
+					crate::rendering::PhotometricIntensity::LuminousIntensity {
+						candela: 250.0,
+						reference_distance_m: 1.0,
+					},
+				)
+				.unwrap(),
+			)
+			.with(crate::gameplay::Name::new("Warm Lamp"))
+			.with(lamp_transform.clone())
+			.handle();
+		let view = crate::rendering::View::new_perspective(
+			math::Degrees::new(60.0),
+			16.0 / 9.0,
+			0.1,
+			100.0,
+			Point::origin(),
+			math::UnitVector::z_axis(),
+		);
+		inspector.viewport_service().publish(crate::inspector::ViewportSnapshot {
+			window: Some(Handle::new()),
+			game_camera: Some(camera),
+			active_camera: Some(camera),
+			debug_camera_active: false,
+			extent: Some([1280, 720]),
+			view: Some(view),
+		});
+
+		let (client, _events_tx, actions_tx, _commands_rx) = OverlayClient::mock(inspector.event_signal());
+		let toggle = client.actions.toggle;
+		let cmd = client.actions.of(interaction::bindings::Key::Cmd).expect("cmd");
+		let key_d = client.actions.of(interaction::bindings::Key::D).expect("d");
+		let key_c = client.actions.of(interaction::bindings::Key::C).expect("c");
+		let key_v = client.actions.of(interaction::bindings::Key::V).expect("v");
+		let key_z = client.actions.of(interaction::bindings::Key::Z).expect("z");
+
+		let path = persistence::test_path();
+		let mut runtime = EditorRuntime::new(
+			Size::new(1280, 720),
+			inspector.clone(),
+			client,
+			crate::core::execution::waker::LoopWaker::default(),
+			path.clone(),
+		);
+		runtime.state.greeted = true;
+		let mut alley = crate::core::execution::alley::Alley::with_parallelism(1);
+		let send = |action, value, phase| {
+			actions_tx
+				.send(ResolvedAction {
+					action,
+					handle: None,
+					value,
+					phase,
+					window: None,
+					press: None,
+				})
+				.expect("send action");
+		};
+		let mut tick = |runtime: &mut EditorRuntime| {
+			runtime.step();
+			inspector.deliver_queued_messages();
+			inspector.spawn_requested_levels(&mut alley);
+			runtime.step();
+		};
+
+		// Open editor and select `lamp`.
+		send(toggle, Value::Bool(true), ActionPhase::Started);
+		tick(&mut runtime);
+		runtime.ui.engine.ctx_mut().select_one(lamp);
+		tick(&mut runtime);
+
+		// Cmd+D duplicates `lamp` with its transform, name, and 3200 K light settings, and selects the duplicate.
+		send(cmd, Value::Bool(true), ActionPhase::Started);
+		send(key_d, Value::Bool(true), ActionPhase::Started);
+		send(key_d, Value::Bool(false), ActionPhase::Ended);
+		send(cmd, Value::Bool(false), ActionPhase::Ended);
+		tick(&mut runtime);
+
+		let duplicated = runtime.ui.engine.ctx().primary().expect("duplicate selected");
+		assert_ne!(duplicated, lamp, "duplicate is a new entity");
+		let dup_entity = runtime
+			.ui
+			.engine
+			.ctx()
+			.scene
+			.iter()
+			.find(|e| e.handle == duplicated)
+			.expect("duplicate in scene");
+		assert_eq!(dup_entity.name, "Warm Lamp");
+		assert_eq!(dup_entity.transform.get_position(), lamp_transform.get_position());
+		assert_eq!(dup_entity.transform.scale(), lamp_transform.scale());
+		assert_eq!(
+			dup_entity.light.as_ref().and_then(|l| l.payload.pointer("/color/kelvin")),
+			Some(&serde_json::json!(3200.0))
+		);
+
+		// Cmd+C then Cmd+V copies both selected entities and pastes 2 more clones.
+		runtime.ui.engine.ctx_mut().select_many([lamp, duplicated], false);
+		send(cmd, Value::Bool(true), ActionPhase::Started);
+		send(key_c, Value::Bool(true), ActionPhase::Started);
+		send(key_c, Value::Bool(false), ActionPhase::Ended);
+		send(key_v, Value::Bool(true), ActionPhase::Started);
+		send(key_v, Value::Bool(false), ActionPhase::Ended);
+		send(cmd, Value::Bool(false), ActionPhase::Ended);
+		tick(&mut runtime);
+
+		assert_eq!(runtime.ui.engine.ctx().selected.len(), 2, "both pasted clones selected");
+		let lamps_after_paste = runtime
+			.ui
+			.engine
+			.ctx()
+			.scene
+			.iter()
+			.filter(|e| e.name == "Warm Lamp")
+			.count();
+		assert_eq!(lamps_after_paste, 4, "original + duplicate + 2 pasted");
+
+		// One Cmd+Z undoes the entire 2-entity paste atomically.
+		send(cmd, Value::Bool(true), ActionPhase::Started);
+		send(key_z, Value::Bool(true), ActionPhase::Started);
+		send(key_z, Value::Bool(false), ActionPhase::Ended);
+		send(cmd, Value::Bool(false), ActionPhase::Ended);
+		tick(&mut runtime);
+
+		let lamps_after_undo = runtime
+			.ui
+			.engine
+			.ctx()
+			.scene
+			.iter()
+			.filter(|e| e.name == "Warm Lamp")
+			.count();
+		assert_eq!(lamps_after_undo, 2, "one undo removes both pasted clones");
 
 		let _ = std::fs::remove_dir_all(path.parent().unwrap());
 	}

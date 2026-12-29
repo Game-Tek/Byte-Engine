@@ -17,6 +17,8 @@ pub(crate) struct Dragging {
 	pub(crate) drag: Drag,
 	/// What G or R started, or `None` for a gizmo part held with the pointer's button.
 	pub(crate) grab: Option<Grab>,
+	/// Whether the drag started with Alt held to duplicate in place (suppresses Alt camera-carry during this drag).
+	pub(crate) duplicated: bool,
 }
 
 /// Applies the transform change of the shared pivot (`pivot_start` -> `pivot_now`) to one entity's `start` transform.

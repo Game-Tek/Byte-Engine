@@ -213,6 +213,16 @@ impl History {
 		}
 	}
 
+	/// Records `operation` into the top undo step if one exists (used when asynchronous batch spawns complete across
+	/// ticks), otherwise starts a new step.
+	pub(crate) fn record_grouped(&mut self, operation: Operation) {
+		self.redo.clear();
+		match self.undo.last_mut() {
+			Some(step) => add_to_step(step, operation),
+			None => self.undo.push(vec![operation]),
+		}
+	}
+
 	/// Moves the last step to the redo stack and returns what undoes it: its operations, negated, in reverse order.
 	/// Returns nothing when there's nothing to undo.
 	pub(crate) fn undo(&mut self) -> impl Iterator<Item = Operation> + '_ {

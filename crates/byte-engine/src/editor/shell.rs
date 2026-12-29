@@ -12,6 +12,7 @@ mod gym_view;
 mod hint_bar;
 pub(crate) mod home;
 mod level_slider;
+mod light_controls;
 mod loading_view;
 mod mesh_view;
 mod model_parts;
@@ -39,7 +40,7 @@ use crate::editor::kit::theme::{
 	SQUIRCLE, TEXT, TextRole, VALUE_FONT, hex, solid,
 };
 use crate::editor::kit::{self, theme};
-use crate::editor::scene::SceneEntity;
+use crate::editor::scene::{LightKind, SceneEntity};
 use crate::editor::views::drawer;
 use crate::editor::views::fields::{CAMERA, Change, LIGHT, Setting, TRANSFORM};
 use crate::editor::views::icons;
@@ -1692,6 +1693,12 @@ struct Part {
 	settings: &'static [Setting],
 	/// One bit per setting in `settings`, set for those every selected entity has.
 	shown: u32,
+	/// Whether this block edits light entities (enables color picker and unit switcher).
+	is_light: bool,
+	/// Whether all selected lights accept IES profiles (point and cone lights only).
+	allows_ies: bool,
+	/// Whether all selected lights currently use an IES profile.
+	is_ies: bool,
 }
 
 impl Part {
@@ -1705,9 +1712,16 @@ impl Part {
 
 	/// The settings block `entity` shows, or `None` for an entity that's neither a camera nor a light.
 	fn of(entity: &SceneEntity) -> Option<Self> {
-		let (title, settings) = match &entity.light {
-			_ if entity.camera.is_some() => ("Camera", &CAMERA[..]),
-			Some(light) => (light.kind.title(), &LIGHT[..]),
+		let (title, settings, is_light, allows_ies, is_ies) = match &entity.light {
+			_ if entity.camera.is_some() => ("Camera", &CAMERA[..], false, false, false),
+			Some(light) => (
+				light.kind.title(),
+				&LIGHT[..],
+				true,
+				light.kind != LightKind::Directional,
+				crate::editor::views::fields::IntensityUnit::of(light)
+					== Some(crate::editor::views::fields::IntensityUnit::Ies),
+			),
 			None => return None,
 		};
 		let shown = settings
@@ -1720,6 +1734,9 @@ impl Part {
 			title,
 			settings,
 			shown,
+			is_light,
+			allows_ies,
+			is_ies,
 		})
 	}
 
@@ -1731,8 +1748,8 @@ impl Part {
 			return Self::of(first);
 		};
 		let rest = std::iter::once(first).chain(std::iter::once(second)).chain(entities);
-		let (title, settings) = if rest.clone().all(|entity| entity.camera.is_some()) {
-			("Camera", &CAMERA[..])
+		let (title, settings, is_light, allows_ies, is_ies) = if rest.clone().all(|entity| entity.camera.is_some()) {
+			("Camera", &CAMERA[..], false, false, false)
 		} else if rest.clone().all(|entity| entity.light.is_some()) {
 			let first_kind = first.light.as_ref()?.kind;
 			let title = if rest
@@ -1743,7 +1760,16 @@ impl Part {
 			} else {
 				"Lights"
 			};
-			(title, &LIGHT[..])
+			let allows_ies = rest
+				.clone()
+				.all(|entity| entity.light.as_ref().is_some_and(|light| light.kind != LightKind::Directional));
+			let is_ies = rest.clone().all(|entity| {
+				entity.light.as_ref().is_some_and(|light| {
+					crate::editor::views::fields::IntensityUnit::of(light)
+						== Some(crate::editor::views::fields::IntensityUnit::Ies)
+				})
+			});
+			(title, &LIGHT[..], true, allows_ies, is_ies)
 		} else {
 			return None;
 		};
@@ -1752,11 +1778,14 @@ impl Part {
 			.enumerate()
 			.filter(|(_, setting)| rest.clone().all(|entity| setting.applies(entity)))
 			.fold(0, |shown, (index, _)| shown | 1 << index);
-		(shown != 0).then_some(Self {
+		(shown != 0 || is_light).then_some(Self {
 			handle: None,
 			title,
 			settings,
 			shown,
+			is_light,
+			allows_ies,
+			is_ies,
 		})
 	}
 
@@ -1774,7 +1803,12 @@ impl Part {
 /// Two parts are the same block when they're the same kind of block, for the same entity, with the same settings.
 impl PartialEq for Part {
 	fn eq(&self, other: &Self) -> bool {
-		self.handle == other.handle && self.title == other.title && self.shown == other.shown
+		self.handle == other.handle
+			&& self.title == other.title
+			&& self.shown == other.shown
+			&& self.is_light == other.is_light
+			&& self.allows_ies == other.allows_ies
+			&& self.is_ies == other.is_ies
 	}
 }
 
@@ -1977,7 +2011,11 @@ async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationCon
 		};
 		let mut line = docs::labelled_row(&mut place, label, settings[0].docs(), [width, FIELD_HEIGHT], label_width).await;
 		if is_scale {
-			line.element("lock")
+			let mut slot = line
+				.element("lock")
+				.container(|c| c.width(SCALE_LOCK_SIZE.into()).height(FIELD_HEIGHT.into()))
+				.await;
+			slot.element("button")
 				.component(async |ctx| scale_lock_button(ctx).await)
 				.await;
 		}
@@ -2053,7 +2091,10 @@ async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> Ev
 	const LABEL_WIDTH: f32 = ROWS_WIDTH - model_settings::CONTROL_WIDTH;
 	let key = part.key();
 	let mut block = docs::section(blocks, key.as_str(), part.title, None, CONTENT_WIDTH).await;
-	for setting in part.settings() {
+	if part.is_light {
+		light_controls::declare(&mut block.rows, ROWS_WIDTH, part.allows_ies, part.is_ies).await;
+	}
+	for setting in part.settings().filter(|setting| !part.is_light || !setting.is_light_color()) {
 		block
 			.rows
 			.element(setting.label)
@@ -2180,8 +2221,18 @@ fn shared_value(shell: &Shell, setting: &'static Setting) -> Option<Option<f32>>
 
 /// The field of `setting`, which takes a typed value or a drag. One axis of a vector shares its row's well with the
 /// others, so it says which it is in there; any other field has a well of its own, and its name beside it.
-async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Setting, width: f32) {
+pub(super) async fn setting_field(ctx: &mut EvaluationContext<Shell>, setting: &'static Setting, width: f32) {
 	let caption = setting.axis().map(|axis| (setting.label, AXIS_COLORS[axis]));
+	setting_field_with_caption(ctx, setting, width, caption).await;
+}
+
+/// Like [`setting_field`], with an explicit inline caption (such as `R`, `G`, `B` inside a shared color well).
+pub(super) async fn setting_field_with_caption(
+	ctx: &mut EvaluationContext<Shell>,
+	setting: &'static Setting,
+	width: f32,
+	caption: Option<(&'static str, crate::utils::RGBA)>,
+) {
 	let framed = caption.is_none();
 	let mut field = kit::Field::declare(ctx, "well", width, framed, TextRole::Value, caption, |c| {
 		c.label(setting.label)

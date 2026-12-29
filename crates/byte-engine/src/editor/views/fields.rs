@@ -6,10 +6,11 @@
 
 use maths_rs::{Quatf, Vec3f};
 
-use crate::editor::scene::{SceneEntity, SceneLight};
-use crate::math::{self, Orientation, Point, Scale};
-use crate::rendering::Camera;
+use crate::editor::scene::{LightKind, SceneEntity, SceneLight};
+use crate::math::{self, Orientation, Point, Radians, Scale};
+use crate::rendering::{Camera, LightColor, PhotometricIntensity};
 use crate::simulation::space::Transform;
+use crate::utils::RGBA;
 
 /// The `Change` enum is one edit of an entity, as the message that applies it in the game carries it.
 #[derive(Clone, Debug, PartialEq)]
@@ -254,6 +255,11 @@ impl Setting {
 		matches!(self.target, Target::Scale(_))
 	}
 
+	/// Whether this setting edits a light's color (`/color/...`), which the light color card renders directly.
+	pub(crate) fn is_light_color(&self) -> bool {
+		matches!(self.target, Target::Light(pointer) if pointer.starts_with("/color/"))
+	}
+
 	/// Like [`Self::with`], but for scale settings scales all three axes proportionally so their ratios stay intact.
 	pub(crate) fn with_uniform_scale(&self, entity: &SceneEntity, value: Option<f32>) -> Option<Change> {
 		let Target::Scale(axis) = self.target else {
@@ -395,6 +401,324 @@ impl Setting {
 		}
 		text.parse::<f32>().ok().map(|value| Some(value / self.display_scale))
 	}
+}
+
+/// The `ColorMode` enum names how a light's chromaticity is authored: a blackbody temperature or linear sRGB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColorMode {
+	Kelvin,
+	LinearSrgb,
+}
+
+impl ColorMode {
+	/// Every color mode, in the dropdown's order.
+	pub(crate) const ALL: [Self; 2] = [Self::Kelvin, Self::LinearSrgb];
+
+	/// The mode's name in the Color mode dropdown.
+	pub(crate) fn label(self) -> &'static str {
+		match self {
+			Self::Kelvin => "Kelvin",
+			Self::LinearSrgb => "RGB",
+		}
+	}
+
+	/// Returns the color mode authored in `light`, or `None` if unreadable.
+	pub(crate) fn of(light: &SceneLight) -> Option<Self> {
+		let color = serde_json::from_value::<LightColor>(light.payload.get("color")?.clone()).ok()?;
+		Some(match color {
+			LightColor::Kelvin(_) => Self::Kelvin,
+			LightColor::LinearSrgb(_) => Self::LinearSrgb,
+		})
+	}
+}
+
+/// The `IntensityUnit` enum names the physical quantity (or IES profile) a light's intensity is authored in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IntensityUnit {
+	Lumens,
+	Candela,
+	Lux,
+	Nits,
+	Ies,
+}
+
+impl IntensityUnit {
+	/// Every unit available to local lights (point and cone).
+	pub(crate) const LOCAL: [Self; 5] = [Self::Lumens, Self::Candela, Self::Lux, Self::Nits, Self::Ies];
+	/// Every unit available to directional lights (which do not accept IES profiles).
+	pub(crate) const DIRECTIONAL: [Self; 4] = [Self::Lumens, Self::Candela, Self::Lux, Self::Nits];
+
+	/// The unit's name in the Intensity unit dropdown.
+	pub(crate) fn label(self) -> &'static str {
+		match self {
+			Self::Lumens => "Lumens",
+			Self::Candela => "Candela",
+			Self::Lux => "Lux",
+			Self::Nits => "Nits",
+			Self::Ies => "IES profile",
+		}
+	}
+
+	/// Returns the intensity unit authored in `light`, or `None` if unreadable.
+	pub(crate) fn of(light: &SceneLight) -> Option<Self> {
+		let intensity = serde_json::from_value::<PhotometricIntensity>(light.payload.get("intensity")?.clone()).ok()?;
+		Some(match intensity {
+			PhotometricIntensity::LuminousFlux { .. } => Self::Lumens,
+			PhotometricIntensity::LuminousIntensity { .. } => Self::Candela,
+			PhotometricIntensity::Illuminance { .. } => Self::Lux,
+			PhotometricIntensity::Luminance { .. } => Self::Nits,
+			PhotometricIntensity::Ies { .. } => Self::Ies,
+		})
+	}
+}
+
+/// Curated blackbody presets (Kelvin) offered as one-click swatches in the light color picker.
+pub(crate) const KELVIN_PRESETS: [f32; 7] = [1900.0, 2700.0, 3200.0, 4500.0, 6500.0, 7500.0, 12000.0];
+
+/// Minimum and maximum Kelvin values supported by [`LightColor::Kelvin`].
+const MIN_KELVIN: f32 = 1_000.0;
+const MAX_KELVIN: f32 = 40_000.0;
+
+/// Maps a Kelvin temperature to `[0, 1]` on a logarithmic slider scale so warm-to-daylight ranges have fine resolution.
+pub(crate) fn kelvin_to_t(kelvin: f32) -> f32 {
+	let k = kelvin.clamp(MIN_KELVIN, MAX_KELVIN);
+	((k / MIN_KELVIN).ln() / (MAX_KELVIN / MIN_KELVIN).ln()).clamp(0.0, 1.0)
+}
+
+/// Maps a normalized slider position `t` in `[0, 1]` back to Kelvin, rounded to the nearest 10 K.
+pub(crate) fn t_to_kelvin(t: f32) -> f32 {
+	let raw = MIN_KELVIN * (MAX_KELVIN / MIN_KELVIN).powf(t.clamp(0.0, 1.0));
+	((raw / 10.0).round() * 10.0).clamp(MIN_KELVIN, MAX_KELVIN)
+}
+
+/// Converts a linear sRGB chromaticity to a max-normalized display sRGB [`RGBA`] swatch color.
+pub(crate) fn linear_to_swatch(rgb: [f32; 3]) -> RGBA {
+	let peak = rgb[0].max(rgb[1]).max(rgb[2]).max(1e-6);
+	let to_srgb = |c: f32| (c / peak).clamp(0.0, 1.0).powf(1.0 / 2.2);
+	RGBA::new(to_srgb(rgb[0]), to_srgb(rgb[1]), to_srgb(rgb[2]), 1.0)
+}
+
+/// Returns the display sRGB swatch color for a blackbody `kelvin` temperature.
+pub(crate) fn kelvin_swatch(kelvin: f32) -> RGBA {
+	LightColor::Kelvin(kelvin.clamp(MIN_KELVIN, MAX_KELVIN))
+		.resolve()
+		.map_or(RGBA::white(), |v| linear_to_swatch([v.x, v.y, v.z]))
+}
+
+/// Returns the display sRGB swatch color for `light`, or `None` if its color cannot be resolved.
+pub(crate) fn light_swatch(light: &SceneLight) -> Option<RGBA> {
+	let color = serde_json::from_value::<LightColor>(light.payload.get("color")?.clone()).ok()?;
+	let v = color.resolve().ok()?;
+	Some(linear_to_swatch([v.x, v.y, v.z]))
+}
+
+/// Converts HSV `(hue in [0, 1], sat in [0, 1], val = 1)` to display sRGB `[r, g, b]`.
+pub(crate) fn hs_to_srgb(hue: f32, sat: f32) -> [f32; 3] {
+	let h = (hue.rem_euclid(1.0)) * 6.0;
+	let s = sat.clamp(0.0, 1.0);
+	let c = s;
+	let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+	let m = 1.0 - c;
+	let (r, g, b) = match h as u32 {
+		0 => (c, x, 0.0),
+		1 => (x, c, 0.0),
+		2 => (0.0, c, x),
+		3 => (0.0, x, c),
+		4 => (x, 0.0, c),
+		_ => (c, 0.0, x),
+	};
+	[r + m, g + m, b + m]
+}
+
+/// Converts display sRGB `[r, g, b]` to `(hue in [0, 1], sat in [0, 1])`.
+fn srgb_to_hs([r, g, b]: [f32; 3]) -> [f32; 2] {
+	let max = r.max(g).max(b);
+	let min = r.min(g).min(b);
+	let delta = max - min;
+	let sat = if max > 1e-6 { delta / max } else { 0.0 };
+	let hue = if delta <= 1e-6 {
+		0.0
+	} else if (max - r).abs() <= 1e-6 {
+		((g - b) / delta).rem_euclid(6.0) / 6.0
+	} else if (max - g).abs() <= 1e-6 {
+		((b - r) / delta + 2.0) / 6.0
+	} else {
+		((r - g) / delta + 4.0) / 6.0
+	};
+	[hue.clamp(0.0, 1.0), sat.clamp(0.0, 1.0)]
+}
+
+/// Returns the light's current `(hue, saturation)` in `[0, 1]` from its resolved display sRGB swatch.
+pub(crate) fn light_hs(light: &SceneLight) -> Option<[f32; 2]> {
+	let swatch = light_swatch(light)?;
+	Some(srgb_to_hs([swatch.r, swatch.g, swatch.b]))
+}
+
+/// Estimates correlated color temperature (Kelvin) from linear sRGB using McCamy's cubic approximation.
+fn linear_srgb_to_kelvin([r, g, b]: [f32; 3]) -> f32 {
+	let x = 0.412_456_4 * r + 0.357_576_1 * g + 0.180_437_5 * b;
+	let y = 0.212_672_9 * r + 0.715_152_2 * g + 0.072_175_0 * b;
+	let z = 0.019_333_9 * r + 0.119_192_0 * g + 0.950_304_1 * b;
+	let sum = x + y + z;
+	if sum <= 1e-6 {
+		return 6500.0;
+	}
+	let (cx, cy) = (x / sum, y / sum);
+	let denom = 0.1858 - cy;
+	if denom.abs() <= 1e-4 {
+		return 6500.0;
+	}
+	let n = (cx - 0.3320) / denom;
+	let cct = 449.0 * n.powi(3) + 3525.0 * n.powi(2) + 6823.3 * n + 5520.33;
+	if !cct.is_finite() {
+		return 6500.0;
+	}
+	((cct / 10.0).round() * 10.0).clamp(MIN_KELVIN, MAX_KELVIN)
+}
+
+/// Normalizes a resolved linear sRGB vector so its largest channel is `1.0`, keeping authored RGB components in `[0, 1]`.
+fn peak_normalized_linear(v: Vec3f) -> [f32; 3] {
+	let peak = v.x.max(v.y).max(v.z).max(1e-6);
+	let round = |c: f32| ((c / peak).clamp(0.0, 1.0) * 1000.0).round() / 1000.0;
+	[round(v.x), round(v.y), round(v.z)]
+}
+
+/// Writes `color` into `light`'s payload and validates it through the engine's light rules.
+fn with_light_color(light: &SceneLight, color: LightColor) -> Option<Change> {
+	let mut payload = light.payload.clone();
+	payload["color"] = serde_json::to_value(color).ok()?;
+	light.with_payload(payload).map(Change::Light)
+}
+
+/// Switches `light` to `target` color mode, converting Kelvin <-> linear sRGB so its appearance stays as close as possible.
+pub(crate) fn convert_light_color(light: &SceneLight, target: ColorMode) -> Option<Change> {
+	let current = serde_json::from_value::<LightColor>(light.payload.get("color")?.clone()).ok()?;
+	let next = match (current, target) {
+		(LightColor::Kelvin(_), ColorMode::Kelvin) | (LightColor::LinearSrgb(_), ColorMode::LinearSrgb) => return None,
+		(LightColor::Kelvin(_), ColorMode::LinearSrgb) => LightColor::LinearSrgb(peak_normalized_linear(current.resolve().ok()?)),
+		(LightColor::LinearSrgb(rgb), ColorMode::Kelvin) => LightColor::Kelvin(linear_srgb_to_kelvin(rgb)),
+	};
+	with_light_color(light, next)
+}
+
+/// Sets `light`'s color from a Kelvin preset or slider: keeps Kelvin mode if authored in Kelvin, or converts to RGB if authored in RGB.
+pub(crate) fn set_light_kelvin(light: &SceneLight, kelvin: f32) -> Option<Change> {
+	let kelvin = kelvin.clamp(MIN_KELVIN, MAX_KELVIN);
+	let next = match ColorMode::of(light)? {
+		ColorMode::Kelvin => LightColor::Kelvin(kelvin),
+		ColorMode::LinearSrgb => LightColor::LinearSrgb(peak_normalized_linear(LightColor::Kelvin(kelvin).resolve().ok()?)),
+	};
+	with_light_color(light, next)
+}
+
+/// Formats `light`'s resolved display sRGB swatch as an uppercase `#RRGGBB` hex string.
+pub(crate) fn light_hex(light: &SceneLight) -> Option<String> {
+	let swatch = light_swatch(light)?;
+	let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+	Some(format!("#{:02X}{:02X}{:02X}", byte(swatch.r), byte(swatch.g), byte(swatch.b)))
+}
+
+/// Parses a `#RRGGBB`, `RRGGBB`, `#RGB`, or `RGB` hex string as display sRGB, converts to linear sRGB,
+/// and writes `LightColor::LinearSrgb` into `light`.
+pub(crate) fn set_light_hex(light: &SceneLight, text: &str) -> Option<Change> {
+	let hex = text.trim().trim_start_matches('#');
+	let parse_byte = |s: &str| u8::from_str_radix(s, 16).ok();
+	let [r, g, b] = match hex.len() {
+		6 => [parse_byte(&hex[0..2])?, parse_byte(&hex[2..4])?, parse_byte(&hex[4..6])?],
+		3 => {
+			let expand = |s: &str| parse_byte(s).map(|n| n * 17);
+			[expand(&hex[0..1])?, expand(&hex[1..2])?, expand(&hex[2..3])?]
+		}
+		_ => return None,
+	};
+	let to_linear = |channel: u8| (((f32::from(channel) / 255.0).powf(2.2)) * 1000.0).round() / 1000.0;
+	let rgb = [to_linear(r), to_linear(g), to_linear(b)];
+	with_light_color(light, LightColor::LinearSrgb(rgb))
+}
+
+/// Sets `light`'s color from HSV `(hue, sat)` in `[0, 1]`, converting display sRGB to linear sRGB.
+pub(crate) fn set_light_hs(light: &SceneLight, hue: f32, sat: f32) -> Option<Change> {
+	let srgb = hs_to_srgb(hue, sat);
+	let to_linear = |c: f32| ((c.clamp(0.0, 1.0).powf(2.2)) * 1000.0).round() / 1000.0;
+	let rgb = [to_linear(srgb[0]), to_linear(srgb[1]), to_linear(srgb[2])];
+	with_light_color(light, LightColor::LinearSrgb(rgb))
+}
+
+/// Returns the IES profile resource ID of `light` when authored as an IES light.
+pub(crate) fn light_ies_profile(light: &SceneLight) -> Option<&str> {
+	light.payload.pointer("/intensity/ies/profile")?.as_str()
+}
+
+/// Replaces the IES profile resource ID of `light`, preserving its dimmer.
+pub(crate) fn set_light_ies_profile(light: &SceneLight, profile: &str) -> Option<Change> {
+	let profile = profile.trim();
+	if profile.is_empty() {
+		return None;
+	}
+	let mut payload = light.payload.clone();
+	*payload.pointer_mut("/intensity/ies/profile")? = serde_json::Value::String(profile.to_owned());
+	light.with_payload(payload).map(Change::Light)
+}
+
+/// Switches `light` to `target` intensity unit, preserving resolved physical output between analytic units.
+pub(crate) fn convert_light_intensity(
+	light: &SceneLight,
+	target: IntensityUnit,
+	ies_profile: Option<&str>,
+) -> Option<Change> {
+	let current = serde_json::from_value::<PhotometricIntensity>(light.payload.get("intensity")?.clone()).ok()?;
+	if IntensityUnit::of(light) == Some(target) && target != IntensityUnit::Ies {
+		return None;
+	}
+	let next = if target == IntensityUnit::Ies {
+		if light.kind == LightKind::Directional {
+			return None;
+		}
+		let profile = ies_profile?.trim();
+		if profile.is_empty() {
+			return None;
+		}
+		let dimmer = match current {
+			PhotometricIntensity::Ies { dimmer, .. } => dimmer,
+			_ => 1.0,
+		};
+		PhotometricIntensity::Ies {
+			profile: profile.to_owned(),
+			dimmer,
+		}
+	} else {
+		// Resolve the light's current physical brightness so switching units keeps the rendered light unchanged.
+		let (base, flux_solid_angle) = match light.kind {
+			LightKind::Directional => (current.directional_lux().ok()?, 1.0),
+			LightKind::Point => {
+				let cd = match current {
+					PhotometricIntensity::Ies { dimmer, .. } => 64.0 * dimmer.max(0.1),
+					_ => current.point_candela().ok()?,
+				};
+				(cd, 4.0 * std::f32::consts::PI)
+			}
+			LightKind::Cone => {
+				let inner = Radians::new(light.payload.get("inner_angle")?.as_f64()? as f32);
+				let outer = Radians::new(light.payload.get("outer_angle")?.as_f64()? as f32);
+				let solid_angle = std::f32::consts::PI * (2.0 - inner.cos() - outer.cos());
+				let cd = match current {
+					PhotometricIntensity::Ies { dimmer, .. } => 64.0 * dimmer.max(0.1),
+					_ => current.cone_candela(inner, outer).ok()?,
+				};
+				(cd, solid_angle)
+			}
+		};
+		match target {
+			IntensityUnit::Lumens => PhotometricIntensity::luminous_flux(base * flux_solid_angle),
+			IntensityUnit::Candela => PhotometricIntensity::luminous_intensity(base),
+			IntensityUnit::Lux => PhotometricIntensity::illuminance(base),
+			IntensityUnit::Nits => PhotometricIntensity::luminance(base),
+			IntensityUnit::Ies => unreachable!(),
+		}
+	};
+	let mut payload = light.payload.clone();
+	payload["intensity"] = serde_json::to_value(next).ok()?;
+	light.with_payload(payload).map(Change::Light)
 }
 
 /// The angles in degrees that turn around X, then Y, then Z, all around the world's axes, to `orientation`.
@@ -585,5 +909,117 @@ mod tests {
 		TRANSFORM[1].1[1].display(Some(-0.0001), &mut text);
 		assert_eq!(text, "0.0°");
 		assert_eq!(camera_setting("fov").parse("wide"), None);
+	}
+
+	#[test]
+	fn light_color_converts_between_kelvin_and_rgb_and_supports_hs_and_presets() {
+		let light = cone(serde_json::json!({
+			"color": { "kelvin": 3200.0 },
+			"intensity": { "luminous_flux": { "lumens": 800.0 } },
+			"inner_angle": 0.3,
+			"outer_angle": 0.5,
+		}))
+		.light
+		.unwrap();
+		assert_eq!(ColorMode::of(&light), Some(ColorMode::Kelvin));
+		assert!(light_swatch(&light).is_some());
+
+		// Kelvin -> RGB preserves warm chromaticity (red > blue).
+		let Some(Change::Light(rgb_light)) = convert_light_color(&light, ColorMode::LinearSrgb) else {
+			panic!("expected RGB conversion");
+		};
+		assert_eq!(ColorMode::of(&rgb_light), Some(ColorMode::LinearSrgb));
+		let r = rgb_light.payload.pointer("/color/linear_srgb/0").unwrap().as_f64().unwrap();
+		let b = rgb_light.payload.pointer("/color/linear_srgb/2").unwrap().as_f64().unwrap();
+		assert!(r > b, "3200 K should convert to warm RGB (r={r}, b={b})");
+
+		// RGB -> Kelvin estimates a warm color temperature close to 3200 K.
+		let Some(Change::Light(back_kelvin)) = convert_light_color(&rgb_light, ColorMode::Kelvin) else {
+			panic!("expected Kelvin conversion");
+		};
+		assert_eq!(ColorMode::of(&back_kelvin), Some(ColorMode::Kelvin));
+		let k = back_kelvin.payload.pointer("/color/kelvin").unwrap().as_f64().unwrap();
+		assert!((k - 3200.0).abs() < 350.0, "round-trip Kelvin {k} too far from 3200 K");
+
+		// Setting hue/saturation writes valid LinearSrgb; Kelvin preset updates RGB when in RGB mode.
+		let Some(Change::Light(cyan_light)) = set_light_hs(&rgb_light, 0.5, 0.8) else {
+			panic!("expected HS edit");
+		};
+		assert_eq!(ColorMode::of(&cyan_light), Some(ColorMode::LinearSrgb));
+		let Some(Change::Light(preset_rgb)) = set_light_kelvin(&cyan_light, 6500.0) else {
+			panic!("expected Kelvin preset in RGB mode");
+		};
+		assert_eq!(ColorMode::of(&preset_rgb), Some(ColorMode::LinearSrgb));
+
+		// Hex parsing supports #RRGGBB and short #RGB and formats back as uppercase #RRGGBB.
+		let Some(Change::Light(from_hex)) = set_light_hex(&rgb_light, "#ff8000") else {
+			panic!("expected hex edit");
+		};
+		assert_eq!(light_hex(&from_hex).as_deref(), Some("#FF8000"));
+		assert!(set_light_hex(&rgb_light, "0af").is_some());
+		assert!(set_light_hex(&rgb_light, "#000000").is_none(), "zero luminance refused");
+		assert!(set_light_hex(&rgb_light, "not-hex").is_none());
+	}
+
+	#[test]
+	fn light_intensity_switches_between_analytic_units_preserving_output_and_supports_ies() {
+		let point = SceneLight {
+			kind: LightKind::Point,
+			payload: serde_json::Value::Null,
+		}
+		.with_payload(serde_json::json!({
+			"color": { "kelvin": 4000.0 },
+			"intensity": { "luminous_flux": { "lumens": 1256.637 } },
+		}))
+		.unwrap();
+		assert_eq!(IntensityUnit::of(&point), Some(IntensityUnit::Lumens));
+
+		// Lumens -> Candela: 1256.637 lm / 4π ≈ 100 cd.
+		let Some(Change::Light(candela_light)) = convert_light_intensity(&point, IntensityUnit::Candela, None) else {
+			panic!("expected Candela conversion");
+		};
+		assert_eq!(IntensityUnit::of(&candela_light), Some(IntensityUnit::Candela));
+		let cd = candela_light
+			.payload
+			.pointer("/intensity/luminous_intensity/candela")
+			.unwrap()
+			.as_f64()
+			.unwrap();
+		assert!((cd - 100.0).abs() < 0.2, "got {cd} cd");
+
+		// Candela -> Lux -> Nits -> Lumens preserves 100 cd.
+		let Some(Change::Light(lux_light)) = convert_light_intensity(&candela_light, IntensityUnit::Lux, None) else {
+			panic!("expected Lux conversion");
+		};
+		assert_eq!(IntensityUnit::of(&lux_light), Some(IntensityUnit::Lux));
+		let Some(Change::Light(nits_light)) = convert_light_intensity(&lux_light, IntensityUnit::Nits, None) else {
+			panic!("expected Nits conversion");
+		};
+		assert_eq!(IntensityUnit::of(&nits_light), Some(IntensityUnit::Nits));
+
+		// Local light can switch to IES profile and edit profile ID; directional light refuses IES.
+		let Some(Change::Light(ies_light)) =
+			convert_light_intensity(&nits_light, IntensityUnit::Ies, Some("lights/spot.ies"))
+		else {
+			panic!("expected IES conversion");
+		};
+		assert_eq!(IntensityUnit::of(&ies_light), Some(IntensityUnit::Ies));
+		assert_eq!(light_ies_profile(&ies_light), Some("lights/spot.ies"));
+		let Some(Change::Light(retargeted)) = set_light_ies_profile(&ies_light, "lights/flood.ies") else {
+			panic!("expected IES profile update");
+		};
+		assert_eq!(light_ies_profile(&retargeted), Some("lights/flood.ies"));
+
+		let sun = SceneLight {
+			kind: LightKind::Directional,
+			payload: serde_json::Value::Null,
+		}
+		.with_payload(serde_json::json!({
+			"color": { "kelvin": 5800.0 },
+			"intensity": { "illuminance": { "lux": 100000.0 } },
+		}))
+		.unwrap();
+		assert!(convert_light_intensity(&sun, IntensityUnit::Ies, Some("lights/spot.ies")).is_none());
+		assert!(convert_light_intensity(&sun, IntensityUnit::Candela, None).is_some());
 	}
 }

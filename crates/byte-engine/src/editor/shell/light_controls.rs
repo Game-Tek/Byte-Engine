@@ -1,0 +1,775 @@
+//! Interactive light color controls (swatch, Kelvin/RGB switcher, indented color sub-card with Temperature or Hex +
+//! RGB fields and collapsible spectrum/Hue/Saturation picker), intensity unit switcher (Lumens / Candela / Lux / Nits
+//! / IES profile), and IES profile field for the entity drawer.
+
+use super::{Shell, docs, model_settings, setting_field, setting_field_with_caption, typing};
+use crate::editor::kit;
+use crate::editor::kit::theme::{
+	self, AXIS_COLORS, CONTROL_CORNER, FIELD_HEIGHT, MUTED, SQUIRCLE, TEXT, TextRole, hex, solid,
+};
+use crate::editor::scene::SceneLight;
+use crate::editor::views::fields::{
+	Change, ColorMode, IntensityUnit, KELVIN_PRESETS, LIGHT, convert_light_color, convert_light_intensity, hs_to_srgb,
+	kelvin_swatch, kelvin_to_t, light_hex, light_hs, light_ies_profile, light_swatch, set_light_hex, set_light_hs,
+	set_light_ies_profile, set_light_kelvin, t_to_kelvin,
+};
+use crate::rendering::Pointer;
+use crate::ui::layout::engine::EvaluationContext;
+use crate::ui::primitive::Events;
+use crate::ui::{ConcreteLayer, LinearGradient, Sizing, flow};
+use crate::utils::RGBA;
+use crate::utils::r#async::select;
+
+/// Width of the color swatch button beside the Color mode dropdown.
+const SWATCH_WIDTH: f32 = 26.0;
+/// Gap between the color swatch and the Color mode dropdown.
+const SWATCH_GAP: f32 = 4.0;
+/// Inner padding of the Color sub-card.
+const CARD_PAD: f32 = 8.0;
+/// Width of the short label column inside the Color sub-card (`Kelvin`, `Hex`, `RGB`).
+const CARD_LABEL_WIDTH: f32 = 46.0;
+/// Total height of a draggable glassy spectrum slider row (leaves room for the floating glass knob).
+const SLIDER_HEIGHT: f32 = 20.0;
+/// Height of the gradient track inside a spectrum slider row.
+const TRACK_HEIGHT: f32 = 12.0;
+/// Width and height of the frosted-glass knob sliding over a spectrum track.
+const KNOB_WIDTH: f32 = 14.0;
+const KNOB_HEIGHT: f32 = 18.0;
+/// Height of a preset temperature swatch button.
+const PRESET_HEIGHT: f32 = 16.0;
+
+/// Declares the light color group (swatch, Kelvin/RGB switcher, indented color card), intensity unit switcher,
+/// and optional IES profile field at the top of a light's settings block.
+pub(super) async fn declare(rows: &mut EvaluationContext<Shell>, width: f32, allows_ies: bool, is_ies: bool) {
+	rows.element("light_color")
+		.component(async move |ctx| color_controls(ctx, width).await)
+		.await;
+	rows.element("light_unit")
+		.component(async move |ctx| intensity_unit_row(ctx, width, allows_ies).await)
+		.await;
+	if is_ies {
+		rows.element("ies_profile")
+			.component(async move |ctx| ies_profile_row(ctx, width).await)
+			.await;
+	}
+}
+
+/// Applies `edit` to every selected light in `shell` as one atomic edit batch.
+fn edit_lights(shell: &mut Shell, edit: impl Fn(&SceneLight) -> Option<Change>) {
+	let edits: Vec<_> = shell
+		.selected_entities()
+		.filter_map(|entity| Some((entity.handle, edit(entity.light.as_ref()?)?)))
+		.collect();
+	shell.edit_entities(edits);
+}
+
+/// Returns the shared color mode across all selected lights, or `None` if mixed or empty.
+fn shared_color_mode(shell: &Shell) -> Option<ColorMode> {
+	let mut lights = shell.selected_entities().filter_map(|e| e.light.as_ref());
+	let first = ColorMode::of(lights.next()?)?;
+	lights.all(|light| ColorMode::of(light) == Some(first)).then_some(first)
+}
+
+/// Returns the shared intensity unit across all selected lights, or `None` if mixed or empty.
+fn shared_intensity_unit(shell: &Shell) -> Option<IntensityUnit> {
+	let mut lights = shell.selected_entities().filter_map(|e| e.light.as_ref());
+	let first = IntensityUnit::of(lights.next()?)?;
+	lights
+		.all(|light| IntensityUnit::of(light) == Some(first))
+		.then_some(first)
+}
+
+/// Returns the primary selected light's swatch color, or a neutral muted swatch if unavailable.
+fn primary_swatch(shell: &Shell) -> RGBA {
+	shell
+		.selection()
+		.and_then(|entity| entity.light.as_ref())
+		.and_then(light_swatch)
+		.unwrap_or(hex(0x666870, 1.0))
+}
+
+/// Color row (clickable swatch + Kelvin/RGB mode dropdown) with an indented sub-card holding its numeric inputs
+/// (`Temperature` or `Hex` + `RGB`) and collapsible visual sliders + presets.
+async fn color_controls(ctx: &mut EvaluationContext<Shell>, width: f32) {
+	let label_width = width - model_settings::CONTROL_WIDTH;
+	let mut group = ctx
+		.element("group")
+		.container(|c| c.width(width.into()).height(Sizing::fit()).flow(flow::column_with_gap(6)))
+		.await;
+	let mut line = docs::labelled_row(
+		&mut group,
+		"Color",
+		"reference/rendering/lighting#color",
+		[width, FIELD_HEIGHT],
+		label_width,
+	)
+	.await;
+	let mut control = line
+		.element("control")
+		.container(|c| {
+			c.width(model_settings::CONTROL_WIDTH.into())
+				.height(FIELD_HEIGHT.into())
+				.flow(flow::centered_row_with_gap(SWATCH_GAP as u32))
+		})
+		.await;
+	let mut swatch = control
+		.element("swatch")
+		.container(|c| {
+			c.width(SWATCH_WIDTH.into())
+				.height(FIELD_HEIGHT.into())
+				.corner_radius(CONTROL_CORNER)
+				.corner_exponent(SQUIRCLE)
+				.hit_testable(true)
+				.role(crate::ui::Role::Button)
+				.label("Toggle color picker")
+				.pointer(Pointer::Hand)
+				.style(swatch_style(RGBA::white()))
+		})
+		.await;
+	let select_width = model_settings::CONTROL_WIDTH - SWATCH_WIDTH - SWATCH_GAP;
+	let mut mode_select = kit::Select::declare(&mut control, "mode", select_width, |c| c.label("Color mode")).await;
+
+	let mut card_slot: Option<EvaluationContext<Shell>> = None;
+	let mut card_state: Option<(ColorMode, bool)> = None;
+	let mut picker_open = false;
+
+	let mut state = ctx.proactive(|shell: &Shell| (shared_color_mode(shell), primary_swatch(shell)));
+	loop {
+		enum ColorAction<A> {
+			TogglePicker,
+			SelectMode(A),
+			Refresh,
+		}
+		let action = select! {
+			_ = swatch.on(Events::Actuated) => ColorAction::TogglePicker,
+			asked = mode_select.asked() => ColorAction::SelectMode(asked),
+			_ = state.next() => ColorAction::Refresh,
+		};
+		match action {
+			ColorAction::TogglePicker => {
+				picker_open = !picker_open;
+			}
+			ColorAction::SelectMode(asked) => {
+				let current = state.latest().and_then(|(mode, _)| *mode);
+				let choices = ColorMode::ALL.iter().map(|m| kit::Choice::named(m.label())).collect();
+				let chosen = current.and_then(|m| ColorMode::ALL.iter().position(|other| *other == m));
+				mode_select.offer(choices, chosen);
+				if let Some((index, _)) = mode_select.choose(asked, typing).await {
+					let target = ColorMode::ALL[index];
+					ctx.with(move |shell: &mut Shell| edit_lights(shell, |light| convert_light_color(light, target)))
+						.await;
+				}
+			}
+			ColorAction::Refresh => {}
+		}
+
+		let (mode, color) = state.latest().copied().unwrap_or((None, hex(0x666870, 1.0)));
+		swatch.update_container(|c| c.style(swatch_style(color))).await;
+		match mode {
+			Some(mode) => mode_select.show(mode.label(), TEXT).await,
+			None => mode_select.show("–", MUTED).await,
+		}
+
+		// Rebuild the indented color sub-card when the color mode changes or the visual picker expands/collapses.
+		let desired = mode.map(|m| (m, picker_open));
+		if card_state != desired {
+			if let Some(mut slot) = card_slot.take() {
+				slot.remove().await;
+			}
+			if let Some((active_mode, expanded)) = desired {
+				let key_index = usize::from(active_mode == ColorMode::LinearSrgb) * 2 + usize::from(expanded);
+				let mut slot = group
+					.element(("color_card", key_index))
+					.container(|c| c.width(width.into()).height(Sizing::fit()))
+					.await;
+				slot.element("card")
+					.component(async move |ctx| color_card(ctx, width, active_mode, expanded).await)
+					.await;
+				card_slot = Some(slot);
+			}
+			card_state = desired;
+		}
+	}
+}
+
+/// Full-width recessed sub-card directly under the Color row, grouping the mode's numeric inputs (`Kelvin` or
+/// `Hex` + `RGB`) and, when `expanded`, the glassy spectrum / Hue + Saturation sliders and temperature presets.
+async fn color_card(ctx: &mut EvaluationContext<Shell>, width: f32, mode: ColorMode, expanded: bool) {
+	let inner_width = width - CARD_PAD * 2.0;
+	let mut card = ctx
+		.element("card")
+		.container(|c| {
+			c.width(width.into())
+				.height(Sizing::fit())
+				.padding(CARD_PAD, CARD_PAD)
+				.corner_radius(CONTROL_CORNER)
+				.corner_exponent(SQUIRCLE)
+				.flow(flow::column_with_gap(6))
+				.style([
+					solid(hex(0x16171C, 0.72)),
+					ConcreteLayer::default().color(hex(0xFFFFFF, 0.07).into()).stroke(1.0),
+				])
+		})
+		.await;
+
+	let field_width = inner_width - CARD_LABEL_WIDTH;
+	match mode {
+		ColorMode::Kelvin => {
+			let mut temp_row = card
+				.element("temp")
+				.container(|c| c.width(inner_width.into()).height(FIELD_HEIGHT.into()))
+				.await;
+			let mut line = docs::labelled_row(
+				&mut temp_row,
+				"Kelvin",
+				LIGHT[0].docs(),
+				[inner_width, FIELD_HEIGHT],
+				CARD_LABEL_WIDTH,
+			)
+			.await;
+			line.element("value")
+				.component(async move |ctx| setting_field(ctx, &LIGHT[0], field_width).await)
+				.await;
+			if expanded {
+				let mut bar_slot = card
+					.element("kelvin_bar")
+					.container(|c| c.width(inner_width.into()).height(SLIDER_HEIGHT.into()))
+					.await;
+				bar_slot
+					.element("slider")
+					.component(async move |ctx| kelvin_slider(ctx, inner_width).await)
+					.await;
+			}
+		}
+		ColorMode::LinearSrgb => {
+			let mut hex_slot = card
+				.element("hex")
+				.container(|c| c.width(inner_width.into()).height(FIELD_HEIGHT.into()))
+				.await;
+			hex_slot
+				.element("row")
+				.component(async move |ctx| hex_row(ctx, inner_width).await)
+				.await;
+			let mut rgb_row = card
+				.element("rgb")
+				.container(|c| c.width(inner_width.into()).height(FIELD_HEIGHT.into()))
+				.await;
+			let mut line = docs::labelled_row(
+				&mut rgb_row,
+				"RGB",
+				LIGHT[1].docs(),
+				[inner_width, FIELD_HEIGHT],
+				CARD_LABEL_WIDTH,
+			)
+			.await;
+			let mut vector = line
+				.element("vector")
+				.container(|c| {
+					c.width(field_width.into())
+						.height(FIELD_HEIGHT.into())
+						.corner_radius(CONTROL_CORNER)
+						.corner_exponent(SQUIRCLE)
+						.clip(true)
+						.flow(flow::centered_row)
+						.style(theme::well())
+				})
+				.await;
+			let channel_width = field_width / 3.0;
+			const CHANNELS: [(&str, usize); 3] = [("R", 0), ("G", 1), ("B", 2)];
+			for (caption, index) in CHANNELS {
+				let setting = &LIGHT[1 + index];
+				vector
+					.element(caption)
+					.component(async move |ctx| {
+						setting_field_with_caption(ctx, setting, channel_width, Some((caption, AXIS_COLORS[index]))).await
+					})
+					.await;
+			}
+			if expanded {
+				let mut hue_slot = card
+					.element("hue_bar")
+					.container(|c| c.width(inner_width.into()).height(SLIDER_HEIGHT.into()))
+					.await;
+				hue_slot
+					.element("slider")
+					.component(async move |ctx| hue_slider(ctx, inner_width).await)
+					.await;
+				let mut sat_slot = card
+					.element("sat_bar")
+					.container(|c| c.width(inner_width.into()).height(SLIDER_HEIGHT.into()))
+					.await;
+				sat_slot
+					.element("slider")
+					.component(async move |ctx| saturation_slider(ctx, inner_width).await)
+					.await;
+			}
+		}
+	}
+
+	if expanded {
+		let gap = 4.0;
+		let preset_width = (inner_width - gap * (KELVIN_PRESETS.len() as f32 - 1.0)) / KELVIN_PRESETS.len() as f32;
+		let mut presets = card
+			.element("presets")
+			.container(|c| {
+				c.width(inner_width.into())
+					.height(PRESET_HEIGHT.into())
+					.flow(flow::centered_row_with_gap(gap as u32))
+			})
+			.await;
+		for (index, &kelvin) in KELVIN_PRESETS.iter().enumerate() {
+			presets
+				.element(("preset", index))
+				.component(async move |ctx| preset_swatch(ctx, preset_width, kelvin).await)
+				.await;
+		}
+	}
+}
+
+/// Editable `#RRGGBB` hex field inside the RGB color sub-card.
+async fn hex_row(ctx: &mut EvaluationContext<Shell>, width: f32) {
+	let field_width = width - CARD_LABEL_WIDTH;
+	let mut line = docs::labelled_row(
+		ctx,
+		"Hex",
+		"reference/rendering/lighting#color",
+		[width, FIELD_HEIGHT],
+		CARD_LABEL_WIDTH,
+	)
+	.await;
+	let mut field = kit::Field::declare(&mut line, "well", field_width, true, TextRole::Value, None, |c| {
+		c.label("Hex color")
+	})
+	.await;
+	let mut current = ctx.proactive(|shell: &Shell| {
+		let mut lights = shell.selected_entities().filter_map(|e| e.light.as_ref());
+		let first = light_hex(lights.next()?)?;
+		lights.all(|light| light_hex(light).as_deref() == Some(first.as_str())).then_some(first)
+	});
+	loop {
+		let clicked = select! {
+			_ = field.clicked() => true,
+			_ = current.next() => false,
+		};
+		if !clicked {
+			match current.latest().and_then(|v| v.as_deref()) {
+				Some(code) => field.show(code, TEXT).await,
+				None => field.show("–", MUTED).await,
+			}
+			continue;
+		}
+		if let Some(typed) = field.type_text(typing).await {
+			ctx.with(move |shell: &mut Shell| edit_lights(shell, |light| set_light_hex(light, &typed)))
+				.await;
+		}
+	}
+}
+
+/// One clickable Kelvin preset swatch inside [`color_card`].
+async fn preset_swatch(ctx: &mut EvaluationContext<Shell>, width: f32, kelvin: f32) {
+	let color = kelvin_swatch(kelvin);
+	let mut button = ctx
+		.element("swatch")
+		.container(|c| {
+			c.width(width.into())
+				.height(PRESET_HEIGHT.into())
+				.corner_radius(4.0)
+				.corner_exponent(SQUIRCLE)
+				.hit_testable(true)
+				.role(crate::ui::Role::Button)
+				.label(format!("{kelvin:.0} K"))
+				.pointer(Pointer::Hand)
+				.style(swatch_style(color))
+		})
+		.await;
+	loop {
+		button.on(Events::Actuated).await;
+		ctx.with(move |shell: &mut Shell| edit_lights(shell, |light| set_light_kelvin(light, kelvin)))
+			.await;
+	}
+}
+
+/// Draggable logarithmic Kelvin spectrum bar (1,000 K – 40,000 K).
+async fn kelvin_slider(ctx: &mut EvaluationContext<Shell>, width: f32) {
+	const STOPS: [f32; 6] = [1000.0, 2200.0, 3500.0, 6500.0, 12000.0, 40000.0];
+	let colors: Vec<RGBA> = STOPS.iter().map(|&k| kelvin_swatch(k)).collect();
+	let (mut bar, mut knob) = spectrum_bar(ctx, width, "Color temperature", &colors).await;
+
+	let mut current = ctx.proactive(|shell: &Shell| {
+		shell
+			.selection()
+			.and_then(|e| e.light.as_ref())
+			.and_then(|light| light.payload.pointer("/color/kelvin")?.as_f64())
+			.map(|k| kelvin_to_t(k as f32))
+			.unwrap_or(0.5)
+	});
+	let mut grabbed_x = 0.0_f32;
+	loop {
+		let next_t = select! {
+			_ = bar.on(Events::Grabbed) => {
+				knob.update_container(|c| c.style(theme::knob(1.0))).await;
+				let pointer = bar.pointer().await.position;
+				let left = bar.geometry().await.map_or(0.0, |g| g.logical.x());
+				grabbed_x = (pointer.x - left).clamp(0.0, width);
+				Some((grabbed_x / width).clamp(0.0, 1.0))
+			},
+			event = bar.on(Events::Dragged) => {
+				event.delta.map(|delta| ((grabbed_x + delta.x) / width).clamp(0.0, 1.0))
+			},
+			_ = bar.on(Events::DragEnded) => {
+				knob.update_container(|c| c.style(theme::knob(0.0))).await;
+				None
+			},
+			t = current.next() => {
+				place_knob(&mut knob, width, *t).await;
+				None
+			},
+		};
+		if let Some(t) = next_t {
+			place_knob(&mut knob, width, t).await;
+			let kelvin = t_to_kelvin(t);
+			ctx.with(move |shell: &mut Shell| edit_lights(shell, |light| set_light_kelvin(light, kelvin)))
+				.await;
+		}
+	}
+}
+
+/// Draggable 360° rainbow Hue bar for RGB lights.
+async fn hue_slider(ctx: &mut EvaluationContext<Shell>, width: f32) {
+	let colors = [
+		RGBA::new(1.0, 0.0, 0.0, 1.0),
+		RGBA::new(1.0, 1.0, 0.0, 1.0),
+		RGBA::new(0.0, 1.0, 0.0, 1.0),
+		RGBA::new(0.0, 1.0, 1.0, 1.0),
+		RGBA::new(0.0, 0.0, 1.0, 1.0),
+		RGBA::new(1.0, 0.0, 1.0, 1.0),
+		RGBA::new(1.0, 0.0, 0.0, 1.0),
+	];
+	let (mut bar, mut knob) = spectrum_bar(ctx, width, "Hue", &colors).await;
+
+	let mut current = ctx.proactive(|shell: &Shell| {
+		shell
+			.selection()
+			.and_then(|e| e.light.as_ref())
+			.and_then(light_hs)
+			.unwrap_or([0.0, 0.0])
+	});
+	let mut grabbed_x = 0.0_f32;
+	loop {
+		let next_h = select! {
+			_ = bar.on(Events::Grabbed) => {
+				knob.update_container(|c| c.style(theme::knob(1.0))).await;
+				let pointer = bar.pointer().await.position;
+				let left = bar.geometry().await.map_or(0.0, |g| g.logical.x());
+				grabbed_x = (pointer.x - left).clamp(0.0, width);
+				Some((grabbed_x / width).clamp(0.0, 1.0))
+			},
+			event = bar.on(Events::Dragged) => {
+				event.delta.map(|delta| ((grabbed_x + delta.x) / width).clamp(0.0, 1.0))
+			},
+			_ = bar.on(Events::DragEnded) => {
+				knob.update_container(|c| c.style(theme::knob(0.0))).await;
+				None
+			},
+			hs = current.next() => {
+				place_knob(&mut knob, width, hs[0]).await;
+				None
+			},
+		};
+		if let Some(hue) = next_h {
+			place_knob(&mut knob, width, hue).await;
+			let sat = current.latest().map_or(1.0, |hs| hs[1].max(0.15));
+			ctx.with(move |shell: &mut Shell| edit_lights(shell, |light| set_light_hs(light, hue, sat)))
+				.await;
+		}
+	}
+}
+
+/// Draggable glassy Saturation bar (white to pure hue) for RGB lights.
+async fn saturation_slider(ctx: &mut EvaluationContext<Shell>, width: f32) {
+	let track_top = (SLIDER_HEIGHT - TRACK_HEIGHT) * 0.5;
+	let mut bar = ctx
+		.element("bar")
+		.container(|c| {
+			c.width(width.into())
+				.height(SLIDER_HEIGHT.into())
+				.draggable(true)
+				.role(crate::ui::Role::Slider)
+				.label("Saturation")
+				.pointer(Pointer::Hand)
+		})
+		.await;
+	let mut track = bar
+		.element("track")
+		.container(|c| {
+			c.absolute_position(0.0, track_top)
+				.width(width.into())
+				.height(TRACK_HEIGHT.into())
+				.corner_radius(TRACK_HEIGHT * 0.5)
+				.clip(true)
+				.hit_testable(false)
+				.style(glassy_track_style(RGBA::white(), RGBA::new(1.0, 0.0, 0.0, 1.0)))
+		})
+		.await;
+	let mut knob = glassy_knob(&mut bar).await;
+
+	let mut current = ctx.proactive(|shell: &Shell| {
+		shell
+			.selection()
+			.and_then(|e| e.light.as_ref())
+			.and_then(light_hs)
+			.unwrap_or([0.0, 0.0])
+	});
+	let mut grabbed_x = 0.0_f32;
+	loop {
+		let next_s = select! {
+			_ = bar.on(Events::Grabbed) => {
+				knob.update_container(|c| c.style(theme::knob(1.0))).await;
+				let pointer = bar.pointer().await.position;
+				let left = bar.geometry().await.map_or(0.0, |g| g.logical.x());
+				grabbed_x = (pointer.x - left).clamp(0.0, width);
+				Some((grabbed_x / width).clamp(0.0, 1.0))
+			},
+			event = bar.on(Events::Dragged) => {
+				event.delta.map(|delta| ((grabbed_x + delta.x) / width).clamp(0.0, 1.0))
+			},
+			_ = bar.on(Events::DragEnded) => {
+				knob.update_container(|c| c.style(theme::knob(0.0))).await;
+				None
+			},
+			hs = current.next() => {
+				let [hue, sat] = *hs;
+				let [r, g, b] = hs_to_srgb(hue, 1.0);
+				let pure = RGBA::new(r, g, b, 1.0);
+				track.update_container(|c| c.style(glassy_track_style(RGBA::white(), pure))).await;
+				place_knob(&mut knob, width, sat).await;
+				None
+			},
+		};
+		if let Some(sat) = next_s {
+			place_knob(&mut knob, width, sat).await;
+			let hue = current.latest().map_or(0.0, |hs| hs[0]);
+			ctx.with(move |shell: &mut Shell| edit_lights(shell, |light| set_light_hs(light, hue, sat)))
+				.await;
+		}
+	}
+}
+
+/// Intensity unit selector row (`Lumens`, `Candela`, `Lux`, `Nits`, and `IES profile` for local lights).
+async fn intensity_unit_row(ctx: &mut EvaluationContext<Shell>, width: f32, allows_ies: bool) {
+	let label_width = width - model_settings::CONTROL_WIDTH;
+	let mut line = docs::labelled_row(
+		ctx,
+		"Unit",
+		"reference/rendering/lighting#intensity-conversions",
+		[width, FIELD_HEIGHT],
+		label_width,
+	)
+	.await;
+	let mut select = kit::Select::declare(&mut line, "unit", model_settings::CONTROL_WIDTH, |c| {
+		c.label("Intensity unit")
+	})
+	.await;
+	let units: &[IntensityUnit] = if allows_ies {
+		&IntensityUnit::LOCAL
+	} else {
+		&IntensityUnit::DIRECTIONAL
+	};
+	let mut current = ctx.proactive(shared_intensity_unit);
+	loop {
+		let asked = select! {
+			asked = select.asked() => Some(asked),
+			_ = current.next() => None,
+		};
+		if let Some(asked) = asked {
+			let now = current.latest().copied().flatten();
+			let choices = units
+				.iter()
+				.map(|&unit| {
+					let mut choice = kit::Choice::named(unit.label());
+					if unit == IntensityUnit::Ies {
+						choice.asks = Some(kit::Ask {
+							hint: "IES profile asset ID",
+							takes: |text| !text.trim().is_empty(),
+						});
+					}
+					choice
+				})
+				.collect();
+			let chosen = now.and_then(|u| units.iter().position(|other| *other == u));
+			select.offer(choices, chosen);
+			if let Some((index, typed)) = select.choose(asked, typing).await {
+				let target = units[index];
+				let profile = (!typed.trim().is_empty()).then_some(typed);
+				ctx.with(move |shell: &mut Shell| {
+					edit_lights(shell, |light| convert_light_intensity(light, target, profile.as_deref()));
+				})
+				.await;
+			}
+		}
+		match current.latest().copied().flatten() {
+			Some(unit) => select.show(unit.label(), TEXT).await,
+			None => select.show("–", MUTED).await,
+		}
+	}
+}
+
+/// Editable IES profile resource ID row shown when the selected light(s) use an IES profile.
+async fn ies_profile_row(ctx: &mut EvaluationContext<Shell>, width: f32) {
+	let label_width = width - model_settings::CONTROL_WIDTH;
+	let mut line = docs::labelled_row(
+		ctx,
+		"Profile",
+		"reference/rendering/lighting#ies-profiles",
+		[width, FIELD_HEIGHT],
+		label_width,
+	)
+	.await;
+	let mut field = kit::Field::declare(
+		&mut line,
+		"well",
+		model_settings::CONTROL_WIDTH,
+		true,
+		TextRole::Value,
+		None,
+		|c| c.label("IES profile"),
+	)
+	.await;
+	let mut current = ctx.proactive(|shell: &Shell| {
+		let mut lights = shell.selected_entities().filter_map(|e| e.light.as_ref());
+		let first = light_ies_profile(lights.next()?)?.to_owned();
+		lights
+			.all(|light| light_ies_profile(light) == Some(first.as_str()))
+			.then_some(first)
+	});
+	loop {
+		let clicked = select! {
+			_ = field.clicked() => true,
+			_ = current.next() => false,
+		};
+		if !clicked {
+			match current.latest().and_then(|v| v.as_deref()) {
+				Some(profile) => field.show(profile, TEXT).await,
+				None => field.show("–", MUTED).await,
+			}
+			continue;
+		}
+		if let Some(typed) = field
+			.type_text(typing)
+			.await
+			.map(|s| s.trim().to_owned())
+			.filter(|s| !s.is_empty())
+		{
+			ctx.with(move |shell: &mut Shell| edit_lights(shell, |light| set_light_ies_profile(light, &typed)))
+				.await;
+		}
+	}
+}
+
+/// Declares a multi-stop horizontal glassy gradient bar with a floating frosted-glass knob.
+async fn spectrum_bar(
+	ctx: &mut EvaluationContext<Shell>,
+	width: f32,
+	label: &'static str,
+	stops: &[RGBA],
+) -> (EvaluationContext<Shell>, EvaluationContext<Shell>) {
+	let segments = stops.len().saturating_sub(1).max(1);
+	let seg_width = width / segments as f32;
+	let track_top = (SLIDER_HEIGHT - TRACK_HEIGHT) * 0.5;
+	let mut bar = ctx
+		.element("bar")
+		.container(|c| {
+			c.width(width.into())
+				.height(SLIDER_HEIGHT.into())
+				.draggable(true)
+				.role(crate::ui::Role::Slider)
+				.label(label)
+				.pointer(Pointer::Hand)
+		})
+		.await;
+	let mut track = bar
+		.element("track")
+		.container(|c| {
+			c.absolute_position(0.0, track_top)
+				.width(width.into())
+				.height(TRACK_HEIGHT.into())
+				.corner_radius(TRACK_HEIGHT * 0.5)
+				.clip(true)
+				.hit_testable(false)
+				.flow(flow::row)
+		})
+		.await;
+	for index in 0..segments {
+		let (start, end) = (stops[index], stops[index + 1]);
+		track
+			.element(("seg", index))
+			.container(|c| {
+				c.width(seg_width.into())
+					.height(TRACK_HEIGHT.into())
+					.hit_testable(false)
+					.style([ConcreteLayer::default().color(LinearGradient::relative([0.0, 0.5], [1.0, 0.5], start, end).into())])
+			})
+			.await;
+	}
+	// Glass sheen and lit rim over the gradient track.
+	bar.element("sheen")
+		.container(|c| {
+			c.absolute_position(0.0, track_top)
+				.width(width.into())
+				.height(TRACK_HEIGHT.into())
+				.corner_radius(TRACK_HEIGHT * 0.5)
+				.hit_testable(false)
+				.style([
+					ConcreteLayer::default().color(theme::vertical(hex(0xFFFFFF, 0.24), hex(0x000000, 0.12))),
+					theme::top_highlight(0.32),
+					theme::rim(0.45),
+					theme::hairline(0.35),
+				])
+		})
+		.await;
+	let knob = glassy_knob(&mut bar).await;
+	(bar, knob)
+}
+
+/// Declares the floating frosted-glass pill knob inside a spectrum slider, matching [`kit::Switch`] and [`kit::StepSlider`].
+async fn glassy_knob(bar: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
+	let top = (SLIDER_HEIGHT - KNOB_HEIGHT) * 0.5;
+	bar.element("knob")
+		.container(|c| {
+			c.absolute_position(0.0, top)
+				.width(KNOB_WIDTH.into())
+				.height(KNOB_HEIGHT.into())
+				.corner_radius(KNOB_WIDTH * 0.5)
+				.hit_testable(false)
+				.style(theme::knob(0.0))
+		})
+		.await
+}
+
+/// Glassy gradient fill with sheen, top highlight, and rim for single-gradient tracks (Saturation).
+fn glassy_track_style(start: RGBA, end: RGBA) -> [ConcreteLayer; 5] {
+	[
+		ConcreteLayer::default().color(LinearGradient::relative([0.0, 0.5], [1.0, 0.5], start, end).into()),
+		ConcreteLayer::default().color(theme::vertical(hex(0xFFFFFF, 0.24), hex(0x000000, 0.12))),
+		theme::top_highlight(0.32),
+		theme::rim(0.45),
+		theme::hairline(0.35),
+	]
+}
+
+/// Moves `knob` horizontally along a `width`-wide bar to normalized position `t` in `[0, 1]`.
+async fn place_knob(knob: &mut EvaluationContext<Shell>, width: f32, t: f32) {
+	let top = (SLIDER_HEIGHT - KNOB_HEIGHT) * 0.5;
+	let x = (t.clamp(0.0, 1.0) * (width - KNOB_WIDTH)).clamp(0.0, (width - KNOB_WIDTH).max(0.0));
+	knob.update_container(|c| c.absolute_position(x, top)).await;
+}
+
+/// Swatch fill with a subtle glassy top sheen and crisp hairline border.
+fn swatch_style(color: RGBA) -> [ConcreteLayer; 4] {
+	[
+		solid(color),
+		ConcreteLayer::default().color(theme::vertical(hex(0xFFFFFF, 0.2), hex(0x000000, 0.08))),
+		theme::top_highlight(0.28),
+		theme::hairline(0.4),
+	]
+}

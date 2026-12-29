@@ -472,9 +472,6 @@ impl IntensityUnit {
 	}
 }
 
-/// Curated blackbody presets (Kelvin) offered as one-click swatches in the light color picker.
-pub(crate) const KELVIN_PRESETS: [f32; 7] = [1900.0, 2700.0, 3200.0, 4500.0, 6500.0, 7500.0, 12000.0];
-
 /// Minimum and maximum Kelvin values supported by [`LightColor::Kelvin`].
 const MIN_KELVIN: f32 = 1_000.0;
 const MAX_KELVIN: f32 = 40_000.0;
@@ -498,17 +495,26 @@ pub(crate) fn linear_to_swatch(rgb: [f32; 3]) -> RGBA {
 	RGBA::new(to_srgb(rgb[0]), to_srgb(rgb[1]), to_srgb(rgb[2]), 1.0)
 }
 
-/// Returns the display sRGB swatch color for a blackbody `kelvin` temperature.
-pub(crate) fn kelvin_swatch(kelvin: f32) -> RGBA {
-	LightColor::Kelvin(kelvin.clamp(MIN_KELVIN, MAX_KELVIN))
+/// Returns the display sRGB swatch color for any authored [`LightColor`].
+pub(crate) fn color_swatch_rgba(color: LightColor) -> RGBA {
+	color
 		.resolve()
 		.map_or(RGBA::white(), |v| linear_to_swatch([v.x, v.y, v.z]))
 }
 
+/// Returns the display sRGB swatch color for a blackbody `kelvin` temperature.
+pub(crate) fn kelvin_swatch(kelvin: f32) -> RGBA {
+	color_swatch_rgba(LightColor::Kelvin(kelvin.clamp(MIN_KELVIN, MAX_KELVIN)))
+}
+
+/// Returns the authored [`LightColor`] of `light`, or `None` if unreadable.
+pub(crate) fn light_color(light: &SceneLight) -> Option<LightColor> {
+	serde_json::from_value::<LightColor>(light.payload.get("color")?.clone()).ok()
+}
+
 /// Returns the display sRGB swatch color for `light`, or `None` if its color cannot be resolved.
 pub(crate) fn light_swatch(light: &SceneLight) -> Option<RGBA> {
-	let color = serde_json::from_value::<LightColor>(light.payload.get("color")?.clone()).ok()?;
-	let v = color.resolve().ok()?;
+	let v = light_color(light)?.resolve().ok()?;
 	Some(linear_to_swatch([v.x, v.y, v.z]))
 }
 
@@ -584,7 +590,7 @@ fn peak_normalized_linear(v: Vec3f) -> [f32; 3] {
 }
 
 /// Writes `color` into `light`'s payload and validates it through the engine's light rules.
-fn with_light_color(light: &SceneLight, color: LightColor) -> Option<Change> {
+pub(crate) fn set_light_color(light: &SceneLight, color: LightColor) -> Option<Change> {
 	let mut payload = light.payload.clone();
 	payload["color"] = serde_json::to_value(color).ok()?;
 	light.with_payload(payload).map(Change::Light)
@@ -598,7 +604,7 @@ pub(crate) fn convert_light_color(light: &SceneLight, target: ColorMode) -> Opti
 		(LightColor::Kelvin(_), ColorMode::LinearSrgb) => LightColor::LinearSrgb(peak_normalized_linear(current.resolve().ok()?)),
 		(LightColor::LinearSrgb(rgb), ColorMode::Kelvin) => LightColor::Kelvin(linear_srgb_to_kelvin(rgb)),
 	};
-	with_light_color(light, next)
+	set_light_color(light, next)
 }
 
 /// Sets `light`'s color from a Kelvin preset or slider: keeps Kelvin mode if authored in Kelvin, or converts to RGB if authored in RGB.
@@ -608,14 +614,19 @@ pub(crate) fn set_light_kelvin(light: &SceneLight, kelvin: f32) -> Option<Change
 		ColorMode::Kelvin => LightColor::Kelvin(kelvin),
 		ColorMode::LinearSrgb => LightColor::LinearSrgb(peak_normalized_linear(LightColor::Kelvin(kelvin).resolve().ok()?)),
 	};
-	with_light_color(light, next)
+	set_light_color(light, next)
+}
+
+/// Formats any [`LightColor`]'s resolved display sRGB swatch as an uppercase `#RRGGBB` hex string.
+pub(crate) fn color_swatch_hex(color: LightColor) -> String {
+	let swatch = color_swatch_rgba(color);
+	let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+	format!("#{:02X}{:02X}{:02X}", byte(swatch.r), byte(swatch.g), byte(swatch.b))
 }
 
 /// Formats `light`'s resolved display sRGB swatch as an uppercase `#RRGGBB` hex string.
 pub(crate) fn light_hex(light: &SceneLight) -> Option<String> {
-	let swatch = light_swatch(light)?;
-	let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
-	Some(format!("#{:02X}{:02X}{:02X}", byte(swatch.r), byte(swatch.g), byte(swatch.b)))
+	Some(color_swatch_hex(light_color(light)?))
 }
 
 /// Parses a `#RRGGBB`, `RRGGBB`, `#RGB`, or `RGB` hex string as display sRGB, converts to linear sRGB,
@@ -633,7 +644,7 @@ pub(crate) fn set_light_hex(light: &SceneLight, text: &str) -> Option<Change> {
 	};
 	let to_linear = |channel: u8| (((f32::from(channel) / 255.0).powf(2.2)) * 1000.0).round() / 1000.0;
 	let rgb = [to_linear(r), to_linear(g), to_linear(b)];
-	with_light_color(light, LightColor::LinearSrgb(rgb))
+	set_light_color(light, LightColor::LinearSrgb(rgb))
 }
 
 /// Sets `light`'s color from HSV `(hue, sat)` in `[0, 1]`, converting display sRGB to linear sRGB.
@@ -641,7 +652,7 @@ pub(crate) fn set_light_hs(light: &SceneLight, hue: f32, sat: f32) -> Option<Cha
 	let srgb = hs_to_srgb(hue, sat);
 	let to_linear = |c: f32| ((c.clamp(0.0, 1.0).powf(2.2)) * 1000.0).round() / 1000.0;
 	let rgb = [to_linear(srgb[0]), to_linear(srgb[1]), to_linear(srgb[2])];
-	with_light_color(light, LightColor::LinearSrgb(rgb))
+	set_light_color(light, LightColor::LinearSrgb(rgb))
 }
 
 /// Returns the IES profile resource ID of `light` when authored as an IES light.

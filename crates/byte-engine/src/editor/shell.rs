@@ -46,6 +46,7 @@ use crate::editor::views::fields::{CAMERA, Change, LIGHT, Setting, TRANSFORM};
 use crate::editor::views::icons;
 use crate::editor::views::layers::{Layer, Layers};
 use crate::editor::views::palette;
+use crate::editor::persistence::Swatch;
 use crate::rendering::DetailLevel;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
@@ -102,6 +103,10 @@ pub(crate) enum ShellAction {
 	ToggleSnapGrid,
 	ToggleSpace,
 	CycleSnapStep,
+	/// Adds or updates a named color swatch in the project's shared editor palette (`.byte-editor/palettes.json`).
+	AddSwatch(Swatch),
+	/// Removes the swatch at the given index from the project's shared editor palette.
+	RemoveSwatch(usize),
 }
 
 /// Reactive UI state updated by [`Editor::frame`](crate::editor::Editor::frame); custom app panels access it via [`Panel`](crate::editor::Panel) inside [`EvaluationContext`].
@@ -194,6 +199,12 @@ pub struct Shell {
 	pub(crate) thumbnails: utils::hash::HashMap<String, crate::ui::ImageSource>,
 	/// Advanced whenever `thumbnails` gains one, so the palette draws its rows again.
 	pub(crate) thumbnail_revision: u64,
+	/// Project-shared named editor color swatches loaded from `.byte-editor/palettes.json`.
+	pub(crate) swatches: Vec<Swatch>,
+	/// Advanced whenever `swatches` changes so color pickers redraw their swatch strip.
+	pub(crate) swatch_revision: u64,
+	/// Index into `swatches` currently hovered in the color picker grid, shown in the swatch caption.
+	pub(crate) hovered_swatch: Option<usize>,
 }
 
 impl Shell {
@@ -243,6 +254,9 @@ impl Shell {
 			picture: Default::default(),
 			thumbnails: utils::hash::HashMap::default(),
 			thumbnail_revision: 0,
+			swatches: Vec::new(),
+			swatch_revision: 0,
+			hovered_swatch: None,
 		}
 	}
 

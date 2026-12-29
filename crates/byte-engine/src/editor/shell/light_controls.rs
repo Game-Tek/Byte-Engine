@@ -2,18 +2,20 @@
 //! RGB fields and collapsible spectrum/Hue/Saturation picker), intensity unit switcher (Lumens / Candela / Lux / Nits
 //! / IES profile), and IES profile field for the entity drawer.
 
-use super::{Shell, docs, model_settings, setting_field, setting_field_with_caption, typing};
+use super::{Shell, ShellAction, docs, model_settings, setting_field, setting_field_with_caption, typing};
+use crate::editor::interaction::bindings::Key as HeldKey;
 use crate::editor::kit;
 use crate::editor::kit::theme::{
 	self, AXIS_COLORS, CONTROL_CORNER, FIELD_HEIGHT, MUTED, SQUIRCLE, TEXT, TextRole, hex, solid,
 };
+use crate::editor::persistence::Swatch;
 use crate::editor::scene::SceneLight;
 use crate::editor::views::fields::{
-	Change, ColorMode, IntensityUnit, KELVIN_PRESETS, LIGHT, convert_light_color, convert_light_intensity, hs_to_srgb,
-	kelvin_swatch, kelvin_to_t, light_hex, light_hs, light_ies_profile, light_swatch, set_light_hex, set_light_hs,
-	set_light_ies_profile, set_light_kelvin, t_to_kelvin,
+	Change, ColorMode, IntensityUnit, LIGHT, color_swatch_rgba, convert_light_color, convert_light_intensity, hs_to_srgb,
+	kelvin_swatch, kelvin_to_t, light_color, light_hex, light_hs, light_ies_profile, light_swatch, set_light_color,
+	set_light_hex, set_light_hs, set_light_ies_profile, set_light_kelvin, t_to_kelvin,
 };
-use crate::rendering::Pointer;
+use crate::rendering::{LightColor, Pointer};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
 use crate::ui::{ConcreteLayer, LinearGradient, Sizing, flow};
@@ -213,6 +215,14 @@ async fn color_card(ctx: &mut EvaluationContext<Shell>, width: f32, mode: ColorM
 		.await;
 
 	let field_width = inner_width - CARD_LABEL_WIDTH;
+	let mut palette_slot = card
+		.element("palette")
+		.container(|c| c.width(inner_width.into()).height(FIELD_HEIGHT.into()))
+		.await;
+	palette_slot
+		.element("row")
+		.component(async move |ctx| palette_row(ctx, inner_width).await)
+		.await;
 	match mode {
 		ColorMode::Kelvin => {
 			let mut temp_row = card
@@ -307,22 +317,264 @@ async fn color_card(ctx: &mut EvaluationContext<Shell>, width: f32, mode: ColorM
 	}
 
 	if expanded {
-		let gap = 4.0;
-		let preset_width = (inner_width - gap * (KELVIN_PRESETS.len() as f32 - 1.0)) / KELVIN_PRESETS.len() as f32;
-		let mut presets = card
-			.element("presets")
-			.container(|c| {
-				c.width(inner_width.into())
-					.height(PRESET_HEIGHT.into())
-					.flow(flow::centered_row_with_gap(gap as u32))
-			})
+		let mut slot = card
+			.element("swatches")
+			.container(|c| c.width(inner_width.into()).height(Sizing::fit()))
 			.await;
-		for (index, &kelvin) in KELVIN_PRESETS.iter().enumerate() {
-			presets
-				.element(("preset", index))
-				.component(async move |ctx| preset_swatch(ctx, preset_width, kelvin).await)
-				.await;
+		slot.element("grid")
+			.component(async move |ctx| swatch_grid(ctx, inner_width).await)
+			.await;
+	}
+}
+
+/// Number of swatch columns per row inside [`swatch_grid`].
+const SWATCH_COLUMNS: usize = 8;
+
+/// Searchable dropdown inside [`color_card`] listing every named project swatch (plus `Save current...` to add one).
+async fn palette_row(ctx: &mut EvaluationContext<Shell>, width: f32) {
+	let field_width = width - CARD_LABEL_WIDTH;
+	let mut line = docs::labelled_row(
+		ctx,
+		"Palette",
+		"reference/rendering/lighting#color",
+		[width, FIELD_HEIGHT],
+		CARD_LABEL_WIDTH,
+	)
+	.await;
+	let mut select = kit::Select::declare(&mut line, "select", field_width, |c| c.label("Project palette")).await;
+	let mut matched = ctx.proactive(|shell: &Shell| {
+		let current = shell
+			.selection()
+			.and_then(|e| e.light.as_ref())
+			.and_then(light_color)?;
+		shell
+			.swatches
+			.iter()
+			.position(|swatch| colors_match(swatch.color, current))
+			.map(|index| (index, shell.swatches[index].name.clone()))
+	});
+	loop {
+		let asked = select! {
+			asked = select.asked() => Some(asked),
+			_ = matched.next() => None,
+		};
+		if let Some(asked) = asked {
+			let swatches = ctx.with(|shell: &mut Shell| shell.swatches.clone()).await;
+			let mut choices: Vec<kit::Choice> = swatches
+				.iter()
+				.map(|swatch| kit::Choice {
+					label: swatch.name.clone(),
+					detail: swatch.detail(),
+					asks: None,
+				})
+				.collect();
+			choices.push(kit::Choice {
+				label: "Save current...".to_owned(),
+				detail: String::new(),
+				asks: Some(kit::Ask {
+					hint: "Swatch name",
+					takes: |_| true,
+				}),
+			});
+			let chosen = matched.latest().and_then(|m| m.as_ref().map(|(i, _)| *i));
+			select.offer(choices, chosen);
+			if let Some((index, typed)) = select.choose(asked, typing).await {
+				if let Some(swatch) = swatches.get(index) {
+					let color = swatch.color;
+					ctx.with(move |shell: &mut Shell| edit_lights(shell, |light| set_light_color(light, color)))
+						.await;
+				} else {
+					ctx.with(move |shell: &mut Shell| {
+						if let Some(color) = shell
+							.selection()
+							.and_then(|entity| entity.light.as_ref())
+							.and_then(light_color)
+						{
+							let name = typed.trim();
+							let name = if name.is_empty() {
+								Swatch::default_name(color)
+							} else {
+								name.to_owned()
+							};
+							shell.queue(ShellAction::AddSwatch(Swatch { name, color }));
+						}
+					})
+					.await;
+				}
+			}
 		}
+		match matched.latest().and_then(|m| m.as_ref()) {
+			Some((_, name)) => select.show(name, TEXT).await,
+			None => select.show("Custom", MUTED).await,
+		}
+	}
+}
+
+/// Reports whether two [`LightColor`] values are equivalent within floating-point tolerance.
+fn colors_match(a: LightColor, b: LightColor) -> bool {
+	match (a, b) {
+		(LightColor::Kelvin(ka), LightColor::Kelvin(kb)) => (ka - kb).abs() < 1.0,
+		(LightColor::LinearSrgb(ra), LightColor::LinearSrgb(rb)) => {
+			(0..3).all(|i| (ra[i] - rb[i]).abs() < 1e-3)
+		}
+		_ => false,
+	}
+}
+
+/// Reactive project swatch grid with a `+` button to save a named swatch and a live hover caption showing swatch names.
+/// Click a swatch to stamp its raw color; Alt+Click a swatch to remove it from the project palette.
+async fn swatch_grid(ctx: &mut EvaluationContext<Shell>, width: f32) {
+	let mut root = ctx
+		.element("root")
+		.container(|c| c.width(width.into()).height(Sizing::fit()).flow(flow::column_with_gap(4)))
+		.await;
+	let mut container = root
+		.element("rows")
+		.container(|c| c.width(width.into()).height(Sizing::fit()).flow(flow::column_with_gap(4)))
+		.await;
+	let mut caption_slot = root
+		.element("caption")
+		.container(|c| c.width(width.into()).height(14.into()))
+		.await;
+	caption_slot
+		.element("text")
+		.component(async |ctx| swatch_caption(ctx).await)
+		.await;
+
+	let mut rendered_rows: Vec<EvaluationContext<Shell>> = Vec::new();
+	let mut revision = ctx.proactive(|shell: &Shell| shell.swatch_revision);
+	let mut shown_revision: Option<u64> = None;
+	loop {
+		let current = *revision.next().await;
+		if shown_revision == Some(current) {
+			continue;
+		}
+		shown_revision = Some(current);
+		for mut row in rendered_rows.drain(..) {
+			row.remove().await;
+		}
+		let swatches = ctx.with(|shell: &mut Shell| shell.swatches.clone()).await;
+		let gap = 4.0;
+		let cell_width = (width - gap * (SWATCH_COLUMNS as f32 - 1.0)) / SWATCH_COLUMNS as f32;
+		// Total cells = saved swatches + trailing "+" button.
+		let total = swatches.len() + 1;
+		let row_count = total.div_ceil(SWATCH_COLUMNS);
+		for row_index in 0..row_count {
+			let mut row = container
+				.element(("row", row_index))
+				.container(|c| {
+					c.width(width.into())
+						.height(PRESET_HEIGHT.into())
+						.flow(flow::centered_row_with_gap(gap as u32))
+				})
+				.await;
+			let start = row_index * SWATCH_COLUMNS;
+			let end = (start + SWATCH_COLUMNS).min(total);
+			for cell in start..end {
+				if cell < swatches.len() {
+					let swatch = swatches[cell].clone();
+					row.element(("swatch", cell))
+						.component(async move |ctx| project_swatch(ctx, cell_width, cell, swatch).await)
+						.await;
+				} else {
+					row.element("add")
+						.component(async move |ctx| add_swatch_button(ctx, cell_width).await)
+						.await;
+				}
+			}
+			rendered_rows.push(row);
+		}
+	}
+}
+
+/// One-line caption below the swatch grid displaying the hovered swatch's name and value.
+async fn swatch_caption(ctx: &mut EvaluationContext<Shell>) {
+	const IDLE: &str = "Hover swatch for name · Alt+click removes";
+	let mut text = kit::label(ctx, "label", IDLE, TextRole::Detail).await;
+	let mut hovered = ctx.proactive(|shell: &Shell| {
+		shell
+			.hovered_swatch
+			.and_then(|i| shell.swatches.get(i))
+			.map(|swatch| format!("{} · {}", swatch.name, swatch.detail()))
+	});
+	loop {
+		match hovered.next().await.as_deref() {
+			Some(caption) => text.update_text(|t| t.content(caption)).await,
+			None => text.update_text(|t| t.content(IDLE)).await,
+		}
+	}
+}
+
+/// One clickable project swatch inside [`swatch_grid`]: click stamps its raw [`LightColor`], Alt+click removes it,
+/// and hovering shows its name in [`swatch_caption`].
+async fn project_swatch(ctx: &mut EvaluationContext<Shell>, width: f32, index: usize, swatch: Swatch) {
+	let rgba = color_swatch_rgba(swatch.color);
+	let color = swatch.color;
+	let label = format!("{} ({})", swatch.name, swatch.detail());
+	let mut button = ctx
+		.element("swatch")
+		.container(|c| {
+			c.width(width.into())
+				.height(PRESET_HEIGHT.into())
+				.corner_radius(4.0)
+				.corner_exponent(SQUIRCLE)
+				.hit_testable(true)
+				.role(crate::ui::Role::Button)
+				.label(label)
+				.pointer(Pointer::Hand)
+				.style(swatch_style(rgba))
+		})
+		.await;
+	loop {
+		select! {
+			_ = button.on(Events::Actuated) => {
+				ctx.with(move |shell: &mut Shell| {
+					if shell.held.contains(HeldKey::Alt) {
+						shell.queue(ShellAction::RemoveSwatch(index));
+					} else {
+						edit_lights(shell, |light| set_light_color(light, color));
+					}
+				})
+				.await;
+			},
+			_ = button.on(Events::PointerEntered) => {
+				ctx.with(move |shell: &mut Shell| shell.hovered_swatch = Some(index)).await;
+			},
+			_ = button.on(Events::PointerExited) => {
+				ctx.with(move |shell: &mut Shell| {
+					if shell.hovered_swatch == Some(index) {
+						shell.hovered_swatch = None;
+					}
+				})
+				.await;
+			},
+		}
+	}
+}
+
+/// Compact `+` button at the end of [`swatch_grid`] that saves the primary selected light's color under its default name.
+/// Use `Save current...` in the Palette dropdown to enter a custom name.
+async fn add_swatch_button(ctx: &mut EvaluationContext<Shell>, width: f32) {
+	let mut button = kit::Button::declare(ctx, "add", kit::Look::Quiet(MUTED), kit::Face::Label("+"), |c| {
+		c.width(width.into())
+			.height(PRESET_HEIGHT.into())
+			.corner_radius(4.0)
+			.label("Quick-save current color to project palette")
+	})
+	.await;
+	loop {
+		button.clicked().await;
+		ctx.with(|shell: &mut Shell| {
+			if let Some(color) = shell
+				.selection()
+				.and_then(|entity| entity.light.as_ref())
+				.and_then(light_color)
+			{
+				let name = Swatch::default_name(color);
+				shell.queue(ShellAction::AddSwatch(Swatch { name, color }));
+			}
+		})
+		.await;
 	}
 }
 
@@ -362,30 +614,6 @@ async fn hex_row(ctx: &mut EvaluationContext<Shell>, width: f32) {
 			ctx.with(move |shell: &mut Shell| edit_lights(shell, |light| set_light_hex(light, &typed)))
 				.await;
 		}
-	}
-}
-
-/// One clickable Kelvin preset swatch inside [`color_card`].
-async fn preset_swatch(ctx: &mut EvaluationContext<Shell>, width: f32, kelvin: f32) {
-	let color = kelvin_swatch(kelvin);
-	let mut button = ctx
-		.element("swatch")
-		.container(|c| {
-			c.width(width.into())
-				.height(PRESET_HEIGHT.into())
-				.corner_radius(4.0)
-				.corner_exponent(SQUIRCLE)
-				.hit_testable(true)
-				.role(crate::ui::Role::Button)
-				.label(format!("{kelvin:.0} K"))
-				.pointer(Pointer::Hand)
-				.style(swatch_style(color))
-		})
-		.await;
-	loop {
-		button.on(Events::Actuated).await;
-		ctx.with(move |shell: &mut Shell| edit_lights(shell, |light| set_light_kelvin(light, kelvin)))
-			.await;
 	}
 }
 

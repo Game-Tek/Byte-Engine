@@ -48,7 +48,7 @@ use crate::core::EntityHandle;
 use crate::core::handle::Handle;
 use crate::editor::host::{HostEvent, OpenedPreview, OverlayClient, OverlayCommand, OverlayHost, PreviewSubject};
 use crate::editor::interaction::history::{Action, Operation};
-use crate::editor::persistence::{GizmoSettings, PersistentState};
+use crate::editor::persistence::{GizmoSettings, PersistentState, ProjectPalette};
 use crate::editor::views::layers::Layer;
 use crate::editor::views::preview::Framing;
 use crate::gameplay::level::level_entity_handle_from_root;
@@ -376,6 +376,8 @@ pub(crate) struct EditorState {
 	/// What the editor remembers between runs, saved to `persistent_path` as it changes.
 	persistent: PersistentState,
 	persistent_path: PathBuf,
+	/// Where the project's shared editor color swatches are saved (`.byte-editor/palettes.json`).
+	palette_path: PathBuf,
 	/// Editor fly camera state while taking over the main window's view.
 	flight: Option<(interaction::fly::Fly, Handle)>,
 	/// How fast the editor's camera flies, as a factor of its starting speed.
@@ -420,12 +422,18 @@ impl EditorRuntime {
 			log::warn!("{error}");
 			PersistentState::default()
 		});
+		let palette_path = persistent_path.with_file_name("palettes.json");
+		let palette = ProjectPalette::read(&palette_path).unwrap_or_else(|error| {
+			log::warn!("{error}");
+			ProjectPalette::default()
+		});
 		let default_icons = views::icons::defaults();
 		let mut engine = Engine::with_context(Shell::new(viewport, default_icons.clone()));
 		engine.set_waker(waker.clone().into());
 		let GizmoSettings { tool, local, snap } = persistent.gizmo;
 		let shell = engine.ctx_mut();
 		(shell.tool, shell.local, shell.snap) = (tool, local, snap);
+		shell.swatches = palette.swatches;
 		engine.mount(async |root| shell::shell(root).await);
 		Self {
 			ui: WindowUi::new(engine),
@@ -474,6 +482,7 @@ impl EditorRuntime {
 				settings: Vec::new(),
 				persistent,
 				persistent_path,
+				palette_path,
 				flight: None,
 				speed: 1.0,
 				fov: None,
@@ -1806,6 +1815,18 @@ impl EditorState {
 		}
 	}
 
+	/// Writes the project's shared editor color swatches to `.byte-editor/palettes.json`.
+	fn save_palette(&self, engine: &mut Engine<Shell>) {
+		let shell = engine.ctx_mut();
+		let palette = ProjectPalette {
+			swatches: shell.swatches.clone(),
+		};
+		if let Err(error) = palette.write(&self.palette_path) {
+			log::warn!("{error}");
+			shell.toasts.post(log::Level::Warn, &error);
+		}
+	}
+
 	/// Releases the debug camera so the main window returns to the game's camera.
 	fn land(&mut self, engine: &mut Engine<Shell>) {
 		self.remember_view();
@@ -2577,6 +2598,29 @@ impl EditorState {
 				shell::ShellAction::CycleSnapStep => {
 					let tool = engine.ctx().tool;
 					engine.ctx_mut().snap.cycle_step(tool);
+				}
+				shell::ShellAction::AddSwatch(swatch) => {
+					let shell = engine.ctx_mut();
+					if let Some(existing) = shell
+						.swatches
+						.iter_mut()
+						.find(|other| other.name.eq_ignore_ascii_case(&swatch.name))
+					{
+						existing.color = swatch.color;
+					} else {
+						shell.swatches.push(swatch);
+					}
+					shell.swatch_revision += 1;
+					self.save_palette(engine);
+				}
+				shell::ShellAction::RemoveSwatch(index) => {
+					let shell = engine.ctx_mut();
+					if index < shell.swatches.len() {
+						shell.swatches.remove(index);
+						shell.hovered_swatch = None;
+						shell.swatch_revision += 1;
+						self.save_palette(engine);
+					}
 				}
 			}
 		}

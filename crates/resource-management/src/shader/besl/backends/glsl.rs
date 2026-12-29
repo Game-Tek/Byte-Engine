@@ -324,6 +324,18 @@ mod tests {
 			&["atomicCompSwap(shared_keys[uint(gl_LocalInvocationIndex)],4294967295,7)"],
 			&[],
 		);
+		check_glsl(
+			"subgroup-task",
+			"main: fn () -> void { let mask: vec4u = subgroup_ballot(subgroup_lane_index() < 4); let count: u32 = subgroup_ballot_count(mask); count; }",
+			&ShaderGenerationSettings::task(utils::Extent::line(32), 32),
+			&[
+				"#extension GL_EXT_mesh_shader:require",
+				"#extension GL_KHR_shader_subgroup_basic:require",
+				"#extension GL_KHR_shader_subgroup_ballot:require",
+				"#extension GL_KHR_shader_subgroup_shuffle:require",
+			],
+			&[],
+		);
 		check_compute(
 			"modern-half-atomics",
 			MODERN_HALF_ATOMICS,

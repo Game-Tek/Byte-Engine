@@ -242,13 +242,13 @@ impl<'p> Generator<'p> {
 		if features.layer_output {
 			glsl_block.push_str("#extension GL_ARB_shader_viewport_layer_array:require\n");
 		}
+		if features.subgroups {
+			glsl_block.push_str("#extension GL_KHR_shader_subgroup_basic:require\n");
+			glsl_block.push_str("#extension GL_KHR_shader_subgroup_ballot:require\n");
+			glsl_block.push_str("#extension GL_KHR_shader_subgroup_shuffle:require\n");
+		}
 
 		match compilation_settings.stage {
-			Stages::Compute { .. } if features.subgroups => {
-				glsl_block.push_str("#extension GL_KHR_shader_subgroup_basic:require\n");
-				glsl_block.push_str("#extension GL_KHR_shader_subgroup_ballot:require\n");
-				glsl_block.push_str("#extension GL_KHR_shader_subgroup_shuffle:require\n");
-			}
 			Stages::Mesh {
 				maximum_vertices,
 				maximum_primitives,

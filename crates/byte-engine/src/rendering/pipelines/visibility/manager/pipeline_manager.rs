@@ -491,8 +491,8 @@ impl VisibilityWorld {
 				let camera = math::Point::new(eye.x, eye.y, eye.z);
 				let levels = place_virtual_shadow_levels(
 					sun.direction,
-					camera,
-					self.settings.virtual_shadows().first_level_size(),
+					sink.view(),
+					self.settings.virtual_shadows(),
 					self.virtual_shadow_levels.as_ref(),
 				);
 				let views = frame.map(self.scene.views_buffer);

@@ -29,9 +29,10 @@ pub(crate) const MAX_VIRTUAL_SHADOW_POOL_PAGES: u32 = 16384;
 /// The bias added to page grid coordinates on the GPU, a multiple of [`VIRTUAL_SHADOW_PAGES`], so they stay positive and
 /// a page's table slot is the remainder of an unsigned division. It covers grids of a million pages each way.
 pub(crate) const VIRTUAL_SHADOW_ORIGIN_BIAS: i32 = 1 << 20;
-/// Maximum newly requested virtual shadow pages allocated and rendered per frame, prioritized from coarsest to finest
-/// level so moving-camera scroll bursts spread smoothly across frames while receivers always have a coarse fallback.
-pub(crate) const VIRTUAL_SHADOW_MAX_ALLOCATIONS_PER_FRAME: u32 = 32;
+/// Keep a 32-texel caster on both requested fallback levels. Each halves its projected diameter.
+pub(crate) const VIRTUAL_SHADOW_MIN_CASTER_TEXELS: f32 = 8.0;
+/// New pages per frame. Receivers without coverage get fallback pages before finer detail.
+pub(crate) const VIRTUAL_SHADOW_MAX_ALLOCATIONS_PER_FRAME: u32 = 48;
 
 /// The `DirectionalShadowTechnique` enum chooses how directional lights cast shadows.
 ///
@@ -142,6 +143,8 @@ impl VirtualShadowSettings {
 /// views and the page passes' frame data.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct VirtualShadowLevels {
+	/// Distance multiplier shared by receiver marking, sampling, and caster culling.
+	receiver_bias: f32,
 	/// Each level's orthographic view, looking along the light.
 	pub(crate) views: [View; VIRTUAL_SHADOW_LEVELS],
 	/// The shared light-rotation rows (x, y, z) that project any world position into world-fixed light space once.
@@ -190,7 +193,7 @@ impl VirtualShadowLevels {
 			return None;
 		}
 		// Matches `virtual_shadow_receiver_level` and `last_level` in `virtual-shadow-mark.besl`.
-		let first_level = (shadow_distance * settings.level_bias() / (0.4375 * settings.first_level_size()))
+		let first_level = (shadow_distance * self.receiver_bias / (0.4375 * settings.first_level_size()))
 			.max(1e-6)
 			.log2()
 			.ceil()
@@ -218,24 +221,53 @@ pub(crate) fn virtual_shadow_level_size(first_level_size: f32, level: usize) -> 
 	first_level_size * (1u32 << level) as f32
 }
 
-/// Places a light's clipmap around `camera_position` for this frame.
-///
-/// Every level is centered on the camera across the light, snapped to whole pages of its own world-fixed grid, so
-/// moving the camera scrolls pages instead of moving texels. Its depth range reaches
-/// [`VIRTUAL_SHADOW_DEPTH_REACH`] toward and away from the light from the camera's own depth along the light, without
-/// snapping: each page keeps the depth it was drawn with, which receivers correct for. `previous` is last frame's
-/// placement; without one, or when the light turned since, every page is freed.
+/// Fits the camera frustum within one unit of radial distance to the light's two transverse axes.
+/// Perspective rays have camera coordinates (x, y, 1) before normalization. Project their rectangle,
+/// include the eye, and intersect each interval with the unit sphere's extent. This bounds every
+/// normalized ray, including extrema between corners and all receivers of finer levels needing fallback.
+fn receiver_fit(view: View, light_rotation: Matrix) -> (f32, [f32; 2]) {
+	let projection = view.projection();
+	let reference = 37.5_f32.to_radians().tan();
+	let tangent = projection[5].abs().recip();
+	if view.y_fov().value() <= 0.0 || tangent >= reference {
+		return (1.0, [0.0; 2]);
+	}
+	let axes = light_rotation * inverse(view.view());
+	let mut scale = tangent / reference;
+	let mut intervals = [[0.0; 2]; 2];
+	for (axis, interval) in intervals.iter_mut().enumerate() {
+		let row = axis * 4;
+		let x = axes[row] / projection[0];
+		let y = axes[row + 1] / projection[5];
+		let forward = axes[row + 2] - x * projection[2] - y * projection[6];
+		let radius = x.abs() + y.abs();
+		let low = (forward - radius).clamp(-1.0, 0.0);
+		let high = (forward + radius).clamp(0.0, 1.0);
+		scale = scale.max((high - low) * 0.5);
+		*interval = [low, high];
+	}
+	// Shift only once the visible interval leaves a centered level. This avoids a jump at the
+	// reference lens and keeps the grid still on axes with room to spare.
+	let center = intervals.map(|[low, high]| (high - scale).max(0.0) + (low + scale).min(0.0));
+	(scale, center)
+}
+
+/// Places the clipmap on the world page grid. Narrow lenses move each level toward its visible
+/// receivers. Depth still follows the eye along the light, independent of the lens.
 pub(crate) fn place_virtual_shadow_levels(
 	light_direction: UnitVector,
-	camera_position: Point,
-	first_level_size: f32,
+	view: View,
+	settings: VirtualShadowSettings,
 	previous: Option<&VirtualShadowLevels>,
 ) -> VirtualShadowLevels {
+	let (first_level_size, camera_position) = (settings.first_level_size(), view.eye());
 	// The light's orientation at the world origin, as the cascades take it. Light-space coordinates relative to the
 	// origin are fixed in the world, so page grids in them stay still as the camera moves.
 	let light_rotation: Matrix =
 		View::new_orthographic(-1.0, 1.0, -1.0, 1.0, 0.0, 1.0, Point::origin(), light_direction).view();
-	let camera = light_rotation * Vec4f::from((camera_position.into_maths(), 1.0));
+	let camera = light_rotation * Vec4f::from((camera_position, 1.0));
+	let (scale, offset) = receiver_fit(view, light_rotation);
+	let receiver_bias = settings.level_bias() * scale;
 	let front = camera.z - VIRTUAL_SHADOW_DEPTH_REACH;
 	let depth = 2.0 * VIRTUAL_SHADOW_DEPTH_REACH;
 	let to_world = inverse(light_rotation);
@@ -244,9 +276,10 @@ pub(crate) fn place_virtual_shadow_levels(
 	let views = std::array::from_fn(|level| {
 		let size = virtual_shadow_level_size(first_level_size, level);
 		let page = size / VIRTUAL_SHADOW_PAGES as f32;
-		// The page corner nearest the camera centers the level, so the camera lies within half a page of its center.
-		let center_column = (camera.x / page).round() as i32;
-		let center_row = (-camera.y / page).round() as i32;
+		// Keep the eye inside even when a user requests finer levels than can fit the frustum.
+		let reach = 0.4375 * size / receiver_bias.max(scale);
+		let center_column = ((camera.x + reach * offset[0]) / page).round() as i32;
+		let center_row = (-(camera.y + reach * offset[1]) / page).round() as i32;
 		let half_pages = VIRTUAL_SHADOW_PAGES as i32 / 2;
 		origin_pages[level] = [center_column - half_pages, center_row - half_pages];
 		let center = to_world * Vec4f::new(center_column as f32 * page, -(center_row as f32) * page, front, 1.0);
@@ -269,6 +302,7 @@ pub(crate) fn place_virtual_shadow_levels(
 	];
 	let turned = previous.is_none_or(|previous| previous.light_direction != light_direction);
 	VirtualShadowLevels {
+		receiver_bias,
 		views,
 		light_rows,
 		origin_pages,
@@ -320,9 +354,10 @@ pub(crate) struct ShaderVirtualShadowFrame {
 	pub(crate) changed_first: u32,
 	pub(crate) changed_end: u32,
 	pub(crate) instance_count: u32,
-	/// Maximum new static pages allocated per frame (0 = unlimited), prioritized coarse-first.
+	/// Maximum new static pages allocated per frame (0 = unlimited), with coverage first.
 	pub(crate) max_allocations: u32,
-	pub(crate) _padding: u32,
+	/// Minimum projected caster diameter shared by page invalidation and both draw culls.
+	pub(crate) minimum_caster_texels: f32,
 }
 
 impl ShaderVirtualShadowFrame {
@@ -347,7 +382,7 @@ impl ShaderVirtualShadowFrame {
 			camera: [camera.x, camera.y, camera.z, distance],
 			constants: [
 				settings.first_level_size,
-				settings.level_bias,
+				levels.receiver_bias,
 				levels.front,
 				2.0 * VIRTUAL_SHADOW_DEPTH_REACH,
 			],
@@ -361,7 +396,7 @@ impl ShaderVirtualShadowFrame {
 			changed_end: changed.end,
 			instance_count,
 			max_allocations: VIRTUAL_SHADOW_MAX_ALLOCATIONS_PER_FRAME,
-			_padding: 0,
+			minimum_caster_texels: VIRTUAL_SHADOW_MIN_CASTER_TEXELS,
 		}
 	}
 }
@@ -371,6 +406,11 @@ mod tests {
 	use math::Vector;
 
 	use super::*;
+
+	fn wide_levels(light: UnitVector, eye: Point, size: f32, previous: Option<&VirtualShadowLevels>) -> VirtualShadowLevels {
+		let view = View::new_perspective(math::Degrees::new(90.0), 1.0, 0.1, 500.0, eye, UnitVector::z_axis());
+		place_virtual_shadow_levels(light, view, VirtualShadowSettings::new(size, 1.0, 4096).unwrap(), previous)
+	}
 
 	fn sun() -> UnitVector {
 		Vector::new(0.3, -1.0, 0.2).normalized().expect("nonzero light direction")
@@ -383,9 +423,37 @@ mod tests {
 	}
 
 	#[test]
+	fn zoom_fits_the_receiver_frustum_and_both_fallback_levels() {
+		let settings = VirtualShadowSettings::default();
+		let eye = Point::new(7.0, 3.0, -11.0);
+		for light in [sun(), UnitVector::z_axis(), UnitVector::x_axis()] {
+			for aspect in [0.6, 1.0, 2.0] {
+				let lens = View::new_perspective(math::Degrees::new(15.0), aspect, 0.1, 500.0, eye, UnitVector::z_axis());
+				let wide = wide_levels(light, eye, 4.0, None);
+				let zoom = place_virtual_shadow_levels(light, lens, settings, Some(&wide));
+				assert!(!zoom.free_all);
+				assert!(zoom.receiver_bias <= 0.51);
+				assert_eq!(zoom.front, wide.front);
+				for level in 0..8 {
+					let reach = 0.4375 * virtual_shadow_level_size(4.0, level) / zoom.receiver_bias;
+					for x in [-1.0, 0.0, 1.0] {
+						for y in [-1.0, 0.0, 1.0] {
+							let p = lens.ray([x, y]).point_at(reach);
+							for view in &zoom.views[level..=level + 2] {
+								let [u, v, _] = ndc(view, [p.x(), p.y(), p.z()]);
+								assert!(u.abs().max(v.abs()) < 0.99, "level {level}, {u}, {v}");
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	#[test]
 	fn every_level_centers_the_camera_within_half_a_page_and_doubles_the_one_before() {
 		let camera = Point::new(13.7, 2.0, -41.3);
-		let levels = place_virtual_shadow_levels(sun(), camera, 4.0, None);
+		let levels = wide_levels(sun(), camera, 4.0, None);
 		let page_ndc = 2.0 / VIRTUAL_SHADOW_PAGES as f32;
 		for (level, view) in levels.views.iter().enumerate() {
 			let [x, y, z] = ndc(view, [13.7, 2.0, -41.3]);
@@ -407,8 +475,8 @@ mod tests {
 
 	#[test]
 	fn page_corners_stay_on_a_world_fixed_grid_as_the_camera_moves() {
-		let first = place_virtual_shadow_levels(sun(), Point::new(0.0, 0.0, 0.0), 4.0, None);
-		let moved = place_virtual_shadow_levels(sun(), Point::new(3.1, 0.4, -2.2), 4.0, Some(&first));
+		let first = wide_levels(sun(), Point::new(0.0, 0.0, 0.0), 4.0, None);
+		let moved = wide_levels(sun(), Point::new(3.1, 0.4, -2.2), 4.0, Some(&first));
 		for level in 0..VIRTUAL_SHADOW_LEVELS {
 			// The world origin falls on the same texel position relative to each level's first page.
 			let texel = |levels: &VirtualShadowLevels| {
@@ -435,9 +503,9 @@ mod tests {
 	#[test]
 	fn moving_along_the_light_moves_only_the_depth_range() {
 		let light = sun();
-		let first = place_virtual_shadow_levels(light, Point::new(1.0, 2.0, 3.0), 4.0, None);
+		let first = wide_levels(light, Point::new(1.0, 2.0, 3.0), 4.0, None);
 		let step = light.into_maths() * 7.0;
-		let moved = place_virtual_shadow_levels(light, Point::new(1.0 + step.x, 2.0 + step.y, 3.0 + step.z), 4.0, Some(&first));
+		let moved = wide_levels(light, Point::new(1.0 + step.x, 2.0 + step.y, 3.0 + step.z), 4.0, Some(&first));
 		assert_eq!(moved.origin_pages, first.origin_pages);
 		assert!(
 			(moved.front - first.front - 7.0).abs() < 0.001,
@@ -449,12 +517,12 @@ mod tests {
 
 	#[test]
 	fn the_first_placement_and_a_turned_light_free_every_page() {
-		let first = place_virtual_shadow_levels(sun(), Point::origin(), 4.0, None);
+		let first = wide_levels(sun(), Point::origin(), 4.0, None);
 		assert!(first.free_all);
-		let still = place_virtual_shadow_levels(sun(), Point::origin(), 4.0, Some(&first));
+		let still = wide_levels(sun(), Point::origin(), 4.0, Some(&first));
 		assert!(!still.free_all);
 		let turned_direction = Vector::new(0.31, -1.0, 0.2).normalized().expect("nonzero light direction");
-		let turned = place_virtual_shadow_levels(turned_direction, Point::origin(), 4.0, Some(&still));
+		let turned = wide_levels(turned_direction, Point::origin(), 4.0, Some(&still));
 		assert!(turned.free_all);
 		assert_eq!(turned.previous_origin_pages, turned.origin_pages);
 	}
@@ -487,7 +555,7 @@ mod tests {
 			Point::origin(),
 			UnitVector::z_axis(),
 		);
-		let levels = place_virtual_shadow_levels(light, Point::origin(), settings.first_level_size(), None);
+		let levels = wide_levels(light, Point::origin(), settings.first_level_size(), None);
 		let caster_view = levels
 			.caster_view(camera_view, settings, 100.0)
 			.expect("valid virtual shadow caster view");
@@ -513,7 +581,7 @@ mod tests {
 
 	#[test]
 	fn shared_light_rows_match_every_level_view_projection() {
-		let levels = place_virtual_shadow_levels(sun(), Point::new(125.126, 5.225, -5.564), 4.0, None);
+		let levels = wide_levels(sun(), Point::new(125.126, 5.225, -5.564), 4.0, None);
 		let point = [142.77, 8.05, 25.11];
 		let lx = levels.light_rows[0][0] * point[0] + levels.light_rows[0][1] * point[1] + levels.light_rows[0][2] * point[2];
 		let ly = levels.light_rows[1][0] * point[0] + levels.light_rows[1][1] * point[1] + levels.light_rows[1][2] * point[2];

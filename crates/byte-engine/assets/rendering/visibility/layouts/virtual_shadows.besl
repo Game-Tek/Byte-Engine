@@ -31,8 +31,6 @@ VIRTUAL_SHADOW_RECEIVER_REACH: const f32 = 16.0;
 VIRTUAL_SHADOW_LINE_WORKGROUP: const u32 = 64;
 // Origin grid bias as an exact f32 power of two (2^20) for fast light-space to virtual texel projection.
 VIRTUAL_SHADOW_ORIGIN_BIAS_F: const f32 = 1048576.0;
-// Matches `MIN_CASTER_TEXELS` in directional shadow maps: casters narrower than 32 texels are culled.
-VIRTUAL_SHADOW_MIN_CASTER_TEXELS: const f32 = 32.0;
 // Bounded vertex displacement (e.g. wind sway) stays dynamic only at levels fine enough for its bound to exceed this
 // many texels; coarser levels cache its static rest mesh with normal shadow LOD stepping once and never redraw it.
 VIRTUAL_SHADOW_DYNAMIC_TEXELS: const f32 = 12.0;
@@ -44,6 +42,8 @@ PAGE_DYNAMIC_DIRTY: const u32 = 536870912;
 PAGE_DIRTY: const u32 = 268435456;
 PAGE_VISITED: const u32 = 134217728;
 PAGE_STATIC_DIRTY: const u32 = 67108864;
+// A missing page already queued for a receiver without a complete finer level. Cleared by Free Pages.
+PAGE_COVERAGE: const u32 = 33554432;
 PAGE_PHYSICAL_MASK: const u32 = 65535;
 // A physical page's owner: allocated, static backup (never independently evicted), visited this frame, and its slot.
 OWNER_ALLOCATED: const u32 = 2147483648;
@@ -82,9 +82,9 @@ VirtualShadowFrame: struct {
 	changed_first: u32,
 	changed_end: u32,
 	instance_count: u32,
-	// Maximum new static pages allocated per frame (0 = unlimited); coarse levels are allocated first.
+	// Maximum new static pages allocated per frame (0 = unlimited); coverage precedes refinement.
 	max_allocations: u32,
-	_padding1: u32,
+	minimum_caster_texels: f32,
 }
 
 VirtualShadowPageTable: struct {
@@ -106,19 +106,20 @@ VirtualShadowPageOrigins: struct {
 }
 
 VirtualShadowRequests: struct {
-	// Total new-page allocations selected for this frame (coarse-first, capped by `max_allocations`).
+	// Total new-page allocations selected for this frame (coverage first, capped by `max_allocations`).
 	total: u32,
 	// Requests for cached pages marked `PAGE_DYNAMIC_DIRTY` and visited this frame.
 	dynamic_count: atomicu32,
 	dynamic_total: u32,
-	_padding: u32,
+	// Unique fallback requests already written to the start of slots by Mark Pages.
+	coverage_count: atomicu32,
 	// Per-level count of unallocated pages appended by `mark` into `pending_slots`, zeroed by `free`.
 	level_counts: atomicu32[16],
-	// Selected coarse-first slots `[0..total]` consumed by `allocate`, `clear`, `prepare-dynamic`, and `cells`.
+	// Selected slots `[0..total]` consumed by `allocate`, `clear`, `prepare-dynamic`, and `cells`.
 	slots: u32[16384],
 	// Visited cached dynamic-dirty slots `[0..dynamic_total]` consumed by `prepare-dynamic` and `cells`.
 	dynamic_slots: u32[16384],
-	// Per-level bucketed slots (`level * 1024 + local`) appended by `mark` and compacted coarse-first by `find-free`.
+	// Per-level bucketed slots (`level * 1024 + local`) appended by `mark` and filtered for remaining detail by `find-free`.
 	pending_slots: u32[16384],
 }
 
@@ -156,7 +157,7 @@ VirtualShadowPages: layer {
 	// Each instance record's world-space bounding sphere when the pages last saw it, center in xyz and radius in w.
 	caster_bounds: descriptor<{ type: vec4f[], binding: 9, access: read_write, memory: device }>;
 	pool: descriptor<{ type: StorageImage<r32ui>, binding: 10, access: read_write }>;
-	// Each instance record's level word when the pages last saw it.
+	// Each instance record's canonical caster key (coarsest LOD index + shadow-affecting flags) when the pages last saw it.
 	caster_levels: descriptor<{ type: u32[], binding: 11, access: read_write, memory: device }>;
 	// Optional static backup physical page per virtual slot for pages overlapped by dynamic/deformed casters.
 	page_static: descriptor<{ type: VirtualShadowPageStatic, binding: 12, access: read_write, memory: device }>;

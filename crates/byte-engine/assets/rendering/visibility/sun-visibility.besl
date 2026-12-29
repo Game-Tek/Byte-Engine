@@ -129,13 +129,13 @@ sample_virtual_shadow: fn (
 	let light_offset: vec3f = virtual_shadow_light_position(rx, ry, rz, normal_offset);
 	let base_depth: f32 = 1.0 - (light_pos.z - constants.z) / constants.w;
 
-	// Find the finest holding candidate (`depth_level`), caching its page entries immediately so 99.9% of pixels
-	// exit the loop on iteration 0 with zero redundant page-table reads.
+	// Prefer the finest complete page span. If the three requested levels are still pending,
+	// keep looking for cached coverage without requesting any more pages.
 	let depth_level: u32 = VIRTUAL_SHADOW_LEVELS;
 	let depth_receiver: vec3f = vec3f(0.0, 0.0, 0.0);
 	let depth_entries: vec4u = vec4u(0, 0, 0, 0);
 	let depth_first_page: vec2u = vec2u(0, 0);
-	for (let level: u32 = first_level; level <= last_level; level = level + 1) {
+	for (let level: u32 = first_level; level < VIRTUAL_SHADOW_LEVELS; level = level + 1) {
 		let r: vec3f = virtual_shadow_receiver_from_light(sampling, level, light_pos, light_offset, base_depth);
 		when virtual_shadow_receiver_in_bounds(r) {
 			true => {

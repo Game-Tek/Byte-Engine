@@ -17,6 +17,7 @@ main: fn (input: StageInput, pages: VirtualShadowPages) -> void {
 			atomic_store(pages.page_lists.free_count, 0);
 			atomic_store(pages.page_lists.unvisited_count, 0);
 			atomic_store(pages.requests.dynamic_count, 0);
+			atomic_store(pages.requests.coverage_count, 0);
 		}
 		false => {}
 	}

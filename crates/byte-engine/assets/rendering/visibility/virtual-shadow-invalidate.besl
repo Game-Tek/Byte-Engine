@@ -1,8 +1,13 @@
 // Invalidates virtual shadow map pages under changed or dynamic casters using a single shared light-space projection.
 //
 // `push_constant.mode == 0` (before Mark):
-// - Static casters that moved, appeared, disappeared, or changed level free the pages (and static backups) under their
-//   old and new bounds at every level where they are wide enough to draw.
+// - Static casters that moved, appeared, disappeared, hid, swapped primitive, or changed shadow-affecting flags
+//   (`MIRRORED`, `DOUBLE_SIDED`, `DEFORMED`) free the pages (and static backups) under their old and new bounds at
+//   every level where they are wide enough to draw.
+// - Camera-driven LOD switches within the same primitive share its always-resident coarsest LOD record and conservative
+//   bounds. Coarsening never frees cached pages; refining frees only levels finer than the cached LOD's shadow error
+//   threshold (`lod_error * tpm > shadow_level_error`) so streamed finer LODs replace stale coarse shadows without
+//   wiping already-accurate coarser levels.
 // - Dynamic (`MESH_INSTANCE_FLAG_DEFORMED`) casters do NOT free static cached pages: they mark already-allocated pages
 //   `PAGE_DYNAMIC_DIRTY` so only dynamic casters redraw onto the cached static depth.
 //
@@ -18,9 +23,39 @@ push_constant: push_constant {
 	mode: u32,
 }
 
-// Frees every allocated page (and any static backup) under a world-space sphere at every level where `caster_radius`
-// passes `VIRTUAL_SHADOW_MIN_CASTER_TEXELS` (or all levels when `unbounded`).
-free_pages_under: fn (pages: VirtualShadowPages, sphere: vec4f, caster_radius: f32, unbounded: bool) -> void {
+// Low 26 bits of `caster_levels` hold `coarsest_lod_index | MIRRORED | DOUBLE_SIDED | DEFORMED`;
+// top 6 bits (`>> 26`) hold the finest VSM level (`0..VIRTUAL_SHADOW_LEVELS`) for which cached pages already meet
+// `shadow_level_error`.
+CASTER_KEY_MASK: const u32 = 67108863;
+
+// Returns the finest VSM level `0..VIRTUAL_SHADOW_LEVELS` where `world_error` stays within `shadow_level_error`
+// texels (matching `meshlet-task.besl`'s shadow LOD stepping).
+virtual_shadow_lod_min_level: fn (constants: vec4f, world_error: f32, shadow_level_error: f32) -> u32 {
+	when world_error <= 0.0 {
+		true => {
+			return 0;
+		}
+		false => {}
+	}
+	when shadow_level_error <= 0.0 {
+		true => {
+			return VIRTUAL_SHADOW_LEVELS;
+		}
+		false => {}
+	}
+	let ratio: f32 = world_error * f32(VIRTUAL_SHADOW_RESOLUTION) / (constants.x * shadow_level_error);
+	when ratio <= 1.0 {
+		true => {
+			return 0;
+		}
+		false => {}
+	}
+	return min(u32(ceil(log2(ratio))), VIRTUAL_SHADOW_LEVELS);
+}
+
+// Advances `old_min` toward `new_min` across levels whose clipmap window no longer overlaps `sphere` (so those
+// finer pages have already scrolled out); levels still overlapping `sphere` retain their finer cached shadow.
+advance_scrolled_min_level: fn (pages: VirtualShadowPages, sphere: vec4f, old_min: u32, new_min: u32) -> u32 {
 	let light: vec3f = virtual_shadow_light_position(
 		pages.page_frame.light_row_x,
 		pages.page_frame.light_row_y,
@@ -29,57 +64,33 @@ free_pages_under: fn (pages: VirtualShadowPages, sphere: vec4f, caster_radius: f
 	);
 	let light_xy: vec2f = vec2f(light.x, light.y);
 	let constants: vec4f = pages.page_frame.constants;
-	for (let level: u32 = 0; level < VIRTUAL_SHADOW_LEVELS; level = level + 1) {
+	let min_level: u32 = old_min;
+	for (let level: u32 = old_min; level < new_min; level = level + 1) {
 		let tpm: f32 = virtual_shadow_texels_per_meter(constants, level);
-		when unbounded == false && 2.0 * caster_radius * tpm < VIRTUAL_SHADOW_MIN_CASTER_TEXELS {
+		let center: vec2f = virtual_shadow_texel_from_light(pages.page_frame.origin_pages[level], tpm, light_xy);
+		when virtual_shadow_square_overlaps(center, sphere.w * tpm) {
 			true => {
 				break;
 			}
-			false => {}
-		}
-		let origin: vec4u = pages.page_frame.origin_pages[level];
-		let center: vec2f = virtual_shadow_texel_from_light(origin, tpm, light_xy);
-		let radius: f32 = sphere.w * tpm;
-		when virtual_shadow_square_overlaps(center, radius) {
-			true => {
-				for (let row: u32 = virtual_shadow_page_of(center.y - radius); row <= virtual_shadow_page_of(center.y + radius); row = row + 1) {
-					for (let column: u32 = virtual_shadow_page_of(center.x - radius); column <= virtual_shadow_page_of(center.x + radius); column = column + 1) {
-						let slot: u32 = virtual_shadow_slot(origin, level, vec2u(column, row));
-						let entry: u32 = atomic_load(pages.page_table.entries[slot]);
-						when (entry & PAGE_ALLOCATED) != 0 {
-							true => {
-								atomic_store(pages.page_owners.owners[entry & PAGE_PHYSICAL_MASK], 0);
-								let backup: u32 = atomic_load(pages.page_static.entries[slot]);
-								when (backup & PAGE_ALLOCATED) != 0 {
-									true => {
-										atomic_store(pages.page_owners.owners[backup & PAGE_PHYSICAL_MASK], 0);
-										atomic_store(pages.page_static.entries[slot], 0);
-									}
-									false => {}
-								}
-								atomic_store(pages.page_table.entries[slot], 0);
-							}
-							false => {}
-						}
-					}
-				}
+			false => {
+				min_level = level + 1;
 			}
-			false => {}
 		}
 	}
+	return min_level;
 }
 
-// Marks allocated pages matching `required_flags` under a world-space sphere as `PAGE_DYNAMIC_DIRTY` for every level
-// where the caster is dynamic (`virtual_shadow_is_dynamic_at_level`), optionally freeing coarser static levels when
-// `free_coarse_static` is true (e.g. when a bounded-deformed caster moved, spawned, or changed level).
-invalidate_dynamic_pages_under: fn (
+// Walk the projected caster footprint once. Dynamic levels keep their static depth and
+// queue a redraw. Static levels below free_static_below lose both the page and its backup.
+invalidate_pages_under: fn (
 	pages: VirtualShadowPages,
 	sphere: vec4f,
 	caster_radius: f32,
+	deformed: bool,
 	unbounded: bool,
 	bound: f32,
 	required_flags: u32,
-	free_coarse_static: bool
+	free_static_below: u32
 ) -> void {
 	let light: vec3f = virtual_shadow_light_position(
 		pages.page_frame.light_row_x,
@@ -91,14 +102,14 @@ invalidate_dynamic_pages_under: fn (
 	let constants: vec4f = pages.page_frame.constants;
 	for (let level: u32 = 0; level < VIRTUAL_SHADOW_LEVELS; level = level + 1) {
 		let tpm: f32 = virtual_shadow_texels_per_meter(constants, level);
-		when unbounded == false && 2.0 * caster_radius * tpm < VIRTUAL_SHADOW_MIN_CASTER_TEXELS {
+		when unbounded == false && 2.0 * caster_radius * tpm < pages.page_frame.minimum_caster_texels {
 			true => {
 				break;
 			}
 			false => {}
 		}
-		let is_dynamic_level: bool = virtual_shadow_is_dynamic_at_level(constants, level, true, unbounded, bound);
-		when is_dynamic_level == false && free_coarse_static == false {
+		let is_dynamic_level: bool = virtual_shadow_is_dynamic_at_level(constants, level, deformed, unbounded, bound);
+		when is_dynamic_level == false && level >= free_static_below {
 			true => {
 				break;
 			}
@@ -157,7 +168,8 @@ main: fn (input: StageInput, scene: Scene, pages: VirtualShadowPages) -> void {
 		false => {}
 	}
 	let new_bounds: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
-	let new_level: u32 = 0;
+	let new_key: u32 = 0;
+	let new_min_level: u32 = 0;
 	let new_caster_radius: f32 = 0.0;
 	let deformed: bool = false;
 	let unbounded: bool = false;
@@ -165,16 +177,43 @@ main: fn (input: StageInput, scene: Scene, pages: VirtualShadowPages) -> void {
 	when record < pages.page_frame.instance_count {
 		true => {
 			let mesh_instance: MeshInstance = scene.mesh_instances[record];
-			let level: PrimitiveLod = scene.primitive_lods[mesh_instance.level & MESH_INSTANCE_LEVEL_MASK];
-			let scale: f32 = model_scale(mesh_instance.model);
-			let local_sphere: vec4f = lod_bounding_sphere(level);
-			let center: vec3f = mesh_instance.model * vec4f(local_sphere.x, local_sphere.y, local_sphere.z, 1.0);
-			bound = deformation_bound(mesh_instance.level, mesh_instance.surface);
-			new_bounds = vec4f(center.x, center.y, center.z, local_sphere.w * scale + bound);
-			new_caster_radius = level.bounds_extent_caster.w * scale + bound;
-			new_level = mesh_instance.level;
-			deformed = (mesh_instance.level & MESH_INSTANCE_FLAG_DEFORMED) != 0;
-			unbounded = deformation_is_unbounded(mesh_instance.level, mesh_instance.surface);
+			when casts_virtual_shadow(mesh_instance.level, mesh_instance.material) {
+				true => {
+					// Walk to the primitive's always-resident coarsest LOD so camera-driven LOD transitions keep an
+					// identical canonical key and conservative world sphere instead of wiping cached shadow pages.
+					let lod_index: u32 = mesh_instance.level & MESH_INSTANCE_LEVEL_MASK;
+					let drawn_lod: PrimitiveLod = scene.primitive_lods[lod_index];
+					let coarsest: PrimitiveLod = drawn_lod;
+					for (let steps: u32 = 0; steps < MAX_LEVEL_STEPS; steps = steps + 1) {
+						when coarsest.coarser == NO_COARSER_LEVEL {
+							true => {
+								break;
+							}
+							false => {}
+						}
+						lod_index = coarsest.coarser;
+						coarsest = scene.primitive_lods[lod_index];
+					}
+					let scale: f32 = model_scale(mesh_instance.model);
+					let local_sphere: vec4f = lod_bounding_sphere(coarsest);
+					let center: vec3f = mesh_instance.model * vec4f(local_sphere.x, local_sphere.y, local_sphere.z, 1.0);
+					bound = deformation_bound(mesh_instance.level, mesh_instance.surface);
+					let pad: f32 = max(coarsest.error, 0.0) * scale + bound;
+					new_bounds = vec4f(center.x, center.y, center.z, local_sphere.w * scale + pad);
+					new_caster_radius = coarsest.bounds_extent_caster.w * scale + pad;
+					let flags: u32 = mesh_instance.level
+						& (MESH_INSTANCE_FLAG_MIRRORED | MESH_INSTANCE_FLAG_DOUBLE_SIDED | MESH_INSTANCE_FLAG_DEFORMED);
+					new_key = lod_index | flags;
+					new_min_level = virtual_shadow_lod_min_level(
+						pages.page_frame.constants,
+						max(drawn_lod.error, 0.0) * scale,
+						scene.frame.shadow_level_error
+					);
+					deformed = (flags & MESH_INSTANCE_FLAG_DEFORMED) != 0;
+					unbounded = deformation_is_unbounded(mesh_instance.level, mesh_instance.surface);
+				}
+				false => {}
+			}
 		}
 		false => {}
 	}
@@ -185,14 +224,15 @@ main: fn (input: StageInput, scene: Scene, pages: VirtualShadowPages) -> void {
 		true => {
 			when deformed && new_bounds.w > 0.0 {
 				true => {
-					invalidate_dynamic_pages_under(
+					invalidate_pages_under(
 						pages,
 						new_bounds,
 						new_caster_radius,
+						deformed,
 						unbounded,
 						bound,
 						PAGE_ALLOCATED | PAGE_STATIC_DIRTY,
-						false
+						0
 					);
 				}
 				false => {}
@@ -202,53 +242,75 @@ main: fn (input: StageInput, scene: Scene, pages: VirtualShadowPages) -> void {
 		false => {}
 	}
 
-	let old_bounds: vec4f = pages.caster_bounds[record];
-	let old_level: u32 = pages.caster_levels[record];
-	let was_deformed: bool = (old_level & MESH_INSTANCE_FLAG_DEFORMED) != 0;
-	let moved: bool = old_bounds.x != new_bounds.x || old_bounds.y != new_bounds.y || old_bounds.z != new_bounds.z
-		|| old_bounds.w != new_bounds.w;
-	let changed_static: bool = moved || old_level != new_level;
-	when changed_static == false && deformed == false {
+	// When `free_all` already wiped every page this frame, record this frame's state directly.
+	when pages.page_frame.free_all != 0 {
 		true => {
+			pages.caster_bounds[record] = new_bounds;
+			pages.caster_levels[record] = new_key | (new_min_level << 26);
 			return;
 		}
 		false => {}
 	}
 
-	when old_bounds.w > 0.0 {
+	let old_bounds: vec4f = pages.caster_bounds[record];
+	let old_packed: u32 = pages.caster_levels[record];
+	let old_key: u32 = old_packed & CASTER_KEY_MASK;
+	let old_min_level: u32 = old_packed >> 26;
+	let was_deformed: bool = (old_key & MESH_INSTANCE_FLAG_DEFORMED) != 0;
+	let moved: bool = old_bounds.x != new_bounds.x || old_bounds.y != new_bounds.y || old_bounds.z != new_bounds.z
+		|| old_bounds.w != new_bounds.w;
+	let changed_static: bool = moved || old_key != new_key;
+	when changed_static {
 		true => {
-			when was_deformed {
+			when old_bounds.w > 0.0 {
 				true => {
-					// If it didn't move/change and is still deformed, the `new_bounds` call below covers the exact same pages.
-					when changed_static || deformed == false {
-						true => {
-							invalidate_dynamic_pages_under(pages, old_bounds, old_bounds.w, unbounded, bound, PAGE_ALLOCATED, true);
-						}
-						false => {}
-					}
-				}
-				false => {
-					free_pages_under(pages, old_bounds, old_bounds.w, false);
-				}
-			}
-		}
-		false => {}
-	}
-	when new_bounds.w > 0.0 {
-		true => {
-			when deformed {
-				true => {
-					invalidate_dynamic_pages_under(
-						pages, new_bounds, new_caster_radius, unbounded, bound, PAGE_ALLOCATED, changed_static
+					invalidate_pages_under(
+						pages, old_bounds, old_bounds.w, was_deformed, was_deformed && unbounded, bound, PAGE_ALLOCATED, VIRTUAL_SHADOW_LEVELS
 					);
 				}
-				false => {
-					free_pages_under(pages, new_bounds, new_caster_radius, unbounded);
-				}
+				false => {}
 			}
+			when new_bounds.w > 0.0 {
+				true => {
+					invalidate_pages_under(
+						pages, new_bounds, new_caster_radius, deformed, unbounded, bound, PAGE_ALLOCATED, VIRTUAL_SHADOW_LEVELS
+					);
+				}
+				false => {}
+			}
+			pages.caster_bounds[record] = new_bounds;
+			pages.caster_levels[record] = new_key | (new_min_level << 26);
+			return;
 		}
 		false => {}
 	}
-	pages.caster_bounds[record] = new_bounds;
-	pages.caster_levels[record] = new_level;
+
+	// The same caster can keep finer cached depth until those levels scroll out of its bounds.
+	when new_bounds.w == 0.0 {
+		true => { return; }
+		false => {}
+	}
+	let refined: bool = new_min_level < old_min_level;
+	when deformed || refined {
+		true => {
+			let free_static_below: u32 = when refined { true => { old_min_level } false => { 0 } };
+			invalidate_pages_under(
+				pages, new_bounds, new_caster_radius, deformed, unbounded, bound, PAGE_ALLOCATED, free_static_below
+			);
+		}
+		false => {}
+	}
+	let stored_min_level: u32 = new_min_level;
+	when new_min_level > old_min_level {
+		true => {
+			stored_min_level = advance_scrolled_min_level(pages, new_bounds, old_min_level, new_min_level);
+		}
+		false => {}
+	}
+	when stored_min_level != old_min_level {
+		true => {
+			pages.caster_levels[record] = new_key | (stored_min_level << 26);
+		}
+		false => {}
+	}
 }

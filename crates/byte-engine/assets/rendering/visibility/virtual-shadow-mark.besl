@@ -10,25 +10,37 @@ use ::byte_engine::rendering::visibility::layouts::scene::*;
 use ::byte_engine::rendering::visibility::layouts::screen_view::*;
 use ::byte_engine::rendering::visibility::layouts::virtual_shadows::*;
 
-// Marks one page of one level, deduplicating uniform slots within the subgroup before touching device memory.
-mark_page: fn (pages: VirtualShadowPages, origin: vec4u, level: u32, page: vec2u) -> void {
+// Allocation is stable throughout Mark. Every lane needs that bit to check its own receiver footprint,
+// even when another lane marks the slot. A later receiver may promote a previously visited detail request.
+mark_page: fn (pages: VirtualShadowPages, origin: vec4u, level: u32, page: vec2u, fallback: bool) -> bool {
 	let slot: u32 = virtual_shadow_slot(origin, level, page);
+	let entry: u32 = atomic_load(pages.page_table.entries[slot]);
+	let resident: bool = (entry & PAGE_ALLOCATED) != 0;
+	let flags: u32 = PAGE_REQUESTED | PAGE_VISITED;
+	when fallback && !resident {
+		true => { flags = flags | PAGE_COVERAGE; }
+		false => {}
+	}
+	when (entry & flags) == flags {
+		true => { return resident; }
+		false => {}
+	}
 	let active: vec4u = subgroup_ballot(true);
 	let leader: u32 = subgroup_ballot_find_lsb(active);
 	let leader_slot: u32 = subgroup_broadcast_u32(slot, leader);
-	when slot == leader_slot && subgroup_lane_index() != leader {
+	let leader_flags: u32 = subgroup_broadcast_u32(flags, leader);
+	when slot == leader_slot && flags == leader_flags && subgroup_lane_index() != leader {
+		true => { return resident; }
+		false => {}
+	}
+	let previous: u32 = atomic_or(pages.page_table.entries[slot], flags);
+	when (flags & PAGE_COVERAGE) != 0 && (previous & PAGE_COVERAGE) == 0 {
 		true => {
-			return;
+			let index: u32 = atomic_add(pages.requests.coverage_count, 1);
+			pages.requests.slots[index] = slot;
 		}
 		false => {}
 	}
-	when (atomic_load(pages.page_table.entries[slot]) & PAGE_VISITED) != 0 {
-		true => {
-			return;
-		}
-		false => {}
-	}
-	let previous: u32 = atomic_or(pages.page_table.entries[slot], PAGE_REQUESTED | PAGE_VISITED);
 	when (previous & (PAGE_REQUESTED | PAGE_ALLOCATED)) == 0 {
 		true => {
 			let local: u32 = atomic_add(pages.requests.level_counts[level], 1);
@@ -58,6 +70,7 @@ mark_page: fn (pages: VirtualShadowPages, origin: vec4u, level: u32, page: vec2u
 			false => {}
 		}
 	}
+	return resident;
 }
 
 // Projects one opaque pixel into world-fixed light space once and marks every page within receiver reach across its
@@ -92,17 +105,23 @@ mark_pixel: fn (
 	);
 	let light_xy: vec2f = vec2f(light.x, light.y);
 	let reach: f32 = VIRTUAL_SHADOW_RECEIVER_REACH;
+	// Only a complete page span can serve the receiver. Reserve its last candidate if every finer span has a hole.
+	let covered: bool = false;
 	for (let level: u32 = first_level; level <= last_level; level = level + 1) {
 		let origin: vec4u = pages.page_frame.origin_pages[level];
 		let tpm: f32 = virtual_shadow_texels_per_meter(constants, level);
 		let center: vec2f = virtual_shadow_texel_from_light(origin, tpm, light_xy);
 		when virtual_shadow_square_overlaps(center, reach) {
 			true => {
+				let complete: bool = true;
+				let fallback: bool = level == last_level && !covered;
 				for (let row: u32 = virtual_shadow_page_of(center.y - reach); row <= virtual_shadow_page_of(center.y + reach); row = row + 1) {
 					for (let column: u32 = virtual_shadow_page_of(center.x - reach); column <= virtual_shadow_page_of(center.x + reach); column = column + 1) {
-						mark_page(pages, origin, level, vec2u(column, row));
+						let resident: bool = mark_page(pages, origin, level, vec2u(column, row), fallback);
+						complete = complete && resident;
 					}
 				}
+				covered = covered || complete;
 			}
 			false => {}
 		}

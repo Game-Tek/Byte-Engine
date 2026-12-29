@@ -125,7 +125,7 @@ main: fn (input: StageInput, shadow_work: ShadowWorkBuild, occlusion: Occlusion)
 					// loading their 80-byte `MeshInstance` records.
 					let inst_level: u32 = shadow_work.mesh_instances[instance].level;
 					let is_deformed: bool = (inst_level & MESH_INSTANCE_FLAG_DEFORMED) != 0;
-					when (inst_level & MESH_INSTANCE_FLAG_HIDDEN) == 0 && (wants_dynamic == false || is_deformed) {
+					when (wants_dynamic == false || is_deformed) && casts_virtual_shadow(inst_level, shadow_work.mesh_instances[instance].material) {
 						true => {
 							let mesh_instance: MeshInstance = shadow_work.mesh_instances[instance];
 							let unbounded: bool = deformation_is_unbounded(inst_level, mesh_instance.surface);

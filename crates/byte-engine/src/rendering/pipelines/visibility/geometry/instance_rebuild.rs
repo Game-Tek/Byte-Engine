@@ -1,8 +1,8 @@
 //! Turns the scene's scene mesh instances into the frame's instance records on several alley lanes.
 //!
 //! An instance's index is its entity's slot in [`super::super::scene::VisibilityScene::scene_mesh_instances`], so every lane
-//! writes the records of its own range of slots, in one pass, without knowing what the other lanes admit. Slots of
-//! entities the frame doesn't draw keep stale records that no work item names. Each lane lists its instances per
+//! writes the records of its own range of slots, in one pass, without knowing what the other lanes admit. Virtual
+//! shadow invalidation also reads unlisted slots, so a rebuild marks those hidden. Each lane lists its instances per
 //! raster phase in slot order, and the lists join in lane order, so the output is the same for every lane count. Work
 //! that changes shared state, a deformed instance's vertices and its skinning palette or displacement dispatch, or a
 //! parameter block that must be written, can't run on a lane: the lane writes the rest of the record and lists the
@@ -95,6 +95,7 @@ pub(in super::super) struct InstanceSources<'a, A> {
 	pub(in super::super) residencies: &'a MeshResidencies,
 	pub(in super::super) parameters: &'a MaterialParameters,
 	pub(in super::super) traces_rays: bool,
+	pub(in super::super) virtual_shadows: bool,
 }
 
 /// The `Deferred` struct names an instance a lane couldn't finish, by its entity slot, which is also its index.
@@ -443,8 +444,13 @@ fn pick<A>(entity: &SceneMeshInstance, admission: Admission, slot: usize, source
 	let traced = sources.traces_rays && !takes_over && rays_hit_phase(admission.phase) && admission.displacement.is_none();
 	// Naming another level's record is all a level switch takes. The camera's views then draw this level, and each
 	// shadow view this level or a coarser one that the task shader reaches from it, whichever its texels show.
-	let lod = (wanted.is_some() || traced)
-		.then(|| entity.lods.drawn(wanted.map_or(usize::MAX, usize::from)))
+	// A camera billboard leaves the original plant in the sun's cache. Start a shadow-only draw
+	// at the finest resident level so the task shader can choose by texel size. This requests no
+	// streaming and leaves the coarsest record used by rays intact.
+	let shadow_only = sources.virtual_shadows && wanted.is_none() && !takes_over && admission.phase < TRANSPARENT_PHASE;
+	let hidden_level = if shadow_only && !traced { 0 } else { usize::MAX };
+	let lod = (wanted.is_some() || traced || shadow_only)
+		.then(|| entity.lods.drawn(wanted.map_or(hidden_level, usize::from)))
 		.flatten();
 	let Some(lod) = lod else {
 		// The instance stays listed, so its record says that it draws nothing.
@@ -466,6 +472,9 @@ fn pick<A>(entity: &SceneMeshInstance, admission: Admission, slot: usize, source
 	// The GPU counts the meshlets of every listed instance's level, so one that only rays hit is marked hidden.
 	let hidden = if wanted.is_some() { 0 } else { MESH_INSTANCE_FLAG_HIDDEN };
 	shader_mesh_instance.set_level(lod.level, sides | hidden);
+	if shadow_only || (sources.virtual_shadows && takes_over) {
+		shader_mesh_instance.set_virtual_shadow_caster(shadow_only);
+	}
 	// A deformed instance gives this up when the caller finishes it.
 	shader_mesh_instance.set_lightmap(entity.lightmap);
 	Picked {
@@ -502,6 +511,11 @@ where
 			.get_slot(slot)
 			.and_then(|entity| Some((entity, (sources.admit)(entity)?)));
 		let Some((entity, admission)) = admitted else {
+			// Invalidation scans slots directly, including holes left by removed or unready casters.
+			if sources.virtual_shadows {
+				share.mesh_instances[offset] = ShaderMeshInstance::new(Default::default(), 0);
+				share.mesh_instances[offset].set_hidden(true);
+			}
 			continue;
 		};
 		let picked = pick(entity, admission, slot, sources);
@@ -641,6 +655,7 @@ mod tests {
 				residencies: &self.residencies,
 				parameters: &parameters,
 				traces_rays: true,
+				virtual_shadows: true,
 			};
 			let [opaque, masked, double_sided, double_sided_masked, transparent, impostor] = &mut self.phases;
 			let [opaque_mask, transparent_mask] = &mut self.masks;
@@ -799,6 +814,33 @@ mod tests {
 			}
 		}
 		entities
+	}
+
+	#[test]
+	fn a_billboard_changes_the_camera_draw_but_keeps_the_plant_for_virtual_shadows() {
+		let mut residencies = MeshResidencies::default();
+		residencies.add_mesh(MeshKey::Generated(1), [2, 0]);
+		let entities = plants(1, &residencies);
+		let mut rig = Rig::new(1, 2, residencies);
+		let view = LodView::for_test(0.01);
+		rig.update(&entities, Some(view), false);
+		assert_eq!(rig.mesh_instances[0].flags() & MESH_INSTANCE_FLAG_HIDDEN, 0);
+		assert_ne!(rig.mesh_instances[1].flags() & MESH_INSTANCE_FLAG_HIDDEN, 0);
+
+		let far = view.moved_to(maths_rs::Vec3f::new(0.0, 0.0, -50.0));
+		rig.update(&entities, Some(far), true);
+		let plant = &rig.mesh_instances[0];
+		let billboard = &rig.mesh_instances[1];
+		assert_eq!(plant.level(), 0);
+		assert_ne!(plant.flags() & MESH_INSTANCE_FLAG_HIDDEN, 0);
+		assert_eq!(billboard.flags() & MESH_INSTANCE_FLAG_HIDDEN, 0);
+		assert_eq!(billboard.level(), 3);
+		for (record, casts) in [(plant, true), (billboard, false)] {
+			let mut expected = *record;
+			expected.set_virtual_shadow_caster(casts);
+			assert_eq!(*record, expected);
+			assert_eq!(record.material_index(), 1);
+		}
 	}
 
 	#[test]

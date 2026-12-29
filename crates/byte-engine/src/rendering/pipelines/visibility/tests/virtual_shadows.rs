@@ -2,7 +2,9 @@
 
 use besl::vm::{Buffer, DescriptorBindings, ExecutableProgram, Lane, Place, Texture, Value};
 
-use super::super::shadows::virtual_shadows::{VIRTUAL_SHADOW_LEVELS, VIRTUAL_SHADOW_ORIGIN_BIAS, VIRTUAL_SHADOW_PAGES};
+use super::super::shadows::virtual_shadows::{
+	VIRTUAL_SHADOW_LEVELS, VIRTUAL_SHADOW_MIN_CASTER_TEXELS, VIRTUAL_SHADOW_ORIGIN_BIAS, VIRTUAL_SHADOW_PAGES,
+};
 use super::{asset_program, read_u32, run_workgroup};
 use crate::rendering::shaders::shader_vm_test::{asset_source, compile, empty_image};
 
@@ -69,6 +71,7 @@ impl Pages {
 			("camera", Value::Vec4F([0.0, 0.0, 0.0, 200.0])),
 			("pool_pages_per_row", Value::U32(2)),
 			("pool_pages", Value::U32(4)),
+			("minimum_caster_texels", Value::F32(VIRTUAL_SHADOW_MIN_CASTER_TEXELS)),
 		] {
 			frame.write(field, val).expect(field);
 		}
@@ -250,7 +253,7 @@ fn allocation_takes_free_pages_then_unneeded_ones_then_fails() {
 }
 
 #[test]
-fn allocation_cap_prioritizes_coarser_levels_first() {
+fn allocation_cap_prioritizes_finer_levels_for_detail() {
 	let find_free = program("virtual-shadow-find-free.besl");
 	let allocate = program("virtual-shadow-allocate.besl");
 	let mut pages = Pages::new(&[&find_free, &allocate]);
@@ -276,10 +279,48 @@ fn allocation_cap_prioritizes_coarser_levels_first() {
 	pages.run_lines(&find_free, 4, LINE_WORKGROUP);
 	pages.run_lines(&allocate, 4, LINE_WORKGROUP);
 
-	assert_ne!(pages.entry(coarse_slot) & PAGE_ALLOCATED, 0, "coarsest level must allocate first");
+	assert_ne!(pages.entry(fine_slot) & PAGE_ALLOCATED, 0, "finest (nearby) level must allocate first");
 	assert_ne!(pages.entry(mid_slot) & PAGE_ALLOCATED, 0, "mid level must allocate second");
-	assert_eq!(pages.entry(fine_slot) & PAGE_ALLOCATED, 0, "finest level must defer past cap");
+	assert_eq!(pages.entry(coarse_slot) & PAGE_ALLOCATED, 0, "coarsest level must defer past cap");
 	assert_eq!(read_u32(pages.get("dispatches"), 3), 2, "clear dispatch must match capped total");
+}
+
+#[test]
+fn a_shared_fallback_precedes_detail_and_uses_only_one_allocation() {
+	// One receiver asks for detail first. Two more then need the same slot for coverage.
+	let source = asset_source("visibility/virtual-shadow-mark.besl");
+	let (helpers, _) = source.split_once("main: fn").expect("mark entry point");
+	let mark = compile(&asset_program(
+		&besl::Builtins::new(),
+		&format!(
+			"{helpers}
+main: fn (input: StageInput, pages: VirtualShadowPages) -> void {{
+	let origin: vec4u = pages.page_frame.origin_pages[0];
+	let detail: bool = mark_page(pages, origin, 0, vec2u(1, 0), false);
+	let shared: bool = mark_page(pages, origin, 1, vec2u(2, 0), false);
+	let other: bool = mark_page(pages, origin, 1, vec2u(3, 0), false);
+	let first: bool = mark_page(pages, origin, 1, vec2u(2, 0), true);
+	let second: bool = mark_page(pages, origin, 1, vec2u(2, 0), true);
+}}"
+		),
+	));
+	let find_free = program("virtual-shadow-find-free.besl");
+	let allocate = program("virtual-shadow-allocate.besl");
+	for cap in [1, 2, 3] {
+		let mut pages = Pages::new(&[&mark, &find_free, &allocate]);
+		pages
+			.get_mut("page_frame")
+			.write("max_allocations", Value::U32(cap))
+			.expect("cap");
+		pages.run_lines(&mark, 1, 1);
+		pages.run_lines(&find_free, 4, LINE_WORKGROUP);
+		pages.run_lines(&allocate, 4, LINE_WORKGROUP);
+
+		assert_ne!(pages.entry(LEVEL_SLOTS + 2) & PAGE_ALLOCATED, 0);
+		assert_eq!(pages.entry(1) & PAGE_ALLOCATED != 0, cap >= 2);
+		assert_eq!(pages.entry(LEVEL_SLOTS + 3) & PAGE_ALLOCATED != 0, cap == 3);
+		assert_eq!(read_u32(pages.get("dispatches"), 3), cap);
+	}
 }
 
 #[test]
@@ -511,4 +552,213 @@ main: fn (input: StageInput, sampling: VirtualShadowSampling) -> void {
 	// At exact seam x = 128.0, left half is occluded (0.6 > 0.5) and right half is lit -> exact 0.5 visibility!
 	assert!((sharp_seam - 0.5).abs() < 1e-4, "sharp_seam={sharp_seam}");
 	assert!((soft_seam - 0.5).abs() < 1e-4, "soft_seam={soft_seam}");
+}
+
+#[test]
+fn camera_lod_change_preserves_cached_pages_while_moves_and_hiding_invalidate() {
+	let invalidate = program("virtual-shadow-invalidate.besl");
+	let mut pages = Pages::new(&[&invalidate]);
+	// Light-space identity rotation: world (x, y, z) maps directly to light (x, y, z).
+	// Origin at page (-16, -16) centers world (0, 0) at virtual texel (2048, 2048) -> page (16, 16) in every level.
+	let centered = ORIGIN_BIAS - 16;
+	for level in 0..16 {
+		pages.set_origin(level, [centered; 4]);
+	}
+	{
+		let frame = pages.get_mut("page_frame");
+		for (field, val) in [
+			("light_row_x", Value::Vec4F([1.0, 0.0, 0.0, 0.0])),
+			("light_row_y", Value::Vec4F([0.0, 1.0, 0.0, 0.0])),
+			("light_row_z", Value::Vec4F([0.0, 0.0, 1.0, 0.0])),
+			("changed_first", Value::U32(0)),
+			("changed_end", Value::U32(1)),
+			("instance_count", Value::U32(1)),
+		] {
+			frame.write(field, val).expect(field);
+		}
+	}
+
+	let mut instances = invalidate.array_buffer("mesh_instances", 1);
+	let mut lods = invalidate.array_buffer("primitive_lods", 3);
+	let mut scene_frame = invalidate.buffer("frame");
+	scene_frame
+		.write("shadow_level_error", Value::F32(2.0))
+		.expect("shadow_level_error");
+	let write_lod = |buf: &mut Buffer, idx: usize, min: [f32; 3], ext: [f32; 3], radius: f32, error: f32, coarser: u32| {
+		buf.write(
+			Place::from(idx).member("bounds_min_radius"),
+			Value::Vec4F([min[0], min[1], min[2], radius]),
+		)
+		.expect("bounds_min_radius");
+		buf.write(
+			Place::from(idx).member("bounds_extent_caster"),
+			Value::Vec4F([ext[0], ext[1], ext[2], radius]),
+		)
+		.expect("bounds_extent_caster");
+		buf.write(Place::from(idx).member("error"), Value::F32(error)).expect("error");
+		buf.write(Place::from(idx).member("coarser"), Value::U32(coarser))
+			.expect("coarser");
+	};
+	// Primitive A: LOD 0 (error 0 -> accurate from L0) -> LOD 1 (error 0.03 -> accurate from L4 at 2.0 texel error,
+	// since L3 has tpm=128 -> 3.84 > 2.0 and L4 has tpm=64 -> 1.92 <= 2.0).
+	write_lod(&mut lods, 0, [-0.5, -0.5, -0.5], [1.0, 1.0, 1.0], 0.87, 0.0, 1);
+	write_lod(&mut lods, 1, [-0.48, -0.49, -0.5], [0.97, 0.98, 1.0], 0.85, 0.03, u32::MAX);
+	// Primitive B: distinct coarsest LOD record.
+	write_lod(&mut lods, 2, [-0.48, -0.49, -0.5], [0.97, 0.98, 1.0], 0.85, 0.03, u32::MAX);
+
+	let write_instance = |buf: &mut Buffer, tx: f32, level_word: u32| {
+		buf.write(
+			Place::from(0usize).member("model"),
+			Value::Mat4x3F([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, tx, 0.0, 0.0]),
+		)
+		.expect("model");
+		buf.write(Place::from(0usize).member("level"), Value::U32(level_word))
+			.expect("level");
+		buf.write(Place::from(0usize).member("surface"), Value::Vec2U([0, 0]))
+			.expect("surface");
+	};
+	let mut pc = invalidate.push_constant_buffer();
+	pc.write("mode", Value::U32(0)).expect("mode");
+
+	let mut run = |pages: &mut Pages, instances: &mut Buffer, lods: &mut Buffer| {
+		let mut d = pages.bind(&invalidate);
+		d.bind_buffer("mesh_instances", instances);
+		d.bind_buffer("primitive_lods", lods);
+		d.bind_buffer("frame", &mut scene_frame);
+		d.bind_push_constant(&mut pc);
+		run_workgroup(&invalidate, d, &[Lane::default()]);
+	};
+
+	// Page (16, 16) wraps to slot 0 in level 0 and slot `4 * LEVEL_SLOTS` in level 4.
+	let center_slot_l0 = 0u32;
+	let center_slot_l4 = 4 * LEVEL_SLOTS;
+	let seed_cached_pages = |pages: &mut Pages| {
+		pages.set_entry(center_slot_l0, PAGE_ALLOCATED | 1);
+		pages.set_owner(1, OWNER_ALLOCATED | center_slot_l0);
+		pages.set_entry(center_slot_l4, PAGE_ALLOCATED | 2);
+		pages.set_owner(2, OWNER_ALLOCATED | center_slot_l4);
+	};
+
+	// Frame 1: caster spawns initially at coarse LOD 1 (e.g. before LOD 0 finishes streaming).
+	write_instance(&mut instances, 0.0, 1);
+	run(&mut pages, &mut instances, &mut lods);
+
+	// Frame 2: LOD 0 streams in -> must free inaccurate fine L0 page while preserving already-accurate coarse L4 page.
+	seed_cached_pages(&mut pages);
+	write_instance(&mut instances, 0.0, 0);
+	run(&mut pages, &mut instances, &mut lods);
+	assert_eq!(
+		pages.entry(center_slot_l0),
+		0,
+		"refining from coarse LOD 1 to LOD 0 must refresh inaccurate L0 page"
+	);
+	assert_ne!(
+		pages.entry(center_slot_l4) & PAGE_ALLOCATED,
+		0,
+		"refining from LOD 1 to LOD 0 must preserve already-accurate L4 page"
+	);
+
+	// Frame 3: camera steps static caster from LOD 0 to LOD 1 while still overlapping L0 -> preserves BOTH pages.
+	seed_cached_pages(&mut pages);
+	write_instance(&mut instances, 0.0, 1);
+	run(&mut pages, &mut instances, &mut lods);
+	assert_ne!(
+		pages.entry(center_slot_l0) & PAGE_ALLOCATED,
+		0,
+		"coarsening LOD on a static caster must preserve cached L0 page"
+	);
+	assert_ne!(
+		pages.entry(center_slot_l4) & PAGE_ALLOCATED,
+		0,
+		"coarsening LOD on a static caster must preserve cached L4 page"
+	);
+
+	// Frame 4: camera steps back from LOD 1 to LOD 0 -> L0 still held LOD 0's shadow, so BOTH pages stay preserved.
+	write_instance(&mut instances, 0.0, 0);
+	run(&mut pages, &mut instances, &mut lods);
+	assert_ne!(
+		pages.entry(center_slot_l0) & PAGE_ALLOCATED,
+		0,
+		"returning to LOD 0 while L0 never scrolled out must preserve cached L0 page"
+	);
+
+	// Frame 5: caster actually moves -> must invalidate cached pages.
+	write_instance(&mut instances, 0.5, 0);
+	run(&mut pages, &mut instances, &mut lods);
+	assert_eq!(
+		pages.entry(center_slot_l0),
+		0,
+		"translating a static caster must invalidate cached L0 page"
+	);
+	assert_eq!(
+		pages.entry(center_slot_l4),
+		0,
+		"translating a static caster must invalidate cached L4 page"
+	);
+
+	// Frame 6: caster swaps to a different primitive at the same slot -> must invalidate.
+	write_instance(&mut instances, 0.0, 0);
+	run(&mut pages, &mut instances, &mut lods);
+	seed_cached_pages(&mut pages);
+	write_instance(&mut instances, 0.0, 2);
+	run(&mut pages, &mut instances, &mut lods);
+	assert_eq!(
+		pages.entry(center_slot_l0),
+		0,
+		"replacing a primitive must invalidate cached pages"
+	);
+
+	// Frame 7: caster becomes hidden -> must invalidate its old pages once, then stay quiet while hidden.
+	write_instance(&mut instances, 0.0, 0);
+	run(&mut pages, &mut instances, &mut lods);
+	seed_cached_pages(&mut pages);
+	let hidden_flag = 1u32 << 31;
+	// The camera takes the billboard, but the original remains in the sun's work list.
+	write_instance(&mut instances, 0.0, hidden_flag | 1);
+	let material = Place::from(0usize).member("material");
+	instances.write(material.clone(), Value::U32(1 << 14)).unwrap();
+	run(&mut pages, &mut instances, &mut lods);
+	assert_ne!(pages.entry(center_slot_l0) & PAGE_ALLOCATED, 0);
+	instances.write(material.clone(), Value::U32(0)).unwrap();
+	write_instance(&mut instances, 0.0, hidden_flag);
+	run(&mut pages, &mut instances, &mut lods);
+	assert_eq!(
+		pages.entry(center_slot_l0),
+		0,
+		"hiding a caster must invalidate its old pages"
+	);
+
+	seed_cached_pages(&mut pages);
+	write_instance(&mut instances, 0.0, hidden_flag | 1);
+	run(&mut pages, &mut instances, &mut lods);
+	assert_ne!(
+		pages.entry(center_slot_l0) & PAGE_ALLOCATED,
+		0,
+		"remaining hidden across LOD changes must not invalidate pages"
+	);
+
+	// The visible billboard must not enter the page cache as a second caster.
+	write_instance(&mut instances, 0.0, 2);
+	instances.write(material.clone(), Value::U32(1 << 15)).unwrap();
+	run(&mut pages, &mut instances, &mut lods);
+	assert_ne!(pages.entry(center_slot_l0) & PAGE_ALLOCATED, 0);
+	instances.write(material, Value::U32(0)).unwrap();
+
+	// A 12.5 cm grass clump spans 32 texels at L2, 16 at L3, 8 at L4 and 4 at L5.
+	// Its appearance must invalidate both fallback levels without touching the next coarser page.
+	write_lod(&mut lods, 2, [-0.03125; 3], [0.0625; 3], 0.0625, 0.0, u32::MAX);
+	for level in 2..=5 {
+		let slot = level * LEVEL_SLOTS;
+		pages.set_entry(slot, PAGE_ALLOCATED | (level - 2));
+		pages.set_owner(level - 2, OWNER_ALLOCATED | slot);
+	}
+	write_instance(&mut instances, 0.0, 2);
+	run(&mut pages, &mut instances, &mut lods);
+	for level in 2..=5 {
+		assert_eq!(
+			pages.entry(level * LEVEL_SLOTS) & PAGE_ALLOCATED != 0,
+			level == 5,
+			"level {level}"
+		);
+	}
 }

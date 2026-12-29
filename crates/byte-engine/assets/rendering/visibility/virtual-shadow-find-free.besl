@@ -1,7 +1,5 @@
 // Lists the physical pages a request may take: first empty pages, then unvisited primary pages (skipping static backup
-// pages, which are freed together with their primary page so eviction is race-free). Also compacts per-level new-page
-// requests from `pending_slots` into `slots` in coarse-first order (`level 15` down to `0`), capped by
-// `page_frame.max_allocations`, so moving-camera page bursts never stall a frame while coarser levels always fill first.
+// pages, which are freed together with their primary page so eviction is race-free).
 
 use ::byte_engine::rendering::visibility::layouts::virtual_shadows::*;
 
@@ -17,11 +15,22 @@ main: fn (input: StageInput, pages: VirtualShadowPages) -> void {
 	}
 	when physical == 0 {
 		true => {
-			let total_requested: u32 = 0;
-			for (let lvl: u32 = 0; lvl < VIRTUAL_SHADOW_LEVELS; lvl = lvl + 1) {
-				total_requested = total_requested + min(atomic_load(pages.requests.level_counts[lvl]), VIRTUAL_SHADOW_LEVEL_PAGES);
+			// Mark writes unique coverage slots first. Fill the rest finest-first, skipping those same slots
+			// in the level buckets. With a cap, at most one budget's worth of bucket entries is inspected.
+			let selected: u32 = min(atomic_load(pages.requests.coverage_count), limit);
+			for (let lvl: u32 = 0; lvl < VIRTUAL_SHADOW_LEVELS && selected < limit; lvl = lvl + 1) {
+				let count: u32 = min(atomic_load(pages.requests.level_counts[lvl]), VIRTUAL_SHADOW_LEVEL_PAGES);
+				for (let i: u32 = 0; i < count && selected < limit; i = i + 1) {
+					let slot: u32 = pages.requests.pending_slots[lvl * VIRTUAL_SHADOW_LEVEL_PAGES + i];
+					when (atomic_load(pages.page_table.entries[slot]) & PAGE_COVERAGE) == 0 {
+						true => {
+							pages.requests.slots[selected] = slot;
+							selected = selected + 1;
+						}
+						false => {}
+					}
+				}
 			}
-			let selected: u32 = min(total_requested, limit);
 			let dynamic_requested: u32 = min(atomic_load(pages.requests.dynamic_count), VIRTUAL_SHADOW_TABLE_ENTRIES);
 			pages.requests.total = selected;
 			pages.requests.dynamic_total = dynamic_requested;
@@ -50,31 +59,6 @@ main: fn (input: StageInput, pages: VirtualShadowPages) -> void {
 			return;
 		}
 		false => {}
-	}
-	// Compact up to `limit` new-page requests from coarsest level (`15`) down to finest (`0`) into `requests.slots`.
-	for (let r: u32 = physical; r < limit; r = r + pool_pages) {
-		let rem: u32 = r;
-		let found: bool = false;
-		for (let step: u32 = 0; step < VIRTUAL_SHADOW_LEVELS; step = step + 1) {
-			let lvl: u32 = (VIRTUAL_SHADOW_LEVELS - 1) - step;
-			let count: u32 = min(atomic_load(pages.requests.level_counts[lvl]), VIRTUAL_SHADOW_LEVEL_PAGES);
-			when rem < count {
-				true => {
-					pages.requests.slots[r] = pages.requests.pending_slots[lvl * VIRTUAL_SHADOW_LEVEL_PAGES + rem];
-					found = true;
-					break;
-				}
-				false => {
-					rem = rem - count;
-				}
-			}
-		}
-		when found == false {
-			true => {
-				break;
-			}
-			false => {}
-		}
 	}
 	let owner: u32 = atomic_load(pages.page_owners.owners[physical]);
 	when (owner & OWNER_ALLOCATED) == 0 {

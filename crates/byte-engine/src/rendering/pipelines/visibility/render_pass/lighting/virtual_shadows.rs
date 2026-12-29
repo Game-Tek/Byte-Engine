@@ -28,7 +28,6 @@ use super::super::super::shadows::virtual_shadows::{
 };
 use super::super::min_depth_pyramid::{ScreenViewData, screen_view_data};
 use super::super::{OcclusionPhase, Pipelines, opaque_layer_pipelines, record_meshlet_dispatches};
-use crate::rendering::lighting::csm::MIN_CASTER_TEXELS;
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::render_pass::RenderPassFunction;
 use crate::rendering::shaders::set_layout::SetLayouts;
@@ -132,7 +131,7 @@ impl VirtualShadowMaps {
 		let page_static = context.build_buffer::<[u32; TABLE_ENTRIES]>(device("Virtual Shadow Static Page Table"));
 		let page_owners = context.build_buffer::<[u32; TABLE_ENTRIES]>(device("Virtual Shadow Page Owners"));
 		let page_origins = context.build_buffer::<[f32; TABLE_ENTRIES]>(device("Virtual Shadow Page Origins"));
-		// Selected total, dynamic count/total, pad, 16 per-level counts, then selected/dynamic/pending slot arrays.
+		// Selected total, dynamic count/total, coverage count, 16 per-level counts, then selected/dynamic/pending slot arrays.
 		let requests = context.build_buffer::<[u32; 4 + VIRTUAL_SHADOW_LEVELS + 3 * TABLE_ENTRIES]>(device(
 			"Virtual Shadow Page Requests",
 		));
@@ -316,6 +315,7 @@ impl VirtualShadowMaps {
 			data.free_all = 1;
 		}
 		let changed_records = data.changed_end.saturating_sub(data.changed_first);
+		let minimum_caster_extent = 2.0 * data.minimum_caster_texels / VIRTUAL_SHADOW_RESOLUTION as f32;
 		*frame.map(self.frame) = data;
 		*frame.map(mark.view) = screen_view_data(sink, sink.extent());
 
@@ -331,7 +331,6 @@ impl VirtualShadowMaps {
 		// Masked casters draw through the masked virtual shadow coverage shader so foliage casts crisp shadows.
 		// Impostors cast no page shadow, since drawn solid they would cast their proxy box's.
 		let draw_pipelines = opaque_layer_pipelines([solid, double_sided], masked_pipelines);
-		let minimum_caster_extent = 2.0 * MIN_CASTER_TEXELS / VIRTUAL_SHADOW_RESOLUTION as f32;
 
 		Some(move |c: &mut ghi::implementation::CommandBufferRecording| {
 			use ghi::submission::command_buffer::{

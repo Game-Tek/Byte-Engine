@@ -16,7 +16,7 @@ View: struct {
 // One instance the frame draws. `level` holds the index of the instance's `PrimitiveLod` in bits 0-23 and flags in bits
 // 24-31: bit 24 marks a double-sided material, bit 25 a deformed instance, which skinning posed or displacement moved
 // this frame, and bits 26-30 hold one plus the instance's lightmap slot, or zero when no lightmap lights it. `material`
-// holds the material table index in bits 0-15 and the first entry of the instance's dynamic material parameters in
+// holds the material index in bits 0-13, VSM visibility in bits 14-15, and the first entry of the instance's parameters in
 // `material_parameters` in bits 16-31. `surface` is a deformed instance's own first vertex in `x`, which replaces its
 // level's `vertex_base`, and in `y` how far its vertices may leave its level's bounds, in millimeters, or
 // `UNBOUNDED_DEFORMATION`. For a lightmapped instance it is the rectangle its lightmap UVs map into, as 0.16
@@ -115,7 +115,10 @@ meshlet_packed_counts: fn (meshlet: Meshlet) -> u32 {
 // Masks the `PrimitiveLod` index out of `MeshInstance::level`.
 MESH_INSTANCE_LEVEL_MASK: const u32 = 8388607;
 // Masks the material table index out of `MeshInstance::material`.
-MESH_INSTANCE_MATERIAL_MASK: const u32 = 65535;
+MESH_INSTANCE_MATERIAL_MASK: const u32 = 16383;
+// Camera LOD handoff overrides in the material word. The high half still names the parameter block.
+VSM_ORIGINAL: const u32 = 16384;
+VSM_REPLACEMENT: const u32 = 32768;
 // `MeshInstance::level` flag of a mirroring model matrix (negative 3x3 determinant): mesh shaders swap each triangle's
 // winding without recomputing `dot(cross(model[0], model[1]), model[2])` per triangle.
 MESH_INSTANCE_FLAG_MIRRORED: const u32 = 8388608;
@@ -129,8 +132,14 @@ MESH_INSTANCE_FLAG_DEFORMED: const u32 = 33554432;
 // keeps it and all its meshlets.
 UNBOUNDED_DEFORMATION: const u32 = 4294967295;
 // `MeshInstance::level` flag of an instance that isn't drawn from where the camera is: another primitive of its mesh has
-// taken its place, or it hasn't taken over yet. It gets no work items. Rays still read its record.
+// taken its place, or it hasn't taken over yet. Rays and virtual shadows can still read its record.
 MESH_INSTANCE_FLAG_HIDDEN: const u32 = 2147483648;
+
+// Both invalidation and the draw list must see the same caster through camera billboard changes.
+casts_virtual_shadow: fn (level: u32, material: u32) -> bool {
+	return (material & VSM_REPLACEMENT) == 0 && ((level & MESH_INSTANCE_FLAG_HIDDEN) == 0 || (material & VSM_ORIGINAL) != 0);
+}
+
 // The most meshlets an instance draws for them to share task workgroups with other instances' meshlets, one work
 // item each. A larger instance takes an item for every 32 of its meshlets.
 SHARED_INSTANCE_MESHLETS: const u32 = 16;

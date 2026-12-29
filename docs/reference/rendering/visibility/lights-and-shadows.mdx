@@ -151,17 +151,18 @@ frames until something changes it.
 | Virtual shadow map rule | Value |
 | --- | --- |
 | Levels | 16. Level l spans `render.directional-shadows.first-level-size` × 2<sup>l</sup> meters per side, 4 m by default, and its texels measure that span over 4,096. |
-| Placement | Each level looks along the direction the light travels. It's centered on the first sink's camera across the light, snapped to whole pages, and its depth range reaches 1,000 m toward the light and 1,000 m away from it, from the camera's position along the light. |
+| Placement | Each level looks along the direction the light travels. Its center snaps to whole pages around the first camera and shifts toward the visible frustum with a narrow lens. Its depth range reaches 1,000 m toward the light and 1,000 m away from it, from the camera's position along the light. |
 | Depth | 32-bit, larger toward the light: depth in 0 through 1 times 4,294,967,040, truncated. |
 | Reach | A receiver farther than `render.directional-shadows.distance` from the camera gets no sun shadow and needs no pages. |
-| Receiver level | ceil(log<sub>2</sub>(d × b / (0.4375 × s))), held between 0 and 15, where d is the receiver's distance from the camera, s the first level's size, and b `render.directional-shadows.level-bias`. |
+| Receiver level | ceil(log<sub>2</sub>(d × b / (0.4375 × s))), held between 0 and 15, where d is the receiver's distance from the camera and s the first level's size. The bias b starts at `render.directional-shadows.level-bias`. Below a 75° vertical field of view, a perspective camera reduces b according to the lens and the width of the frustum across the light. |
 | Needed pages | Each opaque receiver of the first sink needs, in its level and in the next two coarser levels up to level 15, every page holding a texel within 16 texels of the receiver on both axes. |
+| New pages | Up to 48 per frame. A receiver missing pages at every requested level gets priority for coverage at its coarsest requested level. Remaining pages go to finer levels first. |
 | Page pool | `render.directional-shadows.pool-pages` pages, 4,096 by default, at 64 KiB each. A needed page without depth takes a free page, then a page no receiver needed this frame. When none is left, it stays without depth this frame and is needed again the next. |
-| Cached pages | A page keeps its depth until its level moves so that the page leaves the level's square; the light's direction changes, which empties every page; an instance whose bounding sphere, before or after, reaches into the page appears, disappears, moves, changes the detail level it draws, or becomes drawable; or another page takes its memory. A deformed instance empties every page its bounding sphere reaches into in each frame it's drawn, since its vertices may move every frame. A page without depth is drawn again in the frame a receiver needs it. |
+| Cached pages | Pages stay until they leave their level, the light turns, the pool reuses their memory, or a caster changes their depth. A change to a finer mesh refreshes only levels where the previous mesh lacked detail. Moving vertices can update their shadow over cached static depth. |
 | Depth across moves | A page's depth holds while the camera moves along the light: receivers compare against it from where its level stood along the light when the page was drawn. |
-| Casters | Opaque and masked instances, at least 32 of the level's texels across. Masked instances cast as if opaque. |
+| Casters | Opaque and masked instances at least 8 texels across at that level. Masked instances cast through their opacity mask. When a billboard replaces a mesh for the camera, the original mesh keeps casting the virtual shadow. |
 | Holding a receiver | A level holds a receiver that lies at least 26 texels inside its square, so everything the sampler reads lies inside it, within its depth range, and whose needed pages in that level all hold depth. |
-| Receiver's level | The first level, from the one the receiver level rule gives up to two coarser, that holds the receiver. When none does, the receiver gets no sun shadow. |
+| Receiver's level | The first level that holds the receiver, starting at its receiver level and checking progressively coarser levels, including cached levels beyond the three requested. When none does, the receiver gets no sun shadow. |
 | Search level | The first level, from the receiver's, where the penumbra of an occluder 2 m above the receiver spans at most 12 of its texels and that holds the receiver; otherwise the receiver's level. |
 | Receiver, penumbra width, penumbra filter | As for cascades, with the level in the cascade's place. |
 | Receiver plane | As for cascades, but moved toward the sun by 5 mm plus half a texel of the level. |

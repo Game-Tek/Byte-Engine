@@ -1905,6 +1905,7 @@ impl VisibilityWorld {
 			residencies: &self.mesh_residencies,
 			parameters: &self.material_parameters,
 			traces_rays: self.acceleration_structures.is_some(),
+			virtual_shadows: self.virtual_shadow_maps.enabled(),
 		};
 
 		let lanes = rebuild_lanes(sources.entities.slots_len(), self.settings.instance_rebuild_lanes());

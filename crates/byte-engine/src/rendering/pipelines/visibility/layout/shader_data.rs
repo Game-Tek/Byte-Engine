@@ -14,7 +14,7 @@ pub struct ShaderMeshInstance {
 	pub(crate) model: Mat4x3f,
 	/// The [`ShaderPrimitiveLod`](super::super::layout::ShaderPrimitiveLod) the instance draws in bits 0-22, and flags such as [`MESH_INSTANCE_FLAG_MIRRORED`] and [`MESH_INSTANCE_FLAG_DOUBLE_SIDED`] above it.
 	level: u32,
-	/// Material table index (bits 0..16) and dynamic parameter block offset (bits 16..32); see [`super::super::materials::material_parameters`].
+	/// Material table index (bits 0..14), virtual shadow visibility (bits 14..16) and dynamic parameter block offset (bits 16..32); see [`super::super::materials::material_parameters`].
 	material: u32,
 	/// Posed skinned first vertex (word 0) or lightmapped [`InstanceLightmap::rectangle`].
 	surface: [u32; 2],
@@ -75,7 +75,13 @@ impl ShaderMeshInstance {
 			block <= u16::MAX as u32,
 			"Parameter block {block} does not fit an instance record."
 		);
-		self.material = self.material_index() | block << 16;
+		self.material = (self.material & u16::MAX as u32) | block << 16;
+	}
+
+	/// Keeps a camera LOD handoff from changing which primitive casts into the sun's page cache.
+	pub(crate) fn set_virtual_shadow_caster(&mut self, casts: bool) {
+		self.material &= !(VSM_ORIGINAL | VSM_REPLACEMENT);
+		self.material |= if casts { VSM_ORIGINAL } else { VSM_REPLACEMENT };
 	}
 
 	/// Lights the instance with `lightmap`, or with none for [`InstanceLightmap::NONE`].
@@ -104,7 +110,10 @@ impl ShaderMeshInstance {
 /// Masks the level index out of [`ShaderMeshInstance::level`]; the shaders spell it `MESH_INSTANCE_LEVEL_MASK`.
 const MESH_INSTANCE_LEVEL_MASK: u32 = (1 << 23) - 1;
 /// Masks the material table index out of [`ShaderMeshInstance::material`]; the shaders spell it `MESH_INSTANCE_MATERIAL_MASK`.
-const MESH_INSTANCE_MATERIAL_MASK: u32 = u16::MAX as u32;
+const MESH_INSTANCE_MATERIAL_MASK: u32 = (1 << 14) - 1;
+const VSM_ORIGINAL: u32 = 1 << 14;
+const VSM_REPLACEMENT: u32 = 1 << 15;
+const _: () = assert!(super::MAX_MATERIALS <= MESH_INSTANCE_MATERIAL_MASK as usize + 1);
 /// Where [`ShaderMeshInstance::level`] holds one plus the instance's lightmap slot, or zero when no lightmap lights it.
 const MESH_LIGHTMAP_SHIFT: u32 = 26;
 const MESH_LIGHTMAP_MASK: u32 = 0b1_1111;
@@ -636,6 +645,17 @@ mod tests {
 		);
 		assert_eq!(local & LightData::VIRTUAL_SHADOW_FLAG, 0);
 		assert_eq!((local >> LightData::BLINDS_SHIFT) & 0xFF, 0);
+	}
+
+	#[test]
+	fn shadow_visibility_survives_parameter_updates_without_changing_material() {
+		let mut mesh = ShaderMeshInstance::new(Default::default(), 1023);
+		mesh.set_virtual_shadow_caster(true);
+		mesh.set_parameter_block(65535);
+		assert_eq!(mesh.material, 0xffff_43ff);
+		mesh.set_virtual_shadow_caster(false);
+		assert_eq!(mesh.material, 0xffff_83ff);
+		assert_eq!(mesh.material_index(), 1023);
 	}
 
 	#[test]

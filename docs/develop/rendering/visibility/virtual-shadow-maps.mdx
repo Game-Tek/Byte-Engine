@@ -52,8 +52,8 @@ doubles the side of the one before it. Each level is cut into 32 × 32 pages of
 
 - **Page table:** 16,384 `u32` entries, 32 × 32 per level. An entry holds the
   physical page in bits 0 to 15, and the flags `ALLOCATED` (bit 31),
-  `REQUESTED` (30), `DYNAMIC_DIRTY` (29), `DIRTY` (28), `VISITED` (27), and
-  `STATIC_DIRTY` (26).
+  `REQUESTED` (30), `DYNAMIC_DIRTY` (29), `DIRTY` (28), `VISITED` (27),
+  `STATIC_DIRTY` (26), and `COVERAGE` (25).
 - **Static page table:** 16,384 `u32` entries (`page_static`), each holding an
   optional backup physical page containing pure static depth (`PAGE_ALLOCATED`
   and its physical index) so dynamic updates can restore static depth without
@@ -72,6 +72,12 @@ doubles the side of the one before it. Each level is cut into 32 × 32 pages of
 - **Caster bounds and levels:** per instance record, the world bounding sphere
   and level word the invalidation last saw.
 
+For a narrow lens, project the camera frustum into light space and bound
+each axis by the receiver distance. Include the eye so that coarser levels
+also cover receivers that need a fallback. Use the wider of the two projected
+spans to limit how much the lens can increase detail. Marking and sampling
+share this distance scale. The shadow range in meters stays the same.
+
 Each level's view snaps to whole pages of its own world-fixed grid, so moving
 the camera scrolls pages instead of moving texels. The table addresses pages
 toroidally: grid page `p` sits in slot `p mod 32`. Grid coordinates carry a
@@ -89,23 +95,32 @@ where cascades record their fit:
    `page_static` backup), or every page when the sun turned or masked material
    textures refined to finer detail, and clears every page's per-frame flags.
 2. **Invalidate:** for each instance record the CPU rewrote since the stage last
-   recorded, and each record that appeared or left, compares its world bounds
-   and level word with the stored ones. Static changes free pages (and their
+   recorded, and each record that appeared or left, walks its detail chain to
+   the primitive's always-resident coarsest `PrimitiveLod` and compares its
+   canonical world bounds and shadow-affecting flags (`MIRRORED`, `DOUBLE_SIDED`,
+   `DEFORMED`, plus visibility) with the stored ones. When the camera swaps a
+   plant for a billboard, both invalidation and drawing keep the original
+   plant as the caster at a resident level. Coarsening a static
+   caster's detail level never frees cached pages, and refining it frees only
+   levels finer than the previous detail level's `shadow_level_error` threshold
+   so newly streamed detail replaces stale coarse shadows without evicting
+   already-accurate coarser levels. Real static changes (moves, spawns,
+   removals, visibility toggles, or primitive swaps) free pages (and their
    backups) under the old and new bounds. Deformed casters mark covered cached
    pages `DYNAMIC_DIRTY` without freeing them at levels where the caster stays
    dynamic (displacement bound above 12 texels, or unbounded).
-3. **Mark:** processes screen depth in 2 × 2 quads, assigns each receiver within
-   the shadow distance its level, and sets `REQUESTED` and `VISITED` on the
-   pages it needs (marking `page_static` backup owners `VISITED` too so they
-   aren't evicted). Unallocated pages append to per-level request buckets
-   (`pending_slots`); cached pages marked `DYNAMIC_DIRTY` append to the
-   dynamic-request list.
-4. **Find free:** lists the free physical pages, then the unvisited non-backup
-   pages, compacts up to `max_allocations` (32 per frame) new-page requests
-   coarse-first (`level 15` down to `0`) into `requests.slots`, initializes the
-   shared `alloc_cursor`, and writes four indirect dispatch records (`allocate`,
-   `clear`, `prepare-dynamic`, `cells`). Deferred fine-level pages fall back to
-   already-allocated coarser levels until later frames allocate them.
+3. **Mark:** reads screen depth in 2 × 2 quads and marks each receiver's
+   pages at up to three levels. Missing pages enter per-level buckets.
+   If neither finer level has the full set of pages the receiver needs,
+   Mark puts the missing pages of its last candidate at the front of
+   `requests.slots`. The `COVERAGE` flag lets several receivers share one
+   request, even if another receiver asked for that page as detail first.
+   Cached pages marked `DYNAMIC_DIRTY` enter the dynamic request list.
+4. **Find free:** lists free physical pages and unvisited primary pages.
+   Coverage gets first claim on the 48 new pages per frame. Find free fills
+   the remaining slots from the finest level up, skipping pages already
+   queued for coverage. It sets `alloc_cursor` and writes the indirect
+   dispatch records for `allocate`, `clear`, `prepare-dynamic`, and `cells`.
 5. **Allocate:** assigns each new request a physical page, records its origin,
    and flags it `DIRTY | STATIC_DIRTY`.
 6. **Clear:** zeroes each newly allocated page using 256-thread coalesced row
@@ -195,11 +210,14 @@ Transparent receivers and the fog march don't sample the map yet: the
 virtual sun's light record sets its `virtual_shadow` flag, and both skip the
 sun's shadow where it's set.
 
-## Levels share the cascades' cull and filter
+## Keep small casters on fallback levels
 
-Each level skips small casters as a cascade does, through the
-`minimum_caster_extent` push constant at 2 × 32 / 4,096; see
-[Cascades skip small casters](/docs/develop/rendering/visibility/shadow-maps#cascades-skip-small-casters).
+A grass clump that spans 32 texels at the receiver's level spans 16 and
+8 texels on the next two levels. Applying the [cascade cutoff](/docs/develop/rendering/visibility/shadow-maps#cascades-skip-small-casters)
+to those levels would drop its shadow as soon as the receiver needed a
+fallback. Virtual maps keep casters down to 8 texels across. Page
+invalidation reads the same diameter the draw uses to cull casters.
+
 The penumbra width, tent, and level fade follow the cascades' filter, see
 [Sun penumbrae read every texel under their filter](/docs/develop/rendering/visibility/shadow-maps#sun-penumbrae-read-every-texel-under-their-filter).
 Levels are exactly twice as coarse as the one before, so the choice between

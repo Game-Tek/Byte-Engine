@@ -301,7 +301,7 @@ impl HelperToggle {
 enum Reach {
 	/// The selected entity. These entries are listed only while there is one.
 	Selection,
-	/// Anything else, which the search and recent use alone rank.
+	/// Anything else, which the search alone ranks.
 	Everything,
 }
 
@@ -717,8 +717,13 @@ impl State {
 	}
 
 	/// Finds the results for the search, as the console finds entities by name, and highlights the best one. An
-	/// empty search lists the recently used entries first, then the rest in order. Entries that act on something more
-	/// specific come before either; see [`Reach`].
+	/// empty search lists the recently used entries first, in the order they were used, then the rest. Entries that act
+	/// on something more specific, see [`Reach`], come first among the search's results, and first among the rest of an
+	/// empty search's.
+	///
+	/// The history always wins over [`Reach`]: an entry used last leads an empty search even when another, such as
+	/// `Focus selection`, acts on the selection. [`Reach`] only favors entries while searching, and among the entries
+	/// the history doesn't order.
 	pub(crate) fn find(&mut self) {
 		self.highlight = 0;
 		self.revision += 1;
@@ -727,15 +732,20 @@ impl State {
 			self.results = vec![what.entry(folder, &self.search, &self.entries)];
 			return;
 		}
-		let mut found: Vec<usize> = if self.search.trim().is_empty() {
-			let rest = (0..self.entries.len()).filter(|index| !self.recent.contains(index));
+		let rank = |index: &usize| self.entries[*index].rank(&self.search);
+		let found: Vec<usize> = if self.search.trim().is_empty() {
+			// The history must always be respected: what was used leads in the order it was used, whatever its reach.
+			// Only the entries it doesn't name are ranked by reach.
+			let mut rest: Vec<usize> = (0..self.entries.len()).filter(|index| !self.recent.contains(index)).collect();
+			rest.sort_by_key(rank);
 			self.recent.iter().copied().chain(rest).collect()
 		} else {
 			let labels: Vec<&str> = self.entries.iter().map(|entry| entry.label.as_str()).collect();
-			fuzzy_find(&labels, &self.search)
+			let mut found = fuzzy_find(&labels, &self.search);
+			// The sort is stable, so entries of one level keep the order the search gave them.
+			found.sort_by_key(rank);
+			found
 		};
-		// The sort is stable, so entries of one level keep the order that the search and recent use gave them.
-		found.sort_by_key(|&index| self.entries[index].rank(&self.search));
 		self.results = found
 			.into_iter()
 			.take(MAX_ROWS)
@@ -1042,11 +1052,34 @@ mod tests {
 			state.find();
 			state.results[0].label.clone()
 		};
-		for search in ["", "focus", "foc", "sel", "focus sel"] {
+		for search in ["focus", "foc", "sel", "focus sel"] {
 			assert_eq!(first(search), "Focus selection", "'{search}'");
 		}
 		assert_eq!(first("fen"), "fence.glb", "its letters are only scattered over the command");
 		assert_eq!(first("focus en"), "Focus an entity");
+	}
+
+	#[test]
+	fn an_empty_search_keeps_the_history_ahead_of_what_acts_on_the_selection() {
+		let entries: Vec<Entry> = [Entry::new("fence.glb", Kind::Mesh), Entry::new("focus.png", Kind::Texture)]
+			.into_iter()
+			.chain(Entry::focus(true))
+			.collect();
+		let labels_of = |recent: &[Recent]| -> Vec<String> {
+			let state = State::new(Scope::All, entries.clone(), recent);
+			labels(&state).into_iter().map(str::to_owned).collect()
+		};
+		assert_eq!(
+			labels_of(&[]),
+			["Focus selection", "fence.glb", "focus.png", "Focus an entity"],
+			"without a history, what acts on the selection leads"
+		);
+		let recent = [Recent::new(&entries[1])];
+		assert_eq!(
+			labels_of(&recent),
+			["focus.png", "Focus selection", "fence.glb", "Focus an entity"],
+			"the entry used last leads, and the selection's comes first among the rest"
+		);
 	}
 
 	#[test]

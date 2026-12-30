@@ -5325,8 +5325,11 @@ mod tests {
 
 		runtime.ui.engine.ctx_mut().select_one(lamp);
 		assert_eq!(offered(&mut runtime, Scope::Place, ""), [], "they place nothing");
-		// Finding was used last, but the selection matters more.
+		// Finding was used last, and the history always leads an empty search, even over what acts on the selection.
 		let entries = offered(&mut runtime, Scope::All, "");
+		assert_eq!(kinds(&entries), [Kind::FindEntity, Kind::Focus]);
+		// A search favors what acts on the selection.
+		let entries = offered(&mut runtime, Scope::All, "focus");
 		assert_eq!(kinds(&entries), [Kind::Focus, Kind::FindEntity]);
 		let entry = &entries[0];
 		runtime.state.open_palette(&mut runtime.ui.engine, None, Scope::All);

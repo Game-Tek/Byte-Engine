@@ -119,7 +119,7 @@ impl CommandBufferRecording<'_> {
 
 	/// Returns the copy of each descriptor set this recording binds: its frame's, or the one recordings outside frames
 	/// share.
-	fn copy_key(&self) -> crate::backends::vulkan::descriptor_set::CopyKey {
+	pub(super) fn copy_key(&self) -> crate::backends::vulkan::descriptor_set::CopyKey {
 		match self.frame_key {
 			Some(frame_key) => crate::backends::vulkan::descriptor_set::CopyKey::Frame {
 				sequence: frame_key.sequence_index,
@@ -157,7 +157,7 @@ impl CommandBufferRecording<'_> {
 	///
 	/// Panics when the recording belongs to no frame, or when no set is bound for a set whose resources the pipeline
 	/// uses.
-	fn ensure_descriptor_bindings(&mut self) {
+	pub(super) fn ensure_descriptor_bindings(&mut self) {
 		if !self.descriptor_bindings_dirty {
 			return;
 		}

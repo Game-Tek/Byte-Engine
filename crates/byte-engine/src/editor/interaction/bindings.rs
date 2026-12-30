@@ -514,6 +514,13 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 		|editor, engine| editor.focus(engine),
 	)
 	.listed_as(Kind::Focus),
+	// In a mesh's window, F frames the mesh again: as it opened, between the drawers, which show again.
+	&runs(
+		&[Key::F],
+		"Reframe mesh",
+		|s| !s.scene && matches!(s.top(), Some(Layer::Mesh(_))),
+		|_, engine| engine.ctx_mut().queue(crate::editor::shell::ShellAction::ReframePreview),
+	),
 	&runs(
 		&[Key::Slash],
 		"Search the scene",

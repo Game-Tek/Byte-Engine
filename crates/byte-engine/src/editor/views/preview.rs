@@ -198,6 +198,12 @@ impl Framing {
 		self.distance = (self.distance * ZOOM_STEP.powf(steps)).clamp(nearest, farthest);
 	}
 
+	/// Takes back every turn and zoom, so the subject shows as it did when its window opened, before [`Self::fit`].
+	pub(crate) fn reset(&mut self) {
+		self.spin = Orientation::default();
+		self.distance = self.radius * FRAMING;
+	}
+
 	/// Moves the camera back until the subject shows at most `width` pixels wide in a picture `height` pixels high, as far
 	/// as a zoom goes, so a wide subject starts out between the drawers.
 	pub(crate) fn fit(&mut self, width: f32, height: f32) {

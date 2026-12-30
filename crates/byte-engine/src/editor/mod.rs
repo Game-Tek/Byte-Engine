@@ -2509,7 +2509,7 @@ impl EditorState {
 	}
 
 	/// Drains queued UI→Editor commands from `engine`.
-	fn drain_actions(&mut self, engine: &mut Engine<Shell>, window: Option<Handle>, preview: Option<&mut ResourcePreview>) {
+	fn drain_actions(&mut self, engine: &mut Engine<Shell>, window: Option<Handle>, mut preview: Option<&mut ResourcePreview>) {
 		if engine.ctx().pending.is_empty() {
 			return;
 		}
@@ -2665,6 +2665,15 @@ impl EditorState {
 					turn = Some((turn.map_or(from, |(start, _)| start), to));
 				}
 				shell::ShellAction::ZoomPreview(delta) => zoom += delta,
+				shell::ShellAction::ReframePreview => {
+					// Undoes what came before it in this drain too, so the preview ends where it opened.
+					(turn, zoom) = (None, 0.0);
+					if let Some(preview) = preview.as_deref_mut() {
+						preview.framing.reset();
+						// The next step fits it between the drawers again, whose room it then leaves them.
+						(preview.fitted, preview.dirty) = (false, true);
+					}
+				}
 				shell::ShellAction::TogglePause => self.toggle_pause(engine),
 				shell::ShellAction::StepFrame => self.step_frame(engine),
 				shell::ShellAction::ToggleSnap => self.toggle_snap(engine),

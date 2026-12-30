@@ -97,6 +97,9 @@ pub(crate) enum ShellAction {
 	CopyText(String),
 	TurnPreview([f32; 2], [f32; 2]),
 	ZoomPreview(f32),
+	/// Takes the window's preview back to how it opened: unturned, and far enough that the subject fits between the
+	/// drawers, which then show again.
+	ReframePreview,
 	TogglePause,
 	StepFrame,
 	ToggleSnap,

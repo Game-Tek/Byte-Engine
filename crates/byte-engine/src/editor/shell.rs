@@ -210,6 +210,9 @@ pub struct Shell {
 	pub(crate) swatch_revision: u64,
 	/// Index into `swatches` currently hovered in the color picker grid, shown in the swatch caption.
 	pub(crate) hovered_swatch: Option<usize>,
+	/// Whether a light's color picker (its sliders and swatches) is open. The shell keeps it, since switching a light
+	/// between Kelvin and RGB declares its settings block again.
+	pub(crate) color_picker_open: bool,
 }
 
 impl Shell {
@@ -263,6 +266,7 @@ impl Shell {
 			swatches: Vec::new(),
 			swatch_revision: 0,
 			hovered_swatch: None,
+			color_picker_open: false,
 		}
 	}
 

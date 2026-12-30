@@ -1,8 +1,11 @@
-//! Interactive light color controls (swatch, Kelvin/RGB switcher, indented color sub-card with Temperature or Hex +
-//! RGB fields and collapsible spectrum/Hue/Saturation picker), intensity unit switcher (Lumens / Candela / Lux / Nits
-//! / IES profile), and IES profile field for the entity drawer.
+//! Interactive light color controls (swatch, Kelvin/RGB switcher, Temperature or Hex + RGB rows, project palette, and
+//! the collapsible spectrum/Hue/Saturation picker), intensity unit switcher (Lumens / Candela / Lux / Nits / IES
+//! profile), and IES profile field for the entity drawer. Every row stands on the drawer's label and control columns,
+//! so its value ends where the other rows' values do.
 
-use super::{Shell, ShellAction, docs, model_settings, setting_field, setting_field_with_caption, typing};
+use super::{
+	ROW_LABEL_WIDTH, Shell, ShellAction, docs, model_settings, setting_field, setting_field_with_caption, typing,
+};
 use crate::editor::interaction::bindings::Key as HeldKey;
 use crate::editor::kit;
 use crate::editor::kit::theme::{
@@ -20,16 +23,12 @@ use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
 use crate::ui::{ConcreteLayer, LinearGradient, Sizing, flow};
 use crate::utils::RGBA;
-use crate::utils::r#async::select;
+use crate::utils::r#async::{FusedFuture, FutureExt as _, select};
 
 /// Width of the color swatch button beside the Color mode dropdown.
 const SWATCH_WIDTH: f32 = 26.0;
 /// Gap between the color swatch and the Color mode dropdown.
 const SWATCH_GAP: f32 = 4.0;
-/// Inner padding of the Color sub-card.
-const CARD_PAD: f32 = 8.0;
-/// Width of the short label column inside the Color sub-card (`Kelvin`, `Hex`, `RGB`).
-const CARD_LABEL_WIDTH: f32 = 46.0;
 /// Total height of a draggable glassy spectrum slider row (leaves room for the floating glass knob).
 const SLIDER_HEIGHT: f32 = 20.0;
 /// Height of the gradient track inside a spectrum slider row.
@@ -40,8 +39,8 @@ const KNOB_HEIGHT: f32 = 18.0;
 /// Height of a preset temperature swatch button.
 const PRESET_HEIGHT: f32 = 16.0;
 
-/// Declares the light color group (swatch, Kelvin/RGB switcher, indented color card), intensity unit switcher,
-/// and optional IES profile field at the top of a light's settings block.
+/// Declares the light color group (swatch, Kelvin/RGB switcher, and the rows of the chosen mode), intensity unit
+/// switcher, and optional IES profile field at the top of a light's settings block.
 pub(super) async fn declare(rows: &mut EvaluationContext<Shell>, width: f32, allows_ies: bool, is_ies: bool) {
 	rows.element("light_color")
 		.component(async move |ctx| color_controls(ctx, width).await)
@@ -90,20 +89,26 @@ fn primary_swatch(shell: &Shell) -> RGBA {
 		.unwrap_or(hex(0x666870, 1.0))
 }
 
-/// Color row (clickable swatch + Kelvin/RGB mode dropdown) with an indented sub-card holding its numeric inputs
-/// (`Temperature` or `Hex` + `RGB`) and collapsible visual sliders + presets.
+/// The width of the label column of a row whose control has the drawer's usual width, so every value in the light's
+/// block ends where the other rows' values do.
+fn label_width(width: f32) -> f32 {
+	width - model_settings::CONTROL_WIDTH
+}
+
+/// Color row (clickable swatch + Kelvin/RGB mode dropdown) followed by the rows of the chosen mode: its numeric
+/// inputs (`Temperature`, or `Hex` + `RGB`), the project palette, and, while the picker is open, its sliders and
+/// swatches.
 async fn color_controls(ctx: &mut EvaluationContext<Shell>, width: f32) {
-	let label_width = width - model_settings::CONTROL_WIDTH;
 	let mut group = ctx
 		.element("group")
-		.container(|c| c.width(width.into()).height(Sizing::fit()).flow(flow::column_with_gap(6)))
+		.container(|c| c.width(width.into()).height(Sizing::fit()).flow(flow::column_with_gap(kit::BLOCK_GAP)))
 		.await;
 	let mut line = docs::labelled_row(
 		&mut group,
 		"Color",
 		"reference/rendering/lighting#color",
 		[width, FIELD_HEIGHT],
-		label_width,
+		label_width(width),
 	)
 	.await;
 	let mut control = line
@@ -131,11 +136,10 @@ async fn color_controls(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	let select_width = model_settings::CONTROL_WIDTH - SWATCH_WIDTH - SWATCH_GAP;
 	let mut mode_select = kit::Select::declare(&mut control, "mode", select_width, |c| c.label("Color mode")).await;
 
-	let mut card_slot: Option<EvaluationContext<Shell>> = None;
-	let mut card_state: Option<(ColorMode, bool)> = None;
-	let mut picker_open = false;
+	let mut rows_slot: Option<EvaluationContext<Shell>> = None;
+	let mut rows_state: Option<(ColorMode, bool)> = None;
 
-	let mut state = ctx.proactive(|shell: &Shell| (shared_color_mode(shell), primary_swatch(shell)));
+	let mut state = ctx.proactive(|shell: &Shell| (shared_color_mode(shell), primary_swatch(shell), shell.color_picker_open));
 	loop {
 		enum ColorAction<A> {
 			TogglePicker,
@@ -149,10 +153,10 @@ async fn color_controls(ctx: &mut EvaluationContext<Shell>, width: f32) {
 		};
 		match action {
 			ColorAction::TogglePicker => {
-				picker_open = !picker_open;
+				ctx.with(|shell: &mut Shell| shell.color_picker_open = !shell.color_picker_open).await;
 			}
 			ColorAction::SelectMode(asked) => {
-				let current = state.latest().and_then(|(mode, _)| *mode);
+				let current = state.latest().and_then(|(mode, _, _)| *mode);
 				let choices = ColorMode::ALL.iter().map(|m| kit::Choice::named(m.label())).collect();
 				let chosen = current.and_then(|m| ColorMode::ALL.iter().position(|other| *other == m));
 				mode_select.offer(choices, chosen);
@@ -165,117 +169,91 @@ async fn color_controls(ctx: &mut EvaluationContext<Shell>, width: f32) {
 			ColorAction::Refresh => {}
 		}
 
-		let (mode, color) = state.latest().copied().unwrap_or((None, hex(0x666870, 1.0)));
+		let (mode, color, picker_open) = state.latest().copied().unwrap_or((None, hex(0x666870, 1.0), false));
 		swatch.update_container(|c| c.style(swatch_style(color))).await;
 		match mode {
 			Some(mode) => mode_select.show(mode.label(), TEXT).await,
 			None => mode_select.show("–", MUTED).await,
 		}
 
-		// Rebuild the indented color sub-card when the color mode changes or the visual picker expands/collapses.
+		// Declares the mode's rows again when the color mode changes or the picker opens or closes.
 		let desired = mode.map(|m| (m, picker_open));
-		if card_state != desired {
-			if let Some(mut slot) = card_slot.take() {
+		if rows_state != desired {
+			if let Some(mut slot) = rows_slot.take() {
 				slot.remove().await;
 			}
 			if let Some((active_mode, expanded)) = desired {
 				let key_index = usize::from(active_mode == ColorMode::LinearSrgb) * 2 + usize::from(expanded);
 				let mut slot = group
-					.element(("color_card", key_index))
+					.element(("color_rows", key_index))
 					.container(|c| c.width(width.into()).height(Sizing::fit()))
 					.await;
-				slot.element("card")
-					.component(async move |ctx| color_card(ctx, width, active_mode, expanded).await)
+				slot.element("rows")
+					.component(async move |ctx| color_rows(ctx, width, active_mode, expanded).await)
 					.await;
-				card_slot = Some(slot);
+				rows_slot = Some(slot);
 			}
-			card_state = desired;
+			rows_state = desired;
 		}
 	}
 }
 
-/// Full-width recessed sub-card directly under the Color row, grouping the mode's numeric inputs (`Kelvin` or
-/// `Hex` + `RGB`) and, when `expanded`, the glassy spectrum / Hue + Saturation sliders and temperature presets.
-async fn color_card(ctx: &mut EvaluationContext<Shell>, width: f32, mode: ColorMode, expanded: bool) {
-	let inner_width = width - CARD_PAD * 2.0;
-	let mut card = ctx
-		.element("card")
-		.container(|c| {
-			c.width(width.into())
-				.height(Sizing::fit())
-				.padding(CARD_PAD, CARD_PAD)
-				.corner_radius(CONTROL_CORNER)
-				.corner_exponent(SQUIRCLE)
-				.flow(flow::column_with_gap(6))
-				.style([
-					solid(hex(0x16171C, 0.72)),
-					ConcreteLayer::default().color(hex(0xFFFFFF, 0.07).into()).stroke(1.0),
-				])
-		})
-		.await;
-
-	let field_width = inner_width - CARD_LABEL_WIDTH;
-	let mut palette_slot = card
-		.element("palette")
-		.container(|c| c.width(inner_width.into()).height(FIELD_HEIGHT.into()))
-		.await;
-	palette_slot
-		.element("row")
-		.component(async move |ctx| palette_row(ctx, inner_width).await)
+/// The rows under the Color row, on the same label and control columns as the rest of the light's block: the mode's
+/// numeric inputs (`Temperature`, or `Hex` + `RGB`) and the project palette, and, when `expanded`, the spectrum or Hue +
+/// Saturation sliders and the project swatches.
+async fn color_rows(ctx: &mut EvaluationContext<Shell>, width: f32, mode: ColorMode, expanded: bool) {
+	let mut rows = ctx
+		.element("rows")
+		.container(|c| c.width(width.into()).height(Sizing::fit()).flow(flow::column_with_gap(kit::BLOCK_GAP)))
 		.await;
 	match mode {
 		ColorMode::Kelvin => {
-			let mut temp_row = card
+			let mut temp_row = rows
 				.element("temp")
-				.container(|c| c.width(inner_width.into()).height(FIELD_HEIGHT.into()))
+				.container(|c| c.width(width.into()).height(FIELD_HEIGHT.into()))
 				.await;
 			let mut line = docs::labelled_row(
 				&mut temp_row,
-				"Kelvin",
+				LIGHT[0].label,
 				LIGHT[0].docs(),
-				[inner_width, FIELD_HEIGHT],
-				CARD_LABEL_WIDTH,
+				[width, FIELD_HEIGHT],
+				label_width(width),
 			)
 			.await;
 			line.element("value")
-				.component(async move |ctx| setting_field(ctx, &LIGHT[0], field_width).await)
+				.component(async move |ctx| setting_field(ctx, &LIGHT[0], model_settings::CONTROL_WIDTH).await)
 				.await;
 			if expanded {
-				let mut bar_slot = card
-					.element("kelvin_bar")
-					.container(|c| c.width(inner_width.into()).height(SLIDER_HEIGHT.into()))
-					.await;
-				bar_slot
-					.element("slider")
-					.component(async move |ctx| kelvin_slider(ctx, inner_width).await)
-					.await;
+				slider_row(&mut rows, "kelvin_bar", width, async move |ctx| kelvin_slider(ctx, width).await).await;
 			}
 		}
 		ColorMode::LinearSrgb => {
-			let mut hex_slot = card
+			let mut hex_slot = rows
 				.element("hex")
-				.container(|c| c.width(inner_width.into()).height(FIELD_HEIGHT.into()))
+				.container(|c| c.width(width.into()).height(FIELD_HEIGHT.into()))
 				.await;
 			hex_slot
 				.element("row")
-				.component(async move |ctx| hex_row(ctx, inner_width).await)
+				.component(async move |ctx| hex_row(ctx, width).await)
 				.await;
-			let mut rgb_row = card
+			let mut rgb_row = rows
 				.element("rgb")
-				.container(|c| c.width(inner_width.into()).height(FIELD_HEIGHT.into()))
+				.container(|c| c.width(width.into()).height(FIELD_HEIGHT.into()))
 				.await;
+			// The channels share one well, as a transform row's axes do, and line up with them.
+			let vector_width = width - ROW_LABEL_WIDTH;
 			let mut line = docs::labelled_row(
 				&mut rgb_row,
 				"RGB",
 				LIGHT[1].docs(),
-				[inner_width, FIELD_HEIGHT],
-				CARD_LABEL_WIDTH,
+				[width, FIELD_HEIGHT],
+				ROW_LABEL_WIDTH,
 			)
 			.await;
 			let mut vector = line
 				.element("vector")
 				.container(|c| {
-					c.width(field_width.into())
+					c.width(vector_width.into())
 						.height(FIELD_HEIGHT.into())
 						.corner_radius(CONTROL_CORNER)
 						.corner_exponent(SQUIRCLE)
@@ -284,7 +262,7 @@ async fn color_card(ctx: &mut EvaluationContext<Shell>, width: f32, mode: ColorM
 						.style(theme::well())
 				})
 				.await;
-			let channel_width = field_width / 3.0;
+			let channel_width = vector_width / 3.0;
 			const CHANNELS: [(&str, usize); 3] = [("R", 0), ("G", 1), ("B", 2)];
 			for (caption, index) in CHANNELS {
 				let setting = &LIGHT[1 + index];
@@ -296,35 +274,43 @@ async fn color_card(ctx: &mut EvaluationContext<Shell>, width: f32, mode: ColorM
 					.await;
 			}
 			if expanded {
-				let mut hue_slot = card
-					.element("hue_bar")
-					.container(|c| c.width(inner_width.into()).height(SLIDER_HEIGHT.into()))
-					.await;
-				hue_slot
-					.element("slider")
-					.component(async move |ctx| hue_slider(ctx, inner_width).await)
-					.await;
-				let mut sat_slot = card
-					.element("sat_bar")
-					.container(|c| c.width(inner_width.into()).height(SLIDER_HEIGHT.into()))
-					.await;
-				sat_slot
-					.element("slider")
-					.component(async move |ctx| saturation_slider(ctx, inner_width).await)
-					.await;
+				slider_row(&mut rows, "hue_bar", width, async move |ctx| hue_slider(ctx, width).await).await;
+				slider_row(&mut rows, "sat_bar", width, async move |ctx| saturation_slider(ctx, width).await).await;
 			}
 		}
 	}
 
+	let mut palette_slot = rows
+		.element("palette")
+		.container(|c| c.width(width.into()).height(FIELD_HEIGHT.into()))
+		.await;
+	palette_slot
+		.element("row")
+		.component(async move |ctx| palette_row(ctx, width).await)
+		.await;
 	if expanded {
-		let mut slot = card
+		let mut slot = rows
 			.element("swatches")
-			.container(|c| c.width(inner_width.into()).height(Sizing::fit()))
+			.container(|c| c.width(width.into()).height(Sizing::fit()))
 			.await;
 		slot.element("grid")
-			.component(async move |ctx| swatch_grid(ctx, inner_width).await)
+			.component(async move |ctx| swatch_grid(ctx, width).await)
 			.await;
 	}
+}
+
+/// Declares a `width`-wide slider row under `rows`, keyed `key`, whose slider `component` runs.
+async fn slider_row(
+	rows: &mut EvaluationContext<Shell>,
+	key: &'static str,
+	width: f32,
+	component: impl AsyncFnOnce(&mut EvaluationContext<Shell>) + 'static,
+) {
+	let mut slot = rows
+		.element(key)
+		.container(|c| c.width(width.into()).height(SLIDER_HEIGHT.into()))
+		.await;
+	slot.element("slider").component(component).await;
 }
 
 /// Number of swatch columns per row inside [`swatch_grid`].
@@ -332,16 +318,18 @@ const SWATCH_COLUMNS: usize = 8;
 
 /// Searchable dropdown inside [`color_card`] listing every named project swatch (plus `Save current...` to add one).
 async fn palette_row(ctx: &mut EvaluationContext<Shell>, width: f32) {
-	let field_width = width - CARD_LABEL_WIDTH;
 	let mut line = docs::labelled_row(
 		ctx,
 		"Palette",
 		"reference/rendering/lighting#color",
 		[width, FIELD_HEIGHT],
-		CARD_LABEL_WIDTH,
+		label_width(width),
 	)
 	.await;
-	let mut select = kit::Select::declare(&mut line, "select", field_width, |c| c.label("Project palette")).await;
+	let mut select = kit::Select::declare(&mut line, "select", model_settings::CONTROL_WIDTH, |c| {
+		c.label("Project palette")
+	})
+	.await;
 	let mut matched = ctx.proactive(|shell: &Shell| {
 		let current = shell
 			.selection()
@@ -580,18 +568,23 @@ async fn add_swatch_button(ctx: &mut EvaluationContext<Shell>, width: f32) {
 
 /// Editable `#RRGGBB` hex field inside the RGB color sub-card.
 async fn hex_row(ctx: &mut EvaluationContext<Shell>, width: f32) {
-	let field_width = width - CARD_LABEL_WIDTH;
 	let mut line = docs::labelled_row(
 		ctx,
 		"Hex",
 		"reference/rendering/lighting#color",
 		[width, FIELD_HEIGHT],
-		CARD_LABEL_WIDTH,
+		label_width(width),
 	)
 	.await;
-	let mut field = kit::Field::declare(&mut line, "well", field_width, true, TextRole::Value, None, |c| {
-		c.label("Hex color")
-	})
+	let mut field = kit::Field::declare(
+		&mut line,
+		"well",
+		model_settings::CONTROL_WIDTH,
+		true,
+		TextRole::Value,
+		None,
+		|c| c.label("Hex color"),
+	)
 	.await;
 	let mut current = ctx.proactive(|shell: &Shell| {
 		let mut lights = shell.selected_entities().filter_map(|e| e.light.as_ref());
@@ -621,7 +614,7 @@ async fn hex_row(ctx: &mut EvaluationContext<Shell>, width: f32) {
 async fn kelvin_slider(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	const STOPS: [f32; 6] = [1000.0, 2200.0, 3500.0, 6500.0, 12000.0, 40000.0];
 	let colors: Vec<RGBA> = STOPS.iter().map(|&k| kelvin_swatch(k)).collect();
-	let (mut bar, mut knob) = spectrum_bar(ctx, width, "Color temperature", &colors).await;
+	let mut spectrum = Spectrum::declare(ctx, width, "Color temperature", &colors).await;
 
 	let mut current = ctx.proactive(|shell: &Shell| {
 		shell
@@ -631,30 +624,16 @@ async fn kelvin_slider(ctx: &mut EvaluationContext<Shell>, width: f32) {
 			.map(|k| kelvin_to_t(k as f32))
 			.unwrap_or(0.5)
 	});
-	let mut grabbed_x = 0.0_f32;
 	loop {
 		let next_t = select! {
-			_ = bar.on(Events::Grabbed) => {
-				knob.update_container(|c| c.style(theme::knob(1.0))).await;
-				let pointer = bar.pointer().await.position;
-				let left = bar.geometry().await.map_or(0.0, |g| g.logical.x());
-				grabbed_x = (pointer.x - left).clamp(0.0, width);
-				Some((grabbed_x / width).clamp(0.0, 1.0))
-			},
-			event = bar.on(Events::Dragged) => {
-				event.delta.map(|delta| ((grabbed_x + delta.x) / width).clamp(0.0, 1.0))
-			},
-			_ = bar.on(Events::DragEnded) => {
-				knob.update_container(|c| c.style(theme::knob(0.0))).await;
-				None
-			},
+			slide = slid(&mut spectrum.bar) => spectrum.follow(slide).await,
 			t = current.next() => {
-				place_knob(&mut knob, width, *t).await;
+				spectrum.place(*t).await;
 				None
 			},
 		};
 		if let Some(t) = next_t {
-			place_knob(&mut knob, width, t).await;
+			spectrum.place(t).await;
 			let kelvin = t_to_kelvin(t);
 			ctx.with(move |shell: &mut Shell| edit_lights(shell, |light| set_light_kelvin(light, kelvin)))
 				.await;
@@ -673,7 +652,7 @@ async fn hue_slider(ctx: &mut EvaluationContext<Shell>, width: f32) {
 		RGBA::new(1.0, 0.0, 1.0, 1.0),
 		RGBA::new(1.0, 0.0, 0.0, 1.0),
 	];
-	let (mut bar, mut knob) = spectrum_bar(ctx, width, "Hue", &colors).await;
+	let mut spectrum = Spectrum::declare(ctx, width, "Hue", &colors).await;
 
 	let mut current = ctx.proactive(|shell: &Shell| {
 		shell
@@ -682,30 +661,17 @@ async fn hue_slider(ctx: &mut EvaluationContext<Shell>, width: f32) {
 			.and_then(light_hs)
 			.unwrap_or([0.0, 0.0])
 	});
-	let mut grabbed_x = 0.0_f32;
 	loop {
 		let next_h = select! {
-			_ = bar.on(Events::Grabbed) => {
-				knob.update_container(|c| c.style(theme::knob(1.0))).await;
-				let pointer = bar.pointer().await.position;
-				let left = bar.geometry().await.map_or(0.0, |g| g.logical.x());
-				grabbed_x = (pointer.x - left).clamp(0.0, width);
-				Some((grabbed_x / width).clamp(0.0, 1.0))
-			},
-			event = bar.on(Events::Dragged) => {
-				event.delta.map(|delta| ((grabbed_x + delta.x) / width).clamp(0.0, 1.0))
-			},
-			_ = bar.on(Events::DragEnded) => {
-				knob.update_container(|c| c.style(theme::knob(0.0))).await;
-				None
-			},
+			slide = slid(&mut spectrum.bar) => spectrum.follow(slide).await,
 			hs = current.next() => {
-				place_knob(&mut knob, width, hs[0]).await;
+				spectrum.place(hs[0]).await;
 				None
 			},
 		};
 		if let Some(hue) = next_h {
-			place_knob(&mut knob, width, hue).await;
+			spectrum.place(hue).await;
+			// A white light has no hue to turn, so dragging the hue gives it some color.
 			let sat = current.latest().map_or(1.0, |hs| hs[1].max(0.15));
 			ctx.with(move |shell: &mut Shell| edit_lights(shell, |light| set_light_hs(light, hue, sat)))
 				.await;
@@ -715,31 +681,7 @@ async fn hue_slider(ctx: &mut EvaluationContext<Shell>, width: f32) {
 
 /// Draggable glassy Saturation bar (white to pure hue) for RGB lights.
 async fn saturation_slider(ctx: &mut EvaluationContext<Shell>, width: f32) {
-	let track_top = (SLIDER_HEIGHT - TRACK_HEIGHT) * 0.5;
-	let mut bar = ctx
-		.element("bar")
-		.container(|c| {
-			c.width(width.into())
-				.height(SLIDER_HEIGHT.into())
-				.draggable(true)
-				.role(crate::ui::Role::Slider)
-				.label("Saturation")
-				.pointer(Pointer::Hand)
-		})
-		.await;
-	let mut track = bar
-		.element("track")
-		.container(|c| {
-			c.absolute_position(0.0, track_top)
-				.width(width.into())
-				.height(TRACK_HEIGHT.into())
-				.corner_radius(TRACK_HEIGHT * 0.5)
-				.clip(true)
-				.hit_testable(false)
-				.style(glassy_track_style(RGBA::white(), RGBA::new(1.0, 0.0, 0.0, 1.0)))
-		})
-		.await;
-	let mut knob = glassy_knob(&mut bar).await;
+	let mut spectrum = Spectrum::declare(ctx, width, "Saturation", &[RGBA::white(), RGBA::new(1.0, 0.0, 0.0, 1.0)]).await;
 
 	let mut current = ctx.proactive(|shell: &Shell| {
 		shell
@@ -748,34 +690,19 @@ async fn saturation_slider(ctx: &mut EvaluationContext<Shell>, width: f32) {
 			.and_then(light_hs)
 			.unwrap_or([0.0, 0.0])
 	});
-	let mut grabbed_x = 0.0_f32;
 	loop {
 		let next_s = select! {
-			_ = bar.on(Events::Grabbed) => {
-				knob.update_container(|c| c.style(theme::knob(1.0))).await;
-				let pointer = bar.pointer().await.position;
-				let left = bar.geometry().await.map_or(0.0, |g| g.logical.x());
-				grabbed_x = (pointer.x - left).clamp(0.0, width);
-				Some((grabbed_x / width).clamp(0.0, 1.0))
-			},
-			event = bar.on(Events::Dragged) => {
-				event.delta.map(|delta| ((grabbed_x + delta.x) / width).clamp(0.0, 1.0))
-			},
-			_ = bar.on(Events::DragEnded) => {
-				knob.update_container(|c| c.style(theme::knob(0.0))).await;
-				None
-			},
+			slide = slid(&mut spectrum.bar) => spectrum.follow(slide).await,
 			hs = current.next() => {
 				let [hue, sat] = *hs;
 				let [r, g, b] = hs_to_srgb(hue, 1.0);
-				let pure = RGBA::new(r, g, b, 1.0);
-				track.update_container(|c| c.style(glassy_track_style(RGBA::white(), pure))).await;
-				place_knob(&mut knob, width, sat).await;
+				spectrum.paint(&[RGBA::white(), RGBA::new(r, g, b, 1.0)]).await;
+				spectrum.place(sat).await;
 				None
 			},
 		};
 		if let Some(sat) = next_s {
-			place_knob(&mut knob, width, sat).await;
+			spectrum.place(sat).await;
 			let hue = current.latest().map_or(0.0, |hs| hs[0]);
 			ctx.with(move |shell: &mut Shell| edit_lights(shell, |light| set_light_hs(light, hue, sat)))
 				.await;
@@ -785,13 +712,12 @@ async fn saturation_slider(ctx: &mut EvaluationContext<Shell>, width: f32) {
 
 /// Intensity unit selector row (`Lumens`, `Candela`, `Lux`, `Nits`, and `IES profile` for local lights).
 async fn intensity_unit_row(ctx: &mut EvaluationContext<Shell>, width: f32, allows_ies: bool) {
-	let label_width = width - model_settings::CONTROL_WIDTH;
 	let mut line = docs::labelled_row(
 		ctx,
 		"Unit",
 		"reference/rendering/lighting#intensity-conversions",
 		[width, FIELD_HEIGHT],
-		label_width,
+		label_width(width),
 	)
 	.await;
 	let mut select = kit::Select::declare(&mut line, "unit", model_settings::CONTROL_WIDTH, |c| {
@@ -844,13 +770,12 @@ async fn intensity_unit_row(ctx: &mut EvaluationContext<Shell>, width: f32, allo
 
 /// Editable IES profile resource ID row shown when the selected light(s) use an IES profile.
 async fn ies_profile_row(ctx: &mut EvaluationContext<Shell>, width: f32) {
-	let label_width = width - model_settings::CONTROL_WIDTH;
 	let mut line = docs::labelled_row(
 		ctx,
 		"Profile",
 		"reference/rendering/lighting#ies-profiles",
 		[width, FIELD_HEIGHT],
-		label_width,
+		label_width(width),
 	)
 	.await;
 	let mut field = kit::Field::declare(
@@ -894,102 +819,164 @@ async fn ies_profile_row(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	}
 }
 
-/// Declares a multi-stop horizontal glassy gradient bar with a floating frosted-glass knob.
-async fn spectrum_bar(
-	ctx: &mut EvaluationContext<Shell>,
+/// The `Slide` enum is what the pointer did to a [`Spectrum`] bar.
+enum Slide {
+	/// It pressed the bar.
+	Grabbed,
+	/// It dragged this far right of where it pressed.
+	Dragged(f32),
+	/// It let go.
+	Released,
+}
+
+/// Waits for the pointer to press, drag, or let go of `bar`.
+fn slid(bar: &mut EvaluationContext<Shell>) -> impl FusedFuture<Output = Slide> + '_ {
+	async move {
+		select! {
+			_ = bar.on(Events::Grabbed) => Slide::Grabbed,
+			event = bar.on(Events::Dragged) => Slide::Dragged(event.delta.map_or(0.0, |delta| delta.x)),
+			_ = bar.on(Events::DragEnded) => Slide::Released,
+		}
+	}
+	.fuse()
+}
+
+/// The `Spectrum` struct is a draggable glassy gradient bar with a floating frosted-glass knob, which the light's color
+/// sliders (temperature, hue, saturation) are made of. The owner waits on [`slid`] for its bar, turns what the
+/// pointer did into a position with [`Self::follow`], and moves the knob with [`Self::place`].
+struct Spectrum {
+	bar: EvaluationContext<Shell>,
+	track: EvaluationContext<Shell>,
+	knob: EvaluationContext<Shell>,
+	segments: Vec<EvaluationContext<Shell>>,
 	width: f32,
-	label: &'static str,
-	stops: &[RGBA],
-) -> (EvaluationContext<Shell>, EvaluationContext<Shell>) {
-	let segments = stops.len().saturating_sub(1).max(1);
-	let seg_width = width / segments as f32;
-	let track_top = (SLIDER_HEIGHT - TRACK_HEIGHT) * 0.5;
-	let mut bar = ctx
-		.element("bar")
-		.container(|c| {
-			c.width(width.into())
-				.height(SLIDER_HEIGHT.into())
-				.draggable(true)
-				.role(crate::ui::Role::Slider)
-				.label(label)
-				.pointer(Pointer::Hand)
-		})
-		.await;
-	let mut track = bar
-		.element("track")
-		.container(|c| {
-			c.absolute_position(0.0, track_top)
-				.width(width.into())
-				.height(TRACK_HEIGHT.into())
-				.corner_radius(TRACK_HEIGHT * 0.5)
-				.clip(true)
-				.hit_testable(false)
-				.flow(flow::row)
-		})
-		.await;
-	for index in 0..segments {
-		let (start, end) = (stops[index], stops[index + 1]);
-		track
-			.element(("seg", index))
+	/// Where the pointer pressed, from the bar's left edge.
+	grabbed: f32,
+}
+
+impl Spectrum {
+	/// Declares a `width`-wide bar under `ctx`, named `label`, whose track runs through the colors of `stops`.
+	async fn declare(ctx: &mut EvaluationContext<Shell>, width: f32, label: &'static str, stops: &[RGBA]) -> Self {
+		let track_top = (SLIDER_HEIGHT - TRACK_HEIGHT) * 0.5;
+		let mut bar = ctx
+			.element("bar")
 			.container(|c| {
-				c.width(seg_width.into())
-					.height(TRACK_HEIGHT.into())
-					.hit_testable(false)
-					.style([ConcreteLayer::default().color(LinearGradient::relative([0.0, 0.5], [1.0, 0.5], start, end).into())])
+				c.width(width.into())
+					.height(SLIDER_HEIGHT.into())
+					// The bar takes the press and the drag; what's drawn in it doesn't.
+					.hit_testable(true)
+					.draggable(true)
+					.role(crate::ui::Role::Slider)
+					.label(label)
+					.pointer(Pointer::Hand)
 			})
 			.await;
+		let track = bar
+			.element("track")
+			.container(|c| {
+				c.absolute_position(0.0, track_top)
+					.width(width.into())
+					.height(TRACK_HEIGHT.into())
+					.corner_radius(TRACK_HEIGHT * 0.5)
+					.clip(true)
+					.hit_testable(false)
+					.flow(flow::row)
+			})
+			.await;
+		// Glass sheen and lit rim over the gradient track.
+		bar.element("sheen")
+			.container(|c| {
+				c.absolute_position(0.0, track_top)
+					.width(width.into())
+					.height(TRACK_HEIGHT.into())
+					.corner_radius(TRACK_HEIGHT * 0.5)
+					.hit_testable(false)
+					.style([
+						ConcreteLayer::default().color(theme::vertical(hex(0xFFFFFF, 0.24), hex(0x000000, 0.12))),
+						theme::top_highlight(0.32),
+						theme::rim(0.45),
+						theme::hairline(0.35),
+					])
+			})
+			.await;
+		let knob = bar
+			.element("knob")
+			.container(|c| {
+				c.absolute_position(0.0, (SLIDER_HEIGHT - KNOB_HEIGHT) * 0.5)
+					.width(KNOB_WIDTH.into())
+					.height(KNOB_HEIGHT.into())
+					.corner_radius(KNOB_WIDTH * 0.5)
+					.hit_testable(false)
+					.style(theme::knob(0.0))
+			})
+			.await;
+		let mut spectrum = Self {
+			bar,
+			track,
+			knob,
+			segments: Vec::new(),
+			width,
+			grabbed: 0.0,
+		};
+		spectrum.paint(stops).await;
+		spectrum
 	}
-	// Glass sheen and lit rim over the gradient track.
-	bar.element("sheen")
-		.container(|c| {
-			c.absolute_position(0.0, track_top)
-				.width(width.into())
-				.height(TRACK_HEIGHT.into())
-				.corner_radius(TRACK_HEIGHT * 0.5)
-				.hit_testable(false)
-				.style([
-					ConcreteLayer::default().color(theme::vertical(hex(0xFFFFFF, 0.24), hex(0x000000, 0.12))),
-					theme::top_highlight(0.32),
-					theme::rim(0.45),
-					theme::hairline(0.35),
-				])
-		})
-		.await;
-	let knob = glassy_knob(&mut bar).await;
-	(bar, knob)
-}
 
-/// Declares the floating frosted-glass pill knob inside a spectrum slider, matching [`kit::Switch`] and [`kit::StepSlider`].
-async fn glassy_knob(bar: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
-	let top = (SLIDER_HEIGHT - KNOB_HEIGHT) * 0.5;
-	bar.element("knob")
-		.container(|c| {
-			c.absolute_position(0.0, top)
-				.width(KNOB_WIDTH.into())
-				.height(KNOB_HEIGHT.into())
-				.corner_radius(KNOB_WIDTH * 0.5)
-				.hit_testable(false)
-				.style(theme::knob(0.0))
-		})
-		.await
-}
+	/// Paints the track through the colors of `stops`, one gradient segment between each two.
+	async fn paint(&mut self, stops: &[RGBA]) {
+		let count = stops.len().saturating_sub(1).max(1);
+		let segment_width = self.width / count as f32;
+		for (index, pair) in stops.windows(2).enumerate() {
+			let gradient = LinearGradient::relative([0.0, 0.5], [1.0, 0.5], pair[0], pair[1]);
+			let style = [ConcreteLayer::default().color(gradient.into())];
+			match self.segments.get_mut(index) {
+				Some(segment) => segment.update_container(|c| c.style(style)).await,
+				None => {
+					let segment = self
+						.track
+						.element(("seg", index))
+						.container(|c| {
+							c.width(segment_width.into())
+								.height(TRACK_HEIGHT.into())
+								.hit_testable(false)
+								.style(style)
+						})
+						.await;
+					self.segments.push(segment);
+				}
+			}
+		}
+	}
 
-/// Glassy gradient fill with sheen, top highlight, and rim for single-gradient tracks (Saturation).
-fn glassy_track_style(start: RGBA, end: RGBA) -> [ConcreteLayer; 5] {
-	[
-		ConcreteLayer::default().color(LinearGradient::relative([0.0, 0.5], [1.0, 0.5], start, end).into()),
-		ConcreteLayer::default().color(theme::vertical(hex(0xFFFFFF, 0.24), hex(0x000000, 0.12))),
-		theme::top_highlight(0.32),
-		theme::rim(0.45),
-		theme::hairline(0.35),
-	]
-}
+	/// Turns what the pointer did into the position, from 0 to 1, it puts the knob's middle at, or `None` once it
+	/// lets go. It lifts the knob while the pointer holds it.
+	async fn follow(&mut self, slide: Slide) -> Option<f32> {
+		let x = match slide {
+			Slide::Grabbed => {
+				self.knob.update_container(|c| c.style(theme::knob(1.0))).await;
+				let pointer = self.bar.pointer().await.position;
+				let left = self.bar.geometry().await.map_or(0.0, |g| g.logical.x());
+				self.grabbed = pointer.x - left;
+				self.grabbed
+			}
+			Slide::Dragged(across) => self.grabbed + across,
+			Slide::Released => {
+				self.knob.update_container(|c| c.style(theme::knob(0.0))).await;
+				return None;
+			}
+		};
+		// The knob's middle follows the pointer, and stops where its edge meets the bar's.
+		let travel = (self.width - KNOB_WIDTH).max(1.0);
+		Some(((x - KNOB_WIDTH * 0.5) / travel).clamp(0.0, 1.0))
+	}
 
-/// Moves `knob` horizontally along a `width`-wide bar to normalized position `t` in `[0, 1]`.
-async fn place_knob(knob: &mut EvaluationContext<Shell>, width: f32, t: f32) {
-	let top = (SLIDER_HEIGHT - KNOB_HEIGHT) * 0.5;
-	let x = (t.clamp(0.0, 1.0) * (width - KNOB_WIDTH)).clamp(0.0, (width - KNOB_WIDTH).max(0.0));
-	knob.update_container(|c| c.absolute_position(x, top)).await;
+	/// Moves the knob to position `t`, from 0 to 1.
+	async fn place(&mut self, t: f32) {
+		let x = t.clamp(0.0, 1.0) * (self.width - KNOB_WIDTH).max(0.0);
+		self.knob
+			.update_container(|c| c.absolute_position(x, (SLIDER_HEIGHT - KNOB_HEIGHT) * 0.5))
+			.await;
+	}
 }
 
 /// Swatch fill with a subtle glassy top sheen and crisp hairline border.

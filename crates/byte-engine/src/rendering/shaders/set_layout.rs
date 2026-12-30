@@ -80,19 +80,27 @@ impl SetLayout {
 		&self.interface
 	}
 
+	/// Returns the binding BESL names `name`.
+	///
+	/// # Panics
+	///
+	/// Panics when the layout declares no such resource.
+	pub fn binding(&self, name: &str) -> &Binding {
+		self.interface.binding(name).unwrap_or_else(|| {
+			panic!(
+				"Descriptor set layout `{}` declares no resource named `{name}`. The most likely cause is that the name does not match a descriptor of the BESL layer.",
+				self.interface.layout,
+			)
+		})
+	}
+
 	/// Returns the slot of the resource BESL names `name`.
 	///
 	/// # Panics
 	///
 	/// Panics when the layout declares no such resource.
 	pub fn slot(&self, name: &str) -> ghi::ResourceSlot {
-		let binding = self.interface.binding(name).unwrap_or_else(|| {
-			panic!(
-				"Descriptor set layout `{}` declares no resource named `{name}`. The most likely cause is that the name does not match a descriptor of the BESL layer.",
-				self.interface.layout,
-			)
-		});
-		ghi::ResourceSlot::new(binding.slot)
+		ghi::ResourceSlot::new(self.binding(name).slot)
 	}
 
 	/// Creates an empty descriptor set for this layout. Next, write its resources through [`Self::binder`].
@@ -281,19 +289,66 @@ impl SetBinder<'_> {
 		self.layout.slot(name)
 	}
 
+	/// Returns the slot of `name` after checking its BESL [`BindingKind`] matches `expected`.
+	fn checked_slot(
+		&self,
+		name: &str,
+		method: &str,
+		expected: impl FnOnce(BindingKind) -> bool,
+	) -> ghi::ResourceSlot {
+		let binding = self.layout.binding(name);
+		if !expected(binding.kind) {
+			let suggestion = match binding.kind {
+				BindingKind::StorageBuffer => "Call `SetBinder::buffer` instead.",
+				BindingKind::StorageImage { .. } | BindingKind::InputAttachment { .. } => {
+					"Call `SetBinder::image` (or `image_element`/`image_mip`) instead."
+				}
+				BindingKind::SampledImage { .. } => {
+					"Call `SetBinder::image` or `SetBinder::texture` instead."
+				}
+				BindingKind::CombinedImageSampler { sampler: Some(_), .. } => {
+					"Call `SetBinder::texture` (or `texture_element`/`texture_with_frame`) instead."
+				}
+				BindingKind::CombinedImageSampler { sampler: None, .. } => {
+					"Call `SetBinder::sampled` (or `sampled_element`/`sampled_with_frame`) instead, or declare a fixed sampler in the BESL descriptor."
+				}
+				BindingKind::AccelerationStructure => {
+					"Write the acceleration structure using `SetBinder::slot` instead."
+				}
+			};
+			panic!(
+				"Descriptor binding `{name}` in layout `{}` cannot be written with `SetBinder::{method}` (declared as `{:?}`). The most likely cause is a mismatch between the BESL descriptor declaration and the Rust binder call. {suggestion}",
+				self.layout.interface.layout, binding.kind,
+			);
+		}
+		ghi::ResourceSlot::new(binding.slot)
+	}
+
 	/// Binds a buffer.
 	pub fn buffer(&self, name: &str, buffer: impl Into<ghi::BaseBufferHandle>) -> ghi::DescriptorWrite {
-		ghi::DescriptorWrite::buffer(self.set, self.slot(name), buffer.into())
+		let slot = self.checked_slot(name, "buffer", |kind| matches!(kind, BindingKind::StorageBuffer));
+		ghi::DescriptorWrite::buffer(self.set, slot, buffer.into())
 	}
 
 	/// Binds a storage image a shader loads or stores.
 	pub fn image(&self, name: &str, image: impl Into<ghi::BaseImageHandle>) -> ghi::DescriptorWrite {
-		ghi::DescriptorWrite::image(self.set, self.slot(name), image, ghi::Layouts::General)
+		let slot = self.checked_slot(name, "image", |kind| {
+			matches!(
+				kind,
+				BindingKind::StorageImage { .. }
+					| BindingKind::SampledImage { .. }
+					| BindingKind::InputAttachment { .. }
+			)
+		});
+		ghi::DescriptorWrite::image(self.set, slot, image, ghi::Layouts::General)
 	}
 
 	/// Binds one element of an arrayed storage image, such as a debug target pool slot.
 	pub fn image_element(&self, name: &str, image: impl Into<ghi::BaseImageHandle>, index: u32) -> ghi::DescriptorWrite {
-		ghi::DescriptorWrite::image(self.set, self.slot(name), image, ghi::Layouts::General).with_array_element(index)
+		let slot = self.checked_slot(name, "image_element", |kind| {
+			matches!(kind, BindingKind::StorageImage { .. } | BindingKind::SampledImage { .. })
+		});
+		ghi::DescriptorWrite::image(self.set, slot, image, ghi::Layouts::General).with_array_element(index)
 	}
 
 	/// Binds `images` to the first elements of an arrayed storage image, such as a sink's debug target pool.
@@ -309,23 +364,44 @@ impl SetBinder<'_> {
 
 	/// Binds one mip of a storage image.
 	pub fn image_mip(&self, name: &str, image: impl Into<ghi::BaseImageHandle>, mip_level: u32) -> ghi::DescriptorWrite {
-		ghi::DescriptorWrite::image_mip(self.set, self.slot(name), image, ghi::Layouts::General, mip_level)
+		let slot = self.checked_slot(name, "image_mip", |kind| {
+			matches!(kind, BindingKind::StorageImage { .. } | BindingKind::SampledImage { .. })
+		});
+		ghi::DescriptorWrite::image_mip(self.set, slot, image, ghi::Layouts::General, mip_level)
 	}
 
 	/// Binds a texture whose sampler the shader fixes with a BESL `sampler` declaration, so the set takes only the image.
 	pub fn texture(&self, name: &str, image: impl Into<ghi::BaseImageHandle>) -> ghi::DescriptorWrite {
-		ghi::DescriptorWrite::image(self.set, self.slot(name), image, ghi::Layouts::Read)
+		let slot = self.checked_slot(name, "texture", |kind| {
+			matches!(
+				kind,
+				BindingKind::CombinedImageSampler { sampler: Some(_), .. } | BindingKind::SampledImage { .. }
+			)
+		});
+		ghi::DescriptorWrite::image(self.set, slot, image, ghi::Layouts::Read)
 	}
 
 	/// Binds the copy of a per-frame texture whose sampler the shader fixes that belongs to a relative frame, such as
 	/// `-1` for the previous frame.
 	pub fn texture_with_frame(&self, name: &str, image: ghi::ImageHandle, frame_offset: i32) -> ghi::DescriptorWrite {
-		ghi::DescriptorWrite::image(self.set, self.slot(name), image, ghi::Layouts::Read).with_frame_offset(frame_offset)
+		let slot = self.checked_slot(name, "texture_with_frame", |kind| {
+			matches!(
+				kind,
+				BindingKind::CombinedImageSampler { sampler: Some(_), .. } | BindingKind::SampledImage { .. }
+			)
+		});
+		ghi::DescriptorWrite::image(self.set, slot, image, ghi::Layouts::Read).with_frame_offset(frame_offset)
 	}
 
 	/// Binds one element of a texture array whose sampler the shader fixes, so the set takes only the image.
 	pub fn texture_element(&self, name: &str, image: impl Into<ghi::BaseImageHandle>, index: u32) -> ghi::DescriptorWrite {
-		ghi::DescriptorWrite::image(self.set, self.slot(name), image, ghi::Layouts::Read).with_array_element(index)
+		let slot = self.checked_slot(name, "texture_element", |kind| {
+			matches!(
+				kind,
+				BindingKind::CombinedImageSampler { sampler: Some(_), .. } | BindingKind::SampledImage { .. }
+			)
+		});
+		ghi::DescriptorWrite::image(self.set, slot, image, ghi::Layouts::Read).with_array_element(index)
 	}
 
 	/// Binds a texture a shader samples through `sampler`.
@@ -335,7 +411,10 @@ impl SetBinder<'_> {
 		image: impl Into<ghi::BaseImageHandle>,
 		sampler: ghi::SamplerHandle,
 	) -> ghi::DescriptorWrite {
-		ghi::DescriptorWrite::combined_image_sampler(self.set, self.slot(name), image, sampler, ghi::Layouts::Read)
+		let slot = self.checked_slot(name, "sampled", |kind| {
+			matches!(kind, BindingKind::CombinedImageSampler { sampler: None, .. })
+		});
+		ghi::DescriptorWrite::combined_image_sampler(self.set, slot, image, sampler, ghi::Layouts::Read)
 	}
 
 	/// Binds the copy of a per-frame texture that belongs to a relative frame, such as `-1` for the previous frame.
@@ -346,7 +425,10 @@ impl SetBinder<'_> {
 		sampler: ghi::SamplerHandle,
 		frame_offset: i32,
 	) -> ghi::DescriptorWrite {
-		ghi::DescriptorWrite::combined_image_sampler(self.set, self.slot(name), image, sampler, ghi::Layouts::Read)
+		let slot = self.checked_slot(name, "sampled_with_frame", |kind| {
+			matches!(kind, BindingKind::CombinedImageSampler { sampler: None, .. })
+		});
+		ghi::DescriptorWrite::combined_image_sampler(self.set, slot, image, sampler, ghi::Layouts::Read)
 			.with_frame_offset(frame_offset)
 	}
 
@@ -358,7 +440,10 @@ impl SetBinder<'_> {
 		sampler: ghi::SamplerHandle,
 		index: u32,
 	) -> ghi::DescriptorWrite {
-		ghi::DescriptorWrite::combined_image_sampler_array(self.set, self.slot(name), image, sampler, ghi::Layouts::Read, index)
+		let slot = self.checked_slot(name, "sampled_element", |kind| {
+			matches!(kind, BindingKind::CombinedImageSampler { sampler: None, .. })
+		});
+		ghi::DescriptorWrite::combined_image_sampler_array(self.set, slot, image, sampler, ghi::Layouts::Read, index)
 	}
 }
 
@@ -944,5 +1029,50 @@ mod tests {
 				.expect_err("Expected an unknown resource")
 				.starts_with("Unknown compute resource `typo`.")
 		);
+	}
+
+	#[test]
+	#[should_panic(expected = "Call `SetBinder::sampled`")]
+	fn set_binder_rejects_texture_on_unsampled_combined_image_sampler() {
+		let set_layout = SetLayout::new(&SetInterface::with_bindings(
+			"test/unsampled.besl",
+			vec![binding(
+				"source",
+				BindingKind::CombinedImageSampler {
+					view: TextureView::Texture2D,
+					sampler: None,
+				},
+				0,
+				true,
+				false,
+			)],
+		));
+		let mut device = ghi::debug::Device::new();
+		let image = device.build_image(ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Image));
+		let set = device.create_descriptor_set(Some("Test"), set_layout.layout());
+		let _ = set_layout.binder(set).texture("source", image);
+	}
+
+	#[test]
+	#[should_panic(expected = "Call `SetBinder::texture`")]
+	fn set_binder_rejects_sampled_on_fixed_sampler_texture() {
+		let set_layout = SetLayout::new(&SetInterface::with_bindings(
+			"test/fixed.besl",
+			vec![binding(
+				"source",
+				BindingKind::CombinedImageSampler {
+					view: TextureView::Texture2D,
+					sampler: Some(besl::SamplerState::default()),
+				},
+				0,
+				true,
+				false,
+			)],
+		));
+		let mut device = ghi::debug::Device::new();
+		let image = device.build_image(ghi::resources::image::Builder::new(ghi::Formats::RGBA16F, ghi::Uses::Image));
+		let sampler = device.build_sampler(ghi::resources::sampler::Builder::new());
+		let set = device.create_descriptor_set(Some("Test"), set_layout.layout());
+		let _ = set_layout.binder(set).sampled("source", image, sampler);
 	}
 }

@@ -164,6 +164,9 @@ impl Context {
 			if previous == Some(retained) {
 				continue;
 			}
+			// Fail fast on image/buffer `Uses`, view-type, or UAV-format mismatches at `Context::write` time rather
+			// than deferring the panic until a later draw or dispatch materializes the descriptor.
+			self.validate_descriptor_resource(resource, retained);
 			self.descriptor_sets[set_index].descriptors[element as usize] = Some(retained);
 
 			let resource_changed = previous.is_none_or(|prev| {

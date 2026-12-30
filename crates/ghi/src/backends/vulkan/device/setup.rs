@@ -440,6 +440,7 @@ impl InnerDevice {
 			}),
 			surface_capabilities: ash::khr::get_surface_capabilities2::Instance::load(vk_entry, vk_instance),
 			wayland_surface: ash::khr::wayland_surface::Instance::load(vk_entry, vk_instance),
+			headless_surface: ash::ext::headless_surface::Instance::load(vk_entry, vk_instance),
 			memory_properties: unsafe { vk_instance.get_physical_device_memory_properties(physical_device) },
 			timestamp_period,
 			timestamp_valid_bits,

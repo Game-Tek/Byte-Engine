@@ -82,9 +82,12 @@ impl Instance {
 			has_extension,
 		)?;
 
-		// Unlike the extensions above, Wayland surface support is optional.
+		// Unlike the extensions above, Wayland and headless surface support are optional.
 		if has_extension(ash::khr::wayland_surface::NAME) {
 			extension_names.push(ash::khr::wayland_surface::NAME.as_ptr());
+		}
+		if has_extension(ash::ext::headless_surface::NAME) {
+			extension_names.push(ash::ext::headless_surface::NAME.as_ptr());
 		}
 
 		let mut enabled_validation_features = vec![

@@ -117,6 +117,7 @@ pub struct InnerDevice {
 	pub(super) present_timing: Option<PresentTiming>,
 	pub(super) surface_capabilities: ash::khr::get_surface_capabilities2::Instance,
 	pub(super) wayland_surface: ash::khr::wayland_surface::Instance,
+	pub(super) headless_surface: ash::ext::headless_surface::Instance,
 	pub(super) memory_properties: vk::PhysicalDeviceMemoryProperties,
 	/// The features the device was created with, after the ones the GPU lacks were turned off.
 	pub(super) settings: crate::device::Features,

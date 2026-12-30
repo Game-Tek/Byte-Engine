@@ -3,14 +3,28 @@ use crate::backends::vulkan::swapchain::DisplayFeedback;
 
 impl InnerDevice {
 	pub(crate) fn create_vulkan_surface(&self, window_os_handles: &window::Handles) -> vk::SurfaceKHR {
-		let wayland_surface_create_info = vk::WaylandSurfaceCreateInfoKHR::default()
-			.display(window_os_handles.display)
-			.surface(window_os_handles.surface);
-		let surface = unsafe {
-			self.wayland_surface
-				.create_wayland_surface(&wayland_surface_create_info, None)
-		}
-		.expect("No surface");
+		let surface = match window_os_handles {
+			window::Handles::Wayland { display, surface } => {
+				let wayland_surface_create_info = vk::WaylandSurfaceCreateInfoKHR::default()
+					.display(*display)
+					.surface(*surface);
+				unsafe {
+					self.wayland_surface
+						.create_wayland_surface(&wayland_surface_create_info, None)
+				}
+				.expect("No surface")
+			}
+			window::Handles::Headless => {
+				let headless_surface_create_info = vk::HeadlessSurfaceCreateInfoEXT::default();
+				unsafe {
+					self.headless_surface
+						.create_headless_surface(&headless_surface_create_info, None)
+				}
+				.expect(
+					"Failed to create headless Vulkan surface. The most likely cause is that the Vulkan driver does not expose VK_EXT_headless_surface. Start a Wayland compositor or update your Vulkan driver.",
+				)
+			}
+		};
 
 		let surface_formats = unsafe {
 			self.surface

@@ -76,6 +76,10 @@ enum LibdecorState {
 pub struct AppWaker(Arc<OwnedFd>);
 
 impl AppWaker {
+	pub(super) fn from_fd(fd: Arc<OwnedFd>) -> Self {
+		Self(fd)
+	}
+
 	pub fn wake(&self) {
 		// A full counter already wakes the poll, so a failed write loses nothing.
 		let _ = rustix::io::write(&*self.0, &1u64.to_ne_bytes());

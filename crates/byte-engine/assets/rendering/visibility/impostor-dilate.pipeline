@@ -1,0 +1,1 @@
+{"name":"Impostor Bake Dilate","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/impostor-dilate.besl","push_constants":[{"offset":0,"size":8}]}}

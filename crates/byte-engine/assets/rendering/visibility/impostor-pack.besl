@@ -1,0 +1,132 @@
+// Packs dilated impostor atlas surfaces into the three 8-bit RGBA layers specified by the impostors reference:
+// - albedo RGB as sRGB, with alpha 1 on covered texels and 0 on dilated or empty texels,
+// - mesh-space normal remapped to [0, 1] and normalized depth `1 - reverse_z_depth` in alpha,
+// - roughness, metalness, and occlusion with alpha 0.
+//
+// Immediately outside a silhouette (ring 1), uncovered texels average their covered 8-neighbors in the tile so
+// bilinear sampling across edges blends smoothly; deeper uncovered texels read their tile-clamped JFA seed.
+
+use ::byte_engine::rendering::layouts::color::*;
+
+albedo_in: descriptor<{ type: Texture2D, binding: 0, access: read }>;
+normal_in: descriptor<{ type: Texture2D, binding: 1, access: read }>;
+surface_in: descriptor<{ type: Texture2D, binding: 2, access: read }>;
+seeds: descriptor<{ type: StorageImage<r32ui>, binding: 3, access: read }>;
+albedo_out: descriptor<{ type: StorageImage<rgba8>, binding: 4, access: write }>;
+normal_out: descriptor<{ type: StorageImage<rgba8>, binding: 5, access: write }>;
+surface_out: descriptor<{ type: StorageImage<rgba8>, binding: 6, access: write }>;
+
+push_constant: push_constant {
+	tile_side: u32,
+}
+
+SEED_EMPTY: const u32 = 4294967295;
+
+main: fn (input: StageInput) -> void {
+	let pixel: vec2u = input.thread_id;
+	let extent: vec2u = image_size(albedo_out);
+	when pixel.x >= extent.x || pixel.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
+	}
+
+	let n: vec4f = fetch(normal_in, pixel);
+	when n.w > 0.0 {
+		true => {
+			let a: vec4f = fetch(albedo_in, pixel);
+			let s: vec4f = fetch(surface_in, pixel);
+			let srgb: vec3f = linear_srgb_to_srgb(clamp(vec3f(a.x, a.y, a.z), vec3f(0.0, 0.0, 0.0), vec3f(1.0, 1.0, 1.0)));
+			write(albedo_out, pixel, vec4f(srgb.x, srgb.y, srgb.z, 1.0));
+			write(normal_out, pixel, vec4f(
+				clamp(n.x * 0.5 + 0.5, 0.0, 1.0),
+				clamp(n.y * 0.5 + 0.5, 0.0, 1.0),
+				clamp(n.z * 0.5 + 0.5, 0.0, 1.0),
+				clamp(1.0 - n.w, 0.0, 1.0)
+			));
+			write(surface_out, pixel, vec4f(
+				clamp(s.x, 0.0, 1.0),
+				clamp(s.y, 0.0, 1.0),
+				clamp(s.z, 0.0, 1.0),
+				0.0
+			));
+			return;
+		}
+		false => {}
+	}
+
+	let side: u32 = push_constant.tile_side;
+	let tile_origin: vec2u = vec2u((pixel.x / side) * side, (pixel.y / side) * side);
+	let local: vec2u = pixel - tile_origin;
+
+	// Ring-1 silhouette average: if any immediate 8-neighbor inside this tile is covered, average them.
+	let sum_a: vec3f = vec3f(0.0, 0.0, 0.0);
+	let sum_n: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	let sum_s: vec3f = vec3f(0.0, 0.0, 0.0);
+	let count: f32 = 0.0;
+	let y_lo: u32 = when local.y > 0 { true => { local.y - 1 } false => { 0 } };
+	let y_hi: u32 = when local.y + 1 < side { true => { local.y + 1 } false => { side - 1 } };
+	let x_lo: u32 = when local.x > 0 { true => { local.x - 1 } false => { 0 } };
+	let x_hi: u32 = when local.x + 1 < side { true => { local.x + 1 } false => { side - 1 } };
+
+	for (let ny: u32 = y_lo; ny <= y_hi; ny = ny + 1) {
+		for (let nx: u32 = x_lo; nx <= x_hi; nx = nx + 1) {
+			let nb: vec2u = tile_origin + vec2u(nx, ny);
+			let nn: vec4f = fetch(normal_in, nb);
+			when nn.w > 0.0 {
+				true => {
+					let na: vec4f = fetch(albedo_in, nb);
+					let ns: vec4f = fetch(surface_in, nb);
+					sum_a = sum_a + vec3f(na.x, na.y, na.z);
+					sum_n = sum_n + vec4f(nn.x * 0.5 + 0.5, nn.y * 0.5 + 0.5, nn.z * 0.5 + 0.5, 1.0 - nn.w);
+					sum_s = sum_s + vec3f(ns.x, ns.y, ns.z);
+					count = count + 1.0;
+				}
+				false => {}
+			}
+		}
+	}
+
+	let out_a: vec3f = vec3f(0.0, 0.0, 0.0);
+	let out_n: vec4f = vec4f(0.0, 0.0, 0.0, 0.0);
+	let out_s: vec3f = vec3f(0.0, 0.0, 0.0);
+	when count > 0.0 {
+		true => {
+			let inv: f32 = 1.0 / count;
+			out_a = sum_a * inv;
+			out_n = sum_n * inv;
+			out_s = sum_s * inv;
+		}
+		false => {
+			let seed: u32 = image_load_u32(seeds, pixel);
+			when seed == SEED_EMPTY {
+				true => {
+					write(albedo_out, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+					write(normal_out, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+					write(surface_out, pixel, vec4f(0.0, 0.0, 0.0, 0.0));
+					return;
+				}
+				false => {}
+			}
+			let src: vec2u = tile_origin + vec2u(seed & 65535, seed >> 16);
+			let sa: vec4f = fetch(albedo_in, src);
+			let sn: vec4f = fetch(normal_in, src);
+			let ss: vec4f = fetch(surface_in, src);
+			out_a = vec3f(sa.x, sa.y, sa.z);
+			out_n = vec4f(sn.x * 0.5 + 0.5, sn.y * 0.5 + 0.5, sn.z * 0.5 + 0.5, 1.0 - sn.w);
+			out_s = vec3f(ss.x, ss.y, ss.z);
+		}
+	}
+
+	let srgb: vec3f = linear_srgb_to_srgb(clamp(out_a, vec3f(0.0, 0.0, 0.0), vec3f(1.0, 1.0, 1.0)));
+	// Dilation never raises coverage: dilated texels keep alpha 0.
+	write(albedo_out, pixel, vec4f(srgb.x, srgb.y, srgb.z, 0.0));
+	write(normal_out, pixel, clamp(out_n, vec4f(0.0, 0.0, 0.0, 0.0), vec4f(1.0, 1.0, 1.0, 1.0)));
+	write(surface_out, pixel, vec4f(
+		clamp(out_s.x, 0.0, 1.0),
+		clamp(out_s.y, 0.0, 1.0),
+		clamp(out_s.z, 0.0, 1.0),
+		0.0
+	));
+}

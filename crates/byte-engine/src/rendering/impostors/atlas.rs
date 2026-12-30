@@ -3,6 +3,7 @@
 //!
 //! These are pure functions, so the GPU driver only draws and reads back.
 
+#[cfg(test)]
 use resource_management::processing::processors::impostor::ImpostorAtlas;
 
 /// The `FrameSurfaces` struct is what one frame's draw read back: one value per texel of the frame's square tile, rows
@@ -21,6 +22,7 @@ pub(crate) struct FrameSurfaces<'a> {
 
 /// The `AtlasBuilder` struct gathers the frames of one impostor into its layers as linear values, then dilates and
 /// encodes them.
+#[cfg(test)]
 pub(crate) struct AtlasBuilder {
 	resolution: u32,
 	frames: u32,
@@ -29,6 +31,7 @@ pub(crate) struct AtlasBuilder {
 	layers: [Vec<[f32; 4]>; 3],
 }
 
+#[cfg(test)]
 impl AtlasBuilder {
 	/// Creates the layers of an atlas of `resolution × resolution` texels in `frames × frames` frames, empty.
 	pub(crate) fn new(resolution: u32, frames: u32) -> Self {
@@ -41,7 +44,6 @@ impl AtlasBuilder {
 	}
 
 	/// Writes the surfaces of frame `frame`, its column and row, into its tile.
-	#[cfg(test)]
 	pub(crate) fn write_frame(&mut self, frame: [u32; 2], surfaces: &FrameSurfaces<'_>) {
 		let side = self.resolution / self.frames;
 		debug_assert_eq!(surfaces.normal.len(), (side * side) as usize, "a frame's draw is one tile");
@@ -61,47 +63,6 @@ impl AtlasBuilder {
 				// 1, is one minus the reverse-Z depth of a view whose planes lie a radius on either side.
 				self.layers[1][target] = [nx * 0.5 + 0.5, ny * 0.5 + 0.5, nz * 0.5 + 0.5, 1.0 - depth];
 				self.layers[2][target] = [roughness, metalness, occlusion, 0.0];
-			}
-		}
-	}
-
-	/// Decodes one frame's three `RGBA16F` readback buffers directly into its tile, skipping background texels before
-	/// decoding albedo and surface channels.
-	pub(crate) fn write_frame_f16(&mut self, frame: [u32; 2], readbacks: [(&[u8], usize); 3]) {
-		let side = (self.resolution / self.frames) as usize;
-		let resolution = self.resolution as usize;
-		let origin_x = frame[0] as usize * side;
-		let origin_y = frame[1] as usize * side;
-		let [(albedo_bytes, albedo_pitch), (normal_bytes, normal_pitch), (surface_bytes, surface_pitch)] = readbacks;
-		let [albedo_layer, normal_layer, surface_layer] = &mut self.layers;
-
-		for y in 0..side {
-			let dst_row = (origin_y + y) * resolution + origin_x;
-			let albedo_row = &albedo_bytes[y * albedo_pitch..][..side * 8];
-			let normal_row = &normal_bytes[y * normal_pitch..][..side * 8];
-			let surface_row = &surface_bytes[y * surface_pitch..][..side * 8];
-			let albedo_chunks = albedo_row.as_chunks::<8>().0;
-			let normal_chunks = normal_row.as_chunks::<8>().0;
-			let surface_chunks = surface_row.as_chunks::<8>().0;
-
-			for x in 0..side {
-				let n = &normal_chunks[x];
-				// Fast reject uncovered texels (depth == 0.0, negative, or NaN/Inf) before decoding 11 other half-floats.
-				let depth_bits = u16::from_le_bytes([n[6], n[7]]);
-				if depth_bits == 0 || depth_bits >= 0x7c00 {
-					continue;
-				}
-				let depth = half::f16::from_bits(depth_bits).to_f32();
-				let nx = f16_at(n, 0);
-				let ny = f16_at(n, 2);
-				let nz = f16_at(n, 4);
-				let a = &albedo_chunks[x];
-				let s = &surface_chunks[x];
-
-				let target = dst_row + x;
-				albedo_layer[target] = [f16_at(a, 0), f16_at(a, 2), f16_at(a, 4), 1.0];
-				normal_layer[target] = [nx * 0.5 + 0.5, ny * 0.5 + 0.5, nz * 0.5 + 0.5, 1.0 - depth];
-				surface_layer[target] = [f16_at(s, 0), f16_at(s, 2), f16_at(s, 4), 0.0];
 			}
 		}
 	}
@@ -182,15 +143,9 @@ impl AtlasBuilder {
 		}
 	}
 
-	#[cfg(test)]
 	fn texel(&self, [x, y]: [u32; 2]) -> usize {
 		(y * self.resolution + x) as usize
 	}
-}
-
-#[inline]
-fn f16_at(bytes: &[u8; 8], offset: usize) -> f32 {
-	half::f16::from_le_bytes([bytes[offset], bytes[offset + 1]]).to_f32()
 }
 
 /// Reusable per-thread buffers for [`dilate_tile_wavefront`], avoiding allocations per tile.

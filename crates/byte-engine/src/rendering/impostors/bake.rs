@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::command_buffer::{
-	BoundPassPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, BoundScreenPipelineMode as _,
-	RasterizationRenderPassMode as _,
+	BoundComputePipelineMode as _, BoundPassPipelineLayoutMode as _, BoundPipelineLayoutMode as _,
+	BoundRasterizationPipelineMode as _, BoundScreenPipelineMode as _, RasterizationRenderPassMode as _,
 };
 use ghi::submission::frame::Frame as _;
 use ghi::submission::queue::{FrameRequest, Queue as _, QueueExecution as _};
@@ -25,7 +25,6 @@ use resource_management::resources::shading::material::Variant as ResourceVarian
 use resource_management::types::AlphaMode;
 use utils::Extent;
 
-use super::atlas::AtlasBuilder;
 use crate::core::handle::Handle;
 use crate::rendering::baking::{BakeGpu, BakeJob, BakeSession, bake_on};
 use crate::rendering::lighting::lightmaps::gpu::{LoadedScene, POLL_INTERVAL, load_scene, upload};
@@ -61,19 +60,24 @@ const LAYERS: [Layer; 2] = [
 	Layer::new(set_layouts::OCCLUSION.path(), CAMERA_TASK_SHADER),
 ];
 const CAMERA_TASK_SHADER: &str = "byte_engine/rendering/visibility/camera-meshlet-task.besl";
-/// The full-screen pipeline that runs [`IMPOSTOR_BAKE_SHADER`] over a frame's visibility buffer.
+/// The full-screen pipeline that runs [`IMPOSTOR_BAKE_SHADER`] over the tiled atlas's visibility buffer.
 const IMPOSTOR_BAKE_PIPELINE: &str = "byte_engine/rendering/visibility/impostor-bake.pipeline";
+/// The tile-clamped Jump Flood Algorithm compute pipeline that dilates uncovered texels on the GPU.
+const IMPOSTOR_DILATE_PIPELINE: &str = "byte_engine/rendering/visibility/impostor-dilate.pipeline";
+/// The compute pipeline that blends silhouette ring-1 neighbors, resolves JFA seeds, and packs 8-bit sRGB/unorm atlas layers.
+const IMPOSTOR_PACK_PIPELINE: &str = "byte_engine/rendering/visibility/impostor-pack.pipeline";
+/// Workgroup width and height of [`IMPOSTOR_DILATE_PIPELINE`] and [`IMPOSTOR_PACK_PIPELINE`].
+const IMPOSTOR_POST_WORKGROUP: u32 = 8;
 /// The pipelines the bake may run, which the asset manager bakes before it.
-const BAKE_PIPELINES: [&str; 5] = [
+const BAKE_PIPELINES: [&str; 7] = [
 	VISIBILITY_PIPELINES[0],
 	VISIBILITY_PIPELINES[1],
 	VISIBILITY_PIPELINES[2],
 	VISIBILITY_PIPELINES[3],
 	IMPOSTOR_BAKE_PIPELINE,
+	IMPOSTOR_DILATE_PIPELINE,
+	IMPOSTOR_PACK_PIPELINE,
 ];
-/// Readback staging budget per GPU submission: keeps peak readback memory modest while amortizing submission and wait
-/// overhead across dozens of frames.
-const TARGET_BATCH_READBACK_BYTES: usize = 16 * 1024 * 1024;
 /// The words before the first work item of `mesh_dispatch_work`, two per work range of the renderer's. Matches
 /// `WORK_HEADER` in `layouts/scene_records.besl`.
 const WORK_HEADER: usize = WORK_RANGES * 2;
@@ -121,19 +125,29 @@ impl ImpostorBaker for VisibilityBaker {
 
 	fn bake(&self, request: ImpostorRequest) -> Box<dyn FnOnce(ResourceManager) -> Result<ImpostorAtlas, String> + Send> {
 		let worker = self.worker.clone();
-		Box::new(move |resources| {
-			// Release the single GPU bake worker as soon as readback finishes so dilation and 8-bit encoding can run
-			// on the caller's thread while other meshes start GPU capture.
-			let atlas = bake_on(&worker, move |gpu| bake(gpu, resources, request))?;
-			Ok(atlas.finish())
-		})
+		Box::new(move |resources| bake_on(&worker, move |gpu| bake(gpu, resources, request)))
 	}
 }
 
-/// Captures the atlas `request` describes on the GPU: loads its mesh, compiles only the pipelines the mesh uses, draws
-/// and reads back frames in batches, and decodes them into an [`AtlasBuilder`]. On failure, returns the most likely
-/// cause, worded to follow "The most likely cause is".
-fn bake(gpu: &mut BakeGpu, resources: ResourceManager, request: ImpostorRequest) -> Result<AtlasBuilder, String> {
+/// Strips GPU row pitch padding from an `RGBA8UNORM` readback when needed, returning `readback.bytes` zero-copy when
+/// tightly packed (every power-of-two resolution >= 64).
+fn readback_rgba8(readback: ghi::TextureReadback, resolution: u32) -> Vec<u8> {
+	let row_bytes = (resolution * 4) as usize;
+	if readback.bytes_per_row == row_bytes {
+		return readback.bytes;
+	}
+	let mut packed = Vec::with_capacity(row_bytes * resolution as usize);
+	for row in 0..resolution as usize {
+		let start = row * readback.bytes_per_row;
+		packed.extend_from_slice(&readback.bytes[start..start + row_bytes]);
+	}
+	packed
+}
+
+/// Captures, dilates, and 8-bit encodes the entire tiled atlas `request` describes on the GPU in one submission,
+/// reading back the three packed `RGBA8UNORM` layers. On failure, returns the most likely cause, worded to follow
+/// "The most likely cause is".
+fn bake(gpu: &mut BakeGpu, resources: ResourceManager, request: ImpostorRequest) -> Result<ImpostorAtlas, String> {
 	let source = MeshSource::Resource(request.mesh.as_str().into());
 	gpu.session(resources, [&source], false, async |session| {
 		let BakeSession {
@@ -173,33 +187,17 @@ fn bake(gpu: &mut BakeGpu, resources: ResourceManager, request: ImpostorRequest)
 		)?;
 		let shaders = BakeShaders::request(&request, bake.range_items, &bake.pipelines)?;
 		bake.prepare(&mut render, &shaders).await?;
-		let side = request.settings.frame_resolution();
+		let resolution = request.settings.resolution;
 		let frames = request.settings.frames;
-		let total_views = (frames * frames) as usize;
-		let bytes_per_frame = (side as usize) * (side as usize) * 8 * 3;
-		let batch_size = (TARGET_BATCH_READBACK_BYTES / bytes_per_frame.max(1)).clamp(1, total_views);
-		let mut atlas = AtlasBuilder::new(request.settings.resolution, frames);
-		let mut view_start = 0u32;
-		while (view_start as usize) < total_views {
-			let view_end = ((view_start as usize) + batch_size).min(total_views) as u32;
-			let batch_copies = bake.draw_batch(&mut render, &shaders, view_start..view_end);
-			for (view, copies) in (view_start..view_end).zip(batch_copies) {
-				let readback_error = |error| format!("that a frame's surfaces couldn't be read back ({error:?})");
-				let albedo = render.get_image_data(copies[0]).map_err(readback_error)?;
-				let normal = render.get_image_data(copies[1]).map_err(readback_error)?;
-				let surface = render.get_image_data(copies[2]).map_err(readback_error)?;
-				atlas.write_frame_f16(
-					[view % frames, view / frames],
-					[
-						(&albedo.bytes, albedo.bytes_per_row),
-						(&normal.bytes, normal.bytes_per_row),
-						(&surface.bytes, surface.bytes_per_row),
-					],
-				);
-			}
-			view_start = view_end;
-		}
-		Ok(atlas)
+		let copies = bake.draw_atlas(&mut render, &shaders, frames);
+		let readback_error = |error| format!("that the atlas surfaces couldn't be read back ({error:?})");
+		let albedo = readback_rgba8(render.get_image_data(copies[0]).map_err(readback_error)?, resolution);
+		let normal = readback_rgba8(render.get_image_data(copies[1]).map_err(readback_error)?, resolution);
+		let surface = readback_rgba8(render.get_image_data(copies[2]).map_err(readback_error)?, resolution);
+		Ok(ImpostorAtlas {
+			resolution,
+			layers: [albedo, normal, surface],
+		})
 	})
 }
 
@@ -208,10 +206,13 @@ struct BakeShaders {
 	/// The pipelines of [`VISIBILITY_PIPELINES`], present only for work ranges with at least one meshlet chunk.
 	visibility: [Option<PipelineRef>; 4],
 	surface: PipelineRef,
+	dilate: PipelineRef,
+	pack: PipelineRef,
 }
 
 impl BakeShaders {
-	/// Requests only the visibility pipelines whose [`WorkRange`] has work items, plus the surface capture pipeline.
+	/// Requests only the visibility pipelines whose [`WorkRange`] has work items, plus the surface capture, JFA dilation,
+	/// and 8-bit pack pipelines.
 	fn request(
 		request: &ImpostorRequest,
 		range_items: [u32; 4],
@@ -237,6 +238,8 @@ impl BakeShaders {
 		Ok(Self {
 			visibility,
 			surface: pipelines.request_pipeline_with_shader(IMPOSTOR_BAKE_PIPELINE, &request.surface_shader.shader),
+			dilate: pipelines.request_pipeline(IMPOSTOR_DILATE_PIPELINE),
+			pack: pipelines.request_pipeline(IMPOSTOR_PACK_PIPELINE),
 		})
 	}
 }
@@ -327,13 +330,16 @@ struct Bake {
 	targets: FrameTargets,
 }
 
-/// The `FrameTargets` struct is the images one frame draws into: its visibility IDs and depth, and the three surface
-/// targets the bake shader writes, which the bake reads back.
+/// The `FrameTargets` struct is the full-atlas images the bake draws, dilates, and packs into before reading back.
 struct FrameTargets {
 	extent: Extent,
 	visibility: ghi::ImageHandle,
 	depth: ghi::ImageHandle,
 	surfaces: [ghi::ImageHandle; 3],
+	/// Ping-pong `U32` seed images for tile-clamped JFA dilation.
+	seeds: [ghi::ImageHandle; 2],
+	/// Final 8-bit sRGB/unorm atlas layers read back to CPU.
+	packed: [ghi::ImageHandle; 3],
 }
 
 impl Bake {
@@ -478,7 +484,7 @@ impl Bake {
 			]
 		});
 
-		let targets = FrameTargets::new(render, request.settings.frame_resolution());
+		let targets = FrameTargets::new(render, request.settings.resolution);
 		let visibility_buffer_set = layouts.create_set(
 			render,
 			set_layouts::VISIBILITY_BUFFER,
@@ -517,7 +523,14 @@ impl Bake {
 	/// them.
 	async fn prepare(&mut self, render: &mut ghi::implementation::Context, shaders: &BakeShaders) -> Result<(), String> {
 		let started = std::time::Instant::now();
-		let wanted = || shaders.visibility.iter().flatten().copied().chain([shaders.surface]);
+		let wanted = || {
+			shaders
+				.visibility
+				.iter()
+				.flatten()
+				.copied()
+				.chain([shaders.surface, shaders.dilate, shaders.pack])
+		};
 		loop {
 			self.run_frame(render, None);
 			if wanted().any(|pipeline| matches!(self.pipelines.get(pipeline), PipelineState::Failed)) {
@@ -533,14 +546,14 @@ impl Bake {
 		}
 	}
 
-	/// Draws frames in `views` in one GPU submission: for each view, runs the visibility pass, runs the surface capture
-	/// pass, and records readback copies of the three surface targets.
-	fn draw_batch(
+	/// Draws, GPU-dilates, and 8-bit packs every frame of the `frames × frames` atlas in one GPU submission, returning
+	/// the three full-atlas `RGBA8UNORM` readback copy handles.
+	fn draw_atlas(
 		&mut self,
 		render: &mut ghi::implementation::Context,
 		shaders: &BakeShaders,
-		views: std::ops::Range<u32>,
-	) -> Vec<[ghi::TextureCopyHandle; 3]> {
+		frames: u32,
+	) -> [ghi::TextureCopyHandle; 3] {
 		let ranges = std::array::from_fn(|index| {
 			let items = self.range_items[index];
 			let pipeline = shaders.visibility[index].map(|pipeline| {
@@ -554,16 +567,91 @@ impl Bake {
 			.pipelines
 			.pipeline(shaders.surface)
 			.expect("the bake prepared its pipelines");
-		self.run_frame(render, Some(BatchDraw { views, ranges, surface }))
+		let dilate = self
+			.pipelines
+			.pipeline(shaders.dilate)
+			.expect("the bake prepared its pipelines");
+		let pack = self
+			.pipelines
+			.pipeline(shaders.pack)
+			.expect("the bake prepared its pipelines");
+
+		let sampler = render.build_sampler(ghi::resources::sampler::Builder::new());
+		let dilate_sets_layout = self
+			.pipelines
+			.sets(shaders.dilate)
+			.expect("the prepared dilate pipeline has its set layouts");
+		let dilate_layout = &dilate_sets_layout[0];
+		let dilate_sets = [
+			{
+				let set = dilate_layout.create_set(render, "Impostor Bake Dilate 0");
+				let binder = dilate_layout.binder(set);
+				render.write(&[
+					binder.sampled("normal_source", self.targets.surfaces[1], sampler),
+					binder.image("seed_in", self.targets.seeds[1]),
+					binder.image("seed_out", self.targets.seeds[0]),
+				]);
+				set
+			},
+			{
+				let set = dilate_layout.create_set(render, "Impostor Bake Dilate 1");
+				let binder = dilate_layout.binder(set);
+				render.write(&[
+					binder.sampled("normal_source", self.targets.surfaces[1], sampler),
+					binder.image("seed_in", self.targets.seeds[0]),
+					binder.image("seed_out", self.targets.seeds[1]),
+				]);
+				set
+			},
+		];
+
+		// Step 0 writes `seeds[0]`; each halving flood pass (`side/2 ..= 1`) flips the active seed image.
+		let tile_side = self.targets.extent.width() / frames;
+		let mut final_seed = 0usize;
+		let mut step = tile_side / 2;
+		while step >= 1 {
+			final_seed ^= 1;
+			step /= 2;
+		}
+		let pack_sets_layout = self
+			.pipelines
+			.sets(shaders.pack)
+			.expect("the prepared pack pipeline has its set layouts");
+		let pack_layout = &pack_sets_layout[0];
+		let pack_set = pack_layout.create_set(render, "Impostor Bake Pack");
+		let binder = pack_layout.binder(pack_set);
+		render.write(&[
+			binder.sampled("albedo_in", self.targets.surfaces[0], sampler),
+			binder.sampled("normal_in", self.targets.surfaces[1], sampler),
+			binder.sampled("surface_in", self.targets.surfaces[2], sampler),
+			binder.image("seeds", self.targets.seeds[final_seed]),
+			binder.image("albedo_out", self.targets.packed[0]),
+			binder.image("normal_out", self.targets.packed[1]),
+			binder.image("surface_out", self.targets.packed[2]),
+		]);
+
+		self.run_frame(
+			render,
+			Some(AtlasDraw {
+				frames,
+				ranges,
+				surface,
+				dilate,
+				pack,
+				dilate_sets,
+				pack_set,
+			}),
+		)
+		.expect("an atlas draw returns its three packed surface copies")
 	}
 
 	/// Records one GPU submission: binds the images that arrived, publishes compiled pipelines, then records `draw`, if
-	/// any. Waits for the GPU to finish, and returns each drawn frame's surface copies.
+	/// any. Waits for the GPU to finish, and returns the three full-atlas surface copies when drawing.
 	fn run_frame(
 		&mut self,
 		render: &mut ghi::implementation::Context,
-		draw: Option<BatchDraw>,
-	) -> Vec<[ghi::TextureCopyHandle; 3]> {
+		draw: Option<AtlasDraw>,
+	) -> Option<[ghi::TextureCopyHandle; 3]> {
 		let frame_index = self.frame;
 		self.frame += 1;
 		let Self {
@@ -579,7 +667,7 @@ impl Bake {
 			targets,
 			..
 		} = self;
-		let mut copies = Vec::new();
+		let mut copies = None;
 		render.queue(*queue).execute(
 			Some(FrameRequest::new(frame_index, *synchronizer)),
 			&[],
@@ -594,18 +682,13 @@ impl Bake {
 				let Some(draw) = draw else {
 					return [];
 				};
-				copies.reserve(draw.views.len());
 				execution.record(*command_buffer, |recording| {
-					for view in draw.views {
-						copies.push(record_draw(
-							recording,
-							targets,
-							[*scene_set, *occlusion_set, *visibility_buffer_set],
-							view,
-							&draw.ranges,
-							draw.surface,
-						));
-					}
+					copies = Some(record_atlas_draw(
+						recording,
+						targets,
+						[*scene_set, *occlusion_set, *visibility_buffer_set],
+						&draw,
+					));
 				});
 				[]
 			},
@@ -615,25 +698,29 @@ impl Bake {
 	}
 }
 
-/// The `BatchDraw` struct describes one batched GPU submission: the range of views to draw, each [`WorkRange`]'s index,
-/// workgroups, and optional pipeline, and the bake shader's pipeline.
-struct BatchDraw {
-	views: std::ops::Range<u32>,
+/// The `AtlasDraw` struct describes one full-atlas GPU capture, JFA dilation, and 8-bit pack submission.
+struct AtlasDraw {
+	frames: u32,
 	ranges: [(u32, u32, Option<ghi::PipelineHandle>); 4],
 	surface: ghi::PipelineHandle,
+	dilate: ghi::PipelineHandle,
+	pack: ghi::PipelineHandle,
+	dilate_sets: [ghi::DescriptorSetHandle; 2],
+	pack_set: ghi::DescriptorSetHandle,
 }
 
-/// Records one view's visibility and surface capture passes into `targets` and copies the surface targets out. `sets`
-/// are the scene, occlusion, and visibility buffer sets.
-fn record_draw(
+/// Records all `frames × frames` views into the full-atlas `targets` in one visibility pass and one surface capture
+/// pass, runs tile-clamped GPU JFA dilation and 8-bit sRGB/unorm packing, and copies the three packed targets out.
+/// `sets` are the scene, occlusion, and visibility buffer sets.
+fn record_atlas_draw(
 	recording: &mut impl ghi::submission::command_buffer::CommandBufferRecording,
 	targets: &FrameTargets,
 	[scene, occlusion, visibility_buffer]: [ghi::DescriptorSetHandle; 3],
-	view: u32,
-	ranges: &[(u32, u32, Option<ghi::PipelineHandle>); 4],
-	surface: ghi::PipelineHandle,
+	draw: &AtlasDraw,
 ) -> [ghi::TextureCopyHandle; 3] {
 	let extent = targets.extent;
+	let total_views = draw.frames * draw.frames;
+	let tile_side = extent.width() / draw.frames;
 	let attachments = [
 		ghi::AttachmentInformation::color(
 			targets.visibility,
@@ -651,24 +738,27 @@ fn record_draw(
 	let mut pass = recording.render_pass(extent, &attachments);
 	let [scene_pass, occlusion_pass] = pass.use_sets([scene, occlusion]);
 	let pass = pass.begin();
-	for &(range, items, pipeline) in ranges {
+	// Each view's orthographic projection maps the mesh's enclosing sphere into its disjoint tile of the atlas, so
+	// every view rasterizes inside one render pass without pass switches, clears, or inter-view barriers.
+	for &(range, items, pipeline) in &draw.ranges {
 		let Some(pipeline) = pipeline else {
 			continue;
 		};
 		if items == 0 {
 			continue;
 		}
-		// One view, no occlusion test, every instance's workgroups of its own, at the level its record names.
+		let bound = pass.bind_raster_pipeline(pipeline);
+		bound.bind_descriptor_sets(&[scene_pass, occlusion_pass]);
 		let mut push = [0u32; MESHLET_DRAW_PUSH_CONSTANT_MEMBERS.len()];
 		push[0] = range;
-		push[1] = view;
 		push[3] = 1;
 		push[8] = (extent.width() as f32).to_bits();
 		push[9] = (extent.height() as f32).to_bits();
-		let bound = pass.bind_raster_pipeline(pipeline);
-		bound.bind_descriptor_sets(&[scene_pass, occlusion_pass]);
-		bound.write_push_constant(0, push);
-		bound.dispatch_meshes(items, 1, 1);
+		for view in 0..total_views {
+			push[1] = view;
+			bound.write_push_constant(0, push);
+			bound.dispatch_meshes(items, 1, 1);
+		}
 	}
 	pass.end_render_pass();
 
@@ -688,34 +778,77 @@ fn record_draw(
 		.format(ghi::Formats::Depth32)
 		.read_only(),
 	];
-	// The pipeline's depth test passes only where the visibility pass drew, so background texels keep their clear.
+	// One full-atlas screen draw evaluates every covered tile texel; `camera_view` passes `frames` so the bake shader
+	// resolves each pixel's tile view index from `input.pixel`.
 	let mut pass = recording.render_pass(extent, &attachments);
 	let [scene_pass, visibility_buffer] = pass.use_sets([scene, visibility_buffer]);
 	let pass = pass.begin();
-	let bound = pass.bind_screen_pipeline(surface);
+	let bound = pass.bind_screen_pipeline(draw.surface);
 	bound.bind_descriptor_sets(&[scene_pass, visibility_buffer]);
-	bound.write_push_constant(0, MaterialEvaluationPushConstant::new(0, [0; 3], view, 0, 0, false));
+	bound.write_push_constant(
+		0,
+		MaterialEvaluationPushConstant::new(0, [0; 3], draw.frames, 0, 0, false),
+	);
 	bound.draw_screen();
 	pass.end_render_pass();
 
-	targets.surfaces.map(|image| {
+	// Tile-clamped Jump Flood Algorithm dilation + ring-1 silhouette blend and 8-bit sRGB/unorm packing on the GPU.
+	let dispatch = || ghi::DispatchExtent::new(extent, Extent::square(IMPOSTOR_POST_WORKGROUP));
+	{
+		let bound = recording.bind_compute_pipeline(draw.dilate);
+		bound.bind_descriptor_sets(&[draw.dilate_sets[0]]);
+		bound.write_push_constant(0, [tile_side, 0u32]);
+		bound.dispatch(dispatch());
+
+		let mut dst = 1usize;
+		let mut step = tile_side / 2;
+		while step >= 1 {
+			bound.bind_descriptor_sets(&[draw.dilate_sets[dst]]);
+			bound.write_push_constant(0, [tile_side, step]);
+			bound.dispatch(dispatch());
+			dst ^= 1;
+			step /= 2;
+		}
+	}
+	{
+		let bound = recording.bind_compute_pipeline(draw.pack);
+		bound.bind_descriptor_sets(&[draw.pack_set]);
+		bound.write_push_constant(0, [tile_side]);
+		bound.dispatch(dispatch());
+	}
+
+	targets.packed.map(|image| {
 		recording
 			.transfer_texture(ghi::ImageOrSwapchain::Image(image.into()))
-			.expect("the bake's surface targets are transfer sources")
+			.expect("the bake's packed atlas targets are transfer sources")
 	})
 }
 
 impl FrameTargets {
-	/// Creates the targets of a `side × side` frame.
-	fn new(render: &mut ghi::implementation::Context, side: u32) -> Self {
-		let extent = Extent::square(side);
+	/// Creates the full-atlas targets of a `resolution × resolution` impostor bake.
+	fn new(render: &mut ghi::implementation::Context, resolution: u32) -> Self {
+		let extent = Extent::square(resolution);
 		let mut image = |format, uses, name| {
 			render.build_image(ghi::resources::image::Builder::new(format, uses).name(name).extent(extent))
 		};
 		let surfaces = ["Impostor Bake Albedo", "Impostor Bake Normal", "Impostor Bake Surface"].map(|name| {
 			image(
 				ghi::Formats::RGBA16F,
-				ghi::Uses::RenderTarget | ghi::Uses::TransferSource,
+				ghi::Uses::RenderTarget | ghi::Uses::Image,
+				name,
+			)
+		});
+		let seeds = ["Impostor Bake Seeds 0", "Impostor Bake Seeds 1"]
+			.map(|name| image(ghi::Formats::U32, ghi::Uses::Storage | ghi::Uses::Image, name));
+		let packed = [
+			"Impostor Bake Packed Albedo",
+			"Impostor Bake Packed Normal",
+			"Impostor Bake Packed Surface",
+		]
+		.map(|name| {
+			image(
+				ghi::Formats::RGBA8UNORM,
+				ghi::Uses::Storage | ghi::Uses::TransferSource,
 				name,
 			)
 		});
@@ -732,19 +865,28 @@ impl FrameTargets {
 				"Impostor Bake Depth",
 			),
 			surfaces,
+			seeds,
+			packed,
 		}
 	}
 }
 
 /// Returns one orthographic view per frame, row after row, as the [impostors reference](/docs/reference/rendering/impostors#frames)
-/// places them: looking toward the bake sphere's center from the frame's direction, spanning its diameter, with near and
-/// far planes a radius in front of and behind the center.
+/// places them: looking toward the bake sphere's center from the frame's direction, with near and far planes a radius
+/// in front of and behind the center, and orthographic bounds shifted so the sphere projects straight into tile
+/// `[column, row]` of the full atlas.
 fn frame_views(request: &ImpostorRequest) -> Vec<ShaderViewData> {
 	let [x, y, z, radius] = request.sphere;
 	let frames = request.settings.frames;
 	let mut views = Vec::with_capacity((frames * frames) as usize);
 	for row in 0..frames {
+		// Row 0 sits at the top of the atlas (`ndc.y = +1`), so tile `row` lies `row` tiles below `top` and
+		// `frames - 1 - row` tiles above `bottom`, each tile spanning `2 * radius` in view space.
+		let top = ((2 * row + 1) as f32) * radius;
+		let bottom = -((2 * (frames - row) - 1) as f32) * radius;
 		for column in 0..frames {
+			let left = -((2 * column + 1) as f32) * radius;
+			let right = ((2 * (frames - column) - 1) as f32) * radius;
 			let direction = frame_direction(request.settings.projection, frames, [column, row]);
 			let distance = VIEW_DISTANCE * radius;
 			let position = Point::new(
@@ -756,7 +898,7 @@ fn frame_views(request: &ImpostorRequest) -> Vec<ShaderViewData> {
 				.normalized()
 				.expect("frame directions are unit vectors");
 			let (near, far) = (distance - radius, distance + radius);
-			let view = View::new_orthographic(-radius, radius, -radius, radius, near, far, position, forward);
+			let view = View::new_orthographic(left, right, bottom, top, near, far, position, forward);
 			views.push(view.into());
 		}
 	}
@@ -770,6 +912,105 @@ mod tests {
 	use resource_management::resources::shading::material::AssembledShader;
 
 	use super::*;
+
+	/// Runs `impostor-dilate.besl` and `impostor-pack.besl` in the BESL VM on a 2 × 2 grid of 4 × 4 tiles:
+	/// verifies covered texels encode sRGB albedo + alpha 1 and `1 - depth`, ring-1 uncovered texels average
+	/// covered neighbors with alpha 0, far corners resolve via JFA with alpha 0, and empty tiles stay zero.
+	#[test]
+	fn gpu_dilation_and_pack_fill_tile_without_raising_coverage() {
+		use besl::vm::{Texture, Value};
+
+		use crate::rendering::shaders::shader_vm_test::{asset_source, compile, run_at, with_engine_modules};
+
+		let builtins = besl::Builtins::new();
+		let dilate = compile(
+			&besl::lex(&builtins, with_engine_modules(&asset_source("visibility/impostor-dilate.besl")))
+				.expect("impostor-dilate should link"),
+		);
+		let pack = compile(
+			&besl::lex(&builtins, with_engine_modules(&asset_source("visibility/impostor-pack.besl")))
+				.expect("impostor-pack should link"),
+		);
+
+		let res = 8u32;
+		let side = 4u32;
+		let mut albedo_in = Texture::new(res, res).expect("albedo_in");
+		let mut normal_in = Texture::new(res, res).expect("normal_in");
+		let mut surface_in = Texture::new(res, res).expect("surface_in");
+		// Cover two pixels in tile (0, 0): (0, 0) and (1, 0) with distinct colors, leave tile (1, 0) empty.
+		albedo_in.write([0, 0], [0.5, 0.25, 1.0, 1.0]).expect("write");
+		normal_in.write([0, 0], [0.0, 1.0, 0.0, 0.75]).expect("write");
+		surface_in.write([0, 0], [0.25, 0.0, 1.0, 0.0]).expect("write");
+		albedo_in.write([1, 0], [0.5, 0.25, 1.0, 1.0]).expect("write");
+		normal_in.write([1, 0], [0.0, 1.0, 0.0, 0.75]).expect("write");
+		surface_in.write([1, 0], [0.25, 0.0, 1.0, 0.0]).expect("write");
+
+		let mut seeds = [
+			Texture::new(res, res).expect("seeds 0"),
+			Texture::new(res, res).expect("seeds 1"),
+		];
+		let mut dilate_push = dilate.push_constant_buffer();
+		dilate_push.write("tile_side", Value::U32(side)).expect("tile_side");
+
+		// Seed pass (step = 0 -> seeds[0]), then JFA steps 2 and 1.
+		let mut active = 0usize;
+		for step in [0u32, 2, 1] {
+			dilate_push.write("step", Value::U32(step)).expect("step");
+			let dst = if step == 0 { 0 } else { active ^ 1 };
+			let [s0, s1] = &mut seeds;
+			let (seed_in, seed_out) = if dst == 0 { (s1, s0) } else { (s0, s1) };
+			for y in 0..res {
+				for x in 0..res {
+					let mut bindings = dilate.bindings();
+					bindings.bind_push_constant(&mut dilate_push);
+					bindings.bind_texture("normal_source", &mut normal_in);
+					bindings.bind_image("seed_in", seed_in);
+					bindings.bind_image("seed_out", seed_out);
+					run_at(&dilate, &mut bindings, [x, y]);
+				}
+			}
+			active = dst;
+		}
+
+		let mut albedo_out = Texture::new(res, res).expect("albedo_out");
+		let mut normal_out = Texture::new(res, res).expect("normal_out");
+		let mut surface_out = Texture::new(res, res).expect("surface_out");
+		let mut pack_push = pack.push_constant_buffer();
+		pack_push.write("tile_side", Value::U32(side)).expect("tile_side");
+		for y in 0..res {
+			for x in 0..res {
+				let mut bindings = pack.bindings();
+				bindings.bind_push_constant(&mut pack_push);
+				bindings.bind_texture("albedo_in", &mut albedo_in);
+				bindings.bind_texture("normal_in", &mut normal_in);
+				bindings.bind_texture("surface_in", &mut surface_in);
+				bindings.bind_image("seeds", &mut seeds[active]);
+				bindings.bind_image("albedo_out", &mut albedo_out);
+				bindings.bind_image("normal_out", &mut normal_out);
+				bindings.bind_image("surface_out", &mut surface_out);
+				run_at(&pack, &mut bindings, [x, y]);
+			}
+		}
+
+		let expected_srgb_r = utils::color::linear_to_srgb(0.5);
+		let covered_a = albedo_out.fetch([0, 0]).expect("covered albedo");
+		assert!((covered_a[0] - expected_srgb_r).abs() < 1e-3);
+		assert_eq!(covered_a[3], 1.0);
+		let covered_n = normal_out.fetch([0, 0]).expect("covered normal");
+		assert_eq!(covered_n, [0.5, 1.0, 0.5, 0.25]);
+
+		// Ring-1 neighbor (0, 1) and far corner (3, 3) get dilated color/normal, but alpha stays 0.
+		for coord in [[0, 1], [3, 3]] {
+			let a = albedo_out.fetch(coord).expect("dilated albedo");
+			assert!((a[0] - expected_srgb_r).abs() < 1e-3, "coord={coord:?} a={a:?}");
+			assert_eq!(a[3], 0.0, "dilation must not raise coverage at {coord:?}");
+			assert_eq!(normal_out.fetch(coord).expect("dilated normal"), covered_n);
+			assert_eq!(surface_out.fetch(coord).expect("dilated surface"), [0.25, 0.0, 1.0, 0.0]);
+		}
+		// Empty neighboring tile (1, 0) stays completely empty.
+		assert_eq!(albedo_out.fetch([4, 0]).expect("empty tile"), [0.0; 4]);
+		assert_eq!(normal_out.fetch([4, 0]).expect("empty tile"), [0.0; 4]);
+	}
 
 	/// A bake of a fresh store holds only what the bake's own pipelines brought in, so the sets must come from one of
 	/// their shaders.
@@ -822,6 +1063,67 @@ mod tests {
 				"frame {index} sees its rim along {seen:?}"
 			);
 			assert!((view.far - view.near - 2.0 * sphere[3]).abs() < 1e-3);
+		}
+	}
+
+	/// Each tiled orthographic view must map the mesh's enclosing sphere exactly onto its `[column, row]` tile in
+	/// full-atlas NDC (`x` left-to-right, `y` top-to-bottom) while keeping reverse-Z depth in `[0, 1]`.
+	#[test]
+	fn tiled_frame_views_project_sphere_into_each_tile() {
+		let sphere = [1.5, -0.5, 2.0, 0.75];
+		let frames = 4u32;
+		let request = ImpostorRequest {
+			mesh: "tree.glb".to_string(),
+			settings: ImpostorSettings {
+				projection: ImpostorProjection::Octahedral,
+				frames,
+				..Default::default()
+			},
+			sphere,
+			surface_shader: AssembledShader {
+				shader: Link::new(String::new()),
+				keys: Vec::new(),
+			},
+			coverage_shader: None,
+		};
+		let center = maths_rs::Vec3f::new(sphere[0], sphere[1], sphere[2]);
+		let radius = sphere[3];
+		let project = |vp: &ghi::pod::Mat4f, p: maths_rs::Vec3f| -> [f32; 3] {
+			let cols = <[[f32; 4]; 4]>::from(*vp);
+			let x = cols[0][0] * p.x + cols[1][0] * p.y + cols[2][0] * p.z + cols[3][0];
+			let y = cols[0][1] * p.x + cols[1][1] * p.y + cols[2][1] * p.z + cols[3][1];
+			let z = cols[0][2] * p.x + cols[1][2] * p.y + cols[2][2] * p.z + cols[3][2];
+			let w = cols[0][3] * p.x + cols[1][3] * p.y + cols[2][3] * p.z + cols[3][3];
+			[x / w, y / w, z / w]
+		};
+		let tile_span = 2.0 / frames as f32;
+		for (index, view) in frame_views(&request).iter().enumerate() {
+			let col = (index as u32) % frames;
+			let row = (index as u32) / frames;
+			let tile_x_min = -1.0 + col as f32 * tile_span;
+			let tile_x_max = tile_x_min + tile_span;
+			let tile_y_max = 1.0 - row as f32 * tile_span;
+			let tile_y_min = tile_y_max - tile_span;
+
+			let [cx, cy, cz] = project(&view.view_projection, center);
+			assert!((cx - 0.5 * (tile_x_min + tile_x_max)).abs() < 1e-4, "tile ({col},{row}) center x={cx}");
+			assert!((cy - 0.5 * (tile_y_min + tile_y_max)).abs() < 1e-4, "tile ({col},{row}) center y={cy}");
+			assert!((cz - 0.5).abs() < 1e-4, "tile ({col},{row}) center z={cz}");
+
+			let direction = frame_direction(ImpostorProjection::Octahedral, frames, [col, row]);
+			let to_camera = maths_rs::Vec3f::new(direction[0], direction[1], direction[2]);
+			let [right, up, ..] = <[[f32; 3]; 4]>::from(view.inverse_view);
+			let right = maths_rs::Vec3f::new(right[0], right[1], right[2]);
+			let up = maths_rs::Vec3f::new(up[0], up[1], up[2]);
+			let [lx, ..] = project(&view.view_projection, center - right * radius);
+			let [rx, ..] = project(&view.view_projection, center + right * radius);
+			let [_, by, _] = project(&view.view_projection, center - up * radius);
+			let [_, ty, _] = project(&view.view_projection, center + up * radius);
+			let [.., near_z] = project(&view.view_projection, center + to_camera * radius);
+			let [.., far_z] = project(&view.view_projection, center - to_camera * radius);
+			assert!((lx - tile_x_min).abs() < 1e-4 && (rx - tile_x_max).abs() < 1e-4);
+			assert!((by - tile_y_min).abs() < 1e-4 && (ty - tile_y_max).abs() < 1e-4);
+			assert!((near_z - 1.0).abs() < 1e-3 && far_z.abs() < 1e-3, "near={near_z} far={far_z}");
 		}
 	}
 }

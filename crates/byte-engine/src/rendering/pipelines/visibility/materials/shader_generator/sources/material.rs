@@ -191,6 +191,7 @@ material_evaluation_list: fn (input: StageInput) -> void {
 		}
 		false => {}
 	}
+	let view_index: u32 = push_constant.camera_view;
 	let instance_index: u32 = work_item_instance(work_item);
 	let mesh_instance: MeshInstance = scene.mesh_instances[instance_index];
 }
@@ -294,6 +295,7 @@ material_evaluation_tile: fn (input: StageInput) -> void {
 		false => {}
 	}
 	// The ID names the lane that culled the pixel's meshlet; the lane's work item names the instance.
+	let view_index: u32 = push_constant.camera_view;
 	let work_item: u32 = visible_work_item(scene, visibility_id);
 	let instance_index: u32 = work_item_instance(work_item);
 	let mesh_instance: MeshInstance = scene.mesh_instances[instance_index];
@@ -386,7 +388,7 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 	);
 	let nc: vec2f = make_raster_ndc_from_pixel_coordinates(pixel_coordinates, image_extent);
 	let model: mat4x3f = mesh_instance.model;
-	let view_projection: mat4f = scene.views.views[push_constant.camera_view].view_projection;
+	let view_projection: mat4f = scene.views.views[view_index].view_projection;
 	let world_vertex_position0: vec3f = model * model_space_vertex_positions[0];
 	let world_vertex_position1: vec3f = model * model_space_vertex_positions[1];
 	let world_vertex_position2: vec3f = model * model_space_vertex_positions[2];
@@ -436,7 +438,7 @@ material_evaluation_prefix: fn (input: StageInput) -> void {
 		+ barycentric.y * (model_space_vertex_normals[2] - model_space_vertex_normals[0]);
 	let world_space_normal: vec3f = transform_normal(model[0], model[1], model[2], model_space_normal);
 	let N: vec3f = normalize(world_space_normal);
-	let inverse_view: mat4x3f = scene.views.views[push_constant.camera_view].inverse_view;
+	let inverse_view: mat4x3f = scene.views.views[view_index].inverse_view;
 	let camera_position: vec3f = inverse_view[3];
 	let V: vec3f = normalize(camera_position - world_space_vertex_position);
 	// Reflection visibility and ray offsets follow the triangle plane, not its interpolated shading normals.

@@ -1,0 +1,1 @@
+{"name":"Impostor Bake Pack","kind":{"type":"compute","shader":"byte_engine/rendering/visibility/impostor-pack.besl","push_constants":[{"offset":0,"size":4}]}}

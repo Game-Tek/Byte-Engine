@@ -542,7 +542,7 @@ impl VisibilityShaderGenerator {
 		let features = MaterialReconstructionFeatures::union(bodies.iter().map(|(_, (_, features))| *features));
 
 		let mut statements = vec![Node::let_assignment("transparent", "bool", Node::literal_expression("false"))];
-		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_FRAGMENT_SOURCE));
+		statements.extend(parse_besl_statements(IMPOSTOR_BAKE_FRAGMENT_SOURCE));
 		// The surface as material evaluation rebuilds it, without the motion it writes to the frame's velocity.
 		statements.extend(parse_besl_statements(MATERIAL_EVALUATION_PREFIX_SOURCE));
 		statements.extend(deferred_arm_surface_statements(features, false));

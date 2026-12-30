@@ -1,0 +1,131 @@
+// Tile-clamped Jump Flood Algorithm (JFA) dilation for impostor atlases.
+//
+// `step == 0` seeds each covered texel (`normal_source.w > 0`) with its tile-local `(x, y)` coordinate and marks
+// uncovered texels with `SEED_EMPTY`. Subsequent passes with `step = tile_side / 2, ..., 1` propagate the nearest
+// covered seed within each `tile_side × tile_side` tile without crossing tile borders.
+
+normal_source: descriptor<{ type: Texture2D, binding: 0, access: read }>;
+seed_in: descriptor<{ type: StorageImage<r32ui>, binding: 1, access: read }>;
+seed_out: descriptor<{ type: StorageImage<r32ui>, binding: 2, access: write }>;
+
+push_constant: push_constant {
+	tile_side: u32,
+	step: u32,
+}
+
+SEED_EMPTY: const u32 = 4294967295;
+
+seed_distance_sq: fn (local: vec2u, seed: u32) -> u32 {
+	let sx: u32 = seed & 65535;
+	let sy: u32 = seed >> 16;
+	let dx: u32 = when local.x >= sx { true => { local.x - sx } false => { sx - local.x } };
+	let dy: u32 = when local.y >= sy { true => { local.y - sy } false => { sy - local.y } };
+	return dx * dx + dy * dy;
+}
+
+main: fn (input: StageInput) -> void {
+	let pixel: vec2u = input.thread_id;
+	let extent: vec2u = image_size(seed_out);
+	when pixel.x >= extent.x || pixel.y >= extent.y {
+		true => {
+			return;
+		}
+		false => {}
+	}
+
+	let side: u32 = push_constant.tile_side;
+	let tile_origin: vec2u = vec2u((pixel.x / side) * side, (pixel.y / side) * side);
+	let local: vec2u = pixel - tile_origin;
+
+	when push_constant.step == 0 {
+		true => {
+			let depth: f32 = fetch(normal_source, pixel).w;
+			when depth > 0.0 {
+				true => {
+					write_u32(seed_out, pixel, (local.x & 65535) | (local.y << 16));
+				}
+				false => {
+					write_u32(seed_out, pixel, SEED_EMPTY);
+				}
+			}
+			return;
+		}
+		false => {}
+	}
+
+	let step: u32 = push_constant.step;
+	let best_seed: u32 = image_load_u32(seed_in, pixel);
+	let best_dist: u32 = SEED_EMPTY;
+	when best_seed != SEED_EMPTY {
+		true => {
+			best_dist = seed_distance_sq(local, best_seed);
+		}
+		false => {}
+	}
+
+	for (let oy: u32 = 0; oy < 3; oy = oy + 1) {
+		let y_ok: bool = true;
+		let ny: u32 = local.y;
+		when oy == 0 {
+			true => {
+				y_ok = local.y >= step;
+				when y_ok { true => { ny = local.y - step; } false => {} }
+			}
+			false => when oy == 2 {
+				true => {
+					y_ok = local.y + step < side;
+					when y_ok { true => { ny = local.y + step; } false => {} }
+				}
+				false => {}
+			}
+		}
+		when y_ok {
+			true => {
+				for (let ox: u32 = 0; ox < 3; ox = ox + 1) {
+					when !(ox == 1 && oy == 1) {
+						true => {
+							let x_ok: bool = true;
+							let nx: u32 = local.x;
+							when ox == 0 {
+								true => {
+									x_ok = local.x >= step;
+									when x_ok { true => { nx = local.x - step; } false => {} }
+								}
+								false => when ox == 2 {
+									true => {
+										x_ok = local.x + step < side;
+										when x_ok { true => { nx = local.x + step; } false => {} }
+									}
+									false => {}
+								}
+							}
+							when x_ok {
+								true => {
+									let cand: u32 = image_load_u32(seed_in, tile_origin + vec2u(nx, ny));
+									when cand != SEED_EMPTY {
+										true => {
+											let dist: u32 = seed_distance_sq(local, cand);
+											when dist < best_dist || (dist == best_dist && cand < best_seed) {
+												true => {
+													best_dist = dist;
+													best_seed = cand;
+												}
+												false => {}
+											}
+										}
+										false => {}
+									}
+								}
+								false => {}
+							}
+						}
+						false => {}
+					}
+				}
+			}
+			false => {}
+		}
+	}
+
+	write_u32(seed_out, pixel, best_seed);
+}

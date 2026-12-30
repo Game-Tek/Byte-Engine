@@ -57,7 +57,7 @@ impl GraphicsDevice {
 				.get_parameter(name)
 				.map_or(default, |parameter| parameter.as_bool_simple())
 		};
-		let validation = flag("debug", cfg!(debug_assertions));
+		let mut validation = flag("debug", cfg!(debug_assertions));
 
 		let ray_tracing = flag("ghi.features.ray-tracing", traces_rays);
 		let mut features = ghi::device::Features::new()
@@ -82,6 +82,7 @@ impl GraphicsDevice {
 					"Renderer validation was requested but could not be enabled: {error} Falling back to renderer validation disabled. The most likely cause is missing or unsupported platform graphics tooling. See {}.",
 					crate::online_docs_url("use/setup/environment")
 				);
+				validation = false;
 				features = features
 					.validation(false)
 					.gpu_validation(false)
@@ -100,8 +101,11 @@ impl GraphicsDevice {
 		} else {
 			ghi::types::WorkloadTypes::COMPUTE
 		};
-		let device = instance
-			.create_device(
+		let mut create_queues = |features| {
+			graphics_queue = None;
+			compute_queue = None;
+			copy_queue = None;
+			instance.create_device(
 				features,
 				&mut [
 					(
@@ -112,11 +116,31 @@ impl GraphicsDevice {
 					(ghi::QueueSelection::new(ghi::types::WorkloadTypes::TRANSFER), &mut copy_queue),
 				],
 			)
-			.map_err(|error| {
-				format!(
+		};
+		let device = match create_queues(features) {
+			Ok(device) => device,
+			Err(error) if validation => {
+				log::warn!(
+					"Renderer validation was requested but could not be enabled: {error} Falling back to renderer validation disabled. The most likely cause is missing or unsupported platform graphics tooling. See {}.",
+					crate::online_docs_url("use/setup/environment")
+				);
+				features = features
+					.validation(false)
+					.gpu_validation(false)
+					.api_dump(false)
+					.debug_labels(false);
+				create_queues(features).map_err(|error| {
+					format!(
+						"The GPU device could not be created: {error}. The most likely cause is a GPU or driver without a feature the configuration asks for, such as ray tracing. Turn the feature off, or run on a GPU that has it."
+					)
+				})?
+			}
+			Err(error) => {
+				return Err(format!(
 					"The GPU device could not be created: {error}. The most likely cause is a GPU or driver without a feature the configuration asks for, such as ray tracing. Turn the feature off, or run on a GPU that has it."
-				)
-			})?;
+				));
+			}
+		};
 
 		Ok(Self {
 			device,

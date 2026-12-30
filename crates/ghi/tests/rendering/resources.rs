@@ -740,3 +740,346 @@ pub(super) fn mip_chains_stop_at_one_texel(device: &mut impl ghi::context::Conte
 		assert_eq!(probed, expected, "extent {extent:?}");
 	}
 }
+
+/// Verifies that a 1,024-element combined image-sampler table fits across 3 frames in flight without exhausting
+/// sampler descriptor limits and reflects streamed image updates each frame.
+pub(super) fn large_combined_image_sampler_table_works_across_frames(
+	device: &mut BackendContext,
+	queue_handle: QueueHandle,
+) {
+	const TABLE_SIZE: u32 = 1024;
+	device.set_frames_in_flight(3);
+
+	let slot = ghi::ResourceSlot::new(0);
+	let table_resource = ghi::ShaderResourceDescriptor::new(
+		slot,
+		ghi::ResourceKind::CombinedImageSampler,
+		TABLE_SIZE,
+		ghi::AccessPolicies::READ,
+	);
+	let layout = ghi::DescriptorSetLayout::new("Large Combined Table", [table_resource]);
+
+	let vertex = shader(
+		device,
+		"Fullscreen Triangle",
+		ShaderTypes::Vertex,
+		ShaderSource::PlatformNative {
+			glsl: "#version 450\n#pragma shader_stage(vertex)\nvoid main() { vec2 p[3] = vec2[](vec2(-1,-1),vec2(-1,3),vec2(3,-1)); gl_Position = vec4(p[gl_VertexIndex], 0, 1); }",
+			msl: "#include <metal_stdlib>\nusing namespace metal; vertex float4 vertex_main(uint id [[vertex_id]]) { float2 p[3] = {float2(-1,-1),float2(-1,3),float2(3,-1)}; return float4(p[id], 0, 1); }",
+			msl_entry_point: "vertex_main",
+			hlsl: "float4 vertex_main(uint id : SV_VertexID) : SV_POSITION { float2 p[3] = {float2(-1,-1),float2(-1,3),float2(3,-1)}; return float4(p[id], 0, 1); }",
+			hlsl_entry_point: "vertex_main",
+		},
+		[],
+	);
+	let fragment = shader(
+		device,
+		"Large Table Sample",
+		ShaderTypes::Fragment,
+		ShaderSource::PlatformNative {
+			glsl: "#version 450\n#pragma shader_stage(fragment)\n#extension GL_EXT_descriptor_heap : require\n#extension GL_EXT_nonuniform_qualifier : require\nlayout(constant_id = 1984) const uint SET0 = 0u; layout(push_constant) uniform Sets { uvec2 sets[15]; } push_constants; layout(descriptor_heap, descriptor_stride = 64) uniform texture2D textures[]; layout(descriptor_heap) uniform sampler samplers[]; layout(location=0) out vec4 output_color; void main() { uvec2 base = push_constants.sets[SET0]; output_color = texture(sampler2D(textures[base.x], samplers[base.y]), vec2(0.5)); }",
+			msl: "#include <metal_stdlib>\nusing namespace metal; struct Table { texture2d<float> textures [[id(0)]][1024]; sampler samplers [[id(1024)]][1024]; }; fragment float4 fragment_main(constant Table& t [[buffer(16)]]) { return t.textures[0].sample(t.samplers[0], float2(0.5)); }",
+			msl_entry_point: "fragment_main",
+			hlsl: "cbuffer _BeslSets : register(b1, space0) { uint4 _besl_sets[1]; }; static Texture2D<float4> t = ResourceDescriptorHeap[_besl_sets[0].x]; static SamplerState s = SamplerDescriptorHeap[_besl_sets[0].y]; float4 fragment_main() : SV_TARGET0 { return t.Sample(s, float2(0.5, 0.5)); }",
+			hlsl_entry_point: "fragment_main",
+		},
+		[ghi::ShaderDescriptorSet::new(layout.clone())],
+	);
+	let pipeline = ghi::ContextCreate::create_raster_pipeline(
+		device,
+		pipelines::raster::Builder::new(
+			&[],
+			&[],
+			&[
+				ShaderParameter::new(&vertex, ShaderTypes::Vertex),
+				ShaderParameter::new(&fragment, ShaderTypes::Fragment),
+			],
+			&[AttachmentDescriptor::new(Formats::RGBA8UNORM)],
+		),
+	);
+
+	let red_img = device.build_image(
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Image | Uses::RenderTarget)
+			.extent(Extent::square(1)),
+	);
+	let green_img = device.build_image(
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Image | Uses::RenderTarget)
+			.extent(Extent::square(1)),
+	);
+	let target = device.build_image(
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget | Uses::TransferSource)
+			.extent(Extent::square(2)),
+	);
+	let sampler = device.build_sampler(ghi::resources::sampler::Builder::new());
+	let set = device.create_descriptor_set(None, &layout);
+
+	let initial: Vec<_> = (0..TABLE_SIZE)
+		.map(|element| ghi::DescriptorWrite::combined_image_sampler_array(set, slot, red_img, sampler, Layouts::Read, element))
+		.collect();
+	device.write(&initial);
+
+	// Seed both source images with distinct colors.
+	device.record(queue_handle, None, |recording| {
+		for (image, color) in [(red_img, RGBA::new(1.0, 0.0, 0.0, 1.0)), (green_img, RGBA::new(0.0, 1.0, 0.0, 1.0))] {
+			let attachments = [AttachmentInformation::color(
+				image,
+				Layouts::RenderTarget,
+				ghi::LoadOp::Clear(ClearValue::Color(color)),
+				ghi::StoreOp::Store,
+			)];
+			let pass = recording.render_pass(Extent::square(1), &attachments).begin();
+			pass.end_render_pass();
+		}
+	});
+
+	let frames = Frames::new(device, queue_handle);
+	for frame_index in 0..6u64 {
+		let (chosen, expected) = if frame_index % 2 == 0 { (red_img, RED) } else { (green_img, GREEN) };
+		let copy_handle = record_frame!(
+			device,
+			frames,
+			frame_index,
+			frame |frame| frame.write(&[ghi::DescriptorWrite::combined_image_sampler_array(
+				set,
+				slot,
+				chosen,
+				sampler,
+				Layouts::Read,
+				0,
+			)]),
+			|recording| {
+				let attachments = [AttachmentInformation::color(
+					target,
+					Layouts::RenderTarget,
+					ghi::LoadOp::Clear(ClearValue::Color(RGBA::black())),
+					ghi::StoreOp::Store,
+				)];
+				let mut pass = recording.render_pass(Extent::square(2), &attachments);
+				let pass_set = pass.use_set(set);
+				let pass = pass.begin();
+				pass.bind_raster_pipeline(pipeline)
+					.bind_descriptor_sets(&[pass_set])
+					.draw(3, 1, 0, 0);
+				pass.end_render_pass();
+				transfer(recording, target)
+			}
+		);
+		device.wait();
+		assert!(!device.has_errors());
+		assert_eq!(read_pixels(device, copy_handle)[0], expected, "frame {frame_index}");
+	}
+}
+
+/// Verifies that binding vertex buffers between switching to a pipeline with a different descriptor layout and calling
+/// `bind_descriptor_sets` does not prematurely validate the previous pipeline's descriptor sets.
+pub(super) fn bind_vertex_buffer_between_pipeline_switch_and_descriptor_bind(
+	device: &mut BackendContext,
+	queue_handle: QueueHandle,
+) {
+	let extent = Extent::square(4);
+	let target = device.build_image(
+		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::RenderTarget | Uses::TransferSource)
+			.extent(extent),
+	);
+	let vertex_buffer = device.build_buffer_with::<[f32; 21]>(
+		ghi::resources::buffer::Builder::new(Uses::Vertex).host_access(HostAccess::Write),
+		|b| *b = TRIANGLE,
+	);
+
+	let layout_a = ghi::DescriptorSetLayout::new(
+		"Layout A",
+		[ghi::ShaderResourceDescriptor::new(
+			ghi::ResourceSlot::new(0),
+			ghi::ResourceKind::UniformBuffer,
+			1,
+			ghi::AccessPolicies::READ,
+		)],
+	);
+	let layout_b = ghi::DescriptorSetLayout::new(
+		"Layout B",
+		[ghi::ShaderResourceDescriptor::new(
+			ghi::ResourceSlot::new(0),
+			ghi::ResourceKind::StorageBuffer,
+			1,
+			ghi::AccessPolicies::READ,
+		)
+		.buffer_stride(16)],
+	);
+
+	let (vertex, _) = triangle_shaders(device, false);
+	let frag_a = shader(
+		device,
+		"Frag A",
+		ShaderTypes::Fragment,
+		ShaderSource::PlatformNative {
+			glsl: "#version 450\n#pragma shader_stage(fragment)\nlayout(location=0) in vec4 in_color; layout(set=0, binding=0) uniform ColorA { vec4 c; } color_a; layout(location=0) out vec4 out_color; void main() { out_color = color_a.c; }",
+			msl: "#include <metal_stdlib>\nusing namespace metal; struct ColorA { float4 c; }; struct SetA { constant ColorA* a [[id(0)]]; }; fragment float4 fragment_main(constant SetA& s [[buffer(16)]]) { return s.a->c; }",
+			msl_entry_point: "fragment_main",
+			hlsl: "cbuffer _BeslSets : register(b1, space0) { uint4 _besl_sets[1]; }; struct ColorA { float4 c; }; float4 fragment_main() : SV_TARGET0 { ConstantBuffer<ColorA> cb = ResourceDescriptorHeap[_besl_sets[0].x]; return cb.c; }",
+			hlsl_entry_point: "fragment_main",
+		},
+		[ghi::ShaderDescriptorSet::new(layout_a.clone())],
+	);
+	let frag_b = shader(
+		device,
+		"Frag B",
+		ShaderTypes::Fragment,
+		ShaderSource::PlatformNative {
+			glsl: "#version 450\n#pragma shader_stage(fragment)\nlayout(location=0) in vec4 in_color; layout(set=0, binding=0) readonly buffer ColorB { vec4 c[]; } color_b; layout(location=0) out vec4 out_color; void main() { out_color = color_b.c[0]; }",
+			msl: "#include <metal_stdlib>\nusing namespace metal; struct SetB { const device float4* b [[id(0)]]; }; fragment float4 fragment_main(constant SetB& s [[buffer(16)]]) { return s.b[0]; }",
+			msl_entry_point: "fragment_main",
+			hlsl: "cbuffer _BeslSets : register(b1, space0) { uint4 _besl_sets[1]; }; float4 fragment_main() : SV_TARGET0 { StructuredBuffer<float4> sb = ResourceDescriptorHeap[_besl_sets[0].x]; return sb[0]; }",
+			hlsl_entry_point: "fragment_main",
+		},
+		[ghi::ShaderDescriptorSet::new(layout_b.clone())],
+	);
+	let make_pipeline = |device: &mut BackendContext, frag| {
+		ghi::ContextCreate::create_raster_pipeline(
+			device,
+			pipelines::raster::Builder::new(
+				&[],
+				&VERTEX_LAYOUT,
+				&[
+					ShaderParameter::new(&vertex, ShaderTypes::Vertex),
+					ShaderParameter::new(&frag, ShaderTypes::Fragment),
+				],
+				&[AttachmentDescriptor::new(Formats::RGBA8UNORM)],
+			),
+		)
+	};
+	let pipeline_a = make_pipeline(device, frag_a);
+	let pipeline_b = make_pipeline(device, frag_b);
+
+	let buf_a = device.build_buffer_with::<[f32; 4]>(
+		ghi::resources::buffer::Builder::new(Uses::Uniform).host_access(HostAccess::Write),
+		|b| *b = [1.0, 0.0, 0.0, 1.0],
+	);
+	let buf_b = device.build_buffer_with::<[f32; 4]>(
+		ghi::resources::buffer::Builder::new(Uses::Storage).host_access(HostAccess::Write),
+		|b| *b = [0.0, 0.0, 1.0, 1.0],
+	);
+	let set_a = device.create_descriptor_set(None, &layout_a);
+	let set_b = device.create_descriptor_set(None, &layout_b);
+	device.write(&[
+		ghi::DescriptorWrite::buffer(set_a, ghi::ResourceSlot::new(0), buf_a.into()),
+		ghi::DescriptorWrite::buffer(set_b, ghi::ResourceSlot::new(0), buf_b.into()),
+	]);
+
+	let copy_handle = device.record(queue_handle, None, |recording| {
+		let attachments = [AttachmentInformation::color(
+			target,
+			Layouts::RenderTarget,
+			ghi::LoadOp::Clear(ClearValue::Color(RGBA::black())),
+			ghi::StoreOp::Store,
+		)];
+		let mut pass = recording.render_pass(extent, &attachments);
+		let pass_vb = pass.use_vertex_buffer(BufferDescriptor::new(vertex_buffer));
+		let pass_a = pass.use_set(set_a);
+		let pass_b = pass.use_set(set_b);
+		let render_pass = pass.begin();
+
+		// Draw 1 with pipeline A + set A.
+		let bound_a = render_pass.bind_raster_pipeline(pipeline_a);
+		bound_a.bind_vertex_buffers(&[pass_vb]);
+		bound_a.bind_descriptor_sets(&[pass_a]);
+		bound_a.draw(3, 1, 0, 0);
+
+		// Switch to pipeline B, bind vertex buffers BEFORE binding set B, then draw.
+		let bound_b = render_pass.bind_raster_pipeline(pipeline_b);
+		bound_b.bind_vertex_buffers(&[pass_vb]);
+		bound_b.bind_descriptor_sets(&[pass_b]);
+		bound_b.draw(3, 1, 0, 0);
+
+		render_pass.end_render_pass();
+		transfer(recording, target)
+	});
+	assert!(!device.has_errors());
+	let pixels = read_pixels(device, copy_handle);
+	assert_eq!(pixels[2 * extent.width() as usize + 2], BLUE);
+}
+
+/// Verifies that resizing a bound storage buffer to zero length and back to non-zero writes a valid null descriptor
+/// while empty and then reads fresh values after regrowth without validation errors.
+pub(super) fn zero_length_resized_buffer_in_descriptor_set_recovers_on_grow(
+	device: &mut BackendContext,
+	queue_handle: QueueHandle,
+) {
+	let layout = ghi::DescriptorSetLayout::new(
+		"Resizable Storage",
+		[
+			ghi::ShaderResourceDescriptor::new(
+				ghi::ResourceSlot::new(0),
+				ghi::ResourceKind::StorageBuffer,
+				1,
+				ghi::AccessPolicies::READ,
+			)
+			.buffer_stride(4),
+			ghi::ShaderResourceDescriptor::new(
+				ghi::ResourceSlot::new(1),
+				ghi::ResourceKind::StorageBuffer,
+				1,
+				ghi::AccessPolicies::WRITE,
+			)
+			.buffer_stride(4),
+		],
+	);
+	let pipeline = compute_pipeline(
+		device,
+		"Read Optional Storage",
+		(
+			"#version 450\n#pragma shader_stage(compute)\nlayout(local_size_x = 1) in;\n\
+			layout(set = 0, binding = 0) readonly buffer Src { uint v[]; } src;\n\
+			layout(set = 0, binding = 1) writeonly buffer Dst { uint v[]; } dst;\n\
+			layout(push_constant) uniform P { uint has_data; } pc;\n\
+			void main() { dst.v[0] = pc.has_data != 0u ? src.v[0] : 99u; }",
+			"#include <metal_stdlib>\nusing namespace metal;\n\
+			struct Set { const device uint* src [[id(0)]]; device uint* dst [[id(1)]]; };\n\
+			kernel void compute_main(constant Set& s [[buffer(16)]], constant uint& has_data [[buffer(15)]]) { s.dst[0] = has_data != 0u ? s.src[0] : 99u; }",
+			"cbuffer _BeslSets : register(b1, space0) { uint4 _besl_sets[1]; };\n\
+			struct P { uint has_data; }; ConstantBuffer<P> pc : register(b0, space0);\n\
+			[numthreads(1, 1, 1)] void compute_main() {\n\
+				StructuredBuffer<uint> src = ResourceDescriptorHeap[_besl_sets[0].x];\n\
+				RWStructuredBuffer<uint> dst = ResourceDescriptorHeap[_besl_sets[0].x + 1u];\n\
+				dst[0] = pc.has_data != 0u ? src[0] : 99u;\n\
+			}",
+		),
+		&layout,
+		4,
+	);
+
+	let src = device.build_buffer::<[u32]>(
+		ghi::resources::buffer::Builder::new(Uses::Storage)
+			.host_access(HostAccess::Write)
+			.length(1),
+	);
+	let dst = device.build_buffer::<[u32; 1]>(
+		ghi::resources::buffer::Builder::new(Uses::Storage).host_access(HostAccess::Read),
+	);
+	let set = device.create_descriptor_set(None, &layout);
+	device.write(&[
+		ghi::DescriptorWrite::buffer(set, ghi::ResourceSlot::new(0), src.into()),
+		ghi::DescriptorWrite::buffer(set, ghi::ResourceSlot::new(1), dst.into()),
+	]);
+
+	// First shrink to 0 (must write null descriptor without dangling GPU VA), then regrow and verify readback.
+	device.resize_buffer(src, 0);
+	device.record(queue_handle, None, |recording| {
+		let bound = recording.bind_compute_pipeline(pipeline);
+		bound.bind_descriptor_sets(&[set]);
+		bound.write_push_constant(0, 0u32);
+		bound.dispatch(DispatchExtent::new(Extent::square(1), Extent::square(1)));
+	});
+	assert!(!device.has_errors());
+	assert_eq!(buffer_contents(device, dst)[0], 99);
+
+	device.resize_buffer(src, 1);
+	buffer_contents(device, src)[0] = 777;
+	device.record(queue_handle, None, |recording| {
+		let bound = recording.bind_compute_pipeline(pipeline);
+		bound.bind_descriptor_sets(&[set]);
+		bound.write_push_constant(0, 1u32);
+		bound.dispatch(DispatchExtent::new(Extent::square(1), Extent::square(1)));
+	});
+	assert!(!device.has_errors());
+	assert_eq!(buffer_contents(device, dst)[0], 777);
+}

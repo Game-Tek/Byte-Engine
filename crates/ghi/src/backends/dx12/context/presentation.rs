@@ -68,6 +68,8 @@ impl Device {
 				self.device.clone(),
 				self.device_configuration.clone(),
 				self.dxc_compiler.clone(),
+				self.format_support.clone(),
+				self.resource_heap_tier,
 				self.settings,
 				self.info_queue.clone(),
 				self.debug_log_function,
@@ -106,7 +108,7 @@ impl Device {
 			swapchain.image = Some(image);
 			swapchain.proxy_resource_uses = resource_uses;
 			// Descriptors of the swapchain now name the new proxy's resources.
-			self.mark_stale_descriptors(|descriptor, _| descriptor == WriteData::Swapchain(swapchain_handle));
+			self.invalidate_descriptor_reference(DescriptorReferenceKey::Swapchain(swapchain_handle));
 		}
 		let swapchain = &mut self.swapchains[swapchain_handle.index() as usize];
 		swapchain.proxy_uses = requested_uses;
@@ -161,6 +163,11 @@ impl Device {
 			self.wait_for_synchronizer_sequence(synchronizer_handle, frame_key.sequence_index);
 		}
 		self.last_frame_synchronizers[frame_key.sequence_index as usize] = Some(synchronizer_handle);
+		// The sequence's previous frame has completed, so clear its in-flight epoch and reap newly safe retirements.
+		self.in_flight_epochs[frame_key.sequence_index as usize] = None;
+		self.reap_retired_objects();
+		self.current_frame_epoch += 1;
+		self.in_flight_epochs[frame_key.sequence_index as usize] = Some(self.current_frame_epoch);
 		// The sequence's previous frame has completed, so its resolved timestamps are final.
 		self.resolve_counters(frame_key.sequence_index);
 		self.process_tasks(frame_key.sequence_index);
@@ -261,11 +268,102 @@ impl Device {
 		})
 	}
 
-	/// Keeps `resource` alive until the next frame of every sequence starts, which waits for every frame recorded so
-	/// far, since any of them may use it.
+	/// Returns the monotonic epoch of the most recently started frame.
+	pub(crate) fn current_frame_epoch(&self) -> u64 {
+		self.current_frame_epoch
+	}
+
+	/// Reports whether `epoch` is still among the active frame sequences in flight.
+	pub(crate) fn is_frame_epoch_in_flight(&self, epoch: u64) -> bool {
+		self.in_flight_epochs[..self.frames as usize].contains(&Some(epoch))
+	}
+
+	/// Reports whether any frame sequence at or before `epoch` is still in flight.
+	pub(crate) fn is_any_epoch_up_to_in_flight(&self, epoch: u64) -> bool {
+		self.in_flight_epochs[..self.frames as usize]
+			.iter()
+			.flatten()
+			.any(|&in_flight| in_flight <= epoch)
+	}
+
+	/// Marks every in-flight frame epoch completed and reaps all retired objects after a global GPU idle wait.
+	pub(crate) fn mark_all_epochs_completed(&mut self) {
+		self.in_flight_epochs = [None; crate::MAX_FRAMES_IN_FLIGHT];
+		self.clear_open_recording_set_readers();
+		self.reap_retired_objects();
+	}
+
+	/// Keeps `resource` alive until every frame recorded up to the current epoch has completed on the GPU.
 	pub(crate) fn retire_resource(&mut self, resource: &ID3D12Resource) {
-		for sequence_index in 0..self.frames {
-			self.defer_task(sequence_index, DeferredTask::RetireResource(resource.clone()));
+		let epoch = self.current_frame_epoch;
+		if self.is_any_epoch_up_to_in_flight(epoch) || self.active_command_buffer.is_some() {
+			self.retired_objects
+				.push((epoch, RetiredObject::Resource(resource.clone())));
+		}
+	}
+
+	/// Keeps `heap` alive until every frame recorded up to the current epoch has completed on the GPU.
+	pub(crate) fn retire_heap(&mut self, heap: &ID3D12Heap) {
+		let epoch = self.current_frame_epoch;
+		if self.is_any_epoch_up_to_in_flight(epoch) || self.active_command_buffer.is_some() {
+			self.retired_objects.push((epoch, RetiredObject::Heap(heap.clone())));
+		}
+	}
+
+	/// Schedules a shader-visible descriptor heap range for return to its allocator once every frame up to `epoch` finishes.
+	pub(crate) fn retire_descriptor_range(&mut self, epoch: u64, sampler_heap: bool, range: std::ops::Range<usize>) {
+		if range.is_empty() {
+			return;
+		}
+		if self.is_any_epoch_up_to_in_flight(epoch) || self.active_command_buffer.is_some() {
+			self.retired_objects.push((
+				epoch,
+				RetiredObject::DescriptorRange { sampler_heap, range },
+			));
+		} else if let Some(heaps) = self.shader_visible_heaps.as_mut() {
+			if sampler_heap {
+				heaps.free_samplers.give_back(range);
+			} else {
+				heaps.free_resources.give_back(range);
+			}
+		}
+	}
+
+	/// Frees retired resources, heaps, and descriptor ranges whose epochs have all completed on the GPU.
+	pub(crate) fn reap_retired_objects(&mut self) {
+		if self.retired_objects.is_empty() {
+			return;
+		}
+		let min_in_flight = self.in_flight_epochs[..self.frames as usize]
+			.iter()
+			.flatten()
+			.copied()
+			.min();
+		let mut write = 0usize;
+		let total = self.retired_objects.len();
+		for read in 0..total {
+			let epoch = self.retired_objects[read].0;
+			if min_in_flight.is_some_and(|min| epoch >= min) {
+				if write != read {
+					self.retired_objects.swap(write, read);
+				}
+				write += 1;
+			}
+		}
+		for (_, object) in self.retired_objects.drain(write..) {
+			match object {
+				RetiredObject::Resource(resource) => drop(resource),
+				RetiredObject::Heap(heap) => drop(heap),
+				RetiredObject::DescriptorRange { sampler_heap, range } => {
+					if let Some(heaps) = self.shader_visible_heaps.as_mut() {
+						if sampler_heap {
+							heaps.free_samplers.give_back(range);
+						} else {
+							heaps.free_resources.give_back(range);
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -298,6 +396,7 @@ impl Device {
 				return unsafe { self.device.GetDeviceRemovedReason() };
 			}
 		}
+		self.mark_all_epochs_completed();
 		Ok(())
 	}
 
@@ -339,6 +438,7 @@ impl Device {
 					if let Err(error) = unsafe { command_list.Close() } {
 						// D3D12 permanently invalidates a command list whose Close call fails.
 						frame.lifecycle = CommandBufferLifecycle::Poisoned;
+						self.poisoned_command_buffers = true;
 						return Err(error);
 					}
 					frame.is_open = false;
@@ -348,16 +448,19 @@ impl Device {
 				if let Err(error) = unsafe { command_list.Close() } {
 					// A failed Close permanently retires the list; do not publish it as reusable after topology maintenance.
 					frame.lifecycle = CommandBufferLifecycle::Poisoned;
+					self.poisoned_command_buffers = true;
 					return Err(error);
 				}
 				frame.is_open = false;
 				frame.lifecycle = CommandBufferLifecycle::Idle;
 				frame.clear_recording_state();
-				frame.release_clear_descriptors(&mut self.shader_visible_heaps);
+				frame.release_clear_descriptors(self.shader_visible_heaps.as_mut());
 			}
 			command_buffer.active_sequence_index = 0;
 		}
 		self.untracked_present_work = false;
+		self.poisoned_command_buffers = false;
+		self.reap_retired_objects();
 		Ok(())
 	}
 
@@ -498,11 +601,7 @@ impl Device {
 
 	/// Returns whether native work may still run without a terminal fence that tracks its completion.
 	fn has_untracked_submission(&self) -> bool {
-		self.untracked_present_work
-			|| self
-				.command_buffers
-				.iter()
-				.any(|command_buffer| command_buffer.frames_any(|lifecycle| lifecycle == CommandBufferLifecycle::Poisoned))
+		self.untracked_present_work || self.poisoned_command_buffers
 	}
 
 	/// Publishes that a successful terminal signal now tracks every presentation in the execution.
@@ -538,6 +637,7 @@ impl Device {
 			if unsafe { command_list.Close() }.is_err() {
 				// Close failure permanently invalidates this native list. Poison the device-facing handle so it is never reset.
 				frame.lifecycle = CommandBufferLifecycle::Poisoned;
+				self.poisoned_command_buffers = true;
 				panic!(
 					"Failed to close an abandoned DX12 command list. The most likely cause is that earlier command recording was invalid."
 				);
@@ -550,14 +650,12 @@ impl Device {
 		unsafe { command_list.Reset(allocator, None) }.expect(
 			"Failed to reset a DX12 command list. The most likely cause is that the list was not closed or its allocator is invalid.",
 		);
-		let command_list = command_list.clone();
-		// Reset removes recorded references before fence-complete transient resources and heaps are released.
+		// Reset removes recorded references before fence-complete transient resources are released.
 		frame.clear_recording_state();
 		frame.sequence_index = sequence_index;
-		frame.rewind_clear_descriptors(&mut self.shader_visible_heaps);
+		frame.rewind_clear_descriptors(self.shader_visible_heaps.as_mut());
 		frame.is_open = true;
 		frame.lifecycle = CommandBufferLifecycle::Recording;
-		self.bind_shader_visible_heaps(&command_list);
 		self.begin_command_buffer_state_transaction(command_buffer_handle);
 	}
 

@@ -45,14 +45,14 @@ impl Device {
 		// Views cached by resource address would otherwise outlive the resource and match a later one at that address.
 		let state = key.and_then(|key| self.image_states.remove(&key));
 		self.forget_native_resources(key.as_slice());
+		self.invalidate_descriptor_reference(DescriptorReferenceKey::Image(handle));
 		crate::backends::dx12::factory::DetachedImage { image, state }
 	}
 
-	/// Deletes an image once frame sequence `sequence_index` starts again, when every frame recorded so far has
-	/// completed. See [`crate::backends::dx12::Frame::delete_image`].
-	pub(crate) fn delete_image(&mut self, image: ImageHandle, sequence_index: u8) {
+	/// Deletes an image once every frame recorded so far has completed. See [`crate::backends::dx12::Frame::delete_image`].
+	pub(crate) fn delete_image(&mut self, image: ImageHandle, _sequence_index: u8) {
 		if let Some(resource) = self.export_image(image).image.resource {
-			self.defer_task(sequence_index, DeferredTask::RetireResource(resource));
+			self.retire_resource(&resource);
 		}
 	}
 
@@ -62,7 +62,6 @@ impl Device {
 	pub fn intern_image(&mut self, image: crate::backends::dx12::factory::DetachedImage) -> ImageHandle {
 		let crate::backends::dx12::factory::DetachedImage { image, state } = image;
 		if let Some(resource) = image.resource.as_ref() {
-			self.materialize_image_attachment_views(resource, image.format, image.uses, image.array_layers);
 			if let Some(state) = state {
 				self.image_states.insert(Self::native_resource_key(resource), state);
 			}
@@ -116,9 +115,6 @@ impl Device {
 					optimized_clear_value,
 					name.as_deref(),
 				);
-				if let Some(resource) = resource.as_ref() {
-					self.materialize_image_attachment_views(resource, format, uses, array_layers);
-				}
 				let resources = self.images[index]
 					.frame_resources
 					.as_mut()

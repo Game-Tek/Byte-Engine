@@ -84,11 +84,15 @@ impl Device {
 			**handle = Some(QueueHandle::from_index(index));
 		}
 
+		let format_support = Self::query_format_supports(&device);
+		let resource_heap_tier = Self::query_resource_heap_tier(&device);
 		#[cfg_attr(not(feature = "xr"), allow(unused_mut))]
 		let mut device = Self::from_native_parts(
 			device,
 			device_configuration,
 			dxc_compiler,
+			format_support,
+			resource_heap_tier,
 			settings,
 			info_queue,
 			debug_log_function,
@@ -314,12 +318,25 @@ impl Device {
 		Ok(())
 	}
 
-	/// Creates an empty DX12 context over an already-selected native device and queues, whose shader-visible resource
-	/// heap holds `resource_heap_capacity` descriptors.
+	/// Queries the immutable resource heap tier once per device.
+	pub(crate) fn query_resource_heap_tier(device: &ID3D12Device10) -> D3D12_RESOURCE_HEAP_TIER {
+		Self::feature_support(
+			device,
+			D3D12_FEATURE_D3D12_OPTIONS,
+			D3D12_FEATURE_DATA_D3D12_OPTIONS::default(),
+		)
+		.map_or(D3D12_RESOURCE_HEAP_TIER_1, |options| options.ResourceHeapTier)
+	}
+
+	/// Creates an empty DX12 context over an already-selected native device and queues, deferring shader-visible
+	/// descriptor heaps and DirectStorage runtime loading until first use.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn from_native_parts(
 		device: ID3D12Device10,
 		device_configuration: ID3D12DeviceConfiguration,
 		dxc_compiler: DxcCompiler,
+		format_support: Box<[d3d12::D3D12_FEATURE_DATA_FORMAT_SUPPORT]>,
+		resource_heap_tier: D3D12_RESOURCE_HEAP_TIER,
 		settings: Features,
 		info_queue: Option<ID3D12InfoQueue>,
 		debug_log_function: fn(&str),
@@ -333,17 +350,16 @@ impl Device {
 			D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
 		]
 		.map(|heap_type| unsafe { device.GetDescriptorHandleIncrementSize(heap_type) });
-		let shader_visible_heaps = Self::create_shader_visible_heaps(&device, resource_heap_capacity);
 		let ray_tracing_supported = Self::device_supports_ray_tracing(&device, settings);
 		let shading_rate = Self::device_shading_rate_support(&device, settings);
-		let format_support = Self::query_format_supports(&device);
 		Self {
 			device,
 			device_configuration,
 			dxc_compiler,
-			direct_storage_runtime: crate::backends::dx12::io::DirectStorageRuntime::load(),
+			direct_storage_runtime: None,
 			descriptor_handle_increment_sizes,
 			format_support,
+			resource_heap_tier,
 			settings,
 			info_queue,
 			debug_log_function,
@@ -352,9 +368,14 @@ impl Device {
 
 			queues,
 			command_buffers: Vec::new(),
+			plan_command_buffers: SmallVec::new(),
+			poisoned_command_buffers: false,
 			active_command_buffer: None,
 			workload_command_buffers: SmallVec::new(),
 			workload_synchronizer: None,
+			current_frame_epoch: 0,
+			in_flight_epochs: [None; crate::MAX_FRAMES_IN_FLIGHT],
+			retired_objects: Vec::new(),
 			deferred_tasks: std::array::from_fn(|_| Vec::new()),
 			buffers: Vec::new(),
 			images: Vec::new(),
@@ -365,7 +386,9 @@ impl Device {
 			image_group_heaps: Vec::new(),
 			samplers: Vec::new(),
 			descriptor_sets: Vec::new(),
-			shader_visible_heaps,
+			descriptor_references: HashMap::default(),
+			shader_visible_heaps: None,
+			resource_heap_capacity,
 			pipeline_layouts: Vec::new(),
 			root_signatures: HashMap::default(),
 			pipelines: Vec::new(),
@@ -386,6 +409,10 @@ impl Device {
 			counter_frequencies: [0; crate::MAX_FRAMES_IN_FLIGHT],
 			untracked_present_work: false,
 			attachment_views: HashMap::default(),
+			rtv_descriptor_pages: Vec::new(),
+			free_rtv_descriptor_slots: Vec::new(),
+			dsv_descriptor_pages: Vec::new(),
+			free_dsv_descriptor_slots: Vec::new(),
 			null_render_target_views: HashMap::default(),
 			retained_clear_uav_descriptors: HashMap::default(),
 			clear_uav_descriptor_pages: Vec::new(),
@@ -517,25 +544,23 @@ impl Device {
 	/// The source compiles as it is: DX12 has no specialization constants, so a specialized shader comes as DXIL
 	/// variants instead. An application that writes HLSL itself, such as a test, compiles each variant here with its
 	/// constants defined before the source, then creates the shader from [`Sources::DXIL`].
-	pub fn compile_hlsl(&self, name: Option<&str>, source: &str, entry_point: &str, stage: ShaderTypes) -> Result<Vec<u8>, ()> {
+	pub fn compile_hlsl(&mut self, name: Option<&str>, source: &str, entry_point: &str, stage: ShaderTypes) -> Result<Vec<u8>, ()> {
 		let target = Self::dxc_target(stage);
-		let compiler = &self.dxc_compiler.native;
-		let dxc_identity: &str = &self.dxc_compiler.identity;
-		let source_buffer = DxcBuffer {
-			Ptr: source.as_ptr().cast(),
-			Size: source.len(),
-			Encoding: DXC_CP_UTF8.0,
-		};
-		let mut argument_storage = Vec::with_capacity(13);
 		let debug_artifacts_enabled = self.hlsl_debug_artifacts_enabled();
 		let dxil_cache_path = (!debug_artifacts_enabled)
-			.then(|| Self::hlsl_dxil_cache_path(dxc_identity, source, entry_point, target))
+			.then(|| Self::hlsl_dxil_cache_path(&self.dxc_compiler.identity, source, entry_point, target))
 			.flatten();
 		if let Some(cache_path) = &dxil_cache_path {
 			if let Ok(bytecode) = std::fs::read(cache_path) {
 				return Ok(bytecode);
 			}
 		}
+		let source_buffer = DxcBuffer {
+			Ptr: source.as_ptr().cast(),
+			Size: source.len(),
+			Encoding: DXC_CP_UTF8.0,
+		};
+		let mut argument_storage = Vec::with_capacity(13);
 		if debug_artifacts_enabled {
 			let debug_source_path = Self::shader_debug_hlsl_path(name, entry_point, target)
 				.map(|path| path.to_string_lossy().into_owned())
@@ -560,6 +585,7 @@ impl Device {
 			.iter()
 			.map(|argument| PCWSTR(argument.as_ptr()))
 			.collect::<Vec<_>>();
+		let (compiler, _) = self.dxc_compiler.ensure_native();
 		let result = unsafe {
 			compiler.Compile::<Option<&IDxcIncludeHandler>, IDxcResult>(&source_buffer, Some(arguments.as_slice()), None)
 		}

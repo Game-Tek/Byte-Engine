@@ -81,8 +81,15 @@ impl Device {
 			);
 		}
 
-		self.transition_tracked_buffer(&command_list, &source.resource, BufferBarrierState::COPY_SOURCE);
-		self.transition_tracked_buffer(&command_list, &destination.resource, BufferBarrierState::COPY_DESTINATION);
+		let mut barriers = EnhancedBarrierBatch::default();
+		self.transition_tracked_buffer_into(&source.resource, BufferBarrierState::COPY_SOURCE, false, &mut barriers);
+		self.transition_tracked_buffer_into(
+			&destination.resource,
+			BufferBarrierState::COPY_DESTINATION,
+			true,
+			&mut barriers,
+		);
+		barriers.submit(&command_list);
 		unsafe {
 			command_list.CopyBufferRegion(
 				&destination.resource,
@@ -92,8 +99,6 @@ impl Device {
 				copy.size as u64,
 			);
 		}
-		self.transition_tracked_buffer(&command_list, &destination.resource, BufferBarrierState::COMMON);
-		self.transition_tracked_buffer(&command_list, &source.resource, BufferBarrierState::COMMON);
 		self.mark_command_buffer_work(command_buffer_handle);
 	}
 
@@ -111,13 +116,12 @@ impl Device {
 				self.clear_uav_descriptors(command_buffer_handle, &resource, &Self::raw_buffer_clear_uav_desc(size));
 			unsafe { command_list.ClearUnorderedAccessViewUint(gpu, cpu, &resource, &[0, 0, 0, 0], &[]) };
 		} else {
-			// D3D12 zeroes the committed resource, so the copy source needs no write.
-			let (Some(upload), ..) = self.create_buffer_resource(size, crate::HostAccess::Write) else {
+			// D3D12 zeroes the committed resource, so the copy source needs no mapping or write.
+			let (Some(upload), ..) = self.create_buffer_resource_with_mapping(size, crate::HostAccess::Write, false) else {
 				return;
 			};
 			self.transition_tracked_buffer(command_list, &resource, BufferBarrierState::COPY_DESTINATION);
 			unsafe { command_list.CopyBufferRegion(&resource, 0, &upload, 0, size as u64) };
-			self.transition_tracked_buffer(command_list, &resource, BufferBarrierState::COMMON);
 			self.retain_command_buffer_resource(command_buffer_handle, &upload);
 		}
 		self.mark_command_buffer_work(command_buffer_handle);

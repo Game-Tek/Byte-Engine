@@ -112,9 +112,11 @@ pub(crate) fn clamp_scissor(origin: [u32; 2], extent: utils::Extent, render_area
 	([x, y], utils::Extent::rectangle(width, height))
 }
 
-// Metal chains these through `ResourceCollection`; the other backends link them with `Next`.
+// Metal chains these through `ResourceCollection`; Vulkan links both with `Next`, and DX12 links synchronizers only.
 #[cfg(not(target_os = "macos"))]
-pub(crate) use implementation::{DescriptorSet, Synchronizer};
+pub(crate) use implementation::Synchronizer;
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) use implementation::DescriptorSet;
 
 #[cfg_attr(target_os = "macos", allow(dead_code, reason = "Only the Vulkan and DX12 backends use it."))]
 pub(crate) trait HandleLike: Copy + PartialEq {

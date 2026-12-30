@@ -7,10 +7,10 @@ impl Device {
 		command_buffer_handle: CommandBufferHandle,
 		buffer_descriptors: &[BufferDescriptor],
 		sequence_index: u8,
+		transition: bool,
 	) {
-		let command_list = self.command_list(command_buffer_handle);
-
 		let mut views = SmallVec::<[D3D12_VERTEX_BUFFER_VIEW; 8]>::new();
+		let mut barriers = EnhancedBarrierBatch::default();
 		for buffer_descriptor in buffer_descriptors {
 			let Some(resource) = self.buffer_resource_for_sequence(buffer_descriptor.buffer, sequence_index) else {
 				continue;
@@ -31,7 +31,9 @@ impl Device {
 				.expect(
 					"DX12 vertex buffer address overflowed. The most likely cause is an invalid native resource address or offset.",
 				);
-			self.transition_tracked_buffer(&command_list, &resource, BufferBarrierState::VERTEX_BUFFER);
+			if transition {
+				self.transition_tracked_buffer_into(&resource, BufferBarrierState::VERTEX_BUFFER, false, &mut barriers);
+			}
 			views.push(D3D12_VERTEX_BUFFER_VIEW {
 				BufferLocation: buffer_location,
 				SizeInBytes: size_in_bytes,
@@ -49,11 +51,13 @@ impl Device {
 		}
 		command_buffer.vertex_buffer_views.clear();
 		command_buffer.vertex_buffer_views.extend_from_slice(&views);
-
-		unsafe {
-			command_list.IASetVertexBuffers(0, Some(&views));
+		if !barriers.is_empty() {
+			barriers.submit(&command_buffer.command_list);
 		}
-		self.mark_command_buffer_work(command_buffer_handle);
+		unsafe {
+			command_buffer.command_list.IASetVertexBuffers(0, Some(&views));
+		}
+		command_buffer.recorded_work = true;
 	}
 
 	/// Binds a native DX12 index buffer view for raster input assembly.
@@ -62,8 +66,8 @@ impl Device {
 		command_buffer_handle: CommandBufferHandle,
 		buffer_descriptor: &BufferDescriptor,
 		sequence_index: u8,
+		transition: bool,
 	) {
-		let command_list = self.command_list(command_buffer_handle);
 		let Some(resource) = self.buffer_resource_for_sequence(buffer_descriptor.buffer, sequence_index) else {
 			return;
 		};
@@ -107,11 +111,18 @@ impl Device {
 			Format: format,
 		};
 
-		unsafe {
-			self.transition_tracked_buffer(&command_list, &resource, BufferBarrierState::INDEX_BUFFER);
-			command_list.IASetIndexBuffer(Some(&view));
+		let mut barriers = EnhancedBarrierBatch::default();
+		if transition {
+			self.transition_tracked_buffer_into(&resource, BufferBarrierState::INDEX_BUFFER, false, &mut barriers);
 		}
-		self.mark_command_buffer_work(command_buffer_handle);
+		let command_buffer = &mut self.command_buffers[command_buffer_handle.index() as usize];
+		if !barriers.is_empty() {
+			barriers.submit(&command_buffer.command_list);
+		}
+		unsafe {
+			command_buffer.command_list.IASetIndexBuffer(Some(&view));
+		}
+		command_buffer.recorded_work = true;
 	}
 
 	/// Encodes a native DX12 non-indexed draw command.
@@ -123,11 +134,13 @@ impl Device {
 		first_vertex: u32,
 		first_instance: u32,
 	) {
-		let command_list = self.command_list(command_buffer_handle);
+		let command_buffer = &mut self.command_buffers[command_buffer_handle.index() as usize];
 		unsafe {
-			command_list.DrawInstanced(vertex_count, instance_count, first_vertex, first_instance);
+			command_buffer
+				.command_list
+				.DrawInstanced(vertex_count, instance_count, first_vertex, first_instance);
 		}
-		self.mark_command_buffer_work(command_buffer_handle);
+		command_buffer.recorded_work = true;
 	}
 
 	/// Encodes a native DX12 non-indexed draw whose counts come from one record of a GPU buffer.
@@ -137,6 +150,7 @@ impl Device {
 		base_buffer_handle: BaseBufferHandle,
 		entry_index: usize,
 		sequence_index: u8,
+		transition: bool,
 	) {
 		self.execute_indirect_native(
 			command_buffer_handle,
@@ -144,6 +158,7 @@ impl Device {
 			sequence_index,
 			D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
 			crate::submission::command_buffer::indirect_entry_range::<[u32; 4], N>(entry_index),
+			transition,
 		);
 	}
 
@@ -157,11 +172,17 @@ impl Device {
 		vertex_offset: i32,
 		first_instance: u32,
 	) {
-		let command_list = self.command_list(command_buffer_handle);
+		let command_buffer = &mut self.command_buffers[command_buffer_handle.index() as usize];
 		unsafe {
-			command_list.DrawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
+			command_buffer.command_list.DrawIndexedInstanced(
+				index_count,
+				instance_count,
+				first_index,
+				vertex_offset,
+				first_instance,
+			);
 		}
-		self.mark_command_buffer_work(command_buffer_handle);
+		command_buffer.recorded_work = true;
 	}
 
 	/// Encodes a native DX12 mesh shader dispatch when a mesh pipeline is bound.
@@ -177,11 +198,11 @@ impl Device {
 			return;
 		}
 		// ID3D12GraphicsCommandList7 extends ID3D12GraphicsCommandList6, which declares DispatchMesh.
-		let command_list = self.command_list(command_buffer_handle);
+		let command_buffer = &mut self.command_buffers[command_buffer_handle.index() as usize];
 		unsafe {
-			command_list.DispatchMesh(x, y, z);
+			command_buffer.command_list.DispatchMesh(x, y, z);
 		}
-		self.mark_command_buffer_work(command_buffer_handle);
+		command_buffer.recorded_work = true;
 	}
 
 	/// Encodes a native DX12 mesh shader dispatch whose workgroup counts come from one record of a GPU buffer, when
@@ -193,6 +214,7 @@ impl Device {
 		base_buffer_handle: BaseBufferHandle,
 		entry_index: usize,
 		sequence_index: u8,
+		transition: bool,
 	) {
 		if !self.pipelines[pipeline_handle.index() as usize].has_mesh_shader {
 			return;
@@ -203,14 +225,15 @@ impl Device {
 			sequence_index,
 			D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
 			crate::submission::command_buffer::indirect_entry_range::<[u32; 3], N>(entry_index),
+			transition,
 		);
 	}
 
-	/// Returns a stable RTV, or DSV for a depth format, over some layers of one native resource, and keeps its heap
-	/// alive with the recording.
+	/// Returns a lazily created RTV or DSV for one attachment layer range from the device's pooled CPU descriptor
+	/// arenas. D3D12 copies CPU-only RTV/DSV descriptors during `OMSetRenderTargets`/`Clear*`, and the arena pages
+	/// outlive every command list.
 	pub(crate) fn retained_attachment_view(
 		&mut self,
-		command_buffer_handle: CommandBufferHandle,
 		resource: &ID3D12Resource,
 		format: Formats,
 		array_layers: u32,
@@ -218,11 +241,38 @@ impl Device {
 		layer_count: u32,
 		read_only: bool,
 	) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-		let view = self.materialize_attachment_views(resource, format, array_layers, read_only);
-		// Mapping the selection to its slot also validates the requested layers.
-		let slot = Self::attachment_descriptor_slot(array_layers, first_layer, layer_count);
-		let handle = self.descriptor_cpu_handle(&view, Self::attachment_heap_type(format), slot);
-		self.retain_descriptor_heap(command_buffer_handle, &view);
+		assert!(
+			layer_count > 0 && first_layer.checked_add(layer_count).is_some_and(|end| end <= array_layers),
+			"Invalid DX12 attachment layer range. The most likely cause is that the render pass requested layers outside the image. Select layers below the image's array layer count."
+		);
+		let native_format = Self::dxgi_format(format).expect(
+			"Unsupported DX12 attachment format. The most likely cause is that the attachment uses a format without a native RTV or DSV mapping.",
+		);
+		let depth = format.is_depth();
+		let heap_type = Self::attachment_heap_type(format);
+		let key = AttachmentViewKey {
+			resource: Self::native_resource_key(resource),
+			format: native_format.0,
+			first_layer,
+			layer_count,
+			read_only: depth && read_only,
+		};
+		if let Some(descriptor) = self.attachment_views.get(&key) {
+			return self.descriptor_cpu_handle(&descriptor.heap, heap_type, descriptor.slot);
+		}
+
+		let descriptor = self.allocate_attachment_cpu_descriptor(depth);
+		let handle = self.descriptor_cpu_handle(&descriptor.heap, heap_type, descriptor.slot);
+		unsafe {
+			if depth {
+				let desc = Self::depth_stencil_view_desc(format, array_layers, first_layer, layer_count, read_only);
+				self.device.CreateDepthStencilView(resource, Some(&desc), handle);
+			} else {
+				let desc = Self::render_target_view_desc(format, array_layers, first_layer, layer_count);
+				self.device.CreateRenderTargetView(resource, Some(&desc), handle);
+			}
+		}
+		self.attachment_views.insert(key, descriptor);
 		handle
 	}
 
@@ -235,60 +285,6 @@ impl Device {
 		}
 	}
 
-	/// Returns the heap holding every attachment view of one image, one for each layer range, creating them on first
-	/// use.
-	pub(crate) fn materialize_attachment_views(
-		&mut self,
-		resource: &ID3D12Resource,
-		format: Formats,
-		array_layers: u32,
-		read_only: bool,
-	) -> DescriptorHeap {
-		let native_format = Self::dxgi_format(format).expect(
-			"Unsupported DX12 attachment format. The most likely cause is that the attachment uses a format without a native RTV or DSV mapping.",
-		);
-		let key = AttachmentViewKey {
-			resource: Self::native_resource_key(resource),
-			format: native_format.0,
-			read_only: format.is_depth() && read_only,
-		};
-		if let Some(view) = self.attachment_views.get(&key) {
-			return view.clone();
-		}
-
-		let heap_type = Self::attachment_heap_type(format);
-		let descriptor_count = Self::attachment_descriptor_count(array_layers);
-		let heap = self.create_cpu_descriptor_heap(heap_type, descriptor_count);
-		for slot in 0..descriptor_count {
-			let (first_layer, layer_count) = Self::attachment_descriptor_layers(array_layers, slot);
-			let handle = self.descriptor_cpu_handle(&heap, heap_type, slot);
-			unsafe {
-				if format.is_depth() {
-					let descriptor = Self::depth_stencil_view_desc(format, array_layers, first_layer, layer_count, read_only);
-					self.device.CreateDepthStencilView(resource, Some(&descriptor), handle);
-				} else {
-					let descriptor = Self::render_target_view_desc(format, array_layers, first_layer, layer_count);
-					self.device.CreateRenderTargetView(resource, Some(&descriptor), handle);
-				}
-			}
-		}
-		self.attachment_views.insert(key, heap.clone());
-		heap
-	}
-
-	/// Creates the attachment views of a newly created image resource that render targets or depth targets use.
-	pub(crate) fn materialize_image_attachment_views(
-		&mut self,
-		resource: &ID3D12Resource,
-		format: Formats,
-		uses: Uses,
-		array_layers: u32,
-	) {
-		if uses.intersects(Uses::RenderTarget | Uses::DepthStencil) {
-			self.materialize_attachment_views(resource, format, array_layers, false);
-		}
-	}
-
 	/// Returns the value an attachment is cleared to when its pass starts, or `None` when it loads or discards.
 	fn attachment_clear(attachment: &AttachmentInformation) -> Option<ClearValue> {
 		match attachment.load {
@@ -297,27 +293,35 @@ impl Device {
 		}
 	}
 
-	/// Binds native DX12 render target views for the color and depth attachments of a render pass of `extent`, and
-	/// sets its shading-rate attachment as the screen-space rate image.
+	/// Transitions attachments and all declared render-pass inputs (descriptor sets, vertex/index/indirect buffers) in
+	/// one native barrier batch, records clears, and binds render targets. Returns the active attachment list
+	/// `(image, native_resource_key, read_only)` for binding validation.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn bind_render_targets_native(
 		&mut self,
 		command_buffer_handle: CommandBufferHandle,
 		extent: Extent,
 		attachments: &[AttachmentInformation],
+		pass_sets: &[DescriptorSetHandle],
+		vertex_buffers: &[BaseBufferHandle],
+		index_buffers: &[BaseBufferHandle],
+		indirect_buffers: &[BaseBufferHandle],
 		sequence_index: u8,
-	) {
+		copy_key: SetCopyKey,
+	) -> SmallVec<[(crate::BaseImageHandle, usize, bool); 8]> {
 		AttachmentInformation::render_pass_layer_count(attachments);
-		let command_list = self.command_list(command_buffer_handle);
 		// A pass that clears or discards an attachment gives an image-group member new contents.
 		for attachment in attachments {
-			if let (crate::ImageOrSwapchain::Image(image), false) = (attachment.target, attachment.loads()) {
-				if self.image_groups.member(image).is_some() {
-					self.initialize_image_contents(image, sequence_index);
-				}
+			if let (crate::ImageOrSwapchain::Image(image), false) = (attachment.target, attachment.loads())
+				&& self.image_groups.member(image).is_some()
+			{
+				self.initialize_image_contents(image, sequence_index);
 			}
 		}
 
 		let mut targets = SmallVec::<[RenderTargetAttachment; 8]>::new();
+		let mut active_attachments = SmallVec::<[(crate::BaseImageHandle, usize, bool); 8]>::new();
+		let mut pass_attachment_keys = SmallVec::<[usize; 8]>::new();
 		let mut shading_rate_image = None;
 		for attachment in attachments {
 			let format = self.attachment_format(attachment);
@@ -327,13 +331,20 @@ impl Device {
 			else {
 				continue;
 			};
+			let resource_key = Self::native_resource_key(&resource);
+			pass_attachment_keys.push(resource_key);
 			if attachment.role() == crate::AttachmentRole::ShadingRate {
 				// The shading-rate constructor only takes images, so the attachment always has an image handle.
 				let image_handle = image_handle.expect("A shading-rate attachment targets an image.");
 				let image = &self.images[image_handle.index() as usize];
 				AttachmentInformation::check_shading_rate_image(self.shading_rate, extent, image.extent, image.uses);
+				active_attachments.push((image_handle, resource_key, false));
 				shading_rate_image = Some((image_handle, resource));
 				continue;
+			}
+			let depth = attachment.role() == crate::AttachmentRole::Depth;
+			if let Some(image_handle) = image_handle {
+				active_attachments.push((image_handle, resource_key, depth && attachment.read_only));
 			}
 			let array_layers = image_handle.map_or(1, |image_handle| self.images[image_handle.index() as usize].array_layers);
 			let (first_layer, layer_count) = attachment.layer_selection();
@@ -346,12 +357,15 @@ impl Device {
 				layer_count,
 				clear: Self::attachment_clear(attachment),
 				read_only: attachment.read_only,
-				depth: attachment.role() == crate::AttachmentRole::Depth,
+				depth,
 			});
 		}
-		if targets.is_empty() && shading_rate_image.is_none() {
-			return;
+
+		// Materialize any dirty pass sets upfront so their deduplicated consumptions join this single barrier batch.
+		for &set_handle in pass_sets {
+			self.prepare_set_for_bind(set_handle.index() as usize, copy_key);
 		}
+
 		// Integer images clear through a UAV; every other color target clears as a float render target.
 		let integer_clear = |target: &RenderTargetAttachment| {
 			target
@@ -359,8 +373,9 @@ impl Device {
 				.filter(|_| matches!(target.clear, Some(ClearValue::Integer(..))) && target.format == Formats::U32)
 		};
 
-		// Plan attachment transitions before recording any clears so independent attachments share one native
-		// Barrier call. Integer render targets transition through UAV for their clear.
+		// Plan all pass-opening transitions (attachments, shading rate, declared sets, and geometry/indirect buffers)
+		// into one native Barrier call. Transition attachments first so any attachment also present in a settled
+		// read-only set marks its consumption dirty before we inspect sets.
 		let mut attachment_barriers = EnhancedBarrierBatch::default();
 		for target in &targets {
 			let (state, writes) = if target.depth && target.read_only {
@@ -368,7 +383,10 @@ impl Device {
 			} else if target.depth {
 				(TextureBarrierState::DEPTH_WRITE, true)
 			} else if integer_clear(target).is_some() {
-				(TextureBarrierState::unordered_access(D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW), true)
+				(
+					TextureBarrierState::unordered_access(D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW),
+					true,
+				)
 			} else {
 				(TextureBarrierState::RENDER_TARGET, true)
 			};
@@ -381,7 +399,6 @@ impl Device {
 				}
 			}
 		}
-		// The rasterizer reads the rate image at draw time, which validates its state, so it moves with the targets.
 		if let Some((image_handle, resource)) = &shading_rate_image {
 			self.transition_tracked_image_into(
 				*image_handle,
@@ -391,7 +408,102 @@ impl Device {
 				&mut attachment_barriers,
 			);
 		}
-		attachment_barriers.submit(&command_list);
+
+		let copy_index = copy_key.index();
+		let all_pass_sets_read_only_textures = pass_sets
+			.iter()
+			.all(|set| self.descriptor_sets[set.index() as usize].read_only_textures_only);
+		let mut requirements = std::mem::take(
+			&mut self.command_buffers[command_buffer_handle.index() as usize].descriptor_requirements_scratch,
+		);
+		requirements.clear();
+		let mut retained_structures = SmallVec::<[ID3D12Resource; 4]>::new();
+		let mut newly_settled_sets = SmallVec::<[usize; 4]>::new();
+		for &set_handle in pass_sets {
+			let set_index = set_handle.index() as usize;
+			if all_pass_sets_read_only_textures && self.descriptor_sets[set_index].copies[copy_index].settled_raster_read_only {
+				let skipped_attachment = self.collect_settled_raster_set_dirty_requirements(
+					set_index,
+					copy_index,
+					&pass_attachment_keys,
+					&mut requirements,
+				);
+				if skipped_attachment {
+					let copy = &mut self.descriptor_sets[set_index].copies[copy_index];
+					copy.settled_raster_read_only = false;
+					copy.dirty_consumptions.clear();
+				}
+			} else {
+				let skipped_attachment = self.collect_set_copy_requirements(
+					set_index,
+					copy_index,
+					u64::MAX,
+					PipelineKind::Raster,
+					&pass_attachment_keys,
+					true,
+					&mut requirements,
+					&mut retained_structures,
+				);
+				if all_pass_sets_read_only_textures && !skipped_attachment {
+					newly_settled_sets.push(set_index);
+				}
+			}
+		}
+		for &(buffers, state) in &[
+			(vertex_buffers, BufferBarrierState::VERTEX_BUFFER),
+			(index_buffers, BufferBarrierState::INDEX_BUFFER),
+			(indirect_buffers, BufferBarrierState::INDIRECT_ARGUMENT),
+		] {
+			for &buffer_handle in buffers {
+				let Some(resource) = self.buffer_resource_for_sequence(buffer_handle, sequence_index) else {
+					continue;
+				};
+				requirements.merge_or_insert(
+					Self::native_resource_key(&resource),
+					super::descriptors::DescriptorRequirement {
+						resource,
+						image: None,
+						state: super::descriptors::DescriptorAliasState::Buffer(state),
+						writes: false,
+					},
+					true,
+				);
+			}
+		}
+		for structure in &retained_structures {
+			self.retain_command_buffer_resource(command_buffer_handle, structure);
+		}
+		for (_, requirement) in &requirements.entries {
+			match (requirement.image, requirement.state) {
+				(None, super::descriptors::DescriptorAliasState::Buffer(state)) => {
+					self.transition_tracked_buffer_into(&requirement.resource, state, requirement.writes, &mut attachment_barriers);
+				}
+				(Some(image), super::descriptors::DescriptorAliasState::Texture(state)) => {
+					self.transition_tracked_image_into(
+						image,
+						&requirement.resource,
+						state,
+						requirement.writes,
+						&mut attachment_barriers,
+					);
+				}
+				_ => unreachable!("A DX12 descriptor requirement names an image exactly when it holds a texture state."),
+			}
+		}
+		for set_index in newly_settled_sets {
+			let copy = &mut self.descriptor_sets[set_index].copies[copy_index];
+			copy.settled_raster_read_only = true;
+			copy.dirty_consumptions.clear();
+		}
+		let had_pass_work =
+			!targets.is_empty() || shading_rate_image.is_some() || !requirements.entries.is_empty() || !pass_sets.is_empty();
+		requirements.clear();
+		self.command_buffers[command_buffer_handle.index() as usize].descriptor_requirements_scratch = requirements;
+
+		if !attachment_barriers.is_empty() {
+			let command_list = &self.command_buffers[command_buffer_handle.index() as usize].command_list;
+			attachment_barriers.submit(command_list);
+		}
 		if let Some((_, resource)) = &shading_rate_image {
 			// The pipeline's 1 × 1 base rate passes through the per-primitive stage, which draws never set, and the
 			// image's rate overrides it. `end_render_pass_native` restores full-rate shading.
@@ -399,10 +511,18 @@ impl Device {
 				d3d12::D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
 				d3d12::D3D12_SHADING_RATE_COMBINER_OVERRIDE,
 			];
+			let command_list = &self.command_buffers[command_buffer_handle.index() as usize].command_list;
 			unsafe {
 				command_list.RSSetShadingRate(d3d12::D3D12_SHADING_RATE_1X1, Some(combiners.as_ptr()));
 				command_list.RSSetShadingRateImage(resource);
 			}
+		}
+
+		if targets.is_empty() {
+			if had_pass_work {
+				self.mark_command_buffer_work(command_buffer_handle);
+			}
+			return active_attachments;
 		}
 
 		let mut handles = SmallVec::<[D3D12_CPU_DESCRIPTOR_HANDLE; 8]>::new();
@@ -410,7 +530,6 @@ impl Device {
 		let mut post_clear_barriers = EnhancedBarrierBatch::default();
 		for target in &targets {
 			let handle = self.retained_attachment_view(
-				command_buffer_handle,
 				&target.resource,
 				target.format,
 				target.array_layers,
@@ -419,9 +538,12 @@ impl Device {
 				target.read_only,
 			);
 			match (target.clear, integer_clear(target)) {
-				(Some(clear), _) if target.depth => unsafe {
-					command_list.ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH, clear.depth_or(1.0), 0, None);
-				},
+				(Some(clear), _) if target.depth => {
+					let command_list = &self.command_buffers[command_buffer_handle.index() as usize].command_list;
+					unsafe {
+						command_list.ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH, clear.depth_or(1.0), 0, None);
+					}
+				}
 				(Some(clear), Some(image_handle)) => {
 					self.record_image_clear(command_buffer_handle, image_handle, clear, sequence_index, false);
 					self.transition_tracked_image_into(
@@ -432,9 +554,12 @@ impl Device {
 						&mut post_clear_barriers,
 					);
 				}
-				(Some(clear), None) => unsafe {
-					command_list.ClearRenderTargetView(handle, &clear.to_rgba_f32(), None);
-				},
+				(Some(clear), None) => {
+					let command_list = &self.command_buffers[command_buffer_handle.index() as usize].command_list;
+					unsafe {
+						command_list.ClearRenderTargetView(handle, &clear.to_rgba_f32(), None);
+					}
+				}
 				(None, _) => {}
 			}
 			if target.depth {
@@ -443,10 +568,12 @@ impl Device {
 				handles.push(handle);
 			}
 		}
-		post_clear_barriers.submit(&command_list);
-
+		let command_buffer = &mut self.command_buffers[command_buffer_handle.index() as usize];
+		if !post_clear_barriers.is_empty() {
+			post_clear_barriers.submit(&command_buffer.command_list);
+		}
 		unsafe {
-			command_list.OMSetRenderTargets(
+			command_buffer.command_list.OMSetRenderTargets(
 				handles.len() as u32,
 				(!handles.is_empty()).then_some(handles.as_ptr()),
 				false,
@@ -455,7 +582,8 @@ impl Device {
 					.map(|handle| handle as *const D3D12_CPU_DESCRIPTOR_HANDLE),
 			);
 		}
-		self.mark_command_buffer_work(command_buffer_handle);
+		command_buffer.recorded_work = true;
+		active_attachments
 	}
 
 	/// Makes the attachments `read` names, one bit per index in `attachments`, readable as shader resources by the
@@ -472,7 +600,6 @@ impl Device {
 		read: u32,
 		sequence_index: u8,
 	) {
-		let command_list = self.command_list(command_buffer_handle);
 		let mut barriers = EnhancedBarrierBatch::default();
 		let mut handles = SmallVec::<[D3D12_CPU_DESCRIPTOR_HANDLE; 8]>::new();
 		let mut depth_handle = None;
@@ -494,7 +621,6 @@ impl Device {
 					image_handle.map_or(1, |image_handle| self.images[image_handle.index() as usize].array_layers);
 				let (first_layer, layer_count) = attachment.layer_selection();
 				let handle = self.retained_attachment_view(
-					command_buffer_handle,
 					&resource,
 					format,
 					array_layers,
@@ -529,10 +655,12 @@ impl Device {
 			);
 			handles.push(self.null_render_target_view(format));
 		}
-		barriers.submit(&command_list);
-
+		let command_buffer = &mut self.command_buffers[command_buffer_handle.index() as usize];
+		if !barriers.is_empty() {
+			barriers.submit(&command_buffer.command_list);
+		}
 		unsafe {
-			command_list.OMSetRenderTargets(
+			command_buffer.command_list.OMSetRenderTargets(
 				handles.len() as u32,
 				(!handles.is_empty()).then_some(handles.as_ptr()),
 				false,
@@ -541,33 +669,30 @@ impl Device {
 					.map(|handle| handle as *const D3D12_CPU_DESCRIPTOR_HANDLE),
 			);
 		}
-		self.mark_command_buffer_work(command_buffer_handle);
+		command_buffer.recorded_work = true;
 	}
 
-	/// Returns a null RTV of `format`, which reads and writes nothing, creating it on first use.
-	///
-	/// `OMSetRenderTargets` copies the descriptor when it's called, so the view needs no retaining by recordings.
+	/// Returns a null RTV of `format` from the pooled RTV arena, creating it on first use.
 	fn null_render_target_view(&mut self, format: Formats) -> D3D12_CPU_DESCRIPTOR_HANDLE {
 		let native_format = Self::dxgi_format(format).expect(
 			"Unsupported DX12 attachment format. The most likely cause is that the attachment uses a format without a native RTV mapping.",
 		);
-		if let Some(heap) = self.null_render_target_views.get(&native_format.0) {
-			return heap.cpu_start;
+		if let Some(&handle) = self.null_render_target_views.get(&native_format.0) {
+			return handle;
 		}
-		let heap = self.create_cpu_descriptor_heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
-		let descriptor = Self::render_target_view_desc(format, 1, 0, 1);
+		let descriptor = self.allocate_attachment_cpu_descriptor(false);
+		let handle = self.descriptor_cpu_handle(&descriptor.heap, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, descriptor.slot);
+		let desc = Self::render_target_view_desc(format, 1, 0, 1);
 		unsafe {
 			self.device
-				.CreateRenderTargetView(None::<&ID3D12Resource>, Some(&descriptor), heap.cpu_start);
+				.CreateRenderTargetView(None::<&ID3D12Resource>, Some(&desc), handle);
 		}
-		let handle = heap.cpu_start;
-		self.null_render_target_views.insert(native_format.0, heap);
+		self.null_render_target_views.insert(native_format.0, handle);
 		handle
 	}
 
 	pub(crate) fn end_render_pass_native(&mut self, command_buffer_handle: CommandBufferHandle) {
-		let command_list = self.command_list(command_buffer_handle);
-
+		let command_list = &self.command_buffers[command_buffer_handle.index() as usize].command_list;
 		unsafe {
 			command_list.OMSetRenderTargets(0, None, false, None);
 			// Rate state outlives the pass in a command list, so the next pass, and any with no shading-rate
@@ -581,8 +706,7 @@ impl Device {
 
 	/// Sets native DX12 viewport and scissor state for a render pass.
 	pub(crate) fn set_render_area_native(&mut self, command_buffer_handle: CommandBufferHandle, extent: Extent) {
-		let command_list = self.command_list(command_buffer_handle);
-
+		let command_list = &self.command_buffers[command_buffer_handle.index() as usize].command_list;
 		let viewport = D3D12_VIEWPORT {
 			TopLeftX: 0.0,
 			TopLeftY: 0.0,
@@ -606,8 +730,7 @@ impl Device {
 
 	/// Sets the native DX12 scissor rectangle inside an active render pass.
 	pub(crate) fn set_scissor_native(&mut self, command_buffer_handle: CommandBufferHandle, origin: [u32; 2], extent: Extent) {
-		let command_list = self.command_list(command_buffer_handle);
-
+		let command_list = &self.command_buffers[command_buffer_handle.index() as usize].command_list;
 		let scissor = RECT {
 			left: origin[0] as i32,
 			top: origin[1] as i32,
@@ -620,49 +743,79 @@ impl Device {
 		}
 	}
 
-	/// Binds a pipeline's root signature, its pipeline state or ray-tracing state object, and its raster topology.
+	/// Binds a pipeline's root signature, pipeline state, and raster topology, skipping calls whose native state
+	/// already matches the command list. Returns `true` if a `Set*RootSignature` call invalidated root constants.
 	pub(crate) fn bind_pipeline_native_state(
 		&mut self,
 		command_buffer_handle: CommandBufferHandle,
 		pipeline_handle: PipelineHandle,
-	) {
-		let command_list = self.command_list(command_buffer_handle);
+		same_pipeline: bool,
+		bound_graphics_root_signature: &mut Option<usize>,
+		bound_compute_root_signature: &mut Option<usize>,
+		bound_topology: &mut Option<crate::resources::pipelines::raster::PrimitiveTopology>,
+	) -> bool {
 		let Some(pipeline) = self.pipelines.get(pipeline_handle.index() as usize) else {
-			return;
+			return false;
 		};
+		let command_buffer = &mut self.command_buffers[command_buffer_handle.index() as usize];
+		let mut root_sig_changed = false;
 
 		if let Some(layout) = self.pipeline_layouts.get(pipeline.layout.index() as usize) {
-			unsafe {
-				match pipeline.kind {
-					PipelineKind::Compute | PipelineKind::RayTracing => {
-						command_list.SetComputeRootSignature(&layout.root_signature)
+			let sig_key = layout.root_signature.as_raw() as usize;
+			match pipeline.kind {
+				PipelineKind::Compute | PipelineKind::RayTracing => {
+					if *bound_compute_root_signature != Some(sig_key) {
+						unsafe { command_buffer.command_list.SetComputeRootSignature(&layout.root_signature) };
+						*bound_compute_root_signature = Some(sig_key);
+						root_sig_changed = true;
 					}
-					PipelineKind::Raster => command_list.SetGraphicsRootSignature(&layout.root_signature),
+				}
+				PipelineKind::Raster => {
+					if *bound_graphics_root_signature != Some(sig_key) {
+						unsafe { command_buffer.command_list.SetGraphicsRootSignature(&layout.root_signature) };
+						*bound_graphics_root_signature = Some(sig_key);
+						root_sig_changed = true;
+					}
 				}
 			}
 		}
-		match &pipeline.native {
-			NativePipeline::State(pipeline_state) => unsafe { command_list.SetPipelineState(pipeline_state) },
-			NativePipeline::RayTracing(ray_tracing) => unsafe { command_list.SetPipelineState1(&ray_tracing.state_object) },
+		if !same_pipeline {
+			match &pipeline.native {
+				NativePipeline::State(pipeline_state) => unsafe {
+					command_buffer.command_list.SetPipelineState(pipeline_state)
+				},
+				NativePipeline::RayTracing(ray_tracing) => unsafe {
+					command_buffer.command_list.SetPipelineState1(&ray_tracing.state_object)
+				},
+			}
 		}
 		if matches!(pipeline.kind, PipelineKind::Raster) {
-			let topology = match pipeline.topology {
-				crate::resources::pipelines::raster::PrimitiveTopology::TriangleList => D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-				crate::resources::pipelines::raster::PrimitiveTopology::LineList => D3D_PRIMITIVE_TOPOLOGY_LINELIST,
-			};
-			unsafe { command_list.IASetPrimitiveTopology(topology) };
-			// D3D12 reads vertex strides from the views, so vertex buffers bound before the pipeline take its strides now.
-			let command_buffer = &mut self.command_buffers[command_buffer_handle.index() as usize];
-			command_buffer.vertex_strides.clone_from(&pipeline.vertex_strides);
-			let mut restrided = false;
-			for (slot, view) in command_buffer.vertex_buffer_views.iter_mut().enumerate() {
-				let stride = pipeline.vertex_strides.get(slot).copied().unwrap_or(0);
-				restrided |= view.StrideInBytes != stride;
-				view.StrideInBytes = stride;
+			if *bound_topology != Some(pipeline.topology) {
+				let topology = match pipeline.topology {
+					crate::resources::pipelines::raster::PrimitiveTopology::TriangleList => D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+					crate::resources::pipelines::raster::PrimitiveTopology::LineList => D3D_PRIMITIVE_TOPOLOGY_LINELIST,
+				};
+				unsafe { command_buffer.command_list.IASetPrimitiveTopology(topology) };
+				*bound_topology = Some(pipeline.topology);
 			}
-			if restrided {
-				unsafe { command_list.IASetVertexBuffers(0, Some(&command_buffer.vertex_buffer_views)) };
+			// D3D12 reads vertex strides from the views, so vertex buffers bound before the pipeline take its strides now.
+			if command_buffer.vertex_strides.as_slice() != pipeline.vertex_strides.as_slice() {
+				command_buffer.vertex_strides.clone_from(&pipeline.vertex_strides);
+				let mut restrided = false;
+				for (slot, view) in command_buffer.vertex_buffer_views.iter_mut().enumerate() {
+					let stride = pipeline.vertex_strides.get(slot).copied().unwrap_or(0);
+					restrided |= view.StrideInBytes != stride;
+					view.StrideInBytes = stride;
+				}
+				if restrided {
+					unsafe {
+						command_buffer
+							.command_list
+							.IASetVertexBuffers(0, Some(&command_buffer.vertex_buffer_views))
+					};
+				}
 			}
 		}
+		root_sig_changed
 	}
 }

@@ -37,7 +37,8 @@ fn render(bencher: Bencher, objects: usize, workload: Workload) {
 		ShaderTypes::Vertex,
 		[],
 	);
-	let resource = ShaderResourceDescriptor::single(ResourceSlot::new(0), ResourceKind::StorageBuffer, AccessPolicies::READ);
+	let resource = ShaderResourceDescriptor::single(ResourceSlot::new(0), ResourceKind::StorageBuffer, AccessPolicies::READ)
+		.buffer_stride(std::mem::size_of::<[f32; 4]>() as u32);
 	let layout = ghi::DescriptorSetLayout::new("Benchmark Colors", [resource]);
 	// All native sources read slot zero so descriptor retention remains observable at the public API seam. Vulkan and
 	// Direct3D 12 find it at the set's resource base, since it is the set's first binding.

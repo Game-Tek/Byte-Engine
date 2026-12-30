@@ -155,12 +155,9 @@ impl Device {
 		);
 	}
 
-	/// Releases `resource` once every frame sequence starts again, when the frames recorded before this call have
-	/// completed.
+	/// Releases `resource` once every frame recorded before this call has completed.
 	pub(crate) fn retire_after_recorded_frames(&mut self, resource: ID3D12Resource) {
-		for sequence_index in 0..self.frames {
-			self.defer_task(sequence_index, DeferredTask::RetireResource(resource.clone()));
-		}
+		self.retire_resource(&resource);
 	}
 
 	/// Makes the scratch of `sequence_index` available again. Call it as the sequence's frame starts, once its previous

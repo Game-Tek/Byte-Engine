@@ -75,17 +75,16 @@ impl Device {
 
 		let command_buffer = &mut self.command_buffers[command_buffer_handle.index() as usize];
 		command_buffer.present_resources.clear();
-		restore(&mut self.buffer_states, command_buffer.original_buffer_states.drain(..));
-		restore(&mut self.image_states, command_buffer.original_image_states.drain(..));
+		restore(&mut self.buffer_states, command_buffer.original_buffer_states.drain());
+		restore(&mut self.image_states, command_buffer.original_image_states.drain());
+		self.invalidate_all_settled_consumptions();
 		self.finish_command_buffer_state_transaction(command_buffer_handle);
 	}
 
 	/// Saves the committed state of `key` in `states` into `originals` before the active command buffer changes it for
 	/// the first time.
-	fn remember_state<S: Copy>(states: &HashMap<usize, S>, originals: &mut SmallVec<[(usize, Option<S>); 16]>, key: usize) {
-		if originals.iter().all(|(recorded, _)| *recorded != key) {
-			originals.push((key, states.get(&key).copied()));
-		}
+	fn remember_state<S: Copy>(states: &HashMap<usize, S>, originals: &mut HashMap<usize, Option<S>>, key: usize) {
+		originals.entry(key).or_insert_with(|| states.get(&key).copied());
 	}
 
 	/// Saves the committed buffer state before the active command buffer changes it for the first time.
@@ -183,11 +182,13 @@ impl Device {
 				key,
 				TextureBarrierState::new(sync, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_LAYOUT_UNDEFINED),
 			);
+			self.invalidate_settled_image_consumptions(image, key);
 		}
 		if reused.is_empty() {
 			self.image_deactivations.remove(&key);
 		} else {
 			self.image_deactivations.insert(key, reused);
+			self.invalidate_settled_image_consumptions(image, key);
 		}
 		member
 	}
@@ -277,12 +278,17 @@ impl Device {
 		if before == after {
 			if after.access == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS && self.unordered_use_needs_barrier(key, writes) {
 				barriers.buffer.push(Self::buffer_barrier(resource, before, after));
+			} else if after.access == D3D12_BARRIER_ACCESS_COPY_DEST {
+				// Separate write-copies to the same buffer must remain ordered against overlapping regions.
+				barriers.buffer.push(Self::buffer_barrier(resource, before, after));
 			}
 			return;
 		}
-		// The transition orders the buffer's earlier work, so only this use remains unordered.
-		self.unordered_group_covers(key);
-		self.unordered_writes.insert(key, writes);
+		if after.access.0 & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 != 0 {
+			// The transition orders the buffer's earlier work, so only this use remains unordered.
+			self.unordered_group_covers(key);
+			self.unordered_writes.insert(key, writes);
+		}
 		barriers.buffer.push(Self::buffer_barrier(resource, before, after));
 		self.remember_buffer_state(key);
 		self.buffer_states.insert(key, after);
@@ -310,7 +316,9 @@ impl Device {
 		writes: bool,
 		barriers: &mut EnhancedBarrierBatch,
 	) {
-		self.image_groups.assert_initialized(image, || None);
+		if !self.image_group_heaps.is_empty() {
+			self.image_groups.assert_initialized(image, || None);
+		}
 		debug_assert!(
 			after.access.0 & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 == 0
 				// SAFETY: The resource is live for the call.
@@ -321,30 +329,33 @@ impl Device {
 			self.retain_command_buffer_resource(command_buffer, resource);
 		}
 		let key = Self::native_resource_key(resource);
-		for other in self.image_deactivations.remove(&key).into_iter().flatten() {
-			let other_key = Self::native_resource_key(&other);
-			let Some(before) = self.image_states.get(&other_key).copied() else {
-				continue;
-			};
-			// Ending in no access flushes the member's writes, and ending at the image's first synchronization makes that
-			// use wait for the member's work. D3D12 takes the undefined layout for such a barrier, which suits memory the
-			// image now overwrites.
-			// A UAV clear's synchronization only pairs with unordered access, so a deactivation waits for every stage.
-			let sync = if after.sync.0 & D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 != 0 {
-				D3D12_BARRIER_SYNC_ALL
-			} else {
-				after.sync
-			};
-			let deactivated = TextureBarrierState::new(sync, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_LAYOUT_UNDEFINED);
-			if before == deactivated {
-				continue;
+		if !self.image_deactivations.is_empty() {
+			for other in self.image_deactivations.remove(&key).into_iter().flatten() {
+				let other_key = Self::native_resource_key(&other);
+				let Some(before) = self.image_states.get(&other_key).copied() else {
+					continue;
+				};
+				// Ending in no access flushes the member's writes, and ending at the image's first synchronization makes that
+				// use wait for the member's work. D3D12 takes the undefined layout for such a barrier, which suits memory the
+				// image now overwrites.
+				// A UAV clear's synchronization only pairs with unordered access, so a deactivation waits for every stage.
+				let sync = if after.sync.0 & D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 != 0 {
+					D3D12_BARRIER_SYNC_ALL
+				} else {
+					after.sync
+				};
+				let deactivated =
+					TextureBarrierState::new(sync, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_LAYOUT_UNDEFINED);
+				if before == deactivated {
+					continue;
+				}
+				if let Some(command_buffer) = self.active_command_buffer {
+					self.retain_command_buffer_resource(command_buffer, &other);
+				}
+				barriers.texture.push(Self::texture_barrier(&other, before, deactivated));
+				self.remember_image_state(other_key);
+				self.image_states.insert(other_key, deactivated);
 			}
-			if let Some(command_buffer) = self.active_command_buffer {
-				self.retain_command_buffer_resource(command_buffer, &other);
-			}
-			barriers.texture.push(Self::texture_barrier(&other, before, deactivated));
-			self.remember_image_state(other_key);
-			self.image_states.insert(other_key, deactivated);
 		}
 		let before = self.image_states.get(&key).copied().unwrap_or(TextureBarrierState::COMMON);
 		// A read-only depth attachment in DIRECT_QUEUE_GENERIC_READ already grants shader-resource reads, so sampling it
@@ -361,14 +372,22 @@ impl Device {
 			// A merged state, such as a sampled and storage alias, still writes through its unordered access.
 			if after.access.0 & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 != 0 && self.unordered_use_needs_barrier(key, writes) {
 				barriers.texture.push(Self::texture_barrier(resource, before, after));
+			} else if after.access == D3D12_BARRIER_ACCESS_COPY_DEST {
+				// Separate write-copies to the same image must remain ordered against overlapping regions.
+				barriers.texture.push(Self::texture_barrier(resource, before, after));
 			}
 			return;
 		}
-		// The transition orders the image's earlier work, so only this use remains unordered.
-		self.unordered_group_covers(key);
-		self.unordered_writes.insert(key, writes);
+		if after.access.0 & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 != 0 {
+			// The transition orders the image's earlier work, so only this use remains unordered.
+			self.unordered_group_covers(key);
+			self.unordered_writes.insert(key, writes);
+		}
 		barriers.texture.push(Self::texture_barrier(resource, before, after));
 		self.remember_image_state(key);
 		self.image_states.insert(key, after);
+		if after != TextureBarrierState::shader_resource(D3D12_BARRIER_SYNC_ALL_SHADING) {
+			self.invalidate_settled_image_consumptions(image, key);
+		}
 	}
 }

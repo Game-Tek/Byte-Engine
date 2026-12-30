@@ -22,22 +22,18 @@ impl Device {
 			lifecycle: CommandBufferLifecycle::Idle,
 			allocator,
 			command_list,
-			retained_descriptor_heaps: Vec::new(),
 			retained_resources: Vec::new(),
 			retained_resource_keys: HashSet::default(),
-			descriptor_sync_scratch: SmallVec::new(),
 			descriptor_requirements_scratch: commands::DescriptorRequirementCollection::default(),
 			present_resources: SmallVec::new(),
 			recorded_readbacks: SmallVec::new(),
 			recorded_builds: Default::default(),
 			vertex_buffer_views: SmallVec::new(),
 			vertex_strides: SmallVec::new(),
-			original_buffer_states: SmallVec::new(),
-			original_image_states: SmallVec::new(),
+			original_buffer_states: HashMap::default(),
+			original_image_states: HashMap::default(),
 			clear_descriptors: None,
 			retired_clear_descriptors: SmallVec::new(),
-			retired_set_descriptors: SmallVec::new(),
-			generation: 0,
 			is_open: false,
 			recorded_work: false,
 			sequence_index,
@@ -61,6 +57,35 @@ impl Device {
 		});
 
 		CommandBufferHandle::from_index((self.command_buffers.len() - 1) as u64)
+	}
+
+	/// Returns a pooled command buffer for batch `batch_index` of a [`FramePlan`](super::super::queue::FramePlan) on
+	/// `queue_handle`, creating one only when the batch count exceeds previous frames.
+	pub(crate) fn plan_command_buffer(
+		&mut self,
+		queue_handle: QueueHandle,
+		batch_index: usize,
+		name: Option<&str>,
+	) -> CommandBufferHandle {
+		let pool_index = match self
+			.plan_command_buffers
+			.iter()
+			.position(|(queue, _)| *queue == queue_handle)
+		{
+			Some(index) => index,
+			None => {
+				self.plan_command_buffers.push((queue_handle, SmallVec::new()));
+				self.plan_command_buffers.len() - 1
+			}
+		};
+		if let Some(&handle) = self.plan_command_buffers[pool_index].1.get(batch_index) {
+			return handle;
+		}
+		while self.plan_command_buffers[pool_index].1.len() <= batch_index {
+			let handle = self.create_command_buffer(name, queue_handle);
+			self.plan_command_buffers[pool_index].1.push(handle);
+		}
+		self.plan_command_buffers[pool_index].1[batch_index]
 	}
 
 	/// Resizes every logical command buffer's frame-local native recording storage at an idle boundary.
@@ -120,6 +145,8 @@ impl Device {
 		// SAFETY: Submitting consumed the recording, which was the only borrow of the context.
 		let this = unsafe { &mut *this };
 		this.wait_for_synchronizer(synchronizer);
+		this.clear_open_recording_set_readers();
+		this.reap_retired_objects();
 		result
 	}
 }

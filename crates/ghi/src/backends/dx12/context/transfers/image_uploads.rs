@@ -39,13 +39,16 @@ impl Device {
 		let (row_pitch, image_pitch) = (resolved.row_pitch, resolved.image_pitch);
 		let depth = copy_extent.depth().max(1) as usize;
 
-		self.transition_tracked_buffer(&command_list, &source, BufferBarrierState::COPY_SOURCE);
-		self.transition_tracked_image(
-			&command_list,
+		let mut barriers = EnhancedBarrierBatch::default();
+		self.transition_tracked_buffer_into(&source, BufferBarrierState::COPY_SOURCE, false, &mut barriers);
+		self.transition_tracked_image_into(
 			copy.destination_image,
 			&destination,
 			TextureBarrierState::COPY_DESTINATION,
+			true,
+			&mut barriers,
 		);
+		barriers.submit(&command_list);
 		for layer in 0..array_layers {
 			let subresource = layer * mip_levels + copy.destination_mip_level;
 			let mut footprint = self
@@ -83,13 +86,6 @@ impl Device {
 				std::mem::ManuallyDrop::drop(&mut destination_location.pResource);
 			}
 		}
-		self.transition_tracked_image(
-			&command_list,
-			copy.destination_image,
-			&destination,
-			TextureBarrierState::COMMON,
-		);
-		self.transition_tracked_buffer(&command_list, &source, BufferBarrierState::COMMON);
 		self.mark_command_buffer_work(command_buffer_handle);
 	}
 
@@ -98,7 +94,7 @@ impl Device {
 			return;
 		}
 
-		let command_list = self.command_list(command_buffer_handle);
+		let command_list = &self.command_buffers[command_buffer_handle.index() as usize].command_list;
 
 		// Metadata version zero tells PIX to decode the payload as a null-terminated UTF-16 event
 		// name. Keep the encoded name alive until BeginEvent has copied it into the command list.
@@ -117,7 +113,7 @@ impl Device {
 			return;
 		}
 
-		let command_list = self.command_list(command_buffer_handle);
+		let command_list = &self.command_buffers[command_buffer_handle.index() as usize].command_list;
 
 		unsafe {
 			command_list.EndEvent();
@@ -147,28 +143,25 @@ impl Device {
 			return;
 		};
 
-		self.transition_tracked_image(
-			&command_list,
+		let mut barriers = EnhancedBarrierBatch::default();
+		self.transition_tracked_image_into(
 			source_image,
 			&source_resource,
 			TextureBarrierState::COPY_SOURCE,
+			false,
+			&mut barriers,
 		);
-		self.transition_tracked_image(
-			&command_list,
+		self.transition_tracked_image_into(
 			destination_image,
 			&destination_resource,
 			TextureBarrierState::COPY_DESTINATION,
+			true,
+			&mut barriers,
 		);
+		barriers.submit(&command_list);
 		unsafe {
 			command_list.CopyResource(&destination_resource, &source_resource);
 		}
-		self.transition_tracked_image(
-			&command_list,
-			destination_image,
-			&destination_resource,
-			TextureBarrierState::COMMON,
-		);
-		self.transition_tracked_image(&command_list, source_image, &source_resource, TextureBarrierState::COMMON);
 		self.mark_command_buffer_work(command_buffer_handle);
 	}
 }

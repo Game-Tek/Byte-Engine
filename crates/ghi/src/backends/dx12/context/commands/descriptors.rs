@@ -2,26 +2,24 @@ use super::super::*;
 
 /// The `DescriptorAliasState` enum records the enhanced-barrier contract required by one shader-visible alias.
 #[derive(Clone, Copy, Debug)]
-enum DescriptorAliasState {
+pub(in super::super) enum DescriptorAliasState {
 	Buffer(BufferBarrierState),
 	Texture(TextureBarrierState),
 }
 
 impl DescriptorAliasState {
-	/// Merges compatible aliases: buffer reads, and texture views whose layouts one layout serves. Rejects buffer writes
-	/// alongside other views, and texture views no single layout serves.
-	///
-	/// Storage views of one texture share the unordered-access layout, so a pass may write several of its mips at once.
-	/// A texture that is also sampled, as when a pass reads one mip and writes the next, takes the direct-queue common
-	/// layout, which serves both. Every DX12 workload runs on a direct queue, so that layout is always available.
-	fn merge(&mut self, other: Self, key: impl std::fmt::Debug) {
+	/// Merges compatible aliases: buffer reads (or combined buffer accesses in render pass upfront transitions), and
+	/// texture views whose layouts one layout serves.
+	fn merge(&mut self, other: Self, key: impl std::fmt::Debug, allow_buffer_rw_union: bool) {
 		match (self, other) {
 			(Self::Buffer(current), Self::Buffer(other)) => {
-				assert!(
-					current.access != D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-						&& other.access != D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-					"Incompatible DX12 buffer descriptor aliases. The most likely cause is that one whole buffer was bound simultaneously for overlapping shader reads and writes. See https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html#single-queue-simultaneous-access."
-				);
+				if !allow_buffer_rw_union {
+					assert!(
+						current.access != D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+							&& other.access != D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+						"Incompatible DX12 buffer descriptor aliases. The most likely cause is that one whole buffer was bound simultaneously for overlapping shader reads and writes. See https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html#single-queue-simultaneous-access."
+					);
+				}
 				current.sync |= other.sync;
 				current.access |= other.access;
 			}
@@ -55,13 +53,13 @@ impl DescriptorAliasState {
 const DESCRIPTOR_LINEAR_SEARCH_LIMIT: usize = 32;
 
 /// The `DescriptorRequirement` struct groups compatible shader uses of one native resource into one barrier.
-struct DescriptorRequirement {
-	resource: ID3D12Resource,
+pub(in super::super) struct DescriptorRequirement {
+	pub(in super::super) resource: ID3D12Resource,
 	/// The image whose state tracking the barrier updates, or `None` for a buffer.
-	image: Option<crate::BaseImageHandle>,
-	state: DescriptorAliasState,
+	pub(in super::super) image: Option<crate::BaseImageHandle>,
+	pub(in super::super) state: DescriptorAliasState,
 	/// Whether any descriptor that names the resource may write it.
-	writes: bool,
+	pub(in super::super) writes: bool,
 }
 
 /// The `DescriptorRequirementCollection` struct merges the requirements of large descriptor tables without quadratic
@@ -69,7 +67,7 @@ struct DescriptorRequirement {
 #[derive(Default)]
 pub(in super::super) struct DescriptorRequirementCollection {
 	/// The requirements by native resource key.
-	entries: SmallVec<[(usize, DescriptorRequirement); DESCRIPTOR_LINEAR_SEARCH_LIMIT]>,
+	pub(in super::super) entries: SmallVec<[(usize, DescriptorRequirement); DESCRIPTOR_LINEAR_SEARCH_LIMIT]>,
 	/// The position of each key in `entries`, built once the table outgrows a linear search.
 	indices: Option<HashMap<usize, usize>>,
 }
@@ -82,16 +80,21 @@ impl DescriptorRequirementCollection {
 			indices.clear();
 		}
 	}
-	/// Merges one requirement into the one of its native resource, or adds it. Panics when the two uses conflict; see
-	/// [`DescriptorAliasState::merge`].
-	fn merge_or_insert(&mut self, key: usize, requirement: DescriptorRequirement) {
+
+	/// Merges one requirement into the one of its native resource, or adds it.
+	pub(in super::super) fn merge_or_insert(
+		&mut self,
+		key: usize,
+		requirement: DescriptorRequirement,
+		allow_buffer_rw_union: bool,
+	) {
 		let existing_index = match &self.indices {
 			Some(indices) => indices.get(&key).copied(),
 			None => self.entries.iter().position(|(entry_key, _)| *entry_key == key),
 		};
 		if let Some(existing_index) = existing_index {
 			let existing = &mut self.entries[existing_index].1;
-			existing.state.merge(requirement.state, key);
+			existing.state.merge(requirement.state, key, allow_buffer_rw_union);
 			existing.writes |= requirement.writes;
 			return;
 		}
@@ -116,17 +119,16 @@ impl DescriptorRequirementCollection {
 
 impl Device {
 	/// Returns the native list only while its reusable command-buffer handle owns an open recording.
-	fn descriptor_command_list_for_recording(&self, command_buffer_handle: CommandBufferHandle) -> ID3D12GraphicsCommandList7 {
+	fn assert_descriptor_recording_open(&self, command_buffer_handle: CommandBufferHandle) {
 		let command_buffer = &self.command_buffers[command_buffer_handle.index() as usize];
 		assert!(
 			command_buffer.lifecycle == CommandBufferLifecycle::Recording && command_buffer.is_open,
 			"DX12 descriptors require an open command-buffer recording. The most likely cause is that descriptor barriers or native tables were bound before recording began or after it ended."
 		);
-		command_buffer.command_list.clone()
 	}
 
-	/// Returns, for each set the pipeline's stages read, the frame copy for `sequence_index` of the bound set created
-	/// from the same layout, as an index into the device's descriptor sets.
+	/// Returns, for each set the pipeline's stages read, the logical index into [`Self::descriptor_sets`] of the bound
+	/// set created from the same layout.
 	///
 	/// # Panics
 	///
@@ -135,7 +137,6 @@ impl Device {
 		&self,
 		pipeline_handle: PipelineHandle,
 		sets: &[DescriptorSetHandle],
-		sequence_index: u8,
 	) -> SmallVec<[usize; 4]> {
 		let pipeline = &self.pipelines[pipeline_handle.index() as usize];
 		let layout = &self.pipeline_layouts[pipeline.layout.index() as usize];
@@ -143,114 +144,150 @@ impl Device {
 			.sets
 			.iter()
 			.map(|pipeline_set| {
-				let set = crate::resources::shader::resolve_bound_set(&pipeline_set.layout, sets, |set| {
+				crate::resources::shader::resolve_bound_set(&pipeline_set.layout, sets, |set| {
 					self.descriptor_sets[set.index() as usize].layout.identity()
-				});
-				self.descriptor_set_for_sequence(set, sequence_index).index() as usize
+				})
+				.index() as usize
 			})
 			.collect()
 	}
 
-	/// Calls `visit` with each retained descriptor that the pipeline's stages use in the resolved sets, and the layout
-	/// resource it fills.
-	fn visit_used_descriptors(
+	/// Adds the cached deduplicated consumptions of one set copy (masked by `used_mask`) into `requirements`.
+	/// Returns `true` if any texture consumption was skipped because it matched `skip_image_keys`.
+	pub(crate) fn collect_set_copy_requirements(
 		&self,
-		layout: &NativePipelineLayout,
-		resolved: &[usize],
-		mut visit: impl FnMut(ShaderResourceDescriptor, RetainedDescriptor),
-	) {
-		for (pipeline_set, &set_index) in layout.sets.iter().zip(resolved) {
-			let set = &self.descriptor_sets[set_index];
-			for (resource_index, &resource) in set.layout.resources().iter().enumerate() {
-				if pipeline_set.used & (1 << resource_index) == 0 {
-					continue;
-				}
-				let base = set.layout.element_base(resource_index) as usize;
-				for retained in set.descriptors[base..base + resource.count() as usize].iter().flatten() {
-					visit(resource, *retained);
-				}
+		set_index: usize,
+		copy_index: usize,
+		used_mask: u64,
+		pipeline_kind: PipelineKind,
+		skip_image_keys: &[usize],
+		allow_buffer_rw_union: bool,
+		requirements: &mut DescriptorRequirementCollection,
+		retained_structures: &mut SmallVec<[ID3D12Resource; 4]>,
+	) -> bool {
+		let set = &self.descriptor_sets[set_index];
+		let copy = &set.copies[copy_index];
+		let layout_resources = set.layout.resources();
+		let mut skipped_attachment = false;
+		for consumption in &copy.consumptions {
+			let mut active_mask = consumption.resources & used_mask;
+			if active_mask == 0 {
+				continue;
+			}
+			if consumption.acceleration_structure {
+				retained_structures.push(consumption.resource.clone());
+				continue;
+			}
+			if consumption.image.is_some() && skip_image_keys.contains(&consumption.resource_key) {
+				skipped_attachment = true;
+				continue;
+			}
+			while active_mask != 0 {
+				let resource_index = active_mask.trailing_zeros() as usize;
+				active_mask &= active_mask - 1;
+				let resource_descriptor = layout_resources[resource_index];
+				let writes = resource_descriptor.access().intersects(crate::AccessPolicies::WRITE);
+				let state = if consumption.image.is_some() {
+					DescriptorAliasState::Texture(Self::descriptor_image_state(resource_descriptor, pipeline_kind))
+				} else {
+					DescriptorAliasState::Buffer(Self::descriptor_buffer_state(resource_descriptor, pipeline_kind))
+				};
+				requirements.merge_or_insert(
+					consumption.resource_key,
+					DescriptorRequirement {
+						resource: consumption.resource.clone(),
+						image: consumption.image,
+						state,
+						writes,
+					},
+					allow_buffer_rw_union,
+				);
 			}
 		}
+		skipped_attachment
 	}
 
-	/// Transitions the resources the bound sets give the pipeline into the states its stages use them in.
+	/// Collects only the dirty consumptions of a settled read-only texture set copy for a raster pass, avoiding O(table)
+	/// work when only a handful of bindless textures changed since the previous frame.
+	/// Returns `true` if any dirty texture matched `skip_image_keys`.
+	pub(crate) fn collect_settled_raster_set_dirty_requirements(
+		&mut self,
+		set_index: usize,
+		copy_index: usize,
+		skip_image_keys: &[usize],
+		requirements: &mut DescriptorRequirementCollection,
+	) -> bool {
+		let set = &mut self.descriptor_sets[set_index];
+		let copy = &mut set.copies[copy_index];
+		let mut skipped_attachment = false;
+		let state = DescriptorAliasState::Texture(TextureBarrierState::shader_resource(D3D12_BARRIER_SYNC_ALL_SHADING));
+		for dirty_index in copy.dirty_consumptions.drain(..) {
+			let Some(consumption) = copy.consumptions.get(dirty_index as usize) else {
+				continue;
+			};
+			let Some(image) = consumption.image else {
+				continue;
+			};
+			if skip_image_keys.contains(&consumption.resource_key) {
+				skipped_attachment = true;
+				continue;
+			}
+			requirements.merge_or_insert(
+				consumption.resource_key,
+				DescriptorRequirement {
+					resource: consumption.resource.clone(),
+					image: Some(image),
+					state,
+					writes: false,
+				},
+				true,
+			);
+		}
+		skipped_attachment
+	}
+
+	/// Transitions the resources the bound sets give the pipeline into the states its stages use them in, using each
+	/// set copy's incrementally maintained deduplicated consumption list.
 	pub(crate) fn flush_pending_descriptor_texture_syncs(
 		&mut self,
 		command_buffer_handle: CommandBufferHandle,
 		pipeline_handle: PipelineHandle,
 		sets: &[DescriptorSetHandle],
-		sequence_index: u8,
+		copy_key: SetCopyKey,
 	) {
-		let command_list = self.descriptor_command_list_for_recording(command_buffer_handle);
-		let resolved = self.resolve_bound_sets(pipeline_handle, sets, sequence_index);
+		self.assert_descriptor_recording_open(command_buffer_handle);
+		let resolved = self.resolve_bound_sets(pipeline_handle, sets);
+		for &set_index in &resolved {
+			self.prepare_set_for_bind(set_index, copy_key);
+		}
+		let copy_index = copy_key.index();
 		let pipeline = &self.pipelines[pipeline_handle.index() as usize];
 		let pipeline_kind = pipeline.kind;
-		let layout = &self.pipeline_layouts[pipeline.layout.index() as usize];
+		let layout_handle = pipeline.layout;
 
-		// Both scratch collections keep their capacity in the command buffer, so binding allocates nothing once grown.
-		let mut retained =
-			std::mem::take(&mut self.command_buffers[command_buffer_handle.index() as usize].descriptor_sync_scratch);
 		let mut requirements = std::mem::take(
 			&mut self.command_buffers[command_buffer_handle.index() as usize].descriptor_requirements_scratch,
 		);
 		requirements.clear();
-		self.visit_used_descriptors(layout, &resolved, |resource, descriptor| {
-			retained.push((resource, descriptor))
-		});
+		let mut retained_structures = SmallVec::<[ID3D12Resource; 4]>::new();
 
-		for (resource_descriptor, retained_descriptor) in retained.drain(..) {
-			let resource_sequence = self.frame_index_with_offset(sequence_index, retained_descriptor.frame_offset);
-			let writes = resource_descriptor.access().intersects(crate::AccessPolicies::WRITE);
-			let (resource, image, state) = match retained_descriptor.descriptor {
-				WriteData::Buffer { handle, .. } => {
-					// Buffer contents can change without changing the retained descriptor or its native heap.
-					let resource = self.buffer_resource_for_sequence(handle, resource_sequence).expect(
-						"Missing DX12 descriptor buffer resource. The most likely cause is that native buffer allocation failed before the descriptor was bound.",
-					);
-					let state = DescriptorAliasState::Buffer(Self::descriptor_buffer_state(resource_descriptor, pipeline_kind));
-					(resource, None, state)
-				}
-				WriteData::Image { handle, .. }
-				| WriteData::CombinedImageSampler {
-					image_handle: handle, ..
-				} => {
-					// An image without memory yet is bound as a null view, which needs no transition.
-					let Some(resource) = self.ensure_image_resource_for_sequence(handle, resource_sequence) else {
-						continue;
-					};
-					let state = DescriptorAliasState::Texture(Self::descriptor_image_state(resource_descriptor, pipeline_kind));
-					(resource, Some(handle), state)
-				}
-				WriteData::Swapchain(handle) => {
-					let uses = Self::descriptor_image_use(resource_descriptor);
-					let image = self.get_swapchain_image(handle, uses).0;
-					let resource = self.ensure_image_resource_for_sequence(image.into(), resource_sequence).expect(
-						"Missing DX12 swapchain proxy resource. The most likely cause is that proxy image allocation failed before presentation.",
-					);
-					let state = DescriptorAliasState::Texture(Self::descriptor_image_state(resource_descriptor, pipeline_kind));
-					(resource, Some(image.into()), state)
-				}
-				// Builds end with a global barrier that makes structures readable, so a structure needs no transition, only to
-				// live until the recording completes.
-				WriteData::AccelerationStructure { handle } => {
-					if let Some(resource) = self.top_level_copy_resource(handle, resource_sequence) {
-						self.retain_command_buffer_resource(command_buffer_handle, &resource);
-					}
-					continue;
-				}
-				WriteData::Sampler(_) => continue,
-			};
-			requirements.merge_or_insert(
-				Self::native_resource_key(&resource),
-				DescriptorRequirement {
-					resource,
-					image,
-					state,
-					writes,
-				},
+		let set_count = self.pipeline_layouts[layout_handle.index() as usize].sets.len();
+		for position in 0..set_count {
+			let used = self.pipeline_layouts[layout_handle.index() as usize].sets[position].used;
+			self.collect_set_copy_requirements(
+				resolved[position],
+				copy_index,
+				used,
+				pipeline_kind,
+				&[],
+				false,
+				&mut requirements,
+				&mut retained_structures,
 			);
 		}
-		self.command_buffers[command_buffer_handle.index() as usize].descriptor_sync_scratch = retained;
+		for structure in &retained_structures {
+			self.retain_command_buffer_resource(command_buffer_handle, structure);
+		}
 
 		let mut barriers = EnhancedBarrierBatch::default();
 		for (_, requirement) in &requirements.entries {
@@ -269,44 +306,68 @@ impl Device {
 		}
 		requirements.clear();
 		self.command_buffers[command_buffer_handle.index() as usize].descriptor_requirements_scratch = requirements;
-		barriers.submit(&command_list);
+		if !barriers.is_empty() {
+			let command_list = &self.command_buffers[command_buffer_handle.index() as usize].command_list;
+			barriers.submit(command_list);
+		}
 	}
 
-	/// Normalizes a per-frame image to the frame copy that `sequence_index` selects; an image with one copy has one.
-	fn descriptor_image_alias_key(&self, handle: crate::BaseImageHandle, sequence_index: u8) -> (crate::BaseImageHandle, u8) {
-		let dynamic = self.images[handle.index() as usize].frame_resources.is_some();
-		(handle, if dynamic { sequence_index } else { 0 })
-	}
-
-	/// Validates the bound sets against a pipeline, then rejects shader descriptors that name an image still attached
-	/// in the active render pass.
+	/// Validates single-resource completeness and rejects bound sets that read an active writable render-pass
+	/// attachment, in O(layout_resources + active_attachments) time instead of O(array_elements).
 	pub(crate) fn validate_descriptor_binding_contract(
 		&self,
 		pipeline_handle: PipelineHandle,
-		sets: &[DescriptorSetHandle],
-		sequence_index: u8,
-		attachments: &[crate::BaseImageHandle],
+		resolved: &[usize],
+		copy_index: usize,
+		active_attachments: &[(crate::BaseImageHandle, usize, bool)],
 	) {
-		let resolved = self.validate_descriptor_sets(pipeline_handle, sets, sequence_index);
-		if attachments.is_empty() {
-			return;
+		let pipeline = &self.pipelines[pipeline_handle.index() as usize];
+		let layout = &self.pipeline_layouts[pipeline.layout.index() as usize];
+
+		for (pipeline_set, &set_index) in layout.sets.iter().zip(resolved) {
+			let set = &self.descriptor_sets[set_index];
+			for (resource_index, &resource) in set.layout.resources().iter().enumerate() {
+				// An array may be populated in part; a single resource a stage uses must be written.
+				if pipeline_set.used & (1 << resource_index) == 0 || resource.count() != 1 {
+					continue;
+				}
+				assert!(
+					set.descriptors[set.layout.element_base(resource_index) as usize].is_some(),
+					"Missing descriptor at resource slot {} of layout `{}`. The most likely cause is that a resource the pipeline uses was not written before rendering. Write the resource into the set before binding it.",
+					resource.slot().index(),
+					set.layout.name(),
+				);
+			}
+
+			if active_attachments.is_empty() {
+				continue;
+			}
+			let copy = &set.copies[copy_index];
+			for &(_, attachment_key, read_only) in active_attachments {
+				let Some(pos) = copy.find_consumption(attachment_key) else {
+					continue;
+				};
+				let mut used = copy.consumptions[pos].resources & pipeline_set.used;
+				if used == 0 {
+					continue;
+				}
+				if !read_only {
+					panic!(
+						"Incompatible DX12 attachment and descriptor aliases. The most likely cause is that one whole image was bound simultaneously as an attachment and shader resource. See https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html#layout-access-compatibility."
+					);
+				}
+				while used != 0 {
+					let resource_index = used.trailing_zeros() as usize;
+					used &= used - 1;
+					assert!(
+						!set.layout.resources()[resource_index]
+							.access()
+							.intersects(crate::AccessPolicies::WRITE),
+						"Incompatible DX12 attachment and descriptor aliases. The most likely cause is that a read-only depth attachment was bound simultaneously as a writable storage image. See https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html#layout-access-compatibility."
+					);
+				}
+			}
 		}
-		let layout = &self.pipeline_layouts[self.pipelines[pipeline_handle.index() as usize].layout.index() as usize];
-		self.visit_used_descriptors(layout, &resolved, |_, retained| {
-			let (WriteData::Image { handle, .. } | WriteData::CombinedImageSampler { image_handle: handle, .. }) =
-				retained.descriptor
-			else {
-				return;
-			};
-			let resource_sequence = self.frame_index_with_offset(sequence_index, retained.frame_offset);
-			let key = self.descriptor_image_alias_key(handle, resource_sequence);
-			assert!(
-				attachments
-					.iter()
-					.all(|&attachment| self.descriptor_image_alias_key(attachment, sequence_index) != key),
-				"Incompatible DX12 attachment and descriptor aliases. The most likely cause is that one whole image was bound simultaneously as an attachment and shader resource. See https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html#layout-access-compatibility."
-			);
-		});
 	}
 
 	/// Validates native allocation requirements that are stricter than retained descriptor kinds.
@@ -398,79 +459,46 @@ impl Device {
 		}
 	}
 
-	/// Validates the bound sets against a pipeline: one set for each layout it reads, with every single resource its
-	/// stages use written and fit for its native view. Returns the resolved sets; see [`Self::resolve_bound_sets`].
-	///
-	/// A write already checks its kind and array element against its set's layout, so only completeness and the
-	/// native requirements of each resource remain. Conflicting uses of one resource panic when the binding transitions
-	/// it; see [`Self::flush_pending_descriptor_texture_syncs`].
-	pub(crate) fn validate_descriptor_sets(
-		&self,
-		pipeline_handle: PipelineHandle,
-		sets: &[DescriptorSetHandle],
-		sequence_index: u8,
-	) -> SmallVec<[usize; 4]> {
-		let resolved = self.resolve_bound_sets(pipeline_handle, sets, sequence_index);
-		let pipeline = &self.pipelines[pipeline_handle.index() as usize];
-		let layout = &self.pipeline_layouts[pipeline.layout.index() as usize];
-
-		for (pipeline_set, &set_index) in layout.sets.iter().zip(&resolved) {
-			let set = &self.descriptor_sets[set_index];
-			for (resource_index, &resource) in set.layout.resources().iter().enumerate() {
-				// An array may be populated in part; a single resource a stage uses must be written.
-				if pipeline_set.used & (1 << resource_index) == 0 || resource.count() != 1 {
-					continue;
-				}
-				assert!(
-					set.descriptors[set.layout.element_base(resource_index) as usize].is_some(),
-					"Missing descriptor at resource slot {} of layout `{}`. The most likely cause is that a resource the pipeline uses was not written before rendering. Write the resource into the set before binding it.",
-					resource.slot().index(),
-					set.layout.name(),
-				);
-			}
-		}
-		self.visit_used_descriptors(layout, &resolved, |resource, retained| {
-			self.validate_descriptor_resource(resource, retained)
-		});
-		resolved
-	}
-
-	/// Gives the pipeline's stages the bound sets: writes the descriptors of each resolved frame copy that changed
-	/// since it was last bound, then each stage's set bases into its root constants.
+	/// Gives the pipeline's stages the bound sets: materializes stale descriptors, validates the binding contract, and
+	/// writes each stage's set bases into its root constants only when they differ from `cached_stage_bases`.
 	pub(crate) fn bind_descriptor_sets_native(
 		&mut self,
 		command_buffer_handle: CommandBufferHandle,
 		pipeline_handle: PipelineHandle,
 		sets: &[DescriptorSetHandle],
-		sequence_index: u8,
+		copy_key: SetCopyKey,
+		active_attachments: &[(crate::BaseImageHandle, usize, bool)],
+		cached_stage_bases: &mut SmallVec<[(u32, u32, [u32; 32]); 3]>,
 	) {
-		let command_list = self.descriptor_command_list_for_recording(command_buffer_handle);
-		let resolved = self.resolve_bound_sets(pipeline_handle, sets, sequence_index);
-		let command_buffer = &self.command_buffers[command_buffer_handle.index() as usize];
-		let reader = SetReader {
-			command_buffer: command_buffer_handle,
-			frame: command_buffer.active_sequence_index,
-			generation: command_buffer.generation,
-		};
+		self.assert_descriptor_recording_open(command_buffer_handle);
+		let resolved = self.resolve_bound_sets(pipeline_handle, sets);
 		for &set_index in &resolved {
-			self.prepare_set_for_bind(set_index, reader);
+			self.prepare_set_for_bind(set_index, copy_key);
 		}
+		let copy_index = copy_key.index();
+		self.validate_descriptor_binding_contract(pipeline_handle, &resolved, copy_index, active_attachments);
 
 		let pipeline = &self.pipelines[pipeline_handle.index() as usize];
 		let compute_root = matches!(pipeline.kind, PipelineKind::Compute | PipelineKind::RayTracing);
 		let layout = &self.pipeline_layouts[pipeline.layout.index() as usize];
-		for stage in &layout.stages {
+		let command_list = &self.command_buffers[command_buffer_handle.index() as usize].command_list;
+		for (stage_idx, stage) in layout.stages.iter().enumerate() {
 			// Set `s` keeps its resource base at value `2s` and its sampler base after it; sets the stage doesn't read
 			// and the padding of the last `uint4` stay zero.
 			let mut bases = [0u32; 32];
 			for (position, set) in stage.sets.iter().enumerate() {
 				if let Some(set) = set {
-					let set = &self.descriptor_sets[resolved[*set as usize]];
-					bases[position * 2] = set.resource_base;
-					bases[position * 2 + 1] = set.sampler_base;
+					let descriptor_set = &self.descriptor_sets[resolved[*set as usize]];
+					bases[position * 2] = descriptor_set.copies[copy_index].resource_base;
+					bases[position * 2 + 1] = descriptor_set.sampler_base;
 				}
 			}
 			let count = Self::set_base_dwords(stage.sets.len());
+			if cached_stage_bases.get(stage_idx).is_some_and(|&(param, cached_count, cached)| {
+				param == stage.root_parameter && cached_count == count && cached[..count as usize] == bases[..count as usize]
+			}) {
+				continue;
+			}
 			unsafe {
 				if compute_root {
 					command_list.SetComputeRoot32BitConstants(stage.root_parameter, count, bases.as_ptr().cast(), 0);
@@ -478,19 +506,23 @@ impl Device {
 					command_list.SetGraphicsRoot32BitConstants(stage.root_parameter, count, bases.as_ptr().cast(), 0);
 				}
 			}
+			if stage_idx < cached_stage_bases.len() {
+				cached_stage_bases[stage_idx] = (stage.root_parameter, count, bases);
+			} else {
+				cached_stage_bases.push((stage.root_parameter, count, bases));
+			}
 		}
+		cached_stage_bases.truncate(layout.stages.len());
 	}
 
 	pub(crate) fn write_push_constants_native(
-		&mut self,
+		&self,
 		command_buffer_handle: CommandBufferHandle,
 		pipeline_handle: PipelineHandle,
 		offset: u32,
 		bytes: &[u8],
 	) {
-		let command_list = self.command_list(command_buffer_handle);
 		let pipeline = &self.pipelines[pipeline_handle.index() as usize];
-		let pipeline_kind = pipeline.kind;
 		let layout = &self.pipeline_layouts[pipeline.layout.index() as usize];
 		let Some(root_parameter_index) = layout.push_constant_root else {
 			return;
@@ -519,7 +551,8 @@ impl Device {
 
 		let destination_offset = offset / 4;
 		let word_count = byte_count / 4;
-		let compute_root = matches!(pipeline_kind, PipelineKind::Compute | PipelineKind::RayTracing);
+		let compute_root = matches!(pipeline.kind, PipelineKind::Compute | PipelineKind::RayTracing);
+		let command_list = &self.command_buffers[command_buffer_handle.index() as usize].command_list;
 		unsafe {
 			if compute_root {
 				command_list.SetComputeRoot32BitConstants(

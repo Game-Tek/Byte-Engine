@@ -102,20 +102,48 @@ impl Device {
 		}
 	}
 
-	/// Clears each image to its value, after giving image-group members their memory.
+	/// Clears each image to its value, after giving image-group members their memory and batching UAV transitions.
 	pub(crate) fn clear_images(
 		&mut self,
 		command_buffer_handle: CommandBufferHandle,
 		images: &[(crate::BaseImageHandle, crate::ClearValue)],
 		sequence_index: u8,
 	) {
+		let command_list = self.command_list(command_buffer_handle);
 		for &(image_handle, _) in images {
 			if self.image_groups.member(image_handle).is_some() {
 				self.initialize_image_contents(image_handle, sequence_index);
 			}
 		}
+		let mut uav_barriers = EnhancedBarrierBatch::default();
+		let mut transitioned = SmallVec::<[usize; 16]>::new();
+		for &(image_handle, _) in images {
+			let Some(destination) = self.ensure_image_resource_for_sequence(image_handle, sequence_index) else {
+				continue;
+			};
+			let image = &self.images[image_handle.index() as usize];
+			let clears_as_uav = Self::image_resource_flags(image.format, image.uses)
+				.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+				&& Self::dxgi_shader_resource_format(image.format).is_some();
+			if !clears_as_uav {
+				continue;
+			}
+			let key = Self::native_resource_key(&destination);
+			if transitioned.contains(&key) {
+				continue;
+			}
+			transitioned.push(key);
+			self.transition_tracked_image_into(
+				image_handle,
+				&destination,
+				TextureBarrierState::unordered_access(D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW),
+				true,
+				&mut uav_barriers,
+			);
+		}
+		uav_barriers.submit(&command_list);
 		for &(image, clear) in images {
-			self.record_image_clear(command_buffer_handle, image, clear, sequence_index, true);
+			self.record_image_clear(command_buffer_handle, image, clear, sequence_index, false);
 		}
 	}
 
@@ -210,6 +238,7 @@ impl Device {
 					std::ptr::copy_nonoverlapping(color.as_ptr(), row_start.add(texel * bytes_per_pixel), bytes_per_pixel);
 				}
 			}
+			upload.Unmap(0, None);
 		}
 
 		let mut source_location = D3D12_TEXTURE_COPY_LOCATION {
@@ -236,7 +265,6 @@ impl Device {
 			std::mem::ManuallyDrop::drop(&mut source_location.pResource);
 			std::mem::ManuallyDrop::drop(&mut destination_location.pResource);
 		}
-		self.transition_tracked_image(command_list, image_handle, &destination, TextureBarrierState::COMMON);
 		self.mark_command_buffer_work(command_buffer_handle);
 		self.retain_command_buffer_resource(command_buffer_handle, &upload);
 	}

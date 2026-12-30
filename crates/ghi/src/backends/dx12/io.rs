@@ -43,9 +43,9 @@ type DStorageCreateCompressionCodec =
 
 /// The `DirectStorageRuntime` struct keeps the app-local DirectStorage modules loaded while their COM objects are alive.
 ///
-/// The DX12 [`context::Device`] loads one when it is created. Every [`ResourceIoQueue`] and [`ResourceIoTicket`] keeps
-/// its own [`retain`](Self::retain)ed copy as its last field, so the modules stay loaded until their COM objects drop,
-/// even when a queue outlives the device that created it.
+/// The DX12 [`context::Device`] loads one lazily when the first resource-I/O queue is created. Every [`ResourceIoQueue`]
+/// and [`ResourceIoTicket`] keeps its own [`retain`](Self::retain)ed copy as its last field, so the modules stay loaded
+/// until their COM objects drop, even when a queue outlives the device that created it.
 pub(crate) struct DirectStorageRuntime {
 	storage: Library,
 	_core: Library,
@@ -193,7 +193,7 @@ unsafe impl Send for ResourceIoTicket {}
 
 impl ResourceIoQueue {
 	/// Creates a persistent DirectStorage file queue for one DX12 context.
-	fn new(context: &context::Device, descriptor: ResourceIoQueueDescriptor<'_>) -> Result<Self, ResourceIoError> {
+	fn new(context: &mut context::Device, descriptor: ResourceIoQueueDescriptor<'_>) -> Result<Self, ResourceIoError> {
 		if descriptor.queue_type == ResourceIoQueueType::Serial {
 			return Err(ResourceIoError::QueueCreation(
 				"DirectStorage file queues do not provide serial request execution".to_string(),

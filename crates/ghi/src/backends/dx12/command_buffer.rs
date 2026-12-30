@@ -5,12 +5,15 @@ use crate::{
 	AttachmentInformation, BaseBufferHandle, BaseImageHandle, BufferCopyDescriptor, BufferDescriptor, BufferHandle,
 	BufferImageCopyDescriptor, ClearValue, DescriptorSetHandle, DispatchExtent, ImageOrSwapchain, Layouts,
 	PipelineHandle, PipelineLayoutHandle, SynchronizerHandle, TextureCopyHandle,
+	resources::pipelines::raster::PrimitiveTopology,
 	submission::command_buffer::{
 		BoundComputePipelineMode, BoundPassPipelineLayoutMode, BoundPipelineLayoutMode, BoundRasterizationPipelineMode,
 		BoundRayTracingPipelineMode, BoundScreenPipelineMode, CommonCommandBufferMode, PassDescriptorSet, PassIndexBuffer,
 		PassIndirectBuffer, PassVertexBuffer, RasterizationRenderPassMode, RenderPassInputs,
 	},
 };
+
+use super::context::SetCopyKey;
 
 /// The `ComputeCommandBufferRecording` type alias exposes DX12 compute recordings under the shared cross-backend name.
 pub type ComputeCommandBufferRecording<'a> = CommandBufferRecording<'a>;
@@ -27,17 +30,32 @@ pub struct CommandBufferRecording<'a> {
 	device: &'a mut super::Device,
 	command_buffer: crate::CommandBufferHandle,
 	frame_key: Option<crate::FrameKey>,
+	/// Monotonic frame epoch for frame recordings, or `None` for out-of-frame workloads.
+	frame_epoch: Option<u64>,
 	bound_pipeline_layout: Option<PipelineLayoutHandle>,
 	bound_pipeline: Option<PipelineHandle>,
+	/// Cached native graphics/compute root signature pointers to avoid redundant `Set*RootSignature` calls.
+	bound_graphics_root_signature: Option<usize>,
+	bound_compute_root_signature: Option<usize>,
+	/// Cached primitive topology to avoid redundant `IASetPrimitiveTopology` calls.
+	bound_topology: Option<PrimitiveTopology>,
+	/// Cached graphics/compute root-constant set bases `(root_parameter, dword_count, bases)` to skip redundant writes.
+	bound_graphics_bases: SmallVec<[(u32, u32, [u32; 32]); 3]>,
+	bound_compute_bases: SmallVec<[(u32, u32, [u32; 32]); 3]>,
+	/// Whether the context's shader-visible descriptor heaps have been bound to this command list.
+	shader_visible_heaps_bound: bool,
 	bound_descriptor_sets: SmallVec<[DescriptorSetHandle; 8]>,
 	descriptor_tables_dirty: bool,
 	/// Set when recorded GPU work may have written or moved the state of a resource the bound sets hold, so the next
-	/// shader command transitions them again. A dispatch after a dispatch needs the UAV barrier, and a copy leaves its
-	/// images in the common layout.
+	/// compute or ray-tracing command transitions them again.
 	descriptor_states_stale: bool,
-	/// The images the open render pass binds as render targets, which no bound set may hold. An attachment read
-	/// moves the images it names out, since they become shader resources.
-	active_attachments: SmallVec<[BaseImageHandle; 8]>,
+	/// Whether a raster render pass is open; declared pass resources are transitioned upfront before rendering begins.
+	in_render_pass: bool,
+	/// Descriptor sets declared on the open render pass's [`RenderPassInputs`] and already transitioned upfront.
+	pass_sets: SmallVec<[DescriptorSetHandle; 8]>,
+	/// Active attachments `(image, native_resource_key, read_only)` of the open render pass. An attachment read moves
+	/// named color attachments out once they transition to shader resources.
+	active_attachments: SmallVec<[(BaseImageHandle, usize, bool); 8]>,
 	/// The open render pass's attachments, in the pass's order, which attachment reads name by index and rebind.
 	pass_attachments: SmallVec<[AttachmentInformation; 8]>,
 	/// The attachments of the open render pass that attachment reads named, one bit per index in the pass. They stay
@@ -65,6 +83,7 @@ impl<'a> CommandBufferRecording<'a> {
 		command_buffer: crate::CommandBufferHandle,
 		frame_key: Option<crate::FrameKey>,
 	) -> Self {
+		let frame_epoch = frame_key.map(|_| device.current_frame_epoch());
 		let counter_slots_start = frame_key.map_or(0, |frame_key| device.counter_written_slots(frame_key.sequence_index).end);
 		let statistics_slots_start =
 			frame_key.map_or(0, |frame_key| device.statistics_written_slots(frame_key.sequence_index).end);
@@ -72,11 +91,20 @@ impl<'a> CommandBufferRecording<'a> {
 			device,
 			command_buffer,
 			frame_key,
+			frame_epoch,
 			bound_pipeline_layout: None,
 			bound_pipeline: None,
+			bound_graphics_root_signature: None,
+			bound_compute_root_signature: None,
+			bound_topology: None,
+			bound_graphics_bases: SmallVec::new(),
+			bound_compute_bases: SmallVec::new(),
+			shader_visible_heaps_bound: false,
 			bound_descriptor_sets: SmallVec::new(),
 			descriptor_tables_dirty: false,
 			descriptor_states_stale: false,
+			in_render_pass: false,
+			pass_sets: SmallVec::new(),
 			active_attachments: SmallVec::new(),
 			pass_attachments: SmallVec::new(),
 			read_attachments: 0,
@@ -104,70 +132,129 @@ impl<'a> CommandBufferRecording<'a> {
 		self.frame_key.map(|frame_key| frame_key.sequence_index).unwrap_or(0)
 	}
 
-	/// Validates the complete descriptor access contract before recording barriers or native bindings.
-	fn validate_descriptor_bindings(&self, pipeline: PipelineHandle, sets: &[DescriptorSetHandle]) {
-		self.device
-			.validate_descriptor_binding_contract(pipeline, sets, self.sequence_index(), &self.active_attachments);
+	fn copy_key(&self) -> SetCopyKey {
+		match (self.frame_key, self.frame_epoch) {
+			(Some(frame_key), Some(epoch)) => SetCopyKey::Frame {
+				sequence: frame_key.sequence_index,
+				epoch,
+			},
+			_ => SetCopyKey::Recording,
+		}
 	}
 
-	/// Binds the sets again when the pipeline changed, which resets the root constants, or when a clear moved the
-	/// state of a resource they hold.
-	fn refresh_descriptor_tables_if_dirty(&mut self) {
-		if !self.descriptor_tables_dirty || self.bound_descriptor_sets.is_empty() {
+	/// Binds the context's shader-visible descriptor heaps once per recording, lazily on first descriptor or UAV clear use.
+	fn ensure_shader_visible_heaps_bound(&mut self) {
+		if self.shader_visible_heaps_bound {
 			return;
 		}
-		let pipeline = self.pipeline();
-		self.validate_descriptor_bindings(pipeline, &self.bound_descriptor_sets);
-		self.bind_descriptor_tables(pipeline);
+		self.device.bind_shader_visible_heaps(self.command_buffer);
+		self.shader_visible_heaps_bound = true;
 	}
 
-	/// Readies the bound sets for a shader command: binds them again when they are dirty, and otherwise transitions
-	/// their resources again when recorded work since the last transition may have changed what they need.
-	fn prepare_shader_work(&mut self) {
+	/// Binds descriptor-set root constants (and transitions resources if outside a render pass or undeclared) when dirty.
+	fn ensure_descriptor_bindings(&mut self, transition_resources: bool) {
+		let pipeline = self.pipeline();
 		if self.descriptor_tables_dirty {
-			self.refresh_descriptor_tables_if_dirty();
+			let copy_key = self.copy_key();
+			let need_transitions = transition_resources
+				&& !self.bound_descriptor_sets.is_empty()
+				&& (!self.in_render_pass
+					|| self
+						.bound_descriptor_sets
+						.iter()
+						.any(|set| !self.pass_sets.contains(set)));
+			if need_transitions {
+				self.device.flush_pending_descriptor_texture_syncs(
+					self.command_buffer,
+					pipeline,
+					&self.bound_descriptor_sets,
+					copy_key,
+				);
+			}
+			let compute_root = matches!(
+				self.device.pipelines[pipeline.index() as usize].kind,
+				super::context::PipelineKind::Compute | super::context::PipelineKind::RayTracing
+			);
+			let cached_bases = if compute_root {
+				&mut self.bound_compute_bases
+			} else {
+				&mut self.bound_graphics_bases
+			};
+			self.device.bind_descriptor_sets_native(
+				self.command_buffer,
+				pipeline,
+				&self.bound_descriptor_sets,
+				copy_key,
+				&self.active_attachments,
+				cached_bases,
+			);
+			self.descriptor_tables_dirty = false;
+			if need_transitions || self.in_render_pass {
+				self.descriptor_states_stale = false;
+			}
 			return;
 		}
-		if !self.descriptor_states_stale || self.bound_descriptor_sets.is_empty() {
-			return;
+		if transition_resources && self.descriptor_states_stale && !self.bound_descriptor_sets.is_empty() {
+			if !self.in_render_pass
+				|| self
+					.bound_descriptor_sets
+					.iter()
+					.any(|set| !self.pass_sets.contains(set))
+			{
+				self.device.flush_pending_descriptor_texture_syncs(
+					self.command_buffer,
+					pipeline,
+					&self.bound_descriptor_sets,
+					self.copy_key(),
+				);
+			}
+			self.descriptor_states_stale = false;
 		}
-		let pipeline = self.pipeline();
-		self.device.flush_pending_descriptor_texture_syncs(
-			self.command_buffer,
-			pipeline,
-			&self.bound_descriptor_sets,
-			self.sequence_index(),
-		);
-		self.descriptor_states_stale = false;
 	}
 
-	/// Transitions the resources the bound sets hold for the pipeline, then gives each stage its set bases.
-	fn bind_descriptor_tables(&mut self, pipeline: PipelineHandle) {
-		self.device.flush_pending_descriptor_texture_syncs(
-			self.command_buffer,
-			pipeline,
-			&self.bound_descriptor_sets,
-			self.sequence_index(),
-		);
-		self.device.bind_descriptor_sets_native(
-			self.command_buffer,
-			pipeline,
-			&self.bound_descriptor_sets,
-			self.sequence_index(),
-		);
-		self.descriptor_tables_dirty = false;
-		self.descriptor_states_stale = false;
+	/// Readies the bound sets for a draw inside an active render pass (no per-draw barriers for declared pass sets).
+	fn prepare_pass_draw(&mut self) {
+		self.ensure_descriptor_bindings(true);
 	}
 
-	/// Binds a pipeline's native state and marks the bound sets for a bind before the next command that reads them.
-	///
-	/// The sets are checked against the pipeline then, so a caller can bind the sets of a pipeline with other layouts
-	/// after it.
+	/// Readies the bound sets for a compute or ray-tracing command outside a render pass.
+	fn prepare_shader_work(&mut self) {
+		self.ensure_descriptor_bindings(true);
+	}
+
+	/// Binds a pipeline's native state (deduplicating root signature, PSO, and topology) and defers descriptor root
+	/// constant updates until the next draw or dispatch.
 	fn bind_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut Self {
+		// Every root signature enables direct descriptor-heap indexing, so bind shader-visible heaps once before the
+		// first root signature or draw/dispatch in this recording.
+		self.ensure_shader_visible_heaps_bound();
+		let same_pipeline = self.bound_pipeline == Some(pipeline_handle);
 		self.bound_pipeline = Some(pipeline_handle);
 		self.bound_pipeline_layout = Some(self.device.pipelines[pipeline_handle.index() as usize].layout);
-		self.device.bind_pipeline_native_state(self.command_buffer, pipeline_handle);
-		self.descriptor_tables_dirty = !self.bound_descriptor_sets.is_empty();
+		let root_sig_changed = self.device.bind_pipeline_native_state(
+			self.command_buffer,
+			pipeline_handle,
+			same_pipeline,
+			&mut self.bound_graphics_root_signature,
+			&mut self.bound_compute_root_signature,
+			&mut self.bound_topology,
+		);
+		if root_sig_changed {
+			if matches!(
+				self.device.pipelines[pipeline_handle.index() as usize].kind,
+				super::context::PipelineKind::Compute | super::context::PipelineKind::RayTracing
+			) {
+				self.bound_compute_bases.clear();
+			} else {
+				self.bound_graphics_bases.clear();
+			}
+		}
+		if !same_pipeline || root_sig_changed {
+			self.descriptor_tables_dirty = true;
+			if !self.in_render_pass {
+				self.descriptor_states_stale = true;
+			}
+		}
 		self
 	}
 
@@ -186,45 +273,77 @@ impl<'a> CommandBufferRecording<'a> {
 		self.device.record_present_preparation(self.command_buffer, present_keys);
 	}
 
-	/// Opens a DX12 raster render pass with the supplied extent and attachments.
-	fn open_render_pass(&mut self, extent: Extent, attachments: &[AttachmentInformation]) -> &mut Self {
+	/// Opens a DX12 raster render pass, transitioning attachments and all declared pass inputs in one barrier batch.
+	fn open_render_pass(&mut self, inputs: RenderPassInputs<'_>) -> &mut Self {
+		let extent = inputs.extent;
+		let attachments = inputs.attachments;
 		AttachmentInformation::render_pass_layer_count(attachments);
+		// Integer render-target clears use `ClearUnorderedAccessViewUint`, which requires shader-visible heaps bound.
+		if attachments
+			.iter()
+			.any(|attachment| matches!(attachment.load, crate::LoadOp::Clear(crate::ClearValue::Integer(..))))
+		{
+			self.ensure_shader_visible_heaps_bound();
+		}
 		let sequence_index = self.sequence_index();
-		let mut active_attachments = SmallVec::<[BaseImageHandle; 8]>::new();
+		let copy_key = self.copy_key();
+
+		let mut seen_images = SmallVec::<[BaseImageHandle; 8]>::new();
 		for attachment in attachments {
 			let ImageOrSwapchain::Image(image) = attachment.target else {
 				continue;
 			};
 			assert!(
-				!active_attachments.contains(&image),
+				!seen_images.contains(&image),
 				"Incompatible DX12 attachment aliases. The most likely cause is that one whole image was bound more than once as a writable render-pass attachment. See https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html#single-queue-simultaneous-access."
 			);
-			active_attachments.push(image);
+			seen_images.push(image);
 		}
-		// Sets waiting for a bind are checked against the active attachments when the next draw binds them. Only a
-		// raster pipeline bound before the pass can draw in it; a compute pipeline left bound by earlier work can't, so
-		// its sets may hold the attachments, as a copy into an image the pass then draws on does.
-		if let Some(pipeline) = self.bound_pipeline.filter(|&pipeline| {
-			!self.bound_descriptor_sets.is_empty()
-				&& !self.descriptor_tables_dirty
-				&& self.device.pipelines[pipeline.index() as usize].kind == crate::backends::dx12::context::PipelineKind::Raster
+
+		// Integer color clears use ClearUnorderedAccessViewUint, which requires shader-visible heaps to be bound first.
+		if attachments.iter().any(|attachment| {
+			matches!(attachment.load, crate::LoadOp::Clear(ClearValue::Integer(..)))
+				&& self.device.attachment_format(attachment) == crate::Formats::U32
 		}) {
-			self.device.validate_descriptor_binding_contract(
-				pipeline,
-				&self.bound_descriptor_sets,
-				sequence_index,
-				&active_attachments,
-			);
+			self.ensure_shader_visible_heaps_bound();
 		}
+
+		let active_attachments = self.device.bind_render_targets_native(
+			self.command_buffer,
+			extent,
+			attachments,
+			inputs.sets,
+			inputs.vertex_buffers,
+			inputs.index_buffers,
+			inputs.indirect_buffers,
+			sequence_index,
+			copy_key,
+		);
+		self.device.set_render_area_native(self.command_buffer, extent);
+
 		self.active_attachments = active_attachments;
 		self.pass_attachments.clear();
 		self.pass_attachments.extend_from_slice(attachments);
+		self.pass_sets.clear();
+		self.pass_sets.extend_from_slice(inputs.sets);
 		self.read_attachments = 0;
 		self.active_extent = Some(extent);
-
-		self.device
-			.bind_render_targets_native(self.command_buffer, extent, attachments, sequence_index);
-		self.device.set_render_area_native(self.command_buffer, extent);
+		self.in_render_pass = true;
+		self.descriptor_states_stale = false;
+		// Validate any raster pipeline left bound from earlier if its sets were already bound.
+		if let Some(pipeline) = self.bound_pipeline.filter(|&pipeline| {
+			!self.bound_descriptor_sets.is_empty()
+				&& !self.descriptor_tables_dirty
+				&& self.device.pipelines[pipeline.index() as usize].kind == super::context::PipelineKind::Raster
+		}) {
+			let resolved = self.device.resolve_bound_sets(pipeline, &self.bound_descriptor_sets);
+			self.device.validate_descriptor_binding_contract(
+				pipeline,
+				&resolved,
+				copy_key.index(),
+				&self.active_attachments,
+			);
+		}
 
 		self
 	}
@@ -257,16 +376,22 @@ impl crate::submission::command_buffer::TransferRecording for CommandBufferRecor
 		}
 	}
 
-	fn clear_images(&mut self, _textures: &[(BaseImageHandle, ClearValue)]) {
+	fn clear_images(&mut self, textures: &[(BaseImageHandle, ClearValue)]) {
+		if !textures.is_empty() {
+			self.ensure_shader_visible_heaps_bound();
+		}
 		self.device
-			.clear_images(self.command_buffer, _textures, self.sequence_index());
-		self.descriptor_tables_dirty = true;
+			.clear_images(self.command_buffer, textures, self.sequence_index());
+		self.descriptor_states_stale = true;
 	}
 
 	fn clear_buffers(&mut self, buffer_handles: &[BaseBufferHandle]) {
+		if !buffer_handles.is_empty() {
+			self.ensure_shader_visible_heaps_bound();
+		}
 		self.device
 			.clear_buffers(self.command_buffer, buffer_handles, self.sequence_index());
-		self.descriptor_tables_dirty = true;
+		self.descriptor_states_stale = true;
 	}
 
 	fn copy_buffers(&mut self, copies: &[BufferCopyDescriptor]) {
@@ -310,7 +435,7 @@ impl<'a> crate::submission::command_buffer::CommandBufferRecording for CommandBu
 		&'p mut self,
 		inputs: RenderPassInputs<'_>,
 	) -> &'p mut (impl RasterizationRenderPassMode<'p> + use<'a, 'p>) {
-		self.open_render_pass(inputs.extent, inputs.attachments)
+		self.open_render_pass(inputs)
 	}
 
 	fn transfer_texture(&mut self, source: ImageOrSwapchain) -> Result<TextureCopyHandle, crate::TextureTransferError> {
@@ -395,16 +520,22 @@ impl<'p> RasterizationRenderPassMode<'p> for CommandBufferRecording<'_> {
 	}
 
 	fn bind_vertex_buffers(&mut self, buffers: &[PassVertexBuffer<'p>]) {
-		self.refresh_descriptor_tables_if_dirty();
 		let descriptors: SmallVec<[BufferDescriptor; 8]> = buffers.iter().map(|buffer| buffer.descriptor).collect();
-		self.device
-			.bind_vertex_buffers_native(self.command_buffer, &descriptors, self.sequence_index());
+		self.device.bind_vertex_buffers_native(
+			self.command_buffer,
+			&descriptors,
+			self.sequence_index(),
+			!self.in_render_pass,
+		);
 	}
 
 	fn bind_index_buffer(&mut self, buffer: PassIndexBuffer<'p>) {
-		self.refresh_descriptor_tables_if_dirty();
-		self.device
-			.bind_index_buffer_native(self.command_buffer, &buffer.descriptor, self.sequence_index());
+		self.device.bind_index_buffer_native(
+			self.command_buffer,
+			&buffer.descriptor,
+			self.sequence_index(),
+			!self.in_render_pass,
+		);
 	}
 
 	fn set_scissor(&mut self, origin: [u32; 2], extent: Extent) {
@@ -427,7 +558,7 @@ impl<'p> RasterizationRenderPassMode<'p> for CommandBufferRecording<'_> {
 			};
 			self.read_attachments |= 1 << index;
 			// The image stops being a render target, so the sets the following draws bind may hold it.
-			self.active_attachments.retain(|attachment| *attachment != image);
+			self.active_attachments.retain(|(attachment, _, _)| *attachment != image);
 		}
 		self.device.read_attachments_native(
 			self.command_buffer,
@@ -435,16 +566,17 @@ impl<'p> RasterizationRenderPassMode<'p> for CommandBufferRecording<'_> {
 			self.read_attachments,
 			self.sequence_index(),
 		);
-		// The read moved the named images into the shader-resource state that the input attachments read them in.
-		self.descriptor_states_stale = true;
+		// `read_attachments_native` already transitioned the named attachments directly to `shader_resource(ALL_SHADING)`.
 	}
 
 	fn end_render_pass(&mut self) {
 		self.device.end_render_pass_native(self.command_buffer);
 		self.active_attachments.clear();
 		self.pass_attachments.clear();
+		self.pass_sets.clear();
 		self.read_attachments = 0;
 		self.active_extent = None;
+		self.in_render_pass = false;
 		// The pass left its attachments as render targets, which a set may hold for the next shader command.
 		self.descriptor_states_stale = true;
 	}
@@ -452,11 +584,16 @@ impl<'p> RasterizationRenderPassMode<'p> for CommandBufferRecording<'_> {
 
 impl BoundPipelineLayoutMode for CommandBufferRecording<'_> {
 	fn bind_descriptor_sets(&mut self, sets: &[DescriptorSetHandle]) -> &mut Self {
-		let pipeline = self.pipeline();
-		self.validate_descriptor_bindings(pipeline, sets);
-		self.bound_descriptor_sets.clear();
-		self.bound_descriptor_sets.extend_from_slice(sets);
-		self.bind_descriptor_tables(pipeline);
+		let _ = self.pipeline();
+		// Binding replaces every bound set; rebinding identical sets keeps their root constants and defers updates until draw/dispatch.
+		if self.bound_descriptor_sets.as_slice() != sets {
+			self.bound_descriptor_sets.clear();
+			self.bound_descriptor_sets.extend_from_slice(sets);
+			self.descriptor_tables_dirty = true;
+		}
+		if !self.in_render_pass {
+			self.descriptor_states_stale = true;
+		}
 		self
 	}
 
@@ -486,7 +623,7 @@ impl<'p> BoundScreenPipelineMode<'p> for CommandBufferRecording<'_> {
 
 impl<'p> BoundRasterizationPipelineMode<'p> for CommandBufferRecording<'_> {
 	fn draw(&mut self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
-		self.prepare_shader_work();
+		self.prepare_pass_draw();
 		self.device.draw_native(
 			self.command_buffer,
 			vertex_count,
@@ -504,7 +641,7 @@ impl<'p> BoundRasterizationPipelineMode<'p> for CommandBufferRecording<'_> {
 		vertex_offset: i32,
 		first_instance: u32,
 	) {
-		self.prepare_shader_work();
+		self.prepare_pass_draw();
 		self.device.draw_indexed_native(
 			self.command_buffer,
 			index_count,
@@ -516,7 +653,7 @@ impl<'p> BoundRasterizationPipelineMode<'p> for CommandBufferRecording<'_> {
 	}
 
 	fn dispatch_meshes(&mut self, x: u32, y: u32, z: u32) {
-		self.prepare_shader_work();
+		self.prepare_pass_draw();
 		self.device
 			.dispatch_meshes_native(self.command_buffer, self.pipeline(), x, y, z);
 	}
@@ -526,20 +663,26 @@ impl<'p> BoundRasterizationPipelineMode<'p> for CommandBufferRecording<'_> {
 		buffer: PassIndirectBuffer<'p, [u32; 3], N>,
 		entry_index: usize,
 	) {
-		self.refresh_descriptor_tables_if_dirty();
+		self.prepare_pass_draw();
 		self.device.dispatch_meshes_indirect_native::<N>(
 			self.command_buffer,
 			self.pipeline(),
 			buffer.handle.into(),
 			entry_index,
 			self.sequence_index(),
+			!self.in_render_pass,
 		);
 	}
 
 	fn draw_indirect<const N: usize>(&mut self, buffer: PassIndirectBuffer<'p, [u32; 4], N>, entry_index: usize) {
-		self.prepare_shader_work();
-		self.device
-			.draw_indirect_native::<N>(self.command_buffer, buffer.handle.into(), entry_index, self.sequence_index());
+		self.prepare_pass_draw();
+		self.device.draw_indirect_native::<N>(
+			self.command_buffer,
+			buffer.handle.into(),
+			entry_index,
+			self.sequence_index(),
+			!self.in_render_pass,
+		);
 	}
 }
 

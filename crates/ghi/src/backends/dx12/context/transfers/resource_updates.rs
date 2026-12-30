@@ -23,10 +23,6 @@ impl Device {
 			return;
 		}
 		Self::validate_image_dimension(extent, is_3d, array_layers, false);
-		if !dynamic {
-			// A static texture can be referenced by every sequence, so replace it only at a global idle boundary.
-			self.idle_for_topology_change("resizing a shared image");
-		}
 
 		let image = &mut self.images[image_handle.0.index() as usize];
 		image.extent = extent;
@@ -48,15 +44,14 @@ impl Device {
 
 	/// Recreates every member of an image group as placed resources in heaps that members with disjoint lifetimes share.
 	///
-	/// Does nothing when the group is already placed from the same requests. Every sequence can reference a member, so
-	/// the replacement waits for idle queues like a static image resize. Members keep their handles.
+	/// Does nothing when the group is already placed from the same requests. Replaced member resources and heaps are
+	/// retired once every in-flight frame completes, avoiding a full-queue stall. Members keep their handles.
 	pub(crate) fn place_image_group(&mut self, group: crate::ImageGroupHandle, requests: &[crate::ImageGroupMember]) {
 		let Some(requests) = self.image_groups.requests_in_member_order(group, requests) else {
 			return;
 		};
-		self.idle_for_topology_change("placing an image group");
 
-		let separate_render_targets = self.resource_heap_tier() == D3D12_RESOURCE_HEAP_TIER_1;
+		let separate_render_targets = self.resource_heap_tier == D3D12_RESOURCE_HEAP_TIER_1;
 		let members = requests
 			.iter()
 			.map(|request| {
@@ -169,10 +164,12 @@ impl Device {
 				optimized_clear_value,
 				name.as_deref(),
 			);
-			if let Some(key) = self.images[index].resource.take().as_ref().map(Self::native_resource_key) {
+			if let Some(old_resource) = self.images[index].resource.take() {
+				let key = Self::native_resource_key(&old_resource);
 				self.forget_native_resources(&[key]);
+				// Retire placed resources before their owning heaps so D3D12 drops resources ahead of the heap.
+				self.retire_resource(&old_resource);
 			}
-			self.materialize_image_attachment_views(&resource, format, uses, array_layers);
 			// The member starts in the undefined layout, so the barrier that first initializes it discards its contents.
 			self.image_states.insert(
 				Self::native_resource_key(&resource),
@@ -187,29 +184,19 @@ impl Device {
 			image.extent = request.extent;
 			image.resource = Some(resource);
 			let handle = crate::BaseImageHandle::from_index(index as u64);
-			self.mark_stale_descriptors(|descriptor, _| Self::references_image(descriptor, handle));
+			self.invalidate_descriptor_reference(DescriptorReferenceKey::Image(handle));
 		}
 
-		// The queues are idle and the previous members were released above, so their heaps can go now.
-		self.image_group_heaps[group.index() as usize] = heaps;
+		// Retire replaced heaps after their placed resources so in-flight frames keep both alive until completion.
+		let previous_heaps = std::mem::replace(&mut self.image_group_heaps[group.index() as usize], heaps);
+		for heap in previous_heaps {
+			self.retire_heap(&heap);
+		}
 		self.image_groups.commit(group, requests, placement);
 	}
 
-	/// Returns the resource heap tier, which decides whether render-target textures can share a heap with others.
-	fn resource_heap_tier(&self) -> D3D12_RESOURCE_HEAP_TIER {
-		let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-		let result = unsafe {
-			self.device.CheckFeatureSupport(
-				D3D12_FEATURE_D3D12_OPTIONS,
-				(&mut options as *mut D3D12_FEATURE_DATA_D3D12_OPTIONS).cast(),
-				std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
-			)
-		};
-		// Assume the most restrictive tier when the query fails.
-		result.map_or(D3D12_RESOURCE_HEAP_TIER_1, |()| options.ResourceHeapTier)
-	}
-
-	/// Replaces one sequence's native image after that sequence's fence has made its old resource safe to retire.
+	/// Replaces one sequence's native image. Dynamic copies drop immediately after their sequence fence completed;
+	/// static copies defer retirement until all in-flight frames complete.
 	fn resize_image_resource_for_sequence(&mut self, image_handle: ImageHandle, extent: Extent, sequence_index: u8) {
 		let image_index = image_handle.0.index() as usize;
 		let image = &self.images[image_index];
@@ -232,11 +219,17 @@ impl Device {
 		} else {
 			self.images[image_index].resource.take()
 		};
-		if let Some(key) = old_resource.as_ref().map(Self::native_resource_key) {
+		if let Some(old_resource) = old_resource.as_ref() {
+			let key = Self::native_resource_key(old_resource);
 			self.forget_native_resources(&[key]);
+			if !dynamic {
+				// Keep the old resource alive until every in-flight frame finishes and before creating the new resource
+				// so the new resource cannot reuse the old COM address.
+				self.retire_resource(old_resource);
+			}
 		}
-		// Each frame copy rewrites its descriptors of the image when it next binds, which is after this sequence's fence.
-		self.mark_stale_descriptors(|descriptor, _| Self::references_image(descriptor, image_handle.0));
+		// Each frame copy rewrites its descriptors of the image when it next binds.
+		self.invalidate_descriptor_reference(DescriptorReferenceKey::Image(image_handle.0));
 
 		let resource = self.create_image_resource(
 			extent,
@@ -248,9 +241,6 @@ impl Device {
 			optimized_clear_value,
 			name.as_deref(),
 		);
-		if let Some(resource) = resource.as_ref() {
-			self.materialize_image_attachment_views(resource, format, uses, array_layers);
-		}
 		if dynamic {
 			let resources = self.images[image_index].frame_resources.as_mut().unwrap();
 			if resources.len() <= sequence_index as usize {
@@ -260,7 +250,6 @@ impl Device {
 		} else {
 			self.images[image_index].resource = resource;
 		}
-		// The current sequence fence completed before this function runs, so its replaced resource can now be released.
 		drop(old_resource);
 	}
 
@@ -269,18 +258,17 @@ impl Device {
 		let tasks = self.deferred_tasks.get_mut(sequence_index as usize).expect(
 			"Invalid DX12 deferred-task sequence. The most likely cause is that a task outlived a frames-in-flight change.",
 		);
-		if let DeferredTask::ResizeImage { handle, extent } = &task {
-			if let Some(pending_extent) = tasks.iter_mut().rev().find_map(|pending| match pending {
-				DeferredTask::ResizeImage {
-					handle: pending_handle,
-					extent,
-				} if pending_handle == handle => Some(extent),
-				_ => None,
-			}) {
-				// Only the newest extent matters before this sequence can use the image again.
-				*pending_extent = *extent;
-				return;
-			}
+		let DeferredTask::ResizeImage { handle, extent } = &task;
+		if let Some(pending_extent) = tasks.iter_mut().rev().find_map(|pending| {
+			let DeferredTask::ResizeImage {
+				handle: pending_handle,
+				extent,
+			} = pending;
+			(pending_handle == handle).then_some(extent)
+		}) {
+			// Only the newest extent matters before this sequence can use the image again.
+			*pending_extent = *extent;
+			return;
 		}
 		tasks.push(task);
 	}
@@ -312,7 +300,6 @@ impl Device {
 	/// Applies one deferred operation without recursively consuming tasks created by that operation.
 	fn execute_task(&mut self, task: DeferredTask, sequence_index: u8) {
 		match task {
-			DeferredTask::RetireResource(resource) => drop(resource),
 			DeferredTask::ResizeImage { handle, extent } => {
 				self.resize_image_resource_for_sequence(handle, extent, sequence_index);
 			}

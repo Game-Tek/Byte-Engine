@@ -8,9 +8,13 @@ impl Device {
 		&self.device
 	}
 
-	/// Returns the DirectStorage runtime this device loaded, or the error that explains why it is unavailable.
-	pub(crate) fn direct_storage_runtime(&self) -> Result<&crate::backends::dx12::io::DirectStorageRuntime, String> {
-		self.direct_storage_runtime.as_ref().map_err(Clone::clone)
+	/// Returns the DirectStorage runtime this device loaded lazily on first use, or the error explaining why it is
+	/// unavailable.
+	pub(crate) fn direct_storage_runtime(&mut self) -> Result<&crate::backends::dx12::io::DirectStorageRuntime, String> {
+		self.direct_storage_runtime
+			.get_or_insert_with(crate::backends::dx12::io::DirectStorageRuntime::load)
+			.as_ref()
+			.map_err(Clone::clone)
 	}
 
 	/// Resolves a static buffer and its current DirectStorage compatibility without changing resource state.
@@ -24,12 +28,15 @@ impl Device {
 		}
 
 		let resource = buffer.memory.resource.clone()?;
-		let common_state = self
+		let state = self
 			.buffer_states
 			.get(&Self::native_resource_key(&resource))
 			.copied()
-			.unwrap_or(BufferBarrierState::COMMON)
-			== BufferBarrierState::COMMON;
+			.unwrap_or(BufferBarrierState::COMMON);
+		let common_state = matches!(
+			state,
+			BufferBarrierState::COMMON | BufferBarrierState::COPY_SOURCE | BufferBarrierState::COPY_DESTINATION
+		);
 
 		Some(ResourceIoBufferDestination {
 			resource,
@@ -55,7 +62,8 @@ impl Device {
 			.get(&Self::native_resource_key(&resource))
 			.copied()
 			.unwrap_or(TextureBarrierState::COMMON)
-			== TextureBarrierState::COMMON;
+			.layout
+			== D3D12_BARRIER_LAYOUT_COMMON;
 
 		Some(ResourceIoImageDestination {
 			resource,

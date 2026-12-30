@@ -62,32 +62,72 @@ impl Device {
 		}
 	}
 
-	/// Allocates one retained CPU descriptor slot from stable, reusable heap pages.
-	fn allocate_retained_cpu_descriptor(&mut self) -> RetainedCpuDescriptor {
-		if let Some((page_index, slot)) = self.free_clear_uav_descriptor_slots.pop() {
-			let heap = self.clear_uav_descriptor_pages[page_index].heap.clone();
+	/// Allocates one slot from a paged CPU-only descriptor arena, growing by `page_capacity` when full.
+	fn allocate_pooled_cpu_descriptor(
+		&self,
+		heap_type: windows::Win32::Graphics::Direct3D12::D3D12_DESCRIPTOR_HEAP_TYPE,
+		page_capacity: u32,
+		pages: &mut Vec<DescriptorHeapArena>,
+		free_slots: &mut Vec<(usize, u32)>,
+	) -> RetainedCpuDescriptor {
+		if let Some((page_index, slot)) = free_slots.pop() {
+			let heap = pages[page_index].heap.clone();
 			return RetainedCpuDescriptor { heap, page_index, slot };
 		}
 
-		if self
-			.clear_uav_descriptor_pages
-			.last()
-			.is_none_or(|page| page.used >= page.capacity)
-		{
-			let capacity = 256;
-			let heap = self.create_cpu_descriptor_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, capacity);
-			self.clear_uav_descriptor_pages
-				.push(DescriptorHeapArena { heap, capacity, used: 0 });
+		if pages.last().is_none_or(|page| page.used >= page.capacity) {
+			let heap = self.create_cpu_descriptor_heap(heap_type, page_capacity);
+			pages.push(DescriptorHeapArena {
+				heap,
+				capacity: page_capacity,
+				used: 0,
+			});
 		}
 
-		let page_index = self.clear_uav_descriptor_pages.len() - 1;
-		let page = &mut self.clear_uav_descriptor_pages[page_index];
+		let page_index = pages.len() - 1;
+		let page = &mut pages[page_index];
 		let slot = page.used;
 		page.used += 1;
 		RetainedCpuDescriptor {
 			heap: page.heap.clone(),
 			page_index,
 			slot,
+		}
+	}
+
+	/// Allocates one retained CPU descriptor slot from the clear-UAV arena.
+	fn allocate_clear_uav_cpu_descriptor(&mut self) -> RetainedCpuDescriptor {
+		let mut pages = std::mem::take(&mut self.clear_uav_descriptor_pages);
+		let mut free = std::mem::take(&mut self.free_clear_uav_descriptor_slots);
+		let descriptor = self.allocate_pooled_cpu_descriptor(
+			D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+			256,
+			&mut pages,
+			&mut free,
+		);
+		self.clear_uav_descriptor_pages = pages;
+		self.free_clear_uav_descriptor_slots = free;
+		descriptor
+	}
+
+	/// Allocates one retained CPU descriptor slot from the RTV or DSV arena.
+	pub(crate) fn allocate_attachment_cpu_descriptor(&mut self, depth: bool) -> RetainedCpuDescriptor {
+		if depth {
+			let mut pages = std::mem::take(&mut self.dsv_descriptor_pages);
+			let mut free = std::mem::take(&mut self.free_dsv_descriptor_slots);
+			let descriptor =
+				self.allocate_pooled_cpu_descriptor(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 64, &mut pages, &mut free);
+			self.dsv_descriptor_pages = pages;
+			self.free_dsv_descriptor_slots = free;
+			descriptor
+		} else {
+			let mut pages = std::mem::take(&mut self.rtv_descriptor_pages);
+			let mut free = std::mem::take(&mut self.free_rtv_descriptor_slots);
+			let descriptor =
+				self.allocate_pooled_cpu_descriptor(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 128, &mut pages, &mut free);
+			self.rtv_descriptor_pages = pages;
+			self.free_rtv_descriptor_slots = free;
+			descriptor
 		}
 	}
 
@@ -105,7 +145,7 @@ impl Device {
 		let descriptor = match self.retained_clear_uav_descriptors.get(&resource_key) {
 			Some(descriptor) => descriptor.clone(),
 			None => {
-				let descriptor = self.allocate_retained_cpu_descriptor();
+				let descriptor = self.allocate_clear_uav_cpu_descriptor();
 				let cpu_handle =
 					self.descriptor_cpu_handle(&descriptor.heap, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, descriptor.slot);
 				unsafe {
@@ -123,11 +163,10 @@ impl Device {
 			self.device
 				.CopyDescriptorsSimple(1, destination, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
 		};
-		let gpu = self.descriptor_gpu_handle(
-			&self.shader_visible_heaps.resources,
-			D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-			slot,
+		let heaps = self.shader_visible_heaps.as_ref().expect(
+			"Missing DX12 shader-visible heaps after clear descriptor reservation. The most likely cause is a backend initialization bug.",
 		);
+		let gpu = self.descriptor_gpu_handle(&heaps.resources, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slot);
 		(gpu, cpu)
 	}
 
@@ -137,7 +176,21 @@ impl Device {
 		if resources.is_empty() {
 			return;
 		}
-		self.attachment_views.retain(|key, _| !resources.contains(&key.resource));
+		if !self.attachment_views.is_empty() {
+			let (free_rtv, free_dsv) = (&mut self.free_rtv_descriptor_slots, &mut self.free_dsv_descriptor_slots);
+			self.attachment_views.retain(|key, descriptor| {
+				if !resources.contains(&key.resource) {
+					return true;
+				}
+				let is_depth = matches!(DXGI_FORMAT(key.format), DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_D32_FLOAT);
+				if is_depth {
+					free_dsv.push((descriptor.page_index, descriptor.slot));
+				} else {
+					free_rtv.push((descriptor.page_index, descriptor.slot));
+				}
+				false
+			});
+		}
 		for resource in resources {
 			if let Some(descriptor) = self.retained_clear_uav_descriptors.remove(resource) {
 				self.free_clear_uav_descriptor_slots
@@ -145,7 +198,20 @@ impl Device {
 			}
 			self.image_states.remove(resource);
 			self.buffer_states.remove(resource);
+			self.image_deactivations.remove(resource);
 		}
+	}
+
+	/// Returns the shader-visible heaps, creating them lazily on first descriptor set or UAV clear so contexts without
+	/// descriptors (such as factories or loader contexts) allocate no GPU descriptor heaps.
+	pub(crate) fn ensure_shader_visible_heaps(&mut self) -> &mut ShaderVisibleHeaps {
+		if self.shader_visible_heaps.is_none() {
+			let heaps = Self::create_shader_visible_heaps(&self.device, self.resource_heap_capacity);
+			self.shader_visible_heaps = Some(heaps);
+		}
+		self.shader_visible_heaps
+			.as_mut()
+			.expect("Shader-visible descriptor heaps were created above.")
 	}
 
 	/// Creates the shader-visible resource and sampler heaps of a context, and writes the fixed samplers at the start
@@ -224,7 +290,7 @@ impl Device {
 	///
 	/// Panics when the heap has no free range that large.
 	pub(crate) fn lease_shader_visible_range(&mut self, sampler_heap: bool, count: u32) -> u32 {
-		let heaps = &mut self.shader_visible_heaps;
+		let heaps = self.ensure_shader_visible_heaps();
 		let (free, capacity) = if sampler_heap {
 			(&mut heaps.free_samplers, SAMPLER_HEAP_CAPACITY)
 		} else {
@@ -241,10 +307,13 @@ impl Device {
 
 	/// Returns the CPU handle of one descriptor of a shader-visible heap.
 	pub(crate) fn shader_visible_cpu_handle(&self, sampler_heap: bool, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+		let heaps = self.shader_visible_heaps.as_ref().expect(
+			"Missing DX12 shader-visible heaps. The most likely cause is writing a descriptor before any set or clear created the heaps.",
+		);
 		let (heap, heap_type) = if sampler_heap {
-			(&self.shader_visible_heaps.samplers, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+			(&heaps.samplers, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
 		} else {
-			(&self.shader_visible_heaps.resources, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+			(&heaps.resources, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
 		};
 		self.descriptor_cpu_handle(heap, heap_type, index)
 	}
@@ -278,30 +347,19 @@ impl Device {
 		slot
 	}
 
-	/// Binds the context's shader-visible heaps to a command list that just opened.
-	///
-	/// Shaders index both heaps directly, and a root signature that allows it requires the heaps to be set before it,
-	/// so every recording sets them first and never changes them.
-	pub(crate) fn bind_shader_visible_heaps(&mut self, command_list: &ID3D12GraphicsCommandList7) {
+	/// Binds the context's shader-visible heaps to a command list when it first binds descriptors or clears a UAV.
+	pub(crate) fn bind_shader_visible_heaps(&mut self, command_buffer_handle: CommandBufferHandle) {
+		self.ensure_shader_visible_heaps();
+		let heaps_storage = self
+			.shader_visible_heaps
+			.as_ref()
+			.expect("Shader-visible heaps were created above.");
 		let heaps = [
-			Some(self.shader_visible_heaps.resources.native.clone()),
-			Some(self.shader_visible_heaps.samplers.native.clone()),
+			Some(heaps_storage.resources.native.clone()),
+			Some(heaps_storage.samplers.native.clone()),
 		];
+		let command_list = &self.command_buffers[command_buffer_handle.index() as usize].command_list;
 		unsafe { command_list.SetDescriptorHeaps(&heaps) };
-	}
-
-	/// Retains a descriptor heap until the command buffer's previous submission has completed.
-	pub(crate) fn retain_descriptor_heap(&mut self, command_buffer_handle: CommandBufferHandle, heap: &DescriptorHeap) {
-		let command_buffer = &mut self.command_buffers[command_buffer_handle.index() as usize];
-		let identity = heap.native.as_raw();
-		if command_buffer
-			.retained_descriptor_heaps
-			.iter()
-			.any(|retained| retained.as_raw() == identity)
-		{
-			return;
-		}
-		command_buffer.retained_descriptor_heaps.push(heap.native.clone());
 	}
 
 	/// Retains a temporary GPU resource until the command buffer's previous submission has completed.

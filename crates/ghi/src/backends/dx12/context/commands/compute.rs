@@ -2,12 +2,14 @@ use super::super::*;
 
 impl Device {
 	pub(crate) fn dispatch_compute_native(&mut self, command_buffer_handle: CommandBufferHandle, dispatch: DispatchExtent) {
-		let command_list = self.command_list(command_buffer_handle);
 		let extent = dispatch.get_extent();
+		let command_buffer = &mut self.command_buffers[command_buffer_handle.index() as usize];
 		unsafe {
-			command_list.Dispatch(extent.width(), extent.height(), extent.depth());
+			command_buffer
+				.command_list
+				.Dispatch(extent.width(), extent.height(), extent.depth());
 		}
-		self.mark_command_buffer_work(command_buffer_handle);
+		command_buffer.recorded_work = true;
 	}
 
 	/// Encodes a native DX12 indirect compute dispatch command.
@@ -24,11 +26,15 @@ impl Device {
 			sequence_index,
 			D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
 			crate::submission::command_buffer::indirect_entry_range::<[u32; 3], N>(entry_index),
+			true,
 		);
 	}
 
 	/// Encodes one `ExecuteIndirect` of the `entry` byte range of a GPU buffer. Each argument type caches its own
 	/// command signature, whose stride is one record.
+	///
+	/// When `transition` is false (inside a render pass whose inputs already transitioned the indirect buffer), no
+	/// mid-pass barrier is emitted.
 	pub(crate) fn execute_indirect_native(
 		&mut self,
 		command_buffer_handle: CommandBufferHandle,
@@ -36,8 +42,8 @@ impl Device {
 		sequence_index: u8,
 		argument_type: D3D12_INDIRECT_ARGUMENT_TYPE,
 		entry: std::ops::Range<usize>,
+		transition: bool,
 	) {
-		let command_list = self.command_list(command_buffer_handle);
 		let buffer_size = self.buffer(base_buffer_handle).size;
 		assert!(
 			entry.end <= buffer_size,
@@ -78,13 +84,29 @@ impl Device {
 				);
 			});
 		}
-		let command_signature = command_signature.clone().expect("The command signature was created above.");
+		if transition {
+			let mut barriers = EnhancedBarrierBatch::default();
+			self.transition_tracked_buffer_into(&resource, BufferBarrierState::INDIRECT_ARGUMENT, false, &mut barriers);
+			if !barriers.is_empty() {
+				barriers.submit(&self.command_buffers[command_buffer_handle.index() as usize].command_list);
+			}
+		}
+		let command_signature = if argument_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW {
+			self.indirect_draw_signature.as_ref()
+		} else if argument_type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH {
+			self.indirect_mesh_dispatch_signature.as_ref()
+		} else {
+			self.indirect_dispatch_signature.as_ref()
+		}
+		.expect("The command signature was created above.");
 
 		// Draw and dispatch records are 16 and 12 bytes, so every selected offset is on DX12's required four-byte boundary.
+		let command_buffer = &mut self.command_buffers[command_buffer_handle.index() as usize];
 		unsafe {
-			self.transition_tracked_buffer(&command_list, &resource, BufferBarrierState::INDIRECT_ARGUMENT);
-			command_list.ExecuteIndirect(&command_signature, 1, &resource, entry.start as u64, None, 0);
+			command_buffer
+				.command_list
+				.ExecuteIndirect(command_signature, 1, &resource, entry.start as u64, None, 0);
 		}
-		self.mark_command_buffer_work(command_buffer_handle);
+		command_buffer.recorded_work = true;
 	}
 }

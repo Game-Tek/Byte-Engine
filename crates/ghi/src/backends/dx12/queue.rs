@@ -41,9 +41,12 @@ impl<'a> crate::submission::queue::SubmissionPlan<'a> for FramePlan<'a> {
 
 		let frame = self.execution.frame.as_mut().expect("FramePlan has already finished.");
 		let frame_index = frame.key().frame_index;
-		let handle = frame.device().create_command_buffer(label, self.primary_queue);
-		self.execution.record_with_present_keys(handle, present_keys, record);
 		let batch_index = self.batch_count;
+		// Reuse pooled per-batch command buffers across frames instead of allocating a new allocator and list per frame.
+		let handle = frame
+			.device()
+			.plan_command_buffer(self.primary_queue, batch_index as usize, label);
+		self.execution.record_with_present_keys(handle, present_keys, record);
 		self.batch_count += 1;
 		crate::submission::queue::BatchToken::new(frame_index, batch_index)
 	}

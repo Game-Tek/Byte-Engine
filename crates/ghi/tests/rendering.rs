@@ -236,6 +236,12 @@ scenarios! {
 	imported_private_buffer_keeps_copies_made_while_its_zero_fill_runs =>
 		run_on(validated(), resources::imported_private_buffer_keeps_copies_made_while_its_zero_fill_runs);
 	transferred_mapping_feeds_every_later_copy => run(resources::transferred_mapping_feeds_every_later_copy);
+	large_combined_image_sampler_table_works_across_frames =>
+		run(resources::large_combined_image_sampler_table_works_across_frames);
+	bind_vertex_buffer_between_pipeline_switch_and_descriptor_bind =>
+		run(resources::bind_vertex_buffer_between_pipeline_switch_and_descriptor_bind);
+	zero_length_resized_buffer_in_descriptor_set_recovers_on_grow =>
+		run(resources::zero_length_resized_buffer_in_descriptor_set_recovers_on_grow);
 
 	traced_structures_stay_resident_without_rebuilds =>
 		run_traced(validated(), ray_tracing::traced_structures_stay_resident_without_rebuilds);

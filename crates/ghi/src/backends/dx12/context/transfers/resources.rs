@@ -106,6 +106,17 @@ impl Device {
 		size: usize,
 		host_access: crate::HostAccess,
 	) -> (Option<ID3D12Resource>, *mut u8, BufferHeapKind) {
+		self.create_buffer_resource_with_mapping(size, host_access, true)
+	}
+
+	/// Creates a committed buffer resource in the heap `host_access` selects, mapping it only when `map` is true and
+	/// the heap is CPU-visible.
+	pub(crate) fn create_buffer_resource_with_mapping(
+		&self,
+		size: usize,
+		host_access: crate::HostAccess,
+		map: bool,
+	) -> (Option<ID3D12Resource>, *mut u8, BufferHeapKind) {
 		let heap_kind = Self::buffer_heap_kind(host_access);
 		if size == 0 {
 			return (None, std::ptr::null_mut(), heap_kind);
@@ -178,7 +189,7 @@ impl Device {
 		let resource = resource.expect("A successful CreateCommittedResource3 returns the resource.");
 
 		let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
-		if cpu_visible {
+		if cpu_visible && map {
 			let read_range = if heap_kind == BufferHeapKind::Readback {
 				D3D12_RANGE { Begin: 0, End: size }
 			} else {
@@ -660,41 +671,6 @@ impl Device {
 				}
 			},
 		}
-	}
-
-	/// Returns the descriptors required for every layer range of an image: one per first layer and layer count.
-	pub(crate) fn attachment_descriptor_count(array_layers: u32) -> u32 {
-		array_layers * (array_layers + 1) / 2
-	}
-
-	/// Returns the first slot of the ranges that start at `first_layer`: the ranges of every earlier first layer come
-	/// before them, `array_layers - f` for first layer `f`.
-	fn attachment_descriptor_range_base(array_layers: u32, first_layer: u32) -> u32 {
-		first_layer * (2 * array_layers - first_layer + 1) / 2
-	}
-
-	/// Maps one attachment's layer range to its stable slot in the retained CPU descriptor heap.
-	///
-	/// # Panics
-	///
-	/// Panics when the range is empty or reaches past the image's layers.
-	pub(crate) fn attachment_descriptor_slot(array_layers: u32, first_layer: u32, layer_count: u32) -> u32 {
-		assert!(
-			layer_count > 0 && first_layer.checked_add(layer_count).is_some_and(|end| end <= array_layers),
-			"Invalid DX12 attachment layer range. The most likely cause is that the render pass requested layers outside the image. Select layers below the image's array layer count."
-		);
-		Self::attachment_descriptor_range_base(array_layers, first_layer) + layer_count - 1
-	}
-
-	/// Maps a retained CPU descriptor slot back to its first layer and layer count.
-	pub(crate) fn attachment_descriptor_layers(array_layers: u32, slot: u32) -> (u32, u32) {
-		let first_layer = (0..array_layers)
-			.rfind(|first_layer| Self::attachment_descriptor_range_base(array_layers, *first_layer) <= slot)
-			.unwrap_or(0);
-		(
-			first_layer,
-			slot - Self::attachment_descriptor_range_base(array_layers, first_layer) + 1,
-		)
 	}
 
 	pub(crate) fn dxgi_resource_format(format: Formats, uses: Uses) -> Option<DXGI_FORMAT> {

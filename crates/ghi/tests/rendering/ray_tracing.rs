@@ -25,7 +25,7 @@ pub(super) fn native_shader(
 fn tagged_hit(device: &mut BackendContext, tags: &[u32]) -> ShaderHandle {
 	#[cfg(target_os = "windows")]
 	{
-		let compile = |defines: &str| {
+		let mut compile = |defines: &str| {
 			device
 				.compile_hlsl(Some("Tagged Hit"), &format!("{defines}{TAGGED_HIT_HLSL}"), HLSL_ENTRY_POINT, ShaderTypes::ClosestHit)
 				.unwrap()

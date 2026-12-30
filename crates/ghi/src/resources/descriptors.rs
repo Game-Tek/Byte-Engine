@@ -259,8 +259,8 @@ impl crate::PrivateHandle for DescriptorSetHandle {
 	}
 }
 
-// Metal keeps its frame-local set chains in a `ResourceCollection`, so only the other backends link sets themselves.
-#[cfg(not(target_os = "macos"))]
+// Metal keeps frame-local sets in a `ResourceCollection` and DX12 stores copies inline, so only Vulkan links sets.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl Next for DescriptorSet {
 	type Handle = DescriptorSetHandle;
 
@@ -269,7 +269,7 @@ impl Next for DescriptorSet {
 	}
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl HandleLike for DescriptorSetHandle {
 	type Item = DescriptorSet;
 
@@ -287,5 +287,5 @@ use crate::{
 	SwapchainHandle, TopLevelAccelerationStructureHandle,
 	resources::shader::{DescriptorSetLayout, ResourceKind, ResourceSlot},
 };
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use crate::{DescriptorSet, HandleLike, Next};

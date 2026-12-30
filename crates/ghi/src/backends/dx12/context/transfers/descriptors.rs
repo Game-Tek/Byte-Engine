@@ -24,23 +24,6 @@ impl Device {
 		crate::submission::frame_resources::frame_index_with_offset(sequence_index as usize, frame_offset, self.frames as usize) as u8
 	}
 
-	/// Returns the frame copy of a descriptor set that frame sequence `sequence_index` binds, or the set itself when
-	/// its chain has no copy that far.
-	pub(crate) fn descriptor_set_for_sequence(
-		&self,
-		descriptor_set: DescriptorSetHandle,
-		sequence_index: u8,
-	) -> DescriptorSetHandle {
-		let mut current = descriptor_set;
-		for _ in 0..sequence_index {
-			let Some(next) = self.descriptor_sets[current.index() as usize].next else {
-				return descriptor_set;
-			};
-			current = DescriptorSetHandle::from_index(next.index());
-		}
-		current
-	}
-
 	/// Selects the shader synchronization scope for the active pipeline and command-list class.
 	fn descriptor_sync(pipeline_kind: PipelineKind) -> D3D12_BARRIER_SYNC {
 		match pipeline_kind {
@@ -86,15 +69,8 @@ impl Device {
 		}
 	}
 
-	/// Creates the first copy of a per-frame image when frame zero first records an image descriptor.
-	pub(crate) fn materialize_descriptor_base_image_resource(
-		&mut self,
-		descriptor_set_handle: DescriptorSetHandle,
-		descriptor: WriteData,
-	) {
-		if self.descriptor_sets[descriptor_set_handle.index() as usize].sequence_index != 0 {
-			return;
-		}
+	/// Creates the first copy of a per-frame image when an image descriptor first names it.
+	pub(crate) fn materialize_descriptor_base_image_resource(&mut self, descriptor: WriteData) {
 		let image_handle = match descriptor {
 			WriteData::Image { handle, .. } => handle,
 			WriteData::CombinedImageSampler { image_handle, .. } => image_handle,
@@ -114,12 +90,14 @@ impl Device {
 		sequence_index: u8,
 		slot: u32,
 	) {
+		let cpu_handle = self.shader_visible_cpu_handle(false, slot);
 		let Some(resource) = self.buffer_resource_for_sequence(handle, sequence_index) else {
+			// A buffer resized to zero has no backing allocation; overwrite any prior descriptor with a null view.
+			self.write_null_cbv_srv_uav_descriptor(descriptor, cpu_handle);
 			return;
 		};
 		let buffer = self.buffer(handle);
 		let buffer_size = buffer.size;
-		let cpu_handle = self.shader_visible_cpu_handle(false, slot);
 		match descriptor.kind() {
 			ResourceKind::UniformBuffer => {
 				let size_in_bytes = Self::constant_buffer_view_size(buffer, &resource, buffer_size);
@@ -132,14 +110,17 @@ impl Device {
 			ResourceKind::StorageBuffer => {
 				let stride = descriptor.buffer_element_stride().max(1);
 				let Ok(native_size) = usize::try_from(unsafe { resource.GetDesc() }.Width) else {
+					self.write_null_cbv_srv_uav_descriptor(descriptor, cpu_handle);
 					return;
 				};
 				let stride_usize = stride as usize;
 				let element_count = buffer_size.div_ceil(stride_usize).min(native_size / stride_usize);
 				let Ok(element_count) = u32::try_from(element_count) else {
+					self.write_null_cbv_srv_uav_descriptor(descriptor, cpu_handle);
 					return;
 				};
 				if element_count == 0 {
+					self.write_null_cbv_srv_uav_descriptor(descriptor, cpu_handle);
 					return;
 				}
 				unsafe {
@@ -189,7 +170,7 @@ impl Device {
 		)
 	}
 
-	/// Writes one native image descriptor using the active shader resource representation.
+	/// Writes one native image descriptor using the active shader resource representation and returns its native resource.
 	pub(crate) fn write_native_image_descriptor(
 		&mut self,
 		descriptor: ShaderResourceDescriptor,
@@ -198,7 +179,7 @@ impl Device {
 		layer: Option<u32>,
 		mip_level: Option<u32>,
 		slot: u32,
-	) {
+	) -> Option<ID3D12Resource> {
 		let cpu_handle = self.shader_visible_cpu_handle(false, slot);
 		// An image without memory yet, such as a zero-sized image or an unplaced group member, gets a null view of its
 		// format. Resizing or placing it marks its descriptors stale, so the view is written again when it has memory.
@@ -248,6 +229,7 @@ impl Device {
 					.CreateShaderResourceView(resource.as_ref(), Some(&desc), cpu_handle);
 			}
 		}
+		resource
 	}
 
 	/// Writes the native sampler of `sampler_handle` at `slot` of the shader-visible sampler heap.

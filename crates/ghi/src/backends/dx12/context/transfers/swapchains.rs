@@ -29,7 +29,7 @@ impl Device {
 				// Finish replacing all proxy copies before any descriptor can bind them again.
 				self.process_all_tasks_after_idle();
 				// Swapchain bindings name the swapchain rather than the proxy image handle.
-				self.mark_stale_descriptors(|descriptor, _| descriptor == WriteData::Swapchain(swapchain_handle));
+				self.invalidate_descriptor_reference(DescriptorReferenceKey::Swapchain(swapchain_handle));
 			}
 		}
 		extent

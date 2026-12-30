@@ -81,6 +81,7 @@ impl Device {
 				if unsafe { command_list.Close() }.is_err() {
 					// A list whose Close call fails can never be reset. Keep its native references and block later submissions.
 					self.command_buffers[command_buffer_index].lifecycle = CommandBufferLifecycle::Poisoned;
+					self.poisoned_command_buffers = true;
 					self.drain_debug_messages();
 					panic!(
 						"Failed to close a DX12 command list. The most likely cause is that command list recording failed or the command list was already closed."
@@ -110,6 +111,7 @@ impl Device {
 			for &handle in command_buffer_handles {
 				self.command_buffers[handle.index() as usize].lifecycle = CommandBufferLifecycle::Poisoned;
 			}
+			self.poisoned_command_buffers = true;
 			for handle in readback_candidates {
 				// DX12 tracks readback completion through `completion`, so the shared state carries no synchronizer.
 				if self.texture_readbacks.mark_submitted(handle, None) {
@@ -149,6 +151,7 @@ impl Device {
 			command_buffer.lifecycle = CommandBufferLifecycle::Submitted;
 			self.submit_recorded_builds(handle, completion);
 		}
+		self.poisoned_command_buffers = false;
 		for handle in submitted_readbacks {
 			if let Some(readback) = self.texture_readbacks.get_mut(handle) {
 				readback.completion = Some(completion);
@@ -229,15 +232,8 @@ impl Device {
 			}
 		}
 		let mut present_barriers = EnhancedBarrierBatch::default();
-		for (source_image, source_resource, destination_resource, shown_state) in &copies {
+		for (_, _, destination_resource, shown_state) in &copies {
 			self.transition_swapchain_texture_into(destination_resource, *shown_state, &mut present_barriers);
-			self.transition_tracked_image_into(
-				source_image.0,
-				source_resource,
-				TextureBarrierState::COMMON,
-				true,
-				&mut present_barriers,
-			);
 		}
 		present_barriers.submit(&command_list);
 		self.mark_command_buffer_work(command_buffer_handle);

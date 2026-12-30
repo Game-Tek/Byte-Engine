@@ -35,7 +35,9 @@ impl Device {
 			return Err(crate::TextureTransferError::UnsupportedLayout);
 		}
 		let readback_size = footprint.total_size;
-		let (Some(readback), ..) = self.create_buffer_resource(readback_size, crate::HostAccess::Read) else {
+		let (Some(readback), ..) =
+			self.create_buffer_resource_with_mapping(readback_size, crate::HostAccess::Read, false)
+		else {
 			return Err(crate::TextureTransferError::AllocationFailed);
 		};
 
@@ -62,12 +64,6 @@ impl Device {
 		unsafe {
 			command_list.CopyTextureRegion(&destination_location, 0, 0, 0, &source_location, None);
 		}
-		self.transition_tracked_image(
-			&command_list,
-			image_handle.0,
-			source_location.pResource.as_ref().unwrap(),
-			TextureBarrierState::COMMON,
-		);
 		// The copy call only borrows these descriptors. Release their COM clones while the image and readback registry own execution lifetimes.
 		unsafe {
 			std::mem::ManuallyDrop::drop(&mut source_location.pResource);

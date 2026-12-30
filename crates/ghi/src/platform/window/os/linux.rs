@@ -135,7 +135,7 @@ impl App {
 			Self::Headless(app) => {
 				let timeout = match wait {
 					Wait::Immediate => Some(Duration::ZERO),
-					Wait::Timeout(duration) => Some(duration),
+					Wait::Until(deadline) => Some(deadline.saturating_duration_since(std::time::Instant::now())),
 					Wait::Forever => None,
 				};
 				if timeout != Some(Duration::ZERO) {
@@ -163,9 +163,7 @@ impl App {
 	) -> Result<(), DialogError> {
 		match self {
 			Self::Wayland(app) => app.open_dialog(id, dialog, parent),
-			Self::Headless(_) => Err(DialogError::Unavailable(
-				"Dialogs are unavailable in headless mode without a Wayland session.".to_owned(),
-			)),
+			Self::Headless(_) => Err(DialogError::Unsupported),
 		}
 	}
 

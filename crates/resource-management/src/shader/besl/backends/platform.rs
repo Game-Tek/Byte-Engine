@@ -212,6 +212,8 @@ pub struct PlatformToolchain {
 	metal: crate::shader::msl_shader_compiler::MetalCompiler,
 	#[cfg(target_os = "linux")]
 	spirv: crate::shader::besl::backends::spirv::SpirvCompiler,
+	#[cfg(target_os = "windows")]
+	dxc: crate::shader::hlsl_shader_compiler::DxcCompiler,
 }
 
 impl Default for PlatformToolchain {
@@ -233,6 +235,18 @@ impl PlatformToolchain {
 		self.metal.compile(source, name).await
 	}
 
+	/// Compiles the HLSL `source` of the shader `name` to DXIL on an offloaded worker via this toolchain's DXC compiler.
+	#[cfg(target_os = "windows")]
+	pub(crate) async fn compile_hlsl(
+		&self,
+		source: String,
+		name: String,
+		entry_point: &'static str,
+		stage: crate::types::ShaderTypes,
+	) -> Result<Box<[u8]>, String> {
+		self.dxc.compile(source, name, entry_point, stage).await
+	}
+
 	/// Creates a toolchain for the current platform. It queries the compiler only when first asked to.
 	pub fn new() -> Self {
 		Self {
@@ -241,6 +255,8 @@ impl PlatformToolchain {
 			metal: crate::shader::msl_shader_compiler::MetalCompiler::new(),
 			#[cfg(target_os = "linux")]
 			spirv: crate::shader::besl::backends::spirv::SpirvCompiler::new(),
+			#[cfg(target_os = "windows")]
+			dxc: crate::shader::hlsl_shader_compiler::DxcCompiler::new(),
 		}
 	}
 
@@ -260,7 +276,7 @@ impl PlatformToolchain {
 			#[cfg(target_vendor = "apple")]
 			PlatformShaderLanguage::Msl => self.metal.identity().await?,
 			#[cfg(target_os = "windows")]
-			PlatformShaderLanguage::Hlsl => crate::shader::hlsl_shader_compiler::dxc_compiler_identity()?,
+			PlatformShaderLanguage::Hlsl => self.dxc.identity()?,
 			_ => return Err(unsupported_language_error()),
 		};
 
@@ -285,6 +301,11 @@ pub struct LoweredPlatformShader {
 }
 
 impl LoweredPlatformShader {
+	/// Returns the lowered compute/task/mesh workgroup extent, if any.
+	pub(crate) fn extent(&self) -> Option<utils::Extent> {
+		self.extent
+	}
+
 	/// Runs the platform compiler of `toolchain` on the lowered source.
 	///
 	/// On Windows the payload stays HLSL text; the asset baker compiles it to DXIL when it finalizes the artifact.

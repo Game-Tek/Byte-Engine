@@ -51,6 +51,11 @@ pub trait ReadStorageBackend: Sync + Send {
 	/// the ID's latest bake didn't finish.
 	fn read_provenance(&self, id: ResourceId<'_>) -> Result<Option<Provenance>, String>;
 
+	/// Returns stored provenance without populating secondary `outputs`, avoiding an extra table scan on freshness checks.
+	fn read_provenance_without_outputs(&self, id: ResourceId<'_>) -> Result<Option<Provenance>, String> {
+		self.read_provenance(id)
+	}
+
 	/// Returns development-time bake messages even when the requested resource was not stored.
 	#[cfg(debug_assertions)]
 	fn read_trace<'a>(&'a self, _: ResourceId<'a>) -> BoxedFuture<'a, Result<Vec<crate::ResourceTraceItem>, String>> {
@@ -138,6 +143,27 @@ pub trait WriteStorageBackend: Sync + Send {
 				transaction.write_all(data).await.map_err(|_| ())?;
 				transaction
 			};
+			transaction.commit(resource, allocator).await
+		})
+	}
+
+	/// Stores a complete owned `Vec<u8>` payload, letting backends with native GPU payload compression encode directly
+	/// from memory on an offloaded worker without writing and remapping an uncompressed staging file.
+	fn store_owned_vec_in<'a>(
+		&'a self,
+		resource: ProcessedAsset,
+		data: Vec<u8>,
+		allocator: &'a dyn std::alloc::Allocator,
+	) -> BoxedFuture<'a, Result<SerializableResource, ()>> {
+		Box::pin(async move {
+			let id = ResourceId::new(resource.id());
+			let transaction = write_complete_owned_resource(
+				data,
+				resource.streams.as_deref(),
+				self.cpu_compression_policy(&resource),
+				|size| self.begin_resource(id, size),
+			)
+			.await?;
 			transaction.commit(resource, allocator).await
 		})
 	}

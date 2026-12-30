@@ -46,6 +46,8 @@ pub struct AssetManager {
 	stored: Mutex<HashSet<String>>,
 	/// The source IDs the asset storage listed, sorted, and the epoch it listed them in.
 	sources: Mutex<Option<(u64, Vec<String>)>>,
+	/// Per-epoch cache of source file versions so shared `.bead` files and BESL modules aren't stat'd repeatedly.
+	source_versions: Mutex<(u64, HashMap<String, AssetVersion>)>,
 	/// The patterns of asset IDs that are never baked, from the project's `assets.exclude`.
 	excluded: Vec<Glob>,
 	/// Whether discovery lists an asset, from [`AssetManager::set_discovery_filter`]. Without one it lists every asset.
@@ -218,6 +220,7 @@ impl AssetManager {
 			checked: Mutex::new(HashMap::default()),
 			stored: Mutex::new(Default::default()),
 			sources: Mutex::new(None),
+			source_versions: Mutex::new((0, HashMap::default())),
 			excluded: Vec::new(),
 			discovery_filter: None,
 			assembled_resources: Vec::new(),
@@ -594,7 +597,9 @@ impl AssetManager {
 
 	/// Writes or creates source `id` (triggers watcher rebakes in debug builds).
 	pub async fn write_source(&self, id: &str, contents: &[u8]) -> Result<(), String> {
-		self.storage_backend.write(id, contents).await
+		let result = self.storage_backend.write(id, contents).await;
+		self.epoch.fetch_add(1, Ordering::AcqRel);
+		result
 	}
 
 	/// Resolves effective image settings (semantic defaults + directory/sidecar BEAD) for standalone image `id`.
@@ -707,7 +712,9 @@ impl AssetManager {
 
 	/// Deletes the source `id` for good, as a tool does to undo a file it created. A missing one counts as deleted.
 	pub async fn remove_source(&self, id: &str) -> Result<(), String> {
-		self.storage_backend.remove(id).await
+		let result = self.storage_backend.remove(id).await;
+		self.epoch.fetch_add(1, Ordering::AcqRel);
+		result
 	}
 
 	/// Registers root `id` for hot-reload tracking, keeping its initial `baked_at` so newer bakes trigger updates.
@@ -1259,6 +1266,7 @@ impl<'s> AssetWorkers<'s> {
 
 		let tracking_storage_backend = TrackingStorageBackend {
 			inner: self.manager.storage_backend.as_ref(),
+			manager: self.manager,
 			inputs: &inputs,
 		};
 
@@ -1393,7 +1401,7 @@ impl<'s> AssetWorkers<'s> {
 		// Query-dependent bakes stay cached only while `store_generation` is unchanged.
 		let observes_store = self
 			.manager
-			.read_provenance(id)
+			.read_provenance_without_outputs(id)
 			.as_ref()
 			.and_then(Provenance::inputs)
 			.is_some_and(|inputs| inputs.iter().any(|input| matches!(input, BakeInput::Query { .. })));
@@ -1417,7 +1425,7 @@ impl<'s> AssetWorkers<'s> {
 		ancestors: &[String],
 		allocator: &BakeAllocator<'s>,
 	) -> Result<BakeOutcome, LoadMessages> {
-		let provenance = self.manager.read_provenance(id);
+		let provenance = self.manager.read_provenance_without_outputs(id);
 		let origin = || BakeOrigin::Dependency {
 			memory: allocator.shared_lease(),
 			ancestors: ancestors.to_vec(),
@@ -1510,7 +1518,7 @@ impl<'s> AssetWorkers<'s> {
 	/// Checks if one recorded input still matches, freshening referenced resources first.
 	async fn input_changed(&self, input: &BakeInput, origin: &impl Fn() -> BakeOrigin<'s>) -> InputCheck {
 		let changed = match input {
-			BakeInput::Source { id, version } => source_changed(id, version, self.manager.storage_backend.as_ref()).await,
+			BakeInput::Source { id, version } => source_changed(id, version, self.manager).await,
 			BakeInput::Resource { id, fingerprint } => {
 				// The dispatch is boxed because the dependency's own check re-enters this function.
 				let baked = Box::pin(self.dispatch_bake_in_scope(id, BakeMode::IfStale, origin())).await;
@@ -1592,7 +1600,7 @@ impl AssetManager {
 			if visited.contains(&id) {
 				continue;
 			}
-			let provenance = self.read_provenance(&id);
+			let provenance = self.read_provenance_without_outputs(&id);
 			visited.insert(id);
 			// A resource without a record is answered as stored; its bake records what it reads.
 			let Some(provenance) = provenance else {
@@ -1732,9 +1740,59 @@ impl AssetManager {
 		handler.producer(id)
 	}
 
+	/// Returns the version of source `id`, reusing an earlier lookup from the current epoch.
+	pub(in crate::asset) async fn source_version(&self, id: ResourceId<'_>) -> Result<AssetVersion, asset::SourceError> {
+		let Some(base) = id.try_get_base() else {
+			return Ok(AssetVersion::missing());
+		};
+		let key = base.as_ref();
+		let epoch = self.epoch.load(Ordering::Acquire);
+		{
+			let cache = self.source_versions.lock();
+			if cache.0 == epoch
+				&& let Some(version) = cache.1.get(key)
+			{
+				return Ok(version.clone());
+			}
+		}
+		let version = self.storage_backend.version_in_epoch(id, epoch).await?;
+		if self.epoch.load(Ordering::Acquire) == epoch {
+			let mut cache = self.source_versions.lock();
+			if cache.0 < epoch {
+				cache.0 = epoch;
+				cache.1.clear();
+			}
+			if cache.0 == epoch {
+				cache.1.insert(key.to_owned(), version.clone());
+			}
+		}
+		Ok(version)
+	}
+
+	/// Returns whether this manager was promised immutable sources for its whole lifetime via [`Self::verify_once`].
+	pub(in crate::asset) fn is_verify_once(&self) -> bool {
+		self.verify_once
+	}
+
 	/// Reads stored provenance for `id`, treating unreadable records as missing so `id` rebakes.
 	fn read_provenance(&self, id: &str) -> Option<Provenance> {
 		match self.resource_storage_backend.read_provenance(ResourceId::new(id)) {
+			Ok(provenance) => provenance,
+			Err(error) => {
+				log::warn!("{error}");
+
+				None
+			}
+		}
+	}
+
+	/// Reads stored provenance for `id` without scanning its secondary-output rows, for freshness checks that only
+	/// inspect `inputs` and `producers`.
+	fn read_provenance_without_outputs(&self, id: &str) -> Option<Provenance> {
+		match self
+			.resource_storage_backend
+			.read_provenance_without_outputs(ResourceId::new(id))
+		{
 			Ok(provenance) => provenance,
 			Err(error) => {
 				log::warn!("{error}");
@@ -1755,7 +1813,7 @@ impl AssetManager {
 	pub(in crate::asset) fn add_reused_output(&self, producer: &str, output: &str) {
 		// A rebake reuses what its previous bake already tied, so it reads first and writes nothing.
 		if self
-			.read_provenance(output)
+			.read_provenance_without_outputs(output)
 			.is_some_and(|record| record.producers.binary_search_by(|id| id.as_str().cmp(producer)).is_ok())
 		{
 			return;
@@ -1766,7 +1824,10 @@ impl AssetManager {
 
 	/// Clears `id`'s recorded inputs before baking so an interrupted bake stays stale instead of looking current.
 	fn begin_provenance(&self, id: &str) {
-		if self.read_provenance(id).is_some_and(|provenance| provenance.inputs.is_some()) {
+		if self
+			.read_provenance_without_outputs(id)
+			.is_some_and(|provenance| provenance.inputs.is_some())
+		{
 			self.update_provenance(id, &mut |record| record.inputs.take().is_some());
 		}
 	}
@@ -1866,7 +1927,7 @@ pub async fn stale_sources<'a>(provenance: &'a Provenance, storage_backend: &dyn
 		.unwrap_or_default()
 		.iter()
 		.filter_map(|input| Some((input.source_id()?, input.source_version()?)))
-		.map(|(id, version)| async move { source_changed(id, version, storage_backend).await.then_some(id) });
+		.map(|(id, version)| async move { source_changed_uncached(id, version, storage_backend).await.then_some(id) });
 
 	utils::r#async::stream::iter(checks)
 		.buffered(INPUT_CHECK_CONCURRENCY)
@@ -1875,8 +1936,23 @@ pub async fn stale_sources<'a>(provenance: &'a Provenance, storage_backend: &dyn
 		.await
 }
 
+/// True if `id` differs from `recorded`, using the manager's per-epoch version cache.
+async fn source_changed(id: &str, recorded: &AssetVersion, manager: &AssetManager) -> bool {
+	let id = ResourceId::new(id);
+
+	let Ok(current) = manager.source_version(id).await else {
+		return true;
+	};
+
+	match recorded.compare(&current) {
+		VersionChange::Unchanged => false,
+		VersionChange::Changed => true,
+		VersionChange::ContentDecides(recorded) => manager.storage_backend.content_hash(id).await != Ok(recorded),
+	}
+}
+
 /// True if `id` differs from `recorded` (reads content only when metadata changed with same size).
-async fn source_changed(id: &str, recorded: &AssetVersion, storage_backend: &dyn StorageBackend) -> bool {
+async fn source_changed_uncached(id: &str, recorded: &AssetVersion, storage_backend: &dyn StorageBackend) -> bool {
 	let id = ResourceId::new(id);
 
 	let Ok(current) = storage_backend.version(id).await else {

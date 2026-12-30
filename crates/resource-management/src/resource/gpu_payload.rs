@@ -199,8 +199,8 @@ pub(crate) fn band_height(format: ghi::Formats, extent: utils::Extent, maximum_b
 /// Writes one DirectStorage texture payload for `image` from its compact decoded mips into `path`.
 ///
 /// `decoded` holds the mips as the image processor stores them, located by the `mip[N]` streams. Each mip is split
-/// into bands, each band is re-laid into copy-footprint rows and GDeflate compressed, and a band that would not shrink
-/// is stored raw. Two scratch buffers are reused for every band, so the write allocates only once per payload.
+/// into bands, each band is re-laid into copy-footprint rows (or borrowed zero-copy when already pitch-aligned) and
+/// GDeflate compressed, and a band that is too small or would not shrink is stored raw.
 #[cfg(all(target_os = "windows", feature = "gpu-processing"))]
 pub(crate) fn write_direct_storage_payload(
 	path: &std::path::Path,
@@ -208,12 +208,42 @@ pub(crate) fn write_direct_storage_payload(
 	streams: Option<&[crate::StreamDescription]>,
 	decoded: &[u8],
 ) -> Result<(), String> {
-	write_direct_storage_payload_with_block_size(path, image, streams, decoded, MAXIMUM_BLOCK_DECODED_SIZE)
+	let encoder = ghi::io::GDeflateEncoder::new().map_err(|error| error.to_string())?;
+	write_direct_storage_payload_with_encoder_and_block_size(
+		path,
+		image,
+		streams,
+		decoded,
+		MAXIMUM_BLOCK_DECODED_SIZE,
+		&encoder,
+	)
+	.map(drop)
+}
+
+/// Writes one DirectStorage texture payload using a caller-owned reusable `encoder` and returns the total written byte
+/// length.
+#[cfg(all(target_os = "windows", feature = "gpu-processing"))]
+pub(crate) fn write_direct_storage_payload_with_encoder(
+	path: &std::path::Path,
+	image: &crate::resources::image::Image,
+	streams: Option<&[crate::StreamDescription]>,
+	decoded: &[u8],
+	encoder: &ghi::io::GDeflateEncoder,
+) -> Result<u64, String> {
+	write_direct_storage_payload_with_encoder_and_block_size(
+		path,
+		image,
+		streams,
+		decoded,
+		MAXIMUM_BLOCK_DECODED_SIZE,
+		encoder,
+	)
 }
 
 /// Writes a DirectStorage texture payload whose blocks decode to at most `maximum_block_size` bytes, so tests can
 /// split small images into several bands.
 #[cfg(all(target_os = "windows", feature = "gpu-processing"))]
+#[cfg_attr(not(test), allow(dead_code, reason = "Called by unit tests with custom block sizes."))]
 fn write_direct_storage_payload_with_block_size(
 	path: &std::path::Path,
 	image: &crate::resources::image::Image,
@@ -221,6 +251,24 @@ fn write_direct_storage_payload_with_block_size(
 	decoded: &[u8],
 	maximum_block_size: usize,
 ) -> Result<(), String> {
+	let encoder = ghi::io::GDeflateEncoder::new().map_err(|error| error.to_string())?;
+	write_direct_storage_payload_with_encoder_and_block_size(path, image, streams, decoded, maximum_block_size, &encoder)
+		.map(drop)
+}
+
+/// Buffer size for writing DirectStorage payload blocks, avoiding many small 8 KiB OS writes on multi-megabyte bands.
+#[cfg(all(target_os = "windows", feature = "gpu-processing"))]
+const PAYLOAD_WRITE_BUFFER_SIZE: usize = 256 * 1024;
+
+#[cfg(all(target_os = "windows", feature = "gpu-processing"))]
+fn write_direct_storage_payload_with_encoder_and_block_size(
+	path: &std::path::Path,
+	image: &crate::resources::image::Image,
+	streams: Option<&[crate::StreamDescription]>,
+	decoded: &[u8],
+	maximum_block_size: usize,
+	encoder: &ghi::io::GDeflateEncoder,
+) -> Result<u64, String> {
 	use std::io::{Seek as _, SeekFrom, Write as _};
 
 	let format = image.format.ghi();
@@ -244,8 +292,8 @@ fn write_direct_storage_payload_with_block_size(
 	}
 	let table_end = table_size(block_count).ok_or_else(invalid_layout)?;
 
-	let encoder = ghi::io::GDeflateEncoder::new().map_err(|error| error.to_string())?;
-	let mut file = std::io::BufWriter::new(std::fs::File::create(path).map_err(write_error)?);
+	let mut file =
+		std::io::BufWriter::with_capacity(PAYLOAD_WRITE_BUFFER_SIZE, std::fs::File::create(path).map_err(write_error)?);
 	file.seek(SeekFrom::Start(table_end as u64)).map_err(write_error)?;
 
 	let mut blocks = GpuPayloadBlocks::with_capacity(block_count);
@@ -270,24 +318,37 @@ fn write_direct_storage_payload_with_block_size(
 			)
 			.map_err(|error| error.to_string())?;
 
-			// Re-lay the band's compact rows at the footprint pitch. The padding is zeroed so equal inputs bake equal files.
 			let first_byte = (row_origin / texel_rows_per_copy_row(format)) as usize * compact_bytes_per_row;
-			let rows = mip
-				.get(first_byte..)
-				.ok_or_else(invalid_layout)?
-				.chunks(compact_bytes_per_row);
-			footprint.clear();
-			footprint.resize(layout.total_bytes, 0);
-			for (destination, source) in footprint.chunks_mut(layout.bytes_per_row).zip(rows) {
-				destination[..compact_bytes_per_row].copy_from_slice(source);
-			}
+			// When the mip's row stride is already D3D12-aligned (e.g., power-of-two width >= 64 BC5/BC7), borrow the
+			// band slice straight from `mip` without zeroing or copying into `footprint`.
+			let band_bytes: &[u8] = if layout.bytes_per_row == compact_bytes_per_row {
+				mip.get(first_byte..first_byte + layout.total_bytes)
+					.ok_or_else(invalid_layout)?
+			} else {
+				// Re-lay the band's compact rows at the footprint pitch. Padding is zeroed so equal inputs bake equal files.
+				let rows = mip
+					.get(first_byte..)
+					.ok_or_else(invalid_layout)?
+					.chunks(compact_bytes_per_row);
+				footprint.clear();
+				footprint.resize(layout.total_bytes, 0);
+				for (destination, source) in footprint.chunks_mut(layout.bytes_per_row).zip(rows) {
+					destination[..compact_bytes_per_row].copy_from_slice(source);
+				}
+				&footprint[..]
+			};
 
-			let stored = match encoder
-				.compress(&footprint, &mut compressed)
-				.map_err(|error| error.to_string())?
-			{
-				Some(size) => &compressed[..size],
-				None => &footprint[..],
+			// Tiny trailing mips rarely shrink enough to repay codec overhead; store them raw.
+			let stored = if band_bytes.len() < crate::resource::compression::MINIMUM_COMPRESSION_SIZE {
+				band_bytes
+			} else {
+				match encoder
+					.compress(band_bytes, &mut compressed)
+					.map_err(|error| error.to_string())?
+				{
+					Some(size) => &compressed[..size],
+					None => band_bytes,
+				}
 			};
 			file.write_all(stored).map_err(write_error)?;
 			blocks.push(GpuPayloadBlock {
@@ -309,7 +370,7 @@ fn write_direct_storage_payload_with_block_size(
 		file.write_all(&block.to_bytes()).map_err(write_error)?;
 	}
 	file.flush().map_err(write_error)?;
-	Ok(())
+	Ok(stored_offset)
 }
 
 /// Returns the compact byte range of one mip in an image payload.
@@ -480,6 +541,7 @@ mod tests {
 				format,
 				gamma: crate::types::Gamma::Linear,
 				extent: [width, height, 0],
+				array_layers: 1,
 				mip_count: 3,
 				cpu_readable: false,
 				ibl: None,

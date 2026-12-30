@@ -30,6 +30,14 @@ pub struct ReDBStorageBackend {
 	next_staging_file: AtomicU64,
 	/// Payload files published since the last durable commit, synced by [`Self::sync_payloads`] before committing.
 	unsynced_payloads: Mutex<Vec<std::path::PathBuf>>,
+	/// Bounded pool of single-threaded DirectStorage GDeflate codecs reused across concurrent texture stores so codecs
+	/// and DirectStorage DLLs are not recreated per texture, and concurrent offloaded encodes never oversubscribe CPU
+	/// cores or starve GPU submission / decoding.
+	#[cfg(all(target_os = "windows", feature = "gpu-processing"))]
+	gdeflate_pool: (
+		flume::Sender<Option<ghi::io::GDeflateEncoder>>,
+		flume::Receiver<Option<ghi::io::GDeflateEncoder>>,
+	),
 }
 
 /// Allows read-only access for compatible stores while tools and recovery can open writable.
@@ -261,6 +269,17 @@ impl ReDBStorageBackend {
 		let packed_file = (settings.storage_mode == ResourceStorageMode::Packed)
 			.then(|| std::fs::File::open(base_path.join(PACKED_RESOURCES_FILE)).ok())
 			.flatten();
+		#[cfg(all(target_os = "windows", feature = "gpu-processing"))]
+		let gdeflate_pool = {
+			let concurrency = std::thread::available_parallelism()
+				.map_or(4, std::num::NonZeroUsize::get)
+				.min(16);
+			let (tx, rx) = flume::bounded(concurrency);
+			for _ in 0..concurrency {
+				let _ = tx.try_send(None);
+			}
+			(tx, rx)
+		};
 		Self {
 			db,
 			base_path,
@@ -271,6 +290,8 @@ impl ReDBStorageBackend {
 			opened_empty,
 			next_staging_file: AtomicU64::new(0),
 			unsynced_payloads: Mutex::new(Vec::new()),
+			#[cfg(all(target_os = "windows", feature = "gpu-processing"))]
+			gdeflate_pool,
 		}
 	}
 
@@ -1012,6 +1033,21 @@ impl ReadStorageBackend for ReDBStorageBackend {
 		})
 	}
 
+	fn read_provenance_without_outputs(&self, id: crate::ResourceId<'_>) -> Result<Option<Provenance>, String> {
+		let read = self.begin_read().map_err(|error| provenance_error("read", &error))?;
+		let table = match read.open_table(RESOURCE_PROVENANCE_TABLE) {
+			Ok(table) => table,
+			Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+			Err(error) => return Err(provenance_error("read", &error)),
+		};
+		let key = ResourceId::from(id.as_ref());
+		let Some(record) = table.get(&key).map_err(|error| provenance_error("read", &error))? else {
+			return Ok(None);
+		};
+		let (_, provenance) = decode_provenance(record.value())?;
+		Ok(Some(provenance))
+	}
+
 	fn read_provenance(&self, id: crate::ResourceId<'_>) -> Result<Option<Provenance>, String> {
 		let read = self.begin_read().map_err(|error| provenance_error("read", &error))?;
 		let table = match read.open_table(RESOURCE_PROVENANCE_TABLE) {
@@ -1103,6 +1139,71 @@ impl WriteStorageBackend for ReDBStorageBackend {
 		} else {
 			resource.compression_policy()
 		}
+	}
+
+	fn store_in<'a>(
+		&'a self,
+		resource: ProcessedAsset,
+		data: &'a [u8],
+		allocator: &'a dyn std::alloc::Allocator,
+	) -> BoxedFuture<'a, Result<SerializableResource, ()>> {
+		#[cfg(all(target_os = "windows", feature = "gpu-processing"))]
+		if self.storage_mode == ResourceStorageMode::Files
+			&& self.payload_encoding_for(&resource, ResourcePayloadEncoding::Raw)
+				== ResourcePayloadEncoding::DirectStorageGDeflate
+		{
+			return Box::pin(self.store_direct_storage_bytes(resource, data.to_vec(), allocator));
+		}
+
+		Box::pin(async move {
+			let prepared = crate::resource::compression::prepare(
+				data,
+				resource.streams.as_deref(),
+				self.cpu_compression_policy(&resource),
+			);
+			let transaction = if let Some(prepared) = prepared {
+				let mut transaction = self
+					.begin_resource(crate::ResourceId::new(resource.id()), prepared.bytes.len())
+					.await?
+					.with_compressed_payload(prepared.decoded_size, prepared.decoded_hash);
+				let compio::buf::BufResult(result, _) =
+					compio::io::AsyncWriteExt::write_all(&mut transaction, prepared.bytes).await;
+				result.map_err(|_| ())?;
+				transaction
+			} else {
+				let mut transaction = self.begin_resource(crate::ResourceId::new(resource.id()), data.len()).await?;
+				transaction.write_all(data).await.map_err(|_| ())?;
+				transaction
+			};
+			transaction.commit(resource, allocator).await
+		})
+	}
+
+	fn store_owned_vec_in<'a>(
+		&'a self,
+		resource: ProcessedAsset,
+		data: Vec<u8>,
+		allocator: &'a dyn std::alloc::Allocator,
+	) -> BoxedFuture<'a, Result<SerializableResource, ()>> {
+		#[cfg(all(target_os = "windows", feature = "gpu-processing"))]
+		if self.storage_mode == ResourceStorageMode::Files
+			&& self.payload_encoding_for(&resource, ResourcePayloadEncoding::Raw)
+				== ResourcePayloadEncoding::DirectStorageGDeflate
+		{
+			return Box::pin(self.store_direct_storage_bytes(resource, data, allocator));
+		}
+
+		Box::pin(async move {
+			let id = crate::ResourceId::new(resource.id());
+			let transaction = super::write_complete_owned_resource(
+				data,
+				resource.streams.as_deref(),
+				self.cpu_compression_policy(&resource),
+				|size| self.begin_resource(id, size),
+			)
+			.await?;
+			transaction.commit(resource, allocator).await
+		})
 	}
 
 	fn begin_resource<'a>(
@@ -1266,18 +1367,189 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 					prepared_stored_size
 				}
 			};
-			#[cfg(debug_assertions)]
-			let references = (!resource.references().is_empty())
-				.then(|| crate::to_vec(&(resource.id().to_string(), resource.references().to_vec())))
-				.transpose()
-				.map_err(|_| ())?;
-			#[cfg(not(debug_assertions))]
-			let references = ();
-			let resource = resource.into_serializable(hash, size, stored_size, encoding);
-			let serialized = crate::to_vec_in(&resource, allocator).map_err(|_| ())?;
-			prepared.push((resource_id, packed_range, producer, references, resource, serialized));
+			prepared.push(PreparedMetadataRecord::new(
+				resource_id,
+				packed_range,
+				producer,
+				resource,
+				hash,
+				size,
+				stored_size,
+				encoding,
+				allocator,
+			)?);
 		}
 
+		self.commit_prepared_metadata(prepared)
+	}
+}
+
+/// The `PreparedMetadataRecord` struct holds one serialized resource record ready for a single Redb write transaction.
+struct PreparedMetadataRecord<S> {
+	resource_id: ResourceId,
+	packed_range: Option<PackedRange>,
+	producer: Option<String>,
+	#[cfg(debug_assertions)]
+	references: Option<Vec<u8>>,
+	resource: SerializableResource,
+	serialized: S,
+}
+
+impl<'a> PreparedMetadataRecord<Vec<u8, &'a dyn std::alloc::Allocator>> {
+	/// Serializes one resource's metadata and debug references outside the Redb write lock.
+	#[expect(clippy::too_many_arguments, reason = "Groups the finalized fields of one metadata record.")]
+	fn new(
+		resource_id: ResourceId,
+		packed_range: Option<PackedRange>,
+		producer: Option<String>,
+		resource: ProcessedAsset,
+		hash: u64,
+		size: usize,
+		stored_size: usize,
+		encoding: ResourcePayloadEncoding,
+		allocator: &'a dyn std::alloc::Allocator,
+	) -> Result<Self, ()> {
+		#[cfg(debug_assertions)]
+		let references = (!resource.references().is_empty())
+			.then(|| crate::to_vec(&(resource.id().to_string(), resource.references().to_vec())))
+			.transpose()
+			.map_err(|_| ())?;
+		let resource = resource.into_serializable(hash, size, stored_size, encoding);
+		let serialized = crate::to_vec_in(&resource, allocator).map_err(|_| ())?;
+		Ok(Self {
+			resource_id,
+			packed_range,
+			producer,
+			#[cfg(debug_assertions)]
+			references,
+			resource,
+			serialized,
+		})
+	}
+}
+
+impl ReDBStorageBackend {
+	/// Encodes an in-memory texture payload directly to a DirectStorage GDeflate file on a blocking worker,
+	/// skipping the uncompressed staging file round-trip and reusing single-threaded GDeflate codecs across calls.
+	#[cfg(all(target_os = "windows", feature = "gpu-processing"))]
+	async fn store_direct_storage_bytes(
+		&self,
+		mut resource: ProcessedAsset,
+		data: Vec<u8>,
+		allocator: &dyn std::alloc::Allocator,
+	) -> Result<SerializableResource, ()> {
+		self.writable_db().ok_or(())?;
+		let resource_id = ResourceId::from(resource.id());
+		let image = crate::from_slice::<crate::resources::image::Image>(resource.serialized_metadata()).map_err(|_| ())?;
+		let streams = resource.streams.clone();
+		let base_path = self.base_path.clone();
+		let sequence = self.next_staging_file.fetch_add(1, Ordering::Relaxed);
+		let size = data.len();
+
+		/// Returns a pooled GDeflate permit (and its codec when available) even if the async store is cancelled or fails.
+		struct GDeflatePermit<'a> {
+			tx: &'a flume::Sender<Option<ghi::io::GDeflateEncoder>>,
+			encoder: Option<ghi::io::GDeflateEncoder>,
+		}
+		impl Drop for GDeflatePermit<'_> {
+			fn drop(&mut self) {
+				let _ = self.tx.try_send(self.encoder.take());
+			}
+		}
+
+		// Acquire a bounded concurrency permit asynchronously so GDeflate offloads never flood Compio's blocking pool.
+		let encoder = self.gdeflate_pool.1.recv_async().await.map_err(|_| ())?;
+		let mut permit = GDeflatePermit {
+			tx: &self.gdeflate_pool.0,
+			encoder: None,
+		};
+		let encoded = r#async::offload(
+			move || -> Result<(u64, usize, std::path::PathBuf, Option<ghi::io::GDeflateEncoder>), ()> {
+				let hash = crate::resource::compression::payload_hash(&data);
+				let destination = resource_payload_path(
+					&base_path,
+					resource_id.0,
+					hash,
+					ResourcePayloadEncoding::DirectStorageGDeflate,
+				);
+				if let Ok(metadata) = std::fs::metadata(&destination) {
+					let stored_size = usize::try_from(metadata.len()).map_err(|_| ())?;
+					return Ok((hash, stored_size, destination, encoder));
+				}
+
+				let encoder = match encoder {
+					Some(encoder) => encoder,
+					None => ghi::io::GDeflateEncoder::with_threads(1).map_err(|error| {
+						log::error!("{error}");
+					})?,
+				};
+
+				let staging_path = base_path.join(format!(
+					"{STAGED_RESOURCE_FILE_PREFIX}-{resource_id}-{}-{sequence}.compressed",
+					std::process::id()
+				));
+				let written_bytes = match crate::resource::gpu_payload::write_direct_storage_payload_with_encoder(
+					&staging_path,
+					&image,
+					streams.as_deref(),
+					&data,
+					&encoder,
+				) {
+					Ok(written) => written,
+					Err(message) => {
+						log::error!("{message}");
+						let _ = std::fs::remove_file(&staging_path);
+						return Err(());
+					}
+				};
+
+				let stored_size = match std::fs::rename(&staging_path, &destination) {
+					Ok(()) => usize::try_from(written_bytes).map_err(|_| ())?,
+					Err(_) => match std::fs::metadata(&destination) {
+						Ok(metadata) => {
+							let _ = std::fs::remove_file(&staging_path);
+							usize::try_from(metadata.len()).map_err(|_| ())?
+						}
+						Err(_) => {
+							let _ = std::fs::remove_file(&staging_path);
+							return Err(());
+						}
+					},
+				};
+				Ok((hash, stored_size, destination, Some(encoder)))
+			},
+		)
+		.await
+		.map_err(|error| {
+			error.resume_unwind();
+		})??;
+
+		let (hash, stored_size, destination, encoder) = encoded;
+		permit.encoder = encoder;
+		drop(permit);
+		self.unsynced_payloads.lock().unwrap().push(destination);
+
+		let producer = resource.take_producer();
+		let record = PreparedMetadataRecord::new(
+			resource_id,
+			None,
+			producer,
+			resource,
+			hash,
+			size,
+			stored_size,
+			ResourcePayloadEncoding::DirectStorageGDeflate,
+			allocator,
+		)?;
+		let mut committed = self.commit_prepared_metadata(vec![record])?;
+		committed.pop().ok_or(())
+	}
+
+	/// Publishes prepared resource metadata, indexes, packed offsets, and provenance links in one deferred write.
+	fn commit_prepared_metadata<S: AsRef<[u8]>>(
+		&self,
+		prepared: Vec<PreparedMetadataRecord<S>>,
+	) -> Result<Vec<SerializableResource>, ()> {
 		let packed_allocator = self.packed_allocator.as_ref();
 		let mut allocator_state = packed_allocator.map(PackedResourceAllocator::lock_state);
 
@@ -1295,7 +1567,8 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 			let mut references_table = write.open_table(RESOURCE_REFERENCES_TABLE).map_err(|_| ())?;
 			let mut provenance = None;
 
-			for (resource_id, packed_range, producer, references, resource, serialized) in &prepared {
+			for record in &prepared {
+				let resource_id = &record.resource_id;
 				let mut replaced_range = None;
 				if let Some(existing) = resources_table.get(resource_id).map_err(|_| ())? {
 					let existing = crate::archived_from_slice::<SerializableResource>(existing.value()).map_err(|_| ())?;
@@ -1307,24 +1580,28 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 				}
 				replaced_ranges.push(replaced_range);
 
-				resources_table.insert(resource_id, serialized.as_slice()).map_err(|_| ())?;
-				if let Some(range) = packed_range {
+				resources_table
+					.insert(resource_id, record.serialized.as_ref())
+					.map_err(|_| ())?;
+				if let Some(range) = record.packed_range {
 					packed_offsets.insert(resource_id, range.offset).map_err(|_| ())?;
 				} else {
 					let _ = packed_offsets.remove(resource_id);
 				}
-				update_resource_indexes(&mut class_table, &mut property_table, resource, resource_id.0, true);
+				update_resource_indexes(&mut class_table, &mut property_table, &record.resource, resource_id.0, true);
 
-				if let Some(producer) = producer {
+				if let Some(producer) = &record.producer {
 					let tables = match provenance.as_mut() {
 						Some(tables) => tables,
 						None => provenance.insert(ProvenanceTables::open(&write).map_err(|error| log::warn!("{error}"))?),
 					};
-					tables.tie(resource.id(), producer).map_err(|error| log::warn!("{error}"))?;
+					tables
+						.tie(record.resource.id(), producer)
+						.map_err(|error| log::warn!("{error}"))?;
 				}
 
 				#[cfg(debug_assertions)]
-				match references {
+				match &record.references {
 					Some(references) => {
 						references_table.insert(resource_id, references.as_slice()).map_err(|_| ())?;
 					}
@@ -1332,15 +1609,13 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 						references_table.remove(resource_id).map_err(|_| ())?;
 					}
 				}
-				#[cfg(not(debug_assertions))]
-				let () = references;
 			}
 		}
 		write.commit().map_err(|_| ())?;
 		if let Some(state) = allocator_state.as_mut() {
-			for ((_, packed_range, ..), replaced_range) in prepared.iter().zip(replaced_ranges) {
-				if let Some(packed_range) = packed_range {
-					state.publish(*packed_range, replaced_range);
+			for (record, replaced_range) in prepared.iter().zip(replaced_ranges) {
+				if let Some(packed_range) = record.packed_range {
+					state.publish(packed_range, replaced_range);
 				}
 			}
 		}
@@ -1350,7 +1625,7 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 		}
 
 		// File mode keeps replaced content-addressed files so concurrent readers still open old metadata.
-		Ok(prepared.into_iter().map(|(.., resource, _)| resource).collect())
+		Ok(prepared.into_iter().map(|record| record.resource).collect())
 	}
 }
 

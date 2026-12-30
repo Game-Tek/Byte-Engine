@@ -166,6 +166,12 @@ pub trait StorageBackend: Send + Sync {
 	/// Return [`AssetVersion::missing`] only for missing files; propagate other access errors.
 	fn version<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<AssetVersion, SourceError>>;
 
+	/// Returns the exact file's version within a bake `epoch`, allowing local backends to reuse directory scans made
+	/// during the same epoch while keeping direct [`Self::version`] calls uncached.
+	fn version_in_epoch<'a>(&'a self, url: ResourceId<'a>, _epoch: u64) -> BoxedFuture<'a, Result<AssetVersion, SourceError>> {
+		self.version(url)
+	}
+
 	/// Returns the hash of the exact file's content, which decides whether a file whose modification time changed
 	/// really changed.
 	///
@@ -294,6 +300,31 @@ pub(crate) struct AssetFileVersion {
 }
 
 impl AssetFileVersion {
+	/// Creates a version from `std::fs::Metadata` without reopening the file.
+	fn from_std_metadata(metadata: &std::fs::Metadata) -> Self {
+		let modified = metadata
+			.modified()
+			.ok()
+			.and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+			.map(|modified| (modified.as_secs(), modified.subsec_nanos()));
+
+		Self {
+			size: metadata.len(),
+			modified,
+			content_hash: None,
+		}
+	}
+
+	/// Creates a version from pre-queried size and modification timestamp (e.g., Windows `FindFirstFileExW`).
+	#[cfg(target_os = "windows")]
+	fn from_size_and_modified(size: u64, modified: Option<(u64, u32)>) -> Self {
+		Self {
+			size,
+			modified,
+			content_hash: None,
+		}
+	}
+
 	/// Creates a version from file metadata for inexpensive debug freshness checks.
 	fn from_metadata(metadata: &AssetMetadata) -> Self {
 		let modified = metadata
@@ -336,6 +367,21 @@ pub struct AssetVersion {
 }
 
 impl AssetVersion {
+	/// Creates a version from local `std::fs::Metadata`.
+	pub(crate) fn from_std_metadata(source: &std::fs::Metadata) -> Self {
+		Self {
+			source: Some(AssetFileVersion::from_std_metadata(source)),
+		}
+	}
+
+	/// Creates a version from pre-queried size and modification timestamp.
+	#[cfg(target_os = "windows")]
+	pub(crate) fn from_size_and_modified(size: u64, modified: Option<(u64, u32)>) -> Self {
+		Self {
+			source: Some(AssetFileVersion::from_size_and_modified(size, modified)),
+		}
+	}
+
 	/// Creates a version from local file metadata.
 	pub fn from_metadata(source: &AssetMetadata) -> Self {
 		Self {
@@ -407,9 +453,31 @@ pub(crate) enum VersionChange {
 
 type ResolveResult<'a> = Result<AssetStorageBytes<'a>, SourceError>;
 
+#[cfg(target_os = "windows")]
+struct WindowsDirCache {
+	epoch: Option<u64>,
+	/// Cached directory listings keyed by `/`-joined relative directory path (`""` for `base_path`).
+	/// `None` means the directory does not exist.
+	dirs: utils::hash::HashMap<String, Option<utils::hash::HashMap<String, super::WindowsFileFindInfo>>>,
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsDirCache {
+	fn new() -> Self {
+		Self {
+			epoch: None,
+			dirs: utils::hash::HashMap::default(),
+		}
+	}
+}
+
 /// The `FileStorageBackend` struct resolves source assets relative to one local directory.
 pub struct FileStorageBackend {
 	base_path: PathBuf,
+	/// Per-epoch Windows directory listing cache used by [`StorageBackend::version_in_epoch`] to avoid reopening parent
+	/// directories on every exact-case / missing-sidecar probe.
+	#[cfg(target_os = "windows")]
+	dir_cache: std::sync::Mutex<WindowsDirCache>,
 }
 
 impl FileStorageBackend {
@@ -417,7 +485,11 @@ impl FileStorageBackend {
 	pub fn new(base_path: PathBuf) -> Self {
 		std::fs::create_dir_all(&base_path).expect("Failed to create base path");
 
-		Self { base_path }
+		Self {
+			base_path,
+			#[cfg(target_os = "windows")]
+			dir_cache: std::sync::Mutex::new(WindowsDirCache::new()),
+		}
 	}
 
 	/// Creates a local source backend rooted at `base_path` without creating the directory, so a directory that
@@ -425,7 +497,11 @@ impl FileStorageBackend {
 	///
 	/// [`super::Mounts`] reads mounts this way, so a mistyped mount path in `config.json` creates nothing.
 	pub(crate) fn existing(base_path: PathBuf) -> Self {
-		Self { base_path }
+		Self {
+			base_path,
+			#[cfg(target_os = "windows")]
+			dir_cache: std::sync::Mutex::new(WindowsDirCache::new()),
+		}
 	}
 
 	/// Creates the source directory asynchronously before returning its local backend.
@@ -434,7 +510,137 @@ impl FileStorageBackend {
 	pub async fn open(base_path: PathBuf) -> std::io::Result<Self> {
 		compio::fs::create_dir_all(&base_path).await?;
 
-		Ok(Self { base_path })
+		Ok(Self {
+			base_path,
+			#[cfg(target_os = "windows")]
+			dir_cache: std::sync::Mutex::new(WindowsDirCache::new()),
+		})
+	}
+
+	#[cfg(target_os = "windows")]
+	fn clear_dir_cache(&self) {
+		let mut cache = self.dir_cache.lock().unwrap();
+		cache.epoch = None;
+		cache.dirs.clear();
+	}
+
+	/// Looks up one entry in `dir_path` (`dir_key` relative to `base_path`), scanning `dir_path` at most once per
+	/// `epoch`.
+	#[cfg(target_os = "windows")]
+	fn lookup_dir_entry_cached(
+		&self,
+		epoch: u64,
+		dir_key: &str,
+		dir_path: &Path,
+		name: &str,
+	) -> Result<Option<super::WindowsFileFindInfo>, SourceError> {
+		{
+			let mut cache = self.dir_cache.lock().unwrap();
+			if cache.epoch.is_none_or(|cached| cached < epoch) {
+				cache.epoch = Some(epoch);
+				cache.dirs.clear();
+			}
+			if cache.epoch == Some(epoch)
+				&& let Some(listing) = cache.dirs.get(dir_key)
+			{
+				return Ok(listing.as_ref().and_then(|entries| entries.get(name).copied()));
+			}
+		}
+
+		let listing = super::windows_read_dir_entries(dir_path).map_err(SourceError::from)?;
+		let result = listing.as_ref().and_then(|entries| entries.get(name).copied());
+		{
+			let mut cache = self.dir_cache.lock().unwrap();
+			if cache.epoch == Some(epoch) {
+				cache.dirs.entry(dir_key.to_owned()).or_insert(listing);
+			}
+		}
+		Ok(result)
+	}
+
+	/// Resolves exact-case component metadata for `relative` using the per-epoch Windows directory listing cache.
+	#[cfg(target_os = "windows")]
+	fn windows_find_exact_case_cached(
+		&self,
+		relative: &str,
+		epoch: u64,
+	) -> Result<Option<super::WindowsFileFindInfo>, SourceError> {
+		use std::path::Component;
+
+		let mut components = smallvec::SmallVec::<[&str; 8]>::new();
+		for component in Path::new(relative).components() {
+			match component {
+				Component::Normal(name) => {
+					let Some(name) = name.to_str() else {
+						return Ok(None);
+					};
+					components.push(name);
+				}
+				Component::CurDir => {}
+				_ => return Ok(None),
+			}
+		}
+		if components.is_empty() {
+			return Ok(None);
+		}
+
+		let mut dir_key = String::new();
+		let mut current_dir = self.base_path.clone();
+		for (index, &component) in components.iter().enumerate() {
+			let Some(info) = self.lookup_dir_entry_cached(epoch, &dir_key, &current_dir, component)? else {
+				return Ok(None);
+			};
+			if index + 1 == components.len() {
+				return Ok(Some(info));
+			}
+			if !info.is_dir() {
+				return Ok(None);
+			}
+			if !dir_key.is_empty() {
+				dir_key.push('/');
+			}
+			dir_key.push_str(component);
+			current_dir.push(component);
+		}
+		Ok(None)
+	}
+
+	#[cfg(target_os = "windows")]
+	fn version_windows(&self, url: ResourceId<'_>, epoch: Option<u64>) -> Result<AssetVersion, SourceError> {
+		let Some(base) = url.try_get_base() else {
+			return Ok(AssetVersion::missing());
+		};
+		let Ok(path) = source_path(&self.base_path, base.as_ref()) else {
+			return Err(SourceError::Unreadable);
+		};
+		let found = match epoch {
+			Some(epoch) => self.windows_find_exact_case_cached(base.as_ref(), epoch)?,
+			None => super::windows_find_exact_case(&self.base_path, base.as_ref())?,
+		};
+		let Some(info) = found else {
+			return Ok(AssetVersion::missing());
+		};
+		if !info.is_reparse_point() {
+			if info.is_dir() || info.is_device() {
+				return Err(SourceError::Unreadable);
+			}
+			return Ok(AssetVersion::from_size_and_modified(info.size, info.modified));
+		}
+		// Reparse point (file symlink): verify target stays within root and stat the target.
+		let metadata = match std::fs::metadata(&path) {
+			Ok(metadata) => metadata,
+			Err(error) => {
+				return match SourceError::from(error) {
+					SourceError::Missing => Ok(AssetVersion::missing()),
+					error => Err(error),
+				};
+			}
+		};
+		if !metadata.is_file() {
+			return Err(SourceError::Unreadable);
+		}
+		super::ensure_file_symlink_stays_in_root(&self.base_path, &path)?;
+		Ok(AssetVersion::from_std_metadata(&metadata))
 	}
 }
 
@@ -494,12 +700,16 @@ impl StorageBackend for FileStorageBackend {
 			})
 			.await
 			{
-				Ok(result) => result.map_err(|error| {
-					format!(
-						"Source asset '{id}' could not be written to '{}'. The most likely cause is that the asset directory is read-only, the path escapes through a symlink, or the disk is full: {error}. Check the directory's permissions and free space.",
-						path.display()
-					)
-				}),
+				Ok(result) => {
+					#[cfg(target_os = "windows")]
+					self.clear_dir_cache();
+					result.map_err(|error| {
+						format!(
+							"Source asset '{id}' could not be written to '{}'. The most likely cause is that the asset directory is read-only, the path escapes through a symlink, or the disk is full: {error}. Check the directory's permissions and free space.",
+							path.display()
+						)
+					})
+				}
 				Err(error) => {
 					error.resume_unwind();
 					Err("Source asset write stopped. The most likely cause is that its blocking worker was cancelled.".to_string())
@@ -513,6 +723,8 @@ impl StorageBackend for FileStorageBackend {
 		Box::pin(async move {
 			let path = path?;
 			let removed = ensure_write_stays_within_root(&self.base_path, &path).and_then(|()| std::fs::remove_file(&path));
+			#[cfg(target_os = "windows")]
+			self.clear_dir_cache();
 			match removed {
 				Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(format!(
 					"Source asset '{id}' could not be deleted from '{}'. The most likely cause is that the file is read-only or open in another program: {error}. Close it there, then try again.",
@@ -524,6 +736,12 @@ impl StorageBackend for FileStorageBackend {
 	}
 
 	fn version<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<AssetVersion, SourceError>> {
+		#[cfg(target_os = "windows")]
+		{
+			future(async move { self.version_windows(url, None) })
+		}
+
+		#[cfg(not(target_os = "windows"))]
 		future(async move {
 			let Some(base) = url.try_get_base() else {
 				return Ok(AssetVersion::missing());
@@ -548,15 +766,13 @@ impl StorageBackend for FileStorageBackend {
 			if !super::path_has_exact_case(&self.base_path, base.as_ref())? {
 				return Ok(AssetVersion::missing());
 			}
-			match AsyncFile::open(path).await {
-				// A file whose name differs only in case is another asset, so it's missing here, as `resolve` agrees.
-				Ok(file) => Ok(AssetVersion::from_metadata(&file.metadata().await?)),
-				Err(error) => match SourceError::from(error) {
-					SourceError::Missing => Ok(AssetVersion::missing()),
-					error => Err(error),
-				},
-			}
+			Ok(AssetVersion::from_std_metadata(&metadata))
 		})
+	}
+
+	#[cfg(target_os = "windows")]
+	fn version_in_epoch<'a>(&'a self, url: ResourceId<'a>, epoch: u64) -> BoxedFuture<'a, Result<AssetVersion, SourceError>> {
+		future(async move { self.version_windows(url, Some(epoch)) })
 	}
 }
 
@@ -648,18 +864,34 @@ fn discover_file_sources(root: &Path) -> Result<Vec<AssetSource>, String> {
 			root.display()
 		)
 	})?;
-	let mut active_directories = std::collections::HashSet::from([canonical_root]);
+	let mut active_directories = std::collections::HashSet::from([canonical_root.clone()]);
 	let mut sources = Vec::new();
 
-	discover_file_sources_in(root, root, &mut active_directories, &mut sources)?;
+	discover_file_sources_in(root, root, &canonical_root, &mut active_directories, &mut sources)?;
 
 	Ok(sources)
+}
+
+/// Returns whether `file_type` is a symbolic link or Windows directory junction/reparse point.
+fn is_link_entry(file_type: std::fs::FileType) -> bool {
+	if file_type.is_symlink() {
+		return true;
+	}
+	#[cfg(target_os = "windows")]
+	{
+		use std::os::windows::fs::FileTypeExt as _;
+		if file_type.is_symlink_dir() || file_type.is_symlink_file() {
+			return true;
+		}
+	}
+	false
 }
 
 /// Adds files from one directory while preserving the logical path used to enter symlinked directories.
 fn discover_file_sources_in(
 	root: &Path,
 	directory: &Path,
+	canonical_directory: &Path,
 	active_directories: &mut std::collections::HashSet<PathBuf>,
 	sources: &mut Vec<AssetSource>,
 ) -> Result<(), String> {
@@ -670,6 +902,10 @@ fn discover_file_sources_in(
 		)
 	})?;
 
+	let mut files: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+	let mut directories: Vec<(std::ffi::OsString, PathBuf, bool)> = Vec::new();
+	let mut bead_files: utils::hash::HashSet<std::ffi::OsString> = utils::hash::HashSet::default();
+
 	for entry in entries {
 		let entry = entry.map_err(|error| {
 			format!(
@@ -677,14 +913,16 @@ fn discover_file_sources_in(
 				directory.display()
 			)
 		})?;
-		let path = directory.join(entry.file_name());
+		let file_name = entry.file_name();
+		let path = directory.join(&file_name);
 		let file_type = entry.file_type().map_err(|error| {
 			format!(
 				"Failed to inspect asset path '{}'. The most likely cause is that the path changed during discovery. Error: {error}",
 				path.display()
 			)
 		})?;
-		let (is_directory, is_file) = if file_type.is_symlink() {
+		let is_link = is_link_entry(file_type);
+		let (is_directory, is_file) = if is_link {
 			let metadata = std::fs::metadata(&path).map_err(|error| {
 				format!(
 					"Failed to follow asset symlink '{}'. The most likely cause is a broken link or inaccessible target. Error: {error}",
@@ -698,29 +936,21 @@ fn discover_file_sources_in(
 		};
 
 		if is_directory {
-			let canonical_directory = std::fs::canonicalize(&path).map_err(|error| {
-				format!(
-					"Failed to resolve asset directory '{}'. The most likely cause is a broken symlink or inaccessible directory. Error: {error}",
-					path.display()
-				)
-			})?;
-
-			if !active_directories.insert(canonical_directory.clone()) {
-				log::warn!("Skipping cyclic asset directory link '{}'.", path.display());
-				continue;
+			directories.push((file_name, path, is_link));
+		} else if is_file {
+			// Track `.bead` files in this directory so sidecar checks avoid a per-file `stat` syscall.
+			if Path::new(&file_name)
+				.extension()
+				.is_some_and(|extension| extension.eq_ignore_ascii_case("bead"))
+			{
+				bead_files.insert(file_name.clone());
 			}
-
-			let result = discover_file_sources_in(root, &path, active_directories, sources);
-			active_directories.remove(&canonical_directory);
-			result?;
-
-			continue;
+			files.push((file_name, path));
 		}
+	}
 
-		if !is_file {
-			continue;
-		}
-
+	let mut sidecar_name = std::ffi::OsString::new();
+	for (file_name, path) in files {
 		let Some(relative_path) = path.strip_prefix(root).ok() else {
 			continue;
 		};
@@ -738,10 +968,39 @@ fn discover_file_sources_in(
 			continue;
 		}
 
-		let has_sidecar =
-			!resource_id.get_extension().eq_ignore_ascii_case("bead") && path.with_added_extension("bead").is_file();
+		let has_sidecar = if !bead_files.is_empty() && !resource_id.get_extension().eq_ignore_ascii_case("bead") {
+			sidecar_name.clear();
+			sidecar_name.push(&file_name);
+			sidecar_name.push(".bead");
+			bead_files.contains(&sidecar_name)
+		} else {
+			false
+		};
 
 		sources.push(AssetSource::new(id, has_sidecar));
+	}
+
+	for (file_name, path, is_link) in directories {
+		// Only symlinked directories can redirect to an ancestor; normal subdirectories keep `canonical_directory/name`.
+		let child_canonical = if is_link {
+			std::fs::canonicalize(&path).map_err(|error| {
+				format!(
+					"Failed to resolve asset directory '{}'. The most likely cause is a broken symlink or inaccessible directory. Error: {error}",
+					path.display()
+				)
+			})?
+		} else {
+			canonical_directory.join(&file_name)
+		};
+
+		if !active_directories.insert(child_canonical.clone()) {
+			log::warn!("Skipping cyclic asset directory link '{}'.", path.display());
+			continue;
+		}
+
+		let result = discover_file_sources_in(root, &path, &child_canonical, active_directories, sources);
+		active_directories.remove(&child_canonical);
+		result?;
 	}
 
 	Ok(())
@@ -856,11 +1115,7 @@ pub mod tests {
 				if let Some(bytes) = self.0.lock().unwrap().get(base.as_ref()) {
 					return Ok(super::AssetVersion::from_content(bytes));
 				}
-				FileStorageBackend {
-					base_path: ASSETS_PATH.into(),
-				}
-				.version(url)
-				.await
+				FileStorageBackend::existing(ASSETS_PATH.into()).version(url).await
 			})
 		}
 	}
@@ -1042,6 +1297,65 @@ pub mod tests {
 			.expect("sidecar metadata should be available");
 
 		assert_eq!(modified, with_sidecar);
+
+		fs::remove_dir_all(directory).unwrap();
+	}
+
+	#[crate::r#async::test]
+	async fn version_in_epoch_matches_live_metadata_and_refreshes_on_epoch_change() {
+		let directory = temporary_asset_directory();
+		fs::create_dir_all(directory.join("Nested/Sub")).unwrap();
+		let file_path = directory.join("Nested/Sub/Tex.png");
+		fs::write(&file_path, b"pixels-1").unwrap();
+
+		let backend = FileStorageBackend::new(directory.clone());
+		let exact = ResourceId::new("Nested/Sub/Tex.png");
+
+		let live = backend.version(exact).await.expect("live version should succeed");
+		let cached = backend
+			.version_in_epoch(exact, 1)
+			.await
+			.expect("cached version should succeed");
+		let std_meta = fs::metadata(&file_path).unwrap();
+		assert_eq!(live, AssetVersion::from_std_metadata(&std_meta));
+		assert_eq!(cached, live);
+
+		// Wrong case, missing files, and wildcards report missing; directories report unreadable.
+		for missing in [
+			"nested/Sub/Tex.png",
+			"Nested/sub/Tex.png",
+			"Nested/Sub/tex.png",
+			"Nested/Sub/Tex.png.bead",
+			"Nested/Sub/*.png",
+			"MissingDir/Tex.png",
+		] {
+			assert_eq!(
+				backend.version_in_epoch(ResourceId::new(missing), 1).await,
+				Ok(AssetVersion::missing()),
+				"{missing}"
+			);
+		}
+		assert_eq!(
+			backend.version_in_epoch(ResourceId::new("Nested/Sub"), 1).await,
+			Err(super::SourceError::Unreadable)
+		);
+
+		// Updating the file and advancing the epoch surfaces the new size and timestamp.
+		fs::write(&file_path, b"updated-pixels-1234").unwrap();
+		let refreshed = backend
+			.version_in_epoch(exact, 2)
+			.await
+			.expect("new epoch should refresh version");
+		assert_eq!(refreshed.source.as_ref().unwrap().size, 19);
+		assert_ne!(refreshed, cached);
+
+		// Writing through the backend refreshes even within the same epoch.
+		backend.write("Nested/Sub/Tex.png", b"via-write").await.unwrap();
+		let after_write = backend
+			.version_in_epoch(exact, 2)
+			.await
+			.expect("write should invalidate epoch cache");
+		assert_eq!(after_write.source.as_ref().unwrap().size, 9);
 
 		fs::remove_dir_all(directory).unwrap();
 	}

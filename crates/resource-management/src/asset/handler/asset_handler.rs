@@ -237,11 +237,22 @@ impl LoadErrors {
 /// Wraps a storage backend to record consistent pre/post-read source versions for bake provenance.
 pub(crate) struct TrackingStorageBackend<'a> {
 	pub(in crate::asset) inner: &'a dyn asset::StorageBackend,
+	pub(in crate::asset) manager: &'a AssetManager,
 	/// The inputs the bake observed so far, kept sorted by key so they persist deterministically.
 	pub(in crate::asset) inputs: &'a Mutex<Vec<BakeInput>>,
 }
 
 impl TrackingStorageBackend<'_> {
+	/// Reads `id`'s version using the manager's per-epoch cache when sources are immutable (`verify_once`), or live
+	/// otherwise so mid-read edits are still detected.
+	async fn read_version(&self, id: ResourceId<'_>) -> Result<AssetVersion, asset::SourceError> {
+		if self.manager.is_verify_once() {
+			self.manager.source_version(id).await
+		} else {
+			self.inner.version(id).await
+		}
+	}
+
 	/// Brackets `read` with version checks (failing if `id` changed mid-read), attaches content hash when `content` yields bytes, and records missing files so later creation triggers rebake.
 	async fn tracked<T, F: Future<Output = Result<T, asset::SourceError>>>(
 		&self,
@@ -249,7 +260,19 @@ impl TrackingStorageBackend<'_> {
 		read: impl FnOnce() -> F,
 		content: impl for<'r> FnOnce(&'r T) -> Option<&'r [u8]>,
 	) -> Result<T, asset::SourceError> {
-		let before = self.inner.version(id).await?;
+		let before = self.read_version(id).await?;
+		self.tracked_with_before(id, before, read, content).await
+	}
+
+	/// Completes a tracked read using an already-fetched `before` version, verifying no mid-read edit occurred and
+	/// recording the observed input.
+	async fn tracked_with_before<T, F: Future<Output = Result<T, asset::SourceError>>>(
+		&self,
+		id: ResourceId<'_>,
+		before: AssetVersion,
+		read: impl FnOnce() -> F,
+		content: impl for<'r> FnOnce(&'r T) -> Option<&'r [u8]>,
+	) -> Result<T, asset::SourceError> {
 		let resolved = match read().await {
 			Ok(resolved) => resolved,
 			Err(error) => {
@@ -259,16 +282,20 @@ impl TrackingStorageBackend<'_> {
 				return Err(error);
 			}
 		};
-		let after = self.inner.version(id).await?;
+		let after = if self.manager.is_verify_once() {
+			before
+		} else {
+			let after = self.inner.version(id).await?;
+			if before != after {
+				log::warn!(
+					"Asset changed while it was being read. The most likely cause is that '{}' was saved during the bake; retry the request.",
+					id.as_ref()
+				);
 
-		if before != after {
-			log::warn!(
-				"Asset changed while it was being read. The most likely cause is that '{}' was saved during the bake; retry the request.",
-				id.as_ref()
-			);
-
-			return Err(asset::SourceError::Unreadable);
-		}
+				return Err(asset::SourceError::Unreadable);
+			}
+			after
+		};
 
 		// A source this bake already read keeps the hash it recorded while its size and modification time stand, which
 		// is what a freshness check trusts too. A parser that reads one file many times, like a USD stage composed in
@@ -314,11 +341,29 @@ impl asset::StorageBackend for TrackingStorageBackend<'_> {
 
 	fn load_bead<'a>(&'a self, id: ResourceId<'a>) -> BoxedFuture<'a, Result<Option<BEADType>, asset::SourceError>> {
 		// Track absence as well as content, so creating a sidecar or directory default invalidates the baked resource.
-		Box::pin(async move { self.tracked(id, || self.inner.load_bead(id), |_| None).await })
+		Box::pin(async move {
+			// Short-circuit absent `.bead` files after one version probe instead of attempting a read.
+			let before = self.read_version(id).await?;
+			if before == AssetVersion::missing() {
+				self.record(id, before);
+				return Ok(None);
+			}
+			let bytes = self
+				.tracked_with_before(
+					id,
+					before,
+					|| self.inner.resolve(id, &std::alloc::Global),
+					|bytes| Some(bytes.as_slice()),
+				)
+				.await?;
+			let text = std::str::from_utf8(&bytes).map_err(|_| asset::SourceError::Unreadable)?;
+			let parsed = asset::parse_json(text).map_err(|_| asset::SourceError::Unreadable)?;
+			Ok(Some(parsed))
+		})
 	}
 
 	fn version<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<AssetVersion, asset::SourceError>> {
-		self.inner.version(url)
+		Box::pin(self.read_version(url))
 	}
 }
 
@@ -421,7 +466,7 @@ impl<'a> BakeContext<'a> {
 
 	/// Checks if source `id` exists without reading it, recording presence or absence for staleness tracking.
 	pub async fn source_exists(&self, id: ResourceId<'_>) -> Result<bool, LoadErrors> {
-		let version = self.asset_storage_backend.inner.version(id).await.map_err(LoadErrors::from)?;
+		let version = self.asset_storage_backend.read_version(id).await.map_err(LoadErrors::from)?;
 		let exists = version != AssetVersion::missing();
 		self.asset_storage_backend.record(id, version);
 		Ok(exists)
@@ -781,6 +826,25 @@ impl<'a> BakeContext<'a> {
 			.asset_manager
 			.resource_storage_backend
 			.store_in(resource, data, self.allocator)
+			.await
+			.map_err(|_| LoadErrors::FailedToStore)?;
+
+		Ok(self.record_stored(stored))
+	}
+
+	/// Stores an owned `Vec<u8>` payload, letting backends with native GPU payload compression encode straight from
+	/// memory without an intermediate copy or uncompressed staging file.
+	pub async fn store_owned_vec(
+		&self,
+		mut resource: ProcessedAsset,
+		data: Vec<u8>,
+	) -> Result<SerializableResource, LoadErrors> {
+		self.prepare(&mut resource, data.len()).await?;
+
+		let stored = self
+			.asset_manager
+			.resource_storage_backend
+			.store_owned_vec_in(resource, data, self.allocator)
 			.await
 			.map_err(|_| LoadErrors::FailedToStore)?;
 

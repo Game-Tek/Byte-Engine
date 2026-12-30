@@ -1053,10 +1053,24 @@ pub async fn read_asset_from_source<'a>(
 	let path = storage_backend::source_path(base_path, base.as_ref()).map_err(|_| SourceError::Unreadable)?;
 	// Asset IDs are case-sensitive on every platform, so a case-insensitive file system doesn't read a file whose name
 	// only differs in case.
-	if !path_has_exact_case(base_path, base.as_ref())? {
-		return Err(SourceError::Missing);
+	#[cfg(target_os = "windows")]
+	{
+		let Some(info) = windows_find_exact_case(base_path, base.as_ref())? else {
+			return Err(SourceError::Missing);
+		};
+		if info.is_reparse_point() {
+			ensure_file_symlink_stays_in_root(base_path, &path)?;
+		} else if info.is_dir() || info.is_device() || info.size > MAX_SOURCE_ASSET_BYTES {
+			return Err(SourceError::Unreadable);
+		}
 	}
-	ensure_file_symlink_stays_in_root(base_path, &path)?;
+	#[cfg(not(target_os = "windows"))]
+	{
+		if !path_has_exact_case(base_path, base.as_ref())? {
+			return Err(SourceError::Missing);
+		}
+		ensure_file_symlink_stays_in_root(base_path, &path)?;
+	}
 	read_asset_bytes(&path, allocator).await
 }
 
@@ -1084,10 +1098,288 @@ pub(crate) fn ensure_file_symlink_stays_in_root(base_path: &std::path::Path, pat
 
 /// Returns whether every component of `relative`, under `base`, names a directory entry spelled exactly as written.
 ///
-/// Case-insensitive file systems, such as the default ones on macOS and Windows, open `rock_basecolor.jpg` for
-/// `rock_BaseColor.jpg`. Checking each component against its directory's listing keeps asset IDs case-sensitive there
-/// too, so the same ID finds the same file, or none, on every platform. Returns `false` when a component doesn't exist,
-/// and the error of a directory that exists but can't be listed.
+/// Checks every component of `relative` under `base` against its exact on-disk spelling with `FindFirstFileExW`,
+/// returning the leaf entry's attributes, byte length, and last-write `FILETIME` when every component exists with the
+/// exact spelling, or `None` when any component is absent or differs in case.
+///
+/// Using `FindFirstFileExW` avoids opening file handles (and the minifilter/antivirus `IRP_MJ_CREATE` overhead and
+/// symlink `canonicalize` + `read_dir` fallback that make `std::fs::canonicalize` slow on Windows, especially through
+/// directory symlinks such as `byte_engine`).
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_find_exact_case(
+	base: &std::path::Path,
+	relative: &str,
+) -> std::io::Result<Option<WindowsFileFindInfo>> {
+	use std::path::Component;
+
+	// Fast reject: check the full path's leaf component first so missing files (most `.bead` checks) pay one call.
+	let relative_path = std::path::Path::new(relative);
+	let mut normal_components = smallvec::SmallVec::<[&std::ffi::OsStr; 8]>::new();
+	let mut all_normal = true;
+	for component in relative_path.components() {
+		match component {
+			Component::Normal(name) => normal_components.push(name),
+			Component::CurDir => {}
+			_ => {
+				all_normal = false;
+				break;
+			}
+		}
+	}
+
+	if all_normal {
+		let Some(&leaf_name) = normal_components.last() else {
+			return Ok(None);
+		};
+		let full_path = base.join(relative_path);
+		let Some(leaf) = windows_find_component_exact(&full_path, leaf_name)? else {
+			return Ok(None);
+		};
+		// Verify each parent directory component's exact case when nested.
+		if normal_components.len() > 1 {
+			let mut current = base.to_path_buf();
+			for &dir_name in &normal_components[..normal_components.len() - 1] {
+				current.push(dir_name);
+				if windows_find_component_exact(&current, dir_name)?.is_none() {
+					return Ok(None);
+				}
+			}
+		}
+		return Ok(Some(leaf));
+	}
+
+	let mut current = base.to_path_buf();
+	let mut leaf = None;
+
+	for component in relative_path.components() {
+		match component {
+			Component::Normal(name) => {
+				current.push(name);
+				let Some(info) = windows_find_component_exact(&current, name)? else {
+					return Ok(None);
+				};
+				leaf = Some(info);
+			}
+			Component::ParentDir => {
+				current.pop();
+				leaf = None;
+			}
+			Component::CurDir => {}
+			Component::RootDir | Component::Prefix(_) => {
+				current = std::path::PathBuf::from(component.as_os_str());
+				leaf = None;
+			}
+		}
+	}
+
+	Ok(leaf)
+}
+
+/// The `WindowsFileFindInfo` struct carries the filesystem attributes, size, and write timestamp returned by one
+/// `FindFirstFileExW` query for an exact-case path component on Windows.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WindowsFileFindInfo {
+	pub(crate) attributes: u32,
+	pub(crate) size: u64,
+	pub(crate) modified: Option<(u64, u32)>,
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsFileFindInfo {
+	fn from_find_data(data: &windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW) -> Self {
+		let size = (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow);
+		let modified = filetime_to_unix(data.ftLastWriteTime.dwLowDateTime, data.ftLastWriteTime.dwHighDateTime);
+		Self {
+			attributes: data.dwFileAttributes,
+			size,
+			modified,
+		}
+	}
+
+	pub(crate) fn is_dir(self) -> bool {
+		use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+		(self.attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+	}
+
+	pub(crate) fn is_reparse_point(self) -> bool {
+		use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+		(self.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+	}
+
+	pub(crate) fn is_device(self) -> bool {
+		use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DEVICE;
+		(self.attributes & FILE_ATTRIBUTE_DEVICE.0) != 0
+	}
+}
+
+/// Returns the UTF-16 entry name slice (before the first NUL) from `WIN32_FIND_DATAW`.
+#[cfg(target_os = "windows")]
+fn find_data_name(data: &windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW) -> &[u16] {
+	let len = data
+		.cFileName
+		.iter()
+		.position(|&ch| ch == 0)
+		.unwrap_or(data.cFileName.len());
+	&data.cFileName[..len]
+}
+
+/// Returns whether a Win32 error code from `FindFirstFileExW` indicates an absent file or directory.
+#[cfg(target_os = "windows")]
+fn is_windows_not_found(code: u32) -> bool {
+	use windows::Win32::Foundation::{ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+	code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0 || code == ERROR_DIRECTORY.0
+}
+
+/// Queries one exact path component via `FindFirstFileExW`, returning `None` if it is missing or spelled in a
+/// different case.
+#[cfg(target_os = "windows")]
+fn windows_find_component_exact(
+	path: &std::path::Path,
+	expected_name: &std::ffi::OsStr,
+) -> std::io::Result<Option<WindowsFileFindInfo>> {
+	use std::os::windows::ffi::OsStrExt as _;
+	use windows::Win32::Storage::FileSystem::{
+		FIND_FIRST_EX_FLAGS, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, WIN32_FIND_DATAW,
+	};
+	use windows::core::PCWSTR;
+
+	// Reject wildcard characters so `FindFirstFileExW` never interprets a literal component as a glob pattern.
+	let expected_wide: smallvec::SmallVec<[u16; 64]> = expected_name.encode_wide().collect();
+	if expected_wide.iter().any(|&ch| ch == b'*' as u16 || ch == b'?' as u16) {
+		return Ok(None);
+	}
+
+	let mut wide_path: smallvec::SmallVec<[u16; 260]> = path.as_os_str().encode_wide().collect();
+	wide_path.push(0);
+
+	let mut data = WIN32_FIND_DATAW::default();
+	// SAFETY: `wide_path` is NUL-terminated for the duration of the call, and `data` is a valid out-parameter.
+	let handle = unsafe {
+		FindFirstFileExW(
+			PCWSTR(wide_path.as_ptr()),
+			FindExInfoBasic,
+			(&mut data as *mut WIN32_FIND_DATAW).cast(),
+			FindExSearchNameMatch,
+			None,
+			FIND_FIRST_EX_FLAGS(0),
+		)
+	};
+	let handle = match handle {
+		Ok(handle) => handle,
+		Err(error) => {
+			let code = (error.code().0 as u32) & 0xFFFF;
+			return if is_windows_not_found(code) {
+				Ok(None)
+			} else {
+				Err(std::io::Error::from_raw_os_error(code as i32))
+			};
+		}
+	};
+	// SAFETY: `handle` is a valid search handle returned by `FindFirstFileExW`.
+	let _ = unsafe { FindClose(handle) };
+
+	if find_data_name(&data) != expected_wide.as_slice() {
+		return Ok(None);
+	}
+
+	Ok(Some(WindowsFileFindInfo::from_find_data(&data)))
+}
+
+/// Converts a Windows `FILETIME` (100-nanosecond ticks since 1601-01-01 UTC) to `(secs, subsec_nanos)` since
+/// `UNIX_EPOCH`, matching `std::fs::Metadata::modified().duration_since(UNIX_EPOCH)`.
+#[cfg(target_os = "windows")]
+fn filetime_to_unix(low: u32, high: u32) -> Option<(u64, u32)> {
+	const WINDOWS_TO_UNIX_TICKS: u64 = 116_444_736_000_000_000;
+	const TICKS_PER_SECOND: u64 = 10_000_000;
+
+	let ticks = (u64::from(high) << 32) | u64::from(low);
+	let unix_ticks = ticks.checked_sub(WINDOWS_TO_UNIX_TICKS)?;
+	Some((unix_ticks / TICKS_PER_SECOND, ((unix_ticks % TICKS_PER_SECOND) * 100) as u32))
+}
+
+/// Lists every UTF-8 entry in `directory` with its exact on-disk spelling, attributes, byte length, and last-write
+/// timestamp in one `FindFirstFileExW` / `FindNextFileW` scan, returning `Ok(None)` when `directory` does not exist.
+///
+/// Scanning a directory once lets an epoch's freshness checks verify exact case, missing sidecars, and non-symlink
+/// file versions in memory instead of opening the parent directory for every component of every path.
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_read_dir_entries(
+	directory: &std::path::Path,
+) -> std::io::Result<Option<utils::hash::HashMap<String, WindowsFileFindInfo>>> {
+	use std::os::windows::ffi::OsStrExt as _;
+	use windows::Win32::Foundation::ERROR_NO_MORE_FILES;
+	use windows::Win32::Storage::FileSystem::{
+		FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+		WIN32_FIND_DATAW,
+	};
+	use windows::core::PCWSTR;
+
+	let mut pattern: smallvec::SmallVec<[u16; 260]> = directory.as_os_str().encode_wide().collect();
+	if let Some(&last) = pattern.last()
+		&& last != b'\\' as u16
+		&& last != b'/' as u16
+	{
+		pattern.push(b'\\' as u16);
+	}
+	pattern.push(b'*' as u16);
+	pattern.push(0);
+
+	let mut data = WIN32_FIND_DATAW::default();
+	// SAFETY: `pattern` is NUL-terminated for the duration of the call, and `data` is a valid out-parameter.
+	let handle = unsafe {
+		FindFirstFileExW(
+			PCWSTR(pattern.as_ptr()),
+			FindExInfoBasic,
+			(&mut data as *mut WIN32_FIND_DATAW).cast(),
+			FindExSearchNameMatch,
+			None,
+			FIND_FIRST_EX_LARGE_FETCH,
+		)
+	};
+	let handle = match handle {
+		Ok(handle) => handle,
+		Err(error) => {
+			let code = (error.code().0 as u32) & 0xFFFF;
+			return if is_windows_not_found(code) {
+				Ok(None)
+			} else {
+				Err(std::io::Error::from_raw_os_error(code as i32))
+			};
+		}
+	};
+
+	let mut entries = utils::hash::HashMap::default();
+	loop {
+		let name_slice = find_data_name(&data);
+		let is_dot = name_slice == [b'.' as u16] || name_slice == [b'.' as u16, b'.' as u16];
+		if !is_dot
+			&& let Ok(name) = String::from_utf16(name_slice)
+		{
+			entries.insert(name, WindowsFileFindInfo::from_find_data(&data));
+		}
+
+		// SAFETY: `handle` is an open search handle from `FindFirstFileExW` and `data` is a valid out-parameter.
+		if let Err(error) = unsafe { FindNextFileW(handle, &mut data) } {
+			let code = (error.code().0 as u32) & 0xFFFF;
+			if code == ERROR_NO_MORE_FILES.0 {
+				break;
+			}
+			// SAFETY: `handle` is an open search handle returned by `FindFirstFileExW`.
+			let _ = unsafe { FindClose(handle) };
+			return Err(std::io::Error::from_raw_os_error(code as i32));
+		}
+	}
+
+	// SAFETY: `handle` is an open search handle returned by `FindFirstFileExW`.
+	let _ = unsafe { FindClose(handle) };
+	Ok(Some(entries))
+}
+
+/// Checks every component of `relative` under `base` against its directory's on-disk spelling so asset IDs remain
+/// case-sensitive on case-insensitive file systems. Returns `false` when a component doesn't exist, and the error of a
+/// directory that exists but can't be listed.
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn path_has_exact_case(base: &std::path::Path, relative: &str) -> std::io::Result<bool> {
 	use std::path::Component;
 
@@ -1142,10 +1434,14 @@ async fn read_asset_bytes<'a>(
 	path: &std::path::Path,
 	allocator: &'a dyn Allocator,
 ) -> Result<AssetStorageBytes<'a>, SourceError> {
-	// Stat before opening so FIFOs, sockets, and device nodes such as `/dev/zero` are rejected without blocking.
-	let metadata = std::fs::metadata(path)?;
-	if !metadata.is_file() || metadata.len() > MAX_SOURCE_ASSET_BYTES {
-		return Err(SourceError::Unreadable);
+	// On Unix, stat before opening so FIFOs, sockets, and device nodes such as `/dev/zero` are rejected without
+	// blocking. On Windows, `windows_find_exact_case` already rejected directories and devices before opening.
+	#[cfg(not(target_os = "windows"))]
+	{
+		let metadata = std::fs::metadata(path)?;
+		if !metadata.is_file() || metadata.len() > MAX_SOURCE_ASSET_BYTES {
+			return Err(SourceError::Unreadable);
+		}
 	}
 	let file = std::fs::File::open(path)?;
 	let open_metadata = file.metadata()?;

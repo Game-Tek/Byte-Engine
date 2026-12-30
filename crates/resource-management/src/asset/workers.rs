@@ -13,6 +13,48 @@
 pub struct AssetWorkers<'s> {
 	pub(in crate::asset) manager: &'s AssetManager,
 	tasks: flume::Sender<Task<'s>>,
+	/// Counts spawned tasks that have not finished yet so callers such as BELD can wait for background `link()` bakes
+	/// before assembling store-wide shaders.
+	active_tasks: &'s PendingTasks,
+}
+
+/// The `PendingTasks` struct tracks how many spawned worker tasks are still running and wakes waiters once the count
+/// returns to zero.
+struct PendingTasks {
+	count: std::sync::atomic::AtomicUsize,
+	idle: event_listener::Event,
+}
+
+impl PendingTasks {
+	fn new() -> Self {
+		Self {
+			count: std::sync::atomic::AtomicUsize::new(0),
+			idle: event_listener::Event::new(),
+		}
+	}
+
+	fn increment(&self) {
+		self.count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+	}
+
+	fn decrement(&self) {
+		if self.count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+			self.idle.notify(usize::MAX);
+		}
+	}
+
+	async fn wait_idle(&self) {
+		loop {
+			if self.count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+				return;
+			}
+			let listener = self.idle.listen();
+			if self.count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+				return;
+			}
+			listener.await;
+		}
+	}
 }
 
 /// One queued piece of work. The closure crosses to a worker thread, which builds the future there, so the future
@@ -24,6 +66,7 @@ impl Clone for AssetWorkers<'_> {
 		Self {
 			manager: self.manager,
 			tasks: self.tasks.clone(),
+			active_tasks: self.active_tasks,
 		}
 	}
 }
@@ -32,6 +75,14 @@ impl<'s> AssetWorkers<'s> {
 	/// Returns the manager these workers bake for.
 	pub fn manager(&self) -> &'s AssetManager {
 		self.manager
+	}
+
+	/// Waits until every task spawned on these workers (including background `link()` bakes) has finished.
+	///
+	/// Call this only from outside a spawned worker task (such as from the body of [`AssetManager::with_workers`]) so
+	/// a task never waits on itself.
+	pub async fn wait_idle(&self) {
+		self.active_tasks.wait_idle().await;
 	}
 
 	/// Runs `task` on a worker thread and returns the receiver of its result.
@@ -43,15 +94,28 @@ impl<'s> AssetWorkers<'s> {
 		F: Future<Output = R> + 's,
 		R: Send + 's,
 	{
+		/// Ensures `active_tasks` decrements even if the task panics or its future is dropped early.
+		struct ActiveTaskGuard<'a>(&'a PendingTasks);
+		impl Drop for ActiveTaskGuard<'_> {
+			fn drop(&mut self) {
+				self.0.decrement();
+			}
+		}
+
 		let (sender, receiver) = oneshot::channel();
 		let workers = self.clone();
+		let active = self.active_tasks;
+		active.increment();
 		let task: Task<'s> = Box::new(move || {
 			Box::pin(async move {
+				let _guard = ActiveTaskGuard(active);
 				let _ = sender.send(task(workers).await);
 			})
 		});
 		// The scope keeps the receiving side until every handle is gone, and this handle is alive, so the send succeeds.
-		let _ = self.tasks.send(task);
+		if self.tasks.send(task).is_err() {
+			active.decrement();
+		}
 		receiver
 	}
 }
@@ -66,6 +130,7 @@ impl AssetManager {
 	/// its own for as long as it serves requests. After the call returns, nothing borrows the manager, so dropping it
 	/// closes its stores.
 	pub fn with_workers<T>(&self, body: impl AsyncFnOnce(&AssetWorkers<'_>) -> T) -> T {
+		let active_tasks = PendingTasks::new();
 		let (sender, receiver) = flume::unbounded::<Task<'_>>();
 
 		// Every runtime here shares one pool for blocking file operations, as the threads of one dispatcher would.
@@ -90,6 +155,7 @@ impl AssetManager {
 			let workers = AssetWorkers {
 				manager: self,
 				tasks: sender,
+				active_tasks: &active_tasks,
 			};
 			let result = runtime.block_on(body(&workers));
 

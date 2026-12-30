@@ -438,6 +438,13 @@ impl<A: Allocator> ProcessedImage<A> {
 	}
 }
 
+impl ProcessedImage<std::alloc::Global> {
+	/// Wraps the processed image and its owned `Vec<u8>` payload for [`crate::asset::handler::BakeContext::store_owned_vec`].
+	pub fn into_asset_vec(self, id: ResourceId<'_>) -> (ProcessedAsset, Vec<u8>) {
+		(ProcessedAsset::new(id, self.image).with_streams(self.streams), self.data)
+	}
+}
+
 /// Stored mip bytes to pass to [`crate::asset::handler::BakeContext`] store as `&payload`, then drop immediately.
 pub struct ImagePayload<A: Allocator> {
 	data: Vec<u8, A>,

@@ -474,6 +474,7 @@ async fn direct_storage_store_publishes_a_gpu_backing_with_blocks() {
 		format: Formats::RGBA8,
 		gamma: Gamma::Linear,
 		extent: [32, 16, 0],
+		array_layers: 1,
 		mip_count: 2,
 		cpu_readable: false,
 		ibl: None,

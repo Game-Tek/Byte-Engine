@@ -57,8 +57,8 @@ impl AssetHandler for ImageAssetHandler {
 				{
 					// Release the compressed source bytes before writing the baked payload to storage.
 					drop(data);
-					let (asset, payload) = image.into_asset(url);
-					return context.store(asset, &payload).await.map(drop);
+					let (asset, payload) = image.into_asset_vec(url);
+					return context.store_owned_vec(asset, payload).await.map(drop);
 				}
 			}
 		}

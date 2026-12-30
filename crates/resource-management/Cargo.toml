@@ -102,7 +102,7 @@ objc2-core-video = { version = "0.3.2", features = ["CVBase", "CVBuffer", "CVIma
 objc2-image-io = { version = "0.3.2", features = ["CGImageSource"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D_Dxc", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D_Dxc", "Win32_Media_MediaFoundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
 
 [lints]
 workspace = true

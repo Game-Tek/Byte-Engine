@@ -117,11 +117,14 @@ pub async fn bake(
 	// Every bake ends inside the call, so the store is closed once the manager is dropped below.
 	let failures = asset_manager.with_workers(async |workers| {
 		let mut failures = bake_ids(workers, ids, force, status).await;
+		// Wait for background `link()` bakes (e.g., level meshes and their materials) before assembling store-wide shaders.
+		workers.wait_idle().await;
 		failures.extend(bake_assembled(workers).await);
 		bake_thumbnails(workers).await;
 		failures
 	});
 	report_duplicates(&asset_manager).await;
+	drop(asset_manager);
 
 	if !failures.is_empty() {
 		if prune {
@@ -137,7 +140,6 @@ pub async fn bake(
 	#[cfg(debug_assertions)]
 	if prune {
 		// The store must be closed for writing before the prune reads and then deletes from it.
-		drop(asset_manager);
 		return prune_unreachable(prune_destination, &roots).await;
 	}
 
@@ -287,6 +289,7 @@ pub async fn bake_dry_run(
 	let bakes_anything = !ids.is_empty();
 	let failures = asset_manager.with_workers(async |workers| {
 		let mut failures = bake_ids(workers, ids, false, status).await;
+		workers.wait_idle().await;
 		if bakes_anything {
 			failures.extend(bake_assembled(workers).await);
 		}

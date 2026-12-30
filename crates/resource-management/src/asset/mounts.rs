@@ -178,6 +178,16 @@ impl StorageBackend for Mounts {
 		})
 	}
 
+	fn version_in_epoch<'a>(&'a self, url: ResourceId<'a>, epoch: u64) -> BoxedFuture<'a, Result<AssetVersion, SourceError>> {
+		Box::pin(async move {
+			match self.route(url) {
+				Ok((backend, id)) => backend.version_in_epoch(id, epoch).await,
+				Err(SourceError::Missing) => Ok(AssetVersion::missing()),
+				Err(error) => Err(error),
+			}
+		})
+	}
+
 	fn content_hash<'a>(&'a self, url: ResourceId<'a>) -> BoxedFuture<'a, Result<u64, SourceError>> {
 		Box::pin(async move {
 			let (backend, id) = self.route(url)?;

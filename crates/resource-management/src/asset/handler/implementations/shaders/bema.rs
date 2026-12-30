@@ -479,10 +479,28 @@ impl BEMAAssetHandler {
 			.collect::<Result<Vec<_>, LoadErrors>>()?;
 		let gathered = gather_specializations(specialization_sets);
 
-		for (shader, GatheredShader { stage, variant, sets }) in &gathered {
+		// Load each domain's BESL modules and embedded variants once instead of once per shader.
+		let mut domain_context: HashMap<&str, (ProgramModules, EmbeddedPrograms)> = HashMap::default();
+		for GatheredShader { variant, .. } in gathered.values() {
+			let domain = materials[*variant].1.domain.as_str();
+			if domain_context.contains_key(domain) {
+				continue;
+			}
+			let generator = context.program_generator(domain)?;
+			let modules = load_program_modules(&context, generator).await.map_err(fail)?;
+			let embedded = embedded_programs(&context, generator, &fail).await?;
+			domain_context.insert(domain, (modules, embedded));
+		}
+
+		// Prepare every shader once and flatten all `(shader_index, variant_index)` compiles so DXC runs across all cores.
+		let shader_list: Vec<(&str, &GatheredShader)> = gathered.iter().map(|(&shader, info)| (shader, info)).collect();
+		let mut jobs = Vec::new();
+		for (shader_index, &(shader, GatheredShader { stage, variant, sets })) in shader_list.iter().enumerate() {
 			let material = &materials[*variant].1;
 			let generator = context.program_generator(&material.domain)?;
-			let modules = load_program_modules(&context, generator).await.map_err(fail)?;
+			let (modules, embedded) = domain_context
+				.get(material.domain.as_str())
+				.expect("Every gathered shader's domain was loaded above");
 			let shader_fail = |error: String| {
 				context.error(shader_compilation_error_message(shader, &error));
 				LoadErrors::FailedToProcess
@@ -490,17 +508,16 @@ impl BEMAAssetHandler {
 			// Prepare once like the material bake so variants differ only by their specialization defines.
 			let graph = material.program.graph().map_err(shader_fail)?;
 			let parameters = material.program.parameters();
-			let embedded = embedded_programs(&context, generator, &shader_fail).await?;
 			let embedded_materials = embedded.materials();
-			let embedded = embedded.arms(&embedded_materials);
+			let embedded_arms = embedded.arms(&embedded_materials);
 			let (program, settings) = match stage {
 				ShaderTypes::ClosestHit => (
-					generator.generate_hit(&graph, &parameters, &modules, &mut context.parameter_recorder()),
+					generator.generate_hit(&graph, &parameters, modules, &mut context.parameter_recorder()),
 					closest_hit_material_stage(shader),
 				),
 				_ => {
 					let generated = generator
-						.generate(&graph, &parameters, &embedded, &modules, &mut context.parameter_recorder())
+						.generate(&graph, &parameters, &embedded_arms, modules, &mut context.parameter_recorder())
 						.map_err(shader_fail)?;
 					let (program, settings) = generated.ok_or_else(|| shader_fail("Material shader has no program. Its generator omitted this stage. Bake again with matching renderer settings.".into()))?;
 					(Ok(Some(program)), settings.name(shader.to_string()))
@@ -512,13 +529,47 @@ impl BEMAAssetHandler {
 				)));
 			};
 			let prepared = context.prepare_shader(program, &settings).map_err(shader_fail)?;
-			let mut payload = Vec::new();
-			let mut variants = Vec::with_capacity(sets.len());
-			for constants in sets {
-				let mut prepared = prepared.clone();
-				prepared.define_hlsl_specialization(constants);
-				let variant_id = format!("{}#{}", shader_variants_id(shader), variants.len());
-				let (_, dxil) = context.compile_prepared(&variant_id, prepared).await.map_err(shader_fail)?;
+			let base_id = shader_variants_id(shader);
+			for (variant_index, constants) in sets.iter().enumerate() {
+				let mut specialized = prepared.clone();
+				specialized.define_hlsl_specialization(constants);
+				let variant_id = format!("{base_id}#{variant_index}");
+				jobs.push((shader_index, variant_index, shader, variant_id, constants, specialized));
+			}
+		}
+
+		let concurrency = context.worker_count().max(1);
+		let compile_futures = jobs
+			.into_iter()
+			.map(|(shader_index, variant_index, shader, variant_id, constants, specialized)| async move {
+				let (_, dxil) = context.compile_prepared(&variant_id, specialized).await.map_err(|error| {
+					context.error(shader_compilation_error_message(shader, &error));
+					LoadErrors::FailedToProcess
+				})?;
+				Ok::<_, LoadErrors>((shader_index, variant_index, constants, dxil))
+			});
+		let compiled = {
+			use utils::r#async::StreamExt as _;
+			utils::r#async::stream::iter(compile_futures)
+				.buffer_unordered(concurrency)
+				.collect::<Vec<_>>()
+				.await
+				.into_iter()
+				.collect::<Result<Vec<_>, _>>()?
+		};
+
+		let mut per_shader: Vec<Vec<(usize, &Vec<SpecializationConstant>, Box<[u8]>)>> =
+			(0..shader_list.len()).map(|_| Vec::new()).collect();
+		for (shader_index, variant_index, constants, dxil) in compiled {
+			per_shader[shader_index].push((variant_index, constants, dxil));
+		}
+
+		for ((shader, _), mut results) in shader_list.into_iter().zip(per_shader) {
+			results.sort_unstable_by_key(|(variant_index, _, _)| *variant_index);
+			let total_bytes: usize = results.iter().map(|(_, _, dxil)| dxil.len()).sum();
+			let mut payload = Vec::with_capacity(total_bytes);
+			let mut variants = Vec::with_capacity(results.len());
+			for (_, constants, dxil) in results {
 				variants.push(ShaderVariant {
 					constants: constants.clone(),
 					offset: payload.len() as u32,

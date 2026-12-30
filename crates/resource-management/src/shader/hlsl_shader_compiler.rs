@@ -12,6 +12,167 @@ const DXC_SHARED_ARGUMENTS: [&str; 5] = [
 	"-enable-16bit-types",
 ];
 
+/// Caps the in-memory DXIL deduplication cache per [`DxcCompiler`] so long-running editor sessions stay bounded while
+/// full BELD bakes reuse every repeated material/variant shader without invoking DXC again.
+#[cfg(target_os = "windows")]
+const MAX_CACHED_DXIL_BYTES: usize = 32 * 1024 * 1024;
+
+/// The `DxcCompiler` struct owns the shared DXC validation state and in-memory DXIL compile deduplication for one
+/// [`PlatformToolchain`](crate::shader::besl::backends::platform::PlatformToolchain).
+///
+/// One owner keeps it for every compile it runs, so concurrent and repeated bakes of identical lowered HLSL (such as
+/// shared container materials and DX12 AOT specialization variants) compile once on offloaded worker threads without
+/// blocking compio asset workers.
+#[cfg(target_os = "windows")]
+pub(crate) struct DxcCompiler {
+	/// Verified DXC version and shared argument description, cached once the first query succeeds.
+	identity: utils::sync::Mutex<Option<String>>,
+	/// In-flight announcements and completed DXIL outputs keyed by `(target, entry_point, source)` digest.
+	compiles: utils::sync::Mutex<DxcCompileCache>,
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct DxcCompileCache {
+	in_flight: utils::hash::HashMap<[u8; 16], announcement::Announcement<Result<Box<[u8]>, String>>>,
+	completed: utils::hash::HashMap<[u8; 16], Box<[u8]>>,
+	completed_bytes: usize,
+}
+
+#[cfg(target_os = "windows")]
+impl Default for DxcCompiler {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
+#[cfg(target_os = "windows")]
+impl DxcCompiler {
+	/// Creates a compiler with empty validation and compile caches.
+	pub(crate) fn new() -> Self {
+		Self {
+			identity: utils::sync::Mutex::new(None),
+			compiles: utils::sync::Mutex::new(DxcCompileCache::default()),
+		}
+	}
+
+	/// Describes the loaded DXC runtime and the flags [`Self::compile`] passes, verifying Shader Model 6.9 once.
+	pub(crate) fn identity(&self) -> Result<String, String> {
+		if let Some(identity) = self.identity.lock().as_ref() {
+			return Ok(identity.clone());
+		}
+		let identity = dxc_compiler_identity()?;
+		*self.identity.lock() = Some(identity.clone());
+		Ok(identity)
+	}
+
+	/// Compiles lowered HLSL into DXIL on a blocking worker thread, coalescing concurrent compiles and reusing
+	/// completed DXIL outputs for identical `(target, entry_point, source)` inputs.
+	pub(crate) async fn compile(
+		&self,
+		source: String,
+		name: String,
+		entry_point: &'static str,
+		stage: ShaderTypes,
+	) -> Result<Box<[u8]>, String> {
+		let target = dxil_target_profile(stage)?;
+		// Verify Shader Model 6.9 once per toolchain instead of querying COM version info on every compile.
+		let _ = self.identity()?;
+
+		let key = compile_cache_key(target, entry_point, &source);
+
+		let role = {
+			let mut cache = self.compiles.lock();
+			if let Some(cached) = cache.completed.get(&key) {
+				return Ok(cached.clone());
+			}
+			match cache.in_flight.get(&key) {
+				Some(existing) => Err(existing.listener()),
+				None => {
+					let (announcer, announcement) = announcement::Announcement::new();
+					cache.in_flight.insert(key, announcement);
+					Ok(announcer)
+				}
+			}
+		};
+
+		match role {
+			Ok(announcer) => {
+				/// Removes the in-flight entry if this compile is cancelled or panics before finishing.
+				struct Cleanup<'a> {
+					compiles: &'a utils::sync::Mutex<DxcCompileCache>,
+					key: Option<[u8; 16]>,
+				}
+				impl Drop for Cleanup<'_> {
+					fn drop(&mut self) {
+						if let Some(key) = self.key.take() {
+							self.compiles.lock().in_flight.remove(&key);
+						}
+					}
+				}
+
+				let mut cleanup = Cleanup {
+					compiles: &self.compiles,
+					key: Some(key),
+				};
+
+				let result = compile_hlsl_offloaded(source, name, entry_point, target).await;
+
+				{
+					let mut cache = self.compiles.lock();
+					cache.in_flight.remove(&key);
+					cleanup.key = None;
+					if let Ok(dxil) = &result
+						&& cache.completed_bytes.saturating_add(dxil.len()) <= MAX_CACHED_DXIL_BYTES
+					{
+						cache.completed_bytes += dxil.len();
+						cache.completed.insert(key, dxil.clone());
+					}
+				}
+
+				let _ = announcer.announce(result.clone());
+				result
+			}
+			Err(listener) => match listener.listen().await {
+				Ok(result) => result,
+				Err(_) => compile_hlsl_offloaded(source, name, entry_point, target).await,
+			},
+		}
+	}
+}
+
+/// Runs one DXC compile on a blocking worker thread so Compio asset workers stay responsive.
+#[cfg(target_os = "windows")]
+async fn compile_hlsl_offloaded(
+	source: String,
+	name: String,
+	entry_point: &'static str,
+	target: &'static str,
+) -> Result<Box<[u8]>, String> {
+	match crate::r#async::offload(move || compile_hlsl_sync(&source, &name, entry_point, target, false)).await {
+		Ok(result) => result,
+		Err(error) => {
+			error.resume_unwind();
+			Err(
+				"DXC shader compilation stopped. The most likely cause is that its blocking worker was cancelled."
+					.to_string(),
+			)
+		}
+	}
+}
+
+/// Computes the cache key for one DXC compilation over its target profile, entry point, and lowered HLSL text.
+#[cfg(target_os = "windows")]
+fn compile_cache_key(target: &str, entry_point: &str, source: &str) -> [u8; 16] {
+	let mut context = md5::Context::new();
+	context.consume(target.as_bytes());
+	context.consume(b"\0");
+	context.consume(entry_point.as_bytes());
+	context.consume(b"\0");
+	context.consume(source.as_bytes());
+	context.finalize().0
+}
+
 /// Describes the loaded DXC runtime and the flags [`compile_hlsl_source_to_dxil`] passes.
 ///
 /// Baked shader reuse hashes this text, so stored DXIL is only reused by the compiler that produced it.
@@ -38,35 +199,63 @@ pub(crate) fn compile_hlsl_source_to_dxil(
 	entry_point: &str,
 	stage: ShaderTypes,
 ) -> Result<Box<[u8]>, String> {
+	let target = dxil_target_profile(stage)?;
+	compile_hlsl_sync(source, name, entry_point, target, true)
+}
+
+/// Runs one synchronous DXC compile for `target`, checking the Shader Model 6.9 version when `verify_version` is set.
+#[cfg(target_os = "windows")]
+fn compile_hlsl_sync(
+	source: &str,
+	name: &str,
+	entry_point: &str,
+	target: &str,
+	verify_version: bool,
+) -> Result<Box<[u8]>, String> {
 	use windows::Win32::Graphics::Direct3D::Dxc::{
 		CLSID_DxcCompiler, DXC_CP_UTF8, DXC_OUT_OBJECT, DxcBuffer, DxcCreateInstance, IDxcBlob, IDxcCompiler3,
 		IDxcIncludeHandler, IDxcResult,
 	};
-	use windows::core::PCWSTR;
+	use windows::core::{PCWSTR, w};
 
-	let target = dxil_target_profile(stage)?;
+	const WIDE_E: PCWSTR = w!("-E");
+	const WIDE_T: PCWSTR = w!("-T");
+	const WIDE_SHARED: [PCWSTR; 5] = [
+		w!("-O3"),
+		w!("-all_resources_bound"),
+		w!("-HV"),
+		w!("2021"),
+		w!("-enable-16bit-types"),
+	];
+
 	// SAFETY: DXC owns the registered compiler class and returns a typed COM interface on success.
 	let compiler = unsafe { DxcCreateInstance::<IDxcCompiler3>(&CLSID_DxcCompiler) }.map_err(|error| {
 		format!(
 			"Failed to create DXC while baking HLSL shader '{name}'. The most likely cause is that the DirectX Shader Compiler runtime is unavailable. Error: {error:?}"
 		)
 	})?;
-	require_shader_model_6_9_dxc(&compiler)?;
+	if verify_version {
+		require_shader_model_6_9_dxc(&compiler)?;
+	}
 	let source_buffer = DxcBuffer {
 		Ptr: source.as_ptr().cast(),
 		Size: source.len(),
 		Encoding: DXC_CP_UTF8.0,
 	};
 
-	let argument_storage = ["-E", entry_point, "-T", target]
-		.into_iter()
-		.chain(DXC_SHARED_ARGUMENTS)
-		.map(wide_argument)
-		.collect::<Vec<_>>();
-	let arguments = argument_storage
-		.iter()
-		.map(|argument| PCWSTR(argument.as_ptr()))
-		.collect::<Vec<_>>();
+	let entry_wide = wide_argument(entry_point);
+	let target_wide = wide_argument(target);
+	let arguments = [
+		WIDE_E,
+		PCWSTR(entry_wide.as_ptr()),
+		WIDE_T,
+		PCWSTR(target_wide.as_ptr()),
+		WIDE_SHARED[0],
+		WIDE_SHARED[1],
+		WIDE_SHARED[2],
+		WIDE_SHARED[3],
+		WIDE_SHARED[4],
+	];
 	// SAFETY: The source buffer and null-terminated argument storage remain alive for the duration of the synchronous compile call.
 	let result = unsafe {
 		compiler.Compile::<Option<&IDxcIncludeHandler>, IDxcResult>(&source_buffer, Some(arguments.as_slice()), None)
@@ -197,10 +386,6 @@ fn dxil_target_profile(stage: ShaderTypes) -> Result<&'static str, String> {
 		ShaderTypes::Mesh => Ok("ms_6_9"),
 		// DXR shaders compile as libraries, which a ray tracing pipeline links by their exports.
 		ShaderTypes::RayGen | ShaderTypes::ClosestHit => Ok("lib_6_9"),
-		_ => Err(
-			"Unsupported DXIL shader stage. The most likely cause is that a standalone or material shader requested a stage outside Vertex, Fragment, Compute, Task, Mesh, RayGen, or ClosestHit."
-				.to_string(),
-		),
 	}
 }
 
@@ -248,5 +433,39 @@ mod tests {
 		assert!(!dxc_version_supports_shader_model_6_9(1, 9, 5401));
 		assert!(dxc_version_supports_shader_model_6_9(1, 9, 5402));
 		assert!(dxc_version_supports_shader_model_6_9(2, 0, 1));
+	}
+
+	#[cfg(target_os = "windows")]
+	#[crate::r#async::test]
+	async fn dxc_compiler_deduplicates_concurrent_and_repeated_compiles() {
+		use utils::r#async::StreamExt as _;
+
+		let compiler = super::DxcCompiler::new();
+		if compiler.identity().is_err() {
+			return;
+		}
+		let source = "[numthreads(1, 1, 1)] void main() {}".to_string();
+		let results: Vec<_> = utils::r#async::stream::iter(["a.hlsl", "b.hlsl"])
+			.map(|name| {
+				compiler.compile(
+					source.clone(),
+					name.to_string(),
+					"main",
+					crate::types::ShaderTypes::Compute,
+				)
+			})
+			.buffer_unordered(2)
+			.collect()
+			.await;
+		let first = results[0].as_ref().expect("first DXC compile should succeed");
+		let second = results[1].as_ref().expect("coalesced DXC compile should succeed");
+		assert!(!first.is_empty());
+		assert_eq!(first, second);
+
+		let third = compiler
+			.compile(source, "c.hlsl".to_string(), "main", crate::types::ShaderTypes::Compute)
+			.await
+			.expect("cached DXC compile should succeed");
+		assert_eq!(*first, third);
 	}
 }

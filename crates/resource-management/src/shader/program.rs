@@ -453,6 +453,29 @@ impl PreparedBeslShader {
 
 	/// Compiles via `toolchain` and verifies compiled workgroup size matches reflection to catch backend drift.
 	pub(crate) async fn compile(self, toolchain: &PlatformToolchain, id: &str) -> Result<(Shader, Box<[u8]>), String> {
+		let platform = PlatformShaderLanguage::current_platform();
+		#[cfg(target_os = "windows")]
+		if platform.is_hlsl() {
+			let compiled_workgroup = self.lowered.extent().map(|extent| extent.as_tuple());
+			if compiled_workgroup != self.interface.workgroup_size {
+				return Err(
+					"BESL shader workgroup mismatch. The most likely cause is that the active platform compiler did not preserve the configured compute, task, or mesh workgroup."
+						.to_string(),
+				);
+			}
+			let bytes = toolchain
+				.compile_hlsl(self.lowered.source, id.to_owned(), platform.entry_point(), self.stage)
+				.await?;
+			return Ok((
+				Shader {
+					stage: self.stage,
+					interface: self.interface,
+					artifact: crate::resources::shading::material::ShaderArtifact::Dxil,
+				},
+				bytes,
+			));
+		}
+
 		let compiled = self.lowered.compile(toolchain).await?;
 
 		let compiled_workgroup = compiled.extent.map(|extent| extent.as_tuple());
@@ -464,7 +487,6 @@ impl PreparedBeslShader {
 			);
 		}
 
-		let platform = PlatformShaderLanguage::current_platform();
 		let (artifact, bytes) = finalize_platform_shader_artifact(platform, self.stage, id, compiled.binary)?;
 
 		Ok((

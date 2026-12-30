@@ -207,7 +207,7 @@ fn groups(source: &ModelSource) -> Vec<Group> {
 		let material = |material: &resource_management::asset::ModelMaterial| {
 			let name = material.name.as_deref();
 			Row {
-				label: name.unwrap_or("Unnamed").to_owned(),
+				label: name.map_or_else(|| "Unnamed".to_owned(), material_label),
 				path: vec!["asset".to_owned(), name.unwrap_or_default().to_owned()],
 				// A variant written out in the settings holds more than a row can show, and picking another would lose it.
 				control: match (name, &material.binding) {
@@ -571,6 +571,55 @@ pub(crate) fn parse_cutoff(typed: &str) -> Option<Value> {
 	(0.0..=1.0).contains(&cutoff).then(|| cutoff.into())
 }
 
+/// The name a material's row shows for `name`, the one the model file gives it, which the settings still key it by.
+///
+/// Modelling tools write their own paths and placeholders into the names, such as Maya's `/mat/initialShadingGroup`.
+/// The row shows the last part of the path in words, `Initial shading group`, and a tool's default material, which
+/// nobody named, as `Default material`.
+fn material_label(name: &str) -> String {
+	// What a tool assigns before anyone picks a material: Maya, 3ds Max, Blender, and Unreal's defaults.
+	const DEFAULTS: [&str; 5] = ["initialShadingGroup", "lambert1", "default", "Material", "WorldGridMaterial"];
+	// Paths and namespaces, such as `/mat/`, `group|`, and `rig:`, say where the material was, not what it is.
+	let Some(last) = name.rsplit(['/', '|', ':']).map(str::trim).find(|part| !part.is_empty()) else {
+		return "Unnamed".to_owned();
+	};
+	if DEFAULTS.iter().any(|default| last.eq_ignore_ascii_case(default)) {
+		return "Default material".to_owned();
+	}
+	// Splits camelCase and snake_case into words in sentence case, keeping acronyms such as `PBR` whole.
+	let mut words = String::with_capacity(last.len() + 4);
+	let mut previous: Option<char> = None;
+	let mut characters = last.chars().peekable();
+	while let Some(character) = characters.next() {
+		if matches!(character, '_' | '-') || character.is_whitespace() {
+			if !words.is_empty() && !words.ends_with(' ') {
+				words.push(' ');
+			}
+			previous = None;
+			continue;
+		}
+		let next = characters.peek().copied();
+		let camel = previous.is_some_and(char::is_lowercase) && character.is_uppercase();
+		let acronym_ends = previous.is_some_and(char::is_uppercase)
+			&& character.is_uppercase()
+			&& next.is_some_and(char::is_lowercase);
+		if camel || acronym_ends {
+			words.push(' ');
+		}
+		// A later word's capital reads lowercase in a sentence, unless it starts an acronym.
+		let lone_capital = !next.is_some_and(char::is_uppercase);
+		if words.is_empty() {
+			words.extend(character.to_uppercase());
+		} else if words.ends_with(' ') && lone_capital {
+			words.extend(character.to_lowercase());
+		} else {
+			words.push(character);
+		}
+		previous = Some(character);
+	}
+	words
+}
+
 #[cfg(test)]
 mod tests {
 	use serde_json::json;
@@ -747,6 +796,16 @@ mod tests {
 		let bakes_as = row(&model, "Skeleton", "Bakes as");
 		assert_eq!(model.choices(bakes_as).1, Some(0));
 		assert_eq!(model.choose(bakes_as, 2, "").unwrap().1, Some("animation".into()));
+	}
+
+	#[test]
+	fn a_materials_row_names_it_in_words_without_the_tools_path() {
+		assert_eq!(material_label("/mat/initialShadingGroup"), "Default material");
+		assert_eq!(material_label("lambert1"), "Default material");
+		assert_eq!(material_label("/mat/seatLeather"), "Seat leather");
+		assert_eq!(material_label("rig:Body_PBR_skin"), "Body PBR skin");
+		assert_eq!(material_label("Seat"), "Seat");
+		assert_eq!(material_label("/"), "Unnamed");
 	}
 
 	#[test]

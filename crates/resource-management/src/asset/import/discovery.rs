@@ -3,13 +3,42 @@
 use super::*;
 use crate::processing::processors::image::{Semantic, guess_semantic_from_name, resolution};
 
-/// The `Discovery` struct keeps the chosen model and its companions together through checking and copying.
-#[derive(Default)]
-pub(super) struct Discovery {
-	pub file: PathBuf,
-	pub levels: Vec<String>,
-	pub pattern: Option<String>,
-	pub maps: Vec<(&'static str, String)>,
+/// The `ImportPlan` struct lets a tool review the files discovered by [`AssetManager::check_drop`].
+/// Select optional levels and textures before passing the plan to [`AssetManager::import_plan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportPlan {
+	pub(super) file: PathBuf,
+	pub(super) levels: Vec<(String, bool)>,
+	pub(super) pattern: Option<String>,
+	pub(super) maps: Vec<TextureChoice>,
+}
+
+/// The `TextureChoice` struct lets a tool select one candidate for a surface input or omit that input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextureChoice {
+	role: &'static str,
+	candidates: Vec<String>,
+	selected: Option<usize>,
+}
+
+impl TextureChoice {
+	pub fn role(&self) -> &'static str {
+		self.role
+	}
+
+	pub fn candidates(&self) -> &[String] {
+		&self.candidates
+	}
+
+	pub fn selected(&self) -> Option<&str> {
+		self.selected.map(|i| self.candidates[i].as_str())
+	}
+
+	/// Cycles through the matching files, then leaves the input unassigned.
+	fn cycle(&mut self) {
+		let next = self.selected.map_or(0, |i| i + 1);
+		self.selected = (next < self.candidates.len()).then_some(next);
+	}
 }
 
 /// Returns whether this format supports editable material bindings.
@@ -100,20 +129,26 @@ fn texture(name: &str, base: &str) -> Option<&'static str> {
 }
 
 /// Finds the finest available FBX and its coarser siblings. Other formats have no authored level reader.
-fn siblings(file: PathBuf) -> std::io::Result<Discovery> {
-	let mut found = Discovery::default();
+fn siblings(file: PathBuf) -> std::io::Result<ImportPlan> {
+	let mut found = ImportPlan::single(file);
+	let file = &found.file;
 	let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
 	let ext = file.extension().and_then(|s| s.to_str()).unwrap_or_default();
 	let lod = level(stem);
 	let base = lod.map_or(stem, |(base, ..)| base);
 	let mut levels = Vec::new();
-	let mut ambiguous = Vec::new();
 	let mut add_map = |name: &str, directory: &str| {
 		if let Some(role) = texture(name, base) {
-			if found.maps.iter().any(|(seen, _)| *seen == role) {
-				ambiguous.push(role);
+			let path = format!("{directory}{name}");
+			if let Some(map) = found.maps.iter_mut().find(|map| map.role == role) {
+				map.candidates.push(path);
+				map.selected = None;
 			} else {
-				found.maps.push((role, format!("{directory}{name}")));
+				found.maps.push(TextureChoice {
+					role,
+					candidates: vec![path],
+					selected: Some(0),
+				});
 			}
 		}
 	};
@@ -151,25 +186,25 @@ fn siblings(file: PathBuf) -> std::io::Result<Discovery> {
 			add_map(&name, "");
 		}
 	}
-	found.maps.retain(|(role, _)| !ambiguous.contains(role));
-	found.maps.sort_unstable();
+	found.maps.sort_unstable_by_key(|map| map.role);
+	for map in &mut found.maps {
+		map.candidates.sort_unstable();
+	}
 	if let Some((_, marker, _)) = lod
 		&& levels.len() > 1
 	{
 		levels.sort_unstable();
 		if !levels.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-			found.file = file.with_file_name(&levels[0].1);
 			found.pattern = Some(format!("{{name}}{marker}{{level}}"));
-			found.levels = levels.into_iter().skip(1).map(|(_, name)| name).collect();
-			return Ok(found);
+			found.file.set_file_name(&levels[0].1);
+			found.levels = levels.into_iter().skip(1).map(|(_, name)| (name, true)).collect();
 		}
 	}
-	found.file = file;
 	Ok(found)
 }
 
 impl AssetManager {
-	/// Checks a dropped file or folder. Each result names one primary file to pass to [`Self::import_file`].
+	/// Checks a dropped file or folder. Each result names one primary file to review before [`Self::import_plan`].
 	/// A damaged asset leaves the other results available.
 	pub async fn check_drop(&self, path: &Path) -> Result<DropCheck, String> {
 		let files = offloaded(path, contents).await?;
@@ -179,13 +214,13 @@ impl AssetManager {
 			if seen.contains(&file) || (file != path && self.importer(&file).is_err()) {
 				continue;
 			}
-			let group = Discovery::for_file(&file).await?;
+			let mut group = ImportPlan::for_file(&file).await?;
 			if !seen.insert(group.file.clone()) {
 				continue;
 			}
-			seen.extend(group.levels.iter().map(|name| group.file.with_file_name(name)));
-			let check = self.check_group(&group).await;
-			results.push((group.file, check));
+			seen.extend(group.levels.iter().map(|(name, _)| group.file.with_file_name(name)));
+			let check = self.check_group(&mut group).await;
+			results.push((group.file.clone(), check.map(|check| (check, group))));
 		}
 		if results.is_empty() {
 			return Err(format!(
@@ -197,17 +232,55 @@ impl AssetManager {
 	}
 }
 
-impl Discovery {
+impl ImportPlan {
+	fn single(file: PathBuf) -> Self {
+		Self {
+			file,
+			levels: Vec::new(),
+			pattern: None,
+			maps: Vec::new(),
+		}
+	}
+
 	/// Keeps individual non-model imports independent of the directory contents.
-	pub async fn for_file(file: &Path) -> Result<Self, String> {
+	pub(super) async fn for_file(file: &Path) -> Result<Self, String> {
 		if model(file) {
 			offloaded(file, siblings).await
 		} else {
-			Ok(Self {
-				file: file.to_owned(),
-				..Self::default()
-			})
+			Ok(Self::single(file.to_owned()))
 		}
+	}
+
+	pub fn file(&self) -> &Path {
+		&self.file
+	}
+
+	/// Coarser levels in order, with whether each will be copied.
+	pub fn levels(&self) -> &[(String, bool)] {
+		&self.levels
+	}
+
+	/// Changes whether the level at `index` comes with the model.
+	pub fn toggle_level(&mut self, index: usize) {
+		if let Some((_, included)) = self.levels.get_mut(index) {
+			*included = !*included;
+		}
+	}
+
+	pub fn textures(&self) -> &[TextureChoice] {
+		&self.maps
+	}
+
+	/// Changes the selected file for the surface input at `index`.
+	pub fn cycle_texture(&mut self, index: usize) {
+		if let Some(map) = self.maps.get_mut(index) {
+			map.cycle();
+		}
+	}
+
+	/// Only the chosen files contribute parameters to the material and its variant.
+	pub(super) fn selected_maps(&self) -> impl Iterator<Item = (&'static str, &str)> {
+		self.maps.iter().filter_map(|map| Some((map.role, map.selected()?)))
 	}
 
 	/// A model without texture slots needs a surface graph for its maps. Keep both sources editable in the project.
@@ -217,14 +290,14 @@ impl Discovery {
 		let mut surface = json!({"node": "surface", "name": "surface"});
 		let mut variables = Vec::new();
 		let mut images = Vec::new();
-		for (slot, (role, file)) in self.maps.iter().enumerate() {
+		for (slot, (role, file)) in self.selected_maps().enumerate() {
 			let parameter = crate::formats::bemx::material_texture_parameter_name(slot);
 			let path = format!("{folder}{file}");
 			variables.push(json!({"name": parameter, "data_type": "Texture2D", "value": path}));
 			images.push(path);
 			let texel = format!("{role}_texel");
 			nodes.push(json!({"name": texel, "node": "image", "texture": parameter, "type": "vector3"}));
-			match *role {
+			match role {
 				"base_color" | "emission" => surface[role] = json!(texel),
 				"normal" => {
 					nodes.push(json!({"name": role, "node": "normalmap", "in": texel}));

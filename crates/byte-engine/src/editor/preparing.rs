@@ -374,7 +374,19 @@ impl Preparing {
 		folder: &str,
 		replace: bool,
 	) {
-		let request = |file: &PathBuf| (file.clone(), Some(inspector.import_file_async(file, folder, replace)), None);
+		let request = |file: &PathBuf| {
+			// A conflict retry contains only the files that still need a decision.
+			let asset = import
+				.assets
+				.iter()
+				.find(|asset| asset.plan.file() == file)
+				.expect("Every file was reviewed.");
+			(
+				file.clone(),
+				Some(inspector.import_plan_async(asset.plan.clone(), folder, replace)),
+				None,
+			)
+		};
 		self.jobs.push(Job::Import {
 			import: import.clone(),
 			replace,

@@ -309,9 +309,15 @@ impl AssetHandler for FBXAssetHandler {
 			.collect();
 		files.extend(material_library(name, bytes).map(str::to_owned));
 		Ok(Outline {
+			materials: scene
+				.materials
+				.iter()
+				.filter_map(|material| non_empty_name(&material.element.name))
+				.collect(),
 			holds: model_holds(
 				scene.nodes.iter().filter(|node| node.mesh.is_some()).count(),
 				scene.anim_stacks.len(),
+				scene.textures.iter().filter(|texture| !texture.content.is_empty()).count(),
 			),
 			files,
 		})

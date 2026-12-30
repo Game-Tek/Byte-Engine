@@ -85,8 +85,8 @@ impl AssetHandler for UsdAssetHandler {
 		};
 		usd_utils::modify_asset_paths(&layer, list, true).map_err(|error| damaged(error.to_string()))?;
 		Ok(Outline {
-			holds: Vec::new(),
 			files,
+			..Outline::default()
 		})
 	}
 

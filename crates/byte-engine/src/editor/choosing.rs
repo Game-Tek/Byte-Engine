@@ -162,7 +162,8 @@ impl EditorState {
 		// is a guide to the next answer.
 		if matches!(
 			entry.kind,
-			views::palette::Kind::Replace
+			views::palette::Kind::Review(_)
+				| views::palette::Kind::Replace
 				| views::palette::Kind::OtherFolder
 				| views::palette::Kind::Create(_)
 				| views::palette::Kind::Inspect
@@ -274,6 +275,7 @@ impl EditorState {
 			}
 			views::palette::Kind::Folder
 			| views::palette::Kind::Create(_)
+			| views::palette::Kind::Review(_)
 			| views::palette::Kind::Replace
 			| views::palette::Kind::OtherFolder
 			| views::palette::Kind::Inspect

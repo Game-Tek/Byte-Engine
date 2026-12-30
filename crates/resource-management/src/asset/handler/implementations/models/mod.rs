@@ -12,8 +12,12 @@ use crate::asset::import::Held;
 
 /// Counts what a model file outside the project holds, for its handler's
 /// [`outline`](crate::asset::handler::AssetHandler::outline).
-fn model_holds(meshes: usize, clips: usize) -> Vec<Held> {
-	let kinds = [(meshes, "mesh", "meshes"), (clips, "clip", "clips")];
+fn model_holds(meshes: usize, clips: usize, embedded: usize) -> Vec<Held> {
+	let kinds = [
+		(meshes, "mesh", "meshes"),
+		(clips, "clip", "clips"),
+		(embedded, "embedded texture", "embedded textures"),
+	];
 	kinds
 		.into_iter()
 		.filter(|(count, ..)| *count > 0)

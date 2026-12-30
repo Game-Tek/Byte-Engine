@@ -1,7 +1,7 @@
 //! Bringing a file from outside a project into its asset directory, and making assets of a model's parts.
 //!
-//! A tool, such as the editor when files are dropped on it, starts with [`AssetManager::check_file`], which says whether
-//! a file can be added before the user picks a folder for it, and continues with [`AssetManager::import_file`]. Next,
+//! Review dropped files with [`AssetManager::check_drop`], adjust the [`ImportPlan`] for each asset, then call
+//! [`AssetManager::import_plan`]. To accept the defaults for a single file, call [`AssetManager::import_file`]. Next,
 //! request the asset it added, which bakes it. For a model, read what it holds with [`AssetManager::model`], and call
 //! [`AssetManager::create_model_parts`] to place one of its nodes on its own. Everything here writes ordinary source
 //! files, so [`AssetManager::remove_source`] undoes it.
@@ -10,7 +10,8 @@
 //! [`AssetHandler::imports`](super::handler::AssetHandler::imports).
 
 mod discovery;
-use discovery::Discovery;
+
+pub use discovery::{ImportPlan, TextureChoice};
 
 use std::{
 	collections::HashSet,
@@ -62,17 +63,21 @@ pub struct Held {
 /// Return one from [`AssetHandler::outline`](super::handler::AssetHandler::outline).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outline {
+	/// Material names declared by this source, for the expanded import details.
+	pub materials: Vec<String>,
 	pub holds: Vec<Held>,
 	/// The files its bake reads, by the paths it names them by, relative to its own folder.
 	pub files: Vec<String>,
 }
 
 /// The primary files a drop identifies, each paired with its summary or a problem to show before importing.
-pub type DropCheck = Vec<(PathBuf, Result<FileCheck, String>)>;
+pub type DropCheck = Vec<(PathBuf, Result<(FileCheck, ImportPlan), String>)>;
 
 /// The `FileCheck` struct tells the user what a file outside the project holds, before they pick a folder for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileCheck {
+	/// Distinct material names across the model and its selected levels.
+	pub materials: Vec<String>,
 	pub holds: Vec<Held>,
 	/// The bytes the file takes with [`Self::files`].
 	pub bytes: u64,
@@ -118,14 +123,15 @@ impl AssetManager {
 	/// Reads the file at `file`, from outside the project, and checks that the files it names are there. Writes nothing,
 	/// and fails for a file [`Self::import_file`] couldn't add to any folder, which is what to call next.
 	pub async fn check_file(&self, file: &Path) -> Result<FileCheck, String> {
-		self.check_group(&Discovery::for_file(file).await?).await
+		self.check_group(&mut ImportPlan::for_file(file).await?).await
 	}
 
 	/// Checks every level's explicit references and counts shared files only once.
-	async fn check_group(&self, group: &Discovery) -> Result<FileCheck, String> {
+	async fn check_group(&self, group: &mut ImportPlan) -> Result<FileCheck, String> {
 		let file = &group.file;
 		let (name, handler) = self.importer(file)?;
 		let mut check = FileCheck {
+			materials: Vec::new(),
 			holds: Vec::new(),
 			bytes: read_size(file).await?,
 			files: Vec::new(),
@@ -133,7 +139,10 @@ impl AssetManager {
 		let mut seen = HashSet::from([name.clone()]);
 		// The files to read for the ones they name, each with the file on disk.
 		let mut unread = vec![(name.clone(), file.to_path_buf())];
-		for level in &group.levels {
+		for (level, included) in &group.levels {
+			if !included {
+				continue;
+			}
 			let path = file.with_file_name(level);
 			check.bytes += read_size(&path).await?;
 			seen.insert(level.clone());
@@ -145,6 +154,7 @@ impl AssetManager {
 			let outline = handler
 				.outline(ResourceId::new(&namer), &bytes)
 				.map_err(|problem| format!("'{}' was not added. {problem}", path.display()))?;
+			check.materials.extend(outline.materials);
 			for named in outline.files {
 				let Some(relative) = path_beside(&namer, &named) else {
 					return Err(format!(
@@ -167,17 +177,24 @@ impl AssetManager {
 				check.holds = outline.holds;
 			}
 		}
-		if !group.levels.is_empty() {
+		check.materials.sort_unstable();
+		check.materials.dedup();
+		let included = group.levels.iter().filter(|(_, enabled)| *enabled).count();
+		if included > 0 {
 			check.holds.push(Held {
-				count: group.levels.len() + 1,
+				count: included + 1,
 				one: "detail level",
 				many: "detail levels",
 			});
 		}
-		for (_, map) in &group.maps {
-			if seen.insert(map.clone()) {
+		// A texture the model names is required. Never offer to exclude or replace it by filename.
+		group
+			.maps
+			.retain(|map| !map.candidates().iter().any(|path| seen.contains(path)));
+		for (_, map) in group.selected_maps() {
+			if seen.insert(map.to_owned()) {
 				check.bytes += read_size(&file.with_file_name(map)).await?;
-				check.files.push(map.clone());
+				check.files.push(map.to_owned());
 			}
 		}
 		Ok(check)
@@ -191,10 +208,14 @@ impl AssetManager {
 	/// binding get editable variants beside the model. Reimport keeps existing bindings and variant edits. Next,
 	/// request the returned ID, which bakes the asset.
 	pub async fn import_file(&self, file: &Path, folder: &str, replace: bool) -> Result<FileImport, String> {
-		let group = Discovery::for_file(file).await?;
+		self.import_plan(ImportPlan::for_file(file).await?, folder, replace).await
+	}
+
+	/// Copies the reviewed selection. Recheck required dependencies without rediscovering optional files.
+	pub async fn import_plan(&self, mut group: ImportPlan, folder: &str, replace: bool) -> Result<FileImport, String> {
+		let needed = self.check_group(&mut group).await?.files;
 		let file = &group.file;
 		let (name, _) = self.importer(file)?;
-		let needed = self.check_group(&group).await?.files;
 		let sources = self.sources().await?;
 		// Names that differ only in case are one file on macOS and Windows. An asset that's there under one keeps it,
 		// since its settings and the levels that use it name that ID.
@@ -208,7 +229,7 @@ impl AssetManager {
 			.map(|path| {
 				let mut target = ResourceId::new(&id).resolve_relative(path);
 				// The level reader uses the primary model's normalized extension on every level.
-				if group.levels.contains(path) {
+				if group.levels.iter().any(|(level, _)| level == path) {
 					target.truncate(target.len() - 3);
 					target.push_str("fbx");
 				}
@@ -270,7 +291,7 @@ impl AssetManager {
 	async fn bind_model(
 		&self,
 		id: &str,
-		group: &Discovery,
+		group: &ImportPlan,
 		sources: &[String],
 		created: &mut Vec<String>,
 	) -> Result<(), String> {
@@ -279,7 +300,8 @@ impl AssetManager {
 		let (folder, file) = id.split_at(id.rfind('/').map_or(0, |index| index + 1));
 		let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
 		let mut changes = Vec::new();
-		if let Some(pattern) = &group.pattern
+		if group.levels.iter().any(|(_, included)| *included)
+			&& let Some(pattern) = &group.pattern
 			&& model.settings["lods"]["authored"].is_null()
 		{
 			changes.push((
@@ -298,7 +320,7 @@ impl AssetManager {
 		};
 		// Only an unbound, single-material model has a clear destination for a loose texture set.
 		if variants.is_empty()
-			&& group.maps.iter().any(|(role, _)| *role == "base_color")
+			&& group.selected_maps().any(|(role, _)| role == "base_color")
 			&& let [material] = model.materials.as_slice()
 			&& material.binding == super::ModelMaterialBinding::Generated
 			&& let Some(key) = material.name.as_ref().filter(|name| *name != "*")
@@ -651,6 +673,7 @@ mod tests {
 		assert_eq!(
 			summary,
 			FileCheck {
+				materials: Vec::new(),
 				holds: vec![Held { count: 2, one: "mesh", many: "meshes" }],
 				bytes,
 				files: vec!["kit.bin".into(), "textures/wood.png".into()],
@@ -785,9 +808,21 @@ mod tests {
 		assert_eq!(folder.len(), 1);
 		assert_eq!(folder[0].0, fine);
 		assert_eq!(folder, project.assets.check_drop(&coarse).await.unwrap());
-		let check = folder[0].1.as_ref().unwrap();
+		let (check, original) = folder[0].1.as_ref().unwrap();
 		assert_eq!(check.files.len(), 6);
 		assert!(check.files.contains(&"Fern_LOD1.FBX".to_owned()));
+		// The reviewed selection wins over a fresh scan, including a choice between resolutions.
+		let mut plan = original.clone();
+		plan.toggle_level(0);
+		let emission = plan.textures().iter().position(|map| map.role() == "emission").unwrap();
+		plan.cycle_texture(emission);
+		let chosen = plan.textures()[emission].selected().unwrap().to_owned();
+		let FileImport::Added { id, created, .. } = project.assets.import_plan(plan, "review/", false).await.unwrap() else {
+			panic!("the destination is empty");
+		};
+		assert!(created.contains(&format!("review/{chosen}")));
+		assert!(!created.contains(&"review/Fern_LOD1.fbx".to_owned()));
+		assert!(project.assets.model(&id, &[]).await.unwrap().settings["lods"]["authored"].is_null());
 		let FileImport::Added { id, created, .. } = project.assets.import_file(&coarse, "plants/", false).await.unwrap() else {
 			panic!("the project was empty");
 		};

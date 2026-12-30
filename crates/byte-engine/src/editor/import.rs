@@ -1,20 +1,170 @@
 //! Adding files dropped on the main window, or picked in the system's file dialog: what the palette says over dragged
 //! files, the steps the palette slides through, and what opens once the files are in the project.
 //!
-//! The palette goes from [`Step`] to [`Step`]: it reads the files, asks for a folder, and copies them. For a model or an
+//! The palette goes from [`Step`] to [`Step`]: it reads the files, previews the selection, asks for a folder, and copies them. For a model or an
 //! image it grows to the size of the window that shows it, which opens right over it and takes its place. Anything else
-//! bakes while the palette says so. The copying is [`DefaultInspector::import_file_async`]'s, and [`super::preparing`]
+//! bakes while the palette says so. The copying is [`DefaultInspector::import_plan_async`]'s, and [`super::preparing`]
 //! waits for it, so a drop never blocks the editor.
 
 use std::path::{Path, PathBuf};
 
-use resource_management::asset::import::{DropCheck, FileCheck, FileImport, Held};
+use resource_management::asset::import::{DropCheck, FileCheck, FileImport, Held, ImportPlan};
 
 use super::shell::Dropping;
 use super::views::layers::Loading;
 use super::views::palette::{Entry, GROW, Import, Kind, Scope, Step};
 use super::*;
 use crate::ghi::platform::window::FileEvents;
+
+/// The `PreviewAsset` struct keeps one primary file's checked dependencies and the user's choices until copying.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreviewAsset {
+	pub(super) plan: ImportPlan,
+	check: FileCheck,
+	included: bool,
+}
+
+impl PreviewAsset {
+	/// Count discovered files, including alternatives, even when the user excludes one.
+	fn summary(&self) -> String {
+		if !self.included {
+			return "Excluded".to_owned();
+		}
+		if !self.is_model() {
+			return holds(&self.check.holds, self.check.bytes);
+		}
+		let levels = self.plan.levels().len() + 1;
+		let embedded = self
+			.check
+			.holds
+			.iter()
+			.filter(|item| item.one == "embedded texture")
+			.map(|item| item.count)
+			.sum::<usize>();
+		let referenced = self
+			.required()
+			.filter(|file| {
+				file.rsplit_once('.').is_some_and(|(_, ext)| {
+					["png", "jpg", "jpeg", "exr"]
+						.iter()
+						.any(|known| ext.eq_ignore_ascii_case(known))
+				})
+			})
+			.count();
+		let textures = embedded + referenced + self.plan.textures().iter().map(|map| map.candidates().len()).sum::<usize>();
+		let plural = |count| if count == 1 { "" } else { "s" };
+		format!("{levels} LOD{} · {textures} texture{}", plural(levels), plural(textures))
+	}
+
+	fn is_model(&self) -> bool {
+		self.check.holds.iter().any(|item| item.one == "mesh")
+			|| !self.plan.levels().is_empty()
+			|| !self.plan.textures().is_empty()
+	}
+
+	/// Files named by the source are always copied, independent of optional selections.
+	fn required(&self) -> impl Iterator<Item = &String> {
+		self.check.files.iter().filter(|file| {
+			!self.plan.levels().iter().any(|(level, _)| level == *file)
+				&& !self.plan.textures().iter().any(|map| map.candidates().contains(file))
+		})
+	}
+}
+
+/// The action a preview row offers. Indices refer to the current asset's ordered levels or texture roles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Review {
+	Continue,
+	Include,
+	Expand(usize),
+	Collapse,
+	Page(usize),
+	Level(usize),
+	Texture(usize),
+	Required,
+}
+
+/// Shows a compact list first. Only the expanded asset lists individual files and selection controls.
+fn preview(import: &Import, expanded: Option<usize>, page: usize) -> Vec<Entry> {
+	let row = |label: &str, detail: String, action| Entry {
+		detail,
+		..Entry::new(label, Kind::Review(action))
+	};
+	let mut rows = Vec::new();
+	let selected = import.assets.iter().filter(|a| a.included).count();
+	if selected > 0 {
+		rows.push(row("Choose folder", format!("{selected} selected"), Review::Continue));
+	}
+	let mut list = |items: Vec<Entry>, noun: &str| {
+		// Reserve a row for paging only when the palette would cut the list short.
+		let room = views::palette::MAX_ROWS - rows.len();
+		let per_page = room - usize::from(items.len() > room);
+		let pages = items.len().div_ceil(per_page);
+		rows.extend(items.into_iter().skip(page * per_page).take(per_page));
+		if pages > 1 {
+			rows.push(row(
+				noun,
+				format!("Page {} of {pages}", page + 1),
+				Review::Page((page + 1) % pages),
+			));
+		}
+	};
+	let Some(index) = expanded else {
+		let assets = import
+			.assets
+			.iter()
+			.enumerate()
+			.map(|(index, asset)| row(&file_name(asset.plan.file()), asset.summary(), Review::Expand(index)))
+			.collect();
+		list(assets, "More assets");
+		return rows;
+	};
+	let current = &import.assets[index];
+	let plan = &current.plan;
+	let mut files = vec![row(&file_name(plan.file()), "Collapse".to_owned(), Review::Collapse)];
+	if import.assets.len() > 1 {
+		files.push(row(
+			if current.included { "Exclude asset" } else { "Include asset" },
+			String::new(),
+			Review::Include,
+		));
+	}
+	let levels = plan.levels().iter().enumerate().map(|(index, (name, included))| {
+		row(
+			name,
+			if *included { "LOD included" } else { "LOD excluded" }.to_owned(),
+			Review::Level(index),
+		)
+	});
+	let maps = plan.textures().iter().enumerate().map(|(index, map)| {
+		let label = match map.role() {
+			"base_color" => "Base color",
+			"normal" => "Normal",
+			"metalness" => "Metallic",
+			"roughness" => "Roughness",
+			"occlusion" => "Ambient occlusion",
+			"emission" => "Emissive",
+			other => other,
+		};
+		let detail = match map.selected() {
+			Some(file) => file.to_owned(),
+			None if map.candidates().len() > 1 => format!("Choose from {} files", map.candidates().len()),
+			None => "Excluded".to_owned(),
+		};
+		row(label, detail, Review::Texture(index))
+	});
+	let materials = current
+		.check
+		.materials
+		.iter()
+		.map(|name| row(name, "Material".to_owned(), Review::Required));
+	let required = current
+		.required()
+		.map(|file| row(file, "Required".to_owned(), Review::Required));
+	files.extend(levels.chain(maps).chain(materials).chain(required));
+	list(files, "More files");
+	rows
+}
 
 impl EditorState {
 	/// Follows files dragged over the main window: the palette opens over all of it until they leave or are dropped, and
@@ -57,6 +207,7 @@ impl EditorState {
 				engine,
 				Import {
 					files,
+					assets: Vec::new(),
 					holds: String::new(),
 					folders: Vec::new(),
 					step: Step::Reading,
@@ -124,7 +275,13 @@ impl EditorState {
 		// A file that comes with another, such as a model's texture, isn't added on its own too.
 		for index in (0..results.len()).rev() {
 			let brought = results.iter().enumerate().any(|(of, (file, check))| {
-				let brings = |check: &FileCheck| check.files.iter().any(|path| file.with_file_name(path) == results[index].0);
+				let brings = |(check, plan): &(FileCheck, ImportPlan)| {
+					check
+						.files
+						.iter()
+						.chain(plan.textures().iter().flat_map(|map| map.candidates()))
+						.any(|path| file.with_file_name(path) == results[index].0)
+				};
 				of != index && check.as_ref().is_ok_and(brings)
 			});
 			if brought {
@@ -132,39 +289,60 @@ impl EditorState {
 			}
 		}
 		let mut files = Vec::new();
-		let (mut held, mut bytes) = (Vec::<Held>::new(), 0);
+		let mut assets = Vec::new();
 		for (file, result) in results {
 			match result {
-				Ok(check) => {
-					for of in check.holds {
-						match held.iter_mut().find(|held| held.one == of.one) {
-							Some(held) => held.count += of.count,
-							None => held.push(of),
-						}
-					}
-					bytes += check.bytes;
+				Ok((check, plan)) => {
+					assets.push(PreviewAsset {
+						plan,
+						check,
+						included: true,
+					});
 					files.push(file);
 				}
 				Err(error) => toast_failure(engine, &error),
 			}
 		}
-		if files.is_empty() {
+		let Some(first) = assets.first() else {
 			self.pop(engine);
+			return;
+		};
+		let (step, holds) = if assets.len() > 1 || first.is_model() {
+			(Step::Preview { expanded: None, page: 0 }, String::new())
 		} else {
-			self.ask(
-				engine,
-				Import {
-					files,
-					holds: holds(&held, bytes),
-					folders,
-					step: Step::Folder,
-				},
-			);
-		}
+			(Step::Folder, first.summary())
+		};
+		self.ask(
+			engine,
+			Import {
+				step,
+				holds,
+				files,
+				assets,
+				folders,
+			},
+		);
 	}
 
 	/// Goes on with `import` as the user's answer, the palette's `entry`, says.
-	pub(super) fn answer_import(&mut self, engine: &mut Engine<Shell>, import: Import, entry: &Entry) {
+	pub(super) fn answer_import(&mut self, engine: &mut Engine<Shell>, mut import: Import, entry: &Entry) {
+		if let Step::Preview { expanded, .. } = import.step {
+			let Kind::Review(action) = entry.kind else { return };
+			match (action, expanded.and_then(|index| import.assets.get_mut(index))) {
+				(Review::Continue, _) => {
+					import.files = import.assets.iter().filter(|a| a.included).map(|a| a.plan.file().to_owned()).collect();
+					import.step = Step::Folder;
+				}
+				(Review::Expand(index), _) => import.step = Step::Preview { expanded: Some(index), page: 0 },
+				(Review::Collapse, _) => import.step = Step::Preview { expanded: None, page: 0 },
+				(Review::Page(page), _) => import.step = Step::Preview { expanded, page },
+				(Review::Include, Some(asset)) => asset.included = !asset.included,
+				(Review::Level(i), Some(asset)) => asset.plan.toggle_level(i),
+				(Review::Texture(i), Some(asset)) => asset.plan.cycle_texture(i),
+				_ => {}
+			}
+			return self.ask(engine, import);
+		}
 		let (folder, replace) = match &import.step {
 			Step::Folder => (entry.label.clone(), false),
 			Step::Taken { folder, .. } if entry.kind == Kind::Replace => (folder.clone(), true),
@@ -355,6 +533,7 @@ pub(super) fn take_over(engine: &mut Engine<Shell>, asset: &str) {
 /// What the user can answer at the step `import` is at.
 pub(super) fn choices(import: &Import) -> Vec<Entry> {
 	match &import.step {
+		Step::Preview { expanded, page } => preview(import, *expanded, *page),
 		Step::Folder => (import.folders.iter())
 			.map(|folder| Entry::new(folder.clone(), Kind::Folder))
 			.collect(),
@@ -549,6 +728,17 @@ pub(super) mod tests {
 		/// Drops `file` on the window and picks `folder` for it.
 		pub(in crate::editor) fn drop_into(&mut self, file: &Path, folder: &str) {
 			self.files(FileEvents::Dropped(vec![file.to_owned()]));
+			if self
+				.runtime
+				.ui
+				.engine
+				.ctx()
+				.layers
+				.import()
+				.is_some_and(|i| matches!(i.step, Step::Preview { .. }))
+			{
+				self.pick("Choose folder");
+			}
 			self.pick(folder);
 		}
 
@@ -711,6 +901,8 @@ pub(super) mod tests {
 
 		project.files(FileEvents::Dropped(vec![notes, file]));
 		assert_eq!(zone(&project), None);
+		assert_eq!(project.listed(), ["Choose folder", "kit.gltf"]);
+		project.pick("Choose folder");
 		assert_eq!(project.listed(), ["/", "props/"]);
 		assert_eq!(
 			project.asset("props/kit.gltf"),
@@ -821,12 +1013,42 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn review_starts_compact_and_imports_only_the_selected_files() {
+		let mut project = Project::new("review");
+		let first = project.export("Rock.gltf", model(&["Rock"]));
+		let other = project.export("Tree.gltf", model(&["Tree"]));
+		project.export("Rock_Normal_2K.png", PIXEL);
+		project.export("Rock_Normal_4K.png", PIXEL);
+		project.files(FileEvents::Dropped(vec![first, other]));
+		assert_eq!(project.listed(), ["Choose folder", "Rock.gltf", "Tree.gltf"]);
+		let palette = project.runtime.ui.engine.ctx().layers.palette().unwrap();
+		assert_eq!(palette.results[1].detail, "1 LOD · 2 textures");
+		project.pick("Tree.gltf");
+		project.pick("Exclude asset");
+		project.pick("Tree.gltf");
+		project.pick("Rock.gltf");
+		assert!(project.listed().iter().any(|row| row == "Normal"));
+		project.pick("Normal");
+		project.pick("Normal");
+		project.pick("Rock.gltf");
+		assert_eq!(project.listed(), ["Choose folder", "Rock.gltf", "Tree.gltf"]);
+		project.pick("Choose folder");
+		assert!(project.asset("Rock.gltf").is_none());
+		project.pick("/");
+		assert_eq!(project.windows(), ["Rock.gltf"]);
+		assert!(project.directory.join("assets/Rock_Normal_4K.png").exists());
+		assert!(!project.directory.join("assets/Rock_Normal_2K.png").exists());
+		assert!(project.asset("Tree.gltf").is_none());
+	}
+
+	#[test]
 	fn a_folder_and_one_of_its_models_add_each_asset_once() {
 		let mut project = Project::new("folder_and_model");
 		let first = project.export("a.gltf", model(&["A"]));
 		project.export("b.gltf", model(&["B"]));
 		project.export("preview.png", PIXEL);
 		project.files(FileEvents::Dropped(vec![first.parent().unwrap().to_owned(), first]));
+		project.pick("Choose folder");
 		project.pick("/");
 		assert!(project.asset("a.gltf").is_some() && project.asset("b.gltf").is_some());
 		assert_eq!(project.toasts(), ["Added 2 files to the asset folder: a.gltf, b.gltf. "]);
@@ -837,6 +1059,7 @@ pub(super) mod tests {
 		let mut project = Project::new("several");
 		let files = ["a.gltf", "b.gltf"].map(|name| project.export(name, &model(&[name])));
 		project.files(FileEvents::Dropped(files.to_vec()));
+		project.pick("Choose folder");
 		project.pick("/");
 		assert!(project.asset("a.gltf").is_some() && project.asset("b.gltf").is_some());
 		assert!(project.windows().is_empty());
@@ -908,15 +1131,21 @@ pub(super) mod tests {
 	#[test]
 	fn files_that_come_with_a_model_are_not_added_twice() {
 		let mut project = Project::new("together");
-		let kit = model(&["Chair"]).replace("\"meshes\"", "\"images\":[{\"uri\":\"wood.png\"}],\"meshes\"");
-		let files = [
-			project.export("wood.png", PIXEL),
-			project.export("kit.gltf", kit),
-		];
+		let kit = model(&["Chair"]).replace(
+			"\"meshes\"",
+			r#""images":[{"uri":"kit_Albedo.png"}],"materials":[{"name":"Oak"}],"meshes""#,
+		);
+		let files = [project.export("kit_Albedo.png", PIXEL), project.export("kit.gltf", kit)];
 		project.files(FileEvents::Dropped(files.to_vec()));
+		assert_eq!(project.listed(), ["Choose folder", "kit.gltf"]);
+		project.pick("kit.gltf");
+		assert_eq!(project.listed(), ["Choose folder", "kit.gltf", "Oak", "kit_Albedo.png"]);
+		let palette = project.runtime.ui.engine.ctx().layers.palette().unwrap();
+		assert_eq!(palette.results[3].detail, "Required");
+		project.pick("Choose folder");
 		project.pick("props/");
 		assert_eq!(project.windows(), ["props/kit.gltf"], "one asset was dropped: {:?}", project.toasts());
-		assert!(project.directory.join("assets/props/wood.png").exists());
+		assert!(project.directory.join("assets/props/kit_Albedo.png").exists());
 	}
 
 	#[test]

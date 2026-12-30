@@ -28,7 +28,7 @@ use resource_management::{
 	asset::{
 		Asset, ModelSource, ResolvedImageSettings,
 		handler::implementations::models::level::bake_level,
-		import::{DropCheck, FileImport, ModelPart},
+		import::{DropCheck, FileImport, ImportPlan, ModelPart},
 		settings::SettingChange,
 	},
 	processing::processors::{Preview, preview_rgba8},
@@ -717,6 +717,16 @@ impl DefaultInspector {
 			AssetPriority::Interactive,
 			"The file could not be read.",
 			async move |assets| assets.check_drop(&file).await,
+		)
+	}
+
+	/// Copies a reviewed selection on the interactive asset lane, keeping the choices from [`Self::check_drop_async`].
+	pub fn import_plan_async(&self, plan: ImportPlan, folder: &str, replace: bool) -> AsyncRequest<FileImport> {
+		let folder = folder.to_owned();
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"The selected files could not be added.",
+			async move |assets| assets.import_plan(plan, &folder, replace).await,
 		)
 	}
 

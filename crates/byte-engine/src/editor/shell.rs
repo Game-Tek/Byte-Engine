@@ -1648,6 +1648,7 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		| palette::Kind::NewLevel
 		| palette::Kind::Create(_)
 		| palette::Kind::Folder
+		| palette::Kind::Review(_)
 		| palette::Kind::OtherFolder
 		| palette::Kind::BrowseGym
 		| palette::Kind::Gym
@@ -3516,6 +3517,7 @@ mod tests {
 		let ask = |engine: &mut Engine<super::Shell>, step: Step| {
 			let folders = vec!["/".to_owned(), "props/".to_owned()];
 			let import = Import {
+				assets: Vec::new(),
 				files: files.clone(),
 				holds: String::new(),
 				folders,

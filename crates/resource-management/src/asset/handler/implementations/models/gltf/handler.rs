@@ -283,9 +283,19 @@ impl AssetHandler for GLTFAssetHandler {
 			.map(|uri| urlencoding::decode(uri).map_or_else(|_| uri.to_string(), std::borrow::Cow::into_owned))
 			.collect();
 		Ok(Outline {
+			materials: gltf
+				.materials()
+				.filter_map(|material| material.name().map(str::to_owned))
+				.collect(),
 			holds: model_holds(
 				gltf.nodes().filter(|node| node.mesh().is_some()).count(),
 				gltf.animations().count(),
+				gltf.images()
+					.filter(|image| match image.source() {
+						gltf::image::Source::Uri { uri, .. } => uri.starts_with("data:"),
+						gltf::image::Source::View { .. } => true,
+					})
+					.count(),
 			),
 			files,
 		})

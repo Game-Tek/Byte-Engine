@@ -96,6 +96,8 @@ pub(crate) enum Create {
 /// baked, or until the window that shows the file takes its place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Import {
+	/// The reviewed selections, kept through destination conflicts and retries.
+	pub(crate) assets: Vec<import::PreviewAsset>,
 	pub(crate) files: Vec<PathBuf>,
 	/// What the files hold, once they're read.
 	pub(crate) holds: String,
@@ -109,6 +111,8 @@ pub(crate) struct Import {
 pub(crate) enum Step {
 	/// The files are read and checked.
 	Reading,
+	/// The user reviews one asset at a time before choosing a destination.
+	Preview { expanded: Option<usize>, page: usize },
 	/// The user picks the folder they go in.
 	Folder,
 	/// They're copied into this folder.
@@ -150,7 +154,7 @@ impl Import {
 			Step::Adding(folder) => Some(import::adding(&self.files, folder)),
 			Step::Baking(ids) => Some(import::baking(ids)),
 			Step::Opening { id, .. } => Some(Loading::baking(id)),
-			Step::Folder | Step::Taken { .. } => None,
+			Step::Preview { .. } | Step::Folder | Step::Taken { .. } => None,
 		}
 	}
 }
@@ -169,6 +173,7 @@ impl Scope {
 		match self {
 			Self::Import(import) => match import.step {
 				Step::Reading => 1,
+				Step::Preview { .. } => 7,
 				Step::Folder => 2,
 				// These are one wait to the user.
 				Step::Adding(_) | Step::Baking(_) | Step::Opening { .. } => 3,
@@ -186,6 +191,8 @@ impl Scope {
 			Self::Mesh { id, .. } => return Cow::Owned(format!("Inspect {0}, or place it in the scene", entity_name(id))),
 			Self::Import(import) => {
 				return Cow::Owned(match &import.step {
+					Step::Preview { expanded: None, .. } => "Review import · Select an asset for details".to_owned(),
+					Step::Preview { expanded: Some(_), .. } => "Select a level or texture to change it".to_owned(),
 					Step::Taken { folder, taken } => import::taken_prompt(taken, folder),
 					_ => import::folder_prompt(&import.files),
 				});
@@ -342,6 +349,8 @@ pub(crate) enum Kind {
 	Folder,
 	/// Creates the asset the label names, whose icon is drawn for this purpose.
 	Create(&'static str),
+	/// Changes a file selection or continues from the import preview.
+	Review(import::Review),
 	/// Replaces the files that are taken with the dropped ones.
 	Replace,
 	/// Lists the folders again for dropped files that are taken in the one picked.
@@ -399,6 +408,10 @@ impl Kind {
 			Self::Material => PICK_ROOT_MATERIAL,
 			Self::Folder | Self::OtherFolder => PICK_FOLDER,
 			Self::Create(icon) => icon,
+			Self::Review(import::Review::Texture(_)) => PREVIEW_TEXTURE,
+			Self::Review(import::Review::Level(_)) => PREVIEW_MESH,
+			Self::Review(import::Review::Continue) => PICK_FOLDER,
+			Self::Review(_) => IMPORT_ASSET,
 			Self::Replace => REPLACE_MODEL,
 			Self::BrowseGym => BROWSE_GYMS,
 			Self::Gym => OPEN_GYM,
@@ -589,6 +602,7 @@ impl Entry {
 			| Kind::NewMaterial
 			| Kind::NewVariant
 			| Kind::Folder
+			| Kind::Review(_)
 			| Kind::OtherFolder
 			| Kind::Replace
 			| Kind::BrowseGym

@@ -16,24 +16,32 @@ impl Renderer {
 		wait: ghi::platform::window::Wait,
 	) -> impl Iterator<Item = ghi::platform::window::Event> + '_ {
 		let (context, sinks) = (&mut self.graph.context, &self.graph.sinks);
-		self.app.iter_mut().flat_map(move |app| app.poll(wait)).inspect(move |event| {
-			let &ghi::platform::window::Event::Window {
-				window,
-				event: ghi::platform::window::Events::Resize { width, height, .. },
-			} = event
-			else {
-				return;
-			};
-			let swapchain = sinks.iter().find_map(|entry| match &entry.as_ref()?.target {
-				SinkTarget::Window {
-					window: open, swapchain, ..
-				} if *open == window => Some(*swapchain),
-				_ => None,
-			});
-			if let Some(swapchain) = swapchain {
-				context.set_window_extent(swapchain, Extent::rectangle(width, height));
-			}
-		})
+		let wait = if self.pending_events.is_empty() {
+			wait
+		} else {
+			ghi::platform::window::Wait::Immediate
+		};
+		self.pending_events
+			.drain(..)
+			.chain(self.app.iter_mut().flat_map(move |app| app.poll(wait)))
+			.inspect(move |event| {
+				let &ghi::platform::window::Event::Window {
+					window,
+					event: ghi::platform::window::Events::Resize { width, height, .. },
+				} = event
+				else {
+					return;
+				};
+				let swapchain = sinks.iter().find_map(|entry| match &entry.as_ref()?.target {
+					SinkTarget::Window {
+						window: open, swapchain, ..
+					} if *open == window => Some(*swapchain),
+					_ => None,
+				});
+				if let Some(swapchain) = swapchain {
+					context.set_window_extent(swapchain, Extent::rectangle(width, height));
+				}
+			})
 	}
 
 	/// Opens an operating system dialog, such as a file or color picker, without waiting for the user. The main
@@ -208,6 +216,18 @@ impl Renderer {
 			.min()
 	}
 
+	/// Reserve only one display-paced window. Multiple windows keep their common event wait.
+	fn defer_window(&self) -> bool {
+		#[cfg(target_os = "macos")]
+		if !self.unattended
+			&& let [Some(entry)] = self.graph.sinks.as_slice()
+			&& let SinkTarget::Window { swapchain, .. } = entry.target
+		{
+			return self.graph.context.can_defer_drawable(swapchain);
+		}
+		false
+	}
+
 	/// Reports whether every visible window can take an image without waiting for the display, so the tick can stop
 	/// waiting for window events and call [`Self::acquire_swapchain_images`].
 	///
@@ -215,6 +235,7 @@ impl Renderer {
 	/// images without a display.
 	pub(crate) fn displays_ready(&self) -> bool {
 		self.unattended
+			|| self.defer_window()
 			|| self
 				.graph
 				.sinks
@@ -248,6 +269,10 @@ impl Renderer {
 		if self.acquisitions.0 != self.started_frame_count {
 			self.acquisitions.0 = self.started_frame_count;
 			self.acquisitions.1.clear();
+			#[cfg(target_os = "macos")]
+			{
+				self.reserved_window = None;
+			}
 		}
 		// A window still needs deciding when this frame has no entry for it, or when it is hidden and a screenshot
 		// captures it.
@@ -269,6 +294,8 @@ impl Renderer {
 		let frame = ghi::submission::queue::FrameRequest::new(self.started_frame_count, self.render_finished_synchronizer);
 		let mut present_time = None;
 		let mut xr_present_time = None;
+		#[cfg(target_os = "macos")]
+		let defer = self.defer_window();
 		let app = self.app.as_ref();
 
 		for (index, entry) in self.graph.sinks.iter_mut().enumerate() {
@@ -318,11 +345,25 @@ impl Renderer {
 					..
 				}) => (window, swapchain, warned),
 			};
+			#[cfg(target_os = "macos")]
+			if self.main_window == Some(index) {
+				for (frame, latency) in self.graph.context.presentation_feedback(*swapchain) {
+					self.graph.metrics.set_presentation(frame, latency);
+				}
+			}
 			if !self.unattended && !captured(index) && !app.is_some_and(|app| app.is_visible(*window)) {
 				self.acquisitions.1.push(SinkFrame::Hidden);
 				continue;
 			}
 
+			#[cfg(target_os = "macos")]
+			let acquisition = if defer {
+				self.reserved_window = Some(*window);
+				self.graph.context.reserve_drawable(frame, *swapchain)
+			} else {
+				self.graph.context.acquire_swapchain_image(frame, *swapchain)
+			};
+			#[cfg(not(target_os = "macos"))]
 			let acquisition = self.graph.context.acquire_swapchain_image(frame, *swapchain);
 			if index == 0 {
 				present_time = acquisition
@@ -353,6 +394,16 @@ impl Renderer {
 			}
 		}
 
+		// The upcoming update arrives after simulation. Predict one refresh from the last
+		// target, discarding stale predictions when returning from a hidden window.
+		#[cfg(target_os = "macos")]
+		if let Some(window) = self.reserved_window
+			&& let Some(period) = self.present_interval.or_else(|| app?.refresh_interval(window))
+			&& let Some(target) = self.last_display_target.and_then(|last| last.checked_add(period))
+			&& target > std::time::Instant::now()
+		{
+			return Some(target);
+		}
 		xr_present_time.or(present_time)
 	}
 }

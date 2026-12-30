@@ -31,6 +31,11 @@ impl Context {
 		self.upload_arenas[frame_key.sequence_index as usize].reset();
 		self.scratch_arenas[frame_key.sequence_index as usize].reset();
 		self.process_tasks(frame_key.sequence_index);
+		// Sweep lingered residency allocations before drawable acquisition so `MTLResidencySet::commit()` never
+		// lands on the post-acquire composition submission.
+		for queue in &mut self.queues {
+			queue.residency.maybe_sweep();
+		}
 		crate::submission::queue::StartedFrame::new(
 			super::super::Frame::new(self, frame_key, queue_handle, allocator),
 			completed_frame,

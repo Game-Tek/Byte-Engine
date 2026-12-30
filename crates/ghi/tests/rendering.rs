@@ -268,6 +268,8 @@ scenarios! {
 
 	a_still_frame_upscales_to_its_own_color => run(upscaler::a_still_frame_upscales_to_its_own_color);
 
+	#[cfg(target_os = "macos")]
+	compose_after_scene_submission => run_async_compute(async_compute::compose_after_scene_submission);
 	execute_frame_orders_graphics_to_compute_to_graphics_handoff =>
 		run_async_compute(async_compute::execute_frame_orders_graphics_to_compute_to_graphics_handoff);
 	#[cfg(target_os = "macos")]

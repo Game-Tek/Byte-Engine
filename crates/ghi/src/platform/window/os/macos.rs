@@ -1008,108 +1008,7 @@ impl App {
 			if event_type == NSEventType::ApplicationDefined && event.subtype().0 == WAKE_EVENT_SUBTYPE {
 				continue;
 			}
-
-			// Non-app windows (dialogs, desktop) still pass through to AppKit below.
-			let window = event.window(self.mtm).filter(|window| is_app_window(window));
-			// Re-apply cursor shape after `sendEvent` in case AppKit reset it (e.g. from a window edge).
-			let mut shape = None;
-			if let Some(window) = &window {
-				let time = (event.timestamp() * 1000.0) as u64;
-				let id = window_id(window);
-				let captured = self.cursor.holds(id);
-				let cursor = &mut self.cursor;
-				// Translating only reads the event and the window, so no callback runs while the state is borrowed.
-				state.with(|CallbackState { events, modifiers, .. }| {
-					let push = &mut |event| events.push_back(Event::Window { window: id, event });
-
-					// The modifiers go first, so what they change sees them.
-					if event_type == NSEventType::FlagsChanged {
-						append_modifier_event(modifiers, &event, push);
-					}
-					if NSEventMask::from_type(event_type).intersects(CARRIES_MODIFIERS) {
-						for (key, pressed) in modifiers.reconcile(event.modifierFlags(), window.isKeyWindow()) {
-							push(Events::Key {
-								seat: Seat::stub(),
-								pressed,
-								repeat: false,
-								key,
-							});
-						}
-					}
-					if let Some((button, pressed)) = mouse_button(event_type, event.buttonNumber()) {
-						// The position goes first so the button event lands at the drag endpoint.
-						if !captured {
-							append_pointer_position(window, &event, time, push);
-						}
-						for device in pointing_devices(mouse_from_appkit) {
-							push(Events::Button {
-								seat: Seat::stub(),
-								device,
-								pressed,
-								button,
-							});
-						}
-					}
-					match event_type {
-						NSEventType::MouseMoved
-						| NSEventType::LeftMouseDragged
-						| NSEventType::RightMouseDragged
-						| NSEventType::OtherMouseDragged => {
-							// Emit relative motion and normalized position (omit meaningless center position while captured).
-							let (dx, dy) = cursor.take_motion(event.deltaX(), event.deltaY());
-							for device in pointing_devices(mouse_from_appkit) {
-								push(Events::MouseMove {
-									seat: Seat::stub(),
-									device,
-									dx: dx as f32,
-									// AppKit deltas grow downward.
-									dy: -dy as f32,
-									time,
-								});
-							}
-							if !captured {
-								append_pointer_position(window, &event, time, push);
-								shape = Some(cursor.shape_of(id));
-							}
-						}
-						NSEventType::ScrollWheel => {
-							// Precise devices report points; line wheels report lines (40 pts each, matching Chromium).
-							let scale = if event.hasPreciseScrollingDeltas() { 1.0 } else { POINTS_PER_COCOA_LINE };
-							let dx = event.scrollingDeltaX() as f32 * scale;
-							let dy = event.scrollingDeltaY() as f32 * scale;
-
-							// Game Controller wheels report unreliably, so both devices scroll by AppKit's events.
-							if dx != 0.0 || dy != 0.0 {
-								for device in pointing_devices(true) {
-									push(Events::Scroll {
-										seat: Seat::stub(),
-										device,
-										dx,
-										dy,
-										time,
-									});
-								}
-							}
-						}
-						NSEventType::KeyDown | NSEventType::KeyUp => {
-							append_key_event(&event, push);
-						}
-						_ => {}
-					}
-				});
-			}
-
-			// Re-dispatch to AppKit for native chrome/resizing/dialogs, but swallow app key events to avoid system beeps.
-			if window.is_none()
-				|| !matches!(
-					event_type,
-					NSEventType::KeyDown | NSEventType::KeyUp | NSEventType::FlagsChanged
-				) {
-				app.sendEvent(&event);
-			}
-			if let Some(shape) = shape {
-				system_cursor(shape).set();
-			}
+			self.dispatch_event(&app, &event, event_type, mouse_from_appkit);
 		}
 
 		self.update_cursor_capture(&app);
@@ -1139,6 +1038,157 @@ impl App {
 		drop(results);
 
 		std::iter::from_fn(move || state.with(|state| state.events.pop_front()))
+	}
+
+	/// Turns the main run loop until `ready` becomes `true`, a wake event arrives, or `deadline` passes.
+	///
+	/// Unlike [`Self::poll`], this exits the instant the display link delivers a drawable instead of draining queued
+	/// AppKit events or updating cursor capture and accessibility state, leaving that work for the next tick after
+	/// presentation.
+	pub(crate) fn wait_for_wake(
+		&mut self,
+		deadline: std::time::Instant,
+		mut ready: impl FnMut() -> bool,
+	) -> impl Iterator<Item = Event> + '_ {
+		let app = NSApp(self.mtm);
+		let state = self.state.pointer();
+		let mouse_from_appkit = !self.game_mice.as_ref().is_some_and(GameMice::connected);
+
+		while !ready() {
+			let now = std::time::Instant::now();
+			if now >= deadline {
+				break;
+			}
+			let expiration = NSDate::dateWithTimeIntervalSinceNow(deadline.saturating_duration_since(now).as_secs_f64());
+			let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+				NSEventMask::Any,
+				Some(&expiration),
+				// SAFETY: NSDefaultRunLoopMode is an immutable process-lifetime Foundation constant.
+				unsafe { NSDefaultRunLoopMode },
+				true,
+			) else {
+				break;
+			};
+			let event_type = event.r#type();
+			if event_type == NSEventType::ApplicationDefined && event.subtype().0 == WAKE_EVENT_SUBTYPE {
+				break;
+			}
+			// The display link callback can fire on the run loop right before AppKit returns an unrelated queued event.
+			// Put that event back at the head of the queue untouched so `take_drawable` and `present` run first.
+			if ready() {
+				app.postEvent_atStart(&event, true);
+				break;
+			}
+			self.dispatch_event(&app, &event, event_type, mouse_from_appkit);
+		}
+
+		std::iter::from_fn(move || state.with(|state| state.events.pop_front()))
+	}
+
+	/// Translates one AppKit event into engine events and forwards non-key events back to `app`.
+	fn dispatch_event(&mut self, app: &NSApplication, event: &NSEvent, event_type: NSEventType, mouse_from_appkit: bool) {
+		let state = self.state.pointer();
+		// Non-app windows (dialogs, desktop) still pass through to AppKit below.
+		let window = event.window(self.mtm).filter(|window| is_app_window(window));
+		// Re-apply cursor shape after `sendEvent` in case AppKit reset it (e.g. from a window edge).
+		let mut shape = None;
+		if let Some(window) = &window {
+			let time = (event.timestamp() * 1000.0) as u64;
+			let id = window_id(window);
+			let captured = self.cursor.holds(id);
+			let cursor = &mut self.cursor;
+			// Translating only reads the event and the window, so no callback runs while the state is borrowed.
+			state.with(|CallbackState { events, modifiers, .. }| {
+				let push = &mut |event| events.push_back(Event::Window { window: id, event });
+
+				// The modifiers go first, so what they change sees them.
+				if event_type == NSEventType::FlagsChanged {
+					append_modifier_event(modifiers, event, push);
+				}
+				if NSEventMask::from_type(event_type).intersects(CARRIES_MODIFIERS) {
+					for (key, pressed) in modifiers.reconcile(event.modifierFlags(), window.isKeyWindow()) {
+						push(Events::Key {
+							seat: Seat::stub(),
+							pressed,
+							repeat: false,
+							key,
+						});
+					}
+				}
+				if let Some((button, pressed)) = mouse_button(event_type, event.buttonNumber()) {
+					// The position goes first so the button event lands at the drag endpoint.
+					if !captured {
+						append_pointer_position(window, event, time, push);
+					}
+					for device in pointing_devices(mouse_from_appkit) {
+						push(Events::Button {
+							seat: Seat::stub(),
+							device,
+							pressed,
+							button,
+						});
+					}
+				}
+				match event_type {
+					NSEventType::MouseMoved
+					| NSEventType::LeftMouseDragged
+					| NSEventType::RightMouseDragged
+					| NSEventType::OtherMouseDragged => {
+						// Emit relative motion and normalized position (omit meaningless center position while captured).
+						let (dx, dy) = cursor.take_motion(event.deltaX(), event.deltaY());
+						for device in pointing_devices(mouse_from_appkit) {
+							push(Events::MouseMove {
+								seat: Seat::stub(),
+								device,
+								dx: dx as f32,
+								// AppKit deltas grow downward.
+								dy: -dy as f32,
+								time,
+							});
+						}
+						if !captured {
+							append_pointer_position(window, event, time, push);
+							shape = Some(cursor.shape_of(id));
+						}
+					}
+					NSEventType::ScrollWheel => {
+						// Precise devices report points; line wheels report lines (40 pts each, matching Chromium).
+						let scale = if event.hasPreciseScrollingDeltas() { 1.0 } else { POINTS_PER_COCOA_LINE };
+						let dx = event.scrollingDeltaX() as f32 * scale;
+						let dy = event.scrollingDeltaY() as f32 * scale;
+
+						// Game Controller wheels report unreliably, so both devices scroll by AppKit's events.
+						if dx != 0.0 || dy != 0.0 {
+							for device in pointing_devices(true) {
+								push(Events::Scroll {
+									seat: Seat::stub(),
+									device,
+									dx,
+									dy,
+									time,
+								});
+							}
+						}
+					}
+					NSEventType::KeyDown | NSEventType::KeyUp => {
+						append_key_event(event, push);
+					}
+					_ => {}
+				}
+			});
+		}
+
+		// Re-dispatch to AppKit for native chrome/resizing/dialogs, but swallow app key events to avoid system beeps.
+		if window.is_none()
+			|| !matches!(
+				event_type,
+				NSEventType::KeyDown | NSEventType::KeyUp | NSEventType::FlagsChanged
+			) {
+			app.sendEvent(event);
+		}
+		if let Some(shape) = shape {
+			system_cursor(shape).set();
+		}
 	}
 
 	/// Holds/tracks cursor capture for the focused capturing window once mouse buttons are released (so focus/drag clicks end).

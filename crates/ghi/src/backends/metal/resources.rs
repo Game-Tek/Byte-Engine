@@ -65,12 +65,11 @@ pub(crate) enum Descriptor {
 }
 
 /// The `PrivateHandles` enum names a resource whose native backing can change, so the context can find the
-/// descriptor set entries to encode again when it does.
+/// descriptor set entries to encode again when it does. Swapchains update lazily at bind time instead.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum PrivateHandles {
 	Image(crate::resources::image::ImageHandle),
 	Buffer(crate::resources::buffer::BufferHandle),
-	Swapchain(crate::resources::swapchain::SwapchainHandle),
 }
 
 impl Descriptor {
@@ -80,8 +79,7 @@ impl Descriptor {
 			Descriptor::Image { image, .. } | Descriptor::CombinedImageSampler { image, .. } => {
 				Some(PrivateHandles::Image(image))
 			}
-			Descriptor::Swapchain { handle } => Some(PrivateHandles::Swapchain(handle)),
-			Descriptor::Sampler { .. } | Descriptor::TopLevelAccelerationStructure { .. } => None,
+			Descriptor::Swapchain { .. } | Descriptor::Sampler { .. } | Descriptor::TopLevelAccelerationStructure { .. } => None,
 		}
 	}
 }

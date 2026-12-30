@@ -252,6 +252,8 @@ impl QueueResidency {
 	/// Makes every allocation the batch's commands retained resident and commits the set if it changed.
 	///
 	/// Call it before committing the commands, since Metal needs the set committed before work that relies on it.
+	/// Periodic eviction runs in [`Self::maybe_sweep`] at frame start so a sweep never lands on a post-acquire
+	/// presentation submission.
 	fn admit(&mut self, commands: &mut [NativeCommand]) {
 		for command in commands {
 			// A command is numbered when its recording starts, so it always has a serial here.
@@ -263,13 +265,24 @@ impl QueueResidency {
 				}
 			}
 		}
-		if self.swept_at.elapsed() >= RESIDENCY_LINGER {
-			self.sweep();
-		}
 		if std::mem::take(&mut self.dirty) {
 			self.set.commit();
 			// The commit published the removals, so the GPU no longer references these allocations.
 			self.removed.clear();
+		}
+	}
+
+	/// Evicts allocations that lingered past [`RESIDENCY_LINGER`] and commits any removals immediately.
+	///
+	/// Call from `start_frame` (before drawable acquisition) or standalone queue execution so periodic residency
+	/// maintenance never stalls the post-acquire presentation path.
+	pub(crate) fn maybe_sweep(&mut self) {
+		if self.swept_at.elapsed() >= RESIDENCY_LINGER {
+			self.sweep();
+			if std::mem::take(&mut self.dirty) {
+				self.set.commit();
+				self.removed.clear();
+			}
 		}
 	}
 
@@ -321,31 +334,115 @@ impl Deref for NativeCommand {
 	}
 }
 
+/// Completion state values for [`BatchCompletion`].
+const BATCH_PENDING: u8 = 0;
+const BATCH_OK: u8 = 1;
+const BATCH_ERR: u8 = 2;
+
+/// The `BatchCompletion` struct is a reusable completion slot shared between a Metal 4 commit feedback callback and
+/// the [`SubmittedBatch`] waiting on it.
+///
+/// Reusing pooled slots eliminates the per-submission `mpsc::sync_channel` heap allocation and mutex on every
+/// `submit_batch` call. In the common non-blocking case, completion is a single atomic store/load with no locks.
+struct BatchCompletion {
+	state: std::sync::atomic::AtomicU8,
+	/// Set only while `wait()` is entering the condvar wait so `complete()` skips locking when nobody is waiting.
+	waiters: std::sync::atomic::AtomicBool,
+	/// Protects `error` and pairs with the condvar when `wait()` actually blocks.
+	gate: (std::sync::Mutex<Option<String>>, std::sync::Condvar),
+}
+
+impl BatchCompletion {
+	fn new() -> Self {
+		Self {
+			state: std::sync::atomic::AtomicU8::new(BATCH_PENDING),
+			waiters: std::sync::atomic::AtomicBool::new(false),
+			gate: (std::sync::Mutex::new(None), std::sync::Condvar::new()),
+		}
+	}
+
+	/// Resets a slot that has no remaining callback reference before handing it to a new submission.
+	fn reset(&self) {
+		self.state.store(BATCH_PENDING, Ordering::Relaxed);
+		self.waiters.store(false, Ordering::Relaxed);
+	}
+
+	/// Publishes Metal's feedback result from the callback thread and wakes a blocked waiter if one is present.
+	fn complete(&self, result: BatchFeedback) {
+		let next = match result {
+			Ok(()) => BATCH_OK,
+			Err(error) => {
+				if let Ok(mut slot) = self.gate.0.lock() {
+					*slot = Some(error);
+				}
+				BATCH_ERR
+			}
+		};
+		// `SeqCst` pairs with `wait()`'s `waiters.store(true, SeqCst)` + `state.load(SeqCst)` to prevent lost wakeups.
+		self.state.store(next, Ordering::SeqCst);
+		if self.waiters.load(Ordering::SeqCst) {
+			let _guard = self.gate.0.lock();
+			self.gate.1.notify_all();
+		}
+	}
+
+	/// Returns the completed feedback without blocking, or `None` while the GPU batch is still running.
+	fn try_take(&self) -> Option<BatchFeedback> {
+		match self.state.load(Ordering::Acquire) {
+			BATCH_PENDING => None,
+			BATCH_OK => Some(Ok(())),
+			_ => {
+				let error = self
+					.gate
+					.0
+					.lock()
+					.ok()
+					.and_then(|mut slot| slot.take())
+					.unwrap_or_else(|| FEEDBACK_FAILED.to_owned());
+				Some(Err(error))
+			}
+		}
+	}
+
+	/// Blocks until Metal invokes the commit feedback callback and returns its result.
+	fn wait(&self) -> BatchFeedback {
+		if let Some(feedback) = self.try_take() {
+			return feedback;
+		}
+		let mut guard = self.gate.0.lock().unwrap_or_else(|poison| poison.into_inner());
+		self.waiters.store(true, Ordering::SeqCst);
+		while self.state.load(Ordering::SeqCst) == BATCH_PENDING {
+			guard = self.gate.1.wait(guard).unwrap_or_else(|poison| poison.into_inner());
+		}
+		self.waiters.store(false, Ordering::Relaxed);
+		match self.state.load(Ordering::Acquire) {
+			BATCH_OK => Ok(()),
+			_ => Err(guard.take().unwrap_or_else(|| FEEDBACK_FAILED.to_owned())),
+		}
+	}
+}
+
 /// The `SubmittedBatch` struct owns one queue submission until Metal reports completion.
 pub(crate) struct SubmittedBatch {
 	queue_handle: graphics_hardware_interface::QueueHandle,
 	commands: SmallVec<[NativeCommand; 4]>,
-	feedback: std::sync::mpsc::Receiver<BatchFeedback>,
+	completion: Arc<BatchCompletion>,
 	_commit_options: Retained<mtl::MTL4CommitOptions>,
 }
 
 impl SubmittedBatch {
 	/// Waits for Metal's completion message, returns the commands to their queue's pool, and reports any GPU error.
 	pub(crate) fn wait(self, queues: &mut [StoredQueue]) -> Option<String> {
-		let feedback = self.feedback.recv().unwrap_or_else(|_| Err(FEEDBACK_FAILED.to_owned()));
+		let feedback = self.completion.wait();
 		self.finish(feedback, queues)
 	}
 
 	/// Returns Metal's completion message when it already arrived, without blocking.
 	pub(crate) fn try_feedback(&self) -> Option<BatchFeedback> {
-		match self.feedback.try_recv() {
-			Ok(feedback) => Some(feedback),
-			Err(std::sync::mpsc::TryRecvError::Empty) => None,
-			Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(FEEDBACK_FAILED.to_owned())),
-		}
+		self.completion.try_take()
 	}
 
-	/// Returns a completed batch's commands to their queue's pool and reports any GPU error.
+	/// Returns a completed batch's commands and completion slot to their queue's pools and reports any GPU error.
 	pub(crate) fn finish(mut self, feedback: BatchFeedback, queues: &mut [StoredQueue]) -> Option<String> {
 		let queue = &mut queues[self.queue_handle.index() as usize];
 		for command in &mut self.commands {
@@ -358,6 +455,7 @@ impl SubmittedBatch {
 			command.reset();
 		}
 		queue.command_pool.extend(self.commands);
+		queue.completion_pool.push(self.completion);
 		feedback.err()
 	}
 }
@@ -372,6 +470,8 @@ pub(crate) struct StoredQueue {
 	pub(crate) next_signal: u64,
 	pub(crate) resource_tracker: synchronization::MetalResourceTracker,
 	command_pool: Vec<NativeCommand>,
+	/// Reusable completion slots returned by finished batches so steady-state submissions allocate no channels.
+	completion_pool: Vec<Arc<BatchCompletion>>,
 	/// What the queue keeps resident. Descriptor sets pin the allocations they hold here.
 	pub(crate) residency: QueueResidency,
 }
@@ -393,7 +493,23 @@ impl StoredQueue {
 			next_signal: 1,
 			resource_tracker: synchronization::MetalResourceTracker::default(),
 			command_pool: Vec::new(),
+			completion_pool: Vec::new(),
 			residency,
+		}
+	}
+
+	/// Acquires an idle pooled [`BatchCompletion`] whose previous callback has already returned, or allocates one.
+	fn acquire_completion(&mut self) -> Arc<BatchCompletion> {
+		if let Some(index) = self
+			.completion_pool
+			.iter()
+			.rposition(|slot| Arc::strong_count(slot) == 1)
+		{
+			let slot = self.completion_pool.swap_remove(index);
+			slot.reset();
+			slot
+		} else {
+			Arc::new(BatchCompletion::new())
 		}
 	}
 
@@ -436,9 +552,10 @@ impl StoredQueue {
 			command_buffers.push(NonNull::from(command.command_buffer.as_ref()));
 		}
 
-		let (feedback_sender, feedback) = std::sync::mpsc::sync_channel(1);
+		let completion = self.acquire_completion();
+		let callback_completion = completion.clone();
 		let feedback_handler = StackBlock::new(move |feedback: NonNull<ProtocolObject<dyn mtl::MTL4CommitFeedback>>| {
-			// Metal may invoke this block on any thread, so it sends an owned result without accessing GHI state.
+			// Metal may invoke this block on any thread, so it publishes into the reusable slot without touching GHI state.
 			let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 				// SAFETY: Metal owns the feedback object for the full feedback-handler invocation.
 				let feedback = unsafe { feedback.as_ref() };
@@ -451,7 +568,7 @@ impl StoredQueue {
 				}
 			}))
 			.unwrap_or_else(|_| Err(FEEDBACK_FAILED.to_owned()));
-			let _ = feedback_sender.try_send(result);
+			callback_completion.complete(result);
 		});
 		let commit_options = mtl::MTL4CommitOptions::new();
 		// SAFETY: The copied block is retained below until Metal invokes it for this submission.
@@ -467,7 +584,7 @@ impl StoredQueue {
 		SubmittedBatch {
 			queue_handle,
 			commands,
-			feedback,
+			completion,
 			_commit_options: commit_options,
 		}
 	}
@@ -500,15 +617,24 @@ impl PlannedBatch {
 /// recorded resource accesses, inserts `MTLEvent` waits/signals automatically, and retires all queues together.
 pub struct FramePlan<'a> {
 	frame: Option<super::Frame<'a>>,
+	synchronizer: graphics_hardware_interface::SynchronizerHandle,
+	/// Batch tokens stay unique across a split even though the submitted commands have been drained.
+	submitted_batches: u32,
 	completed_frame: Option<graphics_hardware_interface::FrameKey>,
 	batches: SmallVec<[PlannedBatch; 8]>,
 }
 
 impl<'a> FramePlan<'a> {
-	pub(crate) fn new(frame: super::Frame<'a>, completed_frame: Option<graphics_hardware_interface::FrameKey>) -> Self {
+	pub(crate) fn new(
+		frame: super::Frame<'a>,
+		completed_frame: Option<graphics_hardware_interface::FrameKey>,
+		synchronizer: graphics_hardware_interface::SynchronizerHandle,
+	) -> Self {
 		Self {
 			frame: Some(frame),
 			completed_frame,
+			synchronizer,
+			submitted_batches: 0,
 			batches: SmallVec::new(),
 		}
 	}
@@ -529,25 +655,38 @@ impl<'a> FramePlan<'a> {
 				"Invalid cross-frame BatchToken in SubmissionPlan. The most likely cause is reusing a BatchToken from an earlier frame. Use only tokens returned during the current execute_frame call."
 			);
 			assert!(
-				token.batch_index() < count,
-				"Out-of-range BatchToken {} in SubmissionPlan with {count} recorded batches. The most likely cause is a corrupted token.",
+				(self.submitted_batches..self.submitted_batches + count).contains(&token.batch_index()),
+				"Out-of-range BatchToken {} in SubmissionPlan with {count} pending batches. The token may already have been submitted. Use tokens from the current group of batches.",
 				token.batch_index()
 			);
-			indices.push(token.batch_index());
+			indices.push(token.batch_index() - self.submitted_batches);
 		}
 		indices
 	}
 
-	/// Validates intra-frame cross-queue write hazards, injects automatic cross-frame waits, and submits every batch.
-	pub(crate) fn finish(
-		mut self,
-		present_keys: &[graphics_hardware_interface::PresentKey],
-		synchronizer: graphics_hardware_interface::SynchronizerHandle,
-	) {
-		let Some(mut frame) = self.frame.take() else {
+	/// Submits the scene before the window is ready. The remaining graphics work follows on the
+	/// same queue. Previously issued batch tokens must not be reused across this boundary.
+	pub fn submit_scene(&mut self) {
+		if !self.batches.is_empty() {
+			self.submit_batches(&[]);
+		}
+	}
+
+	pub(crate) fn finish(mut self, present_keys: &[graphics_hardware_interface::PresentKey]) {
+		if !self.batches.is_empty() || !present_keys.is_empty() || self.submitted_batches == 0 {
+			self.submit_batches(present_keys);
+		}
+		self.frame.take();
+	}
+
+	/// Validate batches and publish their access history before a later submission reads it.
+	fn submit_batches(&mut self, present_keys: &[graphics_hardware_interface::PresentKey]) {
+		let synchronizer = self.synchronizer;
+		let Some(frame) = self.frame.as_mut() else {
 			return;
 		};
 		let batches = std::mem::take(&mut self.batches);
+		self.submitted_batches += batches.len() as u32;
 		let frame_key = frame.frame_key();
 		let sequence_index = frame_key.sequence_index as usize;
 		let sync_handle = context::synchronizer_for_sequence(
@@ -569,7 +708,7 @@ impl<'a> FramePlan<'a> {
 		let mut proxy_keys = SmallVec::<[graphics_hardware_interface::PresentKey; 4]>::new();
 		for &present_key in present_keys {
 			let swapchain = &mut frame.device().swapchains[present_key.swapchain.index() as usize];
-			if swapchain.direct_drawable {
+			if swapchain.direct_drawable[sequence_index] {
 				if let Some(drawable) = swapchain.drawables[sequence_index].take() {
 					direct_drawables.push((present_key, drawable));
 				}
@@ -725,7 +864,7 @@ impl<'a> FramePlan<'a> {
 					let device = frame.device();
 					let swapchain = &device.swapchains[present_key.swapchain.index() as usize];
 					let stored_queue = &mut device.queues[q];
-					presentation::frame::present_drawable(stored_queue, swapchain, drawable.as_ref());
+					presentation::frame::present_drawable(stored_queue, swapchain, frame_key, drawable.as_ref());
 					let texture: &ProtocolObject<dyn mtl::MTLTexture> = &drawable.texture();
 					let drawable_key = synchronization::MetalResourceKey::SwapchainDrawable(
 						std::ptr::from_ref(texture).cast::<()>() as usize,
@@ -774,7 +913,7 @@ impl<'a> FramePlan<'a> {
 				let device = frame.device();
 				let swapchain = &device.swapchains[present_key.swapchain.index() as usize];
 				let stored_queue = &mut device.queues[pq];
-				presentation::frame::present_drawable(stored_queue, swapchain, drawable.as_ref());
+				presentation::frame::present_drawable(stored_queue, swapchain, frame_key, drawable.as_ref());
 			}
 			frame.device().synchronizers.resource_mut(sync_handle).signal(submitted);
 			return;
@@ -855,7 +994,7 @@ impl<'a> crate::submission::queue::SubmissionPlan<'a> for FramePlan<'a> {
 			present_keys: present_keys.iter().copied().collect(),
 			finished,
 		});
-		crate::submission::queue::BatchToken::new(frame_key.frame_index, batch_index)
+		crate::submission::queue::BatchToken::new(frame_key.frame_index, self.submitted_batches + batch_index)
 	}
 
 	fn compute<'record>(
@@ -892,7 +1031,7 @@ impl<'a> crate::submission::queue::SubmissionPlan<'a> for FramePlan<'a> {
 			present_keys: SmallVec::new(),
 			finished,
 		});
-		crate::submission::queue::BatchToken::new(frame_key.frame_index, batch_index)
+		crate::submission::queue::BatchToken::new(frame_key.frame_index, self.submitted_batches + batch_index)
 	}
 }
 
@@ -1169,3 +1308,44 @@ use objc2_foundation::NSString;
 use objc2_metal::{MTL4CommandAllocator, MTL4CommandBuffer, MTL4CommandQueue, MTL4CommitFeedback, MTLDevice, MTLResidencySet};
 
 use super::*;
+
+#[cfg(test)]
+mod tests {
+	use std::time::Duration;
+
+	use super::BatchCompletion;
+
+	#[test]
+	fn batch_completion_reuses_slots_and_wakes_blocked_waiters() {
+		let slot = BatchCompletion::new();
+		assert!(slot.try_take().is_none());
+
+		// Fast path: completed before `wait()` runs.
+		slot.complete(Ok(()));
+		assert_eq!(slot.try_take(), Some(Ok(())));
+		assert_eq!(slot.wait(), Ok(()));
+
+		// Reset and test cross-thread error wakeup.
+		slot.reset();
+		assert!(slot.try_take().is_none());
+		std::thread::scope(|scope| {
+			let slot_ref = &slot;
+			scope.spawn(move || {
+				std::thread::sleep(Duration::from_millis(5));
+				slot_ref.complete(Err("gpu fault".to_owned()));
+			});
+			assert_eq!(slot.wait(), Err("gpu fault".to_owned()));
+		});
+
+		// Reset and test cross-thread success wakeup.
+		slot.reset();
+		std::thread::scope(|scope| {
+			let slot_ref = &slot;
+			scope.spawn(move || {
+				std::thread::sleep(Duration::from_millis(5));
+				slot_ref.complete(Ok(()));
+			});
+			assert_eq!(slot.wait(), Ok(()));
+		});
+	}
+}

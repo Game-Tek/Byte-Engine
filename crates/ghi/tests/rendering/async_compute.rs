@@ -265,3 +265,43 @@ pub(super) fn execute_frame_overlaps_batches_that_write_separate_ranges_of_one_b
 	assert_eq!(*buffer_contents(context, out), std::array::from_fn(|index| index as u32 + 1));
 	context.wait();
 }
+
+/// The final graphics pass can read the submitted scene even when it was produced on the compute queue.
+/// Skipping composition must also retire the scene before its frame slot is reused.
+#[cfg(target_os = "macos")]
+pub(super) fn compose_after_scene_submission(context: &mut BackendContext, graphics: QueueHandle, compute: QueueHandle) {
+	let seed = context.build_buffer_with::<[u32; 4]>(
+		ghi::resources::buffer::Builder::new(Uses::TransferSource)
+			.host_access(HostAccess::Write)
+			.copies(Copies::One),
+		|buffer| *buffer = [3, 5, 7, 11],
+	);
+	let scene = context.build_buffer::<[u32; 4]>(
+		ghi::resources::buffer::Builder::new(Uses::TransferSource | Uses::TransferDestination).copies(Copies::One),
+	);
+	let output = context.build_buffer::<[u32; 4]>(
+		ghi::resources::buffer::Builder::new(Uses::TransferDestination)
+			.host_access(HostAccess::Read)
+			.copies(Copies::One),
+	);
+	let sync = context.create_synchronizer(Some("Scene and composition"), true);
+	let bytes = size_of::<[u32; 4]>();
+	for index in 0..4 {
+		context.execute_frame(FrameRequest::new(index, sync), graphics, |plan| {
+			plan.compute(compute, Some("Scene"), &[], |c| {
+				c.copy_buffers(&[BufferCopyDescriptor::new(seed.into(), 0, scene.into(), 0, bytes)]);
+			});
+			plan.submit_scene();
+			if index == 3 {
+				plan.graphics(graphics, Some("Compose"), &[], &[], |c| {
+					c.copy_buffers(&[BufferCopyDescriptor::new(scene.into(), 0, output.into(), 0, bytes)]);
+				});
+			}
+			[]
+		});
+	}
+	context.wait_for_synchronizer(sync);
+	assert_eq!(*buffer_contents(context, output), [3, 5, 7, 11]);
+	assert!(!context.has_errors());
+	context.wait();
+}

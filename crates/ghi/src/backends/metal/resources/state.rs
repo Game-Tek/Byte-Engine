@@ -119,12 +119,18 @@ pub(crate) struct DescriptorSet {
 	pins: Vec<ElementPins>,
 	/// The single-mip texture views the set binds, by array element. Argument buffers do not retain them.
 	texture_views: SmallVec<[(u32, Retained<ProtocolObject<dyn mtl::MTLTexture>>); 2]>,
-	/// The buffer that holds `words` as they were at the version it records. Commands that read it share it, and
-	/// the set writes over it only while none does.
-	pub(crate) argument_buffer: Option<std::sync::Arc<ArgumentBufferSnapshot>>,
-	/// The recording that last retained `argument_buffer`, by queue and [`queue::NativeCommand::serial`], so binding
-	/// the set again in that recording retains nothing.
-	pub(crate) argument_buffer_reader: Option<(graphics_hardware_interface::QueueHandle, u64)>,
+	/// Swapchain-bound entries as `(word_index, element_index, swapchain, encoded_generation)`.
+	///
+	/// Refreshed lazily when a recording actually binds this set so drawable acquisition never touches idle sets or
+	/// pins drawables onto compute queues.
+	pub(crate) swapchain_elements: SmallVec<[(usize, u32, crate::resources::swapchain::SwapchainHandle, u64); 2]>,
+	/// Reusable argument-buffer snapshots for this set. Keeping a small pre-resident ring avoids allocating a new
+	/// `MTLBuffer` (and dirtying queue residency) when the set changes while an earlier command still reads the last
+	/// snapshot.
+	pub(crate) argument_buffers: SmallVec<[std::sync::Arc<ArgumentBufferSnapshot>; 3]>,
+	/// Snapshot index and recording (`queue, serial`) that last retained it, so repeated binds in one recording skip
+	/// retention.
+	pub(crate) argument_buffer_reader: Option<(usize, graphics_hardware_interface::QueueHandle, u64)>,
 	/// The set's resource uses, one entry for each way a pipeline uses the set.
 	pub(crate) uses: Vec<SetUses>,
 }
@@ -142,7 +148,8 @@ impl DescriptorSet {
 			words: vec![0; argument_count as usize],
 			pins: vec![ElementPins::default(); layout.element_count() as usize],
 			texture_views: SmallVec::new(),
-			argument_buffer: None,
+			swapchain_elements: SmallVec::new(),
+			argument_buffers: SmallVec::new(),
 			argument_buffer_reader: None,
 			uses: Vec::new(),
 		}
@@ -174,6 +181,7 @@ impl DescriptorSet {
 
 		// A view belongs to the resource the element held before.
 		self.texture_views.retain(|(viewed, _)| *viewed != element);
+		self.swapchain_elements.retain(|(_, existing, _, _)| *existing != element);
 
 		let mut pins = ElementPins::default();
 		let mut pinned = 0;
@@ -246,8 +254,9 @@ impl DescriptorSet {
 				self.words[word] = resource_id(structure.gpuResourceID());
 				pin(allocation(&**structure));
 			}
-			// Each frame sequence renders into the drawable it acquired, or into its own proxy image. A sequence has
-			// neither until it acquires the swapchain, which encodes the entry again.
+			// Each frame sequence renders into the drawable it acquired, or into its own proxy image. Do not pin the
+			// swapchain texture across every queue here: the recording that actually binds this set updates the word
+			// lazily when `drawable_generation` advances and retains the texture on its own graphics queue only.
 			Some(Descriptor::Swapchain { handle }) => {
 				let swapchain = &resources.swapchains[handle.index() as usize];
 				let sequence = self.sequence as usize;
@@ -255,10 +264,9 @@ impl DescriptorSet {
 					let image = swapchain.images[sequence]?;
 					Some(resources.images.resource(image).texture.clone())
 				});
-				self.words[word] = texture.map_or(0, |texture| {
-					pin(allocation(&*texture));
-					resource_id(texture.gpuResourceID())
-				});
+				self.words[word] = texture.map_or(0, |texture| resource_id(texture.gpuResourceID()));
+				self.swapchain_elements
+					.push((word, element, handle, swapchain.drawable_generation[sequence]));
 			}
 		}
 
@@ -291,7 +299,7 @@ pub(crate) struct ArgumentResources<'a> {
 }
 
 /// Returns the 64-bit value Metal reads a texture, sampler, or acceleration structure from in an argument buffer.
-fn resource_id(id: mtl::MTLResourceID) -> u64 {
+pub(crate) fn resource_id(id: mtl::MTLResourceID) -> u64 {
 	// SAFETY: `MTLResourceID` is a C struct with one 64-bit member, the value argument buffers store.
 	unsafe { std::mem::transmute::<mtl::MTLResourceID, u64>(id) }
 }
@@ -346,23 +354,142 @@ impl Synchronizer {
 	}
 }
 
+/// Capacity of [`PresentationState`]'s lock-free feedback ring (must be a power of two).
+const PRESENTATION_FEEDBACK_CAPACITY: usize = 16;
+
+/// Sentinel stored in [`PresentationSlot::latency_ns`] when Metal reports a dropped drawable (`presentedTime == 0`).
+const DROPPED_PRESENTATION_LATENCY: u64 = u64::MAX;
+
+/// One slot in the lock-free MPSC ring carrying asynchronous `addPresentedHandler` results back to the renderer.
+struct PresentationSlot {
+	/// Vyukov sequence counter coordinating concurrent Metal callback threads with the main-thread consumer.
+	sequence: std::sync::atomic::AtomicU64,
+	frame: std::sync::atomic::AtomicU64,
+	/// Duration in nanoseconds, or [`DROPPED_PRESENTATION_LATENCY`] when the compositor skipped the drawable.
+	latency_ns: std::sync::atomic::AtomicU64,
+}
+
+/// The `PresentationState` struct shares asynchronous presentation timestamps and frame latencies between Metal's
+/// `addPresentedHandler` callback threads and the renderer's main thread without locks or per-frame allocations.
+pub(crate) struct PresentationState {
+	/// The `presentedTime` of the last drawable shown on screen, as `f64` bits. Zero means nothing was presented yet.
+	pub last_presented_time: std::sync::atomic::AtomicU64,
+	/// Set to `true` once the caller starts polling [`Context::presentation_feedback`], avoiding ring writes when unused.
+	collecting: std::sync::atomic::AtomicBool,
+	/// Producer write cursor (advanced atomically by Metal presentation callbacks).
+	tail: std::sync::atomic::AtomicU64,
+	/// Consumer read cursor (advanced by the main thread during `presentation_feedback`).
+	head: std::sync::atomic::AtomicU64,
+	slots: [PresentationSlot; PRESENTATION_FEEDBACK_CAPACITY],
+}
+
+impl PresentationState {
+	/// Creates an empty presentation state with zeroed timestamps and an empty feedback ring.
+	pub(crate) fn new() -> Self {
+		Self {
+			last_presented_time: std::sync::atomic::AtomicU64::new(0),
+			collecting: std::sync::atomic::AtomicBool::new(false),
+			tail: std::sync::atomic::AtomicU64::new(0),
+			head: std::sync::atomic::AtomicU64::new(0),
+			slots: std::array::from_fn(|index| PresentationSlot {
+				sequence: std::sync::atomic::AtomicU64::new(index as u64),
+				frame: std::sync::atomic::AtomicU64::new(0),
+				latency_ns: std::sync::atomic::AtomicU64::new(0),
+			}),
+		}
+	}
+
+	/// Enables recording presentation latencies into the ring.
+	pub(crate) fn enable_feedback(&self) {
+		self.collecting.store(true, std::sync::atomic::Ordering::Release);
+	}
+
+	/// Records a Metal `addPresentedHandler` callback result without blocking or allocating.
+	///
+	/// If the bounded ring is full because the consumer stopped polling, the oldest unpolled entries stay intact and
+	/// this entry is dropped so Metal's callback thread never stalls.
+	pub(crate) fn record(&self, frame: u64, presented_time: f64, reserved_at: f64) {
+		use std::sync::atomic::Ordering;
+		if presented_time > 0.0 {
+			self.last_presented_time.fetch_max(presented_time.to_bits(), Ordering::Release);
+		}
+		if !self.collecting.load(Ordering::Acquire) {
+			return;
+		}
+		let encoded = if presented_time > 0.0 {
+			std::time::Duration::try_from_secs_f64(presented_time - reserved_at)
+				.ok()
+				.and_then(|duration| u64::try_from(duration.as_nanos()).ok())
+				.filter(|&ns| ns != DROPPED_PRESENTATION_LATENCY)
+				.unwrap_or(DROPPED_PRESENTATION_LATENCY)
+		} else {
+			DROPPED_PRESENTATION_LATENCY
+		};
+		let mask = (PRESENTATION_FEEDBACK_CAPACITY - 1) as u64;
+		let mut pos = self.tail.load(Ordering::Relaxed);
+		loop {
+			let slot = &self.slots[(pos & mask) as usize];
+			let seq = slot.sequence.load(Ordering::Acquire);
+			let diff = seq as i64 - pos as i64;
+			if diff == 0 {
+				match self
+					.tail
+					.compare_exchange_weak(pos, pos + 1, Ordering::Relaxed, Ordering::Relaxed)
+				{
+					Ok(_) => {
+						slot.frame.store(frame, Ordering::Relaxed);
+						slot.latency_ns.store(encoded, Ordering::Relaxed);
+						slot.sequence.store(pos + 1, Ordering::Release);
+						return;
+					}
+					Err(next) => pos = next,
+				}
+			} else if diff < 0 {
+				return;
+			} else {
+				pos = self.tail.load(Ordering::Relaxed);
+			}
+		}
+	}
+
+	/// Pops the next recorded presentation feedback entry on the renderer thread without locking.
+	pub(crate) fn pop_feedback(&self) -> Option<(u64, Option<std::time::Duration>)> {
+		use std::sync::atomic::Ordering;
+		let mask = (PRESENTATION_FEEDBACK_CAPACITY - 1) as u64;
+		let pos = self.head.load(Ordering::Relaxed);
+		let slot = &self.slots[(pos & mask) as usize];
+		let seq = slot.sequence.load(Ordering::Acquire);
+		if seq != pos + 1 {
+			return None;
+		}
+		let frame = slot.frame.load(Ordering::Relaxed);
+		let encoded = slot.latency_ns.load(Ordering::Relaxed);
+		self.head.store(pos + 1, Ordering::Relaxed);
+		slot.sequence
+			.store(pos + PRESENTATION_FEEDBACK_CAPACITY as u64, Ordering::Release);
+		let latency = (encoded != DROPPED_PRESENTATION_LATENCY).then(|| std::time::Duration::from_nanos(encoded));
+		Some((frame, latency))
+	}
+}
+
 pub(crate) struct Swapchain {
 	pub layer: Retained<CAMetalLayer>,
 	pub view: Retained<NSView>,
 	/// Whether frames render directly into [`Self::drawables`] instead of [`Self::images`] when a drawable is acquired.
 	///
-	/// Enabled whenever the swapchain's [`Self::uses`] exclude shader writes (`Storage`), avoiding the offscreen backing
-	/// allocation and presentation copy.
-	pub direct_drawable: bool,
+	/// Each sequence keeps its own choice because a late-bound drawable can support storage writes
+	/// while another sequence still uses its proxy.
+	pub direct_drawable: [bool; MAX_FRAMES_IN_FLIGHT],
 	/// The proxy image each frame sequence renders into when [`Self::direct_drawable`] is `false` or when an immediate
 	/// window yields no drawable. A sequence gets its image the first time it falls back at a nonzero extent.
 	pub images: [Option<ImageHandle>; MAX_FRAMES_IN_FLIGHT],
 	pub uses: crate::Uses,
 	pub extent: Extent,
-	/// The `presentedTime` of the last drawable shown on screen, as `f64` bits. Zero means nothing was presented yet.
-	/// Metal publishes it through a presented handler on an arbitrary thread shortly after the display shows the
-	/// frame, so the value is shared atomically and may lag one acquisition behind.
-	pub last_presented_time: Arc<AtomicU64>,
+	/// Host timestamp (`CACurrentMediaTime`) when each frame sequence reserved its swapchain slot after the GPU reuse
+	/// wait, copied by value into the drawable's presented handler at presentation time.
+	pub reserved_at: [f64; MAX_FRAMES_IN_FLIGHT],
+	/// Lock-free presentation timestamps and feedback ring shared with Metal's `addPresentedHandler` callback threads.
+	pub presentation: Arc<PresentationState>,
 	/// The `last_presented_time` bits last converted to an `Instant`, with the result. Converting reads two clocks,
 	/// so converting an unchanged presented time again would land on a slightly different instant.
 	pub presented_instant: Option<(u64, std::time::Instant)>,
@@ -375,6 +502,9 @@ pub(crate) struct Swapchain {
 	/// The drawable each frame sequence acquired for this frame: rendered into directly when [`Self::direct_drawable`]
 	/// is `true`, or copied into at presentation otherwise.
 	pub drawables: [Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>; MAX_FRAMES_IN_FLIGHT],
+	/// Monotonic generation per frame sequence, incremented whenever that sequence's active drawable or proxy image
+	/// changes so bound descriptor sets can refresh their swapchain entries lazily.
+	pub drawable_generation: [u64; MAX_FRAMES_IN_FLIGHT],
 }
 
 impl Swapchain {
@@ -383,7 +513,74 @@ impl Swapchain {
 	pub(crate) fn direct_texture(&self, sequence: usize) -> Option<Retained<ProtocolObject<dyn mtl::MTLTexture>>> {
 		self.drawables[sequence]
 			.as_ref()
-			.filter(|_| self.direct_drawable)
+			.filter(|_| self.direct_drawable[sequence])
 			.map(|drawable| drawable.texture())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::atomic::Ordering;
+	use std::time::Duration;
+
+	use super::{PRESENTATION_FEEDBACK_CAPACITY, PresentationState};
+
+	#[test]
+	fn presentation_state_ring_records_shown_dropped_and_drops_overflow_without_blocking() {
+		let state = PresentationState::new();
+		// Before enabling feedback, only `last_presented_time` updates.
+		state.record(1, 10.0, 9.95);
+		assert_eq!(f64::from_bits(state.last_presented_time.load(Ordering::Acquire)), 10.0);
+		assert_eq!(state.pop_feedback(), None);
+
+		state.enable_feedback();
+		state.record(2, 10.050, 10.000);
+		state.record(3, 0.0, 10.016);
+		// Out-of-order older presented time never moves `last_presented_time` backward.
+		state.record(4, 10.020, 10.000);
+		assert_eq!(f64::from_bits(state.last_presented_time.load(Ordering::Acquire)), 10.050);
+
+		let (frame, latency) = state.pop_feedback().unwrap();
+		assert_eq!(frame, 2);
+		assert_eq!(latency.unwrap().as_millis(), 50);
+		assert_eq!(state.pop_feedback(), Some((3, None)));
+		let (frame, latency) = state.pop_feedback().unwrap();
+		assert_eq!(frame, 4);
+		assert_eq!(latency.unwrap().as_millis(), 20);
+		assert_eq!(state.pop_feedback(), None);
+
+		// Overflow past ring capacity drops new entries rather than blocking producers.
+		for frame in 0..(PRESENTATION_FEEDBACK_CAPACITY as u64 + 4) {
+			state.record(100 + frame, 20.0 + frame as f64 * 0.016, 20.0 + frame as f64 * 0.016 - 0.010);
+		}
+		let drained: Vec<_> = std::iter::from_fn(|| state.pop_feedback()).collect();
+		assert_eq!(drained.len(), PRESENTATION_FEEDBACK_CAPACITY);
+		assert_eq!(drained.first().unwrap().0, 100);
+		assert_eq!(drained.last().unwrap().0, 100 + PRESENTATION_FEEDBACK_CAPACITY as u64 - 1);
+	}
+
+	#[test]
+	fn presentation_state_ring_accepts_concurrent_producers() {
+		let state = PresentationState::new();
+		state.enable_feedback();
+		std::thread::scope(|scope| {
+			for worker in 0..4u64 {
+				let state = &state;
+				scope.spawn(move || {
+					for i in 0..4u64 {
+						let frame = worker * 10 + i;
+						state.record(frame, 5.0 + (frame as f64) * 0.001, 5.0);
+					}
+				});
+			}
+		});
+		let mut frames: Vec<_> = std::iter::from_fn(|| state.pop_feedback())
+			.map(|(frame, latency)| {
+				assert!(latency.is_some_and(|d| d <= Duration::from_secs(1)));
+				frame
+			})
+			.collect();
+		frames.sort_unstable();
+		assert_eq!(frames.len(), PRESENTATION_FEEDBACK_CAPACITY);
 	}
 }

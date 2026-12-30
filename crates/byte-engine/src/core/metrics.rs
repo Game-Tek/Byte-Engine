@@ -79,6 +79,15 @@ pub enum MetricKind {
 	Gpu,
 }
 
+/// What the main window's drawable reported after presentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presentation {
+	/// Time from swapchain reservation after the frame-slot wait to actual display.
+	Shown(Duration),
+	/// The presentation callback reported that the compositor skipped this drawable.
+	Dropped,
+}
+
 /// The `TickSample` struct holds everything one tick measured, with each metric at its registered index.
 #[derive(Clone)]
 pub struct TickSample {
@@ -92,6 +101,8 @@ pub struct TickSample {
 	pub delta: Duration,
 	/// Whether a window acquired a swapchain image this tick, so the frame can reach the screen.
 	pub presented: bool,
+	/// Asynchronous Metal feedback. Absent on other backends and until the renderer receives a result.
+	pub presentation: Option<Presentation>,
 	values: [u64; METRIC_CAPACITY],
 }
 
@@ -207,6 +218,18 @@ impl Metrics {
 	///
 	/// The sample is dropped when that tick already left the ring.
 	pub fn set_gpu(&self, frame: u64, metric: MetricId, duration: Duration) {
+		self.update_frame(frame, |sample| sample.values[metric.index()] = duration.as_nanos() as u64);
+	}
+
+	/// The display can report a frame after GPU completion. Update its retained row independently.
+	#[cfg(any(target_os = "macos", test))]
+	pub(crate) fn set_presentation(&self, frame: u64, latency: Option<Duration>) {
+		self.update_frame(frame, |sample| {
+			sample.presentation = Some(latency.map_or(Presentation::Dropped, Presentation::Shown));
+		});
+	}
+
+	fn update_frame(&self, frame: u64, update: impl FnOnce(&mut TickSample)) {
 		let mut inner = self.inner.lock();
 		let next = inner.next;
 		// Walk newest-first across the wrap boundary so recent frames are found in 1–3 steps.
@@ -217,12 +240,12 @@ impl Metrics {
 			.chain(wrapped_tail.iter_mut().rev())
 			.find(|sample| sample.frame == Some(frame))
 		{
-			sample.values[metric.index()] = duration.as_nanos() as u64;
+			update(sample);
 		}
 	}
 
 	/// Marks renderer frame `frame` and every earlier frame as complete, after its GPU values were stored with
-	/// [`Self::set_gpu`], so readers of [`Self::updates`] know its tick's row is final.
+	/// [`Self::set_gpu`], so readers of [`Self::updates`] know its GPU measurements are final.
 	pub fn complete_frame(&self, frame: u64) {
 		let mut inner = self.inner.lock();
 		inner.completed_frames = inner.completed_frames.max(frame + 1);
@@ -244,6 +267,7 @@ impl Metrics {
 				time: clock.time,
 				delta: clock.delta,
 				presented: clock.presented,
+				presentation: None,
 				values: [ABSENT; METRIC_CAPACITY],
 			};
 			for (index, registration) in inner.registrations.iter().enumerate() {
@@ -262,6 +286,7 @@ impl Metrics {
 			sample.time = clock.time;
 			sample.delta = clock.delta;
 			sample.presented = clock.presented;
+			sample.presentation = None;
 			sample.values.fill(ABSENT);
 			for (index, registration) in registrations.iter().enumerate() {
 				if registration.kind == MetricKind::Cpu {
@@ -410,12 +435,20 @@ impl Sample {
 
 impl Serialize for Sample {
 	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-		let mut row = serializer.serialize_map(Some(7))?;
+		let mut row = serializer.serialize_map(Some(7 + usize::from(self.sample.presentation.is_some())))?;
 		row.serialize_entry("tick", &self.sample.tick)?;
 		row.serialize_entry("frame", &self.sample.frame)?;
 		row.serialize_entry("time", &milliseconds(self.sample.time))?;
 		row.serialize_entry("dt", &milliseconds(self.sample.delta))?;
 		row.serialize_entry("presented", &self.sample.presented)?;
+		// Omitted means no feedback yet. Null means the drawable was explicitly dropped.
+		if let Some(result) = self.sample.presentation {
+			let latency = match result {
+				Presentation::Shown(duration) => Some(milliseconds(duration)),
+				Presentation::Dropped => None,
+			};
+			row.serialize_entry("reservationToDisplay", &latency)?;
+		}
 		for kind in [MetricKind::Cpu, MetricKind::Gpu] {
 			let key = match kind {
 				MetricKind::Cpu => "cpu",
@@ -643,6 +676,29 @@ mod tests {
 			delta: Duration::from_micros(16_667),
 			presented,
 		}
+	}
+
+	#[test]
+	fn display_feedback_follows_frame_identity_and_expires_with_the_tick() {
+		let metrics = Metrics::new();
+		for tick in 0..3 {
+			metrics.end_tick(TickClock {
+				frame: Some(tick + 7),
+				..clock(tick, true)
+			});
+		}
+		metrics.complete_frame(9);
+		metrics.set_presentation(8, None);
+		metrics.set_presentation(7, Some(Duration::from_micros(16_500)));
+		let rows = serde_json::to_value(metrics.ticks_since(None)).unwrap();
+		assert_eq!(rows[0]["reservationToDisplay"], 16.5);
+		assert!(rows[1].get("reservationToDisplay").unwrap().is_null());
+		assert!(rows[2].get("reservationToDisplay").is_none());
+		for tick in 3..TICK_CAPACITY as u64 + 2 {
+			metrics.end_tick(clock(tick + 10, true));
+		}
+		metrics.set_presentation(7, None);
+		assert!(metrics.ticks_since(None).iter().all(|row| row.tick().presentation.is_none()));
 	}
 
 	#[test]

@@ -2,7 +2,6 @@
 unsafe extern "C" {}
 
 use std::ptr::NonNull;
-use std::sync::atomic::AtomicU64;
 
 use ::utils::Extent;
 use ::utils::hash::HashMap;

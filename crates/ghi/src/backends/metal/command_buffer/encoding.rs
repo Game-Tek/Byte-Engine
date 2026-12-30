@@ -26,9 +26,9 @@ impl CommandBufferRecording<'_> {
 	/// Returns the GPU address of an argument buffer that holds `set_handle` as it is now, and keeps the buffer until
 	/// the command completes.
 	///
-	/// A set keeps the buffer of its last encoding, so binding an unchanged set costs nothing, whichever pipeline
-	/// reads it. A changed set is copied over that buffer when no command reads it any more, and into a new buffer
-	/// otherwise.
+	/// A set keeps a small ring of reusable `MTLBuffer` snapshots, so binding an unchanged set costs nothing, and
+	/// modifying a set while an earlier command still reads the previous snapshot reuses an idle buffer from the ring
+	/// instead of allocating a new `MTLBuffer` and dirtying queue residency.
 	///
 	/// The set keeps the resources it names alive and resident itself, see [`DescriptorSet`], so the command retains
 	/// none of them. Samplers live as long as the context.
@@ -52,18 +52,24 @@ impl CommandBufferRecording<'_> {
 			unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), buffer.contents().as_ptr().cast::<u64>(), words.len()) };
 		};
 
-		// Commands hold the buffers they read, so a buffer nothing else holds is read by no command.
-		match descriptor_set
-			.argument_buffer
-			.as_mut()
-			.map(|snapshot| (snapshot.version, std::sync::Arc::get_mut(snapshot)))
+		// Prefer an already-current snapshot, then any idle snapshot in the ring, allocating only when every existing
+		// snapshot is still held by an in-flight command.
+		let slot_index = if let Some(index) = descriptor_set
+			.argument_buffers
+			.iter()
+			.position(|snapshot| snapshot.version == version)
 		{
-			Some((current, _)) if current == version => {}
-			Some((_, Some(snapshot))) => {
-				copy_words(&snapshot.buffer);
-				snapshot.version = version;
-			}
-			_ => {
+			index
+		} else if let Some((index, snapshot)) = descriptor_set
+			.argument_buffers
+			.iter_mut()
+			.enumerate()
+			.find_map(|(index, snapshot)| std::sync::Arc::get_mut(snapshot).map(|snapshot| (index, snapshot)))
+		{
+			copy_words(&snapshot.buffer);
+			snapshot.version = version;
+			index
+		} else {
 				let length = std::mem::size_of_val(words.as_slice()).max(std::mem::size_of::<u64>());
 				let buffer = device
 					.metal_device
@@ -75,20 +81,18 @@ impl CommandBufferRecording<'_> {
 					buffer.setLabel(Some(&NSString::from_str(descriptor_set.layout.name())));
 				}
 				copy_words(&buffer);
-				descriptor_set.argument_buffer = Some(std::sync::Arc::new(ArgumentBufferSnapshot {
-					version,
-					address: buffer.gpuAddress(),
-					buffer,
-				}));
-				descriptor_set.argument_buffer_reader = None;
-			}
-		}
-		let snapshot = descriptor_set
-			.argument_buffer
-			.as_ref()
-			.expect("Metal argument buffer is missing. The most likely cause is that its encoding did not store it.");
+			let index = descriptor_set.argument_buffers.len();
+			descriptor_set.argument_buffers.push(std::sync::Arc::new(ArgumentBufferSnapshot {
+				version,
+				address: buffer.gpuAddress(),
+				buffer,
+			}));
+			index
+		};
+
+		let snapshot = &descriptor_set.argument_buffers[slot_index];
 		// Binding the set again in this recording, as each pipeline that reads it does, retains nothing.
-		let reader = Some((commit.queue_handle, command_buffer.serial()));
+		let reader = Some((slot_index, commit.queue_handle, command_buffer.serial()));
 		if descriptor_set.argument_buffer_reader != reader {
 			command_buffer.retain_argument_buffer(snapshot);
 			descriptor_set.argument_buffer_reader = reader;
@@ -333,11 +337,55 @@ impl CommandBufferRecording<'_> {
 		state.pipeline = Some(pipeline_handle);
 	}
 
+	/// Refreshes any swapchain-bound entries in `set_handle` lazily when this recording binds the set, and retains the
+	/// active swapchain texture only on this command buffer's queue.
+	///
+	/// Passes that never bind a swapchain descriptor set (including render-target-only terminal passes and idle overlay
+	/// sets) skip this completely, and compute queues never pin swapchain drawables.
+	fn refresh_swapchain_descriptors(&mut self, set_handle: DescriptorSetHandle) {
+		let descriptor_set = self.commit.descriptor_sets.resource_mut(set_handle);
+		if descriptor_set.swapchain_elements.is_empty() {
+			return;
+		}
+		let sequence = descriptor_set.sequence as usize;
+		let mut changed = false;
+		for (word, _, swapchain_handle, encoded_generation) in &mut descriptor_set.swapchain_elements {
+			let swapchain = &self.device.swapchains[swapchain_handle.index() as usize];
+			let generation = swapchain.drawable_generation[sequence];
+			let resource_id = if swapchain.direct_drawable[sequence] {
+				if let Some(drawable) = &swapchain.drawables[sequence] {
+					self.command_buffer.retain_drawable(drawable.as_ref());
+					resources::state::resource_id(drawable.texture().gpuResourceID())
+				} else {
+					0
+				}
+			} else if let Some(image) = swapchain.images[sequence] {
+				let texture = &self.device.images.resource(image).texture;
+				self.command_buffer.retain_allocation(&**texture);
+				resources::state::resource_id(texture.gpuResourceID())
+			} else {
+				0
+			};
+			if *encoded_generation != generation || descriptor_set.words[*word] != resource_id {
+				descriptor_set.words[*word] = resource_id;
+				*encoded_generation = generation;
+				changed = true;
+			}
+		}
+		if changed {
+			descriptor_set.version = descriptor_set.version.wrapping_add(1);
+		}
+	}
+
 	/// Binds descriptor sets once per pipeline, set version, and native encoder.
 	fn apply_bound_descriptors(&mut self) {
-		// Refreshing the retained-set versions makes writes made after a logical bind visible before execution.
-		for (handle, version) in &mut self.bound_descriptor_sets {
-			*version = self.commit.descriptor_sets.resource(*handle).version;
+		// Refreshing swapchain-bound entries lazily and updating retained-set versions makes writes and new drawables
+		// visible before execution without rewriting idle descriptor sets during drawable acquisition.
+		let count = self.bound_descriptor_sets.len();
+		for index in 0..count {
+			let handle = self.bound_descriptor_sets[index].0;
+			self.refresh_swapchain_descriptors(handle);
+			self.bound_descriptor_sets[index].1 = self.commit.descriptor_sets.resource(handle).version;
 		}
 		let pipeline_handle = self.bound_pipeline.expect(
 			"No pipeline bound. The most likely cause is that a draw or dispatch was recorded before binding a pipeline.",

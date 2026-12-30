@@ -283,6 +283,8 @@ impl NodeWork {
 
 /// One post-scene graph node with the metadata needed to record and capture it.
 struct PassNode {
+	/// The terminal pass writes directly to the window or render image.
+	terminal: bool,
 	work: NodeWork,
 	sink: SinkId,
 	/// Frame step this node records as; [`RenderNode::Over`] runs after the final target is filled.
@@ -536,6 +538,82 @@ impl GraphState {
 	}
 }
 
+/// The `PostAcquireStart` struct captures synchronized host wall time and main-thread CPU time right before taking a
+/// macOS display-link drawable so [`PostAcquireWatchdog`] can separate genuine CPU work from off-CPU stalls after
+/// presentation returns.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct PostAcquireStart {
+	/// Core Animation host time in seconds (`CACurrentMediaTime`, matching `MTLDrawable.presentedTime`).
+	wall_s: f64,
+	/// Main-thread on-CPU execution time in nanoseconds (`CLOCK_THREAD_CPUTIME_ID`).
+	cpu_ns: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl PostAcquireStart {
+	/// Samples host wall time and main-thread CPU time together with zero allocations and zero locks.
+	fn now() -> Self {
+		let (wall_s, cpu_ns) = ghi::implementation::Context::sample_host_and_thread_cpu_time();
+		Self { wall_s, cpu_ns }
+	}
+}
+
+/// The `PostAcquireWatchdog` struct tracks wall time against main-thread CPU time across the macOS post-acquire
+/// critical section (`take_drawable` → composition recording → Metal commit → `present`).
+///
+/// Comparing the two metrics distinguishes CPU work from off-CPU blocking without Instruments attached:
+/// - High `Renderer::post_acquire_wall` with high `Renderer::post_acquire_cpu` indicates real CPU cost in drawable
+///   binding, command recording, or Metal submission.
+/// - High `Renderer::post_acquire_wall` with low `Renderer::post_acquire_cpu` indicates the main thread went off-CPU
+///   while holding a live drawable (OS preemption, AppKit/WindowServer IPC wait, mutex contention, or blocking I/O).
+///
+/// Sampling runs only outside the drawable-held work: [`PostAcquireStart::now`] runs right before `take_drawable`, and
+/// [`Self::record`] runs only after `execute_frame` / `present()` returns, writing into [`Metrics::add_cpu`]'s
+/// lock-free atomic accumulators for later flush at `Metrics::end_tick`.
+#[cfg(target_os = "macos")]
+struct PostAcquireWatchdog {
+	wall_metric: Option<MetricId>,
+	cpu_metric: Option<MetricId>,
+}
+
+#[cfg(target_os = "macos")]
+impl PostAcquireWatchdog {
+	/// Registers the wall-clock and thread-CPU metrics once during renderer construction.
+	fn new(metrics: &Metrics) -> Self {
+		Self {
+			wall_metric: metrics.register(MetricKind::Cpu, "Renderer::post_acquire_wall"),
+			cpu_metric: metrics.register(MetricKind::Cpu, "Renderer::post_acquire_cpu"),
+		}
+	}
+
+	/// Computes elapsed wall and thread-CPU durations since `start` and publishes both into `metrics`'s lock-free
+	/// accumulators. Call immediately after `execute_frame` (and therefore `drawable.present()`) returns.
+	fn record(&self, metrics: &Metrics, start: PostAcquireStart) {
+		let end = PostAcquireStart::now();
+		let wall = std::time::Duration::try_from_secs_f64((end.wall_s - start.wall_s).max(0.0)).unwrap_or_default();
+		if let Some(metric) = self.wall_metric {
+			metrics.add_cpu(metric, wall);
+		}
+		if let Some(metric) = self.cpu_metric {
+			metrics.add_cpu(metric, std::time::Duration::from_nanos(end.cpu_ns.saturating_sub(start.cpu_ns)));
+		}
+	}
+}
+
+/// Pre-filtered indices of window composition passes, tail copies/debug views, and scene-cache commands partitioned
+/// before `submit_scene()` so the post-acquire composition batch iterates tiny slices with zero scanning, logging, or
+/// tracing overhead.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct DeferredComposition {
+	before_over_passes: SmallVec<[usize; 4]>,
+	before_over_tails: SmallVec<[usize; 4]>,
+	cache_commands: SmallVec<[usize; 2]>,
+	over_passes: SmallVec<[usize; 4]>,
+	over_tails: SmallVec<[usize; 4]>,
+}
+
 /// Owns graphics queues, render targets, scene [`PipelineManager`]s, and per-sink [`RenderPass`]es.
 /// Prefer `crate::application::graphics::GraphicsApplication` to compose it with compilation servers and resources.
 pub struct Renderer {
@@ -606,6 +684,14 @@ pub struct Renderer {
 	main_window: Option<SinkId>,
 	/// The windowing connection that pumps every window's events. Declared after `graph` so sinks drop first.
 	app: Option<ghi::platform::window::App>,
+	#[cfg(target_os = "macos")]
+	reserved_window: Option<ghi::platform::window::WindowId>,
+	#[cfg(target_os = "macos")]
+	last_display_target: Option<std::time::Instant>,
+	#[cfg(target_os = "macos")]
+	post_acquire_watchdog: PostAcquireWatchdog,
+	/// Window events received between scene submission and composition belong to the next tick.
+	pending_events: VecDeque<ghi::platform::window::Event>,
 }
 
 impl Drop for Renderer {
@@ -708,12 +794,21 @@ impl Renderer {
 		let frame_counter = metrics
 			.register(MetricKind::Gpu, "frame")
 			.map(|metric| (context.create_counter(Some("Frame"), ghi::CounterKind::Timing), metric));
+		#[cfg(target_os = "macos")]
+		let post_acquire_watchdog = PostAcquireWatchdog::new(&metrics);
 
 		let renderer = Renderer {
 			started_frame_count: 0,
 
 			main_window: None,
 			app: None,
+			#[cfg(target_os = "macos")]
+			reserved_window: None,
+			#[cfg(target_os = "macos")]
+			last_display_target: None,
+			#[cfg(target_os = "macos")]
+			post_acquire_watchdog,
+			pending_events: VecDeque::new(),
 			acquisitions: (0, SmallVec::with_capacity(16)),
 			present_interval: None,
 			target_frame_interval: None,
@@ -1057,6 +1152,8 @@ impl Renderer {
 		let swapchain_format = self.graph.context.swapchain_format();
 		let tile_output_uses = crate::rendering::render_pass::simple_tile::output_uses(&self.graph.context);
 		let mut completed_frame = None;
+		#[cfg(target_os = "macos")]
+		let mut post_acquire_start = None;
 
 		{
 			let _span = debug_span!("Renderer::queue_execute").entered();
@@ -1585,12 +1682,60 @@ impl Renderer {
 
 				drop(prepare_frame_work);
 
-				let _record_span = debug_span!("Renderer::record_commands", sinks = sinks.len()).entered();
+				let record_span = debug_span!("Renderer::record_commands", sinks = sinks.len()).entered();
+				#[cfg(target_os = "macos")]
+				let reserved = match (self.reserved_window, swapchains.first()) {
+					(Some(window), Some(SinkFrame::Acquired(key, extent, swapchain, _))) => {
+						Some((window, *key, *extent, *swapchain))
+					}
+					_ => None,
+				};
+				#[cfg(target_os = "macos")]
+				let defer = reserved.is_some();
+				#[cfg(not(target_os = "macos"))]
+				let defer = false;
+
+				// Pre-partition deferred window composition items before `submit_scene()` so the post-acquire closure
+				// iterates tiny pre-filtered slices with no filtering scans, tracing spans, logging, or allocations.
+				#[cfg(target_os = "macos")]
+				let deferred_composition = if defer {
+					let mut batch = DeferredComposition::default();
+					for (index, (_, node, sink, _)) in render_pass_commands.iter().enumerate() {
+						if matches!(swapchains[*sink], SinkFrame::Image(..)) {
+							continue;
+						}
+						let pass = &self.graph.pass_nodes[*node];
+						if pass.node.is_over() {
+							batch.over_passes.push(index);
+						} else if pass.terminal {
+							batch.before_over_passes.push(index);
+						}
+					}
+					for (index, (_, sink, node)) in tail_commands.iter().enumerate() {
+						if matches!(swapchains[*sink], SinkFrame::Image(..)) {
+							continue;
+						}
+						if *node == RenderNode::DebugView {
+							batch.over_tails.push(index);
+						} else {
+							batch.before_over_tails.push(index);
+						}
+					}
+					for (index, (_, sink)) in cache_commands.iter().enumerate() {
+						if !matches!(swapchains[*sink], SinkFrame::Image(..)) {
+							batch.cache_commands.push(index);
+						}
+					}
+					batch
+				} else {
+					DeferredComposition::default()
+				};
+
 				frame_schedule.execute_frame(
 					plan,
 					graphics_queue_handle,
 					compute_queue_handle,
-					&present_keys,
+					if defer { &[] } else { &present_keys },
 					async_compute_enabled,
 					|command_buffer_recording| {
 						if let Some((counter, _)) = frame_counter {
@@ -1613,10 +1758,12 @@ impl Renderer {
 							let in_phase = |sink: SinkId, images: bool| matches!(swapchains[sink], SinkFrame::Image(..)) == images;
 							// Overlays that draw over a sink's final target record after the node or copy that fills it.
 							for (images, over) in [(true, false), (true, true), (false, false), (false, true)] {
-								for (commands, render_pass_id, sink, counter) in render_pass_commands
-									.iter()
-									.filter(|(_, node, sink, _)| {
-										in_phase(*sink, images) && self.graph.pass_nodes[*node].node.is_over() == over
+								for (commands, render_pass_id, sink, counter) in
+									render_pass_commands.iter().filter(|(_, node, sink, _)| {
+										let pass = &self.graph.pass_nodes[*node];
+										in_phase(*sink, images)
+											&& pass.node.is_over() == over
+											&& !(defer && !images && (pass.terminal || over))
 									}) {
 									let node = self.graph.pass_nodes[*render_pass_id].node;
 									let counter = counter.as_ref().map(|(counter, _)| *counter);
@@ -1624,6 +1771,9 @@ impl Renderer {
 									capture_at(command_buffer_recording, CapturePoint::AfterPass(*render_pass_id));
 								}
 								// Presentation copies fill the final target before overlays; debug views tile last.
+								if defer && !images {
+									continue;
+								}
 								let tails = tail_commands
 									.iter()
 									.filter(|(_, sink, node)| in_phase(*sink, images) && (*node == RenderNode::DebugView) == over);
@@ -1640,15 +1790,103 @@ impl Renderer {
 						}
 
 						// Final captures remain after every pass; duplicate requests receive independent transfer handles.
+						if defer {
+							return;
+						}
 						capture_at(command_buffer_recording, CapturePoint::Final);
 						if let Some((counter, _)) = frame_counter {
 							command_buffer_recording.end_counter(counter);
 						}
 					},
 				);
+				// Close the scene recording span before waiting for the display link so tracing does not stay open
+				// across the wake wait or fire subscriber hooks inside the drawable-held presentation window.
+				drop(record_span);
+
+				#[cfg(target_os = "macos")]
+				if let Some((window, key, extent, swapchain)) = reserved {
+					// Only the terminal pass and overlays need a drawable. Let the GPU run everything
+					// else while the app waits for the next display update.
+					plan.submit_scene();
+					let Some(app) = self.app.as_mut() else {
+						return SmallVec::new();
+					};
+					let context = plan.frame().device();
+					let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+					// Exit the run loop as soon as the display link delivers a drawable instead of draining queued
+					// AppKit events; remaining events and post-poll UI work run on the next tick after `present()`.
+					if !context.swapchain_ready(swapchain) && app.is_visible(window) {
+						self.pending_events
+							.extend(app.wait_for_wake(deadline, || context.swapchain_ready(swapchain)));
+					}
+					// The window can resize or become hidden during the wait. Keep the scene submission
+					// in the frame synchronizer even when no drawable can accept this composition.
+					self.last_display_target = None;
+					if !app.is_visible(window) || app.extent(window) != Some(extent) {
+						return SmallVec::new();
+					}
+					// Arm the wall-vs-thread-CPU watchdog right before acquiring the drawable; it stops immediately
+					// after `execute_frame` (and `drawable.present()`) returns.
+					let watchdog_start = PostAcquireStart::now();
+					let Some(target) = context.take_drawable(key) else {
+						return SmallVec::new();
+					};
+					post_acquire_start = Some(watchdog_start);
+					self.last_display_target = Some(target);
+					plan.graphics(
+						graphics_queue_handle,
+						Some("Window Composition"),
+						&[],
+						&present_keys,
+						|recording| {
+							let mut record_passes =
+								|recording: &mut ghi::implementation::CommandBufferRecording, indices: &[usize]| {
+									for &index in indices {
+										let (commands, render_pass_id, sink, counter) = &render_pass_commands[index];
+										let node = self.graph.pass_nodes[*render_pass_id].node;
+										let counter = counter.as_ref().map(|(counter, _)| *counter);
+										record_node(recording, &first_uses, *sink, node, commands, counter);
+										record_captures(
+											recording,
+											&screenshot_captures,
+											&mut screenshot_transfers,
+											CapturePoint::AfterPass(*render_pass_id),
+										);
+									}
+								};
+							record_passes(recording, &deferred_composition.before_over_passes);
+							for &index in &deferred_composition.before_over_tails {
+								let (command, sink, node) = &tail_commands[index];
+								record_node(recording, &first_uses, *sink, *node, &[*command], None);
+							}
+							for &index in &deferred_composition.cache_commands {
+								let (command, _) = &cache_commands[index];
+								command(recording);
+							}
+							record_passes(recording, &deferred_composition.over_passes);
+							for &index in &deferred_composition.over_tails {
+								let (command, sink, node) = &tail_commands[index];
+								record_node(recording, &first_uses, *sink, *node, &[*command], None);
+							}
+							record_captures(
+								recording,
+								&screenshot_captures,
+								&mut screenshot_transfers,
+								CapturePoint::Final,
+							);
+							if let Some((counter, _)) = frame_counter {
+								recording.end_counter(counter);
+							}
+						},
+					);
+				}
 
 				present_keys
 			});
+		}
+		#[cfg(target_os = "macos")]
+		if let Some(start) = post_acquire_start {
+			self.post_acquire_watchdog.record(&self.graph.metrics, start);
 		}
 		if let Some(completed_frame) = completed_frame {
 			self.publish_gpu_metrics(completed_frame.frame_index());

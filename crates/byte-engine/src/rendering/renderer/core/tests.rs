@@ -112,3 +112,30 @@ fn a_window_without_a_camera_belongs_to_no_scene() {
 	assert_eq!(scene_order(&sinks, 1), SceneId::WORLD.index());
 	assert_eq!(scene_order(&sinks, 0), usize::MAX);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn post_acquire_watchdog_distinguishes_off_cpu_blocking_from_thread_cpu() {
+	let metrics = crate::core::metrics::Metrics::new();
+	let watchdog = super::PostAcquireWatchdog::new(&metrics);
+	let start = super::PostAcquireStart::now();
+	// Sleeping puts the thread off-CPU, so elapsed wall time must clearly exceed thread CPU time.
+	std::thread::sleep(std::time::Duration::from_millis(20));
+	watchdog.record(&metrics, start);
+	metrics.end_tick(crate::core::metrics::TickClock {
+		tick: 0,
+		frame: Some(0),
+		time: std::time::Duration::from_millis(20),
+		delta: std::time::Duration::from_millis(20),
+		presented: true,
+	});
+	let rows = serde_json::to_value(metrics.ticks_since(None)).unwrap();
+	let cpu_map = rows[0]["cpu"].as_object().unwrap();
+	let wall_ms = cpu_map["Renderer::post_acquire_wall"].as_f64().unwrap();
+	let thread_cpu_ms = cpu_map["Renderer::post_acquire_cpu"].as_f64().unwrap();
+	assert!(wall_ms >= 15.0, "expected >=15 ms wall time, got {wall_ms} ms");
+	assert!(
+		wall_ms > thread_cpu_ms + 10.0,
+		"expected wall ({wall_ms} ms) to exceed thread CPU ({thread_cpu_ms} ms) during sleep"
+	);
+}

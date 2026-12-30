@@ -357,6 +357,7 @@ impl GraphState {
 		self.adopt_stage_counters(stage_counters, sink_id);
 		let counter = self.create_gpu_counter("pass", name, sink_id);
 		self.pass_nodes.push(PassNode {
+			terminal: place == MainPlace::Terminal,
 			work,
 			sink: sink_id,
 			node,

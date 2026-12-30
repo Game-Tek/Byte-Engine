@@ -4,6 +4,82 @@ use objc2_metal::MTLTexture as _;
 use super::super::*;
 
 impl Context {
+	/// Samples Core Animation host wall time (`CACurrentMediaTime`, in seconds) alongside the calling thread's on-CPU
+	/// execution time (`CLOCK_THREAD_CPUTIME_ID`, in nanoseconds).
+	///
+	/// Bracketing the post-acquire window (`take_drawable` → composition recording → `present`) with this pair
+	/// separates genuine CPU work from off-CPU blocking (OS preemption, AppKit contention, lock waits, or I/O) without
+	/// requiring `unsafe` code in higher layers.
+	pub fn sample_host_and_thread_cpu_time() -> (f64, u64) {
+		// Darwin `<_time.h>` ABI constant for `_CLOCK_THREAD_CPUTIME_ID`.
+		const CLOCK_THREAD_CPUTIME_ID: u32 = 16;
+		unsafe extern "C" {
+			fn clock_gettime_nsec_np(clock_id: u32) -> u64;
+		}
+		let wall_s = objc2_quartz_core::CACurrentMediaTime();
+		// SAFETY: `clock_gettime_nsec_np` is a thread-safe Darwin libSystem read that takes a clock ID by value.
+		let thread_cpu_ns = unsafe { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) };
+		(wall_s, thread_cpu_ns)
+	}
+
+	/// Starts collecting presentation results and drains the ones received since the last poll without locking.
+	/// Each result identifies the submitted frame and the time from reserving its slot after the GPU
+	/// reuse wait until display. A dropped drawable reports no duration. Poll before each acquisition.
+	pub fn presentation_feedback(
+		&mut self,
+		handle: crate::SwapchainHandle,
+	) -> impl Iterator<Item = (u64, Option<std::time::Duration>)> + '_ {
+		let presentation = &self.swapchains[handle.index() as usize].presentation;
+		presentation.enable_feedback();
+		std::iter::from_fn(move || presentation.pop_feedback())
+	}
+
+	/// Whether this window can render its last pass directly into a display-link drawable.
+	pub fn can_defer_drawable(&self, handle: crate::SwapchainHandle) -> bool {
+		let swapchain = &self.swapchains[handle.index() as usize];
+		swapchain.display_link.is_some()
+	}
+
+	/// Reserves the frame slot and reports its extent without consuming a display update.
+	/// Call [`Self::take_drawable`] before recording any work that accesses the window.
+	pub fn reserve_drawable(
+		&mut self,
+		frame: crate::submission::queue::FrameRequest<'_>,
+		handle: crate::SwapchainHandle,
+	) -> Option<crate::submission::frame::SwapchainAcquisition> {
+		if !self.can_defer_drawable(handle) {
+			return None;
+		}
+		let sequence = graphics_hardware_interface::FrameKey::new(frame.index, self.frames).sequence_index;
+		let sync = super::super::synchronizer_for_sequence(&self.synchronizers, frame.synchronizer, sequence);
+		self.wait_for_private_synchronizer(sync);
+		self.acquire_swapchain_image_for_sequence(sequence, handle, true)
+	}
+
+	/// Binds the pending drawable to a reserved sequence. Drop stale updates after a resize.
+	pub fn take_drawable(&mut self, key: crate::PresentKey) -> Option<std::time::Instant> {
+		let swapchain = &mut self.swapchains[key.swapchain.index() as usize];
+		let update = swapchain.display_link.as_ref()?.take()?;
+		let drawable = update.drawable();
+		let texture = drawable.texture();
+		if texture.width() != swapchain.extent.width() as usize || texture.height() != swapchain.extent.height() as usize {
+			return None;
+		}
+		let target = host_time_to_instant(update.targetPresentationTimestamp())?;
+		// All drawable accesses are in the final graphics batch, behind waitForDrawable.
+		// A non-framebuffer-only drawable can support the debug overlay's compute writes.
+		let sequence = key.sequence_index as usize;
+		let direct = !swapchain.uses.intersects(Uses::Storage) || texture.usage().contains(mtl::MTLTextureUsage::ShaderWrite);
+		swapchain.direct_drawable[sequence] = direct;
+		swapchain.drawables[sequence] = Some(drawable);
+		swapchain.drawable_generation[sequence] = swapchain.drawable_generation[sequence].wrapping_add(1);
+		if !direct {
+			let extent = swapchain.extent;
+			self.update_swapchain_images(key.swapchain, extent);
+		}
+		Some(target)
+	}
+
 	/// Prepares `swapchain_handle` for the frame of `sequence_index` and returns the key that presents it.
 	///
 	/// A display-synced swapchain takes the update its display link delivered during the window event wait, keeps its
@@ -16,23 +92,27 @@ impl Context {
 		&mut self,
 		sequence_index: u8,
 		swapchain_handle: graphics_hardware_interface::SwapchainHandle,
+		defer: bool,
 	) -> Option<crate::submission::frame::SwapchainAcquisition> {
 		// Update the layer extent here so drawables taken at acquisition or submission already have the frame's size.
 		// update_layer_extent only calls setDrawableSize when the size actually changed, avoiding unnecessary drawable
 		// pool invalidation.
 		let swapchain = &mut self.swapchains[swapchain_handle.index() as usize];
+		swapchain.reserved_at[sequence_index as usize] = objc2_quartz_core::CACurrentMediaTime();
 		swapchain.drawables[sequence_index as usize] = None;
 		let extent = update_layer_extent(&swapchain.layer, &swapchain.view);
 		swapchain.extent = extent;
-		let direct_drawable = swapchain.direct_drawable;
+		let (direct_drawable, _) = super::super::traits::swapchain_drawable_policy(swapchain.uses);
+		swapchain.direct_drawable[sequence_index as usize] = direct_drawable;
 		let nonzero_extent = extent.width() > 0 && extent.height() > 0;
 
 		// A display-linked swapchain keeps the drawable for the sequence's presentation. A drawable handed out before the
 		// window resized has the old extent, so it is released and the frame skipped; the link hands out one at the new
 		// extent on the next refresh.
-		let mut needs_proxy_images = !direct_drawable && nonzero_extent;
+		let mut needs_proxy_images = !defer && !direct_drawable && nonzero_extent;
 		let target_present_time = if nonzero_extent {
 			match &swapchain.display_link {
+				Some(_) if defer => None,
 				Some(display_link) => {
 					let update = display_link.take().filter(|update| {
 						let texture = update.drawable().texture();
@@ -67,15 +147,17 @@ impl Context {
 		if needs_proxy_images {
 			self.update_swapchain_images(swapchain_handle, extent);
 		}
-		// The layer hands out another drawable each frame, so the sets that read the swapchain name this frame's. The other
-		// sequences may still be drawing theirs and keep their entries.
-		if direct_drawable && nonzero_extent {
-			let swapchain = crate::resources::swapchain::SwapchainHandle::from_index(swapchain_handle.index());
-			self.rewrite_descriptors_for_handle(PrivateHandles::Swapchain(swapchain), Some(sequence_index));
-		}
 		let swapchain = &mut self.swapchains[swapchain_handle.index() as usize];
+		// Advance the sequence's drawable generation so any descriptor set bound this frame refreshes lazily.
+		if !defer && nonzero_extent {
+			let sequence = sequence_index as usize;
+			swapchain.drawable_generation[sequence] = swapchain.drawable_generation[sequence].wrapping_add(1);
+		}
 
-		let bits = swapchain.last_presented_time.load(std::sync::atomic::Ordering::Acquire);
+		let bits = swapchain
+			.presentation
+			.last_presented_time
+			.load(std::sync::atomic::Ordering::Acquire);
 		// While nothing new reaches the screen, as when the window is minimized, the presented time stays the same.
 		// Reconverting it would jitter, and the frame clock would take each jitter for a new presentation.
 		if swapchain.presented_instant.is_none_or(|(converted, _)| converted != bits) {
@@ -120,9 +202,11 @@ impl Context {
 		}
 
 		if changed {
-			// Swapchain descriptors resolve to these images when encoded, so only a new backing invalidates them.
-			let swapchain = crate::resources::swapchain::SwapchainHandle::from_index(swapchain_handle.index());
-			self.rewrite_descriptors_for_handle(PrivateHandles::Swapchain(swapchain), None);
+			// Bound descriptor sets refresh their swapchain entries lazily when this generation advances.
+			let swapchain = &mut self.swapchains[swapchain_handle.index() as usize];
+			for generation in &mut swapchain.drawable_generation[..self.frames as usize] {
+				*generation = generation.wrapping_add(1);
+			}
 		}
 	}
 }

@@ -1,7 +1,3 @@
-#![expect(
-	clippy::disallowed_types,
-	reason = "Not given one owner yet; see \"Give the remaining shared state one owner\" in todo.md"
-)]
 use objc2_foundation::NSAutoreleasePool;
 use objc2_metal::{MTL4CommandQueue, MTLDrawable};
 
@@ -143,7 +139,7 @@ impl<'a> Frame<'a> {
 		let mut proxy_keys = SmallVec::<[graphics_hardware_interface::PresentKey; 4]>::new();
 		for &present_key in present_keys {
 			let swapchain = &mut self.device.swapchains[present_key.swapchain.index() as usize];
-			if swapchain.direct_drawable {
+			if swapchain.direct_drawable[sequence_index] {
 				if let Some(drawable) = swapchain.drawables[sequence_index].take() {
 					direct_drawables.push((present_key, drawable));
 				}
@@ -169,7 +165,7 @@ impl<'a> Frame<'a> {
 			let submitted = stored_queue.submit_batch(self.queue_handle, native_commands);
 			for (present_key, drawable) in &direct_drawables {
 				let swapchain = &self.device.swapchains[present_key.swapchain.index() as usize];
-				present_drawable(stored_queue, swapchain, drawable.as_ref());
+				present_drawable(stored_queue, swapchain, self.frame_key, drawable.as_ref());
 			}
 			for handle in &submitted_readbacks {
 				self.device.texture_readbacks.mark_submitted(*handle, Some(synchronizer));
@@ -249,7 +245,7 @@ impl<'a> Frame<'a> {
 		let submitted = stored_queue.submit_batch(self.queue_handle, [command].into_iter().collect());
 		for (present_key, drawable) in &present_drawables {
 			let swapchain = &self.device.swapchains[present_key.swapchain.index() as usize];
-			present_drawable(stored_queue, swapchain, drawable.as_ref());
+			present_drawable(stored_queue, swapchain, self.frame_key, drawable.as_ref());
 		}
 
 		Some(submitted)
@@ -261,12 +257,13 @@ impl<'a> Frame<'a> {
 pub(crate) fn present_drawable(
 	stored_queue: &mut queue::StoredQueue,
 	swapchain: &Swapchain,
+	frame: graphics_hardware_interface::FrameKey,
 	drawable: &ProtocolObject<dyn CAMetalDrawable>,
 ) {
 	stored_queue.resource_tracker.forget_drawable(drawable.texture().as_ref());
 	let drawable: &ProtocolObject<dyn mtl::MTLDrawable> = drawable.as_ref();
 	stored_queue.queue.signalDrawable(drawable);
-	record_presented_time(drawable, swapchain.last_presented_time.clone());
+	record_presented_time(drawable, swapchain, frame);
 	match swapchain.present_interval {
 		// Metal schedules the drawable for the first refresh after the interval since the previous present.
 		Some(interval) => drawable.presentAfterMinimumDuration(interval.as_secs_f64()),
@@ -274,15 +271,19 @@ pub(crate) fn present_drawable(
 	}
 }
 
-/// Publishes the drawable's on-screen time into `slot` once the display shows it.
-fn record_presented_time(drawable: &ProtocolObject<dyn mtl::MTLDrawable>, slot: std::sync::Arc<std::sync::atomic::AtomicU64>) {
+/// Copy the reservation time now. The GPU can release this sequence before the display shows it.
+fn record_presented_time(
+	drawable: &ProtocolObject<dyn mtl::MTLDrawable>,
+	swapchain: &Swapchain,
+	frame: graphics_hardware_interface::FrameKey,
+) {
+	let presentation = swapchain.presentation.clone();
+	let reserved_at = swapchain.reserved_at[frame.sequence_index as usize];
 	let handler = block2::StackBlock::new(move |drawable: std::ptr::NonNull<ProtocolObject<dyn mtl::MTLDrawable>>| {
-		// Metal may invoke this block on any thread, so it only touches the shared atomic.
+		// Metal may invoke this block on any thread, so record into the lock-free ring without blocking.
 		// SAFETY: Metal keeps the drawable alive for the duration of the presented-handler invocation.
 		let presented_time = unsafe { drawable.as_ref() }.presentedTime();
-		if presented_time > 0.0 {
-			slot.store(presented_time.to_bits(), std::sync::atomic::Ordering::Release);
-		}
+		presentation.record(frame.frame_index, presented_time, reserved_at);
 	});
 	// SAFETY: Metal copies the block before this call returns, so the stack block may be dropped afterwards.
 	unsafe { drawable.addPresentedHandler(std::ptr::NonNull::from(&*handler).as_ptr()) };
@@ -390,7 +391,7 @@ impl<'a> crate::submission::frame::Frame<'a> for Frame<'a> {
 		swapchain_handle: graphics_hardware_interface::SwapchainHandle,
 	) -> Option<crate::submission::frame::SwapchainAcquisition> {
 		self.device
-			.acquire_swapchain_image_for_sequence(self.frame_key.sequence_index, swapchain_handle)
+			.acquire_swapchain_image_for_sequence(self.frame_key.sequence_index, swapchain_handle, false)
 	}
 }
 

@@ -62,9 +62,9 @@ impl crate::context::Context for Context {
 		P: AsRef<[graphics_hardware_interface::PresentKey]>,
 	{
 		let started = self.start_frame(request.index, request.synchronizer, primary_queue, request.allocator);
-		let mut plan = queue::FramePlan::new(started.frame, started.completed_frame);
+		let mut plan = queue::FramePlan::new(started.frame, started.completed_frame, request.synchronizer);
 		let present_keys = execute(&mut plan);
-		plan.finish(present_keys.as_ref(), request.synchronizer);
+		plan.finish(present_keys.as_ref());
 	}
 
 	fn record<'a, R>(
@@ -73,6 +73,7 @@ impl crate::context::Context for Context {
 		name: Option<&str>,
 		record: impl FnOnce(&mut Self::Recording<'a>) -> R,
 	) -> R {
+		self.queues[queue.index() as usize].residency.maybe_sweep();
 		self.record_workload(queue, name, record)
 	}
 
@@ -171,15 +172,17 @@ impl crate::context::Context for Context {
 		self.swapchains.push(Swapchain {
 			layer,
 			view: window_os_handles.view.clone(),
-			direct_drawable,
+			direct_drawable: [direct_drawable; MAX_FRAMES_IN_FLIGHT],
 			images: [None; MAX_FRAMES_IN_FLIGHT],
 			uses,
 			extent,
-			last_presented_time: std::sync::Arc::new(AtomicU64::new(0)),
+			reserved_at: [0.0; MAX_FRAMES_IN_FLIGHT],
+			presentation: std::sync::Arc::new(crate::backends::metal::resources::state::PresentationState::new()),
 			presented_instant: None,
 			present_interval: None,
 			display_link,
 			drawables: [const { None }; MAX_FRAMES_IN_FLIGHT],
+			drawable_generation: [0; MAX_FRAMES_IN_FLIGHT],
 		});
 
 		handle
@@ -189,8 +192,7 @@ impl crate::context::Context for Context {
 	///
 	/// Waiting on the frame sequence's synchronizer first gives the same reuse guarantee that
 	/// `start_frame` provides for in-frame acquisition. The synchronizer stays signaled, so the
-	/// later `start_frame` wait returns immediately. The drawable is taken at submission instead,
-	/// so this never waits for the display.
+	/// later `start_frame` wait returns immediately. A display-linked window takes the drawable from the current display update here.
 	fn acquire_swapchain_image(
 		&mut self,
 		frame: crate::submission::queue::FrameRequest<'_>,
@@ -199,7 +201,7 @@ impl crate::context::Context for Context {
 		let sequence_index = graphics_hardware_interface::FrameKey::new(frame.index, self.frames).sequence_index;
 		let synchronizer_handle = synchronizer_for_sequence(&self.synchronizers, frame.synchronizer, sequence_index);
 		self.wait_for_private_synchronizer(synchronizer_handle);
-		self.acquire_swapchain_image_for_sequence(sequence_index, swapchain_handle)
+		self.acquire_swapchain_image_for_sequence(sequence_index, swapchain_handle, false)
 	}
 
 	fn swapchain_ready(&self, swapchain_handle: graphics_hardware_interface::SwapchainHandle) -> bool {
@@ -232,8 +234,6 @@ impl crate::context::Context for Context {
 		}
 		// Metal 4 command buffers don't retain what they use, so the drawables and images must outlive queued work.
 		self.wait();
-		let private = crate::resources::swapchain::SwapchainHandle::from_index(swapchain_handle.index());
-		self.resource_to_descriptor.remove(&PrivateHandles::Swapchain(private));
 		if let Some(swapchain) = self.swapchains.remove(index) {
 			// The view stops showing the layer, so dropping the swapchain releases the layer and its drawables.
 			swapchain.view.setLayer(None);
@@ -615,10 +615,9 @@ impl crate::context::ContextCreate for Context {
 /// Decides whether a Metal swapchain with `uses` renders directly into drawables and whether its layer can stay
 /// framebuffer-only.
 ///
-/// Swapchains render directly into the layer's drawable, skipping the offscreen backing image and presentation copy,
-/// unless shaders write them: storage uses write a per-sequence proxy image. Shaders read the drawable itself through
-/// their descriptor sets, whose entries [`Context::acquire_swapchain_image_for_sequence`] encodes for each frame.
-fn swapchain_drawable_policy(uses: crate::Uses) -> (bool, bool) {
+/// Storage writes default to a proxy. When only the final batch uses the window,
+/// [`Context::take_drawable`] can check the actual texture before binding it for shader writes.
+pub(super) fn swapchain_drawable_policy(uses: crate::Uses) -> (bool, bool) {
 	let direct_drawable = !uses.intersects(crate::Uses::Storage);
 	let framebuffer_only = direct_drawable
 		&& !uses.intersects(

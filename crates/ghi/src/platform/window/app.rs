@@ -117,6 +117,24 @@ impl App {
 		self.os_app.poll(wait).filter(move |event| is_news(reported, event))
 	}
 
+	/// Waits until `ready` returns `true`, an [`AppWaker`] wakes the app, or `deadline` passes, then returns
+	/// immediately without draining subsequent OS events or running post-poll UI/accessibility work.
+	///
+	/// Use this when waiting for a macOS display-link drawable after scene submission so presentation starts as soon
+	/// as the drawable arrives; drain remaining events on the next [`Self::poll`]. Any events translated before the
+	/// wake are yielded.
+	#[cfg(target_os = "macos")]
+	pub fn wait_for_wake(
+		&mut self,
+		deadline: std::time::Instant,
+		ready: impl FnMut() -> bool,
+	) -> impl Iterator<Item = Event> + '_ {
+		let reported = &mut self.preferences;
+		self.os_app
+			.wait_for_wake(deadline, ready)
+			.filter(move |event| is_news(reported, event))
+	}
+
 	/// Opens an operating system dialog without waiting for the user. A `parent` window owns the dialog, which opens
 	/// attached to it where the platform supports that.
 	///

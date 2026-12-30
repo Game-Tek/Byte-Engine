@@ -789,6 +789,9 @@ fn feature_requirements(settings: &crate::device::Features) -> Vec<(&'static str
 		// Fragment shaders write storage images and update them with image atomics, such as a render pass without
 		// attachments that keeps each pixel's depth.
 		feature!(core.fragment_stores_and_atomics),
+		// Multi-attachment passes mix written and unwritten attachments and per-attachment blend modes (e.g. deferred
+		// G-buffer surface and lighting draws), which Vulkan permits only with independentBlend enabled.
+		feature!(core.independent_blend),
 		feature!(vulkan_11.storage_buffer16_bit_access),
 		feature!(vulkan_11.uniform_and_storage_buffer16_bit_access),
 		feature!(vulkan_12.descriptor_indexing),

@@ -8,7 +8,7 @@
 use std::sync::mpsc::TryRecvError;
 
 use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
-use resource_management::asset::import::{FileCheck, FileImport, ModelPart};
+use resource_management::asset::import::{DropCheck, FileImport, ModelPart};
 use resource_management::asset::settings::SettingChange;
 use resource_management::asset::{Asset, ModelSource, ResolvedImageSettings};
 use resource_management::processing::processors::Preview;
@@ -109,7 +109,7 @@ enum Job {
 	},
 	/// Reads and checks dropped files, and lists the folders they can go in, before the user picks one.
 	Check {
-		files: Vec<Awaited<PathBuf, FileCheck>>,
+		files: Vec<Awaited<PathBuf, DropCheck>>,
 		folders: Option<AsyncRequest<Vec<String>>>,
 		folders_done: Option<Result<Vec<String>, String>>,
 	},
@@ -357,7 +357,10 @@ impl Preparing {
 	/// Starts reading the dropped `files` to check them, and listing the folders they can go in unless that began already.
 	pub(super) fn check(&mut self, inspector: &DefaultInspector, files: &[PathBuf]) {
 		self.jobs.push(Job::Check {
-			files: files.iter().map(|file| (file.clone(), Some(inspector.check_file_async(file)), None)).collect(),
+			files: files
+				.iter()
+				.map(|file| (file.clone(), Some(inspector.check_drop_async(file)), None))
+				.collect(),
 			folders: Some(self.folders.take().unwrap_or_else(|| inspector.source_folders_async())),
 			folders_done: None,
 		});

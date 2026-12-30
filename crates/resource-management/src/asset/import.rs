@@ -9,6 +9,9 @@
 //! Which files can come, and which others each needs, is up to the handler that bakes them; see
 //! [`AssetHandler::imports`](super::handler::AssetHandler::imports).
 
+mod discovery;
+use discovery::Discovery;
+
 use std::{
 	collections::HashSet,
 	path::{Path, PathBuf},
@@ -64,6 +67,9 @@ pub struct Outline {
 	pub files: Vec<String>,
 }
 
+/// The primary files a drop identifies, each paired with its summary or a problem to show before importing.
+pub type DropCheck = Vec<(PathBuf, Result<FileCheck, String>)>;
+
 /// The `FileCheck` struct tells the user what a file outside the project holds, before they pick a folder for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileCheck {
@@ -112,6 +118,12 @@ impl AssetManager {
 	/// Reads the file at `file`, from outside the project, and checks that the files it names are there. Writes nothing,
 	/// and fails for a file [`Self::import_file`] couldn't add to any folder, which is what to call next.
 	pub async fn check_file(&self, file: &Path) -> Result<FileCheck, String> {
+		self.check_group(&Discovery::for_file(file).await?).await
+	}
+
+	/// Checks every level's explicit references and counts shared files only once.
+	async fn check_group(&self, group: &Discovery) -> Result<FileCheck, String> {
+		let file = &group.file;
 		let (name, handler) = self.importer(file)?;
 		let mut check = FileCheck {
 			holds: Vec::new(),
@@ -121,6 +133,13 @@ impl AssetManager {
 		let mut seen = HashSet::from([name.clone()]);
 		// The files to read for the ones they name, each with the file on disk.
 		let mut unread = vec![(name.clone(), file.to_path_buf())];
+		for level in &group.levels {
+			let path = file.with_file_name(level);
+			check.bytes += read_size(&path).await?;
+			seen.insert(level.clone());
+			check.files.push(level.clone());
+			unread.push((level.clone(), path));
+		}
 		while let Some((namer, path)) = unread.pop() {
 			let bytes = offloaded(&path, std::fs::read).await?;
 			let outline = handler
@@ -148,6 +167,19 @@ impl AssetManager {
 				check.holds = outline.holds;
 			}
 		}
+		if !group.levels.is_empty() {
+			check.holds.push(Held {
+				count: group.levels.len() + 1,
+				one: "detail level",
+				many: "detail levels",
+			});
+		}
+		for (_, map) in &group.maps {
+			if seen.insert(map.clone()) {
+				check.bytes += read_size(&file.with_file_name(map)).await?;
+				check.files.push(map.clone());
+			}
+		}
 		Ok(check)
 	}
 
@@ -159,8 +191,10 @@ impl AssetManager {
 	/// binding get editable variants beside the model. Reimport keeps existing bindings and variant edits. Next,
 	/// request the returned ID, which bakes the asset.
 	pub async fn import_file(&self, file: &Path, folder: &str, replace: bool) -> Result<FileImport, String> {
+		let group = Discovery::for_file(file).await?;
+		let file = &group.file;
 		let (name, _) = self.importer(file)?;
-		let needed = self.check_file(file).await?.files;
+		let needed = self.check_group(&group).await?.files;
 		let sources = self.sources().await?;
 		// Names that differ only in case are one file on macOS and Windows. An asset that's there under one keeps it,
 		// since its settings and the levels that use it name that ID.
@@ -171,7 +205,15 @@ impl AssetManager {
 		// The file itself goes last, so a bake that starts as soon as it appears finds the rest.
 		let mut targets: Vec<(String, PathBuf)> = needed
 			.iter()
-			.map(|path| (ResourceId::new(&id).resolve_relative(path), file.with_file_name(path)))
+			.map(|path| {
+				let mut target = ResourceId::new(&id).resolve_relative(path);
+				// The level reader uses the primary model's normalized extension on every level.
+				if group.levels.contains(path) {
+					target.truncate(target.len() - 3);
+					target.push_str("fbx");
+				}
+				(target, file.with_file_name(path))
+			})
 			.collect();
 		targets.push((id.clone(), file.to_path_buf()));
 
@@ -213,7 +255,7 @@ impl AssetManager {
 			}
 		}
 		if matches!(ResourceId::new(&id).get_asset_type(), "fbx" | "obj" | "gltf" | "glb")
-			&& let Err(error) = self.create_texture_variants(&id, &sources, &mut created).await
+			&& let Err(error) = self.bind_model(&id, &group, &sources, &mut created).await
 		{
 			for source in &created {
 				let _ = self.remove_source(source).await;
@@ -225,12 +267,57 @@ impl AssetManager {
 	}
 
 	/// Saves the model's texture choices as editable variants. Bind them together after every file exists.
-	async fn create_texture_variants(&self, id: &str, sources: &[String], created: &mut Vec<String>) -> Result<(), String> {
+	async fn bind_model(
+		&self,
+		id: &str,
+		group: &Discovery,
+		sources: &[String],
+		created: &mut Vec<String>,
+	) -> Result<(), String> {
 		let mut variants = Vec::new();
 		let model = self.describe_model(id, &[], Some(&mut variants)).await?;
 		let (folder, file) = id.split_at(id.rfind('/').map_or(0, |index| index + 1));
 		let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
 		let mut changes = Vec::new();
+		if let Some(pattern) = &group.pattern
+			&& model.settings["lods"]["authored"].is_null()
+		{
+			changes.push((
+				vec!["lods".to_owned(), "authored".to_owned()],
+				Some(serde_json::json!(pattern)),
+			));
+		}
+		// A graph and its material share a stem. Reserve both names before writing either source.
+		let available = |base: &str, extensions: &[&str], created: &[String]| {
+			free_stem(folder, base, |name| {
+				extensions.iter().any(|ext| {
+					let path = format!("{name}.{ext}");
+					sources.iter().chain(created).any(|source| source.eq_ignore_ascii_case(&path))
+				})
+			})
+		};
+		// Only an unbound, single-material model has a clear destination for a loose texture set.
+		if variants.is_empty()
+			&& group.maps.iter().any(|(role, _)| *role == "base_color")
+			&& let [material] = model.materials.as_slice()
+			&& material.binding == super::ModelMaterialBinding::Generated
+			&& let Some(key) = material.name.as_ref().filter(|name| *name != "*")
+		{
+			let name = available(&format!("{stem} Surface"), &["bema", "bemx"], created);
+			let graph = format!("{name}.bemx");
+			let parent = format!("{name}.bema");
+			let (nodes, definition, images) = group.surface(folder, &graph);
+			for (path, value) in [(graph, nodes), (parent.clone(), definition)] {
+				let bytes = serde_json::to_vec_pretty(&value).expect("A JSON value always serializes.");
+				self.write_source(&path, &bytes).await?;
+				created.push(path);
+			}
+			variants.push(TextureVariant {
+				key: key.clone(),
+				parent,
+				images,
+			});
+		}
 		for variant in variants {
 			// A name shared by several materials cannot select their distinct textures.
 			let matches = model.materials.iter().filter(|m| m.name.as_deref() == Some(&variant.key));
@@ -238,13 +325,7 @@ impl AssetManager {
 				continue;
 			}
 			let base = format!("{stem} {}", file_stem(&variant.key, "material"));
-			let name = free_stem(folder, &base, |name| {
-				let path = format!("{name}.bema");
-				sources
-					.iter()
-					.chain(created.iter())
-					.any(|source| source.eq_ignore_ascii_case(&path))
-			});
+			let name = available(&base, &["bema"], created);
 			let path = format!("{name}.bema");
 			let variables: Vec<_> = variant
 				.images
@@ -669,6 +750,78 @@ mod tests {
 		assert!(
 			matches!(&model.materials[0].binding, crate::asset::ModelMaterialBinding::Variant(path) if created.contains(path))
 		);
+	}
+
+	#[crate::r#async::test]
+	async fn a_coarse_drop_and_its_folder_identify_the_same_textured_model() {
+		use crate::asset::handler::implementations::{
+			models::test_helpers::{generated_rgba8_png, stored_model},
+			shaders::bema::{BEMAAssetHandler, tests::MinimalTestShaderGenerator},
+		};
+		use crate::resources::{
+			geometry::mesh::MeshModel,
+			shading::material::{ValueModel, VariantModel},
+		};
+		let mut project = Project::new("siblings");
+		project.assets.set_program_generator("World", MinimalTestShaderGenerator);
+		project.assets.add_asset_handler(BEMAAssetHandler);
+		let fine = project.export("Fern_LOD0.FBX", include_bytes!("test_data/leaf_lod0_ascii.fbx"));
+		let coarse = project.export("Fern_LOD1.FBX", include_bytes!("test_data/leaf_lod1_ascii.fbx"));
+		let png = generated_rgba8_png(4, 4, &[127; 64]);
+		for name in [
+			"Fern_4K_Albedo.png",
+			"textures/Fern_Normal_4K.png",
+			"Fern_Roughness.png",
+			"Fern_AO.png",
+			"Fern_Metallic.png",
+			"Fern_2K_Emissive.png",
+			"Fern_4K_Emissive.png",
+			"Fern_Pot_Normal.png",
+			"Other_Albedo.png",
+		] {
+			project.export(name, &png);
+		}
+		let folder = project.assets.check_drop(fine.parent().unwrap()).await.unwrap();
+		assert_eq!(folder.len(), 1);
+		assert_eq!(folder[0].0, fine);
+		assert_eq!(folder, project.assets.check_drop(&coarse).await.unwrap());
+		let check = folder[0].1.as_ref().unwrap();
+		assert_eq!(check.files.len(), 6);
+		assert!(check.files.contains(&"Fern_LOD1.FBX".to_owned()));
+		let FileImport::Added { id, created, .. } = project.assets.import_file(&coarse, "plants/", false).await.unwrap() else {
+			panic!("the project was empty");
+		};
+		assert_eq!(id, "plants/Fern_LOD0.fbx");
+		assert!(created.contains(&"plants/Fern_LOD1.fbx".to_owned()));
+		let model = project.assets.model(&id, &[]).await.unwrap();
+		assert_eq!(model.settings["lods"]["authored"], "{name}_LOD{level}");
+		project.assets.bake(&id).await.unwrap();
+		let mesh: MeshModel = stored_model(&project.assets, &id);
+		assert_eq!(mesh.primitives[0].lods.last().unwrap().vertex_count, 4);
+		let variant: VariantModel = stored_model(&project.assets, mesh.materials[0].id().as_ref());
+		let mut bound = variant
+			.variables
+			.iter()
+			.map(|v| match &v.value {
+				ValueModel::Image(image) => image.id().as_ref().to_string(),
+				_ => panic!("expected a texture"),
+			})
+			.collect::<Vec<_>>();
+		bound.sort();
+		assert_eq!(
+			bound,
+			[
+				"plants/Fern_4K_Albedo.png",
+				"plants/Fern_AO.png",
+				"plants/Fern_Metallic.png",
+				"plants/Fern_Roughness.png",
+				"plants/textures/Fern_Normal_4K.png"
+			]
+		);
+		let FileImport::Added { created, .. } = project.assets.import_file(&fine, "plants/", false).await.unwrap() else {
+			panic!("unchanged imports have no conflicts");
+		};
+		assert!(created.is_empty());
 	}
 
 	#[crate::r#async::test]

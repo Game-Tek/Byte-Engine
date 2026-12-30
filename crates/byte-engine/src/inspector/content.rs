@@ -28,7 +28,7 @@ use resource_management::{
 	asset::{
 		Asset, ModelSource, ResolvedImageSettings,
 		handler::implementations::models::level::bake_level,
-		import::{FileCheck, FileImport, ModelPart},
+		import::{DropCheck, FileImport, ModelPart},
 		settings::SettingChange,
 	},
 	processing::processors::{Preview, preview_rgba8},
@@ -708,15 +708,15 @@ impl DefaultInspector {
 		)
 	}
 
-	/// Reads the file at `file`, from outside the project, on the interactive asset lane; see
-	/// [`check_file`](resource_management::asset::manager::AssetManager::check_file). Next, add it with
+	/// Checks a dropped file or folder on the interactive asset lane. See
+	/// [`check_drop`](resource_management::asset::manager::AssetManager::check_drop). Next, add it with
 	/// [`Self::import_file_async`].
-	pub fn check_file_async(&self, file: &std::path::Path) -> AsyncRequest<FileCheck> {
+	pub fn check_drop_async(&self, file: &std::path::Path) -> AsyncRequest<DropCheck> {
 		let file = file.to_owned();
 		self.submit_assets(
 			AssetPriority::Interactive,
 			"The file could not be read.",
-			async move |assets| assets.check_file(&file).await,
+			async move |assets| assets.check_drop(&file).await,
 		)
 	}
 

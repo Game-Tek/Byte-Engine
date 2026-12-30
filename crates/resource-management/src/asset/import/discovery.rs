@@ -1,0 +1,243 @@
+//! Group dropped files before copying them. Only explicit model references and unambiguous sibling names join a model.
+
+use super::*;
+use crate::processing::processors::image::{Semantic, guess_semantic_from_name, resolution};
+
+/// The `Discovery` struct keeps the chosen model and its companions together through checking and copying.
+#[derive(Default)]
+pub(super) struct Discovery {
+	pub file: PathBuf,
+	pub levels: Vec<String>,
+	pub pattern: Option<String>,
+	pub maps: Vec<(&'static str, String)>,
+}
+
+/// Returns whether this format supports editable material bindings.
+fn model(path: &Path) -> bool {
+	path.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
+		["fbx", "glb", "gltf", "obj"]
+			.iter()
+			.any(|known| ext.eq_ignore_ascii_case(known))
+	})
+}
+
+/// Collects ordinary files without following directory symlinks. A model folder contributes its models and their
+/// dependencies. A folder without models contributes individual importable files.
+fn contents(path: PathBuf) -> std::io::Result<Vec<PathBuf>> {
+	if !path.is_dir() {
+		return Ok(vec![path]);
+	}
+	let mut folders = vec![path];
+	let mut files = Vec::new();
+	while let Some(folder) = folders.pop() {
+		for entry in std::fs::read_dir(folder)? {
+			let entry = entry?;
+			if entry.file_name().to_string_lossy().starts_with('.') {
+				continue;
+			}
+			let kind = entry.file_type()?;
+			if kind.is_dir() {
+				folders.push(entry.path());
+			} else if kind.is_file() {
+				files.push(entry.path());
+			}
+		}
+	}
+	if files.iter().any(|file| model(file)) {
+		files.retain(|file| model(file));
+	}
+	files.sort();
+	Ok(files)
+}
+
+/// Splits `Rock_LOD02` at the separator, keeping the exact spelling and padding the authored pattern needs.
+fn level(stem: &str) -> Option<(&str, &str, &str)> {
+	let prefix = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+	let digits = &stem[prefix.len()..];
+	let index = prefix.len().checked_sub(4)?;
+	let (name, marker) = prefix.split_at_checked(index)?;
+	(!name.is_empty()
+		&& marker.starts_with(['_', '-', '.', ' '])
+		&& marker[1..].eq_ignore_ascii_case("lod")
+		&& digits.parse::<u32>().is_ok_and(|n| n < u32::MAX))
+	.then_some((name, marker, digits))
+}
+
+/// Matches the whole model stem followed by a map role, optionally with a resolution such as `4K`.
+fn texture(name: &str, base: &str) -> Option<&'static str> {
+	let (stem, ext) = name.rsplit_once('.')?;
+	if !["png", "jpg", "jpeg", "exr"]
+		.iter()
+		.any(|known| ext.eq_ignore_ascii_case(known))
+	{
+		return None;
+	}
+	let (prefix, tail) = stem.split_at_checked(base.len())?;
+	if !prefix.eq_ignore_ascii_case(base) || !tail.starts_with(['_', '-', '.', ' ']) {
+		return None;
+	}
+	let mut tokens = tail.split(['_', '-', '.', ' ']).filter(|s| !s.is_empty());
+	let first = tokens.next()?;
+	let sized = resolution(first);
+	let role = if sized { tokens.next()? } else { first };
+	if role.eq_ignore_ascii_case("base") && tokens.next().is_none_or(|s| !s.eq_ignore_ascii_case("color")) {
+		return None;
+	}
+	if let Some(last) = tokens.next()
+		&& (sized || !resolution(last) || tokens.next().is_some())
+	{
+		return None;
+	}
+	match guess_semantic_from_name(ResourceId::new(name).get_base()) {
+		Semantic::Albedo => Some("base_color"),
+		Semantic::Normal => Some("normal"),
+		Semantic::Metallic => Some("metalness"),
+		Semantic::Roughness => Some("roughness"),
+		Semantic::AO => Some("occlusion"),
+		Semantic::Emissive => Some("emission"),
+		_ => None,
+	}
+}
+
+/// Finds the finest available FBX and its coarser siblings. Other formats have no authored level reader.
+fn siblings(file: PathBuf) -> std::io::Result<Discovery> {
+	let mut found = Discovery::default();
+	let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+	let ext = file.extension().and_then(|s| s.to_str()).unwrap_or_default();
+	let lod = level(stem);
+	let base = lod.map_or(stem, |(base, ..)| base);
+	let mut levels = Vec::new();
+	let mut ambiguous = Vec::new();
+	let mut add_map = |name: &str, directory: &str| {
+		if let Some(role) = texture(name, base) {
+			if found.maps.iter().any(|(seen, _)| *seen == role) {
+				ambiguous.push(role);
+			} else {
+				found.maps.push((role, format!("{directory}{name}")));
+			}
+		}
+	};
+	let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+	for entry in std::fs::read_dir(folder)? {
+		let entry = entry?;
+		let Ok(name) = entry.file_name().into_string() else { continue };
+		let kind = entry.file_type()?;
+		if kind.is_dir() && (name.eq_ignore_ascii_case("textures") || name.eq_ignore_ascii_case("maps")) {
+			let directory = format!("{name}/");
+			for child in std::fs::read_dir(entry.path())? {
+				let child = child?;
+				if let Some(file) = child.file_name().to_str()
+					&& !file.contains(RESERVED)
+					&& child.file_type()?.is_file()
+				{
+					add_map(file, &directory);
+				}
+			}
+		}
+		if name.contains(RESERVED) || !kind.is_file() {
+			continue;
+		}
+		if let Some((_, marker, digits)) = lod
+			&& ext.eq_ignore_ascii_case("fbx")
+			&& let Some((other, extension)) = name.rsplit_once('.')
+			&& extension.eq_ignore_ascii_case(ext)
+			&& let Some((other_base, other_marker, number)) = level(other)
+			&& base == other_base
+			&& marker == other_marker
+			&& (digits.len() == number.len() || (!digits.starts_with('0') || digits == "0") && !number.starts_with('0'))
+		{
+			levels.push((number.parse::<u32>().unwrap(), name));
+		} else {
+			add_map(&name, "");
+		}
+	}
+	found.maps.retain(|(role, _)| !ambiguous.contains(role));
+	found.maps.sort_unstable();
+	if let Some((_, marker, _)) = lod
+		&& levels.len() > 1
+	{
+		levels.sort_unstable();
+		if !levels.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+			found.file = file.with_file_name(&levels[0].1);
+			found.pattern = Some(format!("{{name}}{marker}{{level}}"));
+			found.levels = levels.into_iter().skip(1).map(|(_, name)| name).collect();
+			return Ok(found);
+		}
+	}
+	found.file = file;
+	Ok(found)
+}
+
+impl AssetManager {
+	/// Checks a dropped file or folder. Each result names one primary file to pass to [`Self::import_file`].
+	/// A damaged asset leaves the other results available.
+	pub async fn check_drop(&self, path: &Path) -> Result<DropCheck, String> {
+		let files = offloaded(path, contents).await?;
+		let mut results = Vec::new();
+		let mut seen = HashSet::new();
+		for file in files {
+			if seen.contains(&file) || (file != path && self.importer(&file).is_err()) {
+				continue;
+			}
+			let group = Discovery::for_file(&file).await?;
+			if !seen.insert(group.file.clone()) {
+				continue;
+			}
+			seen.extend(group.levels.iter().map(|name| group.file.with_file_name(name)));
+			let check = self.check_group(&group).await;
+			results.push((group.file, check));
+		}
+		if results.is_empty() {
+			return Err(format!(
+				"Nothing was found in '{}'. The folder may contain no supported assets. Choose a folder with models or images.",
+				path.display()
+			));
+		}
+		Ok(results)
+	}
+}
+
+impl Discovery {
+	/// Keeps individual non-model imports independent of the directory contents.
+	pub async fn for_file(file: &Path) -> Result<Self, String> {
+		if model(file) {
+			offloaded(file, siblings).await
+		} else {
+			Ok(Self {
+				file: file.to_owned(),
+				..Self::default()
+			})
+		}
+	}
+
+	/// A model without texture slots needs a surface graph for its maps. Keep both sources editable in the project.
+	pub(super) fn surface(&self, folder: &str, graph: &str) -> (serde_json::Value, serde_json::Value, Vec<String>) {
+		use serde_json::json;
+		let mut nodes = Vec::new();
+		let mut surface = json!({"node": "surface", "name": "surface"});
+		let mut variables = Vec::new();
+		let mut images = Vec::new();
+		for (slot, (role, file)) in self.maps.iter().enumerate() {
+			let parameter = crate::formats::bemx::material_texture_parameter_name(slot);
+			let path = format!("{folder}{file}");
+			variables.push(json!({"name": parameter, "data_type": "Texture2D", "value": path}));
+			images.push(path);
+			let texel = format!("{role}_texel");
+			nodes.push(json!({"name": texel, "node": "image", "texture": parameter, "type": "vector3"}));
+			match *role {
+				"base_color" | "emission" => surface[role] = json!(texel),
+				"normal" => {
+					nodes.push(json!({"name": role, "node": "normalmap", "in": texel}));
+					surface[role] = json!(role);
+				}
+				_ => {
+					nodes.push(json!({"name": role, "node": "extract", "in": texel, "index": 0}));
+					surface[role] = json!(role);
+				}
+			}
+		}
+		nodes.push(surface);
+		let parent = json!({"domain": "World", "type": "Surface", "graph": graph, "variables": variables});
+		(json!({"nodes": nodes}), parent, images)
+	}
+}

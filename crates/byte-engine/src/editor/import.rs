@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use resource_management::asset::import::{FileCheck, FileImport, Held};
+use resource_management::asset::import::{DropCheck, FileCheck, FileImport, Held};
 
 use super::shell::Dropping;
 use super::views::layers::Loading;
@@ -86,6 +86,7 @@ impl EditorState {
 			self.imports.as_ref().is_none_or(|imports| {
 				let extension = file.extension().and_then(|extension| extension.to_str());
 				extension.is_some_and(|extension| imports.iter().any(|known| known.eq_ignore_ascii_case(extension)))
+					|| (!imports.is_empty() && file.is_dir())
 			})
 		};
 		files.iter().filter(takes).cloned().collect()
@@ -96,14 +97,29 @@ impl EditorState {
 	pub(super) fn finish_check(
 		&mut self,
 		engine: &mut Engine<Shell>,
-		mut results: Vec<(PathBuf, Result<FileCheck, String>)>,
+		drops: Vec<(PathBuf, Result<DropCheck, String>)>,
 		folders: Vec<String>,
 	) {
-		let waits = engine.ctx().layers.import().is_some_and(|import| {
-			import.step == Step::Reading && import.files.iter().eq(results.iter().map(|(file, _)| file))
-		});
+		let waits =
+			engine.ctx().layers.import().is_some_and(|import| {
+				import.step == Step::Reading && import.files.iter().eq(drops.iter().map(|(file, _)| file))
+			});
 		if !waits {
 			return;
+		}
+		// Several dropped levels, or a folder and a file in it, can identify the same model.
+		let mut results = Vec::new();
+		for (_, drop) in drops {
+			match drop {
+				Ok(files) => {
+					for (path, check) in files {
+						if !results.iter().any(|(seen, _)| *seen == path) {
+							results.push((path, check));
+						}
+					}
+				}
+				Err(error) => toast_failure(engine, &error),
+			}
 		}
 		// A file that comes with another, such as a model's texture, isn't added on its own too.
 		for index in (0..results.len()).rev() {
@@ -802,6 +818,18 @@ pub(super) mod tests {
 		project.drop_into(&file, "props/");
 		project.pick("Replace");
 		assert_eq!(project.asset("props/kit.gltf"), Some(second));
+	}
+
+	#[test]
+	fn a_folder_and_one_of_its_models_add_each_asset_once() {
+		let mut project = Project::new("folder_and_model");
+		let first = project.export("a.gltf", model(&["A"]));
+		project.export("b.gltf", model(&["B"]));
+		project.export("preview.png", PIXEL);
+		project.files(FileEvents::Dropped(vec![first.parent().unwrap().to_owned(), first]));
+		project.pick("/");
+		assert!(project.asset("a.gltf").is_some() && project.asset("b.gltf").is_some());
+		assert_eq!(project.toasts(), ["Added 2 files to the asset folder: a.gltf, b.gltf. "]);
 	}
 
 	#[test]

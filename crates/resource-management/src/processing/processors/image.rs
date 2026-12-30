@@ -617,26 +617,37 @@ pub fn guess_semantic_from_name(name: ResourceIdBase) -> Semantic {
 		(&["fuzz"], Semantic::Sheen),
 		(&["sheen"], Semantic::Sheen),
 	];
-	SUFFIXES
-		.iter()
-		.find(|(sequence, _)| has_suffix_token_sequence(name.as_ref(), sequence))
-		.map_or(Semantic::Other, |&(_, semantic)| semantic)
-}
-
-fn has_suffix_token_sequence(name: &str, sequence: &[&str]) -> bool {
-	let name = std::path::Path::new(name)
+	let name = name.as_ref();
+	let stem = std::path::Path::new(name)
 		.file_stem()
 		.and_then(|stem| stem.to_str())
 		.unwrap_or(name);
-	let mut tokens = name
-		.split(|character: char| !character.is_alphanumeric())
+	let mut tokens = stem
+		.split(|c: char| !c.is_alphanumeric())
 		.filter(|token| !token.is_empty())
-		.rev();
-	!sequence.is_empty()
-		&& sequence
-			.iter()
-			.rev()
-			.all(|expected| tokens.next().is_some_and(|token| token.eq_ignore_ascii_case(expected)))
+		.rev()
+		.peekable();
+	// A trailing size identifies a resolution of the same map, with the same color space and channel format.
+	if tokens.peek().is_some_and(|token| resolution(token)) {
+		tokens.next();
+	}
+	SUFFIXES
+		.iter()
+		.find(|(sequence, _)| {
+			let mut suffix = tokens.clone();
+			sequence
+				.iter()
+				.rev()
+				.all(|expected| suffix.next().is_some_and(|token| token.eq_ignore_ascii_case(expected)))
+		})
+		.map_or(Semantic::Other, |&(_, semantic)| semantic)
+}
+
+/// A texture size token such as `4K` or `16k`.
+pub(crate) fn resolution(token: &str) -> bool {
+	token
+		.strip_suffix(['K', 'k'])
+		.is_some_and(|n| n.parse::<u32>().is_ok_and(|size| size > 0))
 }
 
 /// Returns the transfer function a texture with `semantic` is authored in: sRGB for colors, linear for data.
@@ -722,6 +733,7 @@ mod tests {
 			("textures/brick_wall_Diffuse.png", Semantic::Albedo, Formats::BC7SRGB),
 			("textures/brick_wall_Albedo.png", Semantic::Albedo, Formats::BC7SRGB),
 			("textures/brick_wall_Normal.png", Semantic::Normal, Formats::BC5),
+			("textures/brick_wall_Normal_4K.png", Semantic::Normal, Formats::BC5),
 			("textures/brick_wall_Metallic.png", Semantic::Metallic, Formats::BC7),
 			("textures/brick_wall_Roughness.png", Semantic::Roughness, Formats::BC7),
 			("textures/brick_wall_Emissive.png", Semantic::Emissive, Formats::BC7SRGB),

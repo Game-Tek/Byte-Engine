@@ -120,7 +120,8 @@ source is written inside a project, since it names the project's own assets.
 | Kind | Extensions | Files that come with it |
 | --- | --- | --- |
 | Models | `glb`, `gltf` | The buffers and images it names |
-| Models | `fbx` | The textures its materials draw with, unless they're inside the file |
+| Models | `fbx` | The textures its materials draw with, unless they're inside the file, and matching authored detail levels |
+| Models | `obj` | The material library and the images it names |
 | Stages | `usd`, `usda`, `usdc` | Every layer it reaches, in any variant |
 | Images | `png`, `jpg`, `jpeg`, `exr`, `svg` | None |
 | Videos | `mov`, `mp4` | None |
@@ -134,6 +135,21 @@ source is written inside a project, since it names the project's own assets.
 | Name | A file whose name holds `#`, `:`, or another character that IDs reserve isn't added. |
 | Files that come with it | Keep their places relative to the file. One that's missing, or outside the file's folder, keeps the file from being added. |
 | Existing files | The same contents are left alone. Other contents are replaced only when the user says so. |
+
+A dropped folder includes models in its subfolders. When the folder contains models, only the models and their
+companion files are included. A folder without models includes each supported file. Hidden entries and symbolic
+links inside folders are excluded.
+
+| Model files | Result |
+| --- | --- |
+| FBX files with the same name followed by a separator, `LOD`, and a number | One model. The lowest number identifies the primary file. The other files are [authored detail levels](#authored-detail-levels). The separator can be a space, underscore, hyphen, or period. |
+| A model with texture bindings | An editable [material variant](/docs/reference/assets/bema#variant-files) for each textured material with a unique name and no explicit binding. Existing bindings take precedence. |
+| A single unbound material without textures and a matching base color map | A surface material and an editable variant with the matching maps. |
+
+Matching maps share the model name without its detail level, followed by a separator and a map name.
+Map names include `Albedo`, `Diffuse`, `BaseColor`, `Base Color`, `Normal`, `Metallic`, `Roughness`, `AO`, and `Emissive`.
+An optional resolution such as `4K` can come before or after the map name. Maps can be beside the model or in
+a `Textures` or `Maps` subfolder. Matching ignores case. When several files match the same map, none is selected.
 
 ## JSON5
 

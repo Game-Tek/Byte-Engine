@@ -6,7 +6,7 @@ use std::os::windows::ffi::OsStrExt as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use direct_storage::{
-	DSTORAGE_COMPRESSION_FASTEST, DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, DSTORAGE_COMPRESSION_FORMAT_NONE,
+	DSTORAGE_COMPRESSION_DEFAULT, DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, DSTORAGE_COMPRESSION_FORMAT_NONE,
 	DSTORAGE_DESTINATION,
 	DSTORAGE_DESTINATION_BUFFER, DSTORAGE_DESTINATION_TEXTURE_REGION, DSTORAGE_MAX_QUEUE_CAPACITY, DSTORAGE_MIN_QUEUE_CAPACITY,
 	DSTORAGE_PRIORITY_HIGH, DSTORAGE_PRIORITY_LOW, DSTORAGE_PRIORITY_NORMAL, DSTORAGE_QUEUE_DESC, DSTORAGE_REQUEST,
@@ -878,15 +878,12 @@ impl GDeflateEncoder {
 		output.reserve(bound);
 		let spare = output.spare_capacity_mut();
 		let mut compressed_size = 0;
-		// `DSTORAGE_COMPRESSION_FASTEST` produces standard GDeflate 1.0 streams at ~10x the encode throughput of
-		// `DSTORAGE_COMPRESSION_DEFAULT` with ~3% larger output on BC5/BC7 textures, keeping offline Windows texture
-		// bakes comparable to macOS Metal I/O LZ4.
 		unsafe {
 			self.codec
 				.CompressBuffer(
 					decoded.as_ptr().cast(),
 					decoded.len(),
-					DSTORAGE_COMPRESSION_FASTEST,
+					DSTORAGE_COMPRESSION_DEFAULT,
 					spare.as_mut_ptr().cast(),
 					spare.len(),
 					&mut compressed_size,

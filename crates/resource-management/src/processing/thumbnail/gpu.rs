@@ -11,9 +11,9 @@ use ghi::{
 	context::{Context as _, ContextCreate as _},
 	device::Device as _,
 	submission::command_buffer::{
-		BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _,
-		CommandBufferRecording as _, CommonCommandBufferMode as _, ComputeRecording as _, RasterizationRenderPassMode as _,
-		TransferRecording as _,
+		BoundComputePipelineMode as _, BoundPassPipelineLayoutMode as _, BoundPipelineLayoutMode as _,
+		BoundRasterizationPipelineMode as _, CommandBufferRecording as _, CommonCommandBufferMode as _,
+		ComputeRecording as _, RasterizationRenderPassMode as _, TransferRecording as _,
 	},
 };
 use utils::Extent;
@@ -365,9 +365,13 @@ impl GPUThumbnailProcessor {
 					ghi::StoreOp::Store,
 				),
 			];
-			let render_pass = recording.start_render_pass(Extent::square(THUMBNAIL_EXTENT), &attachments);
-			render_pass.bind_vertex_buffers(&[ghi::BufferDescriptor::from(vertex_buffer)]);
-			render_pass.bind_index_buffer(&ghi::BufferDescriptor::from(index_buffer).index_type(ghi::DataTypes::U16));
+			let mut pass = recording.render_pass(Extent::square(THUMBNAIL_EXTENT), &attachments);
+			let vertex_buffer = pass.use_vertex_buffer(vertex_buffer);
+			let index_buffer =
+				pass.use_index_buffer(ghi::BufferDescriptor::from(index_buffer).index_type(ghi::DataTypes::U16));
+			let render_pass = pass.begin();
+			render_pass.bind_vertex_buffers(&[vertex_buffer]);
+			render_pass.bind_index_buffer(index_buffer);
 			let bound = render_pass.bind_raster_pipeline(pipeline);
 			bound.write_push_constant(0, camera);
 			for draw in draws {

@@ -363,11 +363,11 @@ impl<'a> CommandBufferRecording<'a> {
 
 	/// Returns the active render encoder, or panics naming `operation` when no render pass is open.
 	pub(super) fn render_encoder(&self, operation: &str) -> &Retained<ProtocolObject<dyn mtl::MTL4RenderCommandEncoder>> {
-		&self.render_pass(operation).encoder
+		&self.active_render_pass(operation).encoder
 	}
 
 	/// Returns the open render pass, or panics naming `operation` when no render pass is open.
-	pub(super) fn render_pass(&self, operation: &str) -> &RenderPass {
+	pub(super) fn active_render_pass(&self, operation: &str) -> &RenderPass {
 		match self.encoder.as_ref().map(|state| &state.encoder) {
 			Some(ActiveEncoder::Render(pass)) => pass,
 			_ => no_render_pass(operation),
@@ -749,7 +749,7 @@ impl<'a> CommandBufferRecording<'a> {
 
 	/// Applies changed logical vertex-buffer addresses once before the next ordinary draw.
 	pub(super) fn apply_bound_vertex_buffers(&mut self) {
-		if !self.render_pass("a draw").vertex_buffers_dirty {
+		if !self.active_render_pass("a draw").vertex_buffers_dirty {
 			return;
 		}
 
@@ -772,7 +772,7 @@ impl<'a> CommandBufferRecording<'a> {
 
 	/// Writes `addresses` into the leading vertex argument-table bindings and zeroes bindings an earlier draw left.
 	pub(super) fn encode_vertex_addresses(&mut self, addresses: &[mtl::MTLGPUAddress]) {
-		let encoded = self.render_pass("a draw").encoded_vertex_buffer_count;
+		let encoded = self.active_render_pass("a draw").encoded_vertex_buffer_count;
 		for (binding, &address) in addresses.iter().enumerate() {
 			self.set_stage_buffer_address(ArgumentTableStage::Vertex, binding as u32, address);
 		}
@@ -830,7 +830,7 @@ impl<'a> CommandBufferRecording<'a> {
 /// Panics for `operation`, which needs a render pass while none is open.
 #[cold]
 fn no_render_pass(operation: &str) -> ! {
-	panic!("No active render pass. The most likely cause is that {operation} was called outside start_render_pass.")
+	panic!("No active render pass. The most likely cause is that {operation} was called outside render_pass.")
 }
 
 /// Retains the native allocation behind one tracked use until the command completes.

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::command_buffer::{
-	BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, BoundScreenPipelineMode as _,
+	BoundPassPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, BoundScreenPipelineMode as _,
 	RasterizationRenderPassMode as _,
 };
 use ghi::submission::frame::Frame as _;
@@ -610,7 +610,9 @@ fn record_draw(
 			ghi::StoreOp::Store,
 		),
 	];
-	let pass = recording.start_render_pass(extent, &attachments);
+	let mut pass = recording.render_pass(extent, &attachments);
+	let [scene_pass, occlusion_pass] = pass.use_sets([scene, occlusion]);
+	let pass = pass.begin();
 	for (range, items, pipeline) in draw.ranges {
 		if items == 0 {
 			continue;
@@ -623,7 +625,7 @@ fn record_draw(
 		push[8] = (extent.width() as f32).to_bits();
 		push[9] = (extent.height() as f32).to_bits();
 		let bound = pass.bind_raster_pipeline(pipeline);
-		bound.bind_descriptor_sets(&[scene, occlusion]);
+		bound.bind_descriptor_sets(&[scene_pass, occlusion_pass]);
 		bound.write_push_constant(0, push);
 		bound.dispatch_meshes(items, 1, 1);
 	}
@@ -646,9 +648,11 @@ fn record_draw(
 		.read_only(),
 	];
 	// The pipeline's depth test passes only where the visibility pass drew, so background texels keep their clear.
-	let pass = recording.start_render_pass(extent, &attachments);
+	let mut pass = recording.render_pass(extent, &attachments);
+	let [scene_pass, visibility_buffer] = pass.use_sets([scene, visibility_buffer]);
+	let pass = pass.begin();
 	let bound = pass.bind_screen_pipeline(draw.surface);
-	bound.bind_descriptor_sets(&[scene, visibility_buffer]);
+	bound.bind_descriptor_sets(&[scene_pass, visibility_buffer]);
 	bound.write_push_constant(0, MaterialEvaluationPushConstant::new(0, [0; 3], draw.view, 0, 0, false));
 	bound.draw_screen();
 	pass.end_render_pass();

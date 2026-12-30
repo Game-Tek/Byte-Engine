@@ -1,3 +1,5 @@
+use std::marker::PhantomData;
+
 use smallvec::SmallVec;
 use utils::Extent;
 
@@ -6,6 +8,152 @@ use crate::{
 	BufferImageCopyDescriptor, ClearValue, CounterHandle, DescriptorSetHandle, DispatchExtent, FrameKey, ImageOrSwapchain,
 	Layouts, PipelineHandle, Pod, ShaderBindingTableHandle, TextureCopyHandle, TextureTransferError, resources::rt,
 };
+
+/// The `PassDescriptorSet` struct represents a descriptor set declared for a render pass before rendering opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassDescriptorSet<'p> {
+	pub(crate) handle: DescriptorSetHandle,
+	_pass: PhantomData<&'p ()>,
+}
+
+/// The `PassIndirectBuffer` struct represents an indirect argument buffer declared for a render pass before rendering opens.
+#[derive(Clone, Copy, Debug)]
+pub struct PassIndirectBuffer<'p, R, const N: usize> {
+	pub(crate) handle: BufferHandle<[R; N]>,
+	_pass: PhantomData<&'p ()>,
+}
+
+/// The `PassVertexBuffer` struct represents a vertex buffer declared for a render pass before rendering opens.
+#[derive(Clone, Copy)]
+pub struct PassVertexBuffer<'p> {
+	pub(crate) descriptor: BufferDescriptor,
+	_pass: PhantomData<&'p ()>,
+}
+
+/// The `PassIndexBuffer` struct represents an index buffer declared for a render pass before rendering opens.
+#[derive(Clone, Copy)]
+pub struct PassIndexBuffer<'p> {
+	pub(crate) descriptor: BufferDescriptor,
+	_pass: PhantomData<&'p ()>,
+}
+
+/// The `RenderPassInputs` struct carries the attachments and declared resources that a render pass transitions before opening rendering.
+pub struct RenderPassInputs<'a> {
+	pub extent: Extent,
+	pub attachments: &'a [AttachmentInformation],
+	pub tile: Option<(u32, u32)>,
+	pub sets: &'a [DescriptorSetHandle],
+	pub indirect_buffers: &'a [BaseBufferHandle],
+	pub vertex_buffers: &'a [BaseBufferHandle],
+	pub index_buffers: &'a [BaseBufferHandle],
+}
+
+/// The `RenderPassBuilder` struct declares every descriptor set and buffer a render pass will read so barriers run once before rendering opens.
+///
+/// Start with [`CommandBufferRecording::render_pass`] or [`CommandBufferRecording::tiled_render_pass`], declare
+/// resources with [`Self::use_set`], [`Self::use_indirect`], [`Self::use_vertex_buffer`], and [`Self::use_index_buffer`],
+/// then call [`Self::begin`] to open the render pass.
+pub struct RenderPassBuilder<'p, C: CommandBufferRecording> {
+	recording: &'p mut C,
+	extent: Extent,
+	attachments: SmallVec<[AttachmentInformation; 8]>,
+	tile: Option<(u32, u32)>,
+	sets: SmallVec<[DescriptorSetHandle; 8]>,
+	indirect_buffers: SmallVec<[BaseBufferHandle; 4]>,
+	vertex_buffers: SmallVec<[BaseBufferHandle; 4]>,
+	index_buffers: SmallVec<[BaseBufferHandle; 4]>,
+}
+
+impl<'p, C: CommandBufferRecording> RenderPassBuilder<'p, C> {
+	fn new(
+		recording: &'p mut C,
+		extent: Extent,
+		attachments: &[AttachmentInformation],
+		tile: Option<(u32, u32)>,
+	) -> Self {
+		Self {
+			recording,
+			extent,
+			attachments: SmallVec::from_slice(attachments),
+			tile,
+			sets: SmallVec::new(),
+			indirect_buffers: SmallVec::new(),
+			vertex_buffers: SmallVec::new(),
+			index_buffers: SmallVec::new(),
+		}
+	}
+
+	/// Declares a descriptor set that draws in this render pass may bind.
+	pub fn use_set(&mut self, set: DescriptorSetHandle) -> PassDescriptorSet<'p> {
+		if !self.sets.contains(&set) {
+			self.sets.push(set);
+		}
+		PassDescriptorSet {
+			handle: set,
+			_pass: PhantomData,
+		}
+	}
+
+	/// Declares several descriptor sets that draws in this render pass may bind.
+	pub fn use_sets<const N: usize>(&mut self, sets: [DescriptorSetHandle; N]) -> [PassDescriptorSet<'p>; N] {
+		sets.map(|set| self.use_set(set))
+	}
+
+	/// Declares a slice of descriptor sets that draws in this render pass may bind.
+	pub fn use_set_slice(&mut self, sets: &[DescriptorSetHandle]) -> SmallVec<[PassDescriptorSet<'p>; 8]> {
+		sets.iter().map(|&set| self.use_set(set)).collect()
+	}
+
+	/// Declares an indirect argument buffer that indirect draws or mesh dispatches in this render pass may read.
+	pub fn use_indirect<R, const N: usize>(&mut self, buffer: BufferHandle<[R; N]>) -> PassIndirectBuffer<'p, R, N> {
+		let base: BaseBufferHandle = buffer.into();
+		if !self.indirect_buffers.contains(&base) {
+			self.indirect_buffers.push(base);
+		}
+		PassIndirectBuffer {
+			handle: buffer,
+			_pass: PhantomData,
+		}
+	}
+
+	/// Declares a vertex buffer that draws in this render pass may bind.
+	pub fn use_vertex_buffer(&mut self, buffer: impl Into<BufferDescriptor>) -> PassVertexBuffer<'p> {
+		let descriptor = buffer.into();
+		if !self.vertex_buffers.contains(&descriptor.buffer) {
+			self.vertex_buffers.push(descriptor.buffer);
+		}
+		PassVertexBuffer {
+			descriptor,
+			_pass: PhantomData,
+		}
+	}
+
+	/// Declares an index buffer that indexed draws in this render pass may bind.
+	pub fn use_index_buffer(&mut self, buffer: impl Into<BufferDescriptor>) -> PassIndexBuffer<'p> {
+		let descriptor = buffer.into();
+		if !self.index_buffers.contains(&descriptor.buffer) {
+			self.index_buffers.push(descriptor.buffer);
+		}
+		PassIndexBuffer {
+			descriptor,
+			_pass: PhantomData,
+		}
+	}
+
+	/// Transitions the attachments and every declared resource, then opens the render pass.
+	pub fn begin(self) -> &'p mut (impl RasterizationRenderPassMode<'p> + use<'p, C>) {
+		let inputs = RenderPassInputs {
+			extent: self.extent,
+			attachments: &self.attachments,
+			tile: self.tile,
+			sets: &self.sets,
+			indirect_buffers: &self.indirect_buffers,
+			vertex_buffers: &self.vertex_buffers,
+			index_buffers: &self.index_buffers,
+		};
+		self.recording.begin_render_pass(inputs)
+	}
+}
 
 /// Returns the byte range of record `entry_index` in an indirect buffer that holds `N` records of type `R`.
 pub(crate) fn indirect_entry_range<R, const N: usize>(entry_index: usize) -> std::ops::Range<usize> {
@@ -97,21 +245,29 @@ pub trait ComputeRecording: TransferRecording + CommonCommandBufferMode {
 
 /// The `CommandBufferRecording` trait extends [`ComputeRecording`] with graphics, tile, blit, upscaler, and readback commands valid on graphics queues.
 pub trait CommandBufferRecording: ComputeRecording {
-	/// Starts a render pass; draws inside it have unordered shader writes (like [`ComputeRecording::unordered`]), while same-pixel color reads use [`RasterizationRenderPassMode::read_attachments`].
-	fn start_render_pass(
-		&mut self,
-		extent: Extent,
-		attachments: &[AttachmentInformation],
-	) -> &mut impl RasterizationRenderPassMode;
+	/// Prepares a render pass; declare every set and buffer its draws will read on the returned [`RenderPassBuilder`], then call [`RenderPassBuilder::begin`].
+	///
+	/// Draws inside the pass have unordered shader writes (like [`ComputeRecording::unordered`]), while same-pixel color reads use [`RasterizationRenderPassMode::read_attachments`].
+	fn render_pass<'p>(&'p mut self, extent: Extent, attachments: &[AttachmentInformation]) -> RenderPassBuilder<'p, Self> {
+		RenderPassBuilder::new(self, extent, attachments, None)
+	}
 
-	/// Starts a render pass configured for in-pass tile dispatches (`tile` 16 or 32, `threadgroup_memory` a multiple of 16); behaves like [`Self::start_render_pass`] without tile support.
-	fn start_tiled_render_pass(
-		&mut self,
+	/// Prepares a render pass configured for in-pass tile dispatches (`tile` 16 or 32, `threadgroup_memory` a multiple of 16); behaves like [`Self::render_pass`] without tile support.
+	fn tiled_render_pass<'p>(
+		&'p mut self,
 		extent: Extent,
 		attachments: &[AttachmentInformation],
 		tile: u32,
 		threadgroup_memory: u32,
-	) -> &mut impl RasterizationRenderPassMode;
+	) -> RenderPassBuilder<'p, Self> {
+		RenderPassBuilder::new(self, extent, attachments, Some((tile, threadgroup_memory)))
+	}
+
+	#[doc(hidden)]
+	fn begin_render_pass<'p>(
+		&'p mut self,
+		inputs: RenderPassInputs<'_>,
+	) -> &'p mut (impl RasterizationRenderPassMode<'p> + use<'p, Self>);
 
 	/// Starts a tile-only render pass writing `outputs` via tile memory (no storage-write usage needed); end with [`BoundTilePipelineMode::dispatch_tiles`], panics without [`crate::context::Context::supports_tile_functions`].
 	#[allow(unreachable_code)]
@@ -191,22 +347,22 @@ pub trait CommonCommandBufferMode {
 }
 
 /// The `RasterizationRenderPassMode` trait provides commands valid inside an active raster render pass.
-pub trait RasterizationRenderPassMode: CommonCommandBufferMode {
+pub trait RasterizationRenderPassMode<'p>: CommonCommandBufferMode {
 	/// Binds a raster pipeline for subsequent draw commands in the render pass.
-	fn bind_raster_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut impl BoundRasterizationPipelineMode;
+	fn bind_raster_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut impl BoundRasterizationPipelineMode<'p>;
 
 	/// Binds a screen pipeline, which shades the pass's pixels without geometry. Raster and screen draws mix in one pass.
 	///
 	/// Panics if `pipeline_handle` isn't from [`crate::ContextCreate::create_screen_pipeline`]. Next, record
 	/// [`BoundScreenPipelineMode::draw_screen`].
-	fn bind_screen_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut impl BoundScreenPipelineMode;
+	fn bind_screen_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut impl BoundScreenPipelineMode<'p>;
 
-	/// Binds a tile pipeline inside an open [`CommandBufferRecording::start_tiled_render_pass`] for on-chip attachment access; panics without tile support.
+	/// Binds a tile pipeline inside an open [`CommandBufferRecording::tiled_render_pass`] for on-chip attachment access; panics without tile support.
 	#[allow(unreachable_code, unused_variables)]
 	fn bind_tile_pipeline(
 		&mut self,
 		pipeline_handle: PipelineHandle,
-	) -> &mut (impl BoundPipelineLayoutMode + RasterizationRenderPassMode) {
+	) -> &mut (impl BoundPassPipelineLayoutMode<'p> + RasterizationRenderPassMode<'p>) {
 		crate::resources::pipelines::tile::unsupported(std::any::type_name::<Self>());
 		self.bind_raster_pipeline(pipeline_handle)
 	}
@@ -216,13 +372,13 @@ pub trait RasterizationRenderPassMode: CommonCommandBufferMode {
 		crate::resources::pipelines::tile::unsupported(std::any::type_name::<Self>());
 	}
 
-	/// Binds vertex buffers for subsequent draw commands.
-	fn bind_vertex_buffers(&mut self, buffer_descriptors: &[BufferDescriptor]);
+	/// Binds vertex buffers declared on this pass's [`RenderPassBuilder`] for subsequent draw commands.
+	fn bind_vertex_buffers(&mut self, buffers: &[PassVertexBuffer<'p>]);
 
-	/// Binds the index buffer for subsequent indexed draw commands.
-	fn bind_index_buffer(&mut self, buffer_descriptor: &BufferDescriptor);
+	/// Binds the index buffer declared on this pass's [`RenderPassBuilder`] for subsequent indexed draw commands.
+	fn bind_index_buffer(&mut self, buffer: PassIndexBuffer<'p>);
 
-	/// Clamps draws to a pixel rectangle (clamped to the render area for stale extents; reset by `start_render_pass`).
+	/// Clamps draws to a pixel rectangle (clamped to the render area for stale extents; reset by `render_pass`).
 	fn set_scissor(&mut self, origin: [u32; 2], extent: Extent);
 
 	/// Transitions pass color `attachments` (needing [`crate::Uses::InputAttachment`]) for same-pixel reads by subsequent pipelines marking them [`crate::resources::pipelines::raster::AttachmentDescriptor::unwritten`].
@@ -232,17 +388,26 @@ pub trait RasterizationRenderPassMode: CommonCommandBufferMode {
 	fn end_render_pass(&mut self);
 }
 
-/// The `BoundPipelineLayoutMode` trait provides resource binding for a selected pipeline layout.
+/// The `BoundPipelineLayoutMode` trait provides resource binding for a pipeline bound outside a render pass.
 pub trait BoundPipelineLayoutMode: CommonCommandBufferMode {
-	/// Replaces bound descriptor sets matched by layout identity (order-independent, extras ignored); draws panic if a declared layout is missing.
+	/// Replaces bound descriptor sets matched by layout identity (order-independent, extras ignored); dispatches panic if a declared layout is missing.
 	fn bind_descriptor_sets(&mut self, sets: &[DescriptorSetHandle]) -> &mut Self;
 
 	/// Writes plain data without padding to the push-constant register.
 	fn write_push_constant<T: Pod>(&mut self, offset: u32, data: T);
 }
 
+/// The `BoundPassPipelineLayoutMode` trait provides resource binding for a pipeline bound inside an active render pass.
+pub trait BoundPassPipelineLayoutMode<'p>: CommonCommandBufferMode {
+	/// Replaces bound descriptor sets declared on this pass's [`RenderPassBuilder`], matched by layout identity.
+	fn bind_descriptor_sets(&mut self, sets: &[PassDescriptorSet<'p>]) -> &mut Self;
+
+	/// Writes plain data without padding to the push-constant register.
+	fn write_push_constant<T: Pod>(&mut self, offset: u32, data: T);
+}
+
 /// The `BoundRasterizationPipelineMode` trait provides draw commands for a bound raster pipeline.
-pub trait BoundRasterizationPipelineMode: BoundPipelineLayoutMode + RasterizationRenderPassMode {
+pub trait BoundRasterizationPipelineMode<'p>: BoundPassPipelineLayoutMode<'p> + RasterizationRenderPassMode<'p> {
 	/// Records a non-indexed draw call.
 	fn draw(&mut self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32);
 
@@ -259,15 +424,19 @@ pub trait BoundRasterizationPipelineMode: BoundPipelineLayoutMode + Rasterizatio
 	/// Dispatches mesh shading workgroups.
 	fn dispatch_meshes(&mut self, x: u32, y: u32, z: u32);
 
-	/// Dispatches mesh workgroups using GPU-written `[x, y, z]` counts at `entry_index` so the CPU needn't know the count.
-	fn dispatch_meshes_indirect<const N: usize>(&mut self, buffer: BufferHandle<[[u32; 3]; N]>, entry_index: usize);
+	/// Dispatches mesh workgroups using GPU-written `[x, y, z]` counts at `entry_index` from an indirect buffer declared on this pass.
+	fn dispatch_meshes_indirect<const N: usize>(
+		&mut self,
+		buffer: PassIndirectBuffer<'p, [u32; 3], N>,
+		entry_index: usize,
+	);
 
-	/// Records a non-indexed draw using GPU-written `[vertex_count, instance_count, first_vertex, first_instance]` at `entry_index`.
-	fn draw_indirect<const N: usize>(&mut self, buffer: BufferHandle<[[u32; 4]; N]>, entry_index: usize);
+	/// Records a non-indexed draw using GPU-written `[vertex_count, instance_count, first_vertex, first_instance]` at `entry_index` from an indirect buffer declared on this pass.
+	fn draw_indirect<const N: usize>(&mut self, buffer: PassIndirectBuffer<'p, [u32; 4], N>, entry_index: usize);
 }
 
 /// The `BoundScreenPipelineMode` trait provides the draw command for a bound screen pipeline.
-pub trait BoundScreenPipelineMode: BoundPipelineLayoutMode + RasterizationRenderPassMode {
+pub trait BoundScreenPipelineMode<'p>: BoundPassPipelineLayoutMode<'p> + RasterizationRenderPassMode<'p> {
 	/// Runs the pipeline's shader once for each pixel the scissor keeps and the depth test passes.
 	///
 	/// The draw's depth is the far plane, a reversed depth of `0.0`.

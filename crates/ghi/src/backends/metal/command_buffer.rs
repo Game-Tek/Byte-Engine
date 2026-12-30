@@ -11,9 +11,10 @@ use super::*;
 use crate::{
 	ImageOrSwapchain, ResourceCollection,
 	submission::command_buffer::{
-		BoundComputePipelineMode, BoundPipelineLayoutMode, BoundRasterizationPipelineMode, BoundRayTracingPipelineMode,
-		BoundScreenPipelineMode, BoundTilePipelineMode, CommandBufferRecording as CommandBufferRecordingTrait,
-		CommonCommandBufferMode, ComputeRecording as ComputeRecordingTrait, RasterizationRenderPassMode,
+		BoundComputePipelineMode, BoundPassPipelineLayoutMode, BoundPipelineLayoutMode, BoundRasterizationPipelineMode,
+		BoundRayTracingPipelineMode, BoundScreenPipelineMode, BoundTilePipelineMode,
+		CommandBufferRecording as CommandBufferRecordingTrait, CommonCommandBufferMode,
+		ComputeRecording as ComputeRecordingTrait, RasterizationRenderPassMode, RenderPassInputs,
 		TransferRecording as TransferRecordingTrait,
 	},
 	resources::descriptors::DescriptorSetHandle,

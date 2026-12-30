@@ -102,7 +102,7 @@ impl crate::submission::command_buffer::BoundComputePipelineMode for CommandBuff
 		buffer_handle: graphics_hardware_interface::BufferHandle<[[u32; 3]; N]>,
 		entry_index: usize,
 	) {
-		let (command_buffer, vk_buffer, offset, _) = self.prepare_indirect(buffer_handle, entry_index, false);
+		let (command_buffer, vk_buffer, offset, _) = self.prepare_indirect(buffer_handle, entry_index);
 		unsafe { self.device.cmd_dispatch_indirect(command_buffer, vk_buffer, offset) };
 	}
 }

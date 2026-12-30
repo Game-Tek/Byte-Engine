@@ -182,13 +182,13 @@ impl DeferredEvaluation {
 }
 
 /// Shades the pixels that pass `pipeline`'s depth test.
-fn shade(
-	render_pass: &mut impl ghi::submission::command_buffer::RasterizationRenderPassMode,
+fn shade<'p>(
+	render_pass: &mut impl ghi::submission::command_buffer::RasterizationRenderPassMode<'p>,
 	pipeline: ghi::PipelineHandle,
-	descriptor_sets: &[ghi::DescriptorSetHandle],
+	descriptor_sets: &[ghi::PassDescriptorSet<'p>],
 	push_constant: super::super::layout::shader_data::MaterialEvaluationPushConstant,
 ) {
-	use ghi::submission::command_buffer::{BoundPipelineLayoutMode as _, BoundScreenPipelineMode as _};
+	use ghi::submission::command_buffer::{BoundPassPipelineLayoutMode as _, BoundScreenPipelineMode as _};
 
 	let bound = render_pass.bind_screen_pipeline(pipeline);
 	bound.bind_descriptor_sets(descriptor_sets);
@@ -267,7 +267,10 @@ impl DeferredHandles {
 			attachments[LOCAL_DIFFUSE_ATTACHMENT + 1] = depth;
 			&attachments[..LOCAL_DIFFUSE_ATTACHMENT + 2]
 		};
-		let render_pass = c.start_render_pass(extent, attachment_slice);
+		let mut pass = c.render_pass(extent, attachment_slice);
+		let descriptor_sets = pass.use_sets(descriptor_sets);
+		let gbuffer_set = pass.use_set(self.gbuffer_descriptor_set);
+		let render_pass = pass.begin();
 		for pipeline in surfaces {
 			shade(render_pass, pipeline, &descriptor_sets, push_constant);
 		}
@@ -277,7 +280,7 @@ impl DeferredHandles {
 			render_pass.read_attachments(&[0, 1, 2, 3, 4]);
 		}
 		let [scene, visibility, evaluation, shadows] = descriptor_sets;
-		let lighting_sets = [scene, visibility, evaluation, shadows, self.gbuffer_descriptor_set];
+		let lighting_sets = [scene, visibility, evaluation, shadows, gbuffer_set];
 		if let Some((local_pipeline, (origin, scissor_extent))) = local_lighting {
 			render_pass.set_scissor(origin, scissor_extent);
 			shade(render_pass, local_pipeline, &lighting_sets, push_constant);

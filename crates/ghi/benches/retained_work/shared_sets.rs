@@ -1,6 +1,6 @@
 use ghi::{
 	submission::command_buffer::{
-		BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
+		BoundPassPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
 		RasterizationRenderPassMode as _,
 	},
 	resources::pipelines::{ShaderParameter, raster::AttachmentDescriptor},
@@ -117,7 +117,9 @@ fn render(bencher: Bencher, pipelines: usize, table: Table) {
 						ghi::LoadOp::Clear(ClearValue::Color(RGBA::black())),
 						ghi::StoreOp::Store,
 					)];
-					let pass = recording.start_render_pass(extent, &attachments);
+					let mut pass = recording.render_pass(extent, &attachments);
+					let set = pass.use_set(set);
+					let pass = pass.begin();
 					for &pipeline in &pipelines {
 						pass.bind_raster_pipeline(pipeline)
 							.bind_descriptor_sets(&[set])

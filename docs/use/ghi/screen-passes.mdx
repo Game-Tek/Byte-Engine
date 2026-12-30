@@ -99,11 +99,13 @@ Bind the pipeline and its sets, then draw:
 
 ```rust
 use ghi::submission::command_buffer::{
-	BoundPipelineLayoutMode as _, BoundScreenPipelineMode as _, CommandBufferRecording as _,
+	BoundPassPipelineLayoutMode as _, BoundScreenPipelineMode as _, CommandBufferRecording as _,
 	RasterizationRenderPassMode as _,
 };
 
-let pass = recording.start_render_pass(extent, &attachments);
+let mut pass = recording.render_pass(extent, &attachments);
+let overlay_set = pass.use_set(overlay_set);
+let pass = pass.begin();
 let bound = pass.bind_screen_pipeline(overlay);
 bound.bind_descriptor_sets(&[overlay_set]);
 bound.draw_screen();

@@ -2,7 +2,7 @@
 
 use ghi::{
 	submission::command_buffer::{
-		BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
+		BoundPassPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
 		RasterizationRenderPassMode as _,
 	},
 	submission::frame::Frame as _,
@@ -109,11 +109,14 @@ impl RenderPass {
 		let attachments = &self.attachments;
 
 		move |c| {
-			c.bind_vertex_buffers(&[vertex_buffer.into()]);
-
-			c.bind_index_buffer(&ghi::BufferDescriptor::new(index_buffer).index_type(ghi::DataTypes::U32));
-
-			let render_pass = c.start_render_pass(extent, attachments);
+			let mut pass = c.render_pass(extent, attachments);
+			let vertex_buffer = pass.use_vertex_buffer(vertex_buffer);
+			let index_buffer =
+				pass.use_index_buffer(ghi::BufferDescriptor::new(index_buffer).index_type(ghi::DataTypes::U32));
+			let descriptor_set = pass.use_set(descriptor_set);
+			let render_pass = pass.begin();
+			render_pass.bind_vertex_buffers(&[vertex_buffer]);
+			render_pass.bind_index_buffer(index_buffer);
 
 			let render_pass = render_pass.bind_raster_pipeline(pipeline);
 

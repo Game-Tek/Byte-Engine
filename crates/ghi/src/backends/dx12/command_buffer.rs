@@ -6,8 +6,9 @@ use crate::{
 	BufferImageCopyDescriptor, ClearValue, DescriptorSetHandle, DispatchExtent, ImageOrSwapchain, Layouts,
 	PipelineHandle, PipelineLayoutHandle, SynchronizerHandle, TextureCopyHandle,
 	submission::command_buffer::{
-		BoundComputePipelineMode, BoundPipelineLayoutMode, BoundRasterizationPipelineMode, BoundRayTracingPipelineMode,
-		BoundScreenPipelineMode, CommonCommandBufferMode, RasterizationRenderPassMode,
+		BoundComputePipelineMode, BoundPassPipelineLayoutMode, BoundPipelineLayoutMode, BoundRasterizationPipelineMode,
+		BoundRayTracingPipelineMode, BoundScreenPipelineMode, CommonCommandBufferMode, PassDescriptorSet, PassIndexBuffer,
+		PassIndirectBuffer, PassVertexBuffer, RasterizationRenderPassMode, RenderPassInputs,
 	},
 };
 
@@ -304,23 +305,12 @@ impl crate::submission::command_buffer::ComputeRecording for CommandBufferRecord
 	}
 }
 
-impl crate::submission::command_buffer::CommandBufferRecording for CommandBufferRecording<'_> {
-	fn start_render_pass(
-		&mut self,
-		extent: Extent,
-		attachments: &[AttachmentInformation],
-	) -> &mut impl RasterizationRenderPassMode {
-		self.open_render_pass(extent, attachments)
-	}
-
-	fn start_tiled_render_pass(
-		&mut self,
-		extent: Extent,
-		attachments: &[AttachmentInformation],
-		_tile: u32,
-		_threadgroup_memory: u32,
-	) -> &mut impl RasterizationRenderPassMode {
-		self.open_render_pass(extent, attachments)
+impl<'a> crate::submission::command_buffer::CommandBufferRecording for CommandBufferRecording<'a> {
+	fn begin_render_pass<'p>(
+		&'p mut self,
+		inputs: RenderPassInputs<'_>,
+	) -> &'p mut (impl RasterizationRenderPassMode<'p> + use<'a, 'p>) {
+		self.open_render_pass(inputs.extent, inputs.attachments)
 	}
 
 	fn transfer_texture(&mut self, source: ImageOrSwapchain) -> Result<TextureCopyHandle, crate::TextureTransferError> {
@@ -392,34 +382,35 @@ impl CommonCommandBufferMode for CommandBufferRecording<'_> {
 	}
 }
 
-impl RasterizationRenderPassMode for CommandBufferRecording<'_> {
-	fn bind_raster_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut impl BoundRasterizationPipelineMode {
+impl<'p> RasterizationRenderPassMode<'p> for CommandBufferRecording<'_> {
+	fn bind_raster_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut impl BoundRasterizationPipelineMode<'p> {
 		self.bind_pipeline(pipeline_handle)
 	}
 
-	fn bind_screen_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut impl BoundScreenPipelineMode {
+	fn bind_screen_pipeline(&mut self, pipeline_handle: PipelineHandle) -> &mut impl BoundScreenPipelineMode<'p> {
 		if !self.device.pipelines[pipeline_handle.index() as usize].screen {
 			crate::resources::pipelines::screen::not_a_screen_pipeline(pipeline_handle);
 		}
 		self.bind_pipeline(pipeline_handle)
 	}
 
-	fn bind_vertex_buffers(&mut self, buffer_descriptors: &[BufferDescriptor]) {
+	fn bind_vertex_buffers(&mut self, buffers: &[PassVertexBuffer<'p>]) {
 		self.refresh_descriptor_tables_if_dirty();
+		let descriptors: SmallVec<[BufferDescriptor; 8]> = buffers.iter().map(|buffer| buffer.descriptor).collect();
 		self.device
-			.bind_vertex_buffers_native(self.command_buffer, buffer_descriptors, self.sequence_index());
+			.bind_vertex_buffers_native(self.command_buffer, &descriptors, self.sequence_index());
 	}
 
-	fn bind_index_buffer(&mut self, buffer_descriptor: &BufferDescriptor) {
+	fn bind_index_buffer(&mut self, buffer: PassIndexBuffer<'p>) {
 		self.refresh_descriptor_tables_if_dirty();
 		self.device
-			.bind_index_buffer_native(self.command_buffer, buffer_descriptor, self.sequence_index());
+			.bind_index_buffer_native(self.command_buffer, &buffer.descriptor, self.sequence_index());
 	}
 
 	fn set_scissor(&mut self, origin: [u32; 2], extent: Extent) {
 		let active = self
 			.active_extent
-			.expect("No active render pass. The most likely cause is that set_scissor was called outside start_render_pass.");
+			.expect("No active render pass. The most likely cause is that set_scissor was called outside render_pass.");
 		let (origin, extent) = crate::clamp_scissor(origin, extent, active);
 		self.device.set_scissor_native(self.command_buffer, origin, extent);
 	}
@@ -427,7 +418,7 @@ impl RasterizationRenderPassMode for CommandBufferRecording<'_> {
 	fn read_attachments(&mut self, attachments: &[u8]) {
 		for &index in attachments {
 			let attachment = self.pass_attachments.get(index as usize).expect(
-				"Invalid DX12 attachment read. The most likely cause is an attachment index past the render pass's attachments. Name attachments by their index in start_render_pass.",
+				"Invalid DX12 attachment read. The most likely cause is an attachment index past the render pass's attachments. Name attachments by their index in render_pass.",
 			);
 			let ImageOrSwapchain::Image(image) = attachment.target else {
 				panic!(
@@ -476,13 +467,24 @@ impl BoundPipelineLayoutMode for CommandBufferRecording<'_> {
 	}
 }
 
-impl BoundScreenPipelineMode for CommandBufferRecording<'_> {
+impl<'p> BoundPassPipelineLayoutMode<'p> for CommandBufferRecording<'_> {
+	fn bind_descriptor_sets(&mut self, sets: &[PassDescriptorSet<'p>]) -> &mut Self {
+		let handles: SmallVec<[DescriptorSetHandle; 8]> = sets.iter().map(|set| set.handle).collect();
+		BoundPipelineLayoutMode::bind_descriptor_sets(self, &handles)
+	}
+
+	fn write_push_constant<T: crate::Pod>(&mut self, offset: u32, data: T) {
+		BoundPipelineLayoutMode::write_push_constant(self, offset, data);
+	}
+}
+
+impl<'p> BoundScreenPipelineMode<'p> for CommandBufferRecording<'_> {
 	fn draw_screen(&mut self) {
 		self.draw(crate::resources::pipelines::screen::VERTEX_COUNT, 1, 0, 0);
 	}
 }
 
-impl BoundRasterizationPipelineMode for CommandBufferRecording<'_> {
+impl<'p> BoundRasterizationPipelineMode<'p> for CommandBufferRecording<'_> {
 	fn draw(&mut self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
 		self.prepare_shader_work();
 		self.device.draw_native(
@@ -519,21 +521,25 @@ impl BoundRasterizationPipelineMode for CommandBufferRecording<'_> {
 			.dispatch_meshes_native(self.command_buffer, self.pipeline(), x, y, z);
 	}
 
-	fn dispatch_meshes_indirect<const N: usize>(&mut self, buffer: BufferHandle<[[u32; 3]; N]>, entry_index: usize) {
+	fn dispatch_meshes_indirect<const N: usize>(
+		&mut self,
+		buffer: PassIndirectBuffer<'p, [u32; 3], N>,
+		entry_index: usize,
+	) {
 		self.refresh_descriptor_tables_if_dirty();
 		self.device.dispatch_meshes_indirect_native::<N>(
 			self.command_buffer,
 			self.pipeline(),
-			buffer.into(),
+			buffer.handle.into(),
 			entry_index,
 			self.sequence_index(),
 		);
 	}
 
-	fn draw_indirect<const N: usize>(&mut self, buffer: BufferHandle<[[u32; 4]; N]>, entry_index: usize) {
+	fn draw_indirect<const N: usize>(&mut self, buffer: PassIndirectBuffer<'p, [u32; 4], N>, entry_index: usize) {
 		self.prepare_shader_work();
 		self.device
-			.draw_indirect_native::<N>(self.command_buffer, buffer.into(), entry_index, self.sequence_index());
+			.draw_indirect_native::<N>(self.command_buffer, buffer.handle.into(), entry_index, self.sequence_index());
 	}
 }
 

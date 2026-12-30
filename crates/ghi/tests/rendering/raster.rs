@@ -33,7 +33,7 @@ pub(super) fn storage_swapchain_keeps_raster_writes(device: &mut impl ghi::conte
 				LoadOp::Clear(clear_color(color)),
 				StoreOp::Store,
 			);
-			recording.start_render_pass(acquired.extent(), &[attachment]).end_render_pass();
+			recording.render_pass(acquired.extent(), &[attachment]).begin().end_render_pass();
 			copy = Some(recording.transfer_texture(swapchain.into()).unwrap());
 		});
 		keys
@@ -96,8 +96,11 @@ pub(super) fn render_triangle(device: &mut impl ghi::context::Context, queue_han
 				ghi::LoadOp::Clear(ClearValue::Color(RGBA::black())),
 				ghi::StoreOp::Store,
 			)];
-			let render_pass = recording.start_render_pass(extent, &attachments);
-			render_pass.bind_vertex_buffers(&[BufferDescriptor::new(vertex_buffer)]);
+			let mut pass = recording.render_pass(extent, &attachments);
+			let vertex_buffer = pass.use_vertex_buffer(BufferDescriptor::new(vertex_buffer));
+			let indirect_buffer = pass.use_indirect(indirect_buffer);
+			let render_pass = pass.begin();
+			render_pass.bind_vertex_buffers(&[vertex_buffer]);
 			render_pass.bind_raster_pipeline(pipeline).draw_indirect(indirect_buffer, 1);
 			render_pass.end_render_pass();
 			transfer(recording, render_target)
@@ -172,7 +175,12 @@ pub(super) fn render_without_depth_writes(device: &mut impl ghi::context::Contex
 				ghi::StoreOp::Store,
 			),
 		];
-		let render_pass = recording.start_render_pass(extent, &attachments);
+		let mut pass = recording.render_pass(extent, &attachments);
+		let first = first.use_in(&mut pass);
+		let no_write = no_write.use_in(&mut pass);
+		let last = last.use_in(&mut pass);
+		let behind = behind.use_in(&mut pass);
+		let render_pass = pass.begin();
 
 		// With reverse-Z, the middle draw passes at 0.9 but must leave the first draw's 0.8 depth intact.
 		first.draw(render_pass.bind_raster_pipeline(depth_write_pipeline));
@@ -295,7 +303,11 @@ pub(super) fn render_without_attachments_through_image_atomics(
 
 	let copy_handle = device.record(queue_handle, None, |recording| {
 		recording.clear_images(&[(depths.into(), ClearValue::Integer(0, 0, 0, 0))]);
-		let render_pass = recording.start_render_pass(extent, &[]);
+		let mut pass = recording.render_pass(extent, &[]);
+		let descriptor_set = pass.use_set(descriptor_set);
+		let small = small.use_in(&mut pass);
+		let large = large.use_in(&mut pass);
+		let render_pass = pass.begin();
 		// The nearer triangle draws first, so the far one's smaller depths must not replace it.
 		let bound = render_pass.bind_raster_pipeline(pipeline);
 		bound.bind_descriptor_sets(&[descriptor_set]);
@@ -518,7 +530,11 @@ pub(super) fn render_pass_draws_read_earlier_draws_attachments(
 			discard(color),
 			discard(marker),
 		];
-		let render_pass = recording.start_render_pass(extent, &attachments);
+		let mut pass = recording.render_pass(extent, &attachments);
+		let large = large.use_in(&mut pass);
+		let small = small.use_in(&mut pass);
+		let descriptor_set = pass.use_set(descriptor_set);
+		let render_pass = pass.begin();
 		large.draw(render_pass.bind_raster_pipeline(writer_pipeline));
 		render_pass.read_attachments(&[1, 2]);
 		match reads {

@@ -50,9 +50,6 @@ pub struct CommandBufferRecording<'a> {
 	bound_pipeline: Option<graphics_hardware_interface::PipelineHandle>,
 	/// The sets the last `bind_descriptor_sets` bound, which the bound pipeline picks its sets from by layout.
 	bound_descriptor_set_handles: SmallVec<[graphics_hardware_interface::DescriptorSetHandle; 8]>,
-	/// The bind point of the pipeline bound when those sets were bound. A render pass readies only sets bound for
-	/// graphics, since sets a compute pass bound before it are no draw's.
-	bound_descriptor_sets_bind_point: vk::PipelineBindPoint,
 	/// The bound set the pipeline reads as each of its sets, or `None` for a set none was bound for.
 	pipeline_sets: SmallVec<[Option<graphics_hardware_interface::DescriptorSetHandle>; 4]>,
 	/// Whether the pipeline or the bound sets changed since the sets' base indices were last pushed.
@@ -62,10 +59,9 @@ pub struct CommandBufferRecording<'a> {
 	/// The resources consumed so far in the open unordered group, while one is open. Their later consumptions in
 	/// the group plan no barrier, because the group's caller promised its commands touch disjoint memory.
 	unordered_group: Option<SmallVec<[Handles; 16]>>,
-	/// The extent and attachments of the open render pass, from `start_render_pass` to `end_render_pass`. Rendering
-	/// begins with them at the pass's first draw, and attachment reads find the images they name in them.
+	/// The extent and attachments of the open render pass, from `render_pass().begin()` to `end_render_pass()`.
 	render_pass: Option<(Extent, SmallVec<[graphics_hardware_interface::AttachmentInformation; 8]>)>,
-	/// Whether the open render pass began rendering.
+	/// Whether a render pass is currently active.
 	active_rendering: bool,
 	/// Extent of the render pass being recorded; scissors are clamped to it.
 	active_render_extent: Extent,

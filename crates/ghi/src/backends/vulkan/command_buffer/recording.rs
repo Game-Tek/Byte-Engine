@@ -24,7 +24,6 @@ impl CommandBufferRecording<'_> {
 
 			bound_pipeline: None,
 			bound_descriptor_set_handles: SmallVec::new(),
-			bound_descriptor_sets_bind_point: vk::PipelineBindPoint::GRAPHICS,
 			pipeline_sets: SmallVec::new(),
 			descriptor_bindings_dirty: false,
 			descriptor_resources_initialized: false,
@@ -243,42 +242,6 @@ impl CommandBufferRecording<'_> {
 					let writes = access.intersects(crate::AccessPolicies::WRITE);
 					if !include_read_only && !writes {
 						continue;
-					}
-					consumptions.push(Consumption {
-						handle: consumption.handle,
-						stages,
-						access,
-						layout: consumption.layout,
-					});
-				}
-			}
-		}
-		// The draw that begins a render pass is the last point where barriers may run until the pass ends, and later
-		// draws may bind pipelines that read what this one does not. So it also readies every other resource of the
-		// bound sets, for any graphics stage, and the pass's unordered group spares later draws those barriers.
-		if !self.active_rendering
-			&& self.render_pass.is_some()
-			&& self.bound_descriptor_sets_bind_point == vk::PipelineBindPoint::GRAPHICS
-		{
-			let stages = if self.device.settings.mesh_shading {
-				crate::Stages::VERTEX | crate::Stages::TASK | crate::Stages::MESH | crate::Stages::FRAGMENT
-			} else {
-				crate::Stages::VERTEX | crate::Stages::FRAGMENT
-			};
-			for set in &self.bound_descriptor_set_handles {
-				let set = &self.device.descriptor_sets[set.index() as usize];
-				for consumption in &set.copies[self.copy_key().index()].consumptions {
-					// The dedupe scans the consumptions planned so far. A set holds at most MAX_LAYOUT_RESOURCES
-					// resources, so the list stays in the tens, and this fan-out runs only on the first draw of a
-					// render pass.
-					if consumptions.iter().any(|planned| planned.handle == consumption.handle) {
-						continue;
-					}
-					let mut access = crate::AccessPolicies::empty();
-					let mut resources = consumption.resources;
-					while resources != 0 {
-						access |= set.layout.resources()[resources.trailing_zeros() as usize].access();
-						resources &= resources - 1;
 					}
 					consumptions.push(Consumption {
 						handle: consumption.handle,
@@ -799,8 +762,8 @@ impl CommandBufferRecording<'_> {
 		}
 	}
 
-	/// Begins deferred dynamic rendering only after descriptor-backed resources have been transitioned.
-	pub(super) fn begin_rendering_if_needed(&mut self) {
+	/// Begins dynamic rendering after the render pass's upfront resource transitions have run.
+	pub(super) fn begin_rendering(&mut self) {
 		if self.active_rendering {
 			return;
 		}

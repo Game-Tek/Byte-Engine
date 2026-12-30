@@ -8,15 +8,13 @@ fn subresource_layers(aspect_mask: vk::ImageAspectFlags, mip_level: u32, layer_c
 }
 
 impl CommandBufferRecording<'_> {
-	/// Opens a Vulkan dynamic rendering pass with deferred `vkCmdBeginRendering`.
-	fn open_render_pass(
-		&mut self,
-		extent: Extent,
-		attachments: &[graphics_hardware_interface::AttachmentInformation],
-	) -> &mut Self {
+	/// Transitions the render pass's attachments and declared resources in one barrier batch, then begins dynamic rendering.
+	fn open_render_pass(&mut self, inputs: crate::submission::command_buffer::RenderPassInputs<'_>) -> &mut Self {
+		let extent = inputs.extent;
+		let attachments = inputs.attachments;
 		assert!(
 			!self.active_rendering && self.render_pass.is_none(),
-			"A Vulkan render pass is already active. The most likely cause is that start_render_pass was called twice without end_render_pass.",
+			"A Vulkan render pass is already active. The most likely cause is that render_pass().begin() was called twice without end_render_pass.",
 		);
 		graphics_hardware_interface::AttachmentInformation::render_pass_layer_count(attachments);
 		assert!(
@@ -32,53 +30,110 @@ impl CommandBufferRecording<'_> {
 				self.initialize_group_member(image);
 			}
 		}
-		let transition_scratch = std::mem::take(&mut self.planned_transitions);
-		self.vulkan_consume_resources(
-			transition_scratch,
-			attachments.iter().map(|attachment| {
-				let handle = self.get_attachment_image_handle(attachment);
-				let access = if attachment.read_only {
-					crate::AccessPolicies::READ
-				} else if attachment.loads() {
-					crate::AccessPolicies::READ_WRITE
-				} else {
-					crate::AccessPolicies::WRITE
-				};
-				let mut consumption = self.to_vulkan_consumption(Consumption {
-					handle: Handles::Image(handle),
-					stages: crate::Stages::FRAGMENT,
-					access,
-					layout: attachment.layout,
-				});
-				// A read-only depth attachment stays in DEPTH_STENCIL_READ_ONLY_OPTIMAL with both depth-test and
-				// shader-sampled read accesses so shaders can sample it alongside hardware depth testing without a transition.
-				let layout = self.attachment_layout(attachment);
-				if attachment.role() == graphics_hardware_interface::AttachmentRole::ShadingRate {
-					// The rasterizer reads the rates before any fragment shades, in their own layout and stage.
-					consumption.layout = layout;
-					consumption.stages = vk::PipelineStageFlags2::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR;
-					consumption.access = vk::AccessFlags2::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR;
-				} else if attachment.read_only {
-					consumption.layout = layout;
-					consumption.stages = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-						| vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
-						| vk::PipelineStageFlags2::FRAGMENT_SHADER;
-					consumption.access =
-						vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::SHADER_SAMPLED_READ;
-				} else if layout == vk::ImageLayout::RENDERING_LOCAL_READ {
-					// An attachment that draws read back through input attachments takes the local-read layout for the
-					// whole pass, and the fragment shader's input attachment reads join its accesses, so neither an
-					// attachment read nor the descriptors that read it need a layout transition inside rendering.
-					consumption.layout = layout;
-					consumption.stages |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
-					consumption.access |= vk::AccessFlags2::INPUT_ATTACHMENT_READ;
+
+		// Collect attachments, declared descriptor sets, and indirect/vertex/index buffers into one barrier batch so
+		// nothing needs a barrier after dynamic rendering begins.
+		let mut pass_local_attachments = SmallVec::<[Handles; 8]>::new();
+		let mut consumptions = SmallVec::<[VulkanConsumption; 32]>::new();
+		for attachment in attachments {
+			let handle = self.get_attachment_image_handle(attachment);
+			let access = if attachment.read_only {
+				crate::AccessPolicies::READ
+			} else if attachment.loads() {
+				crate::AccessPolicies::READ_WRITE
+			} else {
+				crate::AccessPolicies::WRITE
+			};
+			let mut consumption = self.to_vulkan_consumption(Consumption {
+				handle: Handles::Image(handle),
+				stages: crate::Stages::FRAGMENT,
+				access,
+				layout: attachment.layout,
+			});
+			// A read-only depth attachment stays in DEPTH_STENCIL_READ_ONLY_OPTIMAL with both depth-test and
+			// shader-sampled read accesses so shaders can sample it alongside hardware depth testing without a transition.
+			let layout = self.attachment_layout(attachment);
+			if attachment.role() == graphics_hardware_interface::AttachmentRole::ShadingRate {
+				// The rasterizer reads the rates before any fragment shades, in their own layout and stage.
+				consumption.layout = layout;
+				consumption.stages = vk::PipelineStageFlags2::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR;
+				consumption.access = vk::AccessFlags2::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR;
+			} else if attachment.read_only {
+				consumption.layout = layout;
+				consumption.stages = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+					| vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+					| vk::PipelineStageFlags2::FRAGMENT_SHADER;
+				consumption.access =
+					vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::SHADER_SAMPLED_READ;
+				pass_local_attachments.push(Handles::Image(handle));
+			} else if layout == vk::ImageLayout::RENDERING_LOCAL_READ {
+				// An attachment that draws read back through input attachments takes the local-read layout for the
+				// whole pass, and the fragment shader's input attachment reads join its accesses, so neither an
+				// attachment read nor the descriptors that read it need a layout transition inside rendering.
+				consumption.layout = layout;
+				consumption.stages |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
+				consumption.access |= vk::AccessFlags2::INPUT_ATTACHMENT_READ;
+				pass_local_attachments.push(Handles::Image(handle));
+			}
+			consumptions.push(consumption);
+		}
+
+		let graphics_stages = if self.device.settings.mesh_shading {
+			crate::Stages::VERTEX | crate::Stages::TASK | crate::Stages::MESH | crate::Stages::FRAGMENT
+		} else {
+			crate::Stages::VERTEX | crate::Stages::FRAGMENT
+		};
+		let copy_index = self.copy_key().index();
+		for set in inputs.sets {
+			let set = &self.device.descriptor_sets[set.index() as usize];
+			for consumption in &set.copies[copy_index].consumptions {
+				// Attachments in read-only depth or local-read layouts keep the layout and access planned above.
+				if pass_local_attachments.contains(&consumption.handle) {
+					continue;
 				}
-				consumption
-			}),
-		)
-		.apply(self);
-		// Viewport and scissor are dynamic state that carries into rendering, so they are set now and `set_scissor`
-		// never has to begin rendering early. Each pass starts with the scissor covering its whole extent.
+				let mut access = crate::AccessPolicies::empty();
+				let mut resources = consumption.resources;
+				while resources != 0 {
+					access |= set.layout.resources()[resources.trailing_zeros() as usize].access();
+					resources &= resources - 1;
+				}
+				consumptions.push(self.to_vulkan_consumption(Consumption {
+					handle: consumption.handle,
+					stages: graphics_stages,
+					access,
+					layout: consumption.layout,
+				}));
+			}
+		}
+
+		for &buffer in inputs.indirect_buffers {
+			let internal = self.get_internal_buffer_handle(buffer);
+			consumptions.push(vulkan_consumption(
+				Handles::Buffer(internal),
+				vk::PipelineStageFlags2::DRAW_INDIRECT,
+				vk::AccessFlags2::INDIRECT_COMMAND_READ,
+			));
+		}
+		for &buffer in inputs.vertex_buffers {
+			let internal = self.get_internal_buffer_handle(buffer);
+			consumptions.push(vulkan_consumption(
+				Handles::Buffer(internal),
+				vk::PipelineStageFlags2::VERTEX_INPUT,
+				vk::AccessFlags2::VERTEX_ATTRIBUTE_READ,
+			));
+		}
+		for &buffer in inputs.index_buffers {
+			let internal = self.get_internal_buffer_handle(buffer);
+			consumptions.push(vulkan_consumption(
+				Handles::Buffer(internal),
+				vk::PipelineStageFlags2::INDEX_INPUT,
+				vk::AccessFlags2::INDEX_READ,
+			));
+		}
+
+		let transition_scratch = std::mem::take(&mut self.planned_transitions);
+		self.vulkan_consume_resources(transition_scratch, consumptions).apply(self);
+
 		let viewports = [vk::Viewport {
 			x: 0.0,
 			y: extent.height() as f32,
@@ -97,21 +152,8 @@ impl CommandBufferRecording<'_> {
 			self.device.cmd_set_scissor(command_buffer, 0, &[render_area]);
 		}
 		self.active_render_extent = extent;
-		// Delay vkCmdBeginRendering until the first draw so descriptor resources can transition outside rendering.
 		self.render_pass = Some((extent, attachments.iter().copied().collect()));
-		// No barrier may run inside rendering, so the pass's draws form one unordered group: the first consumption of a
-		// resource plans its barrier before rendering begins, and later draws record none for it. The attachments in
-		// the local-read layout were readied above for the input attachments that read them, so those descriptors
-		// record none either; attachment reads order their accesses inside the pass.
-		self.unordered_group = Some(
-			attachments
-				.iter()
-				.filter(|attachment| {
-					attachment.read_only || self.attachment_layout(attachment) == vk::ImageLayout::RENDERING_LOCAL_READ
-				})
-				.map(|attachment| Handles::Image(self.get_attachment_image_handle(attachment)))
-				.collect(),
-		);
+		self.begin_rendering();
 		self
 	}
 
@@ -343,7 +385,7 @@ impl crate::submission::command_buffer::ComputeRecording for CommandBufferRecord
 	}
 }
 
-impl crate::submission::command_buffer::CommandBufferRecording for CommandBufferRecording<'_> {
+impl<'a> crate::submission::command_buffer::CommandBufferRecording for CommandBufferRecording<'a> {
 	fn transfer_texture(
 		&mut self,
 		source: graphics_hardware_interface::ImageOrSwapchain,
@@ -393,22 +435,11 @@ impl crate::submission::command_buffer::CommandBufferRecording for CommandBuffer
 		self.record_texture_transfer(source_handle, None, None)
 	}
 
-	fn start_render_pass(
-		&mut self,
-		extent: Extent,
-		attachments: &[graphics_hardware_interface::AttachmentInformation],
-	) -> &mut impl crate::submission::command_buffer::RasterizationRenderPassMode {
-		self.open_render_pass(extent, attachments)
-	}
-
-	fn start_tiled_render_pass(
-		&mut self,
-		extent: Extent,
-		attachments: &[graphics_hardware_interface::AttachmentInformation],
-		_tile: u32,
-		_threadgroup_memory: u32,
-	) -> &mut impl crate::submission::command_buffer::RasterizationRenderPassMode {
-		self.open_render_pass(extent, attachments)
+	fn begin_render_pass<'p>(
+		&'p mut self,
+		inputs: crate::submission::command_buffer::RenderPassInputs<'_>,
+	) -> &'p mut (impl crate::submission::command_buffer::RasterizationRenderPassMode<'p> + use<'a, 'p>) {
+		self.open_render_pass(inputs)
 	}
 
 	fn blit_image(

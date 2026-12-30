@@ -13,9 +13,9 @@ use ghi::implementation::{Context as BackendContext, Device as BackendDevice, In
 use ghi::{
 	BufferDescriptor, BufferStridedRange, DataTypes, Formats, HostAccess, Layouts, QueueHandle, ShaderTypes, Uses,
 	submission::command_buffer::{
-		BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _,
-		BoundRayTracingPipelineMode as _, BoundScreenPipelineMode as _, CommandBufferRecording, CommonCommandBufferMode as _,
-		RasterizationRenderPassMode as _,
+		BoundComputePipelineMode as _, BoundPassPipelineLayoutMode as _, BoundPipelineLayoutMode as _,
+		BoundRasterizationPipelineMode as _, BoundRayTracingPipelineMode as _, BoundScreenPipelineMode as _,
+		CommandBufferRecording, CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
 	},
 	submission::frame::Frame as _,
 	resources::pipelines::{self, PushConstantRange, ShaderParameter, VertexElement, raster::{AttachmentDescriptor, DepthCompare}},

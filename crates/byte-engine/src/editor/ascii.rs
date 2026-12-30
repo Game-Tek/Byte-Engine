@@ -11,7 +11,7 @@ use ghi::{
 	context::ContextCreate as _,
 	submission::{
 		command_buffer::{
-			BoundPipelineLayoutMode as _, BoundScreenPipelineMode as _, CommandBufferRecording as _,
+			BoundPassPipelineLayoutMode as _, BoundScreenPipelineMode as _, CommandBufferRecording as _,
 			CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
 		},
 		frame::Frame as _,
@@ -596,9 +596,11 @@ impl RenderPass<Ascii> for AsciiPass {
 						ghi::LoadOp::Load,
 						ghi::StoreOp::Store,
 					)];
-					let render_pass = command_buffer.start_render_pass(extent, &attachments);
+					let mut pass = command_buffer.render_pass(extent, &attachments);
+					let draw_sets = pass.use_set_slice(&draw_sets.handles());
+					let render_pass = pass.begin();
 					let draw = render_pass.bind_screen_pipeline(draw_pipeline);
-					draw.bind_descriptor_sets(&draw_sets.handles());
+					draw.bind_descriptor_sets(&draw_sets);
 					draw.draw_screen();
 					render_pass.end_render_pass();
 				},

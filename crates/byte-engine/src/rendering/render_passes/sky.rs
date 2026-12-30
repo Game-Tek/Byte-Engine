@@ -1,8 +1,8 @@
 use ghi::{
 	context::ContextCreate as _,
 	submission::command_buffer::{
-		BoundPipelineLayoutMode as _, BoundScreenPipelineMode as _, CommandBufferRecording as _, CommonCommandBufferMode as _,
-		RasterizationRenderPassMode as _,
+		BoundPassPipelineLayoutMode as _, BoundScreenPipelineMode as _, CommandBufferRecording as _,
+		CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
 	},
 	submission::frame::Frame as _,
 };
@@ -477,10 +477,12 @@ impl RenderPass<AtmosphereSky> for AtmosphereSkyRenderPass {
 					// A sky that covers no rows draws nothing.
 					if composite_extent.height() > 0 {
 						command_buffer.counter(composite_counter, |command_buffer| {
-							let render_pass = command_buffer.start_render_pass(extent, &attachments);
+							let mut pass = command_buffer.render_pass(extent, &attachments);
+							let composite_sets = pass.use_set_slice(&composite_sets.handles());
+							let render_pass = pass.begin();
 							render_pass.set_scissor([0, 0], composite_extent);
 							let bound = render_pass.bind_screen_pipeline(composite_pipeline);
-							bound.bind_descriptor_sets(&composite_sets.handles());
+							bound.bind_descriptor_sets(&composite_sets);
 							bound.draw_screen();
 							render_pass.end_render_pass();
 						});

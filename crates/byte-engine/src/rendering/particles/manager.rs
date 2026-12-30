@@ -1,7 +1,8 @@
 use ghi::context::ContextCreate as _;
 use ghi::submission::command_buffer::{
-	BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording,
-	CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
+	BoundComputePipelineMode as _, BoundPassPipelineLayoutMode as _, BoundPipelineLayoutMode as _,
+	BoundRasterizationPipelineMode as _, CommandBufferRecording, CommonCommandBufferMode as _,
+	RasterizationRenderPassMode as _,
 };
 use ghi::submission::frame::Frame as _;
 use resource_management::resources::shading::particle_system::ParticleSystem;
@@ -1030,15 +1031,22 @@ fn draw_pass(
 	if !pools.iter().any(|pool| draw(pool).is_some()) {
 		return;
 	}
-	let render_pass = c.start_render_pass(extent, attachments);
-	for pool in pools {
-		let Some((pipeline, sets)) = draw(pool) else {
-			continue;
-		};
+	let mut pass = c.render_pass(extent, attachments);
+	let pass_draws: SmallVec<[_; 8]> = pools
+		.iter()
+		.filter_map(|pool| {
+			let (pipeline, sets) = draw(pool)?;
+			let sets = pass.use_set_slice(&sets.handles());
+			let draws = pass.use_indirect(pool.draws);
+			Some((pipeline, sets, draws, pool.side as usize))
+		})
+		.collect();
+	let render_pass = pass.begin();
+	for (pipeline, sets, draws, side) in pass_draws {
 		let c = render_pass.bind_raster_pipeline(pipeline);
-		c.bind_descriptor_sets(&sets.handles());
+		c.bind_descriptor_sets(&sets);
 		c.write_push_constant(0, push_constants);
-		c.draw_indirect(pool.draws, pool.side as usize);
+		c.draw_indirect(draws, side);
 	}
 	render_pass.end_render_pass();
 }

@@ -1,6 +1,6 @@
 use ghi::{
 	submission::command_buffer::{
-		BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
+		BoundPassPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
 		RasterizationRenderPassMode as _,
 	},
 	resources::pipelines::{ShaderParameter, raster::AttachmentDescriptor},
@@ -132,7 +132,9 @@ fn render(bencher: Bencher, objects: usize, workload: Workload) {
 							},
 							ghi::StoreOp::Store,
 						)];
-						let pass = recording.start_render_pass(extent, &attachments);
+						let mut pass = recording.render_pass(extent, &attachments);
+						let set = pass.use_set(set);
+						let pass = pass.begin();
 						let bound = pass.bind_raster_pipeline(pipeline).bind_descriptor_sets(&[set]);
 						let range = part * objects / recordings..(part + 1) * objects / recordings;
 						for (object, mut transform) in range.clone().zip(transforms[range].iter().copied()) {

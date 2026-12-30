@@ -5,9 +5,9 @@
 use ghi::{
 	context::ContextCreate as _,
 	submission::command_buffer::{
-		BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _,
-		BoundScreenPipelineMode as _, CommandBufferRecording as _, CommonCommandBufferMode as _, RasterizationRenderPassMode,
-		TransferRecording as _,
+		BoundComputePipelineMode as _, BoundPassPipelineLayoutMode as _, BoundPipelineLayoutMode as _,
+		BoundRasterizationPipelineMode as _, BoundScreenPipelineMode as _, CommandBufferRecording as _,
+		CommonCommandBufferMode as _, RasterizationRenderPassMode, TransferRecording as _,
 	},
 	submission::frame::Frame as _,
 };
@@ -1351,10 +1351,10 @@ fn dispatch_region(
 }
 
 /// Draws `count` records, from the one `push` starts at, with `pipeline`, once into every region of `scissors`.
-fn draw_records(
-	render_pass: &mut impl RasterizationRenderPassMode,
+fn draw_records<'p>(
+	render_pass: &mut impl RasterizationRenderPassMode<'p>,
 	pipeline: ghi::PipelineHandle,
-	descriptor_set: ghi::DescriptorSetHandle,
+	descriptor_set: ghi::PassDescriptorSet<'p>,
 	push: UiDrawPush,
 	count: u32,
 	scissors: &[UiPixelRegion],
@@ -1456,7 +1456,9 @@ fn record_blur_step(
 						ghi::LoadOp::Load,
 						ghi::StoreOp::Store,
 					)];
-					let render_pass = command_buffer.start_render_pass(blur_extent, &attachments);
+					let mut pass = command_buffer.render_pass(blur_extent, &attachments);
+					let descriptor_set = pass.use_set(descriptor_set);
+					let render_pass = pass.begin();
 					draw_records(render_pass, pipelines.clear, descriptor_set, caster_push(0), 1, &[scissor]);
 					draw_records(render_pass, pipelines.still, descriptor_set, caster_push(first), count, &[scissor]);
 					render_pass.end_render_pass();
@@ -1519,7 +1521,9 @@ fn record_present(
 				ghi::LoadOp::Load,
 				ghi::StoreOp::Store,
 			)];
-			let render_pass = command_buffer.start_render_pass(extent, &attachments);
+			let mut pass = command_buffer.render_pass(extent, &attachments);
+			let descriptor_set = pass.use_set(descriptor_set);
+			let render_pass = pass.begin();
 			let draw = render_pass.bind_screen_pipeline(pipeline);
 			draw.bind_descriptor_sets(&[descriptor_set]);
 			draw.set_scissor(painted.origin, painted.extent);
@@ -1745,7 +1749,7 @@ impl UiRenderPass {
 							ghi::LoadOp::Clear(ghi::ClearValue::Color(layer_clear_color(true))),
 							ghi::StoreOp::Store,
 						)];
-						command_buffer.start_render_pass(extent, &attachments).end_render_pass();
+						command_buffer.render_pass(extent, &attachments).begin().end_render_pass();
 					},
 				))
 			}
@@ -1910,9 +1914,18 @@ impl UiRenderPass {
 								},
 								ghi::StoreOp::Store,
 							)];
-							let render_pass = command_buffer.start_render_pass(extent, &attachments);
+							let mut pass = command_buffer.render_pass(extent, &attachments);
+							let pass_descriptor_set = pass.use_set(descriptor_set);
+							let render_pass = pass.begin();
 							if clears && !redraws_everything {
-								draw_records(render_pass, pipelines.clear, descriptor_set, push(layer_clear, blur_origin), 1, damage);
+								draw_records(
+									render_pass,
+									pipelines.clear,
+									pass_descriptor_set,
+									push(layer_clear, blur_origin),
+									1,
+									damage,
+								);
 							}
 							// Painter order holds across the switches: still, moving, and material runs alternate in record order.
 							for (run_first, run_count, run) in draw_runs(first, count, runs) {
@@ -1924,7 +1937,14 @@ impl UiRenderPass {
 										None => continue,
 									},
 								};
-								draw_records(render_pass, run_pipeline, descriptor_set, push(run_first, blur_origin), run_count, damage);
+								draw_records(
+									render_pass,
+									run_pipeline,
+									pass_descriptor_set,
+									push(run_first, blur_origin),
+									run_count,
+									damage,
+								);
 							}
 							render_pass.end_render_pass();
 						}

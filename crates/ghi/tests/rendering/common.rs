@@ -91,11 +91,28 @@ pub(super) struct MeshBuffers {
 	pub(super) indices: BufferHandle<[u16; 3]>,
 }
 
+/// The `PassMesh` struct holds a mesh's pass-scoped vertex and index buffer tokens for one render pass.
+#[derive(Clone, Copy)]
+pub(super) struct PassMesh<'p> {
+	vertices: PassVertexBuffer<'p>,
+	indices: PassIndexBuffer<'p>,
+}
+
 impl MeshBuffers {
+	/// Declares this mesh's vertex and index buffers on `pass`.
+	pub(super) fn use_in<'p, C: CommandBufferRecording>(&self, pass: &mut RenderPassBuilder<'p, C>) -> PassMesh<'p> {
+		PassMesh {
+			vertices: pass.use_vertex_buffer(BufferDescriptor::new(self.vertices)),
+			indices: pass.use_index_buffer(BufferDescriptor::new(self.indices).index_type(DataTypes::U16)),
+		}
+	}
+}
+
+impl<'p> PassMesh<'p> {
 	/// Binds this mesh's vertex and index buffers and draws its three indices on `bound`.
-	pub(super) fn draw(&self, bound: &mut impl BoundRasterizationPipelineMode) {
-		bound.bind_vertex_buffers(&[BufferDescriptor::new(self.vertices)]);
-		bound.bind_index_buffer(&BufferDescriptor::new(self.indices).index_type(DataTypes::U16));
+	pub(super) fn draw(&self, bound: &mut impl BoundRasterizationPipelineMode<'p>) {
+		bound.bind_vertex_buffers(&[self.vertices]);
+		bound.bind_index_buffer(self.indices);
 		bound.draw_indexed(3, 1, 0, 0, 0);
 	}
 }
@@ -242,7 +259,9 @@ pub(super) fn draw(
 		ghi::LoadOp::Clear(ClearValue::Color(RGBA::black())),
 		ghi::StoreOp::Store,
 	)];
-	let render_pass = recording.start_render_pass(extent, &attachments);
+	let mut pass = recording.render_pass(extent, &attachments);
+	let mesh = mesh.use_in(&mut pass);
+	let render_pass = pass.begin();
 	let bound = render_pass.bind_raster_pipeline(pipeline);
 	if let Some(matrix) = model_matrix {
 		bound.write_push_constant(0, matrix);

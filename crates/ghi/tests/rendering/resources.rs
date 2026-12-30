@@ -107,7 +107,7 @@ pub(super) fn resize_layers(device: &mut impl ghi::context::Context, queue_handl
 					ghi::StoreOp::Store,
 				)
 				.layer(layer)];
-				recording.start_render_pass(extent, &attachments).end_render_pass();
+				recording.render_pass(extent, &attachments).begin().end_render_pass();
 				(layers == 1).then(|| transfer(recording, target))
 			}
 		);

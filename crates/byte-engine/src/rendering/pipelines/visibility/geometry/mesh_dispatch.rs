@@ -89,7 +89,35 @@ pub(crate) struct MeshDispatch {
 	pub(crate) records: ghi::BufferHandle<[[u32; 3]; WORK_RANGES]>,
 }
 
+/// The `PassMeshDispatch` struct holds a [`MeshDispatch`] whose indirect count buffer was declared on an open render pass.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PassMeshDispatch<'p> {
+	pub(crate) phase: u32,
+	pub(crate) work_range_base: u32,
+	pub(crate) listed: u32,
+	pub(crate) records: ghi::PassIndirectBuffer<'p, [u32; 3], WORK_RANGES>,
+}
+
 impl MeshDispatch {
+	pub(crate) fn is_empty(self) -> bool {
+		self.listed == 0
+	}
+
+	/// Declares this dispatch's indirect buffer on `pass` so it is ready before rendering opens.
+	pub(crate) fn use_in<'p, C: ghi::submission::command_buffer::CommandBufferRecording>(
+		self,
+		pass: &mut ghi::RenderPassBuilder<'p, C>,
+	) -> PassMeshDispatch<'p> {
+		PassMeshDispatch {
+			phase: self.phase,
+			work_range_base: self.work_range_base,
+			listed: self.listed,
+			records: pass.use_indirect(self.records),
+		}
+	}
+}
+
+impl PassMeshDispatch<'_> {
 	pub(crate) fn is_empty(self) -> bool {
 		self.listed == 0
 	}

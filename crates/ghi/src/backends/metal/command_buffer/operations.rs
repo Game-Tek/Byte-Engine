@@ -220,7 +220,7 @@ impl CommandBufferRecording<'_> {
 			)
 		});
 		let threads = tile.threads;
-		let extent = self.render_pass(operation).extent;
+		let extent = self.active_render_pass(operation).extent;
 		let extent = [extent.width(), extent.height()];
 		let (page, offset) = self
 			.commit
@@ -768,7 +768,7 @@ impl ComputeRecordingTrait for CommandBufferRecording<'_> {
 	}
 }
 
-impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
+impl<'a> CommandBufferRecordingTrait for CommandBufferRecording<'a> {
 	fn upscale(&mut self, upscaler: crate::upscaler::TemporalUpscalerHandle, inputs: &crate::upscaler::Inputs) {
 		use objc2_metal::{MTL4CommandEncoder as _, MTLTexture as _};
 		use objc2_metal_fx::{MTL4FXTemporalScaler as _, MTLFXTemporalScalerBase as _};
@@ -872,24 +872,25 @@ impl CommandBufferRecordingTrait for CommandBufferRecording<'_> {
 		let _ = self.resource_tracker.consume_consolidated(scope, &scaler_uses);
 	}
 
-	fn start_render_pass(
-		&mut self,
-		extent: Extent,
-		attachments: &[graphics_hardware_interface::AttachmentInformation],
-	) -> &mut impl RasterizationRenderPassMode {
-		self.open_render_pass("start_render_pass", "Render", extent, attachments, None, true)
-	}
-
-	fn start_tiled_render_pass(
-		&mut self,
-		extent: Extent,
-		attachments: &[graphics_hardware_interface::AttachmentInformation],
-		tile: u32,
-		threadgroup_memory: u32,
-	) -> &mut impl RasterizationRenderPassMode {
-		let config = validate_tiled_render_pass_config(tile, threadgroup_memory)
-			.unwrap_or_else(|message| panic!("{message}"));
-		self.open_render_pass("start_tiled_render_pass", "Render", extent, attachments, Some(config), true)
+	fn begin_render_pass<'p>(
+		&'p mut self,
+		inputs: RenderPassInputs<'_>,
+	) -> &'p mut (impl RasterizationRenderPassMode<'p> + use<'a, 'p>) {
+		match inputs.tile {
+			Some((tile, threadgroup_memory)) => {
+				let config = validate_tiled_render_pass_config(tile, threadgroup_memory)
+					.unwrap_or_else(|message| panic!("{message}"));
+				self.open_render_pass(
+					"tiled_render_pass",
+					"Render",
+					inputs.extent,
+					inputs.attachments,
+					Some(config),
+					true,
+				)
+			}
+			None => self.open_render_pass("render_pass", "Render", inputs.extent, inputs.attachments, None, true),
+		}
 	}
 
 	/// Starts a render pass whose tile size is the pipeline's tile, with the pipeline's threadgroup memory reserved,
@@ -1056,18 +1057,18 @@ impl CommonCommandBufferMode for CommandBufferRecording<'_> {
 	}
 }
 
-impl RasterizationRenderPassMode for CommandBufferRecording<'_> {
+impl<'p> RasterizationRenderPassMode<'p> for CommandBufferRecording<'_> {
 	fn bind_raster_pipeline(
 		&mut self,
 		pipeline_handle: graphics_hardware_interface::PipelineHandle,
-	) -> &mut impl BoundRasterizationPipelineMode {
+	) -> &mut impl BoundRasterizationPipelineMode<'p> {
 		self.bind_pipeline(pipeline_handle)
 	}
 
 	fn bind_screen_pipeline(
 		&mut self,
 		pipeline_handle: graphics_hardware_interface::PipelineHandle,
-	) -> &mut impl BoundScreenPipelineMode {
+	) -> &mut impl BoundScreenPipelineMode<'p> {
 		let pipeline = &self.device.pipelines[pipeline_handle.index() as usize].pipeline;
 		if !matches!(pipeline, PipelineState::Raster(raster) if raster.screen) {
 			crate::resources::pipelines::screen::not_a_screen_pipeline(pipeline_handle);
@@ -1078,13 +1079,13 @@ impl RasterizationRenderPassMode for CommandBufferRecording<'_> {
 	fn bind_tile_pipeline(
 		&mut self,
 		pipeline_handle: graphics_hardware_interface::PipelineHandle,
-	) -> &mut (impl BoundPipelineLayoutMode + RasterizationRenderPassMode) {
+	) -> &mut (impl BoundPassPipelineLayoutMode<'p> + RasterizationRenderPassMode<'p>) {
 		let tile = self.device.pipelines[pipeline_handle.index() as usize].tile().unwrap_or_else(|| {
 			panic!(
 				"Metal bind_tile_pipeline received pipeline {pipeline_handle:?}, which is not a tile pipeline. The most likely cause is that a raster or compute pipeline handle was passed. Create the pipeline with create_tile_pipeline."
 			)
 		});
-		let pass = self.render_pass("bind_tile_pipeline");
+		let pass = self.active_render_pass("bind_tile_pipeline");
 		if let Err(message) = validate_in_pass_tile_pipeline(
 			pass.tile_config,
 			&pass.color_formats,
@@ -1102,14 +1103,14 @@ impl RasterizationRenderPassMode for CommandBufferRecording<'_> {
 		self.record_render_attachment_writes();
 	}
 
-	fn bind_vertex_buffers(&mut self, buffer_descriptors: &[crate::BufferDescriptor]) {
+	fn bind_vertex_buffers(&mut self, buffers: &[crate::PassVertexBuffer<'p>]) {
 		assert!(
-			buffer_descriptors.len() <= PUSH_CONSTANT_BINDING_INDEX as usize,
+			buffers.len() <= PUSH_CONSTANT_BINDING_INDEX as usize,
 			"Too many Metal vertex buffers were bound. The most likely cause is that ordinary vertex bindings overlap the reserved push-constant or argument-buffer slots."
 		);
-		let bindings = buffer_descriptors
+		let bindings = buffers
 			.iter()
-			.map(|buffer_descriptor| (buffer_descriptor.buffer, buffer_descriptor.offset))
+			.map(|buffer| (buffer.descriptor.buffer, buffer.descriptor.offset))
 			.collect::<SmallVec<[_; 8]>>();
 		if self.bound_vertex_buffers != bindings {
 			self.bound_vertex_buffers = bindings;
@@ -1124,16 +1125,16 @@ impl RasterizationRenderPassMode for CommandBufferRecording<'_> {
 		}
 	}
 
-	fn bind_index_buffer(&mut self, buffer_descriptor: &crate::BufferDescriptor) {
-		let index_type = buffer_descriptor.index_type.expect(
+	fn bind_index_buffer(&mut self, buffer: crate::PassIndexBuffer<'p>) {
+		let index_type = buffer.descriptor.index_type.expect(
 			"Missing index buffer type. The most likely cause is that bind_index_buffer was called with a BufferDescriptor that did not specify index_type(DataTypes::U16) or index_type(DataTypes::U32).",
 		);
 
-		self.bound_index_buffer = Some((buffer_descriptor.buffer, buffer_descriptor.offset, index_type));
+		self.bound_index_buffer = Some((buffer.descriptor.buffer, buffer.descriptor.offset, index_type));
 	}
 
 	fn set_scissor(&mut self, origin: [u32; 2], extent: Extent) {
-		let pass = self.render_pass("set_scissor");
+		let pass = self.active_render_pass("set_scissor");
 		// Metal rejects scissors outside the render target, so clamp to the pass extent.
 		let (origin, extent) = crate::clamp_scissor(origin, extent, pass.extent);
 		pass.encoder.setScissorRect(mtl::MTLScissorRect {
@@ -1147,7 +1148,7 @@ impl RasterizationRenderPassMode for CommandBufferRecording<'_> {
 	fn read_attachments(&mut self, _attachments: &[u8]) {
 		// Programmable blending orders a pixel's fragments in submission order, so a later draw's `[[color(N)]]` read
 		// already sees what earlier draws of the pass wrote there.
-		self.render_pass("read_attachments");
+		self.active_render_pass("read_attachments");
 	}
 
 	fn end_render_pass(&mut self) {
@@ -1197,13 +1198,25 @@ impl BoundPipelineLayoutMode for CommandBufferRecording<'_> {
 	}
 }
 
-impl BoundScreenPipelineMode for CommandBufferRecording<'_> {
+impl<'p> BoundPassPipelineLayoutMode<'p> for CommandBufferRecording<'_> {
+	fn bind_descriptor_sets(&mut self, sets: &[crate::PassDescriptorSet<'p>]) -> &mut Self {
+		let handles: SmallVec<[graphics_hardware_interface::DescriptorSetHandle; 8]> =
+			sets.iter().map(|set| set.handle).collect();
+		BoundPipelineLayoutMode::bind_descriptor_sets(self, &handles)
+	}
+
+	fn write_push_constant<T: crate::Pod>(&mut self, offset: u32, data: T) {
+		BoundPipelineLayoutMode::write_push_constant(self, offset, data);
+	}
+}
+
+impl<'p> BoundScreenPipelineMode<'p> for CommandBufferRecording<'_> {
 	fn draw_screen(&mut self) {
 		self.draw(crate::resources::pipelines::screen::VERTEX_COUNT, 1, 0, 0);
 	}
 }
 
-impl BoundRasterizationPipelineMode for CommandBufferRecording<'_> {
+impl<'p> BoundRasterizationPipelineMode<'p> for CommandBufferRecording<'_> {
 	fn draw(&mut self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
 		self.note_command();
 		self.use_bound_vertex_buffers();
@@ -1313,7 +1326,7 @@ impl BoundRasterizationPipelineMode for CommandBufferRecording<'_> {
 
 	fn dispatch_meshes_indirect<const N: usize>(
 		&mut self,
-		buffer_handle: graphics_hardware_interface::BufferHandle<[[u32; 3]; N]>,
+		buffer: crate::PassIndirectBuffer<'p, [u32; 3], N>,
 		entry_index: usize,
 	) {
 		self.note_command();
@@ -1321,7 +1334,7 @@ impl BoundRasterizationPipelineMode for CommandBufferRecording<'_> {
 		// The object stage starts as many threadgroups as the record says, so it must wait for whichever GPU work
 		// wrote the counts.
 		let (indirect_buffer_address, record_use) =
-			self.resolve_indirect_record(buffer_handle.into(), entry, mtl::MTLStages::Object);
+			self.resolve_indirect_record(buffer.handle.into(), entry, mtl::MTLStages::Object);
 		self.prepare_draw("dispatch_meshes_indirect", [record_use]);
 		let (object_threads, mesh_threads) = self.mesh_threadgroup_sizes();
 		self.render_encoder("dispatch_meshes_indirect")
@@ -1335,14 +1348,14 @@ impl BoundRasterizationPipelineMode for CommandBufferRecording<'_> {
 
 	fn draw_indirect<const N: usize>(
 		&mut self,
-		buffer_handle: graphics_hardware_interface::BufferHandle<[[u32; 4]; N]>,
+		buffer: crate::PassIndirectBuffer<'p, [u32; 4], N>,
 		entry_index: usize,
 	) {
 		self.note_command();
 		let entry = crate::submission::command_buffer::indirect_entry_range::<[u32; 4], N>(entry_index);
 		// The vertex stage consumes the draw record, so it must wait for whichever GPU work wrote the counts.
 		let (indirect_buffer_address, record_use) =
-			self.resolve_indirect_record(buffer_handle.into(), entry, mtl::MTLStages::Vertex);
+			self.resolve_indirect_record(buffer.handle.into(), entry, mtl::MTLStages::Vertex);
 		self.use_bound_vertex_buffers();
 		self.prepare_draw("draw_indirect", [record_use]);
 		self.apply_bound_vertex_buffers();
@@ -1576,12 +1589,12 @@ impl ComputeRecordingTrait for ComputeCommandBufferRecording<'_> {
 
 impl BoundPipelineLayoutMode for ComputeCommandBufferRecording<'_> {
 	fn bind_descriptor_sets(&mut self, sets: &[graphics_hardware_interface::DescriptorSetHandle]) -> &mut Self {
-		self.0.bind_descriptor_sets(sets);
+		BoundPipelineLayoutMode::bind_descriptor_sets(&mut self.0, sets);
 		self
 	}
 
 	fn write_push_constant<T: crate::Pod>(&mut self, offset: u32, data: T) {
-		self.0.write_push_constant(offset, data);
+		BoundPipelineLayoutMode::write_push_constant(&mut self.0, offset, data);
 	}
 }
 

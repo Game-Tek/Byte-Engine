@@ -155,9 +155,15 @@ impl ScreenTargets {
 	}
 
 	/// Draws the screen with `pipeline`, pushing `pushed`.
-	fn draw(&self, pass: &mut impl RasterizationRenderPassMode, pipeline: PipelineHandle, (color, bits): Pushed) {
+	fn draw<'p>(
+		&self,
+		pass: &mut impl RasterizationRenderPassMode<'p>,
+		marks_set: PassDescriptorSet<'p>,
+		pipeline: PipelineHandle,
+		(color, bits): Pushed,
+	) {
 		let bound = pass.bind_screen_pipeline(pipeline);
-		bound.bind_descriptor_sets(&[self.marks_set]);
+		bound.bind_descriptor_sets(&[marks_set]);
 		bound.write_push_constant(0, color);
 		bound.write_push_constant(16, bits);
 		bound.draw_screen();
@@ -194,10 +200,13 @@ pub(super) fn screen_draws_select_pixels_by_depth(device: &mut impl ghi::context
 	let attachments = targets.attachments(0.0);
 	let (pixels, marks) = device.record(queue_handle, None, |recording| {
 		recording.clear_images(&[(targets.marks.into(), ClearValue::Integer(0, 0, 0, 0))]);
-		let pass = recording.start_render_pass(targets.extent, &attachments);
+		let mut pass = recording.render_pass(targets.extent, &attachments);
+		let triangle = triangle.use_in(&mut pass);
+		let marks_set = pass.use_set(targets.marks_set);
+		let pass = pass.begin();
 		triangle.draw(pass.bind_raster_pipeline(geometry));
-		targets.draw(pass, background, (WHOLE_GREEN, [1, 0, 0, 0]));
-		targets.draw(pass, covered, (WHOLE_BLUE, [2, 0, 0, 0]));
+		targets.draw(pass, marks_set, background, (WHOLE_GREEN, [1, 0, 0, 0]));
+		targets.draw(pass, marks_set, covered, (WHOLE_BLUE, [2, 0, 0, 0]));
 		pass.end_render_pass();
 		(transfer(recording, targets.color), transfer(recording, targets.marks))
 	});
@@ -238,13 +247,15 @@ pub(super) fn screen_draws_cover_the_scissor(device: &mut impl ghi::context::Con
 	let attachments = targets.attachments(1.0);
 	let pixels = device.record(queue_handle, None, |recording| {
 		recording.clear_images(&[(targets.marks.into(), ClearValue::Integer(0, 0, 0, 0))]);
-		let pass = recording.start_render_pass(targets.extent, &attachments);
-		targets.draw(pass, fill, (WHOLE_RED, [0; 4]));
+		let mut pass = recording.render_pass(targets.extent, &attachments);
+		let marks_set = pass.use_set(targets.marks_set);
+		let pass = pass.begin();
+		targets.draw(pass, marks_set, fill, (WHOLE_RED, [0; 4]));
 		pass.set_scissor([left, top], scissor);
-		targets.draw(pass, far, (WHOLE_GREEN, [0; 4]));
+		targets.draw(pass, marks_set, far, (WHOLE_GREEN, [0; 4]));
 		pass.set_scissor([0, 0], targets.extent);
-		targets.draw(pass, on_far, (WHOLE_BLUE, [0; 4]));
-		targets.draw(pass, unwritten, (WHOLE_BLUE, [0; 4]));
+		targets.draw(pass, marks_set, on_far, (WHOLE_BLUE, [0; 4]));
+		targets.draw(pass, marks_set, unwritten, (WHOLE_BLUE, [0; 4]));
 		pass.end_render_pass();
 		transfer(recording, targets.color)
 	});

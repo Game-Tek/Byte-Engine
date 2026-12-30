@@ -380,12 +380,20 @@ impl VirtualShadowMaps {
 						VIRTUAL_SHADOW_RESOLUTION as f32,
 					);
 					c.start_region(|region| region.write_str(label));
-					let r = c.start_render_pass(Extent::square(VIRTUAL_SHADOW_RESOLUTION), &[]);
+					let mut pass = c.render_pass(Extent::square(VIRTUAL_SHADOW_RESOLUTION), &[]);
+					let pass_sets = pass.use_sets([scene, occlusion, pages]);
+					let ranges = [
+						(culled_dispatches.opaque_layer[0].use_in(&mut pass), draw_pipelines[0]),
+						(culled_dispatches.opaque_layer[1].use_in(&mut pass), draw_pipelines[1]),
+						(culled_dispatches.opaque_layer[2].use_in(&mut pass), draw_pipelines[2]),
+						(culled_dispatches.opaque_layer[3].use_in(&mut pass), draw_pipelines[3]),
+					];
+					let r = pass.begin();
 					record_meshlet_dispatches(
 						r,
-						&[scene, occlusion, pages],
+						&pass_sets,
 						phase,
-						culled_dispatches.opaque_layer.into_iter().zip(draw_pipelines),
+						ranges,
 						1,
 						VIRTUAL_SHADOW_LEVELS,
 						minimum_caster_extent,

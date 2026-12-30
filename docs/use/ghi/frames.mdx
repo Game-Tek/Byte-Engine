@@ -111,7 +111,7 @@ context.queue(graphics_queue).execute(Some(request), &[], synchronizer, |executi
 			LoadOp::Clear(ClearValue::Color(RGBA::black())),
 			StoreOp::Store,
 		)];
-		let pass = recording.start_render_pass(image.extent(), &attachments);
+		let pass = recording.render_pass(image.extent(), &attachments).begin();
 		pass.bind_raster_pipeline(pipeline).draw_mesh(&mesh);
 		pass.end_render_pass();
 	});

@@ -117,11 +117,11 @@ pub(super) const VISIBILITY_CLEAR: ghi::LoadOp = ghi::LoadOp::Clear(ghi::ClearVa
 /// Dispatches meshlets for each non-empty range in batches of [`MAX_TASK_VIEWS`] views from `view_base`.
 /// `descriptor_sets` must start with base + [`OcclusionCulling::descriptor_set`] (bound even under [`OcclusionPhase::Disabled`]); `minimum_caster_extent` and `view_texels` apply to shadow views (`0` for camera), and `viewport` drives subpixel culling.
 #[expect(clippy::too_many_arguments, reason = "Encodes the meshlet task push constants.")]
-pub(super) fn record_meshlet_dispatches(
-	c: &mut impl ghi::submission::command_buffer::RasterizationRenderPassMode,
-	descriptor_sets: &[ghi::DescriptorSetHandle],
+pub(super) fn record_meshlet_dispatches<'p>(
+	c: &mut impl ghi::submission::command_buffer::RasterizationRenderPassMode<'p>,
+	descriptor_sets: &[ghi::PassDescriptorSet<'p>],
 	occlusion: OcclusionPhase,
-	ranges: impl IntoIterator<Item = (MeshDispatch, Option<ghi::PipelineHandle>)>,
+	ranges: impl IntoIterator<Item = (PassMeshDispatch<'p>, Option<ghi::PipelineHandle>)>,
 	view_base: usize,
 	view_count: usize,
 	minimum_caster_extent: f32,
@@ -129,7 +129,7 @@ pub(super) fn record_meshlet_dispatches(
 	viewport: Extent,
 	evaluation: Option<MaterialEvaluationPushConstant>,
 ) {
-	use ghi::submission::command_buffer::{BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _};
+	use ghi::submission::command_buffer::{BoundPassPipelineLayoutMode as _, BoundRasterizationPipelineMode as _};
 
 	for (dispatch, pipeline) in ranges {
 		if dispatch.is_empty() {
@@ -255,7 +255,7 @@ pub(crate) use self::{
 };
 use super::geometry::acceleration_structures::AccelerationStructureWork;
 use super::geometry::displacement::DisplacementPass;
-use super::geometry::mesh_dispatch::{MeshDispatch, MeshWork, PhaseDispatches};
+use super::geometry::mesh_dispatch::{MeshWork, PassMeshDispatch, PhaseDispatches};
 use super::geometry::skinning::SkinningPass;
 use super::layout::set_layouts;
 use super::layout::shader_data::{DecalTable, LightingData, MaterialEvaluationPushConstant};

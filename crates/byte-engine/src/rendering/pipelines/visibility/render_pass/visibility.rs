@@ -88,19 +88,20 @@ impl VisibilityPass {
 				}
 			})
 		});
-		let c = c.start_render_pass(extent, &attachments);
+		let mut pass = c.render_pass(extent, &attachments);
 		// Draw all solid geometry (one-sided then double-sided) before masked geometry so hardware Early-Z rejects
 		// alpha-tested fragments hidden behind double-sided solid occluders. Impostors write their fragments' depth,
 		// which turns early tests off, so they draw last, behind everything that keeps them.
 		let ranges = [
-			(dispatches.opaque_layer[0], pipelines[0]),
-			(dispatches.opaque_layer[2], pipelines[2]),
-			(dispatches.opaque_layer[1], pipelines[1]),
-			(dispatches.opaque_layer[3], pipelines[3]),
-			(dispatches.impostor, pipelines[4]),
+			(dispatches.opaque_layer[0].use_in(&mut pass), pipelines[0]),
+			(dispatches.opaque_layer[2].use_in(&mut pass), pipelines[2]),
+			(dispatches.opaque_layer[1].use_in(&mut pass), pipelines[1]),
+			(dispatches.opaque_layer[3].use_in(&mut pass), pipelines[3]),
+			(dispatches.impostor.use_in(&mut pass), pipelines[4]),
 		];
 		// The sink's camera is the one view this pass culls against and draws.
-		let sets = [self.descriptor_sets[0], occlusion_descriptor_set];
+		let sets = pass.use_sets([self.descriptor_sets[0], occlusion_descriptor_set]);
+		let c = pass.begin();
 		record_meshlet_dispatches(c, &sets, occlusion, ranges, camera_view, 1, 0.0, 0.0, extent, None);
 		c.end_render_pass();
 		c.end_region();

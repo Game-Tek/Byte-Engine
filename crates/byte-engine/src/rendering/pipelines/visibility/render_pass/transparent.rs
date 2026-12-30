@@ -208,8 +208,9 @@ impl TransparentDraw<'_> {
 	/// Records the transparent render pass, then the reflection trace, its temporal blend, and the composite.
 	pub(super) fn record(&self, c: &mut ghi::implementation::CommandBufferRecording) {
 		use ghi::submission::command_buffer::{
-			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, BoundScreenPipelineMode as _,
-			CommandBufferRecording as _, CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
+			BoundComputePipelineMode as _, BoundPassPipelineLayoutMode as _, BoundPipelineLayoutMode as _,
+			BoundScreenPipelineMode as _, CommandBufferRecording as _, CommonCommandBufferMode as _,
+			RasterizationRenderPassMode as _,
 		};
 
 		let pass = self.pass;
@@ -246,14 +247,19 @@ impl TransparentDraw<'_> {
 					ghi::StoreOp::Discard,
 				),
 			];
-			let c = c.start_render_pass(self.extent, &attachments);
+			let mut render_pass = c.render_pass(self.extent, &attachments);
+			let depth_copy_set = render_pass.use_set(pass.depth_copy_descriptor_set);
+			let [scene_pass, occlusion_pass, evaluation_pass, shadows_pass, reflections_pass] =
+				render_pass.use_sets([scene, occlusion, evaluation, shadows, pass.reflections_descriptor_set]);
+			let dispatch = self.dispatch.use_in(&mut render_pass);
+			let c = render_pass.begin();
 			let bound = c.bind_screen_pipeline(depth_copy);
-			bound.bind_descriptor_sets(&[pass.depth_copy_descriptor_set]);
+			bound.bind_descriptor_sets(&[depth_copy_set]);
 			bound.draw_screen();
 			// The prepass keeps the nearest blended surface in depth, against the opaque layer's occlusion pyramid. The
 			// sink's camera is the one view both draws cull against.
-			let ranges = [(self.dispatch, Some(prepass))];
-			let draw = |c: &mut _, sets: &[ghi::DescriptorSetHandle], ranges, push_constant| {
+			let ranges = [(dispatch, Some(prepass))];
+			let draw = |c: &mut _, sets: &[_], ranges, push_constant| {
 				record_meshlet_dispatches(
 					c,
 					sets,
@@ -267,11 +273,11 @@ impl TransparentDraw<'_> {
 					push_constant,
 				)
 			};
-			draw(c, &[scene, occlusion], ranges, None);
+			draw(c, &[scene_pass, occlusion_pass], ranges, None);
 			// Each shader draws every blended instance and discards the fragments of the other one's materials.
-			let forward_sets = [scene, occlusion, evaluation, shadows, pass.reflections_descriptor_set];
+			let forward_sets = [scene_pass, occlusion_pass, evaluation_pass, shadows_pass, reflections_pass];
 			for shader in &self.shaders {
-				draw(c, &forward_sets, [(self.dispatch, Some(*shader))], Some(self.push_constant));
+				draw(c, &forward_sets, [(dispatch, Some(*shader))], Some(self.push_constant));
 			}
 			c.end_render_pass();
 			c.end_region();
@@ -296,9 +302,11 @@ impl TransparentDraw<'_> {
 		c.counter(composite_counter, |c| {
 			c.start_region(|label| label.write_str("Transparent SSR Composite"));
 			let attachments = [lit];
-			let render_pass = c.start_render_pass(self.extent, &attachments);
+			let mut render_pass = c.render_pass(self.extent, &attachments);
+			let reflections_set = render_pass.use_set(pass.reflections_descriptor_set);
+			let render_pass = render_pass.begin();
 			let bound = render_pass.bind_screen_pipeline(composite);
-			bound.bind_descriptor_sets(&[pass.reflections_descriptor_set]);
+			bound.bind_descriptor_sets(&[reflections_set]);
 			bound.draw_screen();
 			render_pass.end_render_pass();
 			c.end_region();

@@ -271,15 +271,25 @@ fn record_debug_draws(
 	pipeline: ghi::PipelineHandle,
 	draws: &[PreparedDraw],
 ) {
-	let command_buffer = command_buffer.start_render_pass(extent, attachments);
+	let mut pass = command_buffer.render_pass(extent, attachments);
+	let pass_draws: smallvec::SmallVec<[_; 16]> = draws
+		.iter()
+		.map(|draw| {
+			(
+				draw.push_constants,
+				pass.use_vertex_buffer(draw.mesh.vertices),
+				pass.use_index_buffer(ghi::BufferDescriptor::from(draw.mesh.indices).index_type(ghi::DataTypes::U16)),
+				draw.mesh.index_count,
+			)
+		})
+		.collect();
+	let command_buffer = pass.begin();
 	let command_buffer = command_buffer.bind_raster_pipeline(pipeline);
-	for draw in draws {
-		command_buffer.write_push_constant(0, draw.push_constants);
-		command_buffer.bind_vertex_buffers(&[ghi::BufferDescriptor::from(draw.mesh.vertices)]);
-		command_buffer.bind_index_buffer(
-			&ghi::BufferDescriptor::from(draw.mesh.indices).index_type(ghi::DataTypes::U16),
-		);
-		command_buffer.draw_indexed(draw.mesh.index_count, 1, 0, 0, 0);
+	for (push_constants, vertices, indices, index_count) in pass_draws {
+		command_buffer.write_push_constant(0, push_constants);
+		command_buffer.bind_vertex_buffers(&[vertices]);
+		command_buffer.bind_index_buffer(indices);
+		command_buffer.draw_indexed(index_count, 1, 0, 0, 0);
 	}
 	command_buffer.end_render_pass();
 }
@@ -532,7 +542,7 @@ mod tests {
 
 use ghi::{
 	submission::command_buffer::{
-		BoundPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
+		BoundPassPipelineLayoutMode as _, BoundRasterizationPipelineMode as _, CommandBufferRecording as _,
 		CommonCommandBufferMode as _, RasterizationRenderPassMode as _,
 	},
 	submission::frame::Frame as _,

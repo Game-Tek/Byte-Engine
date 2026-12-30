@@ -94,7 +94,7 @@ pipeline lists it.
 use ghi::AttachmentInformation;
 
 let attachments = [color, AttachmentInformation::shading_rate(rates)];
-let pass = recording.start_render_pass(extent, &attachments);
+let pass = recording.render_pass(extent, &attachments).begin();
 ```
 
 The attachment's rate replaces the pipeline's rate of 1 × 1; draws don't set

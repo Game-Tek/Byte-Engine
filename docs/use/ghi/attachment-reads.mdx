@@ -77,7 +77,9 @@ let attachments = [
 	AttachmentInformation::color(lit, Layouts::RenderTarget, LoadOp::Clear(ClearValue::Color(RGBA::black())), StoreOp::Store),
 	AttachmentInformation::color(normals, Layouts::RenderTarget, LoadOp::Discard, StoreOp::Discard),
 ];
-let pass = recording.start_render_pass(extent, &attachments);
+let mut pass = recording.render_pass(extent, &attachments);
+let normals_set = pass.use_set(normals_set);
+let pass = pass.begin();
 pass.bind_raster_pipeline(geometry_pipeline).draw_mesh(&mesh);
 pass.read_attachments(&[1]);
 let lighting = pass.bind_screen_pipeline(lighting_pipeline);

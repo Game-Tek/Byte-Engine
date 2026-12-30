@@ -496,17 +496,19 @@ impl ShadowMaps {
 					ghi::StoreOp::Store,
 				)
 				.layers(run.first_layer, run.count)];
-				let c = c.start_render_pass(extent, &attachments);
+				let mut pass = c.render_pass(extent, &attachments);
+				let pass_sets = pass.use_sets(descriptor_sets);
 				let ranges = [
-					(dispatches.opaque_layer[0], layer_pipelines[0]),
-					(dispatches.opaque_layer[1], layer_pipelines[1]),
-					(dispatches.opaque_layer[2], layer_pipelines[2]),
-					(dispatches.opaque_layer[3], layer_pipelines[3]),
-					(dispatches.impostor, impostor_pipeline),
+					(dispatches.opaque_layer[0].use_in(&mut pass), layer_pipelines[0]),
+					(dispatches.opaque_layer[1].use_in(&mut pass), layer_pipelines[1]),
+					(dispatches.opaque_layer[2].use_in(&mut pass), layer_pipelines[2]),
+					(dispatches.opaque_layer[3].use_in(&mut pass), layer_pipelines[3]),
+					(dispatches.impostor.use_in(&mut pass), impostor_pipeline),
 				];
+				let c = pass.begin();
 				record_meshlet_dispatches(
 					c,
-					&descriptor_sets,
+					&pass_sets,
 					OcclusionPhase::Disabled,
 					ranges,
 					run.first_view as usize,

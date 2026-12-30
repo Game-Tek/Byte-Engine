@@ -17,6 +17,9 @@ use crate::utils::r#async::{FusedFuture, FutureExt as _, select, select_biased};
 const SLOT_HEIGHT: f32 = 18.0;
 /// The room beside the text in a value's place, and between that place and the well's edge.
 const SLOT_PADDING: f32 = 4.0;
+/// How far a [`TextRole::Value`] text ends from its well's right edge: the well's padding and then its slot's. Lists that
+/// open over a field, such as a [`Select`](super::Select)'s, end their names here too, so a name lands on the value.
+pub(super) const VALUE_INSET: f32 = SLOT_PADDING * 2.0;
 
 /// The hook a field calls with `true` as typing into it starts and `false` as it ends; see the module's documentation.
 pub(crate) type Typing<C> = fn(&mut C, bool);

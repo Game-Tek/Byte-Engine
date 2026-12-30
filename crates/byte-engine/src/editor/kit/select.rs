@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
-use super::fields::{Field, SearchField, Typing};
+use super::fields::{Field, SearchField, Typing, VALUE_INSET};
 use super::highlight::Highlight;
 use super::surfaces::{label, panel, text_style};
 use super::theme::{self, CONTROL_CORNER, FIELD_HEIGHT, MARGIN, MUTED, TEXT, TextRole, VALUE_FONT, solid};
@@ -684,8 +684,11 @@ impl<C: 'static> Rows<C> {
 	}
 }
 
-/// Declares the row of `choice` as the palette does its own: its name, in the accent when it's `chosen`, and its detail
-/// after it. The row is `width` wide, and what it holds leaves `room` more at its end.
+/// Declares the row of `choice`: its name, in the accent when it's `chosen`, with its detail before it. The row is
+/// `width` wide, and what it holds leaves `room` more at its end.
+///
+/// The field shows its value at its right end, in the value font, so the name ends there too, in the same font: the row
+/// the list lands on the field as it closes then lies right over the value it leaves behind.
 async fn row<C: 'static>(
 	list: &mut EvaluationContext<C>,
 	index: usize,
@@ -699,7 +702,7 @@ async fn row<C: 'static>(
 		.container(|c| {
 			c.width(width.into())
 				.height(ROW.into())
-				.padding(TEXT_PADDING, 0.0)
+				.padding(VALUE_INSET, 0.0)
 				.flow(flow::centered_row)
 				.hit_testable(true)
 				.role(crate::ui::Role::ListBoxOption)
@@ -707,24 +710,28 @@ async fn row<C: 'static>(
 				.pointer(Pointer::Hand)
 		})
 		.await;
-	let mut copy = row
+	// The end-aligned flow places one child, so the name and its detail share a line that fits them.
+	let mut line = row
 		.element("copy")
 		.container(|c| {
-			c.width((width - TEXT_PADDING * 2.0 - room).into())
+			c.width((width - VALUE_INSET * 2.0 - room).into())
 				.height(Sizing::full())
 				.clip(true)
-				.flow(flow::centered_row_with_gap(8))
+				.flow(flow::centered_end_row)
 		})
-		.await;
-	let color = if chosen { theme::ACCENT } else { TEXT };
-	copy.element("name")
-		.text(&choice.label, |t| text_style(TextRole::Body)(t).style([solid(color)]))
+		.await
+		.element("line")
+		.container(|c| c.width(Sizing::fit()).height(Sizing::full()).flow(flow::centered_row_with_gap(8)))
 		.await;
 	if !choice.detail.is_empty() {
-		copy.element("detail")
+		line.element("detail")
 			.text(&choice.detail, |t| text_style(TextRole::Detail)(t).font(VALUE_FONT))
 			.await;
 	}
+	let color = if chosen { theme::ACCENT } else { TEXT };
+	line.element("name")
+		.text(&choice.label, |t| text_style(TextRole::Value)(t).style([solid(color)]))
+		.await;
 	row
 }
 
@@ -993,6 +1000,28 @@ mod tests {
 		assert!(arrives(&places), "{places:?}");
 		panel.key(Key::Enter);
 		assert_eq!(panel.picks(), [23]);
+	}
+
+	#[test]
+	fn an_open_lists_names_end_where_the_field_shows_its_value_in_the_same_font() {
+		let mut panel = Panel::new(3, 1);
+		// A pick shows its name in the field.
+		panel.click(below(0.0));
+		panel.click(below(1.0));
+		assert_eq!(panel.picks(), [2]);
+		let value = panel.engine.find(["column", "well", "rest", "slot", "value"]).unwrap().display;
+		panel.click(below(0.0));
+		let path = ["column", "well", "list", "stage", "panel", "values", "rows", "content"].map(ElementKey::from);
+		let name = [("row", 2).into(), "copy".into(), "line".into(), "name".into()];
+		let name = panel.engine.find(path.into_iter().chain(name)).unwrap().display;
+		let ends = |drawn: crate::ui::Geometry| drawn.x() + drawn.width();
+		assert!(
+			(ends(name) - ends(value)).abs() < 0.5,
+			"the name ends at {}, the value at {}",
+			ends(name),
+			ends(value)
+		);
+		assert!((name.width() - value.width()).abs() < 0.5, "the name and the value draw in one font");
 	}
 
 	#[test]

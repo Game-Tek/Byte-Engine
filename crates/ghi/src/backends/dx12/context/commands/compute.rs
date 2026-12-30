@@ -65,9 +65,18 @@ impl Device {
 				pArgumentDescs: &argument,
 				NodeMask: 0,
 			};
-			unsafe { self.device.CreateCommandSignature(&description, None, command_signature) }.expect(
-				"Failed to create a DX12 command signature. The most likely cause is that the device was removed or is out of memory.",
-			);
+			unsafe { self.device.CreateCommandSignature(&description, None, command_signature) }.unwrap_or_else(|error| {
+				// Signature creation can be the first CPU call to see a fault in an earlier GPU submission.
+				if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+					let report = device_removed_report(&self.device);
+					panic!(
+						"Failed to create a DX12 command signature ({argument_type:?}): {error}. The graphics device was removed. Use the device removal report to identify the GPU operation that failed.\n{report}"
+					);
+				}
+				panic!(
+					"Failed to create a DX12 command signature ({argument_type:?}): {error}. The most likely cause is an unsupported indirect command or insufficient memory. Check the HRESULT and enable DX12 validation to inspect the command signature."
+				);
+			});
 		}
 		let command_signature = command_signature.clone().expect("The command signature was created above.");
 

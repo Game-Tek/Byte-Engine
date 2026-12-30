@@ -632,6 +632,27 @@ mod tests {
 	}
 
 	#[test]
+	fn positioned_emitters_keep_their_side_in_front_of_a_turned_microphone() {
+		for (world_z, expected_x) in [(21.0, -0.5), (19.0, 0.5)] {
+			let mut rig = Rig::new();
+			rig.world.create(Microphone::binaural()).with(Transform::new(
+				Point::new(10.0, 0.0, 20.0),
+				Scale::identity(),
+				turn(std::f32::consts::FRAC_PI_2),
+			));
+			// Facing +X, world +Z is left. These two emitters sit 30 degrees either side of forward.
+			rig.world
+				.create(AudioGraphAsset::new("sfx/hum.audiograph"))
+				.with(at(10.0 + 3.0_f32.sqrt(), 0.0, world_z));
+			let [Placement::At { direction, .. }] = placements(&rig.tick())[..] else {
+				panic!("expected one positioned start");
+			};
+			assert_float_eq!(direction[0], expected_x);
+			assert_float_eq!(direction[1], 3.0_f32.sqrt() / 2.0);
+		}
+	}
+
+	#[test]
 	fn a_sound_through_a_speaker_follows_the_speaker() {
 		let mut rig = Rig::new();
 		rig.world.create(Microphone::binaural()).with(at(0.0, 0.0, 0.0));

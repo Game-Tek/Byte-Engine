@@ -26,17 +26,21 @@ impl InnerDevice {
 			}
 		};
 
-		let surface_formats = unsafe {
-			self.surface
-				.get_physical_device_surface_formats(self.physical_device, surface)
+		// Headless surfaces accept any device-supported swapchain format; querying `vkGetPhysicalDeviceSurfaceFormatsKHR`
+		// on a headless surface crashes NVIDIA's `libnvidia-eglcore.so.620.85.02`.
+		if !matches!(window_os_handles, window::Handles::Headless) {
+			let surface_formats = unsafe {
+				self.surface
+					.get_physical_device_surface_formats(self.physical_device, surface)
+			}
+			.expect("No surface formats");
+			assert!(
+				surface_formats.iter().any(|format| {
+					format.format == vk::Format::B8G8R8A8_UNORM && format.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+				}),
+				"No surface format"
+			);
 		}
-		.expect("No surface formats");
-		assert!(
-			surface_formats.iter().any(|format| {
-				format.format == vk::Format::B8G8R8A8_UNORM && format.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
-			}),
-			"No surface format"
-		);
 
 		surface
 	}

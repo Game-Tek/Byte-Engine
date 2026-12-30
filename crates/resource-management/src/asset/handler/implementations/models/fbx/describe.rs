@@ -6,10 +6,17 @@ use crate::asset::{ModelMaterial, ModelNode, ModelSource, PartProblem, handler::
 pub(crate) fn describe_fbx(
 	source_id: ResourceId<'_>,
 	data: &[u8],
+	mtl: &[u8],
 	settings: &Value,
 	described: &mut ModelSource,
+	mut variants: Option<&mut Vec<crate::asset::import::TextureVariant>>,
 ) -> Option<()> {
-	let scene = load_fbx_scene(data, source_id.as_ref()).ok()?;
+	let scene = if mtl.is_empty() {
+		load_fbx_scene(data, source_id.as_ref())
+	} else {
+		load_fbx_scene_with(data, source_id.as_ref(), false, mtl)
+	}
+	.ok()?;
 	for node in &scene.root_node.children {
 		describe_node(node, 0, described);
 	}
@@ -17,10 +24,26 @@ pub(crate) fn describe_fbx(
 	described.materials = used_material_keys(&scene, &std::alloc::Global)
 		.into_iter()
 		.map(|key| {
-			let name = fbx_material_for_key(&scene, key).1;
+			let (material, name) = fbx_material_for_key(&scene, key);
+			let binding = fbx_material_binding(Some(settings), source_id, name).into();
+			if let Some(variants) = variants.as_deref_mut()
+				&& binding == crate::asset::ModelMaterialBinding::Generated
+				&& let Ok(imported) = fbx_material(material)
+				&& !imported.images.is_empty()
+			{
+				variants.push(crate::asset::import::TextureVariant {
+					key: name.to_owned(),
+					parent: format!("{}.material", generated_fbx_material_base_id(source_id, key, material)),
+					images: imported
+						.images
+						.into_iter()
+						.map(|i| generated_fbx_image_id(source_id, &scene.textures[i as usize]))
+						.collect(),
+				});
+			}
 			ModelMaterial {
 				name: Some(name.to_string()),
-				binding: fbx_material_binding(Some(settings), source_id, name).into(),
+				binding,
 			}
 		})
 		.collect();

@@ -397,10 +397,12 @@ impl AssetHandler for GLTFAssetHandler {
 			// A material fragment bakes that one generated material, its shader, and the images it samples, without
 			// the mesh.
 			ContainerRequest::Material => {
-				let material = generated_material_for_id(&gltf, spec.as_ref(), url)
-					.ok_or_else(|| missing_generated_material(context, url))?;
+				// A source variant can inherit the container graph. Only a variant request follows its binding.
+				let binding = spec.as_ref().filter(|_| !url.as_ref().ends_with(".material"));
+				let material =
+					generated_material_for_id(&gltf, binding, url).ok_or_else(|| missing_generated_material(context, url))?;
 
-				return resolve_gltf_materials(context, spec.as_ref(), source_id, &gltf, &[material])
+				return resolve_gltf_materials(context, binding, source_id, &gltf, &[material])
 					.await
 					.map(drop);
 			}

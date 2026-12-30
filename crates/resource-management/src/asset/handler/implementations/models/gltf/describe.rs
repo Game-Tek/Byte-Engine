@@ -47,7 +47,7 @@ pub struct ModelNode {
 /// The `ModelMaterial` struct is one material of a [`ModelSource`], with what its model's settings draw it with.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct ModelMaterial {
-	/// The material's name, or `None` for one without a name, which has no setting of its own.
+	/// The material binding key, including a generated name for an unnamed material.
 	pub name: Option<String>,
 	/// Where its variant comes from.
 	pub binding: ModelMaterialBinding,
@@ -129,12 +129,13 @@ pub(crate) async fn describe_model(
 	id: ResourceId<'_>,
 	own: Option<serde_json::Value>,
 	ignored: &'static [&'static str],
+	variants: Option<&mut Vec<crate::asset::import::TextureVariant>>,
 ) -> Result<ModelSource, String> {
 	let (source, part, settings) = load_model_settings(backend, id, own.as_ref()).await?;
 	let source_id = ResourceId::new(&source);
-	let read = match source_id.get_asset_type() {
-		"gltf" | "glb" => describe_gltf,
-		"fbx" | "obj" => super::super::fbx::describe_fbx,
+	let gltf = match source_id.get_asset_type() {
+		"gltf" | "glb" => true,
+		"fbx" | "obj" => false,
 		_ => {
 			return Err(format!(
 				"'{source}' can't be described. The most likely cause is a model in another format. Pass the ID of a `.gltf`, `.glb`, `.fbx`, or `.obj` file, or of a mesh part."
@@ -169,7 +170,20 @@ pub(crate) async fn describe_model(
 		.resolve(source_id, &std::alloc::Global)
 		.await
 		.map_err(|error| error.describe(&source, damaged))?;
-	read(source_id, &data, &settings, &mut described).ok_or_else(damaged)?;
+	if gltf {
+		describe_gltf(source_id, &data, &settings, &mut described, variants)
+	} else {
+		use super::super::fbx;
+		// An OBJ stores its texture assignments in a separate material library.
+		let library = fbx::material_library(source_id, &data).map(|path| source_id.resolve_relative(path));
+		let mtl = match library.as_deref() {
+			Some(path) => Some(backend.resolve(ResourceId::new(path), &std::alloc::Global).await.map_err(|error| {
+				error.describe(path, || format!("The material library '{path}' could not be read. The OBJ file may name a missing library. Export the model with its MTL file."))
+			})?),
+			None => None,
+		};
+		fbx::describe_fbx(source_id, &data, mtl.as_deref().unwrap_or_default(), &settings, &mut described, variants)
+	}.ok_or_else(damaged)?;
 	Ok(described)
 }
 
@@ -180,6 +194,7 @@ fn describe_gltf(
 	data: &[u8],
 	settings: &serde_json::Value,
 	described: &mut ModelSource,
+	mut variants: Option<&mut Vec<crate::asset::import::TextureVariant>>,
 ) -> Option<()> {
 	let (gltf, _) = parse_gltf(source_id, data).ok()?;
 	described.nodes.reserve(gltf.nodes().len());
@@ -190,14 +205,34 @@ fn describe_gltf(
 		.filter_map(|node| node.mesh())
 		.flat_map(|mesh| mesh.primitives())
 		.map(|primitive| primitive.material());
+	let semantics = variants.as_ref().map(|_| gltf_image_semantics(&gltf)).unwrap_or_default();
 	described.materials = unique_gltf_materials(used)
 		.0
 		.iter()
 		.map(|material| {
 			let base_id = generated_material_base_id(source_id, material);
+			let binding = gltf_material_binding(Some(settings), source_id, material, &base_id).into();
+			let name = material.name().unwrap_or_else(|| base_id.rsplit('/').next().unwrap());
+			if let Some(variants) = variants.as_deref_mut()
+				&& binding == ModelMaterialBinding::Generated
+				&& let Ok(imported) = generated_gltf_material(material, &semantics)
+				&& !imported.images.is_empty()
+			{
+				variants.push(crate::asset::import::TextureVariant {
+					key: name.to_owned(),
+					parent: format!("{base_id}.material"),
+					images: imported
+						.images
+						.into_iter()
+						.map(|i| {
+							generated_gltf_image_id(source_id, i, gltf.images().nth(i as usize).and_then(|image| image.name()))
+						})
+						.collect(),
+				});
+			}
 			ModelMaterial {
-				name: material.name().map(str::to_string),
-				binding: gltf_material_binding(Some(settings), source_id, material, &base_id).into(),
+				name: Some(name.to_owned()),
+				binding,
 			}
 		})
 		.collect();

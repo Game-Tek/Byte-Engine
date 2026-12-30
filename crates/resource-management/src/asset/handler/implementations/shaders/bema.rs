@@ -113,6 +113,9 @@ async fn variant_source_domain(context: &BakeContext<'_>, id: &str) -> Option<St
 	let mut parent = read(id).await?["parent"].as_str()?.to_string();
 	// A variant's parent is a material, or another variant whose parent is one.
 	for _ in 0..2 {
+		if parent.contains("#materials/") && parent.ends_with(".material") {
+			return Some(WORLD_DOMAIN.to_owned());
+		}
 		let asset = read(&parent).await?;
 		match asset["parent"].as_str() {
 			Some(next) => parent = next.to_string(),
@@ -975,7 +978,7 @@ async fn store_generated_variant(
 		displacement_bound: 0.0,
 		domain: WORLD_DOMAIN.to_string(),
 		shaders,
-		parameters: Vec::new(),
+		parameters: variables.clone(),
 		program,
 	};
 

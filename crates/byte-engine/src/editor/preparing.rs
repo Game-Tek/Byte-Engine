@@ -948,8 +948,13 @@ impl EditorRuntime {
 									);
 									continue;
 								};
-								let req = self.state.inspector.read_source_asset_async(&parent_id);
-								self.state.preparing.jobs.push(Job::OpenVariantParent { id, variant, req });
+								// A container graph has no separate source file. Its variant declares the texture slots.
+								if parent_id.contains("#materials/") && parent_id.ends_with(".material") {
+									self.finish_variant(id, variant, Ok(None));
+								} else {
+									let req = self.state.inspector.read_source_asset_async(&parent_id);
+									self.state.preparing.jobs.push(Job::OpenVariantParent { id, variant, req });
+								}
 							}
 							Err(error) => log::warn!("The editor couldn't open the variant. {error}"),
 						}
@@ -966,16 +971,8 @@ impl EditorRuntime {
 						let Job::OpenVariantParent { id, variant, .. } = self.state.preparing.jobs.remove(index) else {
 							unreachable!()
 						};
-						let opened = views::variant::Variant::open(&id, variant, |parent| {
-							res.and_then(|bytes| create::parse_material(parent, &bytes))
-						});
-						match opened {
-							Ok(variant) => {
-								self.state
-									.queue_resource(&id, Layer::Variant(variant), Some(PreviewSubject::Material(id.clone())));
-							}
-							Err(error) => log::warn!("The editor couldn't open the variant. {error}"),
-						}
+						let parent = res.and_then(|bytes| create::parse_material(variant["parent"].as_str().unwrap(), &bytes));
+						self.finish_variant(id, variant, parent.map(Some));
 						true
 					}
 					Err(TryRecvError::Disconnected) => {
@@ -1327,6 +1324,16 @@ impl EditorRuntime {
 		if awaited != self.ui.engine.ctx().preparing.as_deref() {
 			let awaited = awaited.map(str::to_owned);
 			self.ui.engine.ctx_mut().preparing = awaited;
+		}
+	}
+
+	/// Opens a variant once its parameter declarations are available.
+	fn finish_variant(&mut self, id: String, variant: serde_json::Value, parent: Result<Option<serde_json::Value>, String>) {
+		match parent.and_then(|parent| views::variant::Variant::open(&id, variant, parent.as_ref())) {
+			Ok(variant) => self
+				.state
+				.queue_resource(&id, Layer::Variant(variant), Some(PreviewSubject::Material(id.clone()))),
+			Err(error) => log::warn!("The editor couldn't open the variant. {error}"),
 		}
 	}
 

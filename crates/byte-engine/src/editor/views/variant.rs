@@ -88,17 +88,14 @@ pub(crate) fn shown(value: &Value) -> String {
 }
 
 impl Variant {
-	/// Opens the variant `id` from its parsed source, `variant`, and its parent's, which `read` returns for the parent's
-	/// asset ID. Fails when the variant has no parent, the parent can't be read, or it declares no parameters or one of
-	/// a type the window can't show.
-	pub(crate) fn open(id: &str, variant: Value, read: impl FnOnce(&str) -> Result<Value, String>) -> Result<Self, String> {
+	/// Opens a variant with its parent declarations. A container graph has only texture slots, listed by the variant.
+	pub(crate) fn open(id: &str, variant: Value, parent: Option<&Value>) -> Result<Self, String> {
 		let parent_id = variant.get("parent").and_then(Value::as_str).ok_or_else(|| {
 			format!(
 				"'{id}' has no `parent`. The most likely cause is a root material opened as a variant. Open its graph instead."
 			)
 		})?;
-		let parent = read(parent_id)?;
-		let declared = parent.get("variables").and_then(Value::as_array).ok_or_else(|| {
+		let declared = parent.unwrap_or(&variant).get("variables").and_then(Value::as_array).ok_or_else(|| {
 			format!("Material '{parent_id}' has no `variables` array. The most likely cause is a material written by hand without one. Give it a `variables` array, even an empty one.")
 		})?;
 		let given = variant.get("variables").and_then(Value::as_array);
@@ -113,7 +110,10 @@ impl Variant {
 			.iter()
 			.map(|variable| {
 				let name = variable.get("name").and_then(Value::as_str).unwrap_or_default();
-				let data_type = variable.get("data_type").and_then(Value::as_str).unwrap_or_default();
+				let data_type = match parent {
+					Some(_) => variable.get("data_type").and_then(Value::as_str).unwrap_or_default(),
+					None => "Texture2D",
+				};
 				let kind = Kind::of(data_type).ok_or_else(|| {
 					format!("Parameter '{name}' of '{parent_id}' has the data type '{data_type}'. The most likely cause is a typo in the material. Use `float`, `vec3f`, `vec4f`, or `Texture2D`.")
 				})?;
@@ -175,9 +175,22 @@ mod tests {
 	}
 
 	#[test]
+	fn an_imported_variant_edits_the_texture_of_its_container_graph() {
+		let source = json!({
+			"parent": "rock.glb#materials/Stone.material",
+			"variables": [{"name": "material_texture_0", "value": "rock.glb#images/0"}]
+		});
+		let mut variant = Variant::open("Stone.bema", source, None).unwrap();
+		assert_eq!(variant.parameters[0].kind, Kind::Texture);
+		let saved: Value = serde_json::from_str(&variant.set("material_texture_0", json!("moss.png"))).unwrap();
+		assert_eq!(saved["variables"][0]["value"], "moss.png");
+		assert_eq!(saved["parent"], "rock.glb#materials/Stone.material");
+	}
+
+	#[test]
 	fn a_variant_shows_every_parent_parameter_with_its_own_value_or_the_parents() {
 		let variant = json!({ "parent": "paint.bema", "variables": [{ "name": "albedo", "value": "moss.png" }] });
-		let variant = Variant::open("moss.bema", variant, |_| Ok(parent())).unwrap();
+		let variant = Variant::open("moss.bema", variant, Some(&parent())).unwrap();
 		assert_eq!(variant.parent, "paint.bema");
 		let values: Vec<_> = variant
 			.parameters
@@ -193,7 +206,7 @@ mod tests {
 			]
 		);
 		assert!(
-			Variant::open("paint.bema", parent(), |_| Ok(parent())).is_err(),
+			Variant::open("paint.bema", parent(), Some(&parent())).is_err(),
 			"a root material isn't a variant"
 		);
 	}
@@ -202,7 +215,7 @@ mod tests {
 	fn setting_a_parameter_changes_its_entry_or_adds_one_and_keeps_the_rest() {
 		let source =
 			json!({ "parent": "paint.bema", "double_sided": true, "variables": [{ "name": "albedo", "value": "moss.png" }] });
-		let mut variant = Variant::open("moss.bema", source, |_| Ok(parent())).unwrap();
+		let mut variant = Variant::open("moss.bema", source, Some(&parent())).unwrap();
 		variant.set("albedo", json!("bark.png"));
 		let text = variant.set("rough", json!(0.25));
 		let written = resource_management::asset::parse_json(&text).unwrap();

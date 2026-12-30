@@ -801,6 +801,27 @@ mod tests {
 	}
 
 	#[r#async::test]
+	async fn imported_materials_draw_with_separate_editable_texture_bindings() {
+		let assets = binding_asset_manager(AssetTestStorageBackend::new());
+		let file = std::env::temp_dir().join(format!("two_materials_{}.glb", std::process::id()));
+		std::fs::write(&file, generated_two_material_textured_glb()).unwrap();
+		let result = assets.import_file(&file, "models/", false).await;
+		std::fs::remove_file(file).unwrap();
+		let crate::asset::import::FileImport::Added { id, created, .. } = result.unwrap() else {
+			panic!("the project was empty");
+		};
+		assets.bake(&id).await.unwrap();
+		let mesh: MeshModel = stored_model(&assets, &id);
+		assert_eq!(mesh.materials.len(), 2);
+		for (material, image) in mesh.materials.iter().zip(["0_First", "1_Second"]) {
+			let path = material.id().as_ref().to_owned();
+			assert!(path.ends_with(".bema") && created.contains(&path));
+			let (_, _, images) = stored_binding(&assets, &path);
+			assert_eq!(images, [("material_texture_0".to_owned(), format!("{id}#images/{image}"))]);
+		}
+	}
+
+	#[r#async::test]
 	async fn materials_with_matching_graphs_share_one_shader_and_bind_their_own_images() {
 		let glb = generated_two_material_textured_glb();
 		let asset_manager = gltf_asset_manager(&[("two_materials.glb", &glb)]);

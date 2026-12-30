@@ -35,7 +35,7 @@
       "required": ["parent", "variables"],
       "properties": {
 		"$schema": { "type": "string", "description": "The local JSON Schema reference for this asset." },
-        "parent": { "type": "string", "pattern": "\\.bema$", "description": "The parent material asset ID." },
+        "parent": { "type": "string", "pattern": "(\\.bema|\\.(fbx|obj|glb|gltf)#materials/[^/]+\\.material)$", "description": "The parent material asset ID." },
         "variables": {
           "type": "array",
           "items": { "$ref": "#/$defs/variantVariable" }

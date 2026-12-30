@@ -674,7 +674,7 @@ no CPU fallback.
 | Image placement | Scaled to fit 128 pixels on its longer side, keeping its aspect ratio, centered, and sampled bilinearly. |
 | Image color | An image with sRGB gamma shows as stored. A linear one-, three-, or four-channel image of integer texels shows its values unchanged, a one-channel image in gray. A two-channel image shows as a tangent-space normal map: its channels are x and y from −1 to 1, z is `sqrt(max(0, 1 − x² − y²))`, and the pixel shows `n × 0.5 + 0.5`. A floating-point image shows each channel `c` as `c / (1 + c)`, then sRGB encoded, a one-channel image in gray. Alpha mixes over the background, for images with four channels. |
 | Material sphere | A sphere of radius 1 seen orthographically along −Z, with +Y up, 120 pixels across and centered. Material variants show with their variables' values and materials with their parameters' own. A pixel's position and geometric normal are the sphere's at the point, its view direction is +Z, its texture coordinates are `u = atan2(n.x, n.z) / 2π + 0.5` and `v = acos(n.y) / π`, its tangent points along increasing `u`, its bitangent is `n × tangent`, its time is zero, and its screen position is its pixel center over 128. Images sample the level an image's own thumbnail shows. A graph that reads the scene behind the surface can't be shown, and fails the thumbnail. |
-| Material without values | A material that declares a parameter and gives it no value has no thumbnail. A model's materials do this: their variants hold the values, and have thumbnails. BELD's full bake skips such a material, and a request for its thumbnail fails. |
+| Material without values | A material that declares a parameter and gives it no value has no thumbnail. BELD's full bake skips such a material, and a request for its thumbnail fails. |
 | Impostor material | A material of the [`Impostor` domain](/docs/reference/rendering/impostors) shows one frame of its atlas instead of a sphere, with the bake sphere 120 pixels across and centered. The frame is the one whose direction is nearest to the mesh view's, seen along its own direction, without blending or parallax. The domain's properties hold the frame's values at the pixel, with the normal in view space, where x points right, y up, and z toward the viewer. Images sample the smallest stored mip level that gives a frame at least 128 texels a side, or the base level when none does. |
 | Material light | One directional light toward `normalize(−1, 1, 1)` delivering an irradiance of π, and an ambient light of `0.15 × occlusion × base color × (1 − metalness)`. The surface reflects it with a Lambertian diffuse lobe of `base color × (1 − metalness) / π` and a specular microfacet lobe with `α = roughness²`: the Trowbridge-Reitz (GGX) normal distribution (Walter et al. 2007), the height-correlated Smith visibility term (Heitz 2014), and Schlick's Fresnel approximation (Schlick 1994) with `F0 = mix(0.04, base color, metalness)`. Emission adds on top. Transmission, translucency, subsurface, and displacement don't show. Each channel `c` of the result shows as `c / (1 + c)`, sRGB encoded, mixed over the background by the surface's opacity. |
 | Mesh view | Orthographic, looking along `(cos p · sin y, sin p, cos p · cos y)` with `y = π + 0.6` and `p = −0.35`, the editor preview's view, with +Y up. The sphere around the mesh's [bounding box](https://docs.rs/byte-engine-resource-management/latest/resource_management/resources/geometry/mesh/struct.Mesh.html#method.bounding_box) spans 120 pixels, centered. Node transforms and skins aren't applied. |
@@ -827,7 +827,7 @@ such as `select`.
 
 | Key | Binds |
 | --- | --- |
-| The material's name | That material. Unnamed FBX materials use the name `default`. |
+| The material's name | That material. Unnamed FBX materials use `default`. Unnamed glTF materials use `material_<index>`. A primitive without a material uses `material_default` in glTF. |
 | `"*"` | Every material of the model without a key of its own, unnamed glTF and FBX materials included. A named key is used on its own, never merged with `"*"`. |
 
 A material without a key, and without `"*"`, is generated from the model. A
@@ -1005,7 +1005,7 @@ in a resource ID names which one. The same fragments work in debug baking and in
 | `images/<index>` | Yes | No | The image at that zero-based index. |
 | `images/<texture id>` | No | Yes | The texture with that ID. |
 | `materials/<material>.variant` | Yes | Yes | One generated material's variant, its material, its shaders, and the images it samples, without the mesh. |
-| `materials/<material>.material` | Yes | Yes | The same bake, requested by its material. |
+| `materials/<material>.material` | Yes | Yes | The original material and its texture defaults, even when a sidecar binds another variant. |
 | `impostor` | Yes | Yes | The mesh's [impostor](/docs/reference/rendering/impostors#resources) variant, baked with the mesh. |
 | `impostor/<layer>` | Yes | Yes | One impostor atlas layer: `albedo`, `normal_depth`, or `surface`, baked with the mesh. |
 | `hulls/<set>` | Yes | Yes | One [hull set](/docs/reference/assets/hulls#sets), without the mesh. |
@@ -1017,7 +1017,7 @@ in a resource ID names which one. The same fragments work in debug baking and in
 | glTF and GLB | The material's sanitized name, with each character other than a letter, digit, `_`, or `-` replaced by `_`; `material_<index>` for an unnamed material; `material_default` for primitives without one. |
 | FBX | `<index>_<sanitized name>`, where `<index>` is the material's index in the file; `<index>_material` for an unnamed material; `default_material` for polygons without one. |
 
-A material that a sidecar binds to an inline variant keeps its `materials/<material>.variant` ID, which then bakes the inline variant. A material bound to an authored `.bema` variant with `{ asset }` has no `materials/` resource; bake the variant's own ID.
+A material that a sidecar binds to an inline variant keeps its `materials/<material>.variant` ID, which then bakes the inline variant. For a material bound to an authored `.bema` variant, the variant ID is the file’s asset ID. The `materials/<material>.material` fragment always identifies the original material, including its texture defaults.
 A `materials/` fragment that matches no generated material fails to bake.
 
 ## Skeletal models

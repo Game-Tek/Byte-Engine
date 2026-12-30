@@ -96,6 +96,13 @@ pub fn free_stem(folder: &str, base: &str, taken: impl Fn(&str) -> bool) -> Stri
 		.expect("An unbounded count always finds a free name.")
 }
 
+/// The `TextureVariant` struct keeps texture slots in the order the imported graph samples them.
+pub(crate) struct TextureVariant {
+	pub(super) key: String,
+	pub(super) parent: String,
+	pub(super) images: Vec<String>,
+}
+
 impl AssetManager {
 	/// Lists the extensions, in lowercase, of the files [`Self::import_file`] takes, as the installed handlers name them.
 	pub fn imported_extensions(&self) -> Vec<&'static str> {
@@ -148,7 +155,8 @@ impl AssetManager {
 	/// keep their places beside it.
 	///
 	/// Every target is checked before anything is written. Files that exist with other contents are replaced only with
-	/// `replace`; without it the import returns [`FileImport::Taken`]. The asset's settings are left as they are. Next,
+	/// `replace`; without it the import returns [`FileImport::Taken`]. Textured FBX, OBJ, and glTF materials without an explicit
+	/// binding get editable variants beside the model. Reimport keeps existing bindings and variant edits. Next,
 	/// request the returned ID, which bakes the asset.
 	pub async fn import_file(&self, file: &Path, folder: &str, replace: bool) -> Result<FileImport, String> {
 		let (name, _) = self.importer(file)?;
@@ -204,8 +212,66 @@ impl AssetManager {
 				created.push(target);
 			}
 		}
+		if matches!(ResourceId::new(&id).get_asset_type(), "fbx" | "obj" | "gltf" | "glb")
+			&& let Err(error) = self.create_texture_variants(&id, &sources, &mut created).await
+		{
+			for source in &created {
+				let _ = self.remove_source(source).await;
+			}
+			return Err(error);
+		}
 		let classes = self.source_classes(&id);
 		Ok(FileImport::Added { id, created, classes })
+	}
+
+	/// Saves the model's texture choices as editable variants. Bind them together after every file exists.
+	async fn create_texture_variants(&self, id: &str, sources: &[String], created: &mut Vec<String>) -> Result<(), String> {
+		let mut variants = Vec::new();
+		let model = self.describe_model(id, &[], Some(&mut variants)).await?;
+		let (folder, file) = id.split_at(id.rfind('/').map_or(0, |index| index + 1));
+		let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+		let mut changes = Vec::new();
+		for variant in variants {
+			// A name shared by several materials cannot select their distinct textures.
+			let matches = model.materials.iter().filter(|m| m.name.as_deref() == Some(&variant.key));
+			if variant.key == "*" || matches.count() != 1 {
+				continue;
+			}
+			let base = format!("{stem} {}", file_stem(&variant.key, "material"));
+			let name = free_stem(folder, &base, |name| {
+				let path = format!("{name}.bema");
+				sources
+					.iter()
+					.chain(created.iter())
+					.any(|source| source.eq_ignore_ascii_case(&path))
+			});
+			let path = format!("{name}.bema");
+			let variables: Vec<_> = variant
+				.images
+				.iter()
+				.enumerate()
+				.map(|(slot, image)| {
+					serde_json::json!({
+						"name": crate::formats::bemx::material_texture_parameter_name(slot), "value": image
+					})
+				})
+				.collect();
+			let source = serde_json::json!({"parent": variant.parent, "variables": variables});
+			let text = serde_json::to_vec_pretty(&source).expect("A JSON value always serializes.");
+			self.write_source(&path, &text).await?;
+			changes.push((
+				vec!["asset".to_owned(), variant.key],
+				Some(serde_json::json!({"asset": path})),
+			));
+			created.push(path);
+		}
+		if !changes.is_empty() {
+			self.set_settings(id, &changes).await?;
+			if model.own.is_none() {
+				created.push(format!("{id}.bead"));
+			}
+		}
+		Ok(())
 	}
 
 	/// Returns the name `file` gets in the asset directory, with its extension in lowercase, which picks its handler, and
@@ -594,15 +660,23 @@ mod tests {
 		let FileImport::Added { id, created, .. } = project.assets.import_file(&file, "props/", false).await.unwrap() else {
 			panic!("the folder is empty");
 		};
-		assert_eq!(created, ["props/mats/chair.mtl", "props/mats/grain.png", "props/chair.obj"]);
+		assert!(created.contains(&"props/mats/chair.mtl".to_owned()));
+		assert!(created.contains(&"props/mats/grain.png".to_owned()));
+		assert!(created.contains(&"props/chair.obj".to_owned()));
 		let model = project.assets.model(&id, &[]).await.unwrap();
 		assert!(model.nodes.iter().any(|node| node.triangles == 1));
 		assert_eq!(model.materials[0].name.as_deref(), Some("Wood"));
+		assert!(
+			matches!(&model.materials[0].binding, crate::asset::ModelMaterialBinding::Variant(path) if created.contains(path))
+		);
 	}
 
 	#[crate::r#async::test]
 	async fn a_fbx_brings_the_textures_its_materials_draw_with() {
-		let project = Project::new("fbx");
+		let mut project = Project::new("fbx");
+		use crate::asset::handler::implementations::shaders::bema::{BEMAAssetHandler, tests::MinimalTestShaderGenerator};
+		project.assets.set_program_generator("World", MinimalTestShaderGenerator);
+		project.assets.add_asset_handler(BEMAAssetHandler);
 		let file = project.export(
 			"chair.FBX",
 			include_bytes!("test_data/textured_material_ascii.fbx"),
@@ -613,16 +687,45 @@ mod tests {
 		std::fs::create_dir_all(project.directory.join("export/textures")).unwrap();
 		let textures = ["base", "normal", "rough", "cutout"].map(|name| format!("textures/{name}.png"));
 		for texture in &textures {
-			project.export(texture, "png");
+			project.export(
+				texture,
+				crate::asset::handler::implementations::models::test_helpers::generated_rgba8_png(1, 1, &[128; 4]),
+			);
 		}
-		let FileImport::Added { id, mut created, .. } = project.assets.import_file(&file, "props/", false).await.unwrap() else {
+		let FileImport::Added { id, created, .. } = project.assets.import_file(&file, "props/", false).await.unwrap() else {
 			panic!("the folder is empty");
 		};
-		assert_eq!((id.as_str(), created.pop().as_deref()), ("props/chair.fbx", Some("props/chair.fbx")));
-		assert!(!created.is_empty() && created.iter().all(|id| textures.iter().any(|texture| *id == format!("props/{texture}"))));
+		assert_eq!(id, "props/chair.fbx");
+		assert!(created.contains(&id) && created.contains(&format!("{id}.bead")));
+		assert!(
+			created
+				.iter()
+				.any(|id| textures.iter().any(|texture| *id == format!("props/{texture}")))
+		);
 
 		let model = project.assets.model("props/chair.fbx", &[]).await.unwrap();
 		assert!(model.nodes.iter().any(|node| node.triangles > 0) && !model.materials.is_empty());
+		let crate::asset::ModelMaterialBinding::Variant(path) = &model.materials[0].binding else {
+			panic!("the textured material should have an editable variant");
+		};
+		assert!(created.contains(path));
+		let bytes = project.assets.read_source(path).await.unwrap();
+		let mut variant: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+		assert!(
+			variant["variables"][0]["value"]
+				.as_str()
+				.unwrap()
+				.starts_with("props/chair.fbx#images/")
+		);
+		project.assets.bake(&id).await.unwrap();
+		variant["variables"][0]["value"] = serde_json::json!("props/textures/normal.png");
+		let edited = variant.to_string();
+		project.assets.write_source(path, edited.as_bytes()).await.unwrap();
+		let FileImport::Added { created, .. } = project.assets.import_file(&file, "props/", false).await.unwrap() else {
+			panic!("the same model should import without conflicts");
+		};
+		assert!(created.is_empty());
+		assert_eq!(project.assets.read_source(path).await.unwrap(), edited.as_bytes());
 		// Parts are made of a glTF's nodes only.
 		assert!(model.nodes.iter().all(|node| node.problem == Some(crate::asset::PartProblem::Format)));
 		assert!(!model.ignored.contains(&"skeleton"));

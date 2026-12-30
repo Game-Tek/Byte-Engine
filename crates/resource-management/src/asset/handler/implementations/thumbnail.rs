@@ -356,15 +356,13 @@ mod tests {
 				.unwrap_or_else(|| panic!("The cube's bake should store a `{class}`."))
 		};
 		let (mesh, variant) = (of_class("Mesh"), of_class("Variant"));
-		for source in ["texture.png", mesh.as_str(), variant.as_str()] {
+		let material = of_class("Material");
+		for source in ["texture.png", mesh.as_str(), variant.as_str(), material.as_str()] {
 			manager
 				.bake(&thumbnail_id(source))
 				.await
 				.unwrap_or_else(|error| panic!("The thumbnail of '{source}' should bake: {error:?}"));
 		}
-		// The cube's material leaves its texture to the variant, so it has no picture of its own.
-		let material = of_class("Material");
-		assert!(manager.bake(&thumbnail_id(&material)).await.is_err());
 		let storage = manager.memory_storage();
 
 		// The image fills the square thumbnail.
@@ -374,7 +372,11 @@ mod tests {
 		let (low, high) = ([r, g, b].into_iter().min().unwrap(), [r, g, b].into_iter().max().unwrap());
 		assert!(high - low <= 2 && low > 40, "The cube should be a light gray, not {:?}.", [r, g, b]);
 		assert_near(pixel(storage, &thumbnail_id(&mesh), 1, 1), [77, 77, 77, 255]);
-		// The variant's sphere shows the green texture.
+		// The unedited variant and its parent both show the imported texture.
+		assert_eq!(
+			pixel(storage, &thumbnail_id(&material), 64, 64),
+			pixel(storage, &thumbnail_id(&variant), 64, 64)
+		);
 		let [r, g, b, _] = pixel(storage, &thumbnail_id(&variant), 64, 64);
 		assert!(
 			g > 60 && r < g / 2 && b < g / 2,

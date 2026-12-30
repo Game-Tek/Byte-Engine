@@ -144,7 +144,7 @@ fn is_obj(id: ResourceId<'_>) -> bool {
 /// Finds the first Wavefront `mtllib` path in an OBJ file without validating UTF-8 on geometry lines.
 ///
 /// A library name can contain spaces.
-fn material_library<'a>(id: ResourceId<'_>, data: &'a [u8]) -> Option<&'a str> {
+pub(crate) fn material_library<'a>(id: ResourceId<'_>, data: &'a [u8]) -> Option<&'a str> {
 	if !is_obj(id) {
 		return None;
 	}
@@ -383,10 +383,12 @@ impl AssetHandler for FBXAssetHandler {
 
 		// A material fragment bakes that one generated material, its shader, and the images it samples, without the mesh.
 		if request == ContainerRequest::Material {
-			let key = generated_material_key_for_id(&scene, spec.as_ref(), url, allocator)
+			// A source variant can inherit the container graph. Only a variant request follows its binding.
+			let binding = spec.as_ref().filter(|_| !url.as_ref().ends_with(".material"));
+			let key = generated_material_key_for_id(&scene, binding, url, allocator)
 				.ok_or_else(|| missing_generated_material(context, url))?;
 
-			return resolve_fbx_materials(context, spec.as_ref(), source_id, &scene, &[key])
+			return resolve_fbx_materials(context, binding, source_id, &scene, &[key])
 				.await
 				.map(drop);
 		}

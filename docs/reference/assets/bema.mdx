@@ -40,7 +40,7 @@ Any other `type`, or a dynamic `Texture2D`, fails the bake.
 
 | Field | Value |
 | --- | --- |
-| `parent` | Required. The asset ID of the material this variant specializes. |
+| `parent` | Required. The asset ID of a root material or a [model material fragment](/docs/reference/assets#container-fragments) that ends in `.material`. |
 | `variables` | Required. One object with `name` and `value` for parameters of the parent material. A static parent parameter without a value fails the bake; a dynamic one keeps the parent's default. Each value resolves with the parent parameter's `data_type`, and keeps the parent's `type`. |
 | `alpha_mode`, `alpha_cutoff`, `double_sided`, `displacement_bound` | Optional. Each replaces the parent material's value of the same field, with the values the material accepts. A field left out keeps the parent's value. |
 

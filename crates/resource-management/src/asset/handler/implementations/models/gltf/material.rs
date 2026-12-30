@@ -105,7 +105,7 @@ pub(crate) fn generated_material_for_id<'a>(
 /// Reads what the sidecar settings `spec` of the model `mesh_url` bind `material` to. `base_id` is the material's
 /// [`generated_material_base_id`].
 ///
-/// Unnamed materials have no key of their own, so only `"*"` binds them. Their `{material}` is the name their generated
+/// Unnamed materials use the same key as their generated fragment. Their `{material}` is the name their generated
 /// resource has, such as `material_3`.
 pub(crate) fn gltf_material_binding(
 	spec: Option<&serde_json::Value>,
@@ -119,7 +119,7 @@ pub(crate) fn gltf_material_binding(
 			.name()
 			.unwrap_or_else(|| base_id.rsplit('/').next().unwrap_or_default()),
 	};
-	material_binding(spec, material.name(), &scope)
+	material_binding(spec, Some(scope.material), &scope)
 }
 
 pub(crate) fn generated_material_base_id(mesh_url: ResourceId<'_>, material: &gltf::Material<'_>) -> String {

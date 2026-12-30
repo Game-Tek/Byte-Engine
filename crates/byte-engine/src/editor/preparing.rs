@@ -328,7 +328,7 @@ impl Preparing {
 		let url = resource_management::ResourceId::new(id);
 		// A fragment, such as an impostor's, is baked from a model but isn't one.
 		let is_model = url.get_fragment().is_none()
-			&& matches!(url.get_asset_type(), "glb" | "gltf" | "fbx" | MESH_PART_ASSET_TYPE);
+			&& matches!(url.get_asset_type(), "glb" | "gltf" | "fbx" | "obj" | MESH_PART_ASSET_TYPE);
 		self.jobs.push(Job::OpenMesh {
 			id: id.to_owned(),
 			imported,

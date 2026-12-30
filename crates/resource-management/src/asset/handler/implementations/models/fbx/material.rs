@@ -420,6 +420,10 @@ fn texture_image(texture: &ufbx::Texture) -> u32 {
 /// Texture fragments bake with these semantics, so a texture decodes the same way whether a material or a direct
 /// request bakes it. A texture no material samples is `None`.
 pub(crate) fn fbx_image_semantics(scene: &ufbx::Scene) -> Vec<Option<Semantic>> {
+	if scene.textures.is_empty() {
+		return Vec::new();
+	}
+
 	let mut semantics = vec![None; scene.textures.len()];
 
 	for material in &scene.materials {

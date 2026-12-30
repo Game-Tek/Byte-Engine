@@ -36,7 +36,7 @@ impl fmt::Display for FbxImportError {
 		match self {
 			Self::Parse(description) => write!(
 				formatter,
-				"FBX parsing failed. The most likely cause is malformed or unsupported FBX data: {description}"
+				"The most likely cause is malformed or unsupported model data: {description}"
 			),
 			Self::AnimationBake(description) => write!(
 				formatter,

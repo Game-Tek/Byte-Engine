@@ -663,7 +663,7 @@ impl AssetManager {
 		}
 		let checked = match url.get_asset_type().to_ascii_lowercase().as_str() {
 			"png" | "jpg" | "jpeg" | "exr" => asset::settings::check_image_settings(&own),
-			"gltf" | "glb" | "fbx" | gltf::MESH_PART_ASSET_TYPE => {
+			"gltf" | "glb" | "fbx" | "obj" | gltf::MESH_PART_ASSET_TYPE => {
 				let (_, _, settings) = gltf::load_model_settings(self.storage_backend.as_ref(), url, Some(&own)).await?;
 				asset::settings::check_model_settings(url, &settings)
 			}

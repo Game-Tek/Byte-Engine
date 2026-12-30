@@ -1,17 +1,31 @@
 use super::*;
 
 pub(crate) fn load_fbx_scene(data: &[u8], filename: &str) -> Result<ufbx::SceneRoot, FbxImportError> {
-	load_fbx_scene_with(data, filename, false)
+	load_fbx_scene_with(data, filename, false, &[])
 }
 
-/// Parses an FBX in the engine's left-handed, meter-scaled basis.
+/// Parses a model in the engine's left-handed, meter-scaled basis.
 ///
 /// With `textures_only`, the parse skips geometry and animation data. Elements keep the indices a full parse gives
 /// them, so texture IDs match [`load_fbx_scene`].
-pub(crate) fn load_fbx_scene_with(data: &[u8], filename: &str, textures_only: bool) -> Result<ufbx::SceneRoot, FbxImportError> {
+pub(crate) fn load_fbx_scene_with(
+	data: &[u8],
+	filename: &str,
+	textures_only: bool,
+	mtl: &[u8],
+) -> Result<ufbx::SceneRoot, FbxImportError> {
 	ufbx::load_memory(
 		data,
 		ufbx::LoadOpts {
+			// Wavefront files carry no axis or unit metadata.
+			obj_axes: ufbx::CoordinateAxes::right_handed_y_up(),
+			obj_unit_meters: 1.0,
+			obj_mtl_data: ufbx::BlobOpt::Ref(mtl),
+			file_format: match ResourceId::new(filename).get_asset_type() {
+				ext if ext.eq_ignore_ascii_case("obj") => ufbx::FileFormat::Obj,
+				ext if ext.eq_ignore_ascii_case("mtl") => ufbx::FileFormat::Mtl,
+				_ => ufbx::FileFormat::Unknown,
+			},
 			ignore_geometry: textures_only,
 			ignore_animation: textures_only,
 			filename: ufbx::StringOpt::Ref(filename),

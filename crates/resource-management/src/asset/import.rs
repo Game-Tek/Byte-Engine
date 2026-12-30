@@ -131,8 +131,8 @@ impl AssetManager {
 				}
 				let path = file.with_file_name(&relative);
 				check.bytes += read_size(&path).await?;
-				// A file in one of the same formats, such as a layer of a stage, may name more.
-				if handler.imports().contains(&ResourceId::new(&relative).get_asset_type()) {
+				// A companion file, such as a stage layer or material library, may name more.
+				if handler.reads_dependencies(ResourceId::new(&relative).get_asset_type()) {
 					unread.push((relative.clone(), path));
 				}
 				check.files.push(relative);
@@ -579,6 +579,25 @@ mod tests {
 
 		project.export("room.usda", "#usda 1.0\n(\n    subLayers = [@../outside.usda@]\n)\n");
 		assert!(project.assets.check_file(&file).await.unwrap_err().contains("../outside.usda"));
+	}
+
+	#[crate::r#async::test]
+	async fn obj_import_copies_the_library_and_its_maps() {
+		let project = Project::new("obj");
+		let file = project.export(
+			"chair.OBJ",
+			"mtllib mats/chair.mtl\no Seat\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl Wood\nf 1 2 3\n",
+		);
+		std::fs::create_dir_all(project.directory.join("export/mats")).unwrap();
+		project.export("mats/chair.mtl", "newmtl Wood\nKd 1 1 1\nmap_Kd grain.png\n");
+		project.export("mats/grain.png", "png");
+		let FileImport::Added { id, created, .. } = project.assets.import_file(&file, "props/", false).await.unwrap() else {
+			panic!("the folder is empty");
+		};
+		assert_eq!(created, ["props/mats/chair.mtl", "props/mats/grain.png", "props/chair.obj"]);
+		let model = project.assets.model(&id, &[]).await.unwrap();
+		assert!(model.nodes.iter().any(|node| node.triangles == 1));
+		assert_eq!(model.materials[0].name.as_deref(), Some("Wood"));
 	}
 
 	#[crate::r#async::test]

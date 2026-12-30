@@ -1,5 +1,5 @@
 use super::*;
-use crate::asset::{handler::implementations::models::model_holds, import::Outline};
+use crate::asset::{AssetStorageBytes, handler::implementations::models::model_holds, import::Outline};
 
 /// Maps imported FBX skeleton indices into a compatible canonical skeleton by unique node name.
 pub(crate) fn canonical_animation_node_map(source: &SkeletonModel, target: &SkeletonModel) -> Result<Vec<u32>, String> {
@@ -100,7 +100,7 @@ async fn load_authored_levels(
 ) -> Result<Vec<(String, u8, ufbx::SceneRoot)>, LoadErrors> {
 	let pattern = asset::authored_level_pattern(spec).map_err(|error| {
 		context.error(format_args!(
-			"Failed to read the authored detail levels of FBX asset '{base}': {error}. The most likely cause is a mistyped `lods.authored` pattern in the asset's BEAD file. Write it like \"{{name}}_LOD{{level}}\"."
+			"Failed to read the authored detail levels of model asset '{base}': {error}. The most likely cause is a mistyped `lods.authored` pattern in the asset's BEAD file. Write it like \"{{name}}_LOD{{level}}\"."
 		));
 		LoadErrors::FailedToProcess
 	})?;
@@ -117,7 +117,7 @@ async fn load_authored_levels(
 			"the bake gives it lightmap UVs"
 		};
 		context.warn(format_args!(
-			"FBX asset '{base}' leaves its authored detail levels out because {reason}, which authored levels don't support. Its levels are generated instead. See {}.",
+			"Model asset '{base}' leaves its authored detail levels out because {reason}, which authored levels don't support. Its levels are generated instead. See {}.",
 			crate::online_docs_url(AUTHORED_LEVELS_DOCS_PATH)
 		));
 		return Ok(Vec::new());
@@ -129,20 +129,75 @@ async fn load_authored_levels(
 			continue;
 		};
 		// The scene owns its geometry, so the source bytes drop once it's parsed.
-		let scene = load_fbx_scene(&data, &id).map_err(|error| {
-			context.error(format_args!(
-				"Failed to import authored detail level '{id}' of FBX asset '{base}': {error}. The most likely cause is a damaged file or one that isn't FBX. Export the level again, or delete it to have the bake simplify that level. See {}.",
-				crate::online_docs_url(AUTHORED_LEVELS_DOCS_PATH)
-			));
-			LoadErrors::FailedToProcess
-		})?;
+		let scene = load_scene(context, ResourceId::new(&id), &data, false).await?;
 		drop(data);
 		levels.push((id, level, scene));
 	}
 	Ok(levels)
 }
 
-/// The `FBXAssetHandler` struct provides the authored-FBX import path used to bake meshes, skeletons, and animation clips.
+/// Returns whether `id` names a Wavefront OBJ file.
+fn is_obj(id: ResourceId<'_>) -> bool {
+	id.get_asset_type().eq_ignore_ascii_case("obj")
+}
+
+/// Finds the first Wavefront `mtllib` path in an OBJ file without validating UTF-8 on geometry lines.
+///
+/// A library name can contain spaces.
+fn material_library<'a>(id: ResourceId<'_>, data: &'a [u8]) -> Option<&'a str> {
+	if !is_obj(id) {
+		return None;
+	}
+	let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
+	data.split(|&byte| byte == b'\n').find_map(|line| {
+		let rest = line.trim_ascii_start().strip_prefix(b"mtllib")?;
+		if !rest.first().is_some_and(|byte| matches!(byte, b' ' | b'\t')) {
+			return None;
+		}
+		let path = rest.split(|&byte| byte == b'#').next()?.trim_ascii();
+		(!path.is_empty()).then(|| std::str::from_utf8(path).ok()).flatten()
+	})
+}
+
+/// Resolves an OBJ model's material library through the bake context so edits invalidate the mesh and its resources.
+async fn resolve_mtl<'b>(
+	context: &'b BakeContext<'_>,
+	owner: ResourceId<'_>,
+	path: &'b str,
+) -> Result<AssetStorageBytes<'b>, LoadErrors> {
+	context.resolve(ResourceId::new(path)).await.inspect_err(|error| {
+		if error.blames_source() {
+			context.error(format_args!(
+				"OBJ material library '{path}' could not be loaded for '{}'. The most likely cause is a missing `.mtl` file beside the model. Export the `.mtl` file alongside the `.obj`, or remove the `mtllib` line.",
+				owner.as_ref()
+			));
+		}
+	})
+}
+
+/// Reads the library through the bake context so edits invalidate the mesh and its generated resources.
+async fn load_scene(
+	context: BakeContext<'_>,
+	id: ResourceId<'_>,
+	data: &[u8],
+	textures_only: bool,
+) -> Result<ufbx::SceneRoot, LoadErrors> {
+	let library = material_library(id, data).map(|path| id.resolve_relative(path));
+	let mtl = match &library {
+		Some(path) => Some(resolve_mtl(&context, id, path).await?),
+		None => None,
+	};
+	load_fbx_scene_with(data, id.as_ref(), textures_only, mtl.as_deref().unwrap_or_default()).map_err(|error| {
+		let format = if is_obj(id) { "OBJ" } else { "FBX" };
+		context.error(format_args!(
+			"Failed to import {format} asset '{}': {error}. Export the model and its materials again.",
+			id.as_ref()
+		));
+		LoadErrors::FailedToProcess
+	})
+}
+
+/// The `FBXAssetHandler` struct supports FBX scenes and Wavefront OBJ meshes with an optional MTL library.
 ///
 /// Generated materials target the asset manager's
 /// [`ProgramGenerator`](crate::shader::program::ProgramGenerator).
@@ -162,42 +217,54 @@ impl FBXAssetHandler {
 		self
 	}
 
-	/// Bakes one texture of an FBX as its own image resource.
+	/// Bakes one texture of a model as its own image resource.
 	///
-	/// Materials request these as dependencies, so the scene is parsed without geometry or animation data. The texture
-	/// bakes with the semantic of the material input that samples it, from [`fbx_image_semantics`]. `spec` is the FBX's
-	/// BEAD manifest, whose `images` object applies to every texture.
+	/// Materials request these as dependencies, so the scene is parsed without geometry or animation data. For Wavefront
+	/// OBJ models, all textures come from the referenced MTL library, so only the MTL file is parsed. The texture bakes
+	/// with the semantic of the material input that samples it, from [`fbx_image_semantics`]. `spec` is the model's BEAD
+	/// manifest, whose `images` object applies to every texture.
 	async fn store_texture(
 		&self,
 		context: BakeContext<'_>,
 		url: ResourceId<'_>,
 		source_id: ResourceId<'_>,
 		spec: Option<&asset::BEADType>,
-		data: &[u8],
+		data: AssetStorageBytes<'_>,
 		texture_index: usize,
 	) -> Result<(), LoadErrors> {
-		let scene = load_fbx_scene_with(data, source_id.as_ref(), true).map_err(|error| {
-			context.error(format_args!("Failed to import FBX asset '{}': {error}", url.as_ref()));
-
-			LoadErrors::FailedToProcess
-		})?;
-
-		let texture = scene.textures.as_ref().get(texture_index).ok_or_else(|| {
+		let missing_texture = || {
 			context.error(format_args!(
-				"FBX texture '{}' does not exist. The most likely cause is that the FBX changed after the material referencing it was baked.",
+				"Model texture '{}' does not exist. The most likely cause is that the model changed after the material referencing it was baked.",
 				url.as_ref()
 			));
-
 			LoadErrors::FailedToProcess
-		})?;
+		};
 
-		let (pixels, width, height) = load_fbx_texture_image(context, source_id, texture).await?;
-		let source = ImageSource::new(
-			Extent::rectangle(width, height),
-			SourceChannels::RGBA,
-			SourceEncoding::U8,
-			&pixels,
-		);
+		let (scene, owner) = if is_obj(source_id) {
+			let library = material_library(source_id, &data).map(|path| source_id.resolve_relative(path));
+			// Drop the OBJ source bytes before reading the MTL or decoding and compressing the image.
+			drop(data);
+			let library = library.ok_or_else(missing_texture)?;
+			let mtl = resolve_mtl(&context, source_id, &library).await?;
+			let scene = load_fbx_scene_with(&mtl, &library, true, &[]).map_err(|error| {
+				context.error(format_args!(
+					"Failed to import OBJ material library '{library}': {error}. Export the model and its materials again."
+				));
+				LoadErrors::FailedToProcess
+			})?;
+			drop(mtl);
+			(scene, Some(library))
+		} else {
+			let scene = load_scene(context, source_id, &data, true).await?;
+			drop(data);
+			(scene, None)
+		};
+
+		let texture = scene.textures.as_ref().get(texture_index).ok_or_else(missing_texture)?;
+
+		// Map paths in a library are relative to that library.
+		let owner = owner.as_deref().map(ResourceId::new).unwrap_or(source_id);
+		let (pixels, width, height) = load_fbx_texture_image(context, owner, texture).await?;
 
 		// The surface input that samples the texture picks its semantic; an unsampled texture keeps all of its color.
 		let semantic = fbx_image_semantics(&scene)
@@ -205,6 +272,14 @@ impl FBXAssetHandler {
 			.copied()
 			.flatten()
 			.unwrap_or(Semantic::Albedo);
+		drop(scene);
+
+		let source = ImageSource::new(
+			Extent::rectangle(width, height),
+			SourceChannels::RGBA,
+			SourceEncoding::U8,
+			&pixels,
+		);
 
 		store_imported_image(context, url, semantic, spec, source).await
 	}
@@ -212,22 +287,27 @@ impl FBXAssetHandler {
 
 impl AssetHandler for FBXAssetHandler {
 	fn can_handle(&self, r#type: &str) -> bool {
-		r#type.eq_ignore_ascii_case("fbx")
+		r#type.eq_ignore_ascii_case("fbx") || r#type.eq_ignore_ascii_case("obj")
 	}
 
 	fn imports(&self) -> &'static [&'static str] {
-		&["fbx"]
+		&["fbx", "obj"]
+	}
+
+	fn reads_dependencies(&self, extension: &str) -> bool {
+		self.can_handle(extension) || extension.eq_ignore_ascii_case("mtl")
 	}
 
 	fn outline(&self, name: ResourceId<'_>, bytes: &[u8]) -> Result<Outline, String> {
 		// Everything but the geometry and the keys, which the bake reads.
-		let scene = load_fbx_scene_with(bytes, name.as_ref(), true)
+		let scene = load_fbx_scene_with(bytes, name.as_ref(), true, &[])
 			.map_err(|error| format!("{error} The most likely cause is a damaged file. Export it again."))?;
 		// An image inside the FBX needs no file, and the bake reads none that no material draws with.
-		let files = std::iter::zip(&scene.textures, fbx_image_semantics(&scene))
+		let mut files: Vec<_> = std::iter::zip(&scene.textures, fbx_image_semantics(&scene))
 			.filter(|(texture, semantic)| semantic.is_some() && texture.content.is_empty())
 			.filter_map(|(texture, _)| fbx_texture_source_path(texture).map(str::to_string))
 			.collect();
+		files.extend(material_library(name, bytes).map(str::to_owned));
 		Ok(Outline {
 			holds: model_holds(
 				scene.nodes.iter().filter(|node| node.mesh.is_some()).count(),
@@ -237,7 +317,10 @@ impl AssetHandler for FBXAssetHandler {
 		})
 	}
 
-	fn classes(&self, _: &str) -> &'static [&'static str] {
+	fn classes(&self, extension: &str) -> &'static [&'static str] {
+		if extension.eq_ignore_ascii_case("obj") {
+			return &["Mesh"];
+		}
 		// The file's content and its `default_resource` setting decide which.
 		&["Mesh", "Animation"]
 	}
@@ -271,15 +354,13 @@ impl AssetHandler for FBXAssetHandler {
 			let texture_index =
 				fbx_image_fragment_texture_index(fragment).ok_or_else(|| crate::asset::missing_fragment(context, url))?;
 			return self
-				.store_texture(context, url, source_id, spec.as_ref(), &data, texture_index)
+				.store_texture(context, url, source_id, spec.as_ref(), data, texture_index)
 				.await;
 		}
 
-		let scene = load_fbx_scene(&data, base.as_ref()).map_err(|error| {
-			context.error(format_args!("Failed to import FBX asset '{}': {error}", url.as_ref()));
-
-			LoadErrors::FailedToProcess
-		})?;
+		let scene = load_scene(context, source_id, &data, false).await?;
+		// The scene owns its parsed data, so release the source buffer before mesh processing and material baking.
+		drop(data);
 
 		// An unfragmented request bakes the container's default resource, and its diagnostics say so.
 		let default_clip = fragment.is_none();
@@ -291,7 +372,7 @@ impl AssetHandler for FBXAssetHandler {
 				spec.as_ref(),
 				!scene.meshes.is_empty(),
 				scene.anim_stacks.len(),
-				"FBX",
+				if is_obj(source_id) { "OBJ" } else { "FBX" },
 				"animation stacks",
 			)?,
 		};
@@ -382,13 +463,17 @@ impl AssetHandler for FBXAssetHandler {
 			.and_then(|settings| Ok((settings, impostor_settings(spec.as_ref())?)))
 			.map_err(|error| {
 				context.error(format_args!(
-					"Failed to read FBX mesh settings '{}': {error}. The most likely cause is a mistyped `lods`, `lightmap_uvs`, or `impostor` object in the asset's BEAD file.",
+					"Failed to read model mesh settings '{}': {error}. The most likely cause is a mistyped `lods`, `lightmap_uvs`, or `impostor` object in the asset's BEAD file.",
 					url.as_ref()
 				));
 				LoadErrors::FailedToProcess
 			})?;
 		// An impostor bakes with its mesh, which is stored under the model's own ID.
-		let url = if request == ContainerRequest::Impostor { source_id } else { url };
+		let url = if request == ContainerRequest::Impostor {
+			source_id
+		} else {
+			url
+		};
 		let level_scenes = load_authored_levels(context, spec.as_ref(), base.as_ref(), settings, skeleton.is_some()).await?;
 		let levels: Vec<FbxLevelScene> = level_scenes
 			.iter()
@@ -402,7 +487,7 @@ impl AssetHandler for FBXAssetHandler {
 		// model's. Each stage's scene is followed by the level files up to the next stage's.
 		let starts = authored_stage_starts(&scene, &levels).map_err(|error| {
 			context.error(format_args!(
-				"Failed to read the authored detail levels of FBX mesh '{}': {error}",
+				"Failed to read the authored detail levels of model mesh '{}': {error}",
 				url.as_ref()
 			));
 			LoadErrors::FailedToProcess
@@ -443,17 +528,17 @@ impl AssetHandler for FBXAssetHandler {
 		culled_polygons.trace(context);
 		for warning in &level_notes.warnings {
 			context.warn(format_args!(
-				"FBX asset '{}': {warning} See {}.",
+				"Model asset '{}': {warning} See {}.",
 				url.as_ref(),
 				crate::online_docs_url(AUTHORED_LEVELS_DOCS_PATH)
 			));
 		}
 		for note in &level_notes.info {
-			context.info(format_args!("FBX asset '{}': {note}", url.as_ref()));
+			context.info(format_args!("Model asset '{}': {note}", url.as_ref()));
 		}
 
 		let mesh = mesh.map_err(|error| {
-			context.error(format_args!("Failed to process FBX mesh '{}': {error}", url.as_ref()));
+			context.error(format_args!("Failed to process model mesh '{}': {error}", url.as_ref()));
 			LoadErrors::FailedToProcess
 		})?;
 		let materials = materials?;

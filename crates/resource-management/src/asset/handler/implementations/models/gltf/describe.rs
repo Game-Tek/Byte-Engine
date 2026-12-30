@@ -134,10 +134,10 @@ pub(crate) async fn describe_model(
 	let source_id = ResourceId::new(&source);
 	let read = match source_id.get_asset_type() {
 		"gltf" | "glb" => describe_gltf,
-		"fbx" => super::super::fbx::describe_fbx,
+		"fbx" | "obj" => super::super::fbx::describe_fbx,
 		_ => {
 			return Err(format!(
-				"'{source}' can't be described. The most likely cause is a model in another format. Pass the ID of a `.gltf`, `.glb`, or `.fbx` file, or of a mesh part."
+				"'{source}' can't be described. The most likely cause is a model in another format. Pass the ID of a `.gltf`, `.glb`, `.fbx`, or `.obj` file, or of a mesh part."
 			));
 		}
 	};

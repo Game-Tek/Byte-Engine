@@ -684,6 +684,51 @@ mod tests {
 	}
 
 	#[r#async::test]
+	async fn obj_import_bakes_a_quad_without_normals_or_materials() {
+		let manager = fbx_asset_manager(&[("quad.obj", b"v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf -4 -3 -2 -1\n")]);
+		let mesh: Link<MeshModel> = manager.bake_if_not_exists("quad.obj").await.unwrap();
+		let mesh = stored_model::<MeshModel>(&manager, &mesh);
+		assert_eq!(mesh.primitives[0].lods[0].vertex_count, 4);
+	}
+
+	#[r#async::test]
+	async fn obj_import_bakes_the_diffuse_map_relative_to_the_library() {
+		let png = generated_rgba8_png(4, 4, &[128u8; 64]);
+		let manager = fbx_asset_manager(&[
+			(
+				"chair.obj",
+				b"\xEF\xBB\xBFmtllib mats/chair.mtl # library\r\nv 0 0 0\r\nv 1 0 0\r\nv 0 1 0\r\nvt 0 0\r\nvt 1 0\r\nvt 0 1\r\nusemtl Wood\r\nf 1/1 2/2 3/3\r\n",
+			),
+			(
+				"mats/chair.mtl",
+				b"newmtl Wood\nKd 1 1 1\nmap_Kd grain.png\nmap_Bump bump.png\n",
+			),
+			("mats/grain.png", &png),
+			("mats/bump.png", &png),
+		]);
+		manager.bake("chair.obj").await.unwrap();
+		let diffuse: Image = stored_model(&manager, "chair.obj#images/0");
+		assert_eq!((diffuse.format, diffuse.gamma), (Formats::BC7SRGB, Gamma::SRGB));
+		let normal: Image = stored_model(&manager, "chair.obj#images/1");
+		assert_eq!((normal.format, normal.gamma), (Formats::BC5, Gamma::Linear));
+	}
+
+	#[r#async::test]
+	async fn obj_with_missing_mtl_reports_clear_error() {
+		let manager = fbx_asset_manager(&[(
+			"chair.obj",
+			b"mtllib mats/missing.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl Wood\nf 1 2 3\n",
+		)]);
+		assert!(manager.bake("chair.obj").await.is_err());
+		let items = manager.resource_trace().items("chair.obj");
+		assert!(
+			items
+				.iter()
+				.any(|item| item.level() == ResourceTraceLevel::Error && item.message().contains("mats/missing.mtl"))
+		);
+	}
+
+	#[r#async::test]
 	async fn fbx_textures_bake_with_the_semantic_of_the_input_that_samples_them() {
 		let png = generated_rgba8_png(4, 4, &[128u8; 4 * 4 * 4]);
 		let asset_manager = fbx_asset_manager(&[

@@ -20,6 +20,13 @@ pub trait AssetHandler {
 		&[]
 	}
 
+	/// Whether a companion file can name further dependencies, even if it cannot be imported on its own.
+	fn reads_dependencies(&self, extension: &str) -> bool {
+		self.imports()
+			.iter()
+			.any(|imported| imported.eq_ignore_ascii_case(extension))
+	}
+
 	/// Reads `bytes`, a file outside the project with one of the extensions [`Self::imports`] names, to say what it holds
 	/// and which files must come with it.
 	///
@@ -70,6 +77,8 @@ pub trait DynAssetHandler: Send + Sync {
 
 	fn imports(&self) -> &'static [&'static str];
 
+	fn reads_dependencies(&self, extension: &str) -> bool;
+
 	fn outline(&self, name: ResourceId<'_>, bytes: &[u8]) -> Result<Outline, String>;
 
 	fn should_discover(&self, id: ResourceId<'_>, has_sidecar: bool) -> bool;
@@ -101,6 +110,10 @@ impl<T: AssetHandler + Send + Sync + 'static> DynAssetHandler for T {
 
 	fn imports(&self) -> &'static [&'static str] {
 		AssetHandler::imports(self)
+	}
+
+	fn reads_dependencies(&self, extension: &str) -> bool {
+		AssetHandler::reads_dependencies(self, extension)
 	}
 
 	fn outline(&self, name: ResourceId<'_>, bytes: &[u8]) -> Result<Outline, String> {

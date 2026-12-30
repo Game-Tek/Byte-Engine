@@ -3,7 +3,7 @@
 use utils::hash::HashSet;
 
 use super::lane::{LoadError, LoadPipeline, LoaderLane, Queues, Submission, spawn_lanes};
-use super::loader::Loader;
+use super::loader::{Loader, RunningLoader};
 
 /// The `Event` enum reports what a loader finished since the previous frame.
 pub enum Event<P: LoadPipeline> {
@@ -83,11 +83,21 @@ impl<P: LoadPipeline> LoaderClient<P> {
 		let Ok(Some((key, result))) = self.results.as_sync().try_recv() else {
 			return None;
 		};
+		Some(self.finish_event(key, result))
+	}
+
+	/// Waits asynchronously for the next completion, returning `None` once every lane has exited.
+	pub async fn recv(&mut self) -> Option<Event<P>> {
+		let (key, result) = self.results.recv().await.ok()?;
+		Some(self.finish_event(key, result))
+	}
+
+	fn finish_event(&mut self, key: P::Key, result: Result<P::Resident, LoadError>) -> Event<P> {
 		match result {
-			Ok(resident) => Some(Event::Ready { key, resident }),
+			Ok(resident) => Event::Ready { key, resident },
 			Err(error) => {
 				self.sent.remove(&key);
-				Some(Event::Failed { key, error })
+				Event::Failed { key, error }
 			}
 		}
 	}
@@ -131,6 +141,36 @@ impl Loader {
 			&self.batcher.staging,
 			&self.uploads,
 			&self.batcher.busy_lanes,
+			pipeline,
+			lane_count,
+			background_lane_count,
+			&queues,
+			inbox,
+			result_sender,
+		);
+		(LoaderClient::new(queues, result_receiver), lanes)
+	}
+}
+
+impl RunningLoader {
+	/// Spawns a fresh client and lane pool sharing this running loader's copy context, staging arena, and batcher.
+	pub(crate) fn spawn<P: LoadPipeline>(
+		&self,
+		pipeline: P,
+		lane_count: usize,
+		background_lane_count: usize,
+		queue_capacity: usize,
+	) -> (LoaderClient<P>, Vec<LoaderLane<P>>) {
+		let uploads = self
+			.uploads
+			.as_ref()
+			.expect("RunningLoader::spawn cannot be called after shutdown");
+		let (queues, inbox) = Queues::<P>::new();
+		let (result_sender, result_receiver) = kanal::bounded_async(queue_capacity);
+		let lanes = spawn_lanes(
+			&self.staging,
+			uploads,
+			&self.busy_lanes,
 			pipeline,
 			lane_count,
 			background_lane_count,

@@ -386,6 +386,7 @@ pub(crate) struct GeometryHandles {
 }
 
 /// Loader-side wrapper over imported [`GeometryHandles`] for placing resident meshes into free stream ranges.
+#[derive(Clone)]
 pub(crate) struct GeometryBuffers {
 	handles: GeometryHandles,
 }

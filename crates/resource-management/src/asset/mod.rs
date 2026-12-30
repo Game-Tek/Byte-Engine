@@ -676,23 +676,41 @@ pub(crate) async fn store_rgba_image(
 		coverage,
 		cpu_readable: false,
 	};
-	let image = context
+	let extent = utils::Extent::square(side);
+	// Copy straight into the GPU mip generator's mapped upload buffer when available, skipping intermediate
+	// encoded-chain zero-fill and copy passes.
+	let image = match context
 		.image_processor()
-		.process_owned_in(
-			semantic,
-			gamma,
-			settings,
-			|| {
-				Ok(OwnedImageSource {
-					extent: utils::Extent::square(side),
-					channels: SourceChannels::RGBA,
-					encoding: SourceEncoding::U8,
-					data: texels,
-				})
-			},
-			std::alloc::Global,
-		)
-		.await?;
+		.try_process_direct_rgba8(semantic, gamma, settings, extent, |dst| {
+			dst.copy_from_slice(&texels);
+			Ok(())
+		})
+		.await?
+	{
+		Some(image) => {
+			drop(texels);
+			image
+		}
+		None => {
+			context
+				.image_processor()
+				.process_owned_in(
+					semantic,
+					gamma,
+					settings,
+					|| {
+						Ok(OwnedImageSource {
+							extent,
+							channels: SourceChannels::RGBA,
+							encoding: SourceEncoding::U8,
+							data: texels,
+						})
+					},
+					std::alloc::Global,
+				)
+				.await?
+		}
+	};
 	let (asset, data) = image.into_asset_vec(ResourceId::new(id));
 	context.store_owned_vec(asset, data).await.map(drop)
 }

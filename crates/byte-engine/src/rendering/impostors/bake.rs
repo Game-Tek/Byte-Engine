@@ -7,8 +7,6 @@
 //! [`IMPOSTOR_BAKE_SHADER`]. The model's bake assembles the coverage and bake shaders from the mesh's own materials
 //! and hands them over in the [`ImpostorRequest`]. Only the views and the readback are the bake's own. The [impostor bake note](/docs/develop/rendering/impostors#bake-steps) describes the steps.
 
-use std::time::Duration;
-
 use ghi::context::{Context as _, ContextCreate as _};
 use ghi::submission::command_buffer::{
 	BoundComputePipelineMode as _, BoundPassPipelineLayoutMode as _, BoundPipelineLayoutMode as _,
@@ -25,12 +23,15 @@ use resource_management::resources::shading::material::Variant as ResourceVarian
 use resource_management::types::AlphaMode;
 use utils::Extent;
 
+use crate::core::EntityHandle;
 use crate::core::handle::Handle;
-use crate::rendering::baking::{BakeGpu, BakeJob, BakeSession, bake_on};
-use crate::rendering::lighting::lightmaps::gpu::{LoadedScene, POLL_INTERVAL, load_scene, upload};
+use crate::rendering::baking::{BakeGpu, BakeJob, bake_on};
+use crate::rendering::lighting::lightmaps::gpu::{
+	BACKGROUND_LANE_COUNT, BakeLoad, LANE_COUNT, LoadedScene, RESULT_CAPACITY, load_scene, mesh_capacity, upload,
+};
 use crate::rendering::pipelines::pipeline_compilation::PipelineManager;
 use crate::rendering::pipelines::visibility::geometry::{
-	CHUNK_BITS, GeometryHandles, MAX_WORK_ITEMS_PER_INSTANCE, WORK_RANGES,
+	CHUNK_BITS, GeometryBuffers, GeometryCapacity, GeometryHandles, MAX_WORK_ITEMS_PER_INSTANCE, WORK_RANGES,
 };
 use crate::rendering::pipelines::visibility::layout::set_layouts;
 use crate::rendering::pipelines::visibility::layout::shader_data::{
@@ -42,9 +43,10 @@ use crate::rendering::pipelines::visibility::materials::material_parameters::Mat
 use crate::rendering::pipelines::visibility::materials::{
 	COVERAGE_SHADERS, IMPOSTOR_BAKE_SHADER, MESHLET_DRAW_PUSH_CONSTANT_MEMBERS, impostor_bake_arm_key,
 };
+use crate::rendering::resources::loading::{Loader, RunningLoader};
 use crate::rendering::scene::renderable::mesh::MeshSource;
 use crate::rendering::shaders::set_layout::{Layer, SetLayout, SetLayouts};
-use crate::rendering::{GraphicsDevice, PipelineManagerClient, PipelineRef, PipelineState, View};
+use crate::rendering::{GraphicsDevice, PipelineRef, View};
 
 /// The solid and masked visibility pipelines, one-sided then double-sided, in the order of [`WorkRange`].
 const VISIBILITY_PIPELINES: [&str; 4] = [
@@ -92,8 +94,25 @@ const VISIBILITY_CLEAR: ghi::LoadOp = ghi::LoadOp::Clear(ghi::ClearValue::Intege
 /// it drops meshlets on the silhouette that the frame shows. At this distance the two directions differ by at most a
 /// thousandth of a radian, and `f32` still resolves the sphere's depth finer than the atlas stores it.
 const VIEW_DISTANCE: f32 = 1024.0;
-/// How long the pipelines may take to compile before the bake gives up.
-const PIPELINE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Maximum number of impostor bakes one persistent [`ImpostorBakeCache`] serves before recycling its context, bounding
+/// per-model compiled surface pipeline state retained in the context.
+const MAX_CACHED_BAKES: u32 = 64;
+/// Staging arena size for the persistent impostor loader unless a single huge mesh needs more.
+const IMPOSTOR_STAGING_BYTES: usize = 64 * 1024 * 1024;
+/// Fallback staging arena size when a mesh's finest LOD approaches [`IMPOSTOR_STAGING_BYTES`].
+const LARGE_IMPOSTOR_STAGING_BYTES: usize = 256 * 1024 * 1024;
+/// Default geometry buffer capacities for [`ImpostorBakeCache`] (~10 MiB VRAM), sized to fit typical baked meshes
+/// without reallocation across models.
+const DEFAULT_IMPOSTOR_GEOMETRY: GeometryCapacity = GeometryCapacity {
+	vertices: 262_144,
+	deformed_vertices: 0,
+	vertex_indices: 524_288,
+	triangles: 524_288,
+	meshlets: 16_384,
+	levels: 1_024,
+	skinning_vertices: 1,
+	meshlet_vertices: false,
+};
 
 /// The `VisibilityBaker` struct is the engine's [`ImpostorBaker`]: it draws impostor atlases with the visibility
 /// renderer's own shaders, so an impostor looks like the mesh it replaces.
@@ -145,51 +164,712 @@ fn readback_rgba8(readback: ghi::TextureReadback, resolution: u32) -> Vec<u8> {
 }
 
 /// Captures, dilates, and 8-bit encodes the entire tiled atlas `request` describes on the GPU in one submission,
-/// reading back the three packed `RGBA8UNORM` layers. On failure, returns the most likely cause, worded to follow
-/// "The most likely cause is".
+/// reusing [`BakeGpu::impostor_cache`] across sequential models and reading back the three packed `RGBA8UNORM` layers.
+/// On failure, returns the most likely cause, worded to follow "The most likely cause is".
 fn bake(gpu: &mut BakeGpu, resources: ResourceManager, request: ImpostorRequest) -> Result<ImpostorAtlas, String> {
 	let source = MeshSource::Resource(request.mesh.as_str().into());
-	gpu.session(resources, [&source], false, async |session| {
-		let BakeSession {
-			device,
-			mut render,
-			handles,
-			mut client,
-			pipelines,
-			pipeline_manager,
-			resources,
-		} = session;
-		let mut loaded = load_scene(&mut client, [&source], None).await?;
-		let arms = material_arms(&resources, &loaded, &request).await?;
-		let layouts_error = |error| format!("that its set layouts couldn't be read ({error})");
-		let mut layouts = SetLayouts::read(&resources, LAYERS).await.map_err(layouts_error)?;
-		// Only the bake shader takes the visibility buffer.
-		layouts.extend(
-			SetLayouts::read_shader(
-				&resources,
-				request.surface_shader.shader.as_str(),
-				[set_layouts::VISIBILITY_BUFFER.path()],
-			)
-			.await
-			.map_err(layouts_error)?,
-		);
-		let mut bake = Bake::new(
-			&mut render,
-			&layouts,
-			device,
-			&handles,
-			pipelines,
-			pipeline_manager,
-			&source,
-			&mut loaded,
-			&arms,
+	let mut fresh_runtime = None;
+	let needed = if let Some(cache) = gpu.impostor_cache.as_ref() {
+		cache.runtime.block_on(mesh_capacity(&resources, [&source]))?
+	} else {
+		let runtime = compio::runtime::Runtime::new()
+			.map_err(|error| format!("that the bake's task runtime couldn't start: {error}"))?;
+		let needed = runtime.block_on(mesh_capacity(&resources, [&source]))?;
+		fresh_runtime = Some(runtime);
+		needed
+	};
+
+	let needs_rebuild = match gpu.impostor_cache.as_ref() {
+		Some(cache) => cache.bakes_served >= MAX_CACHED_BAKES || !cache.fits_geometry(&needed),
+		None => true,
+	};
+	if needs_rebuild {
+		if let Some(old) = gpu.impostor_cache.take() {
+			gpu.io_queue = old.shutdown();
+		}
+		let runtime = match fresh_runtime {
+			Some(runtime) => runtime,
+			None => compio::runtime::Runtime::new()
+				.map_err(|error| format!("that the bake's task runtime couldn't start: {error}"))?,
+		};
+		let cache = ImpostorBakeCache::new(
+			&gpu.device,
+			runtime,
+			gpu.io_queue.take(),
+			&resources,
 			&request,
+			needed,
 		)?;
-		let shaders = BakeShaders::request(&request, bake.range_items, &bake.pipelines)?;
-		bake.prepare(&mut render, &shaders).await?;
+		gpu.impostor_cache = Some(cache);
+	}
+
+	let cache = gpu
+		.impostor_cache
+		.as_mut()
+		.expect("impostor cache was initialized above");
+	let result = cache.bake(resources, &source, &request);
+	cache.bakes_served += 1;
+	result
+}
+
+/// The `GrowableBuffer` struct tracks a persistently-bound `PerFrame` storage buffer that grows via
+/// [`ghi::submission::frame::Frame::resize_buffer`] only when a larger model arrives.
+struct GrowableBuffer<T: bytemuck::Pod> {
+	handle: ghi::BufferHandle<[T]>,
+	capacity: usize,
+}
+
+impl<T: bytemuck::Pod> GrowableBuffer<T> {
+	/// Allocates a per-frame host-writable storage buffer holding at least `capacity` elements.
+	fn new(render: &mut ghi::implementation::Context, name: &str, capacity: usize) -> Self {
+		let capacity = capacity.max(1);
+		let handle = render.build_buffer::<[T]>(
+			ghi::resources::buffer::Builder::new(ghi::Uses::Storage)
+				.name(name)
+				.length(capacity)
+				.host_access(ghi::HostAccess::Write)
+				.copies(ghi::Copies::PerFrame),
+		);
+		Self { handle, capacity }
+	}
+
+	/// Grows the underlying buffer if `needed` exceeds current capacity, returning whether it was resized.
+	fn ensure_capacity(&mut self, frame: &mut ghi::implementation::Frame, needed: usize) -> bool {
+		if needed <= self.capacity {
+			return false;
+		}
+		let new_cap = needed.next_power_of_two().max(self.capacity * 2);
+		frame.resize_buffer(self.handle, new_cap);
+		self.capacity = new_cap;
+		true
+	}
+
+	/// Ensures capacity for `values.len()`, rebinding `binding` on `set` if resized, and copies `values` into the buffer.
+	fn write_slice(
+		&mut self,
+		frame: &mut ghi::implementation::Frame,
+		layout: &SetLayout,
+		set: ghi::DescriptorSetHandle,
+		binding: &str,
+		values: &[T],
+	) {
+		if self.ensure_capacity(frame, values.len()) {
+			frame.write(&[layout.binder(set).buffer(binding, self.handle)]);
+		}
+		frame.map(self.handle)[..values.len()].copy_from_slice(values);
+	}
+}
+
+/// The `CachedStaticPipelines` struct retains compiled handles of the engine-owned pipelines that stay identical
+/// across every impostor bake.
+#[derive(Default)]
+struct CachedStaticPipelines {
+	solid: Option<ghi::PipelineHandle>,
+	double_sided: Option<ghi::PipelineHandle>,
+	dilate: Option<(ghi::PipelineHandle, SetLayout)>,
+	pack: Option<(ghi::PipelineHandle, SetLayout)>,
+}
+
+/// The `CachedPostSets` struct holds the persistent JFA dilation and pack descriptor sets bound to [`FrameTargets`].
+struct CachedPostSets {
+	dilate_sets: [ghi::DescriptorSetHandle; 2],
+	pack_set: ghi::DescriptorSetHandle,
+	pack_seed: usize,
+}
+
+/// The `ImpostorBakeCache` struct owns the persistent GPU context, loader, geometry buffers, full-atlas targets,
+/// descriptor sets, and static pipelines reused across sequential impostor bakes on the GPU bake worker thread.
+///
+/// It never retains a [`ResourceManager`] across bakes so each caller's `with_resource_thread` server exits cleanly.
+pub(crate) struct ImpostorBakeCache {
+	runtime: compio::runtime::Runtime,
+	render: ghi::implementation::Context,
+	queue: ghi::QueueHandle,
+	command_buffer: ghi::CommandBufferHandle,
+	synchronizer: ghi::SynchronizerHandle,
+	frame: u64,
+	handles: GeometryHandles,
+	loader_geometry: GeometryBuffers,
+	loader: RunningLoader,
+	scene_layout: SetLayout,
+	occlusion_layout: SetLayout,
+	visibility_buffer_layout: SetLayout,
+	scene_set: ghi::DescriptorSetHandle,
+	occlusion_set: ghi::DescriptorSetHandle,
+	visibility_buffer_set: ghi::DescriptorSetHandle,
+	sampler: ghi::SamplerHandle,
+	placeholder: ghi::ImageHandle,
+	views_buffer: GrowableBuffer<ShaderViewData>,
+	instances_buffer: GrowableBuffer<ShaderMeshInstance>,
+	materials_buffer: GrowableBuffer<MaterialData>,
+	evaluations_buffer: GrowableBuffer<u32>,
+	parameters_buffer: GrowableBuffer<[f32; 4]>,
+	work_buffer: GrowableBuffer<u32>,
+	occlusion_visibility: GrowableBuffer<u32>,
+	targets: FrameTargets,
+	static_pipelines: CachedStaticPipelines,
+	post_sets: Option<CachedPostSets>,
+	/// Interned textures from the previous bake, overwritten and deleted on the next bake's frame.
+	bound_textures: Vec<(u32, ghi::ImageHandle)>,
+	bakes_served: u32,
+}
+
+impl ImpostorBakeCache {
+	/// Creates a persistent impostor bake cache on `device`, borrowing `io_queue` into its running loader until
+	/// [`Self::shutdown`] returns it.
+	fn new(
+		device: &GraphicsDevice,
+		runtime: compio::runtime::Runtime,
+		io_queue: Option<ghi::implementation::ResourceIoQueue>,
+		resources: &ResourceManager,
+		request: &ImpostorRequest,
+		needed: GeometryCapacity,
+	) -> Result<Self, String> {
+		let layouts_error = |error| format!("that its set layouts couldn't be read ({error})");
+		let layouts = runtime.block_on(async {
+			let mut layouts = SetLayouts::read(resources, LAYERS).await.map_err(layouts_error)?;
+			// Only the bake shader takes the visibility buffer.
+			layouts.extend(
+				SetLayouts::read_shader(
+					resources,
+					request.surface_shader.shader.as_str(),
+					[set_layouts::VISIBILITY_BUFFER.path()],
+				)
+				.await
+				.map_err(layouts_error)?,
+			);
+			Ok::<_, String>(layouts)
+		})?;
+
+		let capacity = GeometryCapacity {
+			vertices: needed.vertices.max(DEFAULT_IMPOSTOR_GEOMETRY.vertices),
+			deformed_vertices: 0,
+			vertex_indices: needed.vertex_indices.max(DEFAULT_IMPOSTOR_GEOMETRY.vertex_indices),
+			triangles: needed.triangles.max(DEFAULT_IMPOSTOR_GEOMETRY.triangles),
+			meshlets: needed.meshlets.max(DEFAULT_IMPOSTOR_GEOMETRY.meshlets),
+			levels: needed.levels.max(DEFAULT_IMPOSTOR_GEOMETRY.levels),
+			skinning_vertices: needed.skinning_vertices.max(DEFAULT_IMPOSTOR_GEOMETRY.skinning_vertices),
+			meshlet_vertices: false,
+		};
+		let estimated_mesh_bytes = capacity.vertices as usize * 24 + capacity.triangles as usize * 5;
+		let staging_bytes = if estimated_mesh_bytes > IMPOSTOR_STAGING_BYTES / 2 {
+			LARGE_IMPOSTOR_STAGING_BYTES
+		} else {
+			IMPOSTOR_STAGING_BYTES
+		};
+
+		let mut render = device.create_context();
+		// Impostor bakes execute one frame at a time and wait, so 1 frame in flight avoids triple-buffered storage.
+		render.set_frames_in_flight(1);
+		let queue = device.graphics_queue();
+		let handles = GeometryHandles::new(&mut render, capacity, false);
+		let mut loader = Loader::with_staging_bytes(device, [].as_slice(), io_queue, staging_bytes);
+		let loader_geometry = GeometryBuffers::import(&handles, &mut render, &mut loader);
+		let loader = loader.start(&runtime);
+
+		let frame_data = ShaderFrame {
+			time: 0.0,
+			texture_footprint: 1.0,
+			noise_slice: FIXED_CUTOFF,
+			counts_meshlets: 0,
+			shadow_level_error: 0.0,
+			occlusion_mask: 0,
+		};
+		let views_buffer = GrowableBuffer::new(&mut render, "Impostor Bake Views", 256);
+		let instances_buffer = GrowableBuffer::new(&mut render, "Impostor Bake Mesh Instances", 64);
+		let materials_buffer = GrowableBuffer::new(&mut render, "Impostor Bake Materials", MAX_MATERIALS);
+		let evaluations_buffer = GrowableBuffer::new(&mut render, "Impostor Bake Material Evaluations", MAX_MATERIALS);
+		let parameters_buffer = GrowableBuffer::new(&mut render, "Impostor Bake Material Parameters", 64);
+		let work_buffer = GrowableBuffer::new(&mut render, "Impostor Bake Work", 1024);
+		let frame_buffer = upload(&mut render, "Impostor Bake Frame", &[frame_data]);
+		let occlusion_visibility = GrowableBuffer::new(&mut render, "Impostor Bake Occlusion Visibility", 1024);
+		let unused = upload(&mut render, "Impostor Bake Unused Records", &[0u32; 1 << 12]);
+		let sampler = render.build_sampler(ghi::resources::sampler::Builder::new());
+		let placeholder = render.build_image(
+			ghi::resources::image::Builder::new(ghi::Formats::R16F, ghi::Uses::Image)
+				.name("Impostor Bake Placeholder")
+				.extent(Extent::square(1)),
+		);
+
+		let scene_layout = layouts.get(set_layouts::SCENE).clone();
+		let occlusion_layout = layouts.get(set_layouts::OCCLUSION).clone();
+		let visibility_buffer_layout = layouts.get(set_layouts::VISIBILITY_BUFFER).clone();
+
+		let scene_set = scene_layout.create_set(&mut render, "Impostor Bake Scene");
+		let binder = scene_layout.binder(scene_set);
+		render.write(&[
+			binder.buffer("views", views_buffer.handle),
+			binder.buffer("mesh_instances", instances_buffer.handle),
+			binder.buffer("vertex_positions", handles.vertex_positions),
+			binder.buffer("vertex_normals", handles.vertex_normals),
+			binder.buffer("vertex_uvs", handles.vertex_uvs),
+			binder.buffer("vertex_indices", handles.vertex_indices),
+			binder.buffer("meshlet_vertices", handles.meshlet_vertices),
+			binder.buffer("meshlet_triangles", handles.meshlet_triangles),
+			binder.buffer("meshlets", handles.meshlets),
+			binder.buffer("primitive_lods", handles.primitive_lods),
+			binder.buffer("materials", materials_buffer.handle),
+			binder.buffer("mesh_dispatch_work", work_buffer.handle),
+			binder.buffer("material_evaluations", evaluations_buffer.handle),
+			binder.buffer("material_parameters", parameters_buffer.handle),
+			binder.buffer("vertex_lightmap_uvs", handles.vertex_lightmap_uvs),
+			binder.buffer("frame", frame_buffer),
+			binder.texture("blue_noise", placeholder),
+		]);
+		let occlusion_set = occlusion_layout.create_set(&mut render, "Impostor Bake Occlusion");
+		let occ_binder = occlusion_layout.binder(occlusion_set);
+		render.write(&[
+			occ_binder.texture("occlusion_pyramid", placeholder),
+			occ_binder.buffer("occlusion_visibility", occlusion_visibility.handle),
+			occ_binder.buffer("page_hierarchy", unused),
+			occ_binder.buffer("kept_meshlets", unused),
+			occ_binder.buffer("occlusion_visibility_next", occlusion_visibility.handle),
+		]);
+
+		let targets = FrameTargets::new(&mut render, request.settings.resolution);
+		let visibility_buffer_set = visibility_buffer_layout.create_set(&mut render, "Impostor Bake Visibility Buffer");
+		let vis_binder = visibility_buffer_layout.binder(visibility_buffer_set);
+		render.write(&[
+			vis_binder.buffer("material_count", unused),
+			vis_binder.buffer("material_offset", unused),
+			vis_binder.buffer("pixel_mapping", unused),
+			vis_binder.image("visibility", targets.visibility),
+			vis_binder.buffer("material_claims", unused),
+		]);
+
+		let command_buffer = render.queue(queue).create_command_buffer(Some("Impostor Bake"));
+		let synchronizer = render.create_synchronizer(Some("Impostor Bake"), true);
+		Ok(Self {
+			runtime,
+			render,
+			queue,
+			command_buffer,
+			synchronizer,
+			frame: 0,
+			handles,
+			loader_geometry,
+			loader,
+			scene_layout,
+			occlusion_layout,
+			visibility_buffer_layout,
+			scene_set,
+			occlusion_set,
+			visibility_buffer_set,
+			sampler,
+			placeholder,
+			views_buffer,
+			instances_buffer,
+			materials_buffer,
+			evaluations_buffer,
+			parameters_buffer,
+			work_buffer,
+			occlusion_visibility,
+			targets,
+			static_pipelines: CachedStaticPipelines::default(),
+			post_sets: None,
+			bound_textures: Vec::new(),
+			bakes_served: 0,
+		})
+	}
+
+	/// Returns whether this cache's persistent geometry buffers fit every stream of `needed`.
+	fn fits_geometry(&self, needed: &GeometryCapacity) -> bool {
+		let cap = self.handles.capacity;
+		needed.vertices <= cap.vertices
+			&& needed.vertex_indices <= cap.vertex_indices
+			&& needed.triangles <= cap.triangles
+			&& needed.meshlets <= cap.meshlets
+			&& needed.levels <= cap.levels
+			&& needed.skinning_vertices <= cap.skinning_vertices
+	}
+
+	/// Stops the persistent loader thread and returns the native I/O queue it held.
+	pub(crate) fn shutdown(self) -> Option<ghi::implementation::ResourceIoQueue> {
+		let Self { loader, runtime, .. } = self;
+		let io_queue = loader.shutdown();
+		drop(runtime);
+		io_queue
+	}
+
+	/// Executes one impostor bake on the persistent context, overlapping scene loading with pipeline compilation and
+	/// releasing all mesh ranges and [`ResourceManager`] handles before returning.
+	fn bake(
+		&mut self,
+		resources: ResourceManager,
+		source: &MeshSource,
+		request: &ImpostorRequest,
+	) -> Result<ImpostorAtlas, String> {
+		let resources = EntityHandle::from(resources);
+		let (mut client, lanes) = self.loader.spawn(
+			BakeLoad::without_surfaces(resources.clone(), self.loader_geometry.clone()),
+			LANE_COUNT,
+			BACKGROUND_LANE_COUNT,
+			RESULT_CAPACITY,
+		);
+		let needs_static = self.static_pipelines.dilate.is_none()
+			|| self.static_pipelines.pack.is_none()
+			|| self.static_pipelines.solid.is_none();
+		let server_count = if needs_static || request.coverage_shader.is_some() {
+			2
+		} else {
+			1
+		};
+		let (pipelines, mut pipeline_manager, servers) = PipelineManager::new(&mut self.render, server_count);
+
+		// Kick off every pipeline known upfront before `load_scene` so DXIL/Metal/Vulkan PSO creation overlaps I/O.
+		let mut requested_count = 0usize;
+		let surface_ref = pipelines.request_pipeline_with_shader(IMPOSTOR_BAKE_PIPELINE, &request.surface_shader.shader);
+		requested_count += 1;
+		let solid_ref = if self.static_pipelines.solid.is_none() {
+			requested_count += 1;
+			Some(pipelines.request_pipeline(VISIBILITY_PIPELINES[0]))
+		} else {
+			None
+		};
+		let dilate_ref = if self.static_pipelines.dilate.is_none() {
+			requested_count += 1;
+			Some(pipelines.request_pipeline(IMPOSTOR_DILATE_PIPELINE))
+		} else {
+			None
+		};
+		let pack_ref = if self.static_pipelines.pack.is_none() {
+			requested_count += 1;
+			Some(pipelines.request_pipeline(IMPOSTOR_PACK_PIPELINE))
+		} else {
+			None
+		};
+
+		let static_double_sided_cached = self.static_pipelines.double_sided.is_some();
+		let (step_result, mesh_ranges) = self.runtime.block_on(async {
+			let lane_tasks: Vec<_> = lanes.into_iter().map(|lane| self.runtime.spawn(lane.run())).collect();
+			let server_tasks: Vec<_> = servers
+				.into_iter()
+				.map(|server| self.runtime.spawn(server.run(resources.clone(), None)))
+				.collect();
+
+			let mut mesh_ranges = Vec::new();
+			let step: Result<(PreparedScene, Vec<(u32, ghi::implementation::DetachedImage)>, BakeShaderRefs), String> =
+				async {
+					let mut loaded = load_scene(&mut client, [source], None).await?;
+					mesh_ranges.extend(loaded.meshes.values().map(|(mesh, _)| mesh.ranges.clone()));
+					let arms = material_arms(&resources, &loaded, request).await?;
+					let scene = prepare_scene(source, &loaded, arms, request)?;
+					let mut visibility_refs = [None; 4];
+					visibility_refs[0] = solid_ref;
+					if scene.range_items[2] > 0 && !static_double_sided_cached {
+						visibility_refs[2] = Some(pipelines.request_pipeline(VISIBILITY_PIPELINES[2]));
+						requested_count += 1;
+					}
+					if scene.range_items[1] > 0 || scene.range_items[3] > 0 {
+						let coverage = request.coverage_shader.as_ref().map(|s| s.shader.as_str()).ok_or_else(|| {
+							"that the model's bake didn't assemble a coverage shader for its masked materials".to_string()
+						})?;
+						if scene.range_items[1] > 0 {
+							visibility_refs[1] =
+								Some(pipelines.request_pipeline_with_shader(VISIBILITY_PIPELINES[1], coverage));
+							requested_count += 1;
+						}
+						if scene.range_items[3] > 0 {
+							visibility_refs[3] =
+								Some(pipelines.request_pipeline_with_shader(VISIBILITY_PIPELINES[3], coverage));
+							requested_count += 1;
+						}
+					}
+					if !pipeline_manager.wait_for_completions(requested_count).await {
+						return Err("that the impostor bake's pipeline compilers stopped unexpectedly".to_string());
+					}
+					Ok((
+						scene,
+						std::mem::take(&mut loaded.textures),
+						BakeShaderRefs {
+							visibility: visibility_refs,
+							surface: surface_ref,
+							dilate: dilate_ref,
+							pack: pack_ref,
+						},
+					))
+				}
+				.await;
+
+			// Close both channels and await every spawned task so every `ResourceManager` clone drops before returning;
+			// `pipeline_manager` retains its own shared handle to publish the buffered completions below.
+			drop(client);
+			drop(pipelines);
+			for task in lane_tasks {
+				let _ = task.await;
+			}
+			for task in server_tasks {
+				let _ = task.await;
+			}
+			(step, mesh_ranges)
+		});
+		drop(resources);
+
+		let draw_result = match step_result {
+			Ok((scene, pending_images, refs)) => {
+				self.execute_draw(&mut pipeline_manager, scene, pending_images, refs, request)
+			}
+			Err(error) => Err(error),
+		};
+
+		// Always return every mesh's geometry ranges to the shared allocator after the GPU has finished waiting.
+		if !mesh_ranges.is_empty() {
+			let mut allocator = self
+				.handles
+				.ranges
+				.lock()
+				.unwrap_or_else(|error| error.into_inner());
+			for range in mesh_ranges {
+				allocator.give_back(range);
+			}
+		}
+
+		draw_result
+	}
+
+	/// Runs the single GPU frame that swaps textures, updates scene buffers, publishes newly compiled pipelines,
+	/// records visibility + surface + JFA dilation + 8-bit pack, waits, and reads back the three packed layers.
+	fn execute_draw(
+		&mut self,
+		pipeline_manager: &mut PipelineManager,
+		scene: PreparedScene,
+		pending_images: Vec<(u32, ghi::implementation::DetachedImage)>,
+		refs: BakeShaderRefs,
+		request: &ImpostorRequest,
+	) -> Result<ImpostorAtlas, String> {
 		let resolution = request.settings.resolution;
 		let frames = request.settings.frames;
-		let copies = bake.draw_atlas(&mut render, &shaders, frames);
+		let final_seed = final_jfa_seed(resolution, frames);
+		let frame_index = self.frame;
+		self.frame += 1;
+
+		let mut copies = None;
+		let mut compile_failed = false;
+
+		let Self {
+			render,
+			queue,
+			command_buffer,
+			synchronizer,
+			scene_layout,
+			occlusion_layout,
+			visibility_buffer_layout,
+			scene_set,
+			occlusion_set,
+			visibility_buffer_set,
+			sampler,
+			placeholder,
+			views_buffer,
+			instances_buffer,
+			materials_buffer,
+			evaluations_buffer,
+			parameters_buffer,
+			work_buffer,
+			occlusion_visibility,
+			targets,
+			static_pipelines,
+			post_sets,
+			bound_textures,
+			..
+		} = self;
+
+		render.queue(*queue).execute(
+			Some(FrameRequest::new(frame_index, *synchronizer)),
+			&[],
+			*synchronizer,
+			|execution| {
+				let frame = execution.frame().expect("the bake requests a frame");
+				pipeline_manager.publish(frame);
+
+				let resolve = |reference: PipelineRef| -> Option<ghi::PipelineHandle> {
+					pipeline_manager.published_pipeline(reference)
+				};
+				if let Some(solid_ref) = refs.visibility[0] {
+					match resolve(solid_ref) {
+						Some(handle) => static_pipelines.solid = Some(handle),
+						None => {
+							compile_failed = true;
+							return [];
+						}
+					}
+				}
+				if let Some(double_ref) = refs.visibility[2] {
+					match resolve(double_ref) {
+						Some(handle) => static_pipelines.double_sided = Some(handle),
+						None => {
+							compile_failed = true;
+							return [];
+						}
+					}
+				}
+				if let Some(dilate_ref) = refs.dilate {
+					match (resolve(dilate_ref), pipeline_manager.published_sets(dilate_ref)) {
+						(Some(handle), Some(sets)) => {
+							static_pipelines.dilate = Some((handle, sets[0].clone()));
+						}
+						_ => {
+							compile_failed = true;
+							return [];
+						}
+					}
+				}
+				if let Some(pack_ref) = refs.pack {
+					match (resolve(pack_ref), pipeline_manager.published_sets(pack_ref)) {
+						(Some(handle), Some(sets)) => {
+							static_pipelines.pack = Some((handle, sets[0].clone()));
+						}
+						_ => {
+							compile_failed = true;
+							return [];
+						}
+					}
+				}
+				let Some(surface) = resolve(refs.surface) else {
+					compile_failed = true;
+					return [];
+				};
+				let mut ranges = [(0u32, 0u32, None); 4];
+				for index in 0..4 {
+					let items = scene.range_items[index];
+					let handle = if items == 0 {
+						None
+					} else {
+						match index {
+							0 => static_pipelines.solid,
+							2 => static_pipelines.double_sided,
+							1 | 3 => match refs.visibility[index].and_then(resolve) {
+								Some(handle) => Some(handle),
+								None => {
+									compile_failed = true;
+									return [];
+								}
+							},
+							_ => unreachable!(),
+						}
+					};
+					ranges[index] = (index as u32, items, handle);
+				}
+
+				// Intern new textures and retire previous model's textures only after overwriting their slots so no
+				// descriptor set ever references a deleted image.
+				let mut next_textures = Vec::with_capacity(pending_images.len());
+				for (slot, image) in pending_images {
+					let handle = frame.intern_image(image);
+					frame.write(&[scene_layout.binder(*scene_set).texture_element("textures", handle, slot)]);
+					next_textures.push((slot, handle));
+				}
+				for (old_slot, old_handle) in bound_textures.drain(..) {
+					if !next_textures.iter().any(|(slot, _)| *slot == old_slot) {
+						frame.write(&[scene_layout
+							.binder(*scene_set)
+							.texture_element("textures", *placeholder, old_slot)]);
+					}
+					frame.delete_image(old_handle);
+				}
+				*bound_textures = next_textures;
+
+				// Resize full-atlas targets in place when a model uses a different resolution.
+				let resized_targets = targets.extent.width() != resolution;
+				if resized_targets {
+					targets.resize(frame, resolution);
+					frame.write(&[visibility_buffer_layout
+						.binder(*visibility_buffer_set)
+						.image("visibility", targets.visibility)]);
+				}
+
+				let (dilate, dilate_layout) = static_pipelines
+					.dilate
+					.as_ref()
+					.expect("dilate pipeline was compiled");
+				let (pack, pack_layout) = static_pipelines.pack.as_ref().expect("pack pipeline was compiled");
+				match post_sets {
+					None => {
+						let (dilate_sets, pack_set) = create_post_sets(frame, dilate_layout, pack_layout);
+						frame.write(&post_set_writes(
+							targets,
+							dilate_layout,
+							pack_layout,
+							*sampler,
+							dilate_sets,
+							pack_set,
+							final_seed,
+						));
+						*post_sets = Some(CachedPostSets {
+							dilate_sets,
+							pack_set,
+							pack_seed: final_seed,
+						});
+					}
+					Some(cached) if resized_targets => {
+						frame.write(&post_set_writes(
+							targets,
+							dilate_layout,
+							pack_layout,
+							*sampler,
+							cached.dilate_sets,
+							cached.pack_set,
+							final_seed,
+						));
+						cached.pack_seed = final_seed;
+					}
+					Some(cached) if cached.pack_seed != final_seed => {
+						frame.write(&[pack_layout
+							.binder(cached.pack_set)
+							.image("seeds", targets.seeds[final_seed])]);
+						cached.pack_seed = final_seed;
+					}
+					Some(_) => {}
+				}
+				let cached_post = post_sets.as_ref().expect("post sets were initialized");
+
+				// Update per-model storage buffers in place, growing and rebinding only when needed.
+				views_buffer.write_slice(frame, scene_layout, *scene_set, "views", &scene.views);
+				instances_buffer.write_slice(frame, scene_layout, *scene_set, "mesh_instances", &scene.instances);
+				materials_buffer.write_slice(frame, scene_layout, *scene_set, "materials", &scene.materials);
+				evaluations_buffer.write_slice(frame, scene_layout, *scene_set, "material_evaluations", &scene.arms);
+				parameters_buffer.write_slice(
+					frame,
+					scene_layout,
+					*scene_set,
+					"material_parameters",
+					&scene.parameter_values,
+				);
+				work_buffer.write_slice(frame, scene_layout, *scene_set, "mesh_dispatch_work", &scene.work);
+				if occlusion_visibility.ensure_capacity(frame, scene.work.len()) {
+					let binder = occlusion_layout.binder(*occlusion_set);
+					frame.write(&[
+						binder.buffer("occlusion_visibility", occlusion_visibility.handle),
+						binder.buffer("occlusion_visibility_next", occlusion_visibility.handle),
+					]);
+				}
+				frame.map(occlusion_visibility.handle)[..scene.work.len()].fill(0);
+
+				let draw = AtlasDraw {
+					frames,
+					ranges,
+					surface,
+					dilate: *dilate,
+					pack: *pack,
+					dilate_sets: cached_post.dilate_sets,
+					pack_set: cached_post.pack_set,
+				};
+				execution.record(*command_buffer, |recording| {
+					copies = Some(record_atlas_draw(
+						recording,
+						targets,
+						[*scene_set, *occlusion_set, *visibility_buffer_set],
+						&draw,
+					));
+				});
+				[]
+			},
+		);
+		render.wait();
+
+		if compile_failed {
+			return Err("that a pipeline the impostor bake draws with failed to compile".to_string());
+		}
+		let copies = copies.expect("an atlas draw returns its three packed surface copies");
 		let readback_error = |error| format!("that the atlas surfaces couldn't be read back ({error:?})");
 		let albedo = readback_rgba8(render.get_image_data(copies[0]).map_err(readback_error)?, resolution);
 		let normal = readback_rgba8(render.get_image_data(copies[1]).map_err(readback_error)?, resolution);
@@ -198,50 +878,110 @@ fn bake(gpu: &mut BakeGpu, resources: ResourceManager, request: ImpostorRequest)
 			resolution,
 			layers: [albedo, normal, surface],
 		})
-	})
+	}
 }
 
-/// The `BakeShaders` struct holds the pipelines requested for one impostor bake.
-struct BakeShaders {
-	/// The pipelines of [`VISIBILITY_PIPELINES`], present only for work ranges with at least one meshlet chunk.
+/// The `BakeShaderRefs` struct holds the pipeline references requested for one bake.
+struct BakeShaderRefs {
 	visibility: [Option<PipelineRef>; 4],
 	surface: PipelineRef,
-	dilate: PipelineRef,
-	pack: PipelineRef,
+	dilate: Option<PipelineRef>,
+	pack: Option<PipelineRef>,
 }
 
-impl BakeShaders {
-	/// Requests only the visibility pipelines whose [`WorkRange`] has work items, plus the surface capture, JFA dilation,
-	/// and 8-bit pack pipelines.
-	fn request(
-		request: &ImpostorRequest,
-		range_items: [u32; 4],
-		pipelines: &PipelineManagerClient,
-	) -> Result<Self, String> {
-		let coverage = request.coverage_shader.as_ref().map(|shader| shader.shader.as_str());
-		let mut visibility = [None; 4];
-		for (index, &items) in range_items.iter().enumerate() {
-			if items == 0 {
-				continue;
-			}
-			visibility[index] = Some(match index {
-				0 | 2 => pipelines.request_pipeline(VISIBILITY_PIPELINES[index]),
-				1 | 3 => {
-					let shader = coverage.ok_or_else(|| {
-						"that the model's bake didn't assemble a coverage shader for its masked materials".to_string()
-					})?;
-					pipelines.request_pipeline_with_shader(VISIBILITY_PIPELINES[index], shader)
-				}
-				_ => unreachable!(),
-			});
-		}
-		Ok(Self {
-			visibility,
-			surface: pipelines.request_pipeline_with_shader(IMPOSTOR_BAKE_PIPELINE, &request.surface_shader.shader),
-			dilate: pipelines.request_pipeline(IMPOSTOR_DILATE_PIPELINE),
-			pack: pipelines.request_pipeline(IMPOSTOR_PACK_PIPELINE),
-		})
+/// The `PreparedScene` struct holds the CPU-side buffer contents built from one loaded mesh for upload into the
+/// persistent impostor bake buffers.
+struct PreparedScene {
+	views: Vec<ShaderViewData>,
+	instances: Vec<ShaderMeshInstance>,
+	materials: Vec<MaterialData>,
+	arms: Vec<u32>,
+	parameter_values: Vec<[f32; 4]>,
+	work: Vec<u32>,
+	range_items: [u32; 4],
+}
+
+/// Builds per-model buffer payloads (`views`, `instances`, `materials`, `work`, `parameter_values`) from `loaded`.
+fn prepare_scene(
+	source: &MeshSource,
+	loaded: &LoadedScene,
+	arms: Vec<u32>,
+	request: &ImpostorRequest,
+) -> Result<PreparedScene, String> {
+	let Some((mesh, _)) = loaded.meshes.get(&source.key()) else {
+		return Err(format!("that mesh '{}' didn't load", request.mesh));
+	};
+
+	let mut materials = vec![MaterialData::default(); MAX_MATERIALS];
+	let mut masked = vec![false; MAX_MATERIALS];
+	let mut double_sided = vec![false; MAX_MATERIALS];
+	let mut parameters = MaterialParameters::new();
+	for (id, slot, record, description) in &loaded.materials {
+		let index = *slot as usize;
+		materials[index] = *record;
+		masked[index] = description.coverage_arm.is_some();
+		double_sided[index] = description.double_sided;
+		parameters.adopt_material(*slot, id.as_str().into(), description.parameters.clone());
 	}
+
+	let model = math::Matrix::identity().into();
+	let handle = Handle::from_id(1);
+	let mut instances = Vec::with_capacity(mesh.primitives.len());
+	let mut ranges: [Vec<u32>; 4] = Default::default();
+	for (instance, primitive) in mesh.primitives.iter().enumerate() {
+		let material = primitive.material_index as usize;
+		let level = primitive
+			.lods
+			.drawn(0)
+			.ok_or_else(|| format!("that mesh '{}' has no full detail level", request.mesh))?;
+		let chunks = level.meshlet_count.div_ceil(CHUNK_MESHLETS);
+		if chunks > MAX_INSTANCE_CHUNKS {
+			return Err(format!(
+				"that a primitive of mesh '{}' has {} meshlets, more than the {} one instance draws; split the primitive",
+				request.mesh,
+				level.meshlet_count,
+				MAX_INSTANCE_CHUNKS * CHUNK_MESHLETS
+			));
+		}
+		let mut record = ShaderMeshInstance::new(model, primitive.material_index);
+		let flags = if double_sided[material] {
+			MESH_INSTANCE_FLAG_DOUBLE_SIDED
+		} else {
+			0
+		};
+		record.set_level(level.level, flags);
+		record.set_parameter_block(parameters.block(handle, primitive.material_index));
+		instances.push(record);
+		let range = WorkRange::of(masked[material], double_sided[material]);
+		ranges[range as usize].extend((0..chunks).map(|chunk| ((instance as u32) << CHUNK_BITS) | chunk));
+	}
+	if instances.is_empty() {
+		return Err(format!("that mesh '{}' has no primitives", request.mesh));
+	}
+
+	let mut work = vec![0u32; WORK_HEADER];
+	let mut range_items = [0; 4];
+	for (index, items) in ranges.iter().enumerate() {
+		work[index * 2] = work.len() as u32;
+		work[index * 2 + 1] = items.len() as u32;
+		range_items[index] = items.len() as u32;
+		work.extend_from_slice(items);
+	}
+
+	let views = frame_views(request);
+	let (first, values) = parameters.take_changes(0).unwrap_or((0, &[]));
+	let mut parameter_values = vec![[0.0f32; 4]; (first + values.len()).max(1)];
+	parameter_values[first..first + values.len()].copy_from_slice(values);
+
+	Ok(PreparedScene {
+		views,
+		instances,
+		materials,
+		arms,
+		parameter_values,
+		work,
+		range_items,
+	})
 }
 
 /// Returns each loaded material's arm in the bake shader, by table slot, and checks the shaders hold every material the
@@ -310,26 +1050,6 @@ impl WorkRange {
 	}
 }
 
-/// The `Bake` struct holds the GPU state of one impostor bake: the scene's sets, the frame targets, and the work items
-/// every frame draws.
-struct Bake {
-	queue: ghi::QueueHandle,
-	command_buffer: ghi::CommandBufferHandle,
-	synchronizer: ghi::SynchronizerHandle,
-	frame: u64,
-	pipelines: PipelineManagerClient,
-	pipeline_manager: PipelineManager,
-	/// The images the loading timeline uploaded, which the first frame interns and binds.
-	pending_images: Vec<(u32, ghi::implementation::DetachedImage)>,
-	scene_layout: SetLayout,
-	scene_set: ghi::DescriptorSetHandle,
-	occlusion_set: ghi::DescriptorSetHandle,
-	visibility_buffer_set: ghi::DescriptorSetHandle,
-	/// How many workgroups each [`WorkRange`] dispatches.
-	range_items: [u32; 4],
-	targets: FrameTargets,
-}
-
 /// The `FrameTargets` struct is the full-atlas images the bake draws, dilates, and packs into before reading back.
 struct FrameTargets {
 	extent: Extent,
@@ -342,360 +1062,86 @@ struct FrameTargets {
 	packed: [ghi::ImageHandle; 3],
 }
 
-impl Bake {
-	/// Creates the scene's buffers and sets from what loaded: one instance per primitive of the mesh at full detail, a
-	/// view per frame, and the work items that draw them.
-	#[allow(clippy::too_many_arguments)]
-	fn new(
-		render: &mut ghi::implementation::Context,
-		layouts: &SetLayouts,
-		device: &GraphicsDevice,
-		handles: &GeometryHandles,
-		pipelines: PipelineManagerClient,
-		pipeline_manager: PipelineManager,
-		source: &MeshSource,
-		loaded: &mut LoadedScene,
-		arms: &[u32],
-		request: &ImpostorRequest,
-	) -> Result<Self, String> {
-		let queue = device.graphics_queue();
-		let Some((mesh, _)) = loaded.meshes.get(&source.key()) else {
-			return Err(format!("that mesh '{}' didn't load", request.mesh));
-		};
-
-		// Materials: their records, sides, and parameter blocks.
-		let mut materials = vec![MaterialData::default(); MAX_MATERIALS];
-		let mut masked = vec![false; MAX_MATERIALS];
-		let mut double_sided = vec![false; MAX_MATERIALS];
-		let mut parameters = MaterialParameters::new();
-		for (id, slot, record, description) in &loaded.materials {
-			let index = *slot as usize;
-			materials[index] = *record;
-			masked[index] = description.coverage_arm.is_some();
-			double_sided[index] = description.double_sided;
-			parameters.adopt_material(*slot, id.as_str().into(), description.parameters.clone());
-		}
-
-		// Instances and work items: one record per primitive under the identity transform, and per range, the items
-		// that each name 32 of an instance's meshlets.
-		let model = math::Matrix::identity().into();
-		// The bake sets no parameters; any handle but the reserved zero names the instances' blocks.
-		let handle = Handle::from_id(1);
-		let mut instances = Vec::with_capacity(mesh.primitives.len());
-		let mut ranges: [Vec<u32>; 4] = Default::default();
-		for (instance, primitive) in mesh.primitives.iter().enumerate() {
-			let material = primitive.material_index as usize;
-			let level = primitive
-				.lods
-				.drawn(0)
-				.ok_or_else(|| format!("that mesh '{}' has no full detail level", request.mesh))?;
-			let chunks = level.meshlet_count.div_ceil(CHUNK_MESHLETS);
-			if chunks > MAX_INSTANCE_CHUNKS {
-				return Err(format!(
-					"that a primitive of mesh '{}' has {} meshlets, more than the {} one instance draws; split the primitive",
-					request.mesh,
-					level.meshlet_count,
-					MAX_INSTANCE_CHUNKS * CHUNK_MESHLETS
-				));
-			}
-			let mut record = ShaderMeshInstance::new(model, primitive.material_index);
-			let flags = if double_sided[material] {
-				MESH_INSTANCE_FLAG_DOUBLE_SIDED
-			} else {
-				0
-			};
-			record.set_level(level.level, flags);
-			record.set_parameter_block(parameters.block(handle, primitive.material_index));
-			instances.push(record);
-			let range = WorkRange::of(masked[material], double_sided[material]);
-			ranges[range as usize].extend((0..chunks).map(|chunk| ((instance as u32) << CHUNK_BITS) | chunk));
-		}
-		if instances.is_empty() {
-			return Err(format!("that mesh '{}' has no primitives", request.mesh));
-		}
-		// The header names each range's first item and its count; the items follow, range after range.
-		let mut work = vec![0u32; WORK_HEADER];
-		let mut range_items = [0; 4];
-		for (index, items) in ranges.iter().enumerate() {
-			work[index * 2] = work.len() as u32;
-			work[index * 2 + 1] = items.len() as u32;
-			range_items[index] = items.len() as u32;
-			work.extend_from_slice(items);
-		}
-
-		let views = frame_views(request);
-		let (first, values) = parameters.take_changes(0).unwrap_or((0, &[]));
-		let mut parameter_values = vec![[0.0f32; 4]; (first + values.len()).max(1)];
-		parameter_values[first..first + values.len()].copy_from_slice(values);
-		let frame = ShaderFrame {
-			time: 0.0,
-			texture_footprint: 1.0,
-			noise_slice: FIXED_CUTOFF,
-			counts_meshlets: 0,
-			shadow_level_error: 0.0,
-			occlusion_mask: 0,
-		};
-
-		let views_buffer = upload(render, "Impostor Bake Views", &views);
-		let instances_buffer = upload(render, "Impostor Bake Mesh Instances", &instances);
-		let materials_buffer = upload(render, "Impostor Bake Materials", &materials);
-		let evaluations_buffer = upload(render, "Impostor Bake Material Evaluations", arms);
-		let parameters_buffer = upload(render, "Impostor Bake Material Parameters", &parameter_values);
-		let work_buffer = upload(render, "Impostor Bake Work", &work);
-		let frame_buffer = upload(render, "Impostor Bake Frame", &[frame]);
-		// The occlusion record is keyed by work item, and the fixed cutoff reads no noise, but the sets declare both.
-		let occlusion_visibility = upload(render, "Impostor Bake Occlusion Visibility", &vec![0u32; work.len()]);
-		let unused = upload(render, "Impostor Bake Unused Records", &[0u32; 1 << 12]);
-		let placeholder = render.build_image(
-			ghi::resources::image::Builder::new(ghi::Formats::R16F, ghi::Uses::Image)
-				.name("Impostor Bake Placeholder")
-				.extent(Extent::square(1)),
-		);
-
-		let scene_layout = layouts.get(set_layouts::SCENE).clone();
-		let scene_set = scene_layout.create_set(render, "Impostor Bake Scene");
-		let binder = scene_layout.binder(scene_set);
-		render.write(&[
-			binder.buffer("views", views_buffer),
-			binder.buffer("mesh_instances", instances_buffer),
-			binder.buffer("vertex_positions", handles.vertex_positions),
-			binder.buffer("vertex_normals", handles.vertex_normals),
-			binder.buffer("vertex_uvs", handles.vertex_uvs),
-			binder.buffer("vertex_indices", handles.vertex_indices),
-			binder.buffer("meshlet_vertices", handles.meshlet_vertices),
-			binder.buffer("meshlet_triangles", handles.meshlet_triangles),
-			binder.buffer("meshlets", handles.meshlets),
-			binder.buffer("primitive_lods", handles.primitive_lods),
-			binder.buffer("materials", materials_buffer),
-			binder.buffer("mesh_dispatch_work", work_buffer),
-			binder.buffer("material_evaluations", evaluations_buffer),
-			binder.buffer("material_parameters", parameters_buffer),
-			binder.buffer("vertex_lightmap_uvs", handles.vertex_lightmap_uvs),
-			binder.buffer("frame", frame_buffer),
-			binder.texture("blue_noise", placeholder),
-		]);
-		let occlusion_set = layouts.create_set(render, set_layouts::OCCLUSION, "Impostor Bake Occlusion", |set| {
-			[
-				set.texture("occlusion_pyramid", placeholder),
-				set.buffer("occlusion_visibility", occlusion_visibility),
-				set.buffer("page_hierarchy", unused),
-				set.buffer("kept_meshlets", unused),
-				set.buffer("occlusion_visibility_next", occlusion_visibility),
-			]
-		});
-
-		let targets = FrameTargets::new(render, request.settings.resolution);
-		let visibility_buffer_set = layouts.create_set(
-			render,
-			set_layouts::VISIBILITY_BUFFER,
-			"Impostor Bake Visibility Buffer",
-			|set| {
-				[
-					set.buffer("material_count", unused),
-					set.buffer("material_offset", unused),
-					set.buffer("pixel_mapping", unused),
-					set.image("visibility", targets.visibility),
-					set.buffer("material_claims", unused),
-				]
-			},
-		);
-
-		let command_buffer = render.queue(queue).create_command_buffer(Some("Impostor Bake"));
-		let synchronizer = render.create_synchronizer(Some("Impostor Bake"), true);
-		Ok(Self {
-			queue,
-			command_buffer,
-			synchronizer,
-			frame: 0,
-			pipelines,
-			pipeline_manager,
-			pending_images: std::mem::take(&mut loaded.textures),
-			scene_layout,
-			scene_set,
-			occlusion_set,
-			visibility_buffer_set,
-			range_items,
-			targets,
-		})
+/// Returns which ping-pong seed image (`0` or `1`) holds the final JFA pass output for `(resolution, frames)`.
+fn final_jfa_seed(resolution: u32, frames: u32) -> usize {
+	// Step 0 writes `seeds[0]`; each halving flood pass (`side/2 ..= 1`) flips the active seed image.
+	let tile_side = resolution / frames;
+	let mut final_seed = 0usize;
+	let mut step = tile_side / 2;
+	while step >= 1 {
+		final_seed ^= 1;
+		step /= 2;
 	}
+	final_seed
+}
 
-	/// Runs frames until every pipeline the bake draws with compiled, which the pipeline servers do while this yields to
-	/// them.
-	async fn prepare(&mut self, render: &mut ghi::implementation::Context, shaders: &BakeShaders) -> Result<(), String> {
-		let started = std::time::Instant::now();
-		let wanted = || {
-			shaders
-				.visibility
-				.iter()
-				.flatten()
-				.copied()
-				.chain([shaders.surface, shaders.dilate, shaders.pack])
-		};
-		loop {
-			self.run_frame(render, None);
-			if wanted().any(|pipeline| matches!(self.pipelines.get(pipeline), PipelineState::Failed)) {
-				return Err("that a pipeline the impostor bake draws with failed to compile".to_string());
-			}
-			if wanted().all(|pipeline| self.pipelines.pipeline(pipeline).is_some()) {
-				return Ok(());
-			}
-			if started.elapsed() > PIPELINE_TIMEOUT {
-				return Err("that the impostor bake's pipelines didn't compile in time".to_string());
-			}
-			compio::time::sleep(POLL_INTERVAL).await;
-		}
-	}
+/// Allocates the two ping-pong JFA dilation sets and the 8-bit pack set on `context`.
+fn create_post_sets(
+	context: &mut impl ghi::context::ContextCreate,
+	dilate_layout: &SetLayout,
+	pack_layout: &SetLayout,
+) -> ([ghi::DescriptorSetHandle; 2], ghi::DescriptorSetHandle) {
+	(
+		[
+			dilate_layout.create_set(context, "Impostor Bake Dilate 0"),
+			dilate_layout.create_set(context, "Impostor Bake Dilate 1"),
+		],
+		pack_layout.create_set(context, "Impostor Bake Pack"),
+	)
+}
 
-	/// Draws, GPU-dilates, and 8-bit packs every frame of the `frames × frames` atlas in one GPU submission, returning
-	/// the three full-atlas `RGBA8UNORM` readback copy handles.
-	fn draw_atlas(
-		&mut self,
-		render: &mut ghi::implementation::Context,
-		shaders: &BakeShaders,
-		frames: u32,
-	) -> [ghi::TextureCopyHandle; 3] {
-		let ranges = std::array::from_fn(|index| {
-			let items = self.range_items[index];
-			let pipeline = shaders.visibility[index].map(|pipeline| {
-				self.pipelines
-					.pipeline(pipeline)
-					.expect("the bake prepared its pipelines")
-			});
-			(index as u32, items, pipeline)
-		});
-		let surface = self
-			.pipelines
-			.pipeline(shaders.surface)
-			.expect("the bake prepared its pipelines");
-		let dilate = self
-			.pipelines
-			.pipeline(shaders.dilate)
-			.expect("the bake prepared its pipelines");
-		let pack = self
-			.pipelines
-			.pipeline(shaders.pack)
-			.expect("the bake prepared its pipelines");
+/// Creates and populates the descriptor sets for the GPU JFA dilation and 8-bit pack passes.
+#[cfg(test)]
+fn bind_post_sets(
+	render: &mut ghi::implementation::Context,
+	targets: &FrameTargets,
+	dilate_layout: &SetLayout,
+	pack_layout: &SetLayout,
+	frames: u32,
+) -> ([ghi::DescriptorSetHandle; 2], ghi::DescriptorSetHandle) {
+	let sampler = render.build_sampler(ghi::resources::sampler::Builder::new());
+	let final_seed = final_jfa_seed(targets.extent.width(), frames);
+	let (dilate_sets, pack_set) = create_post_sets(render, dilate_layout, pack_layout);
+	render.write(&post_set_writes(
+		targets,
+		dilate_layout,
+		pack_layout,
+		sampler,
+		dilate_sets,
+		pack_set,
+		final_seed,
+	));
+	(dilate_sets, pack_set)
+}
 
-		let sampler = render.build_sampler(ghi::resources::sampler::Builder::new());
-		let dilate_sets_layout = self
-			.pipelines
-			.sets(shaders.dilate)
-			.expect("the prepared dilate pipeline has its set layouts");
-		let dilate_layout = &dilate_sets_layout[0];
-		let dilate_sets = [
-			{
-				let set = dilate_layout.create_set(render, "Impostor Bake Dilate 0");
-				let binder = dilate_layout.binder(set);
-				render.write(&[
-					binder.sampled("normal_source", self.targets.surfaces[1], sampler),
-					binder.image("seed_in", self.targets.seeds[1]),
-					binder.image("seed_out", self.targets.seeds[0]),
-				]);
-				set
-			},
-			{
-				let set = dilate_layout.create_set(render, "Impostor Bake Dilate 1");
-				let binder = dilate_layout.binder(set);
-				render.write(&[
-					binder.sampled("normal_source", self.targets.surfaces[1], sampler),
-					binder.image("seed_in", self.targets.seeds[0]),
-					binder.image("seed_out", self.targets.seeds[1]),
-				]);
-				set
-			},
-		];
-
-		// Step 0 writes `seeds[0]`; each halving flood pass (`side/2 ..= 1`) flips the active seed image.
-		let tile_side = self.targets.extent.width() / frames;
-		let mut final_seed = 0usize;
-		let mut step = tile_side / 2;
-		while step >= 1 {
-			final_seed ^= 1;
-			step /= 2;
-		}
-		let pack_sets_layout = self
-			.pipelines
-			.sets(shaders.pack)
-			.expect("the prepared pack pipeline has its set layouts");
-		let pack_layout = &pack_sets_layout[0];
-		let pack_set = pack_layout.create_set(render, "Impostor Bake Pack");
-		let binder = pack_layout.binder(pack_set);
-		render.write(&[
-			binder.sampled("albedo_in", self.targets.surfaces[0], sampler),
-			binder.sampled("normal_in", self.targets.surfaces[1], sampler),
-			binder.sampled("surface_in", self.targets.surfaces[2], sampler),
-			binder.image("seeds", self.targets.seeds[final_seed]),
-			binder.image("albedo_out", self.targets.packed[0]),
-			binder.image("normal_out", self.targets.packed[1]),
-			binder.image("surface_out", self.targets.packed[2]),
-		]);
-
-		self.run_frame(
-			render,
-			Some(AtlasDraw {
-				frames,
-				ranges,
-				surface,
-				dilate,
-				pack,
-				dilate_sets,
-				pack_set,
-			}),
-		)
-		.expect("an atlas draw returns its three packed surface copies")
-	}
-
-	/// Records one GPU submission: binds the images that arrived, publishes compiled pipelines, then records `draw`, if
-	/// any. Waits for the GPU to finish, and returns the three full-atlas surface copies when drawing.
-	fn run_frame(
-		&mut self,
-		render: &mut ghi::implementation::Context,
-		draw: Option<AtlasDraw>,
-	) -> Option<[ghi::TextureCopyHandle; 3]> {
-		let frame_index = self.frame;
-		self.frame += 1;
-		let Self {
-			queue,
-			command_buffer,
-			synchronizer,
-			pipeline_manager,
-			pending_images,
-			scene_layout,
-			scene_set,
-			occlusion_set,
-			visibility_buffer_set,
-			targets,
-			..
-		} = self;
-		let mut copies = None;
-		render.queue(*queue).execute(
-			Some(FrameRequest::new(frame_index, *synchronizer)),
-			&[],
-			*synchronizer,
-			|execution| {
-				let frame = execution.frame().expect("the bake requests a frame");
-				for (slot, image) in pending_images.drain(..) {
-					let image = frame.intern_image(image);
-					frame.write(&[scene_layout.binder(*scene_set).texture_element("textures", image, slot)]);
-				}
-				pipeline_manager.publish(frame);
-				let Some(draw) = draw else {
-					return [];
-				};
-				execution.record(*command_buffer, |recording| {
-					copies = Some(record_atlas_draw(
-						recording,
-						targets,
-						[*scene_set, *occlusion_set, *visibility_buffer_set],
-						&draw,
-					));
-				});
-				[]
-			},
-		);
-		render.wait();
-		copies
-	}
+/// Builds the full list of descriptor writes for the JFA dilation ping-pong sets and 8-bit pack set.
+fn post_set_writes(
+	targets: &FrameTargets,
+	dilate_layout: &SetLayout,
+	pack_layout: &SetLayout,
+	sampler: ghi::SamplerHandle,
+	dilate_sets: [ghi::DescriptorSetHandle; 2],
+	pack_set: ghi::DescriptorSetHandle,
+	final_seed: usize,
+) -> [ghi::DescriptorWrite; 13] {
+	let d0 = dilate_layout.binder(dilate_sets[0]);
+	let d1 = dilate_layout.binder(dilate_sets[1]);
+	let p = pack_layout.binder(pack_set);
+	[
+		d0.sampled("normal_source", targets.surfaces[1], sampler),
+		d0.image("seed_in", targets.seeds[1]),
+		d0.image("seed_out", targets.seeds[0]),
+		d1.sampled("normal_source", targets.surfaces[1], sampler),
+		d1.image("seed_in", targets.seeds[0]),
+		d1.image("seed_out", targets.seeds[1]),
+		p.sampled("albedo_in", targets.surfaces[0], sampler),
+		p.sampled("normal_in", targets.surfaces[1], sampler),
+		p.sampled("surface_in", targets.surfaces[2], sampler),
+		p.image("seeds", targets.seeds[final_seed]),
+		p.image("albedo_out", targets.packed[0]),
+		p.image("normal_out", targets.packed[1]),
+		p.image("surface_out", targets.packed[2]),
+	]
 }
 
 /// The `AtlasDraw` struct describes one full-atlas GPU capture, JFA dilation, and 8-bit pack submission.
@@ -869,6 +1315,17 @@ impl FrameTargets {
 			packed,
 		}
 	}
+
+	/// Resizes every full-atlas target image in place to `resolution × resolution`.
+	fn resize(&mut self, frame: &mut ghi::implementation::Frame, resolution: u32) {
+		let extent = Extent::square(resolution);
+		frame.resize_image(self.visibility.into(), extent);
+		frame.resize_image(self.depth.into(), extent);
+		for image in self.surfaces.into_iter().chain(self.seeds).chain(self.packed) {
+			frame.resize_image(image.into(), extent);
+		}
+		self.extent = extent;
+	}
 }
 
 /// Returns one orthographic view per frame, row after row, as the [impostors reference](/docs/reference/rendering/impostors#frames)
@@ -1010,6 +1467,44 @@ mod tests {
 		// Empty neighboring tile (1, 0) stays completely empty.
 		assert_eq!(albedo_out.fetch([4, 0]).expect("empty tile"), [0.0; 4]);
 		assert_eq!(normal_out.fetch([4, 0]).expect("empty tile"), [0.0; 4]);
+	}
+
+	/// Verifies the production `FrameTargets` image usages and `bind_post_sets` writes satisfy the real reflected
+	/// BESL descriptor layouts of `impostor-dilate.besl` and `impostor-pack.besl` on a headless GHI context.
+	#[test]
+	fn impostor_post_pass_bindings_match_shader_layouts_and_image_uses() {
+		use resource_management::parameters::Parameter;
+		use resource_management::resources::shading::material::SetInterface;
+		use resource_management::shader::besl::evaluation::ProgramEvaluation;
+
+		use crate::rendering::shaders::shader_vm_test::{asset_source, with_engine_modules};
+
+		let builtins = besl::Builtins::new();
+		let reflect_set = |shader: &str| -> SetLayout {
+			let mut program = besl::lex(&builtins, with_engine_modules(&asset_source(shader)))
+				.unwrap_or_else(|error| panic!("{shader} failed to link: {error:?}"));
+			let mut sets = ProgramEvaluation::from_program(&mut program)
+				.unwrap_or_else(|error| panic!("{shader} reflection failed: {error}"))
+				.into_sets();
+			assert_eq!(sets.len(), 1, "{shader} should declare one shader-owned set");
+			SetLayout::new(&SetInterface::new(sets.remove(0), shader))
+		};
+		let dilate_layout = reflect_set("visibility/impostor-dilate.besl");
+		let pack_layout = reflect_set("visibility/impostor-pack.besl");
+
+		let Ok(device) = GraphicsDevice::try_new(
+			[
+				Parameter::new("debug", "false"),
+				Parameter::new("ghi.features.counters", "false"),
+			]
+			.as_slice(),
+			true,
+		) else {
+			return;
+		};
+		let mut render = device.create_context();
+		let targets = FrameTargets::new(&mut render, 16);
+		let _ = bind_post_sets(&mut render, &targets, &dilate_layout, &pack_layout, 4);
 	}
 
 	/// A bake of a fresh store holds only what the bake's own pipelines brought in, so the sets must come from one of

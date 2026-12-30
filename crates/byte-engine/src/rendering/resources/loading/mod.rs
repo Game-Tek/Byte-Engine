@@ -48,6 +48,9 @@ mod upload_staging;
 
 pub use client::{Event, LoaderClient};
 pub use lane::{LoadError, LoadPipeline, LoaderLane, Priority};
-pub use loader::{BufferRegion, ImageDescription, ImageRegion, ImageUpload, Loader, NativeImageRegion, NativeImageUpload};
+pub use loader::{
+	BufferRegion, ImageDescription, ImageRegion, ImageUpload, Loader, NativeImageRegion, NativeImageUpload,
+};
+pub(crate) use loader::RunningLoader;
 pub(crate) use upload_staging::UploadStagingWorker;
 pub use upload_staging::{StagingLease, UploadStagingArena};

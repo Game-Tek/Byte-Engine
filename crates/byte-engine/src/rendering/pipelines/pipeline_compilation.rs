@@ -1191,7 +1191,9 @@ mod tests {
 /// Owns frame-boundary publication of compiled pipelines for the renderer.
 pub(crate) struct PipelineManager {
 	shared: Arc<PipelineManagerShared>,
-	completions: kanal::Receiver<PipelineCompletion>,
+	completions: kanal::AsyncReceiver<PipelineCompletion>,
+	/// Completions already pulled by [`Self::wait_for_completions`], published first on the next [`Self::publish`].
+	pending_completions: Vec<PipelineCompletion>,
 }
 
 impl PipelineManager {
@@ -1201,7 +1203,7 @@ impl PipelineManager {
 		server_count: usize,
 	) -> (PipelineManagerClient, Self, Vec<PipelineManagerServer>) {
 		let (request_sender, request_receiver) = kanal::unbounded_async();
-		let (completion_sender, completion_receiver) = kanal::unbounded();
+		let (completion_sender, completion_receiver) = kanal::unbounded_async();
 		let shared = Arc::new(PipelineManagerShared::default());
 		let servers = (0..server_count.max(1))
 			.filter_map(|_| {
@@ -1210,7 +1212,7 @@ impl PipelineManager {
 					shared: shared.clone(),
 					shaders: HashMap::default(),
 					requests: request_receiver.clone(),
-					completions: completion_sender.clone(),
+					completions: completion_sender.clone().to_sync(),
 				})
 			})
 			.collect();
@@ -1223,6 +1225,7 @@ impl PipelineManager {
 			Self {
 				shared,
 				completions: completion_receiver,
+				pending_completions: Vec::new(),
 			},
 			servers,
 		)
@@ -1237,11 +1240,40 @@ impl PipelineManager {
 			.any(|entry| matches!(entry.state, PipelineState::Pending))
 	}
 
+	/// Returns a published pipeline handle for `pipeline`, or `None` if pending or failed.
+	pub(crate) fn published_pipeline(&self, pipeline: PipelineRef) -> Option<ghi::PipelineHandle> {
+		match self.shared.entries.read().get(&pipeline)?.state {
+			PipelineState::Ready(handle) => Some(handle),
+			PipelineState::Pending | PipelineState::Failed => None,
+		}
+	}
+
+	/// Returns the published descriptor set layouts for `pipeline`, or `None` if unavailable.
+	pub(crate) fn published_sets(&self, pipeline: PipelineRef) -> Option<Arc<[SetLayout]>> {
+		self.shared.entries.read().get(&pipeline).and_then(|entry| entry.sets.clone())
+	}
+
+	/// Waits asynchronously until at least `count` pipeline completions are buffered and ready for [`Self::publish`],
+	/// returning `false` if every server stopped before `count` completions arrived.
+	pub(crate) async fn wait_for_completions(&mut self, count: usize) -> bool {
+		while self.pending_completions.len() < count {
+			match self.completions.recv().await {
+				Ok(completion) => self.pending_completions.push(completion),
+				Err(_) => return false,
+			}
+		}
+		true
+	}
+
 	/// Interns completed pipelines into a frame snapshot, dropping superseded revisions and keeping prior pipelines on
 	/// rebuild failure. Returns whether any pipeline finished publishing this frame.
 	pub(crate) fn publish(&mut self, frame: &mut ghi::implementation::Frame) -> bool {
 		let mut published = false;
-		while let Ok(Some(completion)) = self.completions.try_recv() {
+		let mut buffered = std::mem::take(&mut self.pending_completions).into_iter();
+		while let Some(completion) = buffered
+			.next()
+			.or_else(|| self.completions.as_sync().try_recv().ok().flatten())
+		{
 			let mut entries = self.shared.entries.write();
 			let Some(entry) = entries
 				.get_mut(&completion.key)

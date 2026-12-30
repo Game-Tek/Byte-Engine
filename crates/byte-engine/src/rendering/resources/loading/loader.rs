@@ -77,6 +77,16 @@ impl Loader {
 		parameters: impl Parameters,
 		io_queue: Option<ghi::implementation::ResourceIoQueue>,
 	) -> Self {
+		Self::with_staging_bytes(device, parameters, io_queue, STAGING_BYTE_COUNT)
+	}
+
+	/// Creates a loader like [`Self::new`] with a custom upload staging buffer size in bytes.
+	pub(crate) fn with_staging_bytes(
+		device: &GraphicsDevice,
+		parameters: impl Parameters,
+		io_queue: Option<ghi::implementation::ResourceIoQueue>,
+		staging_bytes: usize,
+	) -> Self {
 		let mut context = device.create_context();
 		let queue = device.copy_queue();
 		context.set_frames_in_flight(ghi::MAX_FRAMES_IN_FLIGHT as u8);
@@ -87,7 +97,7 @@ impl Loader {
 			)
 		});
 		let (staging_buffer, staging, staging_worker) =
-			UploadStagingArena::create(&mut context, STAGING_BYTE_COUNT, "Loader Staging Buffer");
+			UploadStagingArena::create(&mut context, staging_bytes, "Loader Staging Buffer");
 		let batch_window = parameters
 			.get_parameter("batch-window")
 			.and_then(|parameter| parameter.parse::<f64>().ok())
@@ -149,6 +159,57 @@ impl Loader {
 			.name("Loader Batcher".to_string())
 			.spawn(move || batcher.run())
 			.expect("Failed to start the loader batcher thread. The most likely cause is that the process ran out of threads. Free some threads, or raise the process's thread limit.")
+	}
+
+	/// Starts the staging worker on `runtime` and the batcher on its own thread, returning a [`RunningLoader`] that
+	/// keeps the batcher alive so subsequent bakes can spawn new lane pools on the same copy context and staging arena.
+	pub(crate) fn start(self, runtime: &compio::runtime::Runtime) -> RunningLoader {
+		let Self {
+			batcher,
+			staging_worker,
+			uploads,
+		} = self;
+		let staging = batcher.staging.clone();
+		let busy_lanes = batcher.busy_lanes.clone();
+		runtime.spawn(staging_worker.run()).detach();
+		let batcher = std::thread::Builder::new()
+			.name("Loader Batcher".to_string())
+			.spawn(move || batcher.run())
+			.expect("Failed to start the loader batcher thread. The most likely cause is that the process ran out of threads. Free some threads, or raise the process's thread limit.");
+		RunningLoader {
+			staging,
+			busy_lanes,
+			uploads: Some(uploads),
+			batcher: Some(batcher),
+		}
+	}
+}
+
+/// The `RunningLoader` struct keeps a started [`Loader`] alive across multiple short-lived lane pools, so sequential
+/// bakes reuse its copy context, staging arena, batcher thread, and native I/O queue.
+///
+/// Spawn per-bake lanes with [`Self::spawn`] and reclaim the I/O queue with [`Self::shutdown`].
+pub(crate) struct RunningLoader {
+	pub(super) staging: Arc<UploadStagingArena>,
+	pub(super) busy_lanes: Arc<AtomicUsize>,
+	pub(super) uploads: Option<flume::Sender<UploadRequest>>,
+	batcher: Option<std::thread::JoinHandle<Option<ghi::implementation::ResourceIoQueue>>>,
+}
+
+impl RunningLoader {
+	/// Stops the batcher thread once all active lanes have dropped and returns the native I/O queue it held.
+	pub(crate) fn shutdown(mut self) -> Option<ghi::implementation::ResourceIoQueue> {
+		self.uploads.take();
+		self.batcher.take().and_then(|thread| thread.join().ok().flatten())
+	}
+}
+
+impl Drop for RunningLoader {
+	fn drop(&mut self) {
+		self.uploads.take();
+		if let Some(thread) = self.batcher.take() {
+			let _ = thread.join();
+		}
 	}
 }
 

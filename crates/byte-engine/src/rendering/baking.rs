@@ -24,12 +24,15 @@ use crate::rendering::scene::renderable::mesh::MeshSource;
 use crate::rendering::PipelineManagerClient;
 
 /// The `BakeGpu` struct holds what every bake borrows from the worker in turn: the device it creates its contexts
-/// on, and the I/O queue it lends to its [`Loader`].
+/// on, the I/O queue it lends to its [`Loader`], and the persistent GPU state reused across sequential impostor bakes.
 pub(crate) struct BakeGpu {
 	pub(crate) device: GraphicsDevice,
 	/// Taken for [`Loader::new`] and put back with what the thread [`Loader::run`] returns ends with. `None` where
 	/// the platform has no native I/O.
 	pub(crate) io_queue: Option<ghi::implementation::ResourceIoQueue>,
+	/// Persistent context, loader, targets, and static pipelines reused across impostor bakes; released before any
+	/// non-impostor [`Self::session`] borrows `io_queue`.
+	pub(crate) impostor_cache: Option<crate::rendering::impostors::bake::ImpostorBakeCache>,
 }
 
 /// The `BakeSession` struct is what one bake draws with, set up by [`BakeGpu::session`]: a context of its own on the
@@ -61,6 +64,9 @@ impl BakeGpu {
 		body: impl AsyncFnOnce(BakeSession<'_>) -> Result<T, String>,
 	) -> Result<T, String> {
 		let device = &self.device;
+		if let Some(cache) = self.impostor_cache.take() {
+			self.io_queue = cache.shutdown();
+		}
 		let mut render = device.create_context();
 		if traces_rays && !render.supports_ray_tracing() {
 			return Err("that the GPU can't trace rays".to_string());
@@ -154,7 +160,11 @@ fn create_gpu() -> Result<BakeGpu, String> {
 			.create_io_queue(ghi::io::ResourceIoQueueType::Serial)
 			.or_else(|| device.create_io_queue(ghi::io::ResourceIoQueueType::Concurrent))
 	};
-	Ok(BakeGpu { device, io_queue })
+	Ok(BakeGpu {
+		device,
+		io_queue,
+		impostor_cache: None,
+	})
 }
 
 /// Runs `bake` on the worker's thread with its GPU and blocks until it answers, so call it from a thread that may

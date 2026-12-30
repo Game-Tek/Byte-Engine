@@ -277,16 +277,30 @@ pub(crate) struct BakeLoad {
 	geometry: Mutex<GeometryBuffers>,
 	material_slots: Mutex<HashMap<String, u32>>,
 	texture_slots: Mutex<HashMap<String, u32>>,
+	decode_surfaces: bool,
 }
 
 impl BakeLoad {
-	/// Creates the loading pipeline that places meshes in `geometry` and reads through `resources`.
+	/// Creates the loading pipeline that places meshes in `geometry` and reads through `resources`, decoding CPU
+	/// object-space triangles for lightmap texel rasterization.
 	pub(crate) fn new(resources: EntityHandle<ResourceManager>, geometry: GeometryBuffers) -> Self {
 		Self {
 			resources,
 			geometry: Mutex::new(geometry),
 			material_slots: Mutex::default(),
 			texture_slots: Mutex::default(),
+			decode_surfaces: true,
+		}
+	}
+
+	/// Creates a GPU-only loading pipeline that skips decoding CPU object-space triangles.
+	pub(crate) fn without_surfaces(resources: EntityHandle<ResourceManager>, geometry: GeometryBuffers) -> Self {
+		Self {
+			resources,
+			geometry: Mutex::new(geometry),
+			material_slots: Mutex::default(),
+			texture_slots: Mutex::default(),
+			decode_surfaces: false,
 		}
 	}
 }
@@ -386,9 +400,13 @@ impl BakeLoad {
 			},
 		)
 		.await?;
-		let surfaces = (0..prepared.primitives.len())
-			.map(|primitive| prepared.surface(primitive).map(ObjectSurface::decode))
-			.collect();
+		let surfaces = if self.decode_surfaces {
+			(0..prepared.primitives.len())
+				.map(|primitive| prepared.surface(primitive).map(ObjectSurface::decode))
+				.collect()
+		} else {
+			Vec::new()
+		};
 		let mesh = place_mesh(&self.geometry, prepared, &slots, lane).await?;
 		Ok(BakeResident::Mesh {
 			key,
@@ -500,35 +518,6 @@ pub(crate) async fn load_scene<'a>(
 	let mut materials_wanted = HashSet::<String>::default();
 	let mut textures_wanted = HashSet::<String>::default();
 	loop {
-		while let Some(event) = client.poll() {
-			match event {
-				Event::Ready { resident, .. } => match resident {
-					BakeResident::Mesh {
-						key,
-						mesh,
-						surfaces,
-						materials,
-					} => {
-						materials_wanted.extend(materials);
-						loaded.meshes.insert(key, (mesh, surfaces));
-					}
-					BakeResident::Material {
-						id,
-						slot,
-						record,
-						description,
-					} => {
-						textures_wanted.extend(description.texture_ids.iter().flatten().cloned());
-						loaded.materials.push((id, slot, record, description));
-					}
-					BakeResident::Texture { slot, image } => {
-						loaded.textures.push((slot, image));
-					}
-					BakeResident::Environment(environment) => loaded.environment = Some(environment),
-				},
-				Event::Failed { key, error } => return Err(format!("that {key:?} couldn't load, likely {error}")),
-			}
-		}
 		// `Loader` coalesces requests by `BakeKey`, so each distinct material and texture arrives at most once.
 		let done = loaded.meshes.len() == meshes_wanted.len()
 			&& loaded.materials.len() == materials_wanted.len()
@@ -537,7 +526,36 @@ pub(crate) async fn load_scene<'a>(
 		if done {
 			return Ok(loaded);
 		}
-		compio::time::sleep(POLL_INTERVAL).await;
+		let Some(event) = client.recv().await else {
+			return Err("that the bake's loading lanes stopped before every resource arrived".to_string());
+		};
+		match event {
+			Event::Ready { resident, .. } => match resident {
+				BakeResident::Mesh {
+					key,
+					mesh,
+					surfaces,
+					materials,
+				} => {
+					materials_wanted.extend(materials);
+					loaded.meshes.insert(key, (mesh, surfaces));
+				}
+				BakeResident::Material {
+					id,
+					slot,
+					record,
+					description,
+				} => {
+					textures_wanted.extend(description.texture_ids.iter().flatten().cloned());
+					loaded.materials.push((id, slot, record, description));
+				}
+				BakeResident::Texture { slot, image } => {
+					loaded.textures.push((slot, image));
+				}
+				BakeResident::Environment(environment) => loaded.environment = Some(environment),
+			},
+			Event::Failed { key, error } => return Err(format!("that {key:?} couldn't load, likely {error}")),
+		}
 	}
 }
 

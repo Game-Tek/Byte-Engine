@@ -492,11 +492,19 @@ impl<'a> BakeContext<'a> {
 		let requests = ids.iter().map(|id| async move {
 			// A resource this bake stored itself is read as stored.
 			if !self.stores(id) && let Err(error) = self.workers.bake(id, mode, self.dependency_origin()).await {
+				self.error(format_args!(
+					"Dependency '{id}' of '{}' failed to bake ({error:?}). The most likely cause is a broken source asset or shader error in '{id}'. Fix the errors reported for '{id}' and bake again.",
+					self.requested.as_ref()
+				));
 				self.record_dependency(id, MISSING_RESOURCE);
 				return Err(dependency_load_error(error));
 			}
 
 			let Some((resource, _)) = self.asset_manager.resource_storage_backend.read(ResourceId::new(id)).await else {
+				self.error(format_args!(
+					"Dependency '{id}' of '{}' is missing from the resource store after baking. The most likely cause is that its handler did not store a resource under '{id}'. Check the handler for '{id}' and bake again.",
+					self.requested.as_ref()
+				));
 				self.record_dependency(id, MISSING_RESOURCE);
 				return Err(LoadErrors::FailedToProcess);
 			};

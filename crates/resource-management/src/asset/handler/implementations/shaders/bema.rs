@@ -1176,7 +1176,12 @@ async fn store_generated_shader(
 	// Same cache key guarantees identical platform source + compiler, skipping redundant recompilation.
 	if let Some(stored) = context.reusable_resource(ResourceId::new(shader_id)).await {
 		let stage = crate::from_slice::<Shader>(stored.resource())
-			.map_err(|_| LoadErrors::FailedToProcess)?
+			.map_err(|error| {
+				context.error(format_args!(
+					"Cached shader '{shader_id}' could not be decoded: {error}. The most likely cause is a stale or corrupt resource store entry. Run `beld bake --force` to rebuild it."
+				));
+				LoadErrors::FailedToProcess
+			})?
 			.stage;
 		return Ok(MaterialShader {
 			stage,

@@ -395,7 +395,7 @@ impl PipelineManagerServer {
 				"Tile pipeline '{id}' was requested without its outputs' formats. The most likely cause is a tile pipeline passed to a compute or raster pass. Record it with a `simple_tile` pass, which requests it for the formats of the images it binds."
 			)),
 			PipelineKind::Compute { shader, .. } => {
-				let prepared = shared_shader(&self.shared, resources, shader).await?;
+				let prepared = shared_shader(&self.shared, resources, shader, false).await?;
 				self.publish_sets(key, revision, &prepared.sets);
 				let (pipeline, workgroup) = self.compile_compute(&prepared, &ranges, &[], &pipeline.name)?;
 				Ok((DetachedPipeline::Compute { pipeline, workgroup }, prepared.sets.clone()))
@@ -413,12 +413,15 @@ impl PipelineManagerServer {
 					..
 				} = raster_pipeline.as_ref();
 				// Prepare all shaders concurrently before adopting handles in descriptor order.
-				let mut prepared =
-					utils::r#async::try_join_all(shaders.iter().map(|shader| shared_shader(&self.shared, resources, shader)))
-						.await?;
+				let mut prepared = utils::r#async::try_join_all(
+					shaders
+						.iter()
+						.map(|shader| shared_shader(&self.shared, resources, shader, false)),
+				)
+				.await?;
 				// A fragment shader the request names takes the place of the one the pipeline lists.
 				if let Some(fragment) = shader_override {
-					let fragment = shared_shader(&self.shared, resources, fragment).await?;
+					let fragment = shared_shader(&self.shared, resources, fragment, false).await?;
 					if !matches!(fragment.stage, ghi::ShaderTypes::Fragment) {
 						return Err(format!(
 							"Raster pipeline '{id}' was requested with shader '{}' as its fragment shader, which is another stage. The most likely cause is an assembled shader baked with the wrong generation settings. Bake it with the `Fragment` stage.",
@@ -481,7 +484,7 @@ impl PipelineManagerServer {
 							"Screen pipeline '{id}' was requested without a shader. The most likely cause is a pipeline whose shader the renderer assembles, requested by ID alone. Name the shader in the pipeline's `shader` field or in the request."
 						)
 					})?;
-				let prepared = shared_shader(&self.shared, resources, shader).await?;
+				let prepared = shared_shader(&self.shared, resources, shader, false).await?;
 				if !matches!(prepared.stage, ghi::ShaderTypes::Screen) {
 					return Err(format!(
 						"Screen pipeline '{id}' was requested with shader '{shader}', which is another stage. The most likely cause is an assembled shader baked with the wrong generation settings. Bake it with the `Screen` stage."
@@ -515,7 +518,7 @@ impl PipelineManagerServer {
 			specialization,
 			push_constant_ranges,
 		} = request;
-		let prepared = shared_shader(&self.shared, resources, &shader_id).await?;
+		let prepared = shared_shader(&self.shared, resources, &shader_id, !specialization.is_empty()).await?;
 		if !matches!(prepared.stage, ghi::ShaderTypes::Compute) {
 			return Err(format!(
 				"Specialized compute pipeline uses non-compute shader '{shader_id}'. The most likely cause is that the material variant references the wrong shader stage."
@@ -539,9 +542,15 @@ impl PipelineManagerServer {
 			hit_groups,
 		} = request;
 		// Shader reads are independent of mutable GHI state, so every shader is prepared before any is adopted.
-		let shader_ids =
-			std::iter::once(ray_generation.as_str()).chain(hit_groups.iter().map(|group| group.shader_id.as_str()));
-		let prepared = utils::r#async::try_join_all(shader_ids.map(|id| shared_shader(&self.shared, resources, id))).await?;
+		let shader_requests = std::iter::once((ray_generation.as_str(), false)).chain(
+			hit_groups
+				.iter()
+				.map(|group| (group.shader_id.as_str(), !group.specialization.is_empty())),
+		);
+		let prepared = utils::r#async::try_join_all(
+			shader_requests.map(|(id, load_variants)| shared_shader(&self.shared, resources, id, load_variants)),
+		)
+		.await?;
 		let (prepared_ray_generation, prepared_hits) = prepared
 			.split_first()
 			.expect("The prepared shaders start with the ray generation shader.");
@@ -622,7 +631,7 @@ impl PipelineManagerServer {
 			.iter()
 			.map(|range| ghi::resources::pipelines::PushConstantRange::new(range.offset, range.size))
 			.collect::<Vec<_>>();
-		let prepared = shared_shader(&self.shared, resources, shader).await?;
+		let prepared = shared_shader(&self.shared, resources, shader, false).await?;
 		let interface = prepared.tile.clone().ok_or_else(|| {
 			format!(
 				"Tile pipeline '{id}' runs shader '{shader}', which is not a `Tile` stage shader. The most likely cause is a compute shader left at `\"stage\": \"Compute\"` in its `.besl.bead` file. Set its stage to `Tile` and declare its results as `output` declarations."
@@ -797,14 +806,16 @@ async fn shared_shader(
 	shared: &PipelineManagerShared,
 	resources: resource_management::resource::Requests<'_>,
 	id: &str,
+	load_variants: bool,
 ) -> Result<Arc<PreparedShader>, String> {
+	let key = (id.to_owned(), load_variants);
 	let role = {
 		let mut shaders = shared.shaders.lock();
-		match shaders.get(id) {
+		match shaders.get(&key) {
 			Some(preparation) => Err(preparation.listener()),
 			None => {
 				let (announcer, preparation) = ShaderPreparation::new();
-				shaders.insert(id.to_owned(), preparation);
+				shaders.insert(key, preparation);
 				Ok(announcer)
 			}
 		}
@@ -817,7 +828,7 @@ async fn shared_shader(
 			)
 		})?,
 		Ok(announcer) => {
-			let result = prepare_shader(resources, id).await.map(Arc::new);
+			let result = prepare_shader(resources, id, load_variants).await.map(Arc::new);
 			let _ = announcer.announce(result.clone());
 			result
 		}
@@ -903,7 +914,11 @@ fn shader_artifact_source<'a>(
 }
 
 /// Loads one shader resource without borrowing mutable GHI factory state.
-async fn prepare_shader(resources: resource_management::resource::Requests<'_>, id: &str) -> Result<PreparedShader, String> {
+async fn prepare_shader(
+	resources: resource_management::resource::Requests<'_>,
+	id: &str,
+	load_variants: bool,
+) -> Result<PreparedShader, String> {
 	let mut shader: resource_management::Reference<resource_management::resources::shading::material::Shader> = resources
 		.request(id)
 		.await
@@ -924,12 +939,17 @@ async fn prepare_shader(resources: resource_management::resource::Requests<'_>, 
 	})?;
 	// Validate persisted source metadata before mutable GHI adoption begins.
 	let _ = shader_artifact_source(&artifact, workgroup, backing.as_slice(), hash, &[])?;
-	// Only DXIL pre-bakes variants; wait on the shared variant list since pipelines don't recompile when it changes.
-	let variants = match artifact {
-		resource_management::resources::shading::material::ShaderArtifact::Dxil => {
-			dxil_variants(resources.manager(), id).await?
-		}
-		_ => None,
+	// Only DXIL pre-bakes variants, and only pipelines with specialization constants consume them.
+	// Skipping `SHADER_VARIANTS` for unspecialized pipelines also avoids pulling the store-wide variant index into
+	// offline bakes (such as impostor bakes), which would otherwise create a dependency cycle with baked variants.
+	let variants = if load_variants
+		&& matches!(
+			artifact,
+			resource_management::resources::shading::material::ShaderArtifact::Dxil
+		) {
+		dxil_variants(resources.manager(), id).await?
+	} else {
+		None
 	};
 	Ok(PreparedShader {
 		id: id.to_string(),
@@ -1285,8 +1305,8 @@ impl PipelineManager {
 #[derive(Default)]
 struct PipelineManagerShared {
 	entries: RwLock<HashMap<PipelineRef, PipelineEntry>>,
-	/// Prepared shaders keyed by resource ID, see [`shared_shader`].
-	shaders: Mutex<HashMap<String, ShaderPreparation>>,
+	/// Prepared shaders keyed by `(resource ID, load_variants)`, see [`shared_shader`].
+	shaders: Mutex<HashMap<(String, bool), ShaderPreparation>>,
 }
 
 /// The `PipelineEntry` struct is the published state of one coalesced request, kept under one lock.

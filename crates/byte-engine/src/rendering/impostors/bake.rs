@@ -21,11 +21,11 @@ use resource_management::Reference;
 use resource_management::asset::impostor::{ImpostorBaker, ImpostorRequest};
 use resource_management::processing::processors::impostor::{ImpostorAtlas, frame_direction};
 use resource_management::resource::resource_manager::ResourceManager;
-use resource_management::resources::shading::material::{AssembledShader, Variant as ResourceVariant};
+use resource_management::resources::shading::material::Variant as ResourceVariant;
 use resource_management::types::AlphaMode;
 use utils::Extent;
 
-use super::atlas::{AtlasBuilder, FrameSurfaces};
+use super::atlas::AtlasBuilder;
 use crate::core::handle::Handle;
 use crate::rendering::baking::{BakeGpu, BakeJob, BakeSession, bake_on};
 use crate::rendering::lighting::lightmaps::gpu::{LoadedScene, POLL_INTERVAL, load_scene, upload};
@@ -63,9 +63,7 @@ const LAYERS: [Layer; 2] = [
 const CAMERA_TASK_SHADER: &str = "byte_engine/rendering/visibility/camera-meshlet-task.besl";
 /// The full-screen pipeline that runs [`IMPOSTOR_BAKE_SHADER`] over a frame's visibility buffer.
 const IMPOSTOR_BAKE_PIPELINE: &str = "byte_engine/rendering/visibility/impostor-bake.pipeline";
-/// The assembled shaders the bake runs, which the model's bake assembles from its own materials, and the pipelines it
-/// runs, which the asset manager bakes before it.
-const BAKE_SHADERS: [&str; 3] = [COVERAGE_SHADERS[0], COVERAGE_SHADERS[1], IMPOSTOR_BAKE_SHADER];
+/// The pipelines the bake may run, which the asset manager bakes before it.
 const BAKE_PIPELINES: [&str; 5] = [
 	VISIBILITY_PIPELINES[0],
 	VISIBILITY_PIPELINES[1],
@@ -73,6 +71,9 @@ const BAKE_PIPELINES: [&str; 5] = [
 	VISIBILITY_PIPELINES[3],
 	IMPOSTOR_BAKE_PIPELINE,
 ];
+/// Readback staging budget per GPU submission: keeps peak readback memory modest while amortizing submission and wait
+/// overhead across dozens of frames.
+const TARGET_BATCH_READBACK_BYTES: usize = 16 * 1024 * 1024;
 /// The words before the first work item of `mesh_dispatch_work`, two per work range of the renderer's. Matches
 /// `WORK_HEADER` in `layouts/scene_records.besl`.
 const WORK_HEADER: usize = WORK_RANGES * 2;
@@ -106,8 +107,12 @@ impl ImpostorBaker for VisibilityBaker {
 		3
 	}
 
-	fn shaders(&self) -> &[&'static str] {
-		&BAKE_SHADERS
+	fn surface_shader(&self) -> &'static str {
+		IMPOSTOR_BAKE_SHADER
+	}
+
+	fn coverage_shader(&self) -> Option<&'static str> {
+		Some(COVERAGE_SHADERS[0])
 	}
 
 	fn pipelines(&self) -> &[&'static str] {
@@ -116,13 +121,19 @@ impl ImpostorBaker for VisibilityBaker {
 
 	fn bake(&self, request: ImpostorRequest) -> Box<dyn FnOnce(ResourceManager) -> Result<ImpostorAtlas, String> + Send> {
 		let worker = self.worker.clone();
-		Box::new(move |resources| bake_on(&worker, move |gpu| bake(gpu, resources, request)))
+		Box::new(move |resources| {
+			// Release the single GPU bake worker as soon as readback finishes so dilation and 8-bit encoding can run
+			// on the caller's thread while other meshes start GPU capture.
+			let atlas = bake_on(&worker, move |gpu| bake(gpu, resources, request))?;
+			Ok(atlas.finish())
+		})
 	}
 }
 
-/// Draws the atlas `request` describes: loads its mesh, waits for the pipelines, draws and reads back every frame, and
-/// builds the layers. On failure, returns the most likely cause, worded to follow "The most likely cause is".
-fn bake(gpu: &mut BakeGpu, resources: ResourceManager, request: ImpostorRequest) -> Result<ImpostorAtlas, String> {
+/// Captures the atlas `request` describes on the GPU: loads its mesh, compiles only the pipelines the mesh uses, draws
+/// and reads back frames in batches, and decodes them into an [`AtlasBuilder`]. On failure, returns the most likely
+/// cause, worded to follow "The most likely cause is".
+fn bake(gpu: &mut BakeGpu, resources: ResourceManager, request: ImpostorRequest) -> Result<AtlasBuilder, String> {
 	let source = MeshSource::Resource(request.mesh.as_str().into());
 	gpu.session(resources, [&source], false, async |session| {
 		let BakeSession {
@@ -135,15 +146,18 @@ fn bake(gpu: &mut BakeGpu, resources: ResourceManager, request: ImpostorRequest)
 			resources,
 		} = session;
 		let mut loaded = load_scene(&mut client, [&source], None).await?;
-		let shaders = BakeShaders::new(&request.shaders, &pipelines)?;
-		let arms = material_arms(&resources, &loaded, &shaders).await?;
+		let arms = material_arms(&resources, &loaded, &request).await?;
 		let layouts_error = |error| format!("that its set layouts couldn't be read ({error})");
 		let mut layouts = SetLayouts::read(&resources, LAYERS).await.map_err(layouts_error)?;
 		// Only the bake shader takes the visibility buffer.
 		layouts.extend(
-			SetLayouts::read_shader(&resources, &shaders.surface_shader, [set_layouts::VISIBILITY_BUFFER.path()])
-				.await
-				.map_err(layouts_error)?,
+			SetLayouts::read_shader(
+				&resources,
+				request.surface_shader.shader.as_str(),
+				[set_layouts::VISIBILITY_BUFFER.path()],
+			)
+			.await
+			.map_err(layouts_error)?,
 		);
 		let mut bake = Bake::new(
 			&mut render,
@@ -157,73 +171,89 @@ fn bake(gpu: &mut BakeGpu, resources: ResourceManager, request: ImpostorRequest)
 			&arms,
 			&request,
 		)?;
+		let shaders = BakeShaders::request(&request, bake.range_items, &bake.pipelines)?;
 		bake.prepare(&mut render, &shaders).await?;
 		let side = request.settings.frame_resolution();
 		let frames = request.settings.frames;
+		let total_views = (frames * frames) as usize;
+		let bytes_per_frame = (side as usize) * (side as usize) * 8 * 3;
+		let batch_size = (TARGET_BATCH_READBACK_BYTES / bytes_per_frame.max(1)).clamp(1, total_views);
 		let mut atlas = AtlasBuilder::new(request.settings.resolution, frames);
-		let mut texels = FrameTexels::new(side);
-		for row in 0..frames {
-			for column in 0..frames {
-				let view = row * frames + column;
-				let copies = bake.draw_frame(&mut render, &shaders, view);
-				texels.read(&mut render, copies)?;
-				atlas.write_frame([column, row], &texels.surfaces());
+		let mut view_start = 0u32;
+		while (view_start as usize) < total_views {
+			let view_end = ((view_start as usize) + batch_size).min(total_views) as u32;
+			let batch_copies = bake.draw_batch(&mut render, &shaders, view_start..view_end);
+			for (view, copies) in (view_start..view_end).zip(batch_copies) {
+				let readback_error = |error| format!("that a frame's surfaces couldn't be read back ({error:?})");
+				let albedo = render.get_image_data(copies[0]).map_err(readback_error)?;
+				let normal = render.get_image_data(copies[1]).map_err(readback_error)?;
+				let surface = render.get_image_data(copies[2]).map_err(readback_error)?;
+				atlas.write_frame_f16(
+					[view % frames, view / frames],
+					[
+						(&albedo.bytes, albedo.bytes_per_row),
+						(&normal.bytes, normal.bytes_per_row),
+						(&surface.bytes, surface.bytes_per_row),
+					],
+				);
 			}
+			view_start = view_end;
 		}
-		Ok(atlas.finish())
+		Ok(atlas)
 	})
 }
 
-/// The `BakeShaders` struct is the assembled shaders the bake draws with and the pipelines it requested from them.
+/// The `BakeShaders` struct holds the pipelines requested for one impostor bake.
 struct BakeShaders {
-	/// The masked materials the coverage shaders test: those both of them hold an arm for, ascending.
-	coverage_keys: Box<[u32]>,
-	/// The materials the bake shader holds an arm for, ascending.
-	bake_keys: Box<[u32]>,
-	/// The pipelines of [`VISIBILITY_PIPELINES`], in order.
-	visibility: [PipelineRef; 4],
+	/// The pipelines of [`VISIBILITY_PIPELINES`], present only for work ranges with at least one meshlet chunk.
+	visibility: [Option<PipelineRef>; 4],
 	surface: PipelineRef,
-	/// The resource ID of the bake shader, which the model's bake chose.
-	surface_shader: Box<str>,
 }
 
 impl BakeShaders {
-	/// Takes the coverage and bake shaders `assembled` holds, in [`BAKE_SHADERS`] order, and requests every pipeline the
-	/// bake draws with.
-	fn new(assembled: &[AssembledShader], pipelines: &PipelineManagerClient) -> Result<Self, String> {
-		let [coverage, depth_coverage, bake] = assembled else {
-			return Err(format!(
-				"that the model's bake assembled {} shaders instead of the {} the impostor baker names",
-				assembled.len(),
-				BAKE_SHADERS.len()
-			));
-		};
-		// The bake tests a material only where both coverage shaders hold its arm, as the renderer does.
-		let coverage_keys = coverage
-			.keys
-			.iter()
-			.copied()
-			.filter(|key| depth_coverage.keys.binary_search(key).is_ok())
-			.collect();
-		let visibility = [
-			pipelines.request_pipeline(VISIBILITY_PIPELINES[0]),
-			pipelines.request_pipeline_with_shader(VISIBILITY_PIPELINES[1], &coverage.shader),
-			pipelines.request_pipeline(VISIBILITY_PIPELINES[2]),
-			pipelines.request_pipeline_with_shader(VISIBILITY_PIPELINES[3], &coverage.shader),
-		];
+	/// Requests only the visibility pipelines whose [`WorkRange`] has work items, plus the surface capture pipeline.
+	fn request(
+		request: &ImpostorRequest,
+		range_items: [u32; 4],
+		pipelines: &PipelineManagerClient,
+	) -> Result<Self, String> {
+		let coverage = request.coverage_shader.as_ref().map(|shader| shader.shader.as_str());
+		let mut visibility = [None; 4];
+		for (index, &items) in range_items.iter().enumerate() {
+			if items == 0 {
+				continue;
+			}
+			visibility[index] = Some(match index {
+				0 | 2 => pipelines.request_pipeline(VISIBILITY_PIPELINES[index]),
+				1 | 3 => {
+					let shader = coverage.ok_or_else(|| {
+						"that the model's bake didn't assemble a coverage shader for its masked materials".to_string()
+					})?;
+					pipelines.request_pipeline_with_shader(VISIBILITY_PIPELINES[index], shader)
+				}
+				_ => unreachable!(),
+			});
+		}
 		Ok(Self {
-			coverage_keys,
-			bake_keys: bake.keys.clone().into_boxed_slice(),
 			visibility,
-			surface: pipelines.request_pipeline_with_shader(IMPOSTOR_BAKE_PIPELINE, &bake.shader),
-			surface_shader: bake.shader.as_str().into(),
+			surface: pipelines.request_pipeline_with_shader(IMPOSTOR_BAKE_PIPELINE, &request.surface_shader.shader),
 		})
 	}
 }
 
 /// Returns each loaded material's arm in the bake shader, by table slot, and checks the shaders hold every material the
 /// mesh draws.
-async fn material_arms(resources: &ResourceManager, loaded: &LoadedScene, shaders: &BakeShaders) -> Result<Vec<u32>, String> {
+async fn material_arms(
+	resources: &ResourceManager,
+	loaded: &LoadedScene,
+	request: &ImpostorRequest,
+) -> Result<Vec<u32>, String> {
+	let coverage_keys = request
+		.coverage_shader
+		.as_ref()
+		.map(|shader| shader.keys.as_slice())
+		.unwrap_or(&[]);
+	let bake_keys = request.surface_shader.keys.as_slice();
 	let mut arms = vec![u32::MAX; MAX_MATERIALS];
 	for (id, slot, _, description) in &loaded.materials {
 		if matches!(description.alpha_mode, AlphaMode::Blend) {
@@ -232,10 +262,10 @@ async fn material_arms(resources: &ResourceManager, loaded: &LoadedScene, shader
 			));
 		}
 		if let Some(coverage) = description.coverage_arm
-			&& shaders.coverage_keys.binary_search(&coverage).is_err()
+			&& coverage_keys.binary_search(&coverage).is_err()
 		{
 			return Err(format!(
-				"that the coverage shaders the model's bake assembled hold no arm for masked material '{id}'"
+				"that the coverage shader the model's bake assembled holds no arm for masked material '{id}'"
 			));
 		}
 		let reference: Reference<ResourceVariant> = resources
@@ -247,7 +277,7 @@ async fn material_arms(resources: &ResourceManager, loaded: &LoadedScene, shader
 			variant.material.resource().program.identity,
 			variant.static_values().flatten().copied(),
 		);
-		if shaders.bake_keys.binary_search(&key).is_err() {
+		if bake_keys.binary_search(&key).is_err() {
 			return Err(format!(
 				"that the bake shader the model's bake assembled holds no arm for material '{id}'"
 			));
@@ -487,7 +517,7 @@ impl Bake {
 	/// them.
 	async fn prepare(&mut self, render: &mut ghi::implementation::Context, shaders: &BakeShaders) -> Result<(), String> {
 		let started = std::time::Instant::now();
-		let wanted = || shaders.visibility.iter().copied().chain([shaders.surface]);
+		let wanted = || shaders.visibility.iter().flatten().copied().chain([shaders.surface]);
 		loop {
 			self.run_frame(render, None);
 			if wanted().any(|pipeline| matches!(self.pipelines.get(pipeline), PipelineState::Failed)) {
@@ -503,36 +533,37 @@ impl Bake {
 		}
 	}
 
-	/// Draws frame `view` of the atlas: the visibility pass, then the bake shader over every covered texel. Returns the
-	/// copies of the three surface targets, ready to read once the frame completed.
-	fn draw_frame(
+	/// Draws frames in `views` in one GPU submission: for each view, runs the visibility pass, runs the surface capture
+	/// pass, and records readback copies of the three surface targets.
+	fn draw_batch(
 		&mut self,
 		render: &mut ghi::implementation::Context,
 		shaders: &BakeShaders,
-		view: u32,
-	) -> [ghi::TextureCopyHandle; 3] {
+		views: std::ops::Range<u32>,
+	) -> Vec<[ghi::TextureCopyHandle; 3]> {
 		let ranges = std::array::from_fn(|index| {
-			let pipeline = self
-				.pipelines
-				.pipeline(shaders.visibility[index])
-				.expect("the bake prepared its pipelines");
-			(index as u32, self.range_items[index], pipeline)
+			let items = self.range_items[index];
+			let pipeline = shaders.visibility[index].map(|pipeline| {
+				self.pipelines
+					.pipeline(pipeline)
+					.expect("the bake prepared its pipelines")
+			});
+			(index as u32, items, pipeline)
 		});
 		let surface = self
 			.pipelines
 			.pipeline(shaders.surface)
 			.expect("the bake prepared its pipelines");
-		self.run_frame(render, Some(FrameDraw { view, ranges, surface }))
-			.expect("a frame that draws copies its surfaces")
+		self.run_frame(render, Some(BatchDraw { views, ranges, surface }))
 	}
 
-	/// Records one frame: binds the images that arrived, publishes compiled pipelines, then records `draw`, if any. Waits
-	/// for the GPU to finish, and returns the draw's surface copies.
+	/// Records one GPU submission: binds the images that arrived, publishes compiled pipelines, then records `draw`, if
+	/// any. Waits for the GPU to finish, and returns each drawn frame's surface copies.
 	fn run_frame(
 		&mut self,
 		render: &mut ghi::implementation::Context,
-		draw: Option<FrameDraw>,
-	) -> Option<[ghi::TextureCopyHandle; 3]> {
+		draw: Option<BatchDraw>,
+	) -> Vec<[ghi::TextureCopyHandle; 3]> {
 		let frame_index = self.frame;
 		self.frame += 1;
 		let Self {
@@ -548,7 +579,7 @@ impl Bake {
 			targets,
 			..
 		} = self;
-		let mut copies = None;
+		let mut copies = Vec::new();
 		render.queue(*queue).execute(
 			Some(FrameRequest::new(frame_index, *synchronizer)),
 			&[],
@@ -563,13 +594,18 @@ impl Bake {
 				let Some(draw) = draw else {
 					return [];
 				};
+				copies.reserve(draw.views.len());
 				execution.record(*command_buffer, |recording| {
-					copies = Some(record_draw(
-						recording,
-						targets,
-						[*scene_set, *occlusion_set, *visibility_buffer_set],
-						&draw,
-					));
+					for view in draw.views {
+						copies.push(record_draw(
+							recording,
+							targets,
+							[*scene_set, *occlusion_set, *visibility_buffer_set],
+							view,
+							&draw.ranges,
+							draw.surface,
+						));
+					}
 				});
 				[]
 			},
@@ -579,21 +615,23 @@ impl Bake {
 	}
 }
 
-/// The `FrameDraw` struct is what one frame of the atlas draws: its view, each [`WorkRange`]'s index, workgroups, and
-/// pipeline, and the bake shader's pipeline.
-struct FrameDraw {
-	view: u32,
-	ranges: [(u32, u32, ghi::PipelineHandle); 4],
+/// The `BatchDraw` struct describes one batched GPU submission: the range of views to draw, each [`WorkRange`]'s index,
+/// workgroups, and optional pipeline, and the bake shader's pipeline.
+struct BatchDraw {
+	views: std::ops::Range<u32>,
+	ranges: [(u32, u32, Option<ghi::PipelineHandle>); 4],
 	surface: ghi::PipelineHandle,
 }
 
-/// Records `draw` into `targets` and copies the surface targets out. `sets` are the scene, occlusion, and visibility
-/// buffer sets.
+/// Records one view's visibility and surface capture passes into `targets` and copies the surface targets out. `sets`
+/// are the scene, occlusion, and visibility buffer sets.
 fn record_draw(
 	recording: &mut impl ghi::submission::command_buffer::CommandBufferRecording,
 	targets: &FrameTargets,
 	[scene, occlusion, visibility_buffer]: [ghi::DescriptorSetHandle; 3],
-	draw: &FrameDraw,
+	view: u32,
+	ranges: &[(u32, u32, Option<ghi::PipelineHandle>); 4],
+	surface: ghi::PipelineHandle,
 ) -> [ghi::TextureCopyHandle; 3] {
 	let extent = targets.extent;
 	let attachments = [
@@ -613,14 +651,17 @@ fn record_draw(
 	let mut pass = recording.render_pass(extent, &attachments);
 	let [scene_pass, occlusion_pass] = pass.use_sets([scene, occlusion]);
 	let pass = pass.begin();
-	for (range, items, pipeline) in draw.ranges {
+	for &(range, items, pipeline) in ranges {
+		let Some(pipeline) = pipeline else {
+			continue;
+		};
 		if items == 0 {
 			continue;
 		}
 		// One view, no occlusion test, every instance's workgroups of its own, at the level its record names.
 		let mut push = [0u32; MESHLET_DRAW_PUSH_CONSTANT_MEMBERS.len()];
 		push[0] = range;
-		push[1] = draw.view;
+		push[1] = view;
 		push[3] = 1;
 		push[8] = (extent.width() as f32).to_bits();
 		push[9] = (extent.height() as f32).to_bits();
@@ -651,9 +692,9 @@ fn record_draw(
 	let mut pass = recording.render_pass(extent, &attachments);
 	let [scene_pass, visibility_buffer] = pass.use_sets([scene, visibility_buffer]);
 	let pass = pass.begin();
-	let bound = pass.bind_screen_pipeline(draw.surface);
+	let bound = pass.bind_screen_pipeline(surface);
 	bound.bind_descriptor_sets(&[scene_pass, visibility_buffer]);
-	bound.write_push_constant(0, MaterialEvaluationPushConstant::new(0, [0; 3], draw.view, 0, 0, false));
+	bound.write_push_constant(0, MaterialEvaluationPushConstant::new(0, [0; 3], view, 0, 0, false));
 	bound.draw_screen();
 	pass.end_render_pass();
 
@@ -722,57 +763,11 @@ fn frame_views(request: &ImpostorRequest) -> Vec<ShaderViewData> {
 	views
 }
 
-/// The `FrameTexels` struct holds one frame's read-back surfaces as linear floats, reused frame after frame.
-struct FrameTexels {
-	albedo: Vec<[f32; 4]>,
-	normal: Vec<[f32; 4]>,
-	surface: Vec<[f32; 4]>,
-}
-
-impl FrameTexels {
-	fn new(side: u32) -> Self {
-		let texels = (side * side) as usize;
-		Self {
-			albedo: vec![[0.0; 4]; texels],
-			normal: vec![[0.0; 4]; texels],
-			surface: vec![[0.0; 4]; texels],
-		}
-	}
-
-	/// Reads the frame's three surface copies, decoding their half floats. The normal target's alpha holds the depth.
-	fn read(&mut self, render: &mut ghi::implementation::Context, copies: [ghi::TextureCopyHandle; 3]) -> Result<(), String> {
-		for (copy, texels) in copies
-			.into_iter()
-			.zip([&mut self.albedo, &mut self.normal, &mut self.surface])
-		{
-			let readback = render
-				.get_image_data(copy)
-				.map_err(|error| format!("that a frame's surfaces couldn't be read back ({error:?})"))?;
-			let width = readback.extent.width() as usize;
-			for (row, texels) in texels.chunks_exact_mut(width).enumerate() {
-				let bytes = &readback.bytes[row * readback.bytes_per_row..][..width * 8];
-				for (texel, bytes) in texels.iter_mut().zip(bytes.as_chunks::<8>().0) {
-					*texel = std::array::from_fn(|channel| {
-						half::f16::from_le_bytes([bytes[channel * 2], bytes[channel * 2 + 1]]).to_f32()
-					});
-				}
-			}
-		}
-		Ok(())
-	}
-
-	fn surfaces(&self) -> FrameSurfaces<'_> {
-		FrameSurfaces {
-			albedo: &self.albedo,
-			normal: &self.normal,
-			surface: &self.surface,
-		}
-	}
-}
-
 #[cfg(test)]
 mod tests {
+	use resource_management::Link;
 	use resource_management::processing::processors::impostor::{ImpostorProjection, ImpostorSettings};
+	use resource_management::resources::shading::material::AssembledShader;
 
 	use super::*;
 
@@ -801,7 +796,11 @@ mod tests {
 				..Default::default()
 			},
 			sphere,
-			shaders: Vec::new(),
+			surface_shader: AssembledShader {
+				shader: Link::new(String::new()),
+				keys: Vec::new(),
+			},
+			coverage_shader: None,
 		};
 		let center = maths_rs::Vec3f::new(sphere[0], sphere[1], sphere[2]);
 		for (index, view) in frame_views(&request).iter().enumerate() {

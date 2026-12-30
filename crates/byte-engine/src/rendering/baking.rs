@@ -78,7 +78,8 @@ impl BakeGpu {
 			BACKGROUND_LANE_COUNT,
 			RESULT_CAPACITY,
 		);
-		let (pipelines, pipeline_manager, servers) = PipelineManager::new(&mut render, 1);
+		// Two compilation servers let the visibility and surface-capture pipelines compile concurrently.
+		let (pipelines, pipeline_manager, servers) = PipelineManager::new(&mut render, 2);
 		let batcher = loader.run(&runtime);
 		for lane in lanes {
 			runtime.spawn(lane.run()).detach();
@@ -145,10 +146,14 @@ fn create_gpu() -> Result<BakeGpu, String> {
 	};
 	let device = create("true").or_else(|_| create("false"))?;
 	// One native queue is enough for a bake's reads, and leaves the process's I/O threads to the renderer's loader.
-	// Not every platform has serial queues.
-	let io_queue = device
-		.create_io_queue(ghi::io::ResourceIoQueueType::Serial)
-		.or_else(|| device.create_io_queue(ghi::io::ResourceIoQueueType::Concurrent));
+	// DirectStorage only offers concurrent queues on Windows, so request concurrent directly there to avoid a spurious warning.
+	let io_queue = if cfg!(target_os = "windows") {
+		device.create_io_queue(ghi::io::ResourceIoQueueType::Concurrent)
+	} else {
+		device
+			.create_io_queue(ghi::io::ResourceIoQueueType::Serial)
+			.or_else(|| device.create_io_queue(ghi::io::ResourceIoQueueType::Concurrent))
+	};
 	Ok(BakeGpu { device, io_queue })
 }
 

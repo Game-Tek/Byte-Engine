@@ -5,7 +5,7 @@
 
 use resource_management::asset::proxy::ProxySurface;
 
-use crate::rendering::impostors::atlas::{dilate_tile, encode_linear, encode_srgb, encode_unorm};
+use crate::rendering::impostors::atlas::{DilateScratch, dilate_tile_wavefront, encode_linear, encode_srgb, encode_unorm};
 use crate::rendering::lighting::lightmaps::texels::LightmapTexel;
 
 /// The `TexelSums` struct is what the transfer shader left for each traced texel, in the order of the texels.
@@ -50,11 +50,18 @@ pub(crate) fn resolve(side: u32, texels: &[LightmapTexel], sums: &TexelSums<'_>)
 		valued[pixel] = true;
 	}
 
-	let mut scratch = Vec::new();
-	for layer in &mut layers {
-		// The whole texture is one tile, and a filled texel's coverage is its neighbors' mean, as its color is.
-		dilate_tile(layer, &valued, false, side, [0, 0], side, &mut scratch);
-	}
+	// The whole texture is one tile, and a filled texel's coverage is its neighbors' mean, as its color is.
+	let mut scratch = DilateScratch::new(side as usize);
+	let [albedo, normal, surface] = &mut layers;
+	dilate_tile_wavefront(
+		[albedo, normal, surface],
+		Some(&valued),
+		false,
+		side as usize,
+		0,
+		side as usize,
+		&mut scratch,
+	);
 	// A clear texel takes its color from its neighbors, so a bilinear read across a mask's edge stays the surface's
 	// color, but it lets every pixel through.
 	for pixel in clear_texels {

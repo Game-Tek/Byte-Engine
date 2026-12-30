@@ -330,20 +330,9 @@ impl<'a> CommandBufferRecording<'a> {
 		self.active_extent = Some(extent);
 		self.in_render_pass = true;
 		self.descriptor_states_stale = false;
-		// Validate any raster pipeline left bound from earlier if its sets were already bound.
-		if let Some(pipeline) = self.bound_pipeline.filter(|&pipeline| {
-			!self.bound_descriptor_sets.is_empty()
-				&& !self.descriptor_tables_dirty
-				&& self.device.pipelines[pipeline.index() as usize].kind == super::factory::PipelineKind::Raster
-		}) {
-			let resolved = self.device.resolve_bound_sets(pipeline, &self.bound_descriptor_sets);
-			self.device.validate_descriptor_binding_contract(
-				pipeline,
-				&resolved,
-				copy_key.index(),
-				&self.active_attachments,
-			);
-		}
+		// Re-validate descriptor bindings against the new pass's attachments on the first draw, after the caller
+		// binds this pass's pipeline and descriptor sets rather than checking stale bindings from an earlier pass.
+		self.descriptor_tables_dirty = true;
 
 		self
 	}

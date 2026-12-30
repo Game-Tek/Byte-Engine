@@ -50,12 +50,12 @@ pub trait ImpostorBaker: Send + Sync {
 	/// stale.
 	fn identity(&self) -> u64;
 
-	/// Returns the IDs of the assembled shaders the bake runs, the `.uber` resources whose programs it needs.
-	///
-	/// The model's bake assembles each from the model's own materials, not from every material the store holds, and
-	/// passes them in [`ImpostorRequest::shaders`]. So the bake never waits on a shader assembled from the materials
-	/// the model is still storing.
-	fn shaders(&self) -> &[&'static str];
+	/// Returns the assembled surface capture shader ID the bake always runs.
+	fn surface_shader(&self) -> &'static str;
+
+	/// Returns the assembled masked-coverage shader ID the bake runs when a mesh has at least one masked material, if
+	/// any.
+	fn coverage_shader(&self) -> Option<&'static str>;
 
 	/// Returns the IDs of the pipelines the bake runs, which bake before it starts.
 	fn pipelines(&self) -> &[&'static str];
@@ -73,8 +73,11 @@ pub struct ImpostorRequest {
 	pub settings: ImpostorSettings,
 	/// The bake sphere in mesh space, xyz center and w radius.
 	pub sphere: [f32; 4],
-	/// The shaders [`ImpostorBaker::shaders`] names, in its order, each assembled from the mesh's materials only.
-	pub shaders: Vec<AssembledShader>,
+	/// The assembled surface shader from [`ImpostorBaker::surface_shader`], built from this mesh's materials only.
+	pub surface_shader: AssembledShader,
+	/// The assembled masked-coverage shader from [`ImpostorBaker::coverage_shader`], present when the mesh uses at least
+	/// one masked material.
+	pub coverage_shader: Option<AssembledShader>,
 }
 
 /// Stores the mesh of a glTF or FBX model under `url`, with the impostor its BEAD file asks for, if any.
@@ -121,22 +124,56 @@ pub(crate) async fn commit_model_mesh(
 	let mut full = mesh.clone();
 	let sphere = full.push_impostor(materials.len(), settings.switch_size);
 
-	// The baker draws the mesh as the renderer loads it, so the mesh, its materials' images, and the bake's shaders
-	// are stored before it starts.
+	// The baker draws the mesh as the renderer loads it, so the mesh, its materials' images, the bake's shaders, the
+	// pipelines, and the impostor's parent material must be stored before it starts. Run independent steps concurrently.
 	super::commit_mesh(context, url, mesh, materials).await?;
 	let ids = materials.iter().map(|material| material.id().to_string()).collect::<Vec<_>>();
-	super::bake_material_images(context, ids.iter().map(String::as_str)).await?;
-	let shader_prefix = format!("{}#{IMPOSTOR_FRAGMENT}/shaders/", url.get_base().as_ref());
-	let mut shaders = Vec::with_capacity(baker.shaders().len());
-	for shader in baker.shaders() {
-		let generators = context.assembling_generators(shader)?;
-		shaders.push(assemble_shader(context, shader, &generators, &ids, materials, &shader_prefix).await?);
-	}
-	for pipeline in baker.pipelines() {
-		context.bake_dependency::<Pipeline>(pipeline).await?;
-	}
 
-	let parent = context.bake_dependency::<MaterialModel>(&settings.material).await?;
+	let has_masked_material = utils::r#async::try_join_all(ids.iter().map(|id| context.request::<Variant>(id)))
+		.await?
+		.iter()
+		.any(|variant| matches!(variant.resource().alpha_mode, AlphaMode::Mask(_)));
+
+	let shader_prefix = format!("{}#{IMPOSTOR_FRAGMENT}/shaders/", url.get_base().as_ref());
+	let surface_shader_id = baker.surface_shader();
+	let surface_generators = context.assembling_generators(surface_shader_id)?;
+	let coverage_shader_task = if has_masked_material {
+		baker
+			.coverage_shader()
+			.map(|id| Ok::<_, LoadErrors>((id, context.assembling_generators(id)?)))
+			.transpose()?
+	} else {
+		None
+	};
+
+	let (images_res, surface_shader_res, coverage_shader_res, pipelines_res, parent_res) = utils::r#async::join5(
+		super::bake_material_images(context, ids.iter().map(String::as_str)),
+		assemble_shader(context, surface_shader_id, &surface_generators, &ids, materials, &shader_prefix),
+		async {
+			match coverage_shader_task {
+				Some((coverage_id, generators)) => {
+					assemble_shader(context, coverage_id, &generators, &ids, materials, &shader_prefix)
+						.await
+						.map(Some)
+				}
+				None => Ok(None),
+			}
+		},
+		utils::r#async::try_join_all(
+			baker
+				.pipelines()
+				.iter()
+				.map(|pipeline| context.bake_dependency::<Pipeline>(pipeline)),
+		),
+		context.bake_dependency::<MaterialModel>(&settings.material),
+	)
+	.await;
+	images_res?;
+	let surface_shader = surface_shader_res?;
+	let coverage_shader = coverage_shader_res?;
+	pipelines_res?;
+	let parent = parent_res?;
+
 	let domain = context.request::<Material>(&settings.material).await?.resource().domain.clone();
 	if domain != IMPOSTOR_DOMAIN {
 		return Err(invalid(
@@ -153,7 +190,8 @@ pub(crate) async fn commit_model_mesh(
 		mesh: url.as_ref().to_string(),
 		settings: settings.clone(),
 		sphere,
-		shaders,
+		surface_shader,
+		coverage_shader,
 	};
 	context.info(format_args!(
 		"Baking the impostor of '{}' into {} × {} frames.",
@@ -173,11 +211,10 @@ pub(crate) async fn commit_model_mesh(
 
 	let ids = ImpostorLayer::ALL.map(|layer| impostor_layer_id(base.as_ref(), layer));
 	// The layers encode independently, so they mip-map and compress at the same time.
-	let stored = utils::r#async::join_all(ImpostorLayer::ALL.into_iter().zip(&ids).zip(atlas.layers).map(
+	utils::r#async::try_join_all(ImpostorLayer::ALL.into_iter().zip(&ids).zip(atlas.layers).map(
 		|((layer, id), data)| store_layer(context, id, layer, atlas.resolution, data, settings.alpha_cutoff),
 	))
-	.await;
-	stored.into_iter().collect::<Result<Vec<()>, _>>()?;
+	.await?;
 	let mut variables = Vec::with_capacity(5);
 	for (layer, id) in ImpostorLayer::ALL.into_iter().zip(&ids) {
 		variables.push(VariantVariableModel {

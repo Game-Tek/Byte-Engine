@@ -676,9 +676,6 @@ pub(crate) async fn store_rgba_image(
 		coverage,
 		cpu_readable: false,
 	};
-	let mut data = Vec::with_capacity_in(texels.len(), context.allocator());
-	data.extend_from_slice(&texels);
-	drop(texels);
 	let image = context
 		.image_processor()
 		.process_owned_in(
@@ -690,14 +687,14 @@ pub(crate) async fn store_rgba_image(
 					extent: utils::Extent::square(side),
 					channels: SourceChannels::RGBA,
 					encoding: SourceEncoding::U8,
-					data,
+					data: texels,
 				})
 			},
-			context.allocator(),
+			std::alloc::Global,
 		)
 		.await?;
-	let (asset, data) = image.into_asset(ResourceId::new(id));
-	context.store(asset, &data).await.map(drop)
+	let (asset, data) = image.into_asset_vec(ResourceId::new(id));
+	context.store_owned_vec(asset, data).await.map(drop)
 }
 
 /// Stores one generated model and returns the serialized reference used by its parent resource.

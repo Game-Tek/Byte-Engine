@@ -21,6 +21,8 @@ use super::{
 	split::{LaneCells, LaneRanges, RangeSplit, check_lent, take},
 };
 
+// ALLOW: Immutable empty sentinel returned by `&PairBatches` when `LaneRanges::batches` is `None`; `PairBatches` owns
+// `Vec` fields (`Drop`), so Rust cannot const-promote `&EMPTY_BATCHES` from a `const`.
 static EMPTY_BATCHES: PairBatches = PairBatches::empty();
 
 impl<T> LaneRanges<LaneCells<T>> {

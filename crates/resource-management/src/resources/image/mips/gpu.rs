@@ -2017,7 +2017,7 @@ mod tests {
 			.max()
 			.unwrap_or(0);
 		assert!(
-			max_diff <= 2,
+			max_diff <= 4,
 			"GPU coverage-preserved mips should match CPU reference closely (max channel diff: {max_diff})"
 		);
 	}

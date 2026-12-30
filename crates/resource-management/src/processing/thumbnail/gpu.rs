@@ -656,7 +656,19 @@ mod tests {
 		assert_eq!(pixel(&pixels, 16, 64), red);
 		assert_eq!(pixel(&pixels, 112, 64), blue);
 		// The image is 64 pixels tall, so the top 32 rows show the checkerboard's top-left square.
-		assert_eq!(pixel(&pixels, 4, 4), [77, 77, 77, 255]);
+		assert_pixel_near(pixel(&pixels, 4, 4), [77, 77, 77, 255], 1);
+	}
+
+	/// Asserts that `actual` matches `expected` within `tolerance` per RGB channel (for cross-GPU 1-LSB rounding) with
+	/// exact alpha.
+	fn assert_pixel_near(actual: [u8; 4], expected: [u8; 4], tolerance: u8) {
+		assert!(
+			actual[0].abs_diff(expected[0]) <= tolerance
+				&& actual[1].abs_diff(expected[1]) <= tolerance
+				&& actual[2].abs_diff(expected[2]) <= tolerance
+				&& actual[3] == expected[3],
+			"Expected pixel near {expected:?} (within +/-{tolerance} RGB), got {actual:?}."
+		);
 	}
 
 	/// Verifies an impostor shows a frame of its atlas the way its mesh looks: a frame's right half is on the viewer's
@@ -760,7 +772,7 @@ mod tests {
 			"The sphere's center should be red, not {:?}.",
 			[r, g, b, a]
 		);
-		assert_eq!(pixel(&pixels, 2, 2), [77, 77, 77, 255]);
+		assert_pixel_near(pixel(&pixels, 2, 2), [77, 77, 77, 255], 1);
 	}
 
 	#[test]

@@ -107,6 +107,10 @@ pub struct App {
 	class_name: HSTRING,
 	hinstance: HINSTANCE,
 	/// Shared with every [`AppWaker`]; see there.
+	#[expect(
+		clippy::disallowed_types,
+		reason = "AppWaker signals the Win32 wake event from any thread and may outlive App, matching linux::App and wayland::App"
+	)]
 	wake_event: Arc<WakeEvent>,
 	/// Reused by every raw input drain. `u64` elements keep the records 8-byte aligned, as `RAWINPUT` requires.
 	raw_input: Box<[u64]>,
@@ -173,7 +177,13 @@ impl Drop for WakeEvent {
 
 /// Signals the `Arc`-shared wake event so wakes survive Win32 modal move/resize loops (where thread messages drop) and outlive [`App`].
 #[derive(Clone)]
-pub struct AppWaker(Arc<WakeEvent>);
+pub struct AppWaker(
+	#[expect(
+		clippy::disallowed_types,
+		reason = "AppWaker signals the Win32 wake event from any thread and may outlive App, matching linux::App and wayland::App"
+	)]
+	Arc<WakeEvent>,
+);
 
 impl AppWaker {
 	pub fn wake(&self) {
@@ -249,10 +259,16 @@ impl App {
 			)
 		})?;
 
+		#[expect(
+			clippy::disallowed_types,
+			reason = "AppWaker signals the Win32 wake event from any thread and may outlive App, matching linux::App and wayland::App"
+		)]
+		let wake_event = Arc::new(WakeEvent(wake_event));
+
 		Ok(App {
 			class_name,
 			hinstance: hinstance.into(),
-			wake_event: Arc::new(WakeEvent(wake_event)),
+			wake_event,
 			// 16 KiB holds hundreds of mouse records, enough for an 8 kHz mouse between two frames.
 			raw_input: vec![0; 16 * 1024 / 8].into_boxed_slice(),
 			dialog_results: mpsc::channel(),
@@ -537,6 +553,10 @@ impl App {
 		});
 	}
 
+	#[expect(
+		clippy::disallowed_types,
+		reason = "AppWaker signals the Win32 wake event from any thread and may outlive App, matching linux::App and wayland::App"
+	)]
 	pub(crate) fn waker(&self) -> AppWaker {
 		AppWaker(Arc::clone(&self.wake_event))
 	}

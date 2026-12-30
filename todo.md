@@ -547,3 +547,10 @@ Deferred on 2026-12-19 while adding application-driven vector fields (`crates/by
 - Hand `Fields` to post-scene passes. Only `PipelineManager::prepare` receives it; `RenderPass::prepare` and `RenderPassBuilder` don't.
 - A renderer-level test of `Fields::prepare` (clear, upload, and update dispatch order) against a GHI device.
 - Compile the 3D storage image path on Vulkan and DirectX 12; only Metal has run it.
+
+## Standalone editor builds (deferred)
+
+Deferred on 2026-12-30 while packaging a standalone portable editor application (`sandbox/scene_editor`).
+
+- Gate live asset management (`AssetManager`, `ResourceManager::hosted`, `ThumbnailAssetHandler`, asset import, and `.level` saving) behind an explicit Cargo feature instead of `#[cfg(debug_assertions)]`. Today a fast editor bundle (`[profile.editor]` inheriting `release` with `debug-assertions = true`) keeps debug assertions and integer overflow checks live across the dependency graph on designer machines, and `crates/ghi/src/backends/dx12/device.rs` keeps DRED auto-breadcrumbs enabled whenever `cfg!(debug_assertions)` is set even if `render.debug = false`.
+- Suppress or defer the harmless frame-0 `UI font 'editor-values' isn't loaded, so its text uses the default font` warning while `editor::install`'s fonts are still loading asynchronously on the loading thread (`crates/byte-engine/src/editor/kit/theme.rs`).

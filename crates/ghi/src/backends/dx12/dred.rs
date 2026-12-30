@@ -20,7 +20,7 @@ const BREADCRUMB_CONTEXT: u32 = 8;
 ///
 /// Must run before the factory creates the device. A runtime without DRED settings is not an error, because DRED only
 /// adds diagnostics.
-pub(super) fn enable(factory: &ID3D12DeviceFactory) {
+pub(crate) fn enable(factory: &ID3D12DeviceFactory) {
 	// SAFETY: The factory is live, and the configuration interface is only used for this call.
 	let Ok(settings) = (unsafe {
 		factory.GetConfigurationInterface::<ID3D12DeviceRemovedExtendedDataSettings1>(&CLSID_D3D12DeviceRemovedExtendedData)

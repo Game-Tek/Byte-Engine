@@ -81,7 +81,7 @@ impl QueryStorage {
 	}
 }
 
-impl Device {
+impl Context {
 	/// Returns the counter slots the frame on `sequence_index` has written so far.
 	pub(crate) fn counter_written_slots(&self, sequence_index: u8) -> std::ops::Range<u32> {
 		self.counters.written_slots(sequence_index)
@@ -291,7 +291,7 @@ impl Device {
 	/// when the device counts mesh shading stages.
 	fn ensure_statistics_storage(&mut self) -> &QueryStorage {
 		if self.statistics_storage.is_none() {
-			let mesh = Self::feature_support(
+			let mesh = crate::backends::dx12::Device::feature_support(
 				&self.device,
 				D3D12_FEATURE_D3D12_OPTIONS9,
 				D3D12_FEATURE_DATA_D3D12_OPTIONS9::default(),

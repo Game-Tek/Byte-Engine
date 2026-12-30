@@ -56,7 +56,7 @@ impl Swapchain {
 	}
 }
 
-impl Device {
+impl Context {
 	/// Returns whether the resource `key` names is one of an XR view's images, which take legacy barriers.
 	pub(crate) fn is_xr_view_image(&self, key: usize) -> bool {
 		self.swapchains

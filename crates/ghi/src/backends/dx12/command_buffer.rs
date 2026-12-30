@@ -27,7 +27,7 @@ impl<'a> CommandBufferRecording<'a> {
 }
 
 pub struct CommandBufferRecording<'a> {
-	device: &'a mut super::Device,
+	device: &'a mut super::Context,
 	command_buffer: crate::CommandBufferHandle,
 	frame_key: Option<crate::FrameKey>,
 	/// Monotonic frame epoch for frame recordings, or `None` for out-of-frame workloads.
@@ -78,8 +78,8 @@ impl Drop for CommandBufferRecording<'_> {
 }
 
 impl<'a> CommandBufferRecording<'a> {
-	pub fn new(
-		device: &'a mut super::Device,
+	pub(crate) fn new(
+		device: &'a mut super::Context,
 		command_buffer: crate::CommandBufferHandle,
 		frame_key: Option<crate::FrameKey>,
 	) -> Self {
@@ -173,7 +173,7 @@ impl<'a> CommandBufferRecording<'a> {
 			}
 			let compute_root = matches!(
 				self.device.pipelines[pipeline.index() as usize].kind,
-				super::context::PipelineKind::Compute | super::context::PipelineKind::RayTracing
+				super::factory::PipelineKind::Compute | super::factory::PipelineKind::RayTracing
 			);
 			let cached_bases = if compute_root {
 				&mut self.bound_compute_bases
@@ -242,7 +242,7 @@ impl<'a> CommandBufferRecording<'a> {
 		if root_sig_changed {
 			if matches!(
 				self.device.pipelines[pipeline_handle.index() as usize].kind,
-				super::context::PipelineKind::Compute | super::context::PipelineKind::RayTracing
+				super::factory::PipelineKind::Compute | super::factory::PipelineKind::RayTracing
 			) {
 				self.bound_compute_bases.clear();
 			} else {
@@ -334,7 +334,7 @@ impl<'a> CommandBufferRecording<'a> {
 		if let Some(pipeline) = self.bound_pipeline.filter(|&pipeline| {
 			!self.bound_descriptor_sets.is_empty()
 				&& !self.descriptor_tables_dirty
-				&& self.device.pipelines[pipeline.index() as usize].kind == super::context::PipelineKind::Raster
+				&& self.device.pipelines[pipeline.index() as usize].kind == super::factory::PipelineKind::Raster
 		}) {
 			let resolved = self.device.resolve_bound_sets(pipeline, &self.bound_descriptor_sets);
 			self.device.validate_descriptor_binding_contract(

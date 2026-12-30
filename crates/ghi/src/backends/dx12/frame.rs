@@ -1,16 +1,19 @@
 use utils::Extent;
 
+use super::factory::{ComputePipeline, DetachedImage, RasterPipeline, RayTracingPipeline};
 use crate::context::Context as _;
 use crate::{BaseImageHandle, BufferHandle, CommandBufferHandle, FrameKey, ImageHandle, SwapchainHandle, SynchronizerHandle};
 
+/// The `Frame` struct scopes per-frame resource mappings, resizes, descriptor writes, and command recordings on a DX12
+/// [`Context`](super::Context).
 pub struct Frame<'a> {
 	frame_key: FrameKey,
 	synchronizer: SynchronizerHandle,
-	device: &'a mut super::Device,
+	device: &'a mut super::Context,
 }
 
 impl<'a> Frame<'a> {
-	pub(crate) fn new(device: &'a mut super::Device, frame_key: FrameKey, synchronizer: SynchronizerHandle) -> Self {
+	pub(crate) fn new(device: &'a mut super::Context, frame_key: FrameKey, synchronizer: SynchronizerHandle) -> Self {
 		Self {
 			frame_key,
 			synchronizer,
@@ -20,22 +23,22 @@ impl<'a> Frame<'a> {
 
 	/// Interns a raster pipeline a factory compiled. Interning only adds it to the context, so it doesn't stall the
 	/// frame.
-	pub fn intern_raster_pipeline(&mut self, pipeline: crate::implementation::RasterPipeline) -> crate::PipelineHandle {
+	pub fn intern_raster_pipeline(&mut self, pipeline: RasterPipeline) -> crate::PipelineHandle {
 		self.device.intern_pipeline(pipeline.0)
 	}
 
 	/// Interns a compute pipeline a factory compiled. See [`Self::intern_raster_pipeline`].
-	pub fn intern_compute_pipeline(&mut self, pipeline: crate::implementation::ComputePipeline) -> crate::PipelineHandle {
+	pub fn intern_compute_pipeline(&mut self, pipeline: ComputePipeline) -> crate::PipelineHandle {
 		self.device.intern_pipeline(pipeline.0)
 	}
 
 	/// Interns a ray tracing pipeline a factory linked. See [`Self::intern_raster_pipeline`].
-	pub fn intern_ray_tracing_pipeline(&mut self, pipeline: crate::backends::dx12::factory::RayTracingPipeline) -> crate::PipelineHandle {
+	pub fn intern_ray_tracing_pipeline(&mut self, pipeline: RayTracingPipeline) -> crate::PipelineHandle {
 		self.device.intern_pipeline(pipeline.0)
 	}
 
-	/// Interns an image another context exported. See [`super::Device::intern_image`].
-	pub fn intern_image(&mut self, image: crate::backends::dx12::factory::DetachedImage) -> crate::ImageHandle {
+	/// Interns an image another context exported. See [`super::Context::intern_image`].
+	pub fn intern_image(&mut self, image: DetachedImage) -> ImageHandle {
 		self.device.intern_image(image)
 	}
 
@@ -45,11 +48,11 @@ impl<'a> Frame<'a> {
 	///
 	/// Panics when the handle names no image of this context, an image with one representation per frame, or an
 	/// image-group member.
-	pub fn delete_image(&mut self, image: crate::ImageHandle) {
-		self.device.delete_image(image, self.frame_key.sequence_index);
+	pub fn delete_image(&mut self, image: ImageHandle) {
+		self.device.delete_image(image);
 	}
 
-	pub fn device(&mut self) -> &mut super::Device {
+	pub(crate) fn device(&mut self) -> &mut super::Context {
 		self.device
 	}
 }

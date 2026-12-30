@@ -1,6 +1,27 @@
-use super::context::{Device, Execution};
+use super::context::Context;
 use crate::submission::frame::Frame as _;
 use crate::{CommandBufferHandle, PresentKey, QueueHandle, SynchronizerHandle};
+
+/// The `Execution` struct collects frame-scoped DX12 command recordings for one queue submission.
+pub struct Execution<'a> {
+	pub(crate) frame: Option<super::Frame<'a>>,
+	pub(crate) completed_frame: Option<crate::FrameKey>,
+	pub(crate) command_buffers: smallvec::SmallVec<[CommandBufferHandle; 4]>,
+	pub(crate) prepared_present_keys: smallvec::SmallVec<[PresentKey; 4]>,
+	pub(crate) queue_handle: QueueHandle,
+}
+
+impl Drop for Execution<'_> {
+	fn drop(&mut self) {
+		let Some(frame) = self.frame.as_mut() else {
+			return;
+		};
+		// Recordings update state in order, so abandon them in reverse to restore the committed state.
+		for &command_buffer in self.command_buffers.iter().rev() {
+			frame.device().discard_command_buffer_recording(command_buffer);
+		}
+	}
+}
 
 /// The `FramePlan` struct sequences multi-queue frame batches on DX12 (folding onto the primary queue until
 /// cross-queue fence support is added for DX12).
@@ -64,14 +85,14 @@ impl<'a> crate::submission::queue::SubmissionPlan<'a> for FramePlan<'a> {
 
 impl<'a> FramePlan<'a> {
 	pub(crate) fn execute<P: AsRef<[PresentKey]>>(
-		device: &'a mut Device,
+		context: &'a mut Context,
 		request: crate::submission::queue::FrameRequest<'a>,
 		primary_queue: QueueHandle,
 		run: impl FnOnce(&mut Self) -> P,
 	) {
-		device.validate_queue_submission_state();
-		let frames = device.frames;
-		let started_frame = device.start_frame(request.index, request.synchronizer);
+		context.validate_queue_submission_state();
+		let frames = context.frames;
+		let started_frame = context.start_frame(request.index, request.synchronizer);
 		let sequence_index = started_frame.key().sequence_index;
 		let mut plan = Self {
 			execution: Execution {
@@ -91,7 +112,7 @@ impl<'a> FramePlan<'a> {
 
 /// The `Queue` struct provides borrowed DX12 queue submission through the shared GHI queue API.
 pub struct Queue<'a> {
-	pub(crate) device: &'a mut Device,
+	pub(crate) device: &'a mut Context,
 	pub(crate) queue_handle: QueueHandle,
 }
 

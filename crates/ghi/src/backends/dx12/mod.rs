@@ -1,9 +1,7 @@
-pub(crate) mod acceleration_structures;
 pub mod command_buffer;
 pub mod context;
-pub mod device {
-	pub use super::context::Device;
-}
+pub mod device;
+mod dred;
 pub mod factory;
 pub mod frame;
 pub mod instance {
@@ -15,7 +13,6 @@ pub mod instance {
 	impl Instance {
 		/// Creates a DX12 instance that defers runtime and validation configuration until device creation.
 		pub fn new(_settings: Features) -> Result<Self, &'static str> {
-			// The device factory owns configuration state, so Device::new enables validation on that factory.
 			Ok(Self)
 		}
 
@@ -24,8 +21,8 @@ pub mod instance {
 			&mut self,
 			settings: Features,
 			queues: &mut [(QueueSelection, &mut Option<QueueHandle>)],
-		) -> Result<crate::backends::dx12::Device, &'static str> {
-			crate::backends::dx12::Device::new(settings, queues)
+		) -> Result<super::Device, &'static str> {
+			super::Device::new(settings, queues)
 		}
 	}
 }
@@ -34,17 +31,15 @@ mod pacing;
 pub mod queue;
 pub(crate) mod ray_tracing;
 
-pub use self::command_buffer::*;
-pub use self::context::*;
-pub use self::factory::*;
-pub use self::frame::*;
-pub use self::instance::*;
+pub use self::command_buffer::{CommandBufferRecording, ComputeCommandBufferRecording};
+pub use self::context::Context;
+pub(crate) use self::context::Synchronizer;
+pub use self::device::Device;
+pub use self::factory::{ComputePipeline, DetachedImage, Factory, RasterPipeline, RayTracingPipeline, SharedBuffer};
+pub use self::frame::Frame;
+pub use self::instance::Instance;
 pub use self::io::{GDeflateEncoder, ResourceIoQueue, ResourceIoTicket};
-pub use self::queue::*;
-mod utils;
-
-/// The `Context` type alias exposes the live DX12 device through the cross-backend context name.
-pub type Context = self::context::Device;
+pub use self::queue::{Execution, FramePlan, Queue};
 
 #[cfg(test)]
 mod tests {
@@ -52,9 +47,9 @@ mod tests {
 
 	#[test]
 	fn dxil_cache_path_changes_with_the_loaded_dxc_commit() {
-		let first = Device::hlsl_dxil_cache_path("dxc-1.9-5402-first", "source", "main", "cs_6_9")
+		let first = Factory::hlsl_dxil_cache_path("dxc-1.9-5402-first", "source", "main", "cs_6_9")
 			.expect("Expected a DXIL cache path for the first compiler identity");
-		let second = Device::hlsl_dxil_cache_path("dxc-1.9-5403-second", "source", "main", "cs_6_9")
+		let second = Factory::hlsl_dxil_cache_path("dxc-1.9-5403-second", "source", "main", "cs_6_9")
 			.expect("Expected a DXIL cache path for the second compiler identity");
 
 		assert_ne!(first.file_name(), second.file_name());
@@ -79,7 +74,7 @@ mod tests {
 
 	#[test]
 	fn texture3d_uav_uses_the_selected_mip_depth() {
-		let descriptor = Device::descriptor_texture_uav_desc(
+		let descriptor = Context::descriptor_texture_uav_desc(
 			windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
 			crate::TextureViewTypes::Texture3D,
 			::utils::Extent::new(16, 8, 9),

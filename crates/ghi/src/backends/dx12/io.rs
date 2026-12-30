@@ -43,7 +43,7 @@ type DStorageCreateCompressionCodec =
 
 /// The `DirectStorageRuntime` struct keeps the app-local DirectStorage modules loaded while their COM objects are alive.
 ///
-/// The DX12 [`context::Device`] loads one lazily when the first resource-I/O queue is created. Every [`ResourceIoQueue`]
+/// The DX12 [`context::Context`] loads one lazily when the first resource-I/O queue is created. Every [`ResourceIoQueue`]
 /// and [`ResourceIoTicket`] keeps its own [`retain`](Self::retain)ed copy as its last field, so the modules stay loaded
 /// until their COM objects drop, even when a queue outlives the device that created it.
 pub(crate) struct DirectStorageRuntime {
@@ -193,7 +193,7 @@ unsafe impl Send for ResourceIoTicket {}
 
 impl ResourceIoQueue {
 	/// Creates a persistent DirectStorage file queue for one DX12 context.
-	fn new(context: &mut context::Device, descriptor: ResourceIoQueueDescriptor<'_>) -> Result<Self, ResourceIoError> {
+	fn new(context: &mut context::Context, descriptor: ResourceIoQueueDescriptor<'_>) -> Result<Self, ResourceIoError> {
 		if descriptor.queue_type == ResourceIoQueueType::Serial {
 			return Err(ResourceIoError::QueueCreation(
 				"DirectStorage file queues do not provide serial request execution".to_string(),
@@ -262,7 +262,7 @@ impl ResourceIoQueue {
 	/// Validates one file-to-buffer request and retains its native inputs without enqueuing work.
 	fn validate_buffer_load(
 		&self,
-		context: &context::Device,
+		context: &context::Context,
 		request_index: usize,
 		load: ResourceIoBufferLoad,
 	) -> Result<ValidatedRequest, ResourceIoError> {
@@ -298,7 +298,7 @@ impl ResourceIoQueue {
 	/// Validates one file-to-image request and retains its native inputs without enqueuing work.
 	fn validate_image_load(
 		&self,
-		context: &context::Device,
+		context: &context::Context,
 		request_index: usize,
 		load: ResourceIoImageLoad,
 	) -> Result<ValidatedRequest, ResourceIoError> {
@@ -383,7 +383,7 @@ impl ResourceIoQueue {
 
 impl crate::io::ResourceIoQueue for ResourceIoQueue {
 	type Ticket = ResourceIoTicket;
-	type Context = context::Device;
+	type Context = context::Context;
 
 	fn capabilities(&self) -> ResourceIoCapabilities {
 		direct_storage_resource_io_capabilities()
@@ -564,7 +564,7 @@ impl Drop for ResourceIoTicket {
 	}
 }
 
-impl ResourceIoContext for context::Device {
+impl ResourceIoContext for context::Context {
 	type ResourceIoQueue = ResourceIoQueue;
 
 	/// Computes the exact copy footprint accepted by a DirectStorage texture request.
@@ -644,7 +644,7 @@ fn native_source_range(
 
 /// Validates an image region and computes the native subresource, box, and file layout.
 fn validate_image_destination(
-	context: &context::Device,
+	context: &context::Context,
 	request: usize,
 	load: ResourceIoImageLoad,
 	destination: &context::ResourceIoImageDestination,
@@ -728,7 +728,7 @@ fn checked_region_end(origin: [u32; 3], extent: [u32; 3], destination_extent: [u
 
 /// Computes the exact D3D12 copy footprint DirectStorage expects for one 2D region.
 fn image_footprint(
-	context: &context::Device,
+	context: &context::Context,
 	format: crate::Formats,
 	width: u32,
 	height: u32,
@@ -743,7 +743,7 @@ fn image_footprint(
 		Height: height,
 		DepthOrArraySize: 1,
 		MipLevels: 1,
-		Format: context::Device::dxgi_format(format).ok_or(ResourceIoError::InvalidImageLayout)?,
+		Format: context::Context::dxgi_format(format).ok_or(ResourceIoError::InvalidImageLayout)?,
 		SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
 		Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
 		Flags: D3D12_RESOURCE_FLAG_NONE,

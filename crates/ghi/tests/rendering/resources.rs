@@ -785,18 +785,15 @@ pub(super) fn large_combined_image_sampler_table_works_across_frames(
 		},
 		[ghi::ShaderDescriptorSet::new(layout.clone())],
 	);
-	let pipeline = ghi::ContextCreate::create_raster_pipeline(
-		device,
-		pipelines::raster::Builder::new(
-			&[],
-			&[],
-			&[
-				ShaderParameter::new(&vertex, ShaderTypes::Vertex),
-				ShaderParameter::new(&fragment, ShaderTypes::Fragment),
-			],
-			&[AttachmentDescriptor::new(Formats::RGBA8UNORM)],
-		),
-	);
+	let pipeline = device.create_raster_pipeline(pipelines::raster::Builder::new(
+		&[],
+		&[],
+		&[
+			ShaderParameter::new(&vertex, ShaderTypes::Vertex),
+			ShaderParameter::new(&fragment, ShaderTypes::Fragment),
+		],
+		&[AttachmentDescriptor::new(Formats::RGBA8UNORM)],
+	));
 
 	let red_img = device.build_image(
 		ghi::resources::image::Builder::new(Formats::RGBA8UNORM, Uses::Image | Uses::RenderTarget)
@@ -934,18 +931,15 @@ pub(super) fn bind_vertex_buffer_between_pipeline_switch_and_descriptor_bind(
 		[ghi::ShaderDescriptorSet::new(layout_b.clone())],
 	);
 	let make_pipeline = |device: &mut BackendContext, frag| {
-		ghi::ContextCreate::create_raster_pipeline(
-			device,
-			pipelines::raster::Builder::new(
-				&[],
-				&VERTEX_LAYOUT,
-				&[
-					ShaderParameter::new(&vertex, ShaderTypes::Vertex),
-					ShaderParameter::new(&frag, ShaderTypes::Fragment),
-				],
-				&[AttachmentDescriptor::new(Formats::RGBA8UNORM)],
-			),
-		)
+		device.create_raster_pipeline(pipelines::raster::Builder::new(
+			&[],
+			&VERTEX_LAYOUT,
+			&[
+				ShaderParameter::new(&vertex, ShaderTypes::Vertex),
+				ShaderParameter::new(&frag, ShaderTypes::Fragment),
+			],
+			&[AttachmentDescriptor::new(Formats::RGBA8UNORM)],
+		))
 	};
 	let pipeline_a = make_pipeline(device, frag_a);
 	let pipeline_b = make_pipeline(device, frag_b);

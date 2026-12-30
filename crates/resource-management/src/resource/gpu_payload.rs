@@ -443,11 +443,26 @@ mod tests {
 			eprintln!("Skipping a DirectStorage payload test: {error}");
 			return;
 		}
+		use ghi::device::Device as _;
+		let mut instance = match ghi::backends::dx12::Instance::new(ghi::device::Features::new().validation(false)) {
+			Ok(instance) => instance,
+			Err(error) => {
+				eprintln!("Skipping a DirectStorage payload test: {error}");
+				return;
+			}
+		};
 		let mut queue_handle = None;
-		let mut context = match ghi::backends::dx12::Context::new(
+		let device = match instance.create_device(
 			ghi::device::Features::new().validation(false),
 			&mut [(ghi::QueueSelection::new(ghi::WorkloadTypes::TRANSFER), &mut queue_handle)],
 		) {
+			Ok(device) => device,
+			Err(error) => {
+				eprintln!("Skipping a DirectStorage payload test: {error}");
+				return;
+			}
+		};
+		let mut context = match device.create_context() {
 			Ok(context) => context,
 			Err(error) => {
 				eprintln!("Skipping a DirectStorage payload test: {error}");

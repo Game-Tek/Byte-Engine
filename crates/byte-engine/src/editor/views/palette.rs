@@ -111,6 +111,8 @@ pub(crate) struct Import {
 pub(crate) enum Step {
 	/// The files are read and checked.
 	Reading,
+	/// Read the original source and restore the selection for this project asset.
+	Reimport(String),
 	/// The user reviews one asset at a time before choosing a destination.
 	Preview { expanded: Option<usize>, page: usize },
 	/// The user picks the folder they go in.
@@ -150,7 +152,7 @@ impl Import {
 	/// What the palette says while it has nothing to ask, or `None` while it asks.
 	pub(crate) fn loading(&self) -> Option<Loading> {
 		match &self.step {
-			Step::Reading => Some(import::reading(&self.files)),
+			Step::Reading | Step::Reimport(_) => Some(import::reading(&self.files)),
 			Step::Adding(folder) => Some(import::adding(&self.files, folder)),
 			Step::Baking(ids) => Some(import::baking(ids)),
 			Step::Opening { id, .. } => Some(Loading::baking(id)),
@@ -172,7 +174,7 @@ impl Scope {
 	pub(crate) fn page(&self) -> u8 {
 		match self {
 			Self::Import(import) => match import.step {
-				Step::Reading => 1,
+				Step::Reading | Step::Reimport(_) => 1,
 				Step::Preview { .. } => 7,
 				Step::Folder => 2,
 				// These are one wait to the user.
@@ -336,6 +338,7 @@ pub(crate) enum Kind {
 	MainScreen,
 	/// Asks for a file in the system's file dialog, to add it as if it was dropped.
 	ImportAsset,
+	Reimport,
 	/// Lists the folders a new level can go in.
 	NewLevel,
 	/// Lists the folders a new material can go in.
@@ -401,7 +404,7 @@ impl Kind {
 			Self::Node => ADD_NODE,
 			Self::Setting(_) => OPEN_SETTING,
 			Self::MainScreen => MAIN_SCREEN,
-			Self::ImportAsset => IMPORT_ASSET,
+			Self::ImportAsset | Self::Reimport => IMPORT_ASSET,
 			Self::NewLevel => NEW_LEVEL,
 			Self::NewMaterial => NEW_MATERIAL,
 			Self::NewVariant => NEW_VARIANT,
@@ -597,6 +600,7 @@ impl Entry {
 			| Kind::Node
 			| Kind::Setting(_)
 			| Kind::MainScreen
+			| Kind::Reimport
 			| Kind::ImportAsset
 			| Kind::NewLevel
 			| Kind::NewMaterial

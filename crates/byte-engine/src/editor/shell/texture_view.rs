@@ -230,6 +230,8 @@ fn semantic_name(semantic: Semantic) -> &'static str {
 		Semantic::Specular => "specular",
 		Semantic::Translucency => "translucency",
 		Semantic::Sheen => "sheen",
+		Semantic::Orm => "occlusion-roughness-metalness",
+		Semantic::Rma => "roughness-metalness-occlusion",
 		Semantic::MetallicRoughness => "metallic-roughness",
 		Semantic::Emissive => "emissive",
 		Semantic::Height => "height",

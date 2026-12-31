@@ -128,17 +128,18 @@ impl AssetManager {
 	/// Reads the file at `file`, from outside the project, and checks that the files it names are there. Writes nothing,
 	/// and fails for a file [`Self::import_file`] couldn't add to any folder, which is what to call next.
 	pub async fn check_file(&self, file: &Path) -> Result<FileCheck, String> {
-		self.check_group(&mut ImportPlan::for_file(file).await?).await
+		self.check_group(&mut ImportPlan::for_file(file).await?, &mut archive::Source::default())
+			.await
 	}
 
 	/// Checks every level's explicit references and counts shared files only once.
-	async fn check_group(&self, group: &mut ImportPlan) -> Result<FileCheck, String> {
+	async fn check_group(&self, group: &mut ImportPlan, source: &mut archive::Source) -> Result<FileCheck, String> {
 		let file = &group.file;
 		let (name, handler) = self.importer(file)?;
 		let mut check = FileCheck {
 			materials: Vec::new(),
 			holds: Vec::new(),
-			bytes: group.size(file).await?,
+			bytes: source.size(file).await?,
 			files: Vec::new(),
 		};
 		let mut seen = HashSet::from([name.clone()]);
@@ -149,13 +150,13 @@ impl AssetManager {
 				continue;
 			}
 			let path = file.with_file_name(level);
-			check.bytes += group.size(&path).await?;
+			check.bytes += source.size(&path).await?;
 			seen.insert(level.clone());
 			check.files.push(level.clone());
 			unread.push((level.clone(), path));
 		}
 		while let Some((namer, path)) = unread.pop() {
-			let bytes = group.read(&path).await?;
+			let bytes = source.read(&path).await?;
 			let outline = handler
 				.outline(ResourceId::new(&namer), &bytes)
 				.map_err(|problem| format!("'{}' was not added. {problem}", path.display()))?;
@@ -171,7 +172,7 @@ impl AssetManager {
 					continue;
 				}
 				let path = file.with_file_name(&relative);
-				check.bytes += group.size(&path).await?;
+				check.bytes += source.size(&path).await?;
 				// A companion file, such as a stage layer or material library, may name more.
 				if handler.reads_dependencies(ResourceId::new(&relative).get_asset_type()) {
 					unread.push((relative.clone(), path));
@@ -198,7 +199,7 @@ impl AssetManager {
 			.retain(|map| !map.candidates().iter().any(|path| seen.contains(path)));
 		for (_, map) in group.selected_maps() {
 			if seen.insert(map.to_owned()) {
-				check.bytes += group.size(&file.with_file_name(map)).await?;
+				check.bytes += source.size(&file.with_file_name(map)).await?;
 				check.files.push(map.to_owned());
 			}
 		}
@@ -218,7 +219,8 @@ impl AssetManager {
 
 	/// Copies the reviewed selection. Recheck required dependencies without rediscovering optional files.
 	pub async fn import_plan(&self, mut group: ImportPlan, folder: &str, replace: bool) -> Result<FileImport, String> {
-		let needed = self.check_group(&mut group).await?.files;
+		let mut source = archive::Source::for_plan(&group).await?;
+		let needed = self.check_group(&mut group, &mut source).await?.files;
 		let file = &group.file;
 		let (name, _) = self.importer(file)?;
 		let sources = self.sources().await?;
@@ -248,7 +250,7 @@ impl AssetManager {
 		for (target, path) in targets {
 			let existing = existing(&target);
 			if let Some(existing) = &existing {
-				if *existing == target && self.read_source(existing).await? == group.read(&path).await? {
+				if *existing == target && self.read_source(existing).await? == source.read(&path).await? {
 					continue;
 				}
 				taken.push(existing.clone());
@@ -265,7 +267,7 @@ impl AssetManager {
 
 		let mut created: Vec<String> = Vec::new();
 		for (target, path, new) in writes {
-			let written = match group.read(&path).await {
+			let written = match source.read(&path).await {
 				Ok(bytes) => self.write_source(&target, &bytes).await,
 				Err(error) => Err(error),
 			};
@@ -328,6 +330,10 @@ impl AssetManager {
 			let mut source = serde_json::json!({"parent": "byte_engine/rendering/standard.bema", "variables": variables});
 			if group.selected_maps().any(|(role, _)| role == "opacity") {
 				source["alpha_mode"] = serde_json::json!("Mask");
+				// Megascans vegetation variants use a shared cutout atlas on thin leaf cards.
+				if group.shared_atlas {
+					source["double_sided"] = serde_json::json!(true);
+				}
 			}
 			Some((key.as_str(), source))
 		} else {
@@ -610,6 +616,7 @@ mod tests {
 				("plants/uddmcgbia_VarB_LOD0.fbx", fine),
 				("plants/uddmcgbia_4K_Basecolor.png", &png),
 				("plants/uddmcgbia_4K_Billboard_Normal.png", &png),
+				("plants/uddmcgbia_4K_Opacity.png", &png),
 				("plants/other_4K_Normal.png", &png),
 			],
 		);
@@ -621,14 +628,51 @@ mod tests {
 		assert_eq!(first.levels(), &[("uddmcgbia_VarA_LOD1.fbx".into(), true)]);
 		assert!(second.levels().is_empty());
 		assert_eq!(first.textures(), second.textures());
-		assert_eq!(first.textures().len(), 1);
+		assert_eq!(first.textures().len(), 2);
 		assert_eq!(first.textures()[0].selected(), Some("uddmcgbia_4K_Basecolor.png"));
 		let FileImport::Added { id, created, .. } = project.assets.import_plan(first, "plants/", false).await.unwrap() else {
 			panic!()
 		};
 		assert_eq!(id, "plants/uddmcgbia_VarA_LOD0.fbx");
+		let variant = created.iter().find(|name| name.ends_with(".bema")).unwrap();
+		let source: serde_json::Value = serde_json::from_slice(&project.assets.read_source(variant).await.unwrap()).unwrap();
+		assert_eq!(source["alpha_mode"], "Mask");
+		assert_eq!(source["double_sided"], true);
 		assert!(created.contains(&"plants/uddmcgbia_4K_Basecolor.png".into()));
 		assert!(created.contains(&"plants/uddmcgbia_VarA_LOD1.fbx".into()));
+	}
+
+	#[crate::r#async::test]
+	async fn a_repacked_archive_updates_the_selected_map_and_preserves_material_edits() {
+		let project = Project::new("repacked");
+		let mesh = include_bytes!("test_data/leaf_lod0_ascii.fbx");
+		let pack = |pixels: &[u8]| bundle(&project, &[
+			("objects/Leaf.fbx", mesh),
+			("objects/Leaf_ORM.png", b"other"),
+			("objects/Leaf_RMA.png", pixels),
+		]);
+		let path = pack(b"original");
+		let (_, mut plan) = project.assets.check_drop(&path).await.unwrap().remove(0).1.unwrap();
+		assert_eq!(plan.textures()[0].selected(), None);
+		assert!(plan.restore_selection(&["Leaf_RMA.png".into()]));
+		let FileImport::Added { created, .. } = project.assets.import_plan(plan.clone(), "plants/", false).await.unwrap()
+		else {
+			panic!("first import must succeed");
+		};
+		let variant = created.iter().find(|name| name.ends_with(".bema")).unwrap();
+		let mut source: serde_json::Value =
+			serde_json::from_slice(&project.assets.read_source(variant).await.unwrap()).unwrap();
+		assert_eq!(source["variables"][0], json!({"name":"rma","value":"plants/Leaf_RMA.png"}));
+		source["double_sided"] = json!(true);
+		let edited = serde_json::to_vec(&source).unwrap();
+		project.assets.write_source(variant, &edited).await.unwrap();
+		pack(b"updated");
+		assert!(matches!(
+			project.assets.import_plan(plan, "plants/", true).await.unwrap(),
+			FileImport::Added { .. }
+		));
+		assert_eq!(project.assets.read_source(variant).await.unwrap(), edited);
+		assert_eq!(project.assets.read_source("plants/Leaf_RMA.png").await.unwrap(), b"updated");
 	}
 
 	#[crate::r#async::test]

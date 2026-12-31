@@ -9,6 +9,7 @@ use crate::processing::processors::image::{Semantic, guess_semantic_from_name, r
 pub struct ImportPlan {
 	pub(super) file: PathBuf,
 	pub(super) archive: Option<PathBuf>,
+	pub(super) shared_atlas: bool,
 	pub(super) levels: Vec<(String, bool)>,
 	pub(super) pattern: Option<String>,
 	pub(super) maps: Vec<TextureChoice>,
@@ -119,6 +120,7 @@ fn texture(name: &str, base: &str) -> Option<&'static str> {
 		Semantic::Normal => Some("normal"),
 		Semantic::Metallic => Some("metalness"),
 		Semantic::Roughness => Some("roughness"),
+		Semantic::Orm | Semantic::Rma => Some("packed"),
 		Semantic::Opacity => Some("opacity"),
 		Semantic::AO => Some("occlusion"),
 		Semantic::Emissive => Some("emission"),
@@ -143,6 +145,7 @@ fn siblings(file: PathBuf, files: Option<&[PathBuf]>) -> std::io::Result<ImportP
 			&& variant.len() == 1
 			&& variant.as_bytes()[0].is_ascii_uppercase()
 	});
+	found.shared_atlas = shared.is_some();
 	let mut levels = Vec::new();
 	let mut add_map = |name: &str, directory: &str| {
 		if let Some(role) = texture(name, base).or_else(|| {
@@ -184,8 +187,10 @@ fn siblings(file: PathBuf, files: Option<&[PathBuf]>) -> std::io::Result<ImportP
 	};
 	let maps = |name: &str| name.eq_ignore_ascii_case("textures") || name.eq_ignore_ascii_case("maps");
 	if let Some(files) = files {
-		for path in files {
-			let Ok(relative) = path.strip_prefix(folder) else { continue };
+		// Sorted paths keep each model directory contiguous, even in a collection with many assets.
+		let start = files.partition_point(|path| path.as_path() < folder);
+		for path in &files[start..] {
+			let Ok(relative) = path.strip_prefix(folder) else { break };
 			let Some(name) = relative.to_str() else { continue };
 			match name.split_once('/') {
 				None => visit(name, ""),
@@ -236,10 +241,10 @@ impl AssetManager {
 	/// A damaged asset leaves the other results available.
 	pub async fn check_drop(&self, path: &Path) -> Result<DropCheck, String> {
 		let zipped = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
-		let mut files = if zipped {
+		let (mut source, mut files) = if zipped {
 			offloaded(path, archive::contents).await?
 		} else {
-			offloaded(path, contents).await?
+			(archive::Source::default(), offloaded(path, contents).await?)
 		};
 		files.sort();
 		let models = files.iter().any(|file| model(file));
@@ -264,7 +269,7 @@ impl AssetManager {
 				continue;
 			}
 			seen.extend(group.levels.iter().map(|(name, _)| group.file.with_file_name(name)));
-			let check = self.check_group(&mut group).await;
+			let check = self.check_group(&mut group, &mut source).await;
 			results.push((group.file.clone(), check.map(|check| (check, group))));
 		}
 		if results.is_empty() {
@@ -282,6 +287,7 @@ impl ImportPlan {
 		Self {
 			file,
 			archive: None,
+			shared_atlas: false,
 			levels: Vec::new(),
 			pattern: None,
 			maps: Vec::new(),
@@ -295,6 +301,11 @@ impl ImportPlan {
 		} else {
 			Ok(Self::single(file.to_owned()))
 		}
+	}
+
+	/// The original file or ZIP to pass to [`AssetManager::check_drop`] for a fresh review.
+	pub fn source(&self) -> &Path {
+		self.archive.as_deref().unwrap_or(&self.file)
 	}
 
 	pub fn file(&self) -> &Path {
@@ -324,8 +335,32 @@ impl ImportPlan {
 		}
 	}
 
+	/// Restore a previous selection from newly discovered candidates. Discard the plan if a file is missing.
+	pub fn restore_selection(&mut self, files: &[String]) -> bool {
+		for (name, included) in &mut self.levels {
+			*included = files.contains(name);
+		}
+		for map in &mut self.maps {
+			map.selected = map.candidates.iter().position(|name| files.contains(name));
+		}
+		files.iter().all(|file| {
+			self.levels.iter().any(|(name, _)| name == file) || self.maps.iter().any(|map| map.selected() == Some(file))
+		})
+	}
+
 	/// Only the chosen files contribute parameters to the material and its variant.
 	pub(super) fn selected_maps(&self) -> impl Iterator<Item = (&'static str, &str)> {
-		self.maps.iter().filter_map(|map| Some((map.role, map.selected()?)))
+		self.maps.iter().filter_map(|map| {
+			let file = map.selected()?;
+			let role = if map.role == "packed" {
+				match guess_semantic_from_name(ResourceId::new(file).get_base()) {
+					Semantic::Rma => "rma",
+					_ => "orm",
+				}
+			} else {
+				map.role
+			};
+			Some((role, file))
+		})
 	}
 }

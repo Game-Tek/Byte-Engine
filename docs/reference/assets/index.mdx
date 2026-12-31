@@ -151,9 +151,14 @@ links inside folders are excluded.
 
 Megascans FBX variants with a suffix from `_VarA` through `_VarZ` before the detail level each form a separate model.
 They share maps named with the asset ID, resolution, and map name, separated by underscores. Billboard maps are excluded.
+A selected opacity map makes these variants double-sided.
 
 Matching maps share the model name without its detail level, followed by a separator and a map name.
 Map names include `Albedo`, `Diffuse`, `BaseColor`, `Base Color`, `Normal`, `Metallic`, `Roughness`, `AO`, `Opacity`, and `Emissive`.
+Packed maps use linear RGB. `ORM` and `ARM` store ambient occlusion, roughness, and metalness in that order.
+`RMA` stores roughness, metalness, and ambient occlusion. These maps share one selection. Separate maps take
+precedence for their individual channels.
+
 An optional resolution such as `4K` can come before or after the map name. Maps can be beside the model or in
 a `Textures` or `Maps` subfolder. Matching ignores case. When several files match the same map, none is selected.
 

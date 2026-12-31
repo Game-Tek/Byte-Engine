@@ -22,6 +22,8 @@ use crate::simulation::space::Transform;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct PersistentState {
+	/// Original paths stay on this machine, outside the project's asset sources.
+	pub(super) imports: BTreeMap<String, super::import::Origin>,
 	/// The settings the user changed in the palette, by full name, such as `render.lod.bias`.
 	pub(crate) configuration: BTreeMap<String, ConfigurationValue>,
 	/// The editor camera's last view, or `None` until it first took over from the game's.
@@ -221,6 +223,7 @@ mod tests {
 		let path = test_path();
 		let direction: crate::math::UnitVector = crate::math::Vector::new(1.0, -0.5, 1.0).normalized().unwrap();
 		let state = PersistentState {
+			imports: BTreeMap::new(),
 			configuration: BTreeMap::from([
 				("physics.debug".to_owned(), ConfigurationValue::Bool(true)),
 				("render.debug.targets".to_owned(), ConfigurationValue::Integer(4)),

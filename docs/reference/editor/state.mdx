@@ -23,6 +23,7 @@ ignored.
 | Member | Value | Without it |
 | --- | --- | --- |
 | `configuration` | An object that maps the full name of a [runtime setting](/docs/reference/parameters#runtime-settings), such as `render.lod.bias`, to a Boolean, a number, or a string. Names are flat: nested objects aren't accepted. | No setting is changed at startup. |
+| `imports` | Project asset IDs mapped to the original file or ZIP, primary file, and selected levels and textures. Reimport uses these local paths and keeps existing material edits. | No remembered imports. |
 | `camera` | The view of the editor's camera, as an object with `position`, `scale`, and `orientation`, in the form a [level](/docs/reference/assets/levels) gives a transform. | The editor opens on the game's camera. |
 | `gizmo` | An object with the [gizmo settings](#gizmo-settings). | Each setting has its default. |
 | `recent` | An array of the [palette entries used most recently](#palette-history), newest first. | The palette lists no entry first. |

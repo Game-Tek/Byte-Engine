@@ -29,6 +29,10 @@ pub enum Semantic {
 	Sheen,
 	/// glTF metallic-roughness (G/B); packed to RG via [`METALLIC_ROUGHNESS_PACKING`] and remapped by importers.
 	MetallicRoughness,
+	/// Ambient occlusion, roughness, and metalness in RGB order.
+	Orm,
+	/// Roughness, metalness, and ambient occlusion in RGB order.
+	Rma,
 	Emissive,
 	Height,
 	Opacity,
@@ -601,7 +605,7 @@ async fn encode_levels_in<A: Allocator + Clone>(
 /// Pair with [`gamma_from_semantic`] and [`ImageProcessorSettings::for_semantic`].
 pub fn guess_semantic_from_name(name: ResourceIdBase) -> Semantic {
 	// The first suffix that matches wins.
-	const SUFFIXES: [(&[&str], Semantic); 19] = [
+	const SUFFIXES: &[(&[&str], Semantic)] = &[
 		(&["base", "color"], Semantic::Albedo),
 		(&["basecolor"], Semantic::Albedo),
 		(&["albedo"], Semantic::Albedo),
@@ -609,6 +613,9 @@ pub fn guess_semantic_from_name(name: ResourceIdBase) -> Semantic {
 		(&["normal"], Semantic::Normal),
 		(&["metallic"], Semantic::Metallic),
 		(&["roughness"], Semantic::Roughness),
+		(&["orm"], Semantic::Orm),
+		(&["arm"], Semantic::Orm),
+		(&["rma"], Semantic::Rma),
 		(&["gloss"], Semantic::Gloss),
 		(&["specular"], Semantic::Specular),
 		(&["emissive"], Semantic::Emissive),
@@ -669,6 +676,8 @@ pub fn gamma_from_semantic(semantic: Semantic) -> Gamma {
 		| Semantic::Metallic
 		| Semantic::Roughness
 		| Semantic::Gloss
+		| Semantic::Orm
+		| Semantic::Rma
 		| Semantic::MetallicRoughness
 		| Semantic::Height
 		| Semantic::Opacity
@@ -742,6 +751,9 @@ mod tests {
 			("textures/brick_wall_Normal_4K.png", Semantic::Normal, Formats::BC5),
 			("textures/brick_wall_Metallic.png", Semantic::Metallic, Formats::BC7),
 			("textures/brick_wall_Roughness.png", Semantic::Roughness, Formats::BC7),
+			("textures/brick_ORM.png", Semantic::Orm, Formats::BC7),
+			("textures/brick_ARM_4K.png", Semantic::Orm, Formats::BC7),
+			("textures/brick_4K_RMA.png", Semantic::Rma, Formats::BC7),
 			("textures/brick_wall_Emissive.png", Semantic::Emissive, Formats::BC7SRGB),
 			("textures/brick_wall_Height.png", Semantic::Height, Formats::RGBA8),
 			("textures/brick_wall_Sheen.png", Semantic::Sheen, Formats::BC7SRGB),

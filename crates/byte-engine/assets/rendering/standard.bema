@@ -5,9 +5,12 @@
 	variables: [
 		{ name: "base_color", data_type: "Texture2D", fallback: [1, 1, 1] },
 		{ name: "normal", data_type: "Texture2D", fallback: [0.5, 0.5, 1] },
-		{ name: "roughness", data_type: "Texture2D", fallback: 0.5 },
-		{ name: "metalness", data_type: "Texture2D", fallback: 0 },
-		{ name: "occlusion", data_type: "Texture2D", fallback: 1 },
+		// Negative values mark absent maps. A separate map takes precedence over a packed channel.
+		{ name: "orm", data_type: "Texture2D", fallback: [1, 0.5, 0] },
+		{ name: "rma", data_type: "Texture2D", fallback: [-1, -1, -1] },
+		{ name: "roughness", data_type: "Texture2D", fallback: -1 },
+		{ name: "metalness", data_type: "Texture2D", fallback: -1 },
+		{ name: "occlusion", data_type: "Texture2D", fallback: -1 },
 		{ name: "emission", data_type: "Texture2D", fallback: [0, 0, 0] },
 		{ name: "opacity", data_type: "Texture2D", fallback: 1 },
 	],

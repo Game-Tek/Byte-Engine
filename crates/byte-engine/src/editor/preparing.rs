@@ -1248,6 +1248,8 @@ impl EditorRuntime {
 				} => match removed {
 					Ok(()) => {
 						self.close_resource(&id);
+						self.state.persistent.imports.remove(&id);
+						self.state.save_persistent();
 						let message = format!("Removed '{id}' and the files created with it.");
 						self.ui.engine.ctx_mut().toasts.post(views::toasts::Tone::Done, &message);
 					}
@@ -1306,7 +1308,7 @@ impl EditorRuntime {
 					self.show_texture(&id, imported, preview, settings);
 				}
 				Job::Palette(load) => {
-					let entries = build_loaded_palette(
+					let mut entries = build_loaded_palette(
 						&self.state.inspector,
 						&load,
 						self.state.helpers_visible,
@@ -1314,6 +1316,11 @@ impl EditorRuntime {
 						self.ui.engine.ctx().snap,
 						load.window.is_none().then(|| self.ui.engine.ctx().selection().is_some()),
 					);
+					if load.scope == views::palette::Scope::All && load.window.is_none() {
+						entries.extend(self.state.persistent.imports.keys().map(|id| {
+							views::palette::Entry::new(format!("Reimport {id}"), views::palette::Kind::Reimport)
+						}));
+					}
 					let engine = match load.window {
 						None => Some(&mut self.ui.engine),
 						Some(handle) => self

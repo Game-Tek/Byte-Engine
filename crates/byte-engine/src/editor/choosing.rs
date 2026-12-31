@@ -240,6 +240,7 @@ impl EditorState {
 			views::palette::Kind::Texture => self.open_texture(id),
 			views::palette::Kind::Variant => self.preparing.open_variant(&self.inspector, id),
 			views::palette::Kind::MeshPreview => self.open_mesh(id),
+			views::palette::Kind::Reimport => self.reimport(engine, id.strip_prefix("Reimport ").unwrap_or(id)),
 			views::palette::Kind::ImportAsset => self.pick_file(engine),
 			views::palette::Kind::NewLevel
 			| views::palette::Kind::NewMaterial

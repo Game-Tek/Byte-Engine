@@ -49,15 +49,19 @@ without a texture binding or sample. The root material uses the same constant.
 The engine material `byte_engine/rendering/standard.bema` accepts these optional textures.
 Its default surface is opaque and single-sided.
 
-| Texture | Fallback |
+| Texture | Result without a map |
 | --- | --- |
 | `base_color` | White |
 | `normal` | Flat tangent-space normal |
-| `roughness` | 0.5 |
-| `metalness` | 0 |
-| `occlusion` | 1 |
+| `roughness` | Packed roughness or 0.5 |
+| `metalness` | Packed metalness or 0 |
+| `occlusion` | Packed ambient occlusion or 1 |
 | `emission` | Black |
 | `opacity` | 1 |
+
+The `orm` texture stores ambient occlusion, roughness, and metalness in RGB order. The `rma` texture stores
+roughness, metalness, and ambient occlusion. Each component ranges from 0 to 1. Individual maps take precedence,
+followed by `rma`, then `orm`.
 
 The `opacity` input affects coverage in the `Mask` and `Blend` [alpha modes](#alpha-modes).
 

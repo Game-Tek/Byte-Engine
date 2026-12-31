@@ -16,6 +16,14 @@ use super::views::palette::{Entry, GROW, Import, Kind, Scope, Step};
 use super::*;
 use crate::ghi::platform::window::FileEvents;
 
+/// The `Origin` struct remembers the selection for one local import, including its primary ZIP member.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Origin {
+	source: PathBuf,
+	primary: PathBuf,
+	selected: Vec<String>,
+}
+
 /// The `PreviewAsset` struct keeps one primary file's checked dependencies and the user's choices until copying.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreviewAsset {
@@ -144,6 +152,8 @@ fn preview(import: &Import, expanded: Option<usize>, page: usize) -> Vec<Entry> 
 			"roughness" => "Roughness",
 			"occlusion" => "Ambient occlusion",
 			"emission" => "Emissive",
+			"packed" => "Packed ORM / RMA",
+			"opacity" => "Opacity",
 			other => other,
 		};
 		let detail = match map.selected() {
@@ -167,6 +177,23 @@ fn preview(import: &Import, expanded: Option<usize>, page: usize) -> Vec<Entry> 
 }
 
 impl EditorState {
+	/// Check the original file again before offering to replace any project files.
+	pub(super) fn reimport(&mut self, engine: &mut Engine<Shell>, id: &str) {
+		let Some(origin) = self.persistent.imports.get(id) else { return };
+		let files = vec![origin.source.clone()];
+		self.preparing.check(&self.inspector, &files);
+		self.ask(
+			engine,
+			Import {
+				files,
+				step: Step::Reimport(id.to_owned()),
+				assets: Vec::new(),
+				holds: String::new(),
+				folders: Vec::new(),
+			},
+		);
+	}
+
 	/// Follows files dragged over the main window: the palette opens over all of it until they leave or are dropped, and
 	/// a drop starts adding those the project takes.
 	///
@@ -251,11 +278,52 @@ impl EditorState {
 		drops: Vec<(PathBuf, Result<DropCheck, String>)>,
 		folders: Vec<String>,
 	) {
-		let waits =
-			engine.ctx().layers.import().is_some_and(|import| {
-				import.step == Step::Reading && import.files.iter().eq(drops.iter().map(|(file, _)| file))
+		let Some(import) = engine.ctx().layers.import() else { return };
+		if !import.files.iter().eq(drops.iter().map(|(file, _)| file)) {
+			return;
+		}
+		// A reimport has one source and one destination, even when the ZIP contains many models.
+		if let Step::Reimport(id) = &import.step {
+			let Some(origin) = self.persistent.imports.get(id) else {
+				self.pop(engine);
+				return;
+			};
+			let result = drops.into_iter().next().expect("one reimport source").1.and_then(|files| {
+				files.into_iter()
+					.find(|(path, _)| *path == origin.primary)
+					.ok_or_else(|| "Reimport failed. The original file is missing. Import its new location from disk.".to_owned())?
+					.1
 			});
-		if !waits {
+			let (check, mut plan) = match result {
+				Ok(pair) => pair,
+				Err(error) => {
+					self.pop(engine);
+					return toast_failure(engine, &error);
+				}
+			};
+			if !plan.restore_selection(&origin.selected) {
+				self.pop(engine);
+				return toast_failure(
+					engine,
+					"Reimport failed. A selected level or texture is missing. Restore it or import the source again.",
+				);
+			}
+			let folder = id.rfind('/').map_or("/", |i| &id[..=i]);
+			let import = Import {
+				files: vec![plan.file().to_owned()],
+				assets: vec![PreviewAsset {
+					plan,
+					check,
+					included: true,
+				}],
+				step: Step::Adding(folder.to_owned()),
+				folders,
+				holds: String::new(),
+			};
+			self.preparing.import(&self.inspector, &import, folder, false);
+			return self.ask(engine, import);
+		}
+		if import.step != Step::Reading {
 			return;
 		}
 		// Several dropped levels, or a folder and a file in it, can identify the same model.
@@ -389,6 +457,25 @@ impl EditorState {
 			match result {
 				// Deleting a replaced asset's files wouldn't bring the old ones back, so none of them count as created.
 				Ok(FileImport::Added { id, created, classes }) => {
+					if let Some(asset) = import.assets.iter().find(|asset| asset.plan.file() == file)
+						&& file.to_str().is_some()
+					{
+						let plan = &asset.plan;
+						let levels = plan
+							.levels()
+							.iter()
+							.filter(|(_, enabled)| *enabled)
+							.map(|(name, _)| name.clone());
+						let maps = plan.textures().iter().filter_map(|map| map.selected().map(str::to_owned));
+						self.persistent.imports.insert(
+							id.clone(),
+							Origin {
+								source: plan.source().to_owned(),
+								primary: file,
+								selected: levels.chain(maps).collect(),
+							},
+						);
+					}
 					added.push((id, if replaced { Vec::new() } else { created }, classes));
 				}
 				Ok(FileImport::Taken(ids)) => {
@@ -397,6 +484,9 @@ impl EditorState {
 				}
 				Err(error) => toast_failure(engine, &error),
 			}
+		}
+		if !added.is_empty() {
+			self.save_persistent();
 		}
 		let shown = |classes: &[&str]| classes.contains(&"Mesh") || classes.contains(&"Image");
 		if alone && let Some((id, created, classes)) = added.pop_if(|(.., classes)| shown(classes)) {
@@ -1304,7 +1394,23 @@ pub(super) mod tests {
 		let file = project.export("kit.gltf", &model(&["Chair"]));
 		project.drop_into(&file, "props/");
 		project.export("kit.gltf", &model(&["Chair", "Table"]));
-		project.drop_into(&file, "props/");
+		project
+			.runtime
+			.state
+			.open_palette(&mut project.runtime.ui.engine, None, Scope::All);
+		project.settle();
+		for character in "Reimport props/kit.gltf".chars() {
+			project
+				.runtime
+				.ui
+				.engine
+				.ctx_mut()
+				.layers
+				.palette_mut()
+				.unwrap()
+				.edit_search(TextEdit::Inserted(character));
+		}
+		project.pick("Reimport props/kit.gltf");
 		project.pick("Replace");
 
 		assert_eq!(project.model().source.nodes.len(), 2, "the window shows the new model");

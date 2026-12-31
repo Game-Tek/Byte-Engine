@@ -1184,6 +1184,8 @@ fn standard_surface_links_with_every_map_bound() {
 	let parameters = [
 		"base_color",
 		"normal",
+		"orm",
+		"rma",
 		"roughness",
 		"metalness",
 		"occlusion",

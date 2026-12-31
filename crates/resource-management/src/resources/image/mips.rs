@@ -62,6 +62,15 @@ pub enum MipGenerator {
 }
 
 impl MipGenerator {
+	/// Eagerly initializes the GPU mip worker and its compute kernels when using the GPU path.
+	#[cfg(feature = "beld")]
+	pub(crate) fn prewarm(&self) {
+		#[cfg(feature = "gpu-mips")]
+		if let Self::Gpu(generator) = self {
+			generator.prewarm();
+		}
+	}
+
 	/// Filters `base_level` down to one texel and writes every level, base level first, into `output` encoded as
 	/// `output_format`.
 	///
@@ -776,7 +785,10 @@ mod tests {
 
 		for (code, &linear) in SRGB8_TO_LINEAR.iter().enumerate() {
 			let expected = utils::color::srgb_to_linear(code as f32 / 255.0);
-			assert!(ulps_apart(linear, expected) <= 1, "sRGB code {code}: {linear:e} against {expected:e}");
+			assert!(
+				ulps_apart(linear, expected) <= 1,
+				"sRGB code {code}: {linear:e} against {expected:e}"
+			);
 		}
 
 		let thresholds = &LINEAR_TO_SRGB8_THRESHOLDS;
@@ -789,8 +801,8 @@ mod tests {
 		for value in boundaries.chain(sweep) {
 			let (encoded, reference) = (encode_srgb8(value, thresholds), linear_to_srgb_u8(value));
 			// A threshold that is one ulp off moves its code boundary by one ulp, and nothing else.
-			let on_a_boundary = encoded.abs_diff(reference) == 1
-				&& ulps_apart(value, thresholds[usize::from(encoded.min(reference))]) <= 1;
+			let on_a_boundary =
+				encoded.abs_diff(reference) == 1 && ulps_apart(value, thresholds[usize::from(encoded.min(reference))]) <= 1;
 			assert!(
 				encoded == reference || on_a_boundary,
 				"linear value {value:e}: {encoded} against {reference}"

@@ -130,6 +130,12 @@ impl ImageProcessor {
 		Self { mips, ibl }
 	}
 
+	/// Eagerly initializes the GPU mip worker and its compute kernels so the first texture does not wait on setup.
+	#[cfg(feature = "beld")]
+	pub(crate) fn prewarm(&self) {
+		self.mips.prewarm();
+	}
+
 	/// Bakes linear `RGBA16F` environment lighting and stores it at `url`; see [`IBLGenerator::generate_and_store`].
 	pub async fn generate_and_store_ibl(
 		&self,
@@ -373,16 +379,9 @@ impl ImageProcessor {
 			// Only the lower levels are new bytes; they reuse the reserved capacity after the base level.
 			data.resize(size, 0);
 			if let Some(mips) = mips {
-				mips.filter_mip_chain_in_place(
-					output_format,
-					gamma,
-					extent.width(),
-					extent.height(),
-					&mut data,
-					coverage,
-				)
-				.await
-				.map_err(|_| LoadErrors::FailedToProcess)?;
+				mips.filter_mip_chain_in_place(output_format, gamma, extent.width(), extent.height(), &mut data, coverage)
+					.await
+					.map_err(|_| LoadErrors::FailedToProcess)?;
 			}
 			data
 		} else {

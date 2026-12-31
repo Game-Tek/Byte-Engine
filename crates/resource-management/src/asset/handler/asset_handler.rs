@@ -22,9 +22,7 @@ pub trait AssetHandler {
 
 	/// Whether a companion file can name further dependencies, even if it cannot be imported on its own.
 	fn reads_dependencies(&self, extension: &str) -> bool {
-		self.imports()
-			.iter()
-			.any(|imported| imported.eq_ignore_ascii_case(extension))
+		self.imports().iter().any(|imported| imported.eq_ignore_ascii_case(extension))
 	}
 
 	/// Reads `bytes`, a file outside the project with one of the extensions [`Self::imports`] names, to say what it holds
@@ -387,7 +385,10 @@ impl SourceReader {
 	pub fn read(&self, id: &str) -> Result<Vec<u8>, LoadErrors> {
 		let (reply, response) = flume::bounded(1);
 		self.requests
-			.send(SourceRequest { id: id.to_string(), reply })
+			.send(SourceRequest {
+				id: id.to_string(),
+				reply,
+			})
 			.map_err(|_| LoadErrors::AssetCouldNotBeRead)?;
 		response.recv().map_err(|_| LoadErrors::AssetCouldNotBeRead)?
 	}
@@ -558,7 +559,12 @@ impl<'a> BakeContext<'a> {
 				return Err(dependency_load_error(error));
 			}
 
-			let Some((resource, _)) = self.asset_manager.resource_storage_backend.read(ResourceId::new(id)).await else {
+			let Some(resource) = self
+				.asset_manager
+				.resource_storage_backend
+				.read_metadata(ResourceId::new(id))
+				.await
+			else {
 				self.error(format_args!(
 					"Dependency '{id}' of '{}' is missing from the resource store after baking. The most likely cause is that its handler did not store a resource under '{id}'. Check the handler for '{id}' and bake again.",
 					self.requested.as_ref()
@@ -622,7 +628,7 @@ impl<'a> BakeContext<'a> {
 			+ rkyv::Deserialize<M, crate::ResourceHighDeserializer>,
 	{
 		let id = dependency.id();
-		let Some((stored, _)) = self.asset_manager.resource_storage_backend.read(id).await else {
+		let Some(stored) = self.asset_manager.resource_storage_backend.read_metadata(id).await else {
 			self.record_dependency(id.as_str(), MISSING_RESOURCE);
 			return Err(LoadErrors::FailedToProcess);
 		};
@@ -635,7 +641,11 @@ impl<'a> BakeContext<'a> {
 
 	/// Returns the stored class name of `id` (bake via [`Self::bake_dependency`] first; this only reads storage).
 	pub async fn stored_class(&self, id: &str) -> Option<String> {
-		let (resource, _) = self.asset_manager.resource_storage_backend.read(ResourceId::new(id)).await?;
+		let resource = self
+			.asset_manager
+			.resource_storage_backend
+			.read_metadata(ResourceId::new(id))
+			.await?;
 		Some(resource.class().to_string())
 	}
 
@@ -771,7 +781,7 @@ impl<'a> BakeContext<'a> {
 		if self.forced && !self.asset_manager.stored_in_process(id.as_ref()) {
 			return None;
 		}
-		let (resource, _) = self.asset_manager.resource_storage_backend.read(id).await?;
+		let resource = self.asset_manager.resource_storage_backend.read_metadata(id).await?;
 		self.record_output(resource.id());
 		if resource.id() != self.requested.as_ref() {
 			self.asset_manager.add_reused_output(self.requested.as_ref(), resource.id());
@@ -1278,7 +1288,11 @@ impl resource::WriteStorageBackend for RecordingStorage<'_> {
 		Box::pin(async { Err(READ_ONLY_DURING_BAKE.to_string()) })
 	}
 
-	fn begin_resource<'a>(&'a self, _: ResourceId<'_>, _: usize) -> BoxedFuture<'a, Result<resource::ResourceTransaction<'a>, ()>> {
+	fn begin_resource<'a>(
+		&'a self,
+		_: ResourceId<'_>,
+		_: usize,
+	) -> BoxedFuture<'a, Result<resource::ResourceTransaction<'a>, ()>> {
 		// Storing goes through the bake context, which records what the bake stored.
 		Box::pin(async { Err(()) })
 	}

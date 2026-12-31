@@ -7,19 +7,18 @@ use std::{
 	time::Duration,
 };
 
-use smallvec::SmallVec;
-
 use ghi::{
 	context::{Context as _, ContextCreate as _},
 	device::Device as _,
 	submission::{
 		command_buffer::{
-			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommandBufferRecording as _, CommonCommandBufferMode as _,
-			ComputeRecording as _, TransferRecording as _,
+			BoundComputePipelineMode as _, BoundPipelineLayoutMode as _, CommandBufferRecording as _,
+			CommonCommandBufferMode as _, ComputeRecording as _, TransferRecording as _,
 		},
 		queue::{FrameRequest, Queue as _, QueueExecution as _},
 	},
 };
+use smallvec::SmallVec;
 use utils::{Extent, r#async::oneshot};
 
 use super::{
@@ -39,7 +38,7 @@ use super::{
 use crate::{
 	processing::gpu_worker::{
 		ComputeKernel, GpuWorkerError, LazyWorker, OUTPUT_SLOT, OwnedContext, SOURCE_SLOT, WorkerThread,
-		create_besl_compute_kernel, create_context,
+		build_compute_pipeline, compile_besl_compute_source, create_besl_compute_kernel, create_context,
 	},
 	types::{Formats, Gamma},
 };
@@ -198,8 +197,7 @@ pub(crate) struct FramePrepare {
 
 impl FramePrepare {
 	fn flags(self) -> u32 {
-		(u32::from(self.swizzle_bgra) * PREPARE_FLAG_SWIZZLE_BGRA)
-			| (u32::from(self.force_opaque) * PREPARE_FLAG_FORCE_OPAQUE)
+		(u32::from(self.swizzle_bgra) * PREPARE_FLAG_SWIZZLE_BGRA) | (u32::from(self.force_opaque) * PREPARE_FLAG_FORCE_OPAQUE)
 	}
 
 	fn resizes(self, dst_width: u32, dst_height: u32) -> bool {
@@ -259,8 +257,24 @@ impl MaterialMipGenerator {
 		}
 	}
 
+	/// Eagerly starts the GPU mip worker and compiles its compute kernels so the first texture does not stall waiting
+	/// for device setup and shader compilation.
+	#[cfg(feature = "beld")]
+	pub(crate) fn prewarm(&self) {
+		let _ = self.active();
+	}
+
 	/// Returns the active command sender and lock-free upload channels, lazily starting the worker when needed.
-	fn active(&self) -> Result<(Sender<Command>, flume::Receiver<UploadSlotMeta>, flume::Sender<UploadSlotMeta>), GPUMipError> {
+	fn active(
+		&self,
+	) -> Result<
+		(
+			Sender<Command>,
+			flume::Receiver<UploadSlotMeta>,
+			flume::Sender<UploadSlotMeta>,
+		),
+		GPUMipError,
+	> {
 		self.worker.with_or_init(
 			spawn_worker,
 			|error| {
@@ -348,7 +362,7 @@ impl MaterialMipGenerator {
 		gamma: Gamma,
 		coverage: Option<Coverage>,
 	) -> Result<oneshot::Receiver<Result<Vec<u8>, GPUMipError>>, GPUMipError> {
-		let (sender, _, _) = self.active()?;
+		let (sender, ..) = self.active()?;
 		let (upload, upload_return) = lease.into_parts();
 		let (reply, receiver) = oneshot::channel();
 		if sender
@@ -372,7 +386,7 @@ impl MaterialMipGenerator {
 
 	/// Asks the GPU worker to drain any pending in-flight slots immediately after a batch finishes submitting.
 	pub(crate) fn flush(&self) {
-		if let Ok((sender, _, _)) = self.active() {
+		if let Ok((sender, ..)) = self.active() {
 			let _ = sender.send(Command::Flush);
 		}
 	}
@@ -637,8 +651,8 @@ impl<T: Clone> CachedKernel<T> {
 struct GPUMipProcessor {
 	gpu: OwnedContext,
 	mip_kernel: ComputeKernel,
-	block_kernels: [CachedKernel<ComputeKernel>; BlockEncoding::COUNT],
-	coverage_kernels: CachedKernel<(ComputeKernel, ComputeKernel)>,
+	block_kernels: [Option<ComputeKernel>; BlockEncoding::COUNT],
+	coverage_kernels: Option<(ComputeKernel, ComputeKernel)>,
 	premultiply_kernel: CachedKernel<ComputeKernel>,
 	resize_kernels: CachedKernel<(ComputeKernel, ComputeKernel)>,
 	queue: ghi::QueueHandle,
@@ -659,15 +673,163 @@ enum PreparePass {
 
 impl GPUMipProcessor {
 	fn try_new(upload_slots: usize) -> Result<Self, GPUMipError> {
-		let (mut gpu, queue) = create_context(ghi::WorkloadTypes::COMPUTE | ghi::WorkloadTypes::TRANSFER)?;
+		// Compile the five standard texture compute kernels in parallel (sharing one `besl::Builtins`) while the GPU
+		// context initializes on this thread, eliminating the multi-second serial shader-compile stall on first texture.
+		let builtins = besl::Builtins::new();
+		let (gpu_result, mip_src, bc7_src, bc5_src, cov_hist_src, cov_scale_src) = std::thread::scope(|scope| {
+			let mip = scope.spawn(|| {
+				compile_besl_compute_source(
+					&builtins,
+					"GPU material mip generation",
+					GPU_MIP_KERNEL,
+					Extent::square(MIP_WORKGROUP_SIZE),
+				)
+			});
+			let bc7 = scope.spawn(|| {
+				let (label, source) = BlockEncoding::BC7.kernel();
+				compile_besl_compute_source(&builtins, label, source, Extent::square(BLOCK_WORKGROUP_SIZE))
+			});
+			let bc5 = scope.spawn(|| {
+				let (label, source) = BlockEncoding::BC5.kernel();
+				compile_besl_compute_source(&builtins, label, source, Extent::square(BLOCK_WORKGROUP_SIZE))
+			});
+			let cov_hist = scope.spawn(|| {
+				compile_besl_compute_source(
+					&builtins,
+					"GPU material coverage histogram",
+					COVERAGE_HISTOGRAM_KERNEL,
+					Extent::square(COVERAGE_WORKGROUP_SIZE),
+				)
+			});
+			let cov_scale = scope.spawn(|| {
+				compile_besl_compute_source(
+					&builtins,
+					"GPU material coverage scale",
+					COVERAGE_SCALE_KERNEL,
+					Extent::square(COVERAGE_WORKGROUP_SIZE),
+				)
+			});
+			let gpu_result = create_context(ghi::WorkloadTypes::COMPUTE | ghi::WorkloadTypes::TRANSFER);
+			(
+				gpu_result,
+				mip.join().unwrap_or(Err(GpuWorkerError::Unavailable)),
+				bc7.join().unwrap_or(Err(GpuWorkerError::Unavailable)),
+				bc5.join().unwrap_or(Err(GpuWorkerError::Unavailable)),
+				cov_hist.join().unwrap_or(Err(GpuWorkerError::Unavailable)),
+				cov_scale.join().unwrap_or(Err(GpuWorkerError::Unavailable)),
+			)
+		});
+
+		let (mut gpu, queue) = gpu_result?;
 		gpu.context.set_frames_in_flight(GPU_SLOTS as u8);
-		let mip_kernel = compile_image_kernel(
+		let mip_resources = [
+			ghi::ShaderResourceDescriptor::single(
+				SOURCE_SLOT,
+				ghi::ResourceKind::CombinedImageSampler,
+				ghi::AccessPolicies::READ,
+			),
+			ghi::ShaderResourceDescriptor::single(OUTPUT_SLOT, ghi::ResourceKind::StorageImage, ghi::AccessPolicies::WRITE),
+		];
+		let mip_kernel = build_compute_pipeline(
 			&mut gpu.context,
 			"GPU material mip generation",
-			GPU_MIP_KERNEL,
-			MIP_WORKGROUP_SIZE,
+			&mip_src?,
+			mip_resources,
 			std::mem::size_of::<PushConstants>(),
 		)?;
+
+		let build_block =
+			|context: &mut ghi::implementation::Context,
+			 encoding: BlockEncoding,
+			 compiled: Result<ghi::resources::shader::CompiledShaderSource, GpuWorkerError>| {
+				let resources = [
+					ghi::ShaderResourceDescriptor::single(
+						SOURCE_SLOT,
+						ghi::ResourceKind::CombinedImageSampler,
+						ghi::AccessPolicies::READ,
+					),
+					ghi::ShaderResourceDescriptor::single(
+						OUTPUT_SLOT,
+						ghi::ResourceKind::StorageBuffer,
+						ghi::AccessPolicies::WRITE,
+					)
+					.buffer_stride(BLOCK_BYTES as u32),
+				];
+				let (label, _) = encoding.kernel();
+				match compiled.and_then(|src| {
+					build_compute_pipeline(context, label, &src, resources, std::mem::size_of::<BlockPushConstants>())
+				}) {
+					Ok(kernel) => Some(kernel),
+					Err(error) => {
+						let error = GPUMipError::from(error);
+						log::warn!(
+							"GPU {encoding:?} encoder is unavailable; {encoding:?} textures filter on the GPU and compress on the CPU. {error}"
+						);
+						None
+					}
+				}
+			};
+		let block_kernels = [
+			build_block(&mut gpu.context, BlockEncoding::BC7, bc7_src),
+			build_block(&mut gpu.context, BlockEncoding::BC5, bc5_src),
+		];
+
+		let coverage_kernels = {
+			let histogram_resources = [
+				ghi::ShaderResourceDescriptor::single(
+					SOURCE_SLOT,
+					ghi::ResourceKind::CombinedImageSampler,
+					ghi::AccessPolicies::READ,
+				),
+				ghi::ShaderResourceDescriptor::single(
+					OUTPUT_SLOT,
+					ghi::ResourceKind::StorageBuffer,
+					ghi::AccessPolicies::READ | ghi::AccessPolicies::WRITE,
+				)
+				.buffer_stride(std::mem::size_of::<u32>() as u32),
+			];
+			let scale_resources = [
+				ghi::ShaderResourceDescriptor::single(
+					SOURCE_SLOT,
+					ghi::ResourceKind::StorageImage,
+					ghi::AccessPolicies::READ | ghi::AccessPolicies::WRITE,
+				),
+				ghi::ShaderResourceDescriptor::single(OUTPUT_SLOT, ghi::ResourceKind::StorageBuffer, ghi::AccessPolicies::READ)
+					.buffer_stride(std::mem::size_of::<u32>() as u32),
+			];
+			let histogram = cov_hist_src
+				.and_then(|src| {
+					build_compute_pipeline(
+						&mut gpu.context,
+						"GPU material coverage histogram",
+						&src,
+						histogram_resources,
+						std::mem::size_of::<CoverageHistogramPushConstants>(),
+					)
+				})
+				.map_err(GPUMipError::from)
+				.inspect_err(|error| {
+					log::warn!("GPU coverage histogram kernel failed to compile; falling back to CPU. {error}");
+				})
+				.ok();
+			let scale = cov_scale_src
+				.and_then(|src| {
+					build_compute_pipeline(
+						&mut gpu.context,
+						"GPU material coverage scale",
+						&src,
+						scale_resources,
+						std::mem::size_of::<CoverageScalePushConstants>(),
+					)
+				})
+				.map_err(GPUMipError::from)
+				.inspect_err(|error| {
+					log::warn!("GPU coverage scale kernel failed to compile; falling back to CPU. {error}");
+				})
+				.ok();
+			histogram.zip(scale)
+		};
+
 		let sampler = gpu.context.build_sampler(
 			ghi::resources::sampler::Builder::new()
 				.filtering_mode(ghi::FilteringModes::Linear)
@@ -679,8 +841,8 @@ impl GPUMipProcessor {
 		Ok(Self {
 			gpu,
 			mip_kernel,
-			block_kernels: [const { CachedKernel::Uninitialized }; BlockEncoding::COUNT],
-			coverage_kernels: CachedKernel::Uninitialized,
+			block_kernels,
+			coverage_kernels,
 			premultiply_kernel: CachedKernel::Uninitialized,
 			resize_kernels: CachedKernel::Uninitialized,
 			queue,
@@ -723,100 +885,14 @@ impl GPUMipProcessor {
 		Ok((ptr, capacity))
 	}
 
-	/// Compiles and caches the block encoder kernel for `encoding` on first use.
-	fn block_kernel(&mut self, encoding: BlockEncoding) -> Option<ComputeKernel> {
-		let context = &mut self.gpu.context;
-		self.block_kernels[encoding as usize].get_or_init(|| {
-			let resources = [
-				ghi::ShaderResourceDescriptor::single(
-					SOURCE_SLOT,
-					ghi::ResourceKind::CombinedImageSampler,
-					ghi::AccessPolicies::READ,
-				),
-				ghi::ShaderResourceDescriptor::single(
-					OUTPUT_SLOT,
-					ghi::ResourceKind::StorageBuffer,
-					ghi::AccessPolicies::WRITE,
-				)
-				.buffer_stride(BLOCK_BYTES as u32),
-			];
-			let (label, source) = encoding.kernel();
-			create_besl_compute_kernel(
-				context,
-				label,
-				source,
-				Extent::square(BLOCK_WORKGROUP_SIZE),
-				resources,
-				std::mem::size_of::<BlockPushConstants>(),
-			)
-			.map_err(GPUMipError::from)
-			.inspect_err(|error| {
-				log::warn!(
-					"GPU {encoding:?} encoder is unavailable; {encoding:?} textures filter on the GPU and compress on the CPU. {error}"
-				)
-			})
-			.ok()
-		})
+	/// Returns the precompiled block encoder kernel for `encoding`, if available.
+	fn block_kernel(&self, encoding: BlockEncoding) -> Option<ComputeKernel> {
+		self.block_kernels[encoding as usize].clone()
 	}
 
-	/// Compiles and caches the alpha coverage histogram and scale kernels on first use.
-	fn coverage_kernels(&mut self) -> Option<(ComputeKernel, ComputeKernel)> {
-		let context = &mut self.gpu.context;
-		self.coverage_kernels.get_or_init(|| {
-			let histogram_resources = [
-				ghi::ShaderResourceDescriptor::single(
-					SOURCE_SLOT,
-					ghi::ResourceKind::CombinedImageSampler,
-					ghi::AccessPolicies::READ,
-				),
-				ghi::ShaderResourceDescriptor::single(
-					OUTPUT_SLOT,
-					ghi::ResourceKind::StorageBuffer,
-					ghi::AccessPolicies::READ | ghi::AccessPolicies::WRITE,
-				)
-				.buffer_stride(std::mem::size_of::<u32>() as u32),
-			];
-			let scale_resources = [
-				ghi::ShaderResourceDescriptor::single(
-					SOURCE_SLOT,
-					ghi::ResourceKind::StorageImage,
-					ghi::AccessPolicies::READ | ghi::AccessPolicies::WRITE,
-				),
-				ghi::ShaderResourceDescriptor::single(
-					OUTPUT_SLOT,
-					ghi::ResourceKind::StorageBuffer,
-					ghi::AccessPolicies::READ,
-				)
-				.buffer_stride(std::mem::size_of::<u32>() as u32),
-			];
-			let histogram = create_besl_compute_kernel(
-				context,
-				"GPU material coverage histogram",
-				COVERAGE_HISTOGRAM_KERNEL,
-				Extent::square(COVERAGE_WORKGROUP_SIZE),
-				histogram_resources,
-				std::mem::size_of::<CoverageHistogramPushConstants>(),
-			)
-			.map_err(GPUMipError::from)
-			.inspect_err(|error| {
-				log::warn!("GPU coverage histogram kernel failed to compile; falling back to CPU. {error}");
-			})
-			.ok()?;
-			let scale = create_besl_compute_kernel(
-				context,
-				"GPU material coverage scale",
-				COVERAGE_SCALE_KERNEL,
-				Extent::square(COVERAGE_WORKGROUP_SIZE),
-				scale_resources,
-				std::mem::size_of::<CoverageScalePushConstants>(),
-			)
-			.map_err(GPUMipError::from)
-			.inspect_err(|error| {
-				log::warn!("GPU coverage scale kernel failed to compile; falling back to CPU. {error}");
-			})
-			.ok()?;
-			Some((histogram, scale))
-		})
+	/// Returns the precompiled alpha coverage histogram and scale kernels, if available.
+	fn coverage_kernels(&self) -> Option<(ComputeKernel, ComputeKernel)> {
+		self.coverage_kernels.clone()
 	}
 
 	/// Compiles and caches the same-size straight-alpha premultiplication kernel on first use.
@@ -1122,8 +1198,7 @@ impl GPUMipProcessor {
 			coverage_kernels.as_ref(),
 		);
 
-		let upload_buffer = self.upload_buffers[request.upload.id]
-			.expect("Upload buffer must exist for a leased slot");
+		let upload_buffer = self.upload_buffers[request.upload.id].expect("Upload buffer must exist for a leased slot");
 		let output_bytes = encoded_mip_chain_size(request.output_format, Extent::rectangle(request.width, request.height))
 			.expect("A validated BC extent has an encoded chain size");
 
@@ -1148,14 +1223,8 @@ impl GPUMipProcessor {
 			pyramids,
 			..
 		} = self;
-		let pyramid = pyramids[slot_index]
-			.as_ref()
-			.expect("Prepared pyramid must exist");
-		let blocks_ptr = pyramid
-			.blocks
-			.as_ref()
-			.expect("Block scratch must exist for BC request")
-			.ptr;
+		let pyramid = pyramids[slot_index].as_ref().expect("Prepared pyramid must exist");
+		let blocks_ptr = pyramid.blocks.as_ref().expect("Block scratch must exist for BC request").ptr;
 
 		gpu.context.queue(*queue).execute(
 			Some(FrameRequest::new(frame_index, *synchronizer)),
@@ -1206,8 +1275,7 @@ impl GPUMipProcessor {
 		self.drain_in_flight();
 		let prepare_ref = prepare_pass.as_ref().map(|(prep, pass)| (*prep, pass));
 		self.prepare_pyramid(0, request.width, request.height, prepare_ref, None, coverage_kernels.as_ref());
-		let upload_buffer = self.upload_buffers[request.upload.id]
-			.expect("Upload buffer must exist for a leased slot");
+		let upload_buffer = self.upload_buffers[request.upload.id].expect("Upload buffer must exist for a leased slot");
 		let Self {
 			gpu,
 			mip_kernel,
@@ -1372,7 +1440,15 @@ fn record_mip_pipeline(
 			.expect("Prepare scratch must exist for a prepared request");
 		record_prepare_pass(recording, upload_buffer, scratch, prep, pass, width, height);
 	} else {
-		copy_buffer_to_image(recording, upload_buffer, pyramid.base_image, pyramid.width, pyramid.height, width, height);
+		copy_buffer_to_image(
+			recording,
+			upload_buffer,
+			pyramid.base_image,
+			pyramid.width,
+			pyramid.height,
+			width,
+			height,
+		);
 	}
 
 	let srgb = u32::from(gamma == Gamma::SRGB);
@@ -1503,12 +1579,7 @@ fn collect_levels(
 	readbacks: Vec<ghi::TextureCopyHandle>,
 ) -> Result<Vec<u8>, GPUMipError> {
 	let mut levels = Vec::with_capacity(packed_lower_levels_size(width, height, 4));
-	for ((level, (req_w, req_h)), handle) in pyramid
-		.levels
-		.iter()
-		.zip(mip_extents(width, height).skip(1))
-		.zip(readbacks)
-	{
+	for ((level, (req_w, req_h)), handle) in pyramid.levels.iter().zip(mip_extents(width, height).skip(1)).zip(readbacks) {
 		let readback = context.get_image_data(handle).map_err(|_| GPUMipError::GPUExecution)?;
 		let req_row_bytes = req_w as usize * 4;
 		let slot_row_bytes = level.width as usize * 4;
@@ -1695,8 +1766,8 @@ fn create_block_scratch(context: &mut ghi::implementation::Context, width: u32, 
 	// SAFETY: The buffer remains mapped and unaliased while we extract its base pointer for readback after GPU
 	// synchronization completes.
 	#[allow(unsafe_code)]
-	let ptr = NonNull::new(unsafe { mapping.into_bytes() }.as_mut_ptr())
-		.expect("Mapped block readback buffer must be non-null");
+	let ptr =
+		NonNull::new(unsafe { mapping.into_bytes() }.as_mut_ptr()).expect("Mapped block readback buffer must be non-null");
 	BlockScratch {
 		buffer,
 		ptr,
@@ -1993,10 +2064,7 @@ mod tests {
 		let (width, height) = (64, 64);
 		let base = test_image(width, height, true);
 		let extent = Extent::rectangle(width, height);
-		let coverage = Coverage {
-			channel: 0,
-			cutoff: 0.5,
-		};
+		let coverage = Coverage { channel: 0, cutoff: 0.5 };
 
 		let mut gpu_chain = vec![0; encoded_mip_chain_size(Formats::RGBA8, extent).unwrap()];
 		gpu_chain[..base.len()].copy_from_slice(&base);
@@ -2055,14 +2123,14 @@ mod tests {
 			.expect("GPU same-size prepare should submit");
 		generator.flush();
 		let gpu_same = gpu_same.await.unwrap().expect("GPU same-size prepare should finish");
-		let cpu_same = crate::processing::processors::flipbook::prepare_frame(
-			&straight_rgba,
-			src_extent,
-			src_extent,
-			std::alloc::Global,
-		);
+		let cpu_same =
+			crate::processing::processors::flipbook::prepare_frame(&straight_rgba, src_extent, src_extent, std::alloc::Global);
 		let base_blocks = (src_extent.width().div_ceil(4) * src_extent.height().div_ceil(4)) as usize;
-		let decoded_same = decode_image(src_extent.width(), src_extent.height(), &gpu_same.as_chunks::<16>().0[..base_blocks]);
+		let decoded_same = decode_image(
+			src_extent.width(),
+			src_extent.height(),
+			&gpu_same.as_chunks::<16>().0[..base_blocks],
+		);
 		let mut cpu_same_bc7 = vec![0u8; gpu_same.len()];
 		crate::resources::image::mips::encode_mip_chain_cpu(
 			Formats::BC7SRGB,
@@ -2079,7 +2147,10 @@ mod tests {
 			src_extent.height(),
 			&cpu_same_bc7.as_chunks::<16>().0[..base_blocks],
 		);
-		let (gpu_same_psnr, cpu_same_psnr) = (psnr(&cpu_same.data, &decoded_same, 4), psnr(&cpu_same.data, &cpu_decoded_same, 4));
+		let (gpu_same_psnr, cpu_same_psnr) = (
+			psnr(&cpu_same.data, &decoded_same, 4),
+			psnr(&cpu_same.data, &cpu_decoded_same, 4),
+		);
 		assert!(
 			gpu_same_psnr > cpu_same_psnr - 0.5,
 			"GPU premultiplied BC7 base level should match CPU prepare_frame ({gpu_same_psnr:.2} dB vs CPU {cpu_same_psnr:.2} dB)"
@@ -2113,12 +2184,8 @@ mod tests {
 			.expect("GPU resized prepare should submit");
 		generator.flush();
 		let gpu_resized = gpu_resized.await.unwrap().expect("GPU resized prepare should finish");
-		let cpu_resized = crate::processing::processors::flipbook::prepare_frame(
-			&straight_rgba,
-			src_extent,
-			dst_extent,
-			std::alloc::Global,
-		);
+		let cpu_resized =
+			crate::processing::processors::flipbook::prepare_frame(&straight_rgba, src_extent, dst_extent, std::alloc::Global);
 		let dst_blocks = (dst_extent.width().div_ceil(4) * dst_extent.height().div_ceil(4)) as usize;
 		let decoded_resized = decode_image(
 			dst_extent.width(),
@@ -2152,7 +2219,10 @@ mod tests {
 
 		// 3. Exact linear-light premultiply check on a uniform half-transparent red patch (lossless in BC7).
 		let uniform_bgra = [0u8, 0, 255, 128].repeat(16 * 16);
-		let mut lease = generator.acquire_upload(16, 16).await.expect("upload lease should be acquired");
+		let mut lease = generator
+			.acquire_upload(16, 16)
+			.await
+			.expect("upload lease should be acquired");
 		lease.write_compact(&uniform_bgra);
 		let gpu_uniform = generator
 			.submit_prepared_nonblocking(

@@ -8,23 +8,24 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use utils::{Glob, r#async::StreamExt, sync::Mutex};
 
+use crate::parameters::{Parameter, Parameters as _};
 use crate::tools::beld::{
 	OutputFormat, Payload, SourceDirectories,
 	commands::shared::{attach_trace, offload_file_operation, payload_format, plural, print_human, read_payload, write_json},
 	terminal::{self, StatusLine},
 	utils::{get_asset_manager, globs},
 };
-use crate::parameters::{Parameter, Parameters as _};
 use crate::{
 	ResourceId, SerializableResource,
 	asset::{
-		FileStorageBackend, Mounts, intercept::BakeInterceptor, manager::AssetManager, manager::LoadMessages, workers::AssetWorkers,
+		FileStorageBackend, Mounts, intercept::BakeInterceptor, manager::AssetManager, manager::LoadMessages,
+		workers::AssetWorkers,
 	},
-	resources::shading::material::MaterialModel,
-	tools::inspect::{Base64View, ResourceDocument, inspect_payload, inspect_resource},
 	resource::{
 		MemoryStorageBackend, ReDBStorageBackend, ReadStorageBackend, ResourceGpuCompressionPolicy, ResourceStorageMode,
 	},
+	resources::shading::material::MaterialModel,
+	tools::inspect::{Base64View, ResourceDocument, inspect_payload, inspect_resource},
 };
 
 /// Bakes selected source assets, or every discoverable asset when `ids` is empty.
@@ -116,12 +117,19 @@ pub async fn bake(
 	log_memory_budget(memory_budget);
 	// Every bake ends inside the call, so the store is closed once the manager is dropped below.
 	let failures = asset_manager.with_workers(async |workers| {
-		let mut failures = bake_ids(workers, ids, force, status).await;
-		// Wait for background `link()` bakes (e.g., level meshes and their materials) before assembling store-wide shaders.
-		workers.wait_idle().await;
-		failures.extend(bake_assembled(workers).await);
-		bake_thumbnails(workers).await;
-		failures
+		workers
+			.batch_flush(async || {
+				// Start GPU mip/block-encoder initialization and parallel kernel compilation immediately so it overlaps
+				// with early CPU shader and level bakes instead of stalling the first texture.
+				workers.prewarm_image_processor();
+				let mut failures = bake_ids(workers, ids, force, status).await;
+				// Wait for background `link()` bakes (e.g., level meshes and their materials) before assembling store-wide shaders.
+				workers.wait_idle().await;
+				failures.extend(bake_assembled(workers).await);
+				bake_thumbnails(workers).await;
+				failures
+			})
+			.await
 	});
 	report_duplicates(&asset_manager).await;
 	drop(asset_manager);
@@ -637,12 +645,45 @@ fn log_memory_budget(memory_budget: NonZeroUsize) {
 ///
 /// When standard error is a terminal, `status` shows a progress line instead of a message for each asset that starts or
 /// is current.
+/// Assigns a scheduling tier so heavy container roots (levels, models, images) start ahead of small shaders and
+/// pipelines, kicking off GPU texture baking and disk writes early to overlap them with CPU shader compilation.
+fn bake_priority(id: &str) -> u8 {
+	let ext = ResourceId::new(id).get_asset_type();
+	if ext.eq_ignore_ascii_case("level")
+		|| ext.eq_ignore_ascii_case("prefab")
+		|| ext.eq_ignore_ascii_case("gltf")
+		|| ext.eq_ignore_ascii_case("glb")
+		|| ext.eq_ignore_ascii_case("fbx")
+		|| ext.eq_ignore_ascii_case("obj")
+		|| ext.eq_ignore_ascii_case("usd")
+		|| ext.eq_ignore_ascii_case("usda")
+		|| ext.eq_ignore_ascii_case("usdc")
+		|| ext.eq_ignore_ascii_case("usdz")
+	{
+		0
+	} else if ext.eq_ignore_ascii_case("png")
+		|| ext.eq_ignore_ascii_case("jpg")
+		|| ext.eq_ignore_ascii_case("jpeg")
+		|| ext.eq_ignore_ascii_case("exr")
+		|| ext.eq_ignore_ascii_case("wav")
+		|| ext.eq_ignore_ascii_case("ogg")
+		|| ext.eq_ignore_ascii_case("mp4")
+		|| ext.eq_ignore_ascii_case("mov")
+		|| ext.eq_ignore_ascii_case("cube")
+	{
+		1
+	} else {
+		2
+	}
+}
+
 async fn bake_ids(
 	workers: &AssetWorkers<'_>,
-	ids: Vec<String>,
+	mut ids: Vec<String>,
 	force: bool,
 	status: &StatusLine,
 ) -> Vec<(String, LoadMessages)> {
+	ids.sort_by_key(|id| bake_priority(id));
 	let resource_count = ids.len();
 	let progress = terminal::width(&std::io::stderr()).map(|width| {
 		Mutex::new(Progress {

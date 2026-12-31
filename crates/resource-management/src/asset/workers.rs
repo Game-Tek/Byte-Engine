@@ -85,6 +85,15 @@ impl<'s> AssetWorkers<'s> {
 		self.active_tasks.wait_idle().await;
 	}
 
+	/// Eagerly starts the GPU image processor on a worker thread so device setup and compute kernel compilation
+	/// overlap with early CPU bakes instead of stalling the first texture.
+	#[cfg(feature = "beld")]
+	pub(crate) fn prewarm_image_processor(&self) {
+		drop(self.spawn(|workers| async move {
+			workers.manager.image_processor.prewarm();
+		}));
+	}
+
 	/// Runs `task` on a worker thread and returns the receiver of its result.
 	///
 	/// The task gets a handle of its own, so it can queue more work. Dropping the receiver doesn't stop the task: it

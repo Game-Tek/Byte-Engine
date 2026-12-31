@@ -4,12 +4,7 @@
 //! material mip generator ([`crate::resources::image::mips::gpu::MaterialMipGenerator`]) shares the compute context
 //! and kernel setup helpers below.
 
-use std::{
-	any::Any,
-	fmt,
-	sync::mpsc,
-	thread::JoinHandle,
-};
+use std::{any::Any, fmt, sync::mpsc, thread::JoinHandle};
 
 use ghi::{context::ContextCreate, device::Device as _};
 use utils::r#async::oneshot;
@@ -81,9 +76,7 @@ impl<S> WorkerThread<S> {
 
 	/// Returns the sender handle for submitting work to this thread.
 	pub(crate) fn sender(&self) -> &S {
-		self.sender
-			.as_ref()
-			.expect("WorkerThread::sender is only called before Drop")
+		self.sender.as_ref().expect("WorkerThread::sender is only called before Drop")
 	}
 
 	/// Creates a handle with no running thread, for tests simulating an unavailable worker.
@@ -342,6 +335,25 @@ pub(crate) struct ComputeKernel {
 	pub(crate) layout: ghi::DescriptorSetLayout,
 }
 
+/// Compiles a BESL compute kernel's source into its platform shader payload using shared `builtins`.
+///
+/// Pure CPU work that can run in parallel across scoped threads before [`build_compute_pipeline`] creates the GPU
+/// pipeline on the context's thread.
+pub(crate) fn compile_besl_compute_source(
+	builtins: &besl::Builtins,
+	label: &'static str,
+	source: &str,
+	workgroup: utils::Extent,
+) -> Result<ghi::resources::shader::CompiledShaderSource, GpuWorkerError> {
+	let mut program = besl::compile_to_besl(source, besl::Program::new(builtins)).map_err(|error| {
+		GpuWorkerError::ShaderCompilation(format!(
+			"BESL kernel '{label}' failed to parse or link. The most likely cause is invalid kernel source. Error: {error:?}"
+		))
+	})?;
+	let settings = crate::shader::ShaderGenerationSettings::compute(workgroup).name(label.to_string());
+	native_kernel_source(label, &settings, &mut program).map_err(GpuWorkerError::ShaderCompilation)
+}
+
 /// Compiles a BESL compute kernel for the active graphics backend and builds its pipeline.
 ///
 /// `resources` must describe every binding the kernel declares, and `workgroup` is the local size the kernel is
@@ -356,13 +368,7 @@ pub(crate) fn create_besl_compute_kernel(
 ) -> Result<ComputeKernel, GpuWorkerError> {
 	// The kernel is compiled once, so this compile owns the built-ins it links against.
 	let builtins = besl::Builtins::new();
-	let mut program = besl::compile_to_besl(source, besl::Program::new(&builtins)).map_err(|error| {
-		GpuWorkerError::ShaderCompilation(format!(
-			"BESL kernel '{label}' failed to parse or link. The most likely cause is invalid kernel source. Error: {error:?}"
-		))
-	})?;
-	let settings = crate::shader::ShaderGenerationSettings::compute(workgroup).name(label.to_string());
-	let compiled = native_kernel_source(label, &settings, &mut program).map_err(GpuWorkerError::ShaderCompilation)?;
+	let compiled = compile_besl_compute_source(&builtins, label, source, workgroup)?;
 	build_compute_pipeline(context, label, &compiled, resources, push_constant_size)
 }
 
@@ -405,7 +411,7 @@ fn native_kernel_source(
 
 /// Creates the shader and compute pipeline for compiled kernel source, whose `resources` form the one descriptor set
 /// the kernel reads.
-fn build_compute_pipeline(
+pub(crate) fn build_compute_pipeline(
 	context: &mut ghi::implementation::Context,
 	label: &'static str,
 	compiled: &ghi::resources::shader::CompiledShaderSource,
@@ -421,7 +427,10 @@ fn build_compute_pipeline(
 			[ghi::ShaderDescriptorSet::new(layout.clone())],
 		)
 		.map_err(|_| GpuWorkerError::ShaderCreation)?;
-	let push_constant_ranges = [ghi::resources::pipelines::PushConstantRange::new(0, push_constant_size as u32)];
+	let push_constant_ranges = [ghi::resources::pipelines::PushConstantRange::new(
+		0,
+		push_constant_size as u32,
+	)];
 
 	// Named through `ContextCreate`: on DX12 the context also implements `Device`, which has a method of the same name.
 	let pipeline = ContextCreate::create_compute_pipeline(

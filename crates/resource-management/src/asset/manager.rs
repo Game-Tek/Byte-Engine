@@ -164,7 +164,10 @@ pub(crate) enum BakeOutcome {
 
 /// Returns the ID of the file that holds the settings of the asset `id`: its sidecar, or a mesh part's own file.
 fn settings_file(id: &str) -> String {
-	if ResourceId::new(id).get_asset_type().eq_ignore_ascii_case(gltf::MESH_PART_ASSET_TYPE) {
+	if ResourceId::new(id)
+		.get_asset_type()
+		.eq_ignore_ascii_case(gltf::MESH_PART_ASSET_TYPE)
+	{
 		return id.to_string();
 	}
 	format!("{id}.bead")
@@ -538,7 +541,7 @@ impl AssetManager {
 				|| !candidates.iter().any(|class| classes.contains(class))
 				|| self.is_excluded(id)
 				// A file stored as another class, such as a model that holds only an animation, isn't what was asked for.
-				|| self.resource_storage_backend.read(ResourceId::new(id)).await.is_some()
+				|| self.resource_storage_backend.read_metadata(ResourceId::new(id)).await.is_some()
 			{
 				continue;
 			}
@@ -652,7 +655,14 @@ impl AssetManager {
 		} else {
 			Some(self.changed_settings(id, changes).await?)
 		};
-		gltf::describe_model(self.storage_backend.as_ref(), ResourceId::new(id), own, self.ignored_settings(id), variants).await
+		gltf::describe_model(
+			self.storage_backend.as_ref(),
+			ResourceId::new(id),
+			own,
+			self.ignored_settings(id),
+			variants,
+		)
+		.await
 	}
 
 	/// Makes `changes` to the settings of the image, model, or mesh part `id`, in order and in one write.
@@ -951,7 +961,13 @@ impl<'s> AssetWorkers<'s> {
 			.await
 			.is_ok();
 
-		if current && let Some((resource, _)) = self.manager.resource_storage_backend.read(ResourceId::new(&id)).await {
+		if current
+			&& let Some(resource) = self
+				.manager
+				.resource_storage_backend
+				.read_metadata(ResourceId::new(&id))
+				.await
+		{
 			let mut hot_reload = self.manager.hot_reload.lock();
 			let hot_reload = &mut *hot_reload;
 
@@ -1140,6 +1156,17 @@ impl<'s> AssetWorkers<'s> {
 			.is_some_and(|(_, checked_at, _)| checked_at.is_some_and(|checked_at| checked_at < generation))
 	}
 
+	/// Runs `body` inside one shared flush scope so intermediate root completions (such as between `bake_ids` and
+	/// `bake_assembled`) do not trigger a premature durable `persist()` before the entire batch finishes.
+	pub async fn batch_flush<T>(&self, body: impl AsyncFnOnce() -> T) -> T {
+		let root = RootInFlight::enter(self);
+		let result = body().await;
+		if let Some(flushed) = root.leave() {
+			let _ = flushed.await;
+		}
+		result
+	}
+
 	/// Persists stored resources on a worker so abandoned callers still flush before workers stop (crash before flush rolls back cleanly).
 	fn flush(&self) -> utils::r#async::oneshot::Receiver<()> {
 		self.spawn(|workers| async move {
@@ -1181,10 +1208,14 @@ impl<'s> AssetWorkers<'s> {
 			async move {
 				// The dispatch is boxed because a freshness check that runs a query re-enters the dispatcher.
 				let baked = Box::pin(self.dispatch_bake_in_scope(&id, BakeMode::IfStale, origin)).await;
-				let stored = self.manager.resource_storage_backend.read(ResourceId::new(&id)).await;
+				let stored = self
+					.manager
+					.resource_storage_backend
+					.read_metadata(ResourceId::new(&id))
+					.await;
 
 				match (baked, stored) {
-					(Ok(_), Some((resource, _))) => Some((id, resource_fingerprint(&resource))),
+					(Ok(_), Some(resource)) => Some((id, resource_fingerprint(&resource))),
 					(Ok(_), None) => None,
 					(Err(_), _) => {
 						let base = ResourceId::new(&id).get_base();
@@ -1348,7 +1379,11 @@ impl<'s> AssetWorkers<'s> {
 		);
 
 		// Only bakes of `id` change its outputs, and one runs at a time.
-		let previous = self.manager.read_provenance(id.as_ref()).map(|provenance| provenance.outputs).unwrap_or_default();
+		let previous = self
+			.manager
+			.read_provenance(id.as_ref())
+			.map(|provenance| provenance.outputs)
+			.unwrap_or_default();
 		for output in previous.iter().filter(|output| outputs.binary_search(output).is_err()) {
 			self.manager.release_output(id.as_ref(), output).await;
 		}
@@ -2011,7 +2046,7 @@ use super::{
 };
 use crate::asset::settings::SettingChange;
 use crate::{
-	Model, PostProcess, ProcessedAsset, Link,
+	Link, Model, PostProcess, ProcessedAsset,
 	asset::{
 		self, ResourceId,
 		handler::{

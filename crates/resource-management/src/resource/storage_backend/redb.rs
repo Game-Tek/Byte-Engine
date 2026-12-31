@@ -10,8 +10,10 @@
 )]
 
 mod packed_allocator;
+mod write_behind;
 
 pub use packed_allocator::PackedFragmentation;
+use write_behind::WriteBehind;
 
 /// Persistent storage for baked resource metadata and payloads.
 ///
@@ -30,6 +32,8 @@ pub struct ReDBStorageBackend {
 	next_staging_file: AtomicU64,
 	/// Payload files published since the last durable commit, synced by [`Self::sync_payloads`] before committing.
 	unsynced_payloads: Mutex<Vec<std::path::PathBuf>>,
+	/// Bounded background payload writer decoupling CPU/GPU baking from slow disk writes.
+	write_behind: Option<WriteBehind>,
 	/// Bounded pool of single-threaded DirectStorage GDeflate codecs reused across concurrent texture stores so codecs
 	/// and DirectStorage DLLs are not recreated per texture, and concurrent offloaded encodes never oversubscribe CPU
 	/// cores or starve GPU submission / decoding.
@@ -142,7 +146,14 @@ impl ReDBStorageBackend {
 			.map_err(|error| store_open_error(&base_path, "read 'resources.db'", error))?;
 		let settings = read_persisted_settings(&read, &base_path)?;
 		drop(read);
-		Ok(Self::from_parts(RedbDatabase::ReadOnly(db), base_path, settings, None, false))
+		Ok(Self::from_parts(
+			RedbDatabase::ReadOnly(db),
+			base_path,
+			settings,
+			None,
+			None,
+			false,
+		))
 	}
 
 	/// Opens a writable resource store, selecting `requested_mode` (default [`ResourceStorageMode::Files`] for new
@@ -250,11 +261,22 @@ impl ReDBStorageBackend {
 			}
 		};
 
+		let write_behind = match settings.storage_mode {
+			ResourceStorageMode::Files => WriteBehind::new_files(),
+			ResourceStorageMode::Packed => WriteBehind::new_packed(base_path.join(PACKED_RESOURCES_FILE)),
+		}
+		.map_err(|reason| ResourceStoreOpenError::Io {
+			path: base_path.clone(),
+			action: "start the background resource writer",
+			source: std::io::Error::other(reason),
+		})?;
+
 		Ok(Self::from_parts(
 			RedbDatabase::Writable(writable_db),
 			base_path,
 			settings,
 			packed_allocator,
+			Some(write_behind),
 			opened_empty,
 		))
 	}
@@ -264,6 +286,7 @@ impl ReDBStorageBackend {
 		base_path: std::path::PathBuf,
 		settings: ResourceStorageSettings,
 		packed_allocator: Option<PackedResourceAllocator>,
+		write_behind: Option<WriteBehind>,
 		opened_empty: bool,
 	) -> Self {
 		let packed_file = (settings.storage_mode == ResourceStorageMode::Packed)
@@ -290,6 +313,7 @@ impl ReDBStorageBackend {
 			opened_empty,
 			next_staging_file: AtomicU64::new(0),
 			unsynced_payloads: Mutex::new(Vec::new()),
+			write_behind,
 			#[cfg(all(target_os = "windows", feature = "gpu-processing"))]
 			gdeflate_pool,
 		}
@@ -312,6 +336,11 @@ impl ReDBStorageBackend {
 	/// Syncs payloads published since the last durable commit so no committed record outlives its payload on crash.
 	async fn sync_payloads(&self) -> Result<(), String> {
 		use utils::r#async::stream::{self, TryStreamExt as _};
+
+		if let Some(write_behind) = &self.write_behind {
+			let written = write_behind.drain().await?;
+			self.unsynced_payloads.lock().unwrap().extend(written);
+		}
 
 		let mut paths = std::mem::take(&mut *self.unsynced_payloads.lock().unwrap());
 		if self.storage_mode == ResourceStorageMode::Packed {
@@ -358,12 +387,7 @@ impl ReDBStorageBackend {
 			// Write-only without an upfront `set_len`: on APFS/NTFS a separate ftruncate adds a blocking syscall per
 			// resource without preallocating extents, while `ResourceWriter::finish` still enforces exact written size
 			// and `StagedResourceFile::drop` deletes incomplete files on error.
-			let file = match compio::fs::OpenOptions::new()
-				.create_new(true)
-				.write(true)
-				.open(&path)
-				.await
-			{
+			let file = match compio::fs::OpenOptions::new().create_new(true).write(true).open(&path).await {
 				Ok(file) => file,
 				Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
 				Err(error) => {
@@ -420,6 +444,9 @@ impl ReDBStorageBackend {
 				resource.encoding(),
 				0,
 			)));
+		}
+		if let Some(write_behind) = &self.write_behind {
+			write_behind.wait_for(id).await;
 		}
 		let (file, file_size, offset) = match self.storage_mode {
 			ResourceStorageMode::Files => {
@@ -550,6 +577,9 @@ impl ReDBStorageBackend {
 	/// Measures store files and (in packed mode) pack fragmentation; compare [`StorageUsage::payload_files`] with
 	/// [`ReadStorageBackend::list`] to find orphaned payloads. Blocks on directory and metadata reads.
 	pub fn usage(&self) -> Result<StorageUsage, String> {
+		if let Some(write_behind) = &self.write_behind {
+			write_behind.drain_blocking();
+		}
 		let usage_error = |action: &str, error: &dyn std::fmt::Display| {
 			format!(
 				"Failed to measure the resource store: could not {action}. The most likely cause is that '{}' can't be read. Error: {error}",
@@ -932,10 +962,7 @@ impl ReadStorageBackend for ReDBStorageBackend {
 		})
 	}
 
-	fn read<'a>(
-		&'a self,
-		id: crate::ResourceId<'a>,
-	) -> BoxedFuture<'a, Option<(SerializableResource, MultiResourceReader)>> {
+	fn read<'a>(&'a self, id: crate::ResourceId<'a>) -> BoxedFuture<'a, Option<(SerializableResource, MultiResourceReader)>> {
 		Box::pin(self.read_resource(ResourceId::from(id.as_ref())))
 	}
 
@@ -1093,6 +1120,9 @@ impl ReadStorageBackend for ReDBStorageBackend {
 impl WriteStorageBackend for ReDBStorageBackend {
 	fn clear(&self) -> BoxedFuture<'_, Result<(), String>> {
 		Box::pin(async {
+			if let Some(write_behind) = &self.write_behind {
+				let _ = write_behind.drain().await;
+			}
 			let payload_paths = if self.storage_mode == ResourceStorageMode::Files {
 				discover_resource_payload_paths(self.base_path.clone()).await?
 			} else {
@@ -1156,26 +1186,26 @@ impl WriteStorageBackend for ReDBStorageBackend {
 		}
 
 		Box::pin(async move {
-			let prepared = crate::resource::compression::prepare(
+			let (payload, decoded_size, hash, raw_encoding) = match crate::resource::compression::prepare(
 				data,
 				resource.streams.as_deref(),
 				self.cpu_compression_policy(&resource),
-			);
-			let transaction = if let Some(prepared) = prepared {
-				let mut transaction = self
-					.begin_resource(crate::ResourceId::new(resource.id()), prepared.bytes.len())
-					.await?
-					.with_compressed_payload(prepared.decoded_size, prepared.decoded_hash);
-				let compio::buf::BufResult(result, _) =
-					compio::io::AsyncWriteExt::write_all(&mut transaction, prepared.bytes).await;
-				result.map_err(|_| ())?;
-				transaction
-			} else {
-				let mut transaction = self.begin_resource(crate::ResourceId::new(resource.id()), data.len()).await?;
-				transaction.write_all(data).await.map_err(|_| ())?;
-				transaction
+			) {
+				Some(prepared) => (
+					prepared.bytes,
+					prepared.decoded_size,
+					prepared.decoded_hash,
+					ResourcePayloadEncoding::Cpu,
+				),
+				None => (
+					data.to_vec(),
+					data.len(),
+					crate::resource::compression::payload_hash(data),
+					ResourcePayloadEncoding::Raw,
+				),
 			};
-			transaction.commit(resource, allocator).await
+			self.store_prepared(resource, payload, decoded_size, hash, raw_encoding, allocator)
+				.await
 		})
 	}
 
@@ -1194,15 +1224,25 @@ impl WriteStorageBackend for ReDBStorageBackend {
 		}
 
 		Box::pin(async move {
-			let id = crate::ResourceId::new(resource.id());
-			let transaction = super::write_complete_owned_resource(
-				data,
+			let (payload, decoded_size, hash, raw_encoding) = match crate::resource::compression::prepare(
+				&data,
 				resource.streams.as_deref(),
 				self.cpu_compression_policy(&resource),
-				|size| self.begin_resource(id, size),
-			)
-			.await?;
-			transaction.commit(resource, allocator).await
+			) {
+				Some(prepared) => (
+					prepared.bytes,
+					prepared.decoded_size,
+					prepared.decoded_hash,
+					ResourcePayloadEncoding::Cpu,
+				),
+				None => {
+					let decoded_size = data.len();
+					let hash = crate::resource::compression::payload_hash(&data);
+					(data, decoded_size, hash, ResourcePayloadEncoding::Raw)
+				}
+			};
+			self.store_prepared(resource, payload, decoded_size, hash, raw_encoding, allocator)
+				.await
 		})
 	}
 
@@ -1214,6 +1254,10 @@ impl WriteStorageBackend for ReDBStorageBackend {
 		let resource_id = ResourceId::from(id.as_ref());
 		Box::pin(async move {
 			let (writer, reservation) = match self.storage_mode {
+				ResourceStorageMode::Files if size == 0 => {
+					self.writable_db().ok_or(())?;
+					(ResourceWriter::memory(0)?, None)
+				}
 				ResourceStorageMode::Files => (self.reserve_staged_file(resource_id, size).await?, None),
 				ResourceStorageMode::Packed => {
 					let (writer, reservation) = self.reserve_packed_file(size).await?;
@@ -1347,17 +1391,19 @@ impl ResourceTransactionCommit for ReDBStorageBackend {
 						return Err(());
 					}
 					let destination = resource_payload_path(&self.base_path, resource_id.0, hash, encoding);
-					let stored_size = match encoding {
+					match encoding {
 						ResourcePayloadEncoding::MetalIoLz4 | ResourcePayloadEncoding::DirectStorageGDeflate => {
-							output.persist_compressed_file(&destination, encoding, &resource)?
+							let written = output.persist_compressed_file(&destination, encoding, &resource)?;
+							self.unsynced_payloads.lock().unwrap().push(destination);
+							written
 						}
+						ResourcePayloadEncoding::Raw | ResourcePayloadEncoding::Cpu if prepared_stored_size == 0 => 0,
 						ResourcePayloadEncoding::Raw | ResourcePayloadEncoding::Cpu => {
 							output.persist_staged_file(&destination)?;
+							self.unsynced_payloads.lock().unwrap().push(destination);
 							prepared_stored_size
 						}
-					};
-					self.unsynced_payloads.lock().unwrap().push(destination);
-					stored_size
+					}
 				}
 				ResourceStorageMode::Packed => {
 					if packed_range.is_none() || encoding.is_gpu_backed() {
@@ -1543,6 +1589,114 @@ impl ReDBStorageBackend {
 		)?;
 		let mut committed = self.commit_prepared_metadata(vec![record])?;
 		committed.pop().ok_or(())
+	}
+
+	/// Routes a prepared payload through the bounded background writer when possible, or falls back to a direct
+	/// staging transaction for GPU-backed encodings (such as Metal I/O LZ4).
+	async fn store_prepared(
+		&self,
+		resource: ProcessedAsset,
+		payload: Vec<u8>,
+		decoded_size: usize,
+		hash: u64,
+		raw_encoding: ResourcePayloadEncoding,
+		allocator: &dyn std::alloc::Allocator,
+	) -> Result<SerializableResource, ()> {
+		let encoding = self.payload_encoding_for(&resource, raw_encoding);
+		if !encoding.is_gpu_backed() && self.write_behind.is_some() {
+			return self
+				.store_via_write_behind(resource, payload, decoded_size, hash, encoding, allocator)
+				.await;
+		}
+		let id = crate::ResourceId::new(resource.id());
+		let mut transaction = self.begin_resource(id, payload.len()).await?;
+		if raw_encoding == ResourcePayloadEncoding::Cpu {
+			transaction = transaction.with_compressed_payload(decoded_size, hash);
+		}
+		let compio::buf::BufResult(result, _) = compio::io::AsyncWriteExt::write_all(&mut transaction, payload).await;
+		result.map_err(|_| ())?;
+		transaction.commit(resource, allocator).await
+	}
+
+	/// Enqueues an already-prepared payload onto the bounded background writer and publishes its metadata immediately so
+	/// CPU/GPU asset workers keep baking while slow storage drains in parallel.
+	async fn store_via_write_behind(
+		&self,
+		mut resource: ProcessedAsset,
+		payload: Vec<u8>,
+		decoded_size: usize,
+		hash: u64,
+		encoding: ResourcePayloadEncoding,
+		allocator: &dyn std::alloc::Allocator,
+	) -> Result<SerializableResource, ()> {
+		self.writable_db().ok_or(())?;
+		let write_behind = self.write_behind.as_ref().ok_or(())?;
+		let resource_id = ResourceId::from(resource.id());
+		let stored_size = payload.len();
+
+		let packed_range = match self.storage_mode {
+			ResourceStorageMode::Files => {
+				if stored_size > 0 {
+					let sequence = self.next_staging_file.fetch_add(1, Ordering::Relaxed);
+					let staging_path = self.base_path.join(format!(
+						"{STAGED_RESOURCE_FILE_PREFIX}-{resource_id}-{}-{sequence}.tmp",
+						std::process::id()
+					));
+					let destination = resource_payload_path(&self.base_path, resource_id.0, hash, encoding);
+					write_behind
+						.enqueue_file(resource_id.0, staging_path, destination, payload)
+						.await?;
+				}
+				None
+			}
+			ResourceStorageMode::Packed => {
+				let packed_allocator = self.packed_allocator.as_ref().ok_or(())?;
+				let range = packed_allocator
+					.reserve(u64::try_from(stored_size).map_err(|_| ())?)
+					.map_err(|error| log::error!("{error}"))?;
+				if stored_size > 0
+					&& write_behind
+						.enqueue_packed(resource_id.0, range.offset, payload)
+						.await
+						.is_err()
+				{
+					packed_allocator.abort(range);
+					return Err(());
+				}
+				Some(range)
+			}
+		};
+
+		let producer = resource.take_producer();
+		let record = PreparedMetadataRecord::new(
+			resource_id,
+			packed_range,
+			producer,
+			resource,
+			hash,
+			decoded_size,
+			stored_size,
+			encoding,
+			allocator,
+		);
+		let record = match record {
+			Ok(record) => record,
+			Err(()) => {
+				if let (Some(allocator), Some(range)) = (&self.packed_allocator, packed_range) {
+					allocator.abort(range);
+				}
+				return Err(());
+			}
+		};
+		match self.commit_prepared_metadata(vec![record]) {
+			Ok(mut committed) => committed.pop().ok_or(()),
+			Err(()) => {
+				if let (Some(allocator), Some(range)) = (&self.packed_allocator, packed_range) {
+					allocator.abort(range);
+				}
+				Err(())
+			}
+		}
 	}
 
 	/// Publishes prepared resource metadata, indexes, packed offsets, and provenance links in one deferred write.

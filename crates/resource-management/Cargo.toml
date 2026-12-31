@@ -41,6 +41,7 @@ ghi = { package = "byte-engine-ghi", path = "../ghi", version = "0.2.0", optiona
 bytemuck = { version = "1.25.0", features = ["derive", "min_const_generics"] }
 
 png = "0.18.0"
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
 ttf-parser = { version = "0.21.1", default-features = false }
 usvg = { version = "0.50.0", default-features = false }
 tiny-skia-path = "0.12.0"

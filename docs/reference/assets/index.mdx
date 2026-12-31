@@ -136,6 +136,9 @@ source is written inside a project, since it names the project's own assets.
 | Files that come with it | Keep their places relative to the file. One that's missing, or outside the file's folder, keeps the file from being added. |
 | Existing files | The same contents are left alone. Other contents are replaced only when the user says so. |
 
+A dropped ZIP archive follows the same rules as a folder. It must contain unique relative paths without symbolic links
+or parent directory segments. Each imported file can contain up to 1 GiB of uncompressed data.
+
 A dropped folder includes models in its subfolders. When the folder contains models, only the models and their
 companion files are included. A folder without models includes each supported file. Hidden entries and symbolic
 links inside folders are excluded.
@@ -145,6 +148,9 @@ links inside folders are excluded.
 | FBX files with the same name followed by a separator, `LOD`, and a number | One model. The lowest number identifies the primary file. The other files are [authored detail levels](#authored-detail-levels). The separator can be a space, underscore, hyphen, or period. |
 | A model with texture bindings | An editable [material variant](/docs/reference/assets/bema#variant-files) for each textured material with a unique name and no explicit binding. Existing bindings take precedence. |
 | A single unbound material without textures and a matching base color map | A surface material and an editable variant with the matching maps. |
+
+Megascans FBX variants with a suffix from `_VarA` through `_VarZ` before the detail level each form a separate model.
+They share maps named with the asset ID, resolution, and map name, separated by underscores. Billboard maps are excluded.
 
 Matching maps share the model name without its detail level, followed by a separator and a map name.
 Map names include `Albedo`, `Diffuse`, `BaseColor`, `Base Color`, `Normal`, `Metallic`, `Roughness`, `AO`, and `Emissive`.

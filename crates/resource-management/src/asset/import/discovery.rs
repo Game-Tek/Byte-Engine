@@ -8,6 +8,7 @@ use crate::processing::processors::image::{Semantic, guess_semantic_from_name, r
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportPlan {
 	pub(super) file: PathBuf,
+	pub(super) archive: Option<PathBuf>,
 	pub(super) levels: Vec<(String, bool)>,
 	pub(super) pattern: Option<String>,
 	pub(super) maps: Vec<TextureChoice>,
@@ -72,10 +73,6 @@ fn contents(path: PathBuf) -> std::io::Result<Vec<PathBuf>> {
 			}
 		}
 	}
-	if files.iter().any(|file| model(file)) {
-		files.retain(|file| model(file));
-	}
-	files.sort();
 	Ok(files)
 }
 
@@ -129,16 +126,29 @@ fn texture(name: &str, base: &str) -> Option<&'static str> {
 }
 
 /// Finds the finest available FBX and its coarser siblings. Other formats have no authored level reader.
-fn siblings(file: PathBuf) -> std::io::Result<ImportPlan> {
+fn siblings(file: PathBuf, files: Option<&[PathBuf]>) -> std::io::Result<ImportPlan> {
 	let mut found = ImportPlan::single(file);
 	let file = &found.file;
 	let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
 	let ext = file.extension().and_then(|s| s.to_str()).unwrap_or_default();
 	let lod = level(stem);
 	let base = lod.map_or(stem, |(base, ..)| base);
+	// Megascans plant variants share the asset's resolution-tagged maps, but each has its own LOD chain.
+	let shared = base.rsplit_once("_Var").filter(|(id, variant)| {
+		ext.eq_ignore_ascii_case("fbx")
+			&& lod.is_some()
+			&& !id.is_empty()
+			&& !id.contains('_')
+			&& variant.len() == 1
+			&& variant.as_bytes()[0].is_ascii_uppercase()
+	});
 	let mut levels = Vec::new();
 	let mut add_map = |name: &str, directory: &str| {
-		if let Some(role) = texture(name, base) {
+		if let Some(role) = texture(name, base).or_else(|| {
+			let (id, _) = shared?;
+			let (size, _) = name.strip_prefix(id)?.strip_prefix('_')?.split_once('_')?;
+			resolution(size).then(|| texture(name, id))?
+		}) {
 			let path = format!("{directory}{name}");
 			if let Some(map) = found.maps.iter_mut().find(|map| map.role == role) {
 				map.candidates.push(path);
@@ -153,24 +163,9 @@ fn siblings(file: PathBuf) -> std::io::Result<ImportPlan> {
 		}
 	};
 	let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-	for entry in std::fs::read_dir(folder)? {
-		let entry = entry?;
-		let Ok(name) = entry.file_name().into_string() else { continue };
-		let kind = entry.file_type()?;
-		if kind.is_dir() && (name.eq_ignore_ascii_case("textures") || name.eq_ignore_ascii_case("maps")) {
-			let directory = format!("{name}/");
-			for child in std::fs::read_dir(entry.path())? {
-				let child = child?;
-				if let Some(file) = child.file_name().to_str()
-					&& !file.contains(RESERVED)
-					&& child.file_type()?.is_file()
-				{
-					add_map(file, &directory);
-				}
-			}
-		}
-		if name.contains(RESERVED) || !kind.is_file() {
-			continue;
+	let mut visit = |name: &str, directory: &str| {
+		if !directory.is_empty() {
+			return add_map(name, directory);
 		}
 		if let Some((_, marker, digits)) = lod
 			&& ext.eq_ignore_ascii_case("fbx")
@@ -181,9 +176,41 @@ fn siblings(file: PathBuf) -> std::io::Result<ImportPlan> {
 			&& marker == other_marker
 			&& (digits.len() == number.len() || (!digits.starts_with('0') || digits == "0") && !number.starts_with('0'))
 		{
-			levels.push((number.parse::<u32>().unwrap(), name));
+			levels.push((number.parse::<u32>().unwrap(), name.to_owned()));
 		} else {
-			add_map(&name, "");
+			add_map(name, "");
+		}
+	};
+	let maps = |name: &str| name.eq_ignore_ascii_case("textures") || name.eq_ignore_ascii_case("maps");
+	if let Some(files) = files {
+		for path in files {
+			let Ok(relative) = path.strip_prefix(folder) else { continue };
+			let Some(name) = relative.to_str() else { continue };
+			match name.split_once('/') {
+				None => visit(name, ""),
+				Some((dir, child)) if maps(dir) && !child.contains('/') => visit(child, &name[..=dir.len()]),
+				_ => {}
+			}
+		}
+	} else {
+		for entry in std::fs::read_dir(folder)? {
+			let entry = entry?;
+			let Ok(name) = entry.file_name().into_string() else { continue };
+			let kind = entry.file_type()?;
+			if kind.is_dir() && maps(&name) {
+				let directory = format!("{name}/");
+				for child in std::fs::read_dir(entry.path())? {
+					let child = child?;
+					if let Some(file) = child.file_name().to_str()
+						&& !file.contains(RESERVED)
+						&& child.file_type()?.is_file()
+					{
+						visit(file, &directory);
+					}
+				}
+			} else if kind.is_file() && !name.contains(RESERVED) {
+				visit(&name, "");
+			}
 		}
 	}
 	found.maps.sort_unstable_by_key(|map| map.role);
@@ -204,17 +231,34 @@ fn siblings(file: PathBuf) -> std::io::Result<ImportPlan> {
 }
 
 impl AssetManager {
-	/// Checks a dropped file or folder. Each result names one primary file to review before [`Self::import_plan`].
+	/// Checks a dropped file, folder, or ZIP archive. Each result names one primary file to review before [`Self::import_plan`].
 	/// A damaged asset leaves the other results available.
 	pub async fn check_drop(&self, path: &Path) -> Result<DropCheck, String> {
-		let files = offloaded(path, contents).await?;
+		let zipped = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+		let mut files = if zipped {
+			offloaded(path, archive::contents).await?
+		} else {
+			offloaded(path, contents).await?
+		};
+		files.sort();
+		let models = files.iter().any(|file| model(file));
 		let mut results = Vec::new();
 		let mut seen = HashSet::new();
-		for file in files {
-			if seen.contains(&file) || (file != path && self.importer(&file).is_err()) {
+		for file in &files {
+			if (models && !model(file)) || seen.contains(file) || (file != path && self.importer(file).is_err()) {
 				continue;
 			}
-			let mut group = ImportPlan::for_file(&file).await?;
+			let mut group = if zipped {
+				let mut group = if models {
+					siblings(file.clone(), Some(&files)).map_err(|e| e.to_string())?
+				} else {
+					ImportPlan::single(file.clone())
+				};
+				group.archive = Some(path.to_owned());
+				group
+			} else {
+				ImportPlan::for_file(file).await?
+			};
 			if !seen.insert(group.file.clone()) {
 				continue;
 			}
@@ -236,6 +280,7 @@ impl ImportPlan {
 	fn single(file: PathBuf) -> Self {
 		Self {
 			file,
+			archive: None,
 			levels: Vec::new(),
 			pattern: None,
 			maps: Vec::new(),
@@ -245,7 +290,7 @@ impl ImportPlan {
 	/// Keeps individual non-model imports independent of the directory contents.
 	pub(super) async fn for_file(file: &Path) -> Result<Self, String> {
 		if model(file) {
-			offloaded(file, siblings).await
+			offloaded(file, |path| siblings(path, None)).await
 		} else {
 			Ok(Self::single(file.to_owned()))
 		}

@@ -554,3 +554,7 @@ Deferred on 2026-12-30 while packaging a standalone portable editor application 
 
 - Gate live asset management (`AssetManager`, `ResourceManager::hosted`, `ThumbnailAssetHandler`, asset import, and `.level` saving) behind an explicit Cargo feature instead of `#[cfg(debug_assertions)]`. Today a fast editor bundle (`[profile.editor]` inheriting `release` with `debug-assertions = true`) keeps debug assertions and integer overflow checks live across the dependency graph on designer machines, and `crates/ghi/src/backends/dx12/device.rs` keeps DRED auto-breadcrumbs enabled whenever `cfg!(debug_assertions)` is set even if `render.debug = false`.
 - Suppress or defer the harmless frame-0 `UI font 'editor-values' isn't loaded, so its text uses the default font` warning while `editor::install`'s fonts are still loading asynchronously on the loading thread (`crates/byte-engine/src/editor/kit/theme.rs`).
+
+## Billboard imports (deferred)
+
+- Add billboard support for Megascans assets. Match billboard textures to their billboard geometry and keep them separate from the mesh material.

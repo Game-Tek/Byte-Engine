@@ -9,14 +9,15 @@
 //! Which files can come, and which others each needs, is up to the handler that bakes them; see
 //! [`AssetHandler::imports`](super::handler::AssetHandler::imports).
 
+mod archive;
 mod discovery;
-
-pub use discovery::{ImportPlan, TextureChoice};
 
 use std::{
 	collections::HashSet,
 	path::{Path, PathBuf},
 };
+
+pub use discovery::{ImportPlan, TextureChoice};
 
 use super::{
 	ResourceId,
@@ -115,9 +116,13 @@ pub(crate) struct TextureVariant {
 }
 
 impl AssetManager {
-	/// Lists the extensions, in lowercase, of the files [`Self::import_file`] takes, as the installed handlers name them.
+	/// Lists the extensions, in lowercase, accepted by [`Self::check_drop`].
 	pub fn imported_extensions(&self) -> Vec<&'static str> {
-		self.handlers().flat_map(|handler| handler.imports()).copied().collect()
+		let mut extensions: Vec<_> = self.handlers().flat_map(|handler| handler.imports()).copied().collect();
+		if !extensions.is_empty() {
+			extensions.push("zip");
+		}
+		extensions
 	}
 
 	/// Reads the file at `file`, from outside the project, and checks that the files it names are there. Writes nothing,
@@ -133,7 +138,7 @@ impl AssetManager {
 		let mut check = FileCheck {
 			materials: Vec::new(),
 			holds: Vec::new(),
-			bytes: read_size(file).await?,
+			bytes: group.size(file).await?,
 			files: Vec::new(),
 		};
 		let mut seen = HashSet::from([name.clone()]);
@@ -144,13 +149,13 @@ impl AssetManager {
 				continue;
 			}
 			let path = file.with_file_name(level);
-			check.bytes += read_size(&path).await?;
+			check.bytes += group.size(&path).await?;
 			seen.insert(level.clone());
 			check.files.push(level.clone());
 			unread.push((level.clone(), path));
 		}
 		while let Some((namer, path)) = unread.pop() {
-			let bytes = offloaded(&path, std::fs::read).await?;
+			let bytes = group.read(&path).await?;
 			let outline = handler
 				.outline(ResourceId::new(&namer), &bytes)
 				.map_err(|problem| format!("'{}' was not added. {problem}", path.display()))?;
@@ -166,7 +171,7 @@ impl AssetManager {
 					continue;
 				}
 				let path = file.with_file_name(&relative);
-				check.bytes += read_size(&path).await?;
+				check.bytes += group.size(&path).await?;
 				// A companion file, such as a stage layer or material library, may name more.
 				if handler.reads_dependencies(ResourceId::new(&relative).get_asset_type()) {
 					unread.push((relative.clone(), path));
@@ -193,7 +198,7 @@ impl AssetManager {
 			.retain(|map| !map.candidates().iter().any(|path| seen.contains(path)));
 		for (_, map) in group.selected_maps() {
 			if seen.insert(map.to_owned()) {
-				check.bytes += read_size(&file.with_file_name(map)).await?;
+				check.bytes += group.size(&file.with_file_name(map)).await?;
 				check.files.push(map.to_owned());
 			}
 		}
@@ -243,7 +248,7 @@ impl AssetManager {
 		for (target, path) in targets {
 			let existing = existing(&target);
 			if let Some(existing) = &existing {
-				if *existing == target && self.read_source(existing).await? == offloaded(&path, std::fs::read).await? {
+				if *existing == target && self.read_source(existing).await? == group.read(&path).await? {
 					continue;
 				}
 				taken.push(existing.clone());
@@ -260,7 +265,7 @@ impl AssetManager {
 
 		let mut created: Vec<String> = Vec::new();
 		for (target, path, new) in writes {
-			let written = match offloaded(&path, std::fs::read).await {
+			let written = match group.read(&path).await {
 				Ok(bytes) => self.write_source(&target, &bytes).await,
 				Err(error) => Err(error),
 			};
@@ -504,13 +509,11 @@ fn path_beside(namer: &str, named: &str) -> Option<String> {
 	(path.split('/').next() != Some("..")).then_some(path)
 }
 
-/// Returns how many bytes the file at `path` takes, without blocking the runtime.
-async fn read_size(path: &Path) -> Result<u64, String> {
-	offloaded(path, |path| std::fs::metadata(path).map(|metadata| metadata.len())).await
-}
-
 /// Runs `work` on the file at `path`, outside the asset directory, without blocking the runtime.
-async fn offloaded<T: Send + 'static>(path: &Path, work: fn(PathBuf) -> std::io::Result<T>) -> Result<T, String> {
+async fn offloaded<T: Send + 'static>(
+	path: &Path,
+	work: impl FnOnce(PathBuf) -> std::io::Result<T> + Send + 'static,
+) -> Result<T, String> {
 	let owned = path.to_path_buf();
 	let done = match crate::r#async::offload(move || work(owned)).await {
 		Ok(done) => done,
@@ -580,6 +583,61 @@ mod tests {
 		fn drop(&mut self) {
 			let _ = std::fs::remove_dir_all(&self.directory);
 		}
+	}
+
+	/// Build an ordinary compressed export with the same relative names as a downloaded bundle.
+	fn bundle(project: &Project, entries: &[(&str, &[u8])]) -> PathBuf {
+		use std::io::Write;
+		let path = project.export("plants.ZIP", []);
+		let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+		for &(name, data) in entries {
+			writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+			writer.write_all(data).unwrap();
+		}
+		writer.finish().unwrap();
+		path
+	}
+
+	#[crate::r#async::test]
+	async fn megascans_variants_share_maps_and_keep_separate_levels() {
+		let project = Project::new("zipped-plants");
+		let fine = include_bytes!("test_data/leaf_lod0_ascii.fbx");
+		let coarse = include_bytes!("test_data/leaf_lod1_ascii.fbx");
+		let png = crate::asset::handler::implementations::models::test_helpers::generated_rgba8_png(4, 4, &[127; 64]);
+		let path = bundle(
+			&project,
+			&[
+				("plants/uddmcgbia_VarA_LOD0.fbx", fine),
+				("plants/uddmcgbia_VarA_LOD1.fbx", coarse),
+				("plants/uddmcgbia_VarB_LOD0.fbx", fine),
+				("plants/uddmcgbia_4K_Basecolor.png", &png),
+				("plants/uddmcgbia_4K_Billboard_Normal.png", &png),
+				("plants/other_4K_Normal.png", &png),
+			],
+		);
+		let mut assets = project.assets.check_drop(&path).await.unwrap();
+		assert_eq!(assets.len(), 2);
+		assert!(project.sources().await.is_empty());
+		let (_, second) = assets.pop().unwrap().1.unwrap();
+		let (_, first) = assets.pop().unwrap().1.unwrap();
+		assert_eq!(first.levels(), &[("uddmcgbia_VarA_LOD1.fbx".into(), true)]);
+		assert!(second.levels().is_empty());
+		assert_eq!(first.textures(), second.textures());
+		assert_eq!(first.textures().len(), 1);
+		assert_eq!(first.textures()[0].selected(), Some("uddmcgbia_4K_Basecolor.png"));
+		let FileImport::Added { id, created, .. } = project.assets.import_plan(first, "plants/", false).await.unwrap() else {
+			panic!()
+		};
+		assert_eq!(id, "plants/uddmcgbia_VarA_LOD0.fbx");
+		assert!(created.contains(&"plants/uddmcgbia_4K_Basecolor.png".into()));
+		assert!(created.contains(&"plants/uddmcgbia_VarA_LOD1.fbx".into()));
+	}
+
+	#[crate::r#async::test]
+	async fn rejects_a_bundle_with_parent_traversal() {
+		let project = Project::new("zip-traversal");
+		let path = bundle(&project, &[("valid.png", b"image"), ("../outside.png", b"outside")]);
+		assert!(project.assets.check_drop(&path).await.is_err());
 	}
 
 	/// A glTF whose triangle's buffer is at `buffer` and whose one image is at `image`, with the nodes `names`.

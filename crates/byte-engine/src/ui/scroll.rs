@@ -19,6 +19,7 @@ pub struct Scroll {
 	pub(crate) axes: [bool; 2],
 	pub(crate) deceleration: f32,
 	pub(crate) snap: bool,
+	pub(crate) anchor: bool,
 	pub(crate) spring: Spring,
 }
 
@@ -33,6 +34,7 @@ impl Scroll {
 			axes,
 			deceleration: DECELERATION_NORMAL,
 			snap: false,
+			anchor: true,
 			// SwiftUI's default spring: a response of 0.55 s and a damping fraction of 0.825, at a mass of 1.
 			spring: Spring::default().stiffness(130.5).damping(18.85),
 		}
@@ -67,6 +69,12 @@ impl Scroll {
 	/// carousel that always shows a whole first card.
 	pub fn snap(self) -> Self {
 		Self { snap: true, ..self }
+	}
+
+	/// Controls whether layout changes keep visible content in place by adjusting the scroll position; `true` by
+	/// default. Pass `false` to keep the scroll offset fixed from the content's start instead.
+	pub fn anchor(self, anchor: bool) -> Self {
+		Self { anchor, ..self }
 	}
 
 	/// Sets how the drawn content heads to a new position after a jump, such as a snap or a component's scroll.

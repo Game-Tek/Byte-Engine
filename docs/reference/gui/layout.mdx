@@ -173,6 +173,7 @@ components move it, with momentum and an elastic edge.
 | Axes | Across, down, or both | | The axes the content scrolls along. |
 | Deceleration | Number in `(0, 1)` | 0.998 | The share of its speed a fling keeps each millisecond. UIKit's normal rate is 0.998 and its fast rate 0.99. A value outside the range counts as 0.998. |
 | Snap | Boolean | False | Rest only where a child's leading edge meets the leading padding. See the snap rules below. |
+| Anchor | Boolean | True | Keep visible content still across layout changes by shifting the scroll position with the anchor element. |
 | Spring | Spring | Mass 1, stiffness 130.5, damping 18.85 | How the drawn content heads to a new position after a jump. The default is SwiftUI's default spring: a response of 0.55 s and a damping fraction of 0.825. |
 
 | Term | Definition |
@@ -201,7 +202,7 @@ components move it, with momentum and an elastic edge.
 | Snap after scroll deltas | A container with snap springs to the snap point nearest its position once no scroll delta has reached it for 100 ms. |
 | Scroll to | A component heads the position to an offset kept within the range. The drawn position springs there from where it's drawn, keeping its speed, and a fling stops. |
 | Focus | Focus that lands inside the container scrolls it so the focused element shows. See [Reveal](/docs/reference/gui/focus#reveal). |
-| Layout changes | The position stays within the new range. A container that loses its scroll, and every container that leaves the layout, forgets its position. |
+| Layout changes | When Anchor is true and the position on a scroll axis is above 0, the engine tracks the last pressed visible element inside the container's flow children—or else the first visible flow child—and shifts the position by how far that element moved in content space. The position stays within the new range; when the scroll is at rest, the drawn position follows in lockstep with no spring lag. A container that loses its scroll, and every container that leaves the layout, forgets its position. |
 | Reads | A scroll-change wait resolves with the position as the target and the drawn position as the current value, once either differs from the values the component last knew. An element without a scroll stands at 0. |
 | Frames | The engine's next tick is now while a fling, a spring, or a snap after scroll deltas is pending. |
 | Reduced motion | The drawn position stands at the position each frame, so a jump, a snap, and an end's return are instant. A fling still glides, since it carries on the player's own motion. |

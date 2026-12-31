@@ -469,6 +469,9 @@ impl<C: 'static> Engine<C> {
 		self.reveal_focus();
 		self.update_pressed();
 		self.follow_focus_box();
+		// Capture scroll anchors while the tree and last layout still match, before woken tasks mutate the tree.
+		let scroll_layout = self.layout.scroll_layout();
+		self.core.runtime.scroll.refresh_anchors(&self.core.tree, &scroll_layout);
 
 		poll_ready_tasks(&mut self.core);
 		let retained = self
@@ -1193,6 +1196,7 @@ impl<C: 'static> Engine<C> {
 			return false;
 		}
 		runtime.push_event(bare_event(source, Events::Grabbed));
+		runtime.scroll.note_interaction(Some(source));
 		// Pressing moving scroll content stops it and starts scrolling instead of clicking it.
 		if let Some(owner) = runtime.scroll.moving_owner(&self.core.tree, source) {
 			self.start_scroll(owner, point);

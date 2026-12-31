@@ -62,8 +62,21 @@ pub(super) struct ScrollInput<'a> {
 pub(in crate::ui::layout) struct ScrollMotion {
 	states: HashMap<Id, State>,
 	gesture: Option<Gesture>,
+	/// The element the pointer last pressed, which anchoring prefers while it stays visible inside a scroll container.
+	interacted: Option<Id>,
+	/// Whether scroll state or interaction changed since anchors were last refreshed.
+	anchors_dirty: bool,
 	/// Milliseconds of frame time since the engine started, which pointer samples and snap waits are timed by.
 	clock: f64,
+}
+
+/// The `Anchor` struct records a visible element's content-space offset before a layout change so [`ScrollMotion::fit`]
+/// can shift the scroll by the same delta and keep that element still on screen.
+#[derive(Clone, Copy)]
+struct Anchor {
+	element: Id,
+	/// The element's offset from its scroll container's origin in the previous layout.
+	before: [f32; 2],
 }
 
 /// One container's scroll. A container with a scroll and no state stands at 0.
@@ -77,6 +90,8 @@ struct State {
 	snap_after: Option<f64>,
 	/// The offset a component asked for, applied at the next step.
 	requested: Option<Offset>,
+	/// The element to keep still across the next layout change, captured while the tree and layout matched.
+	anchor: Option<Anchor>,
 }
 
 impl State {
@@ -86,6 +101,7 @@ impl State {
 			speed: [0.0; 2],
 			snap_after: None,
 			requested: None,
+			anchor: None,
 		}
 	}
 
@@ -238,9 +254,41 @@ impl ScrollMotion {
 		innermost_scroll(tree, source, |id, _| self.states.get(&id).is_some_and(State::in_motion))
 	}
 
+	/// Records the element the pointer last pressed so scroll anchoring prefers keeping it under the pointer during
+	/// subsequent layout animations (such as collapsing a section after clicking its toggle).
+	pub(super) fn note_interaction(&mut self, element: Option<Id>) {
+		if self.interacted != element {
+			self.interacted = element;
+			self.anchors_dirty = true;
+		}
+	}
+
+	/// Captures each scrolled container's anchor element while `tree` and `layout` match 1-to-1, so the next layout
+	/// change can keep visible content still on screen.
+	pub(super) fn refresh_anchors(&mut self, tree: &RetainedTree, layout: &ScrollLayout) {
+		if !self.anchors_dirty || self.states.is_empty() {
+			self.anchors_dirty = false;
+			return;
+		}
+		self.anchors_dirty = false;
+		let held = self.gesture.as_ref().map(|gesture| gesture.owner);
+		let interacted = self.interacted;
+		for (&id, state) in self.states.iter_mut() {
+			state.anchor = if Some(id) != held
+				&& state.requested.is_none()
+				&& let Some((index, range)) = range_of(tree, layout, id)
+			{
+				pick_anchor(tree, layout, id, index, &range, state.position(), interacted)
+			} else {
+				None
+			};
+		}
+	}
+
 	/// Starts a gesture that scrolls `owner` from the pointer at `origin`. The content stops where it's drawn and
 	/// follows the pointer from there.
 	pub(super) fn begin(&mut self, owner: Id, origin: UiPoint, tree: &RetainedTree, layout: &ScrollLayout) {
+		self.interacted = None;
 		let range = range_of(tree, layout, owner).map(|(_, range)| range);
 		let state = self.states.entry(owner).or_insert_with(State::new);
 		let drawn = lanes(state.drawn.current());
@@ -314,7 +362,11 @@ impl ScrollMotion {
 			};
 			advance(state, &range, frame, |to| nearest_snap(tree, layout, index, &range, to));
 		}
-		self.publish(tree)
+		let changed = self.publish(tree);
+		if changed {
+			self.anchors_dirty = true;
+		}
+		changed
 	}
 
 	/// Moves the gesture's content to follow the pointer, or applies its release.
@@ -384,6 +436,7 @@ impl ScrollMotion {
 		let Some((id, range)) = owner else {
 			return;
 		};
+		self.interacted = None;
 		let clock = self.clock;
 		let state = self.states.entry(id).or_insert_with(State::new);
 		let position = state.position();
@@ -394,15 +447,17 @@ impl ScrollMotion {
 		}
 	}
 
-	/// Keeps every position within the range the last layout gave it, and forgets the scroll of every container that
-	/// left the layout or lost its scroll. Returns whether any scroll-change wait may see a new value.
+	/// Keeps every position within the range the last layout gave it, shifts anchored containers so their anchor
+	/// element stays at the same screen offset, and forgets the scroll of every container that left the layout or lost
+	/// its scroll. Returns whether any scroll-change wait may see a new value.
 	///
 	/// A request still waiting here is for a container this layout placed first, as the step before it takes every other
 	/// one. Nobody has seen its content yet, so it starts at the requested position rather than springing there.
 	pub(super) fn fit(&mut self, tree: &mut RetainedTree, layout: &ScrollLayout) -> bool {
 		let held = self.gesture.as_ref().map(|gesture| gesture.owner);
+		let interacted = self.interacted;
 		self.states.retain(|&id, state| {
-			let Some((_, range)) = range_of(tree, layout, id) else {
+			let Some((index, range)) = range_of(tree, layout, id) else {
 				// A container still in the tree draws its children in place again.
 				tree.set_motion(id, |motion| motion.scroll = Values::default());
 				return false;
@@ -410,17 +465,32 @@ impl ScrollMotion {
 			if Some(id) != held {
 				if let Some(requested) = state.requested.take() {
 					state.place([0, 1].map(|axis| requested.lane(axis).clamp(0.0, range.end[axis])));
+				} else {
+					let position = state.position();
+					let delta = anchor_delta(tree, layout, index, &range, position, state.anchor);
+					let next = [0, 1].map(|axis| (position[axis] + delta[axis]).clamp(0.0, range.end[axis]));
+					if !state.in_motion() {
+						// At rest, follow layout shrinks and anchor shifts in lockstep so there is no spring lag or drift.
+						state.place(next);
+					} else if delta != [0.0; 2] {
+						// Preserve active spring/fling velocity while shifting both endpoints with the anchored content.
+						let current = lanes(state.drawn.current());
+						let shifted = [0, 1].map(|axis| (current[axis] + delta[axis]).clamp(0.0, range.end[axis]));
+						state.drawn.launch(offset(next), offset(shifted), state.drawn.velocity());
+					} else {
+						state.drawn.set_target(offset(next));
+					}
 				}
-				let position = state.position();
-				// The drawn content heads to the kept position from where it stands.
-				state.drawn
-					.set_target(offset([0, 1].map(|axis| position[axis].clamp(0.0, range.end[axis]))));
+				state.anchor = pick_anchor(tree, layout, id, index, &range, state.position(), interacted);
+			} else {
+				state.anchor = None;
 			}
 			true
 		});
 		if held.is_some_and(|held| !self.states.contains_key(&held)) {
 			self.gesture = None;
 		}
+		self.anchors_dirty = false;
 		self.publish(tree)
 	}
 
@@ -613,4 +683,126 @@ fn offset(lanes: [f32; 2]) -> Offset {
 
 fn lanes(offset: Offset) -> [f32; 2] {
 	[offset.x(), offset.y()]
+}
+
+/// Reports whether `target` descends from a flow child of `container_id` within the same layer (excluding absolute
+/// overlays such as scroll bars).
+fn in_flow_descendant(tree: &RetainedTree, container_id: Id, target: Id) -> bool {
+	let mut direct_child = None;
+	for ancestor in tree.ancestors_in_layer(target) {
+		if ancestor == container_id {
+			return direct_child
+				.and_then(|child| tree.index_of_id(child))
+				.is_some_and(|index| crate::ui::layout::in_flow(&tree.elements[index]));
+		}
+		direct_child = Some(ancestor);
+	}
+	false
+}
+
+/// Picks the element inside `container_index` to keep still across the next layout change: prefers `interacted` when
+/// it belongs to a visible flow subtree of the container, and otherwise picks the first flow child whose leading edge
+/// lies inside the visible viewport (falling back to the first flow child intersecting the viewport).
+fn pick_anchor(
+	tree: &RetainedTree,
+	layout: &ScrollLayout,
+	container_id: Id,
+	container_index: usize,
+	range: &Range,
+	position: [f32; 2],
+	interacted: Option<Id>,
+) -> Option<Anchor> {
+	if !range.scroll.anchor || !(0..2).any(|axis| range.scroll.axes[axis] && position[axis] > 0.0) {
+		return None;
+	}
+	let owner = layout.placement.get(*layout.indices.get(container_index)?)?;
+	let visible_box = |element: &LayoutElement| {
+		let start = [
+			element.position.x() - owner.position.x(),
+			element.position.y() - owner.position.y(),
+		];
+		let end = [start[0] + element.size.x(), start[1] + element.size.y()];
+		let intersects = (0..2).all(|axis| {
+			!range.scroll.axes[axis]
+				|| (end[axis] > position[axis] && start[axis] < position[axis] + range.dimension[axis])
+		});
+		(start, intersects)
+	};
+	// Priority 1: the element the pointer last pressed, when it lives in a flow child of this container and is visible.
+	if let Some(target) = interacted
+		&& let Some(target_index) = tree.index_of_id(target)
+		&& let Some(element) = layout.placement.get(*layout.indices.get(target_index)?)
+		&& element.id == target
+		&& in_flow_descendant(tree, container_id, target)
+	{
+		let (start, intersects) = visible_box(element);
+		if intersects {
+			return Some(Anchor {
+				element: target,
+				before: start,
+			});
+		}
+	}
+	// Priority 2: the first flow child whose leading edge is inside the viewport, or else the first intersecting one.
+	let mut fallback: Option<Anchor> = None;
+	for &child in &tree.children[container_index] {
+		if !crate::ui::layout::in_flow(&tree.elements[child]) {
+			continue;
+		}
+		let Some(element) = layout.placement.get(*layout.indices.get(child)?) else {
+			continue;
+		};
+		let (start, intersects) = visible_box(element);
+		if !intersects {
+			continue;
+		}
+		let leading_visible = (0..2).all(|axis| {
+			!range.scroll.axes[axis]
+				|| (start[axis] >= position[axis] - SHOW_TOLERANCE
+					&& start[axis] < position[axis] + range.dimension[axis])
+		});
+		let anchor = Anchor {
+			element: element.id,
+			before: start,
+		};
+		if leading_visible {
+			return Some(anchor);
+		}
+		if fallback.is_none() {
+			fallback = Some(anchor);
+		}
+	}
+	fallback
+}
+
+/// Returns how far `anchor` moved in content space since the previous layout on scrolled axes where `position > 0`.
+fn anchor_delta(
+	tree: &RetainedTree,
+	layout: &ScrollLayout,
+	container_index: usize,
+	range: &Range,
+	position: [f32; 2],
+	anchor: Option<Anchor>,
+) -> [f32; 2] {
+	let delta = || -> Option<[f32; 2]> {
+		let anchor = anchor.filter(|_| range.scroll.anchor)?;
+		let owner = layout.placement.get(*layout.indices.get(container_index)?)?;
+		let element = layout.placement.get(*layout.indices.get(tree.index_of_id(anchor.element)?)?)?;
+		if element.id != anchor.element {
+			return None;
+		}
+		let after = [
+			element.position.x() - owner.position.x(),
+			element.position.y() - owner.position.y(),
+		];
+		Some([0, 1].map(|axis| {
+			// Stay pinned at 0 when already at the leading edge so prepended or expanded top content stays visible.
+			if range.scroll.axes[axis] && position[axis] > 0.0 {
+				after[axis] - anchor.before[axis]
+			} else {
+				0.0
+			}
+		}))
+	};
+	delta().unwrap_or([0.0; 2])
 }

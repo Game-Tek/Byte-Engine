@@ -147,13 +147,13 @@ links inside folders are excluded.
 | --- | --- |
 | FBX files with the same name followed by a separator, `LOD`, and a number | One model. The lowest number identifies the primary file. The other files are [authored detail levels](#authored-detail-levels). The separator can be a space, underscore, hyphen, or period. |
 | A model with texture bindings | An editable [material variant](/docs/reference/assets/bema#variant-files) for each textured material with a unique name and no explicit binding. Existing bindings take precedence. |
-| A single unbound material without textures and a matching base color map | A surface material and an editable variant with the matching maps. |
+| A single unbound material without textures and at least one matching map | An editable variant of `byte_engine/rendering/standard.bema`. A selected opacity map enables the `Mask` alpha mode. |
 
 Megascans FBX variants with a suffix from `_VarA` through `_VarZ` before the detail level each form a separate model.
 They share maps named with the asset ID, resolution, and map name, separated by underscores. Billboard maps are excluded.
 
 Matching maps share the model name without its detail level, followed by a separator and a map name.
-Map names include `Albedo`, `Diffuse`, `BaseColor`, `Base Color`, `Normal`, `Metallic`, `Roughness`, `AO`, and `Emissive`.
+Map names include `Albedo`, `Diffuse`, `BaseColor`, `Base Color`, `Normal`, `Metallic`, `Roughness`, `AO`, `Opacity`, and `Emissive`.
 An optional resolution such as `4K` can come before or after the map name. Maps can be beside the model or in
 a `Textures` or `Maps` subfolder. Matching ignores case. When several files match the same map, none is selected.
 

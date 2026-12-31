@@ -316,42 +316,49 @@ impl BEMAAssetHandler {
 			invalid("it has no `variables` array. The most likely cause is a missing or misspelt `variables` field.")
 		})?;
 		// Each variable is read once: the shader binds its parameter and the material stores its value.
-		let (parameters, sources): (Vec<_>, Vec<_>) = asset_variables
-			.iter()
-			.map(material_variable)
-			.collect::<Result<Vec<_>, _>>()
-			.map_err(|problem| invalid(&problem))?
-			.into_iter()
-			.unzip();
+		let mut parameters = Vec::new();
+		let mut defaults = Vec::new();
+		let mut fallbacks = Vec::new();
+		let mut mask = url.as_ref().split_once("#textures-").map(|(_, bits)| bits.bytes());
+		for variable in asset_variables {
+			let (parameter, (kind, value)) = material_variable(variable).map_err(|problem| invalid(&problem))?;
+			if variable.get("fallback").is_some() {
+				let error = || {
+					invalid(
+						"Invalid texture fallback. Only static textures can use a fallback instead of a value. Supply a number or a vector of two to four numbers.",
+					)
+				};
+				if kind != "Texture2D" || variable.get("value").is_some() {
+					return Err(error());
+				}
+				let fallback = match value.as_array().map(Vec::len) {
+					None => bemx::Value::Float(value.as_f64().ok_or_else(error)? as f32),
+					Some(2) => bemx::Value::Vector2(vector(value).map_err(|_| error())?),
+					Some(3) => bemx::Value::Vector3(vector(value).map_err(|_| error())?),
+					Some(4) => bemx::Value::Vector4(vector(value).map_err(|_| error())?),
+					_ => return Err(error()),
+				};
+				let bound = mask.as_mut().and_then(Iterator::next) == Some(b'1');
+				fallbacks.push((variable["name"].as_str().unwrap(), fallback, bound));
+				if !bound {
+					continue;
+				}
+			} else {
+				defaults.push(ParameterModel {
+					name: parameter.name.clone(),
+					r#type: kind.to_owned(),
+					dynamic: matches!(parameter.kind, ParameterKind::Dynamic(_)),
+					value: resolve_value(context, kind, value, &invalid)?,
+				});
+			}
+			parameters.push(parameter);
+		}
 
-		// Texture parameters can trigger independent dependency bakes; scalar values complete immediately.
-		let invalid = &invalid;
-		let value_requests = sources
-			.iter()
-			.map(|&(data_type, value)| async move { resolve_value(context, data_type, value, invalid).await });
-
-		// Compile shader and resolve parameter values concurrently; box the large compile future off the stack.
-		let (program, values) = std::future::join!(
-			Box::pin(self.compile_graph(context, url, generator, ResourceId::new(graph), &parameters)),
-			buffered_in_order(value_requests, 8),
-		)
-		.await;
-
-		let parameters = parameters
-			.into_iter()
-			.zip(sources)
-			.zip(values?)
-			.map(|((parameter, (data_type, _)), value)| ParameterModel {
-				dynamic: matches!(parameter.kind, ParameterKind::Dynamic(_)),
-				name: parameter.name,
-				r#type: data_type.to_string(),
-				value,
-			})
-			.collect();
-		let (shaders, program) = program?;
+		// Optional slots are supplied only by variants and carry no image dependency on the parent.
+		let (shaders, program) =
+			Box::pin(self.compile_graph(context, url, generator, ResourceId::new(graph), &parameters, &fallbacks)).await?;
 		backdrop_needs_blending(program.reads_backdrop, alpha_mode).map_err(|problem| invalid(&problem))?;
-		let displacement_bound =
-			displacement_bound(asset, program.displaces, None).map_err(|problem| invalid(&problem))?;
+		let displacement_bound = displacement_bound(asset, program.displaces, None).map_err(|problem| invalid(&problem))?;
 
 		let resource = MaterialModel {
 			double_sided,
@@ -359,7 +366,7 @@ impl BEMAAssetHandler {
 			displacement_bound,
 			domain: domain.to_string(),
 			shaders,
-			parameters,
+			parameters: defaults,
 			program,
 		};
 
@@ -367,13 +374,9 @@ impl BEMAAssetHandler {
 	}
 
 	/// Bakes one material variant by resolving its inherited parameters.
-	async fn bake_variant<'a>(
-		context: BakeContext<'a>,
-		url: ResourceId<'a>,
-		asset: &Value,
-	) -> Result<(), LoadErrors> {
+	async fn bake_variant<'a>(context: BakeContext<'a>, url: ResourceId<'a>, asset: &Value) -> Result<(), LoadErrors> {
 		let parent_material_url = asset["parent"].as_str().ok_or(LoadErrors::FailedToProcess)?;
-		let material = context.bake_dependency(parent_material_url).await?;
+
 		let authored_variables = asset["variables"].as_array().ok_or(LoadErrors::FailedToProcess)?;
 		let invalid = |problem: &str| report_invalid(context, "material variant", url, problem);
 		let value_of = |name: &str| {
@@ -383,7 +386,7 @@ impl BEMAAssetHandler {
 				.map(|variable| &variable["value"])
 				.filter(|value| !value.is_null())
 		};
-		let resource = variant_model(context, material, &value_of, asset, VariantSource::File, &invalid).await?;
+		let resource = variant_model(context, parent_material_url, &value_of, asset, VariantSource::File, &invalid).await?;
 
 		context.store(ProcessedAsset::new(url, resource), &[]).await.map(drop)
 	}
@@ -596,6 +599,7 @@ impl BEMAAssetHandler {
 		generator: &dyn ProgramGenerator,
 		path: ResourceId<'_>,
 		parameters: &[MaterialParameter],
+		fallbacks: &[(&str, bemx::Value, bool)],
 	) -> Result<(Vec<MaterialShader>, MaterialProgram), LoadErrors> {
 		let source = context.resolve(path).await?;
 		let format = path.get_asset_type();
@@ -609,7 +613,8 @@ impl BEMAAssetHandler {
 			return Err(LoadErrors::FailedToProcess);
 		}
 
-		let shader_id = format!("{}#shader", material.as_ref());
+		let separator = if material.get_fragment().is_some() { "/" } else { "#" };
+		let shader_id = format!("{}{separator}shader", material.as_ref());
 		let compile_error = |error: String| {
 			context.error(shader_compilation_error_message(&shader_id, &error));
 			LoadErrors::FailedToProcess
@@ -621,8 +626,9 @@ impl BEMAAssetHandler {
 				path.as_ref()
 			))
 		})?;
-		let graph = bemx::json::parse(source)
+		let mut graph = bemx::json::parse(source)
 			.map_err(|error| compile_error(format!("Failed to read material graph '{}': {error}", path.as_ref())))?;
+		graph.substitute_images(fallbacks).map_err(compile_error)?;
 		let modules = load_program_modules(&context, generator).await.map_err(compile_error)?;
 		let embedded = embedded_programs(&context, generator, &compile_error).await?;
 		let embedded_materials = embedded.materials();
@@ -634,7 +640,7 @@ impl BEMAAssetHandler {
 			.generate_hit(&graph, parameters, &modules, &mut context.parameter_recorder())
 			.map_err(compile_error)?;
 
-		let hit_shader_id = format!("{}#hit-shader", material.as_ref());
+		let hit_shader_id = format!("{}{separator}hit-shader", material.as_ref());
 		let hit_compile_error = |error: String| {
 			context.error(shader_compilation_error_message(&hit_shader_id, &error));
 			LoadErrors::FailedToProcess
@@ -777,6 +783,7 @@ fn material_variable(variable: &Value) -> Result<(MaterialParameter, (&str, &Val
 
 	let value = variable
 		.get("value")
+		.or_else(|| variable.get("fallback"))
 		.filter(|value| !value.is_null())
 		.ok_or_else(|| format!("variable '{name}' has no `value`. The most likely cause is a variable written without one."))?;
 
@@ -822,7 +829,8 @@ impl AssetHandler for BEMAAssetHandler {
 			_ => {}
 		}
 
-		let data = context.resolve(url).await?;
+		let base = url.get_base();
+		let data = context.resolve(ResourceId::new(base.as_ref())).await?;
 		let asset = asset::parse_json(std::str::from_utf8(&data).map_err(|_| LoadErrors::FailedToProcess)?)
 			.map_err(|_| LoadErrors::FailedToProcess)?;
 
@@ -1281,26 +1289,48 @@ enum VariantSource {
 	Inline,
 }
 
-/// Builds a [`VariantModel`] for `material` from `value_of` and coverage fields in `asset`, reporting errors via `invalid`.
+/// Builds a [`VariantModel`] for `parent` from `value_of` and coverage fields in `asset`, reporting errors via `invalid`.
 /// Omitted dynamic params inherit defaults; omitted static params follow `source` rules.
 async fn variant_model<'v>(
 	context: BakeContext<'_>,
-	material: Link<MaterialModel>,
+	parent: &str,
 	value_of: &dyn Fn(&str) -> Option<&'v Value>,
 	asset: &Value,
 	source: VariantSource,
 	invalid: &dyn Fn(&str) -> LoadErrors,
 ) -> Result<VariantModel, LoadErrors> {
-	let material_repr = context.model(&material).await?;
-	let value_requests = material_repr.parameters.iter().map(|parameter| async move {
-		let value = value_of(&parameter.name);
-		if value.is_none() && (parameter.dynamic || source == VariantSource::Inline) {
-			return Ok(parameter.value.clone());
+	// Only presence participates in the shader key. Image IDs belong to individual variants.
+	let mut mask = String::new();
+	if parent.ends_with(".bema") {
+		let bytes = context.resolve(ResourceId::new(parent)).await?;
+		let malformed =
+			|| invalid("The parent could not be read. Its contents may be invalid JSON. Check the parent material.");
+		let root = asset::parse_json(std::str::from_utf8(&bytes).map_err(|_| malformed())?).map_err(|_| malformed())?;
+		if let Some(vars) = root["variables"].as_array() {
+			for var in vars.iter().filter(|v| v.get("fallback").is_some()) {
+				let bound = var["name"].as_str().and_then(value_of).is_some();
+				mask.push(if bound { '1' } else { '0' });
+			}
 		}
-		if source == VariantSource::Inline && parameter.r#type != "Texture2D" && value.is_some_and(Value::is_string) {
+	}
+	let specialized = mask.contains('1').then(|| format!("{parent}#textures-{mask}"));
+	let material = context.bake_dependency::<MaterialModel>(specialized.as_deref().unwrap_or(parent)).await?;
+	let material_repr = context.model(&material).await?;
+	let defaults = &material_repr.parameters;
+	let mut variables = Vec::with_capacity(material_repr.program.parameters.len());
+	for parameter in material_repr.program.parameters {
+		let value = value_of(&parameter.name);
+		if value.is_none()
+			&& (parameter.dynamic || source == VariantSource::Inline)
+			&& let Some(default) = defaults.iter().find(|p| p.name == parameter.name)
+		{
+			variables.push(default.clone());
+			continue;
+		}
+		if source == VariantSource::Inline && parameter.data_type != "Texture2D" && value.is_some_and(Value::is_string) {
 			return Err(invalid(&format!(
 				"its variable '{}' names a file, but the parent's parameter is a `{}`, not a `Texture2D`. The most likely cause is a texture bound to a value parameter, or a named color, which inline variants read as a file name. Write the value as a number or an array of numbers.",
-				parameter.name, parameter.r#type
+				parameter.name, parameter.data_type
 			)));
 		}
 		let value = value.ok_or_else(|| {
@@ -1309,25 +1339,19 @@ async fn variant_model<'v>(
 				parameter.name
 			))
 		})?;
-		resolve_value(context, &parameter.r#type, value, invalid).await
-	});
-	let values = buffered_in_order(value_requests, 8).await?;
-	let variables = material_repr
-		.parameters
-		.into_iter()
-		.zip(values)
-		.map(|(parameter, value)| VariantVariableModel { value, ..parameter })
-		.collect();
+		variables.push(VariantVariableModel {
+			value: resolve_value(context, &parameter.data_type, value, invalid)?,
+			name: parameter.name,
+			dynamic: parameter.dynamic,
+			r#type: parameter.data_type,
+		});
+	}
 	// A variant keeps each of its material's coverage settings it leaves out.
 	let (alpha_mode, double_sided) =
 		surface_coverage(asset, material_repr.alpha_mode, material_repr.double_sided).map_err(|problem| invalid(&problem))?;
 	backdrop_needs_blending(material_repr.program.reads_backdrop, alpha_mode).map_err(|problem| invalid(&problem))?;
-	let displacement_bound = displacement_bound(
-		asset,
-		material_repr.program.displaces,
-		Some(material_repr.displacement_bound),
-	)
-	.map_err(|problem| invalid(&problem))?;
+	let displacement_bound = displacement_bound(asset, material_repr.program.displaces, Some(material_repr.displacement_bound))
+		.map_err(|problem| invalid(&problem))?;
 
 	Ok(VariantModel {
 		material,
@@ -1388,7 +1412,6 @@ async fn bake_inline_variant(
 		return Err(LoadErrors::FailedToProcess);
 	};
 
-	let material = context.bake_dependency(&rule.parent).await?;
 	let invalid = |problem: &str| {
 		context.error(format_args!(
 			"Invalid inline variant `asset.\"{}\"` for material '{id}' of '{}': {problem} See {}.",
@@ -1398,7 +1421,15 @@ async fn bake_inline_variant(
 		));
 		LoadErrors::FailedToProcess
 	};
-	let variant = variant_model(context, material, &value_of, &rule.coverage, VariantSource::Inline, &invalid).await?;
+	let variant = variant_model(
+		context,
+		&rule.parent,
+		&value_of,
+		&rule.coverage,
+		VariantSource::Inline,
+		&invalid,
+	)
+	.await?;
 
 	store_model::<VariantModel>(context, id, variant, &[]).await
 }
@@ -1414,7 +1445,7 @@ fn report_invalid(context: BakeContext<'_>, kind: &str, url: ResourceId<'_>, pro
 }
 
 /// Resolves a material parameter value for `data_type`, reporting mismatches via `invalid`.
-async fn resolve_value(
+fn resolve_value(
 	context: BakeContext<'_>,
 	data_type: &str,
 	value: &Value,

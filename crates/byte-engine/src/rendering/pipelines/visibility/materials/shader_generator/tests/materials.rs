@@ -1174,3 +1174,28 @@ fn every_generated_program_reports_each_parameter_that_changes_it() {
 	}
 	assert!(changed > 0, "a generated program should depend on a feature");
 }
+
+#[test]
+fn standard_surface_links_with_every_map_bound() {
+	let graph = graph(include_str!(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/assets/rendering/standard.bemx"
+	)));
+	let parameters = [
+		"base_color",
+		"normal",
+		"roughness",
+		"metalness",
+		"occlusion",
+		"emission",
+		"opacity",
+	]
+	.map(|name| parameter(name, ParameterKind::Texture));
+	let modules = embedded_modules();
+	let shader = material_generator()
+		.generate(&graph, &parameters, &[], &modules, &mut |_| {})
+		.unwrap()
+		.unwrap()
+		.0;
+	besl::lex(&besl::Builtins::new(), shader).expect("link standard surface");
+}

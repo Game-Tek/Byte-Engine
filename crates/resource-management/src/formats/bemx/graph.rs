@@ -649,6 +649,24 @@ impl Graph {
 			.map(|(_, name)| name)
 	}
 
+	/// Replace omitted texture reads before any shader stage sees the graph. Preserve every node's output type.
+	pub(crate) fn substitute_images(&mut self, fallbacks: &[(&str, Value, bool)]) -> Result<(), String> {
+		for node in &mut self.nodes {
+			let Node::Image { texture, r#type, .. } = node else { continue };
+			if let Some((_, fallback, bound)) = fallbacks.iter().find(|(name, ..)| *name == texture) {
+				if fallback.r#type() != *r#type {
+					return Err(
+						format!("Invalid fallback for '{texture}'. Its type differs from the image output. Supply a {type:?} constant.", type = r#type),
+					);
+				}
+				if !bound {
+					*node = Node::Constant(*fallback);
+				}
+			}
+		}
+		Ok(())
+	}
+
 	/// Returns every node, in an order in which each node comes after the nodes it reads.
 	pub fn nodes(&self) -> &[Node] {
 		&self.nodes

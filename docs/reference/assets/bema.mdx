@@ -21,7 +21,7 @@ ignores any other, such as a material-level `type`:
 | --- | --- |
 | `domain` | Required. The renderer that draws the material: `World` for the scene, `UI` for a user interface fill, `Impostor` for an [impostor](/docs/reference/rendering/visibility/impostors#impostor-domain), or `Decal` for a [decal](/docs/reference/rendering/visibility/materials#decals). The domain selects how the graph becomes a shader; see [Domains](/docs/reference/assets/bemx#domains). A domain with no installed generator fails the bake. |
 | `graph` | Required. The asset ID of the `.bemx` file that describes the material's surface. |
-| `variables` | Required. The material's parameters, in order. Each is an object with `name`, `data_type`, `value`, and optionally `type`. The graph's `parameter` and `image` nodes read them by name. |
+| `variables` | Required. The material's parameters, in order. Each has a `name`, a `data_type`, a `value` or `fallback`, and an optional `type`. The graph's `parameter` and `image` nodes read them by name. |
 | `alpha_mode` | How the graph's `opacity` covers the surface: `"Opaque"`, `"Mask"`, or `"Blend"`. Default `"Opaque"`. See [Alpha modes](#alpha-modes). |
 | `alpha_cutoff` | A number from 0 to 1, read only when `alpha_mode` is `"Mask"`. Default 0.5. |
 | `double_sided` | `true` draws both faces of the surface; `false`, the default, draws only front faces. |
@@ -36,12 +36,37 @@ A variable's `type` says how its value reaches the shader:
 
 Any other `type`, or a dynamic `Texture2D`, fails the bake.
 
+### Optional textures
+
+A static `Texture2D` variable can declare a `fallback` instead of a `value`. The fallback is a number or an array of
+two to four numbers. Its type must match the output of each `image` node that reads the texture.
+
+A variant that supplies an image samples that image. When the variant omits the variable, the graph uses the constant
+without a texture binding or sample. The root material uses the same constant.
+
+### Standard surface
+
+The engine material `byte_engine/rendering/standard.bema` accepts these optional textures.
+Its default surface is opaque and single-sided.
+
+| Texture | Fallback |
+| --- | --- |
+| `base_color` | White |
+| `normal` | Flat tangent-space normal |
+| `roughness` | 0.5 |
+| `metalness` | 0 |
+| `occlusion` | 1 |
+| `emission` | Black |
+| `opacity` | 1 |
+
+The `opacity` input affects coverage in the `Mask` and `Blend` [alpha modes](#alpha-modes).
+
 ## Variant files
 
 | Field | Value |
 | --- | --- |
 | `parent` | Required. The asset ID of a root material or a [model material fragment](/docs/reference/assets#container-fragments) that ends in `.material`. |
-| `variables` | Required. One object with `name` and `value` for parameters of the parent material. A static parent parameter without a value fails the bake; a dynamic one keeps the parent's default. Each value resolves with the parent parameter's `data_type`, and keeps the parent's `type`. |
+| `variables` | Required. One object with `name` and `value` for parameters of the parent material. A missing static parameter requires a texture fallback. A missing dynamic parameter keeps the parent's default. Each value resolves with the parent parameter's `data_type`, and keeps the parent's `type`. |
 | `alpha_mode`, `alpha_cutoff`, `double_sided`, `displacement_bound` | Optional. Each replaces the parent material's value of the same field, with the values the material accepts. A field left out keeps the parent's value. |
 
 ## Alpha modes

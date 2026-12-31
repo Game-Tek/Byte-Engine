@@ -1,0 +1,14 @@
+{
+	domain: "World",
+	type: "Surface",
+	graph: "byte_engine/rendering/standard.bemx",
+	variables: [
+		{ name: "base_color", data_type: "Texture2D", fallback: [1, 1, 1] },
+		{ name: "normal", data_type: "Texture2D", fallback: [0.5, 0.5, 1] },
+		{ name: "roughness", data_type: "Texture2D", fallback: 0.5 },
+		{ name: "metalness", data_type: "Texture2D", fallback: 0 },
+		{ name: "occlusion", data_type: "Texture2D", fallback: 1 },
+		{ name: "emission", data_type: "Texture2D", fallback: [0, 0, 0] },
+		{ name: "opacity", data_type: "Texture2D", fallback: 1 },
+	],
+}

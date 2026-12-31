@@ -314,61 +314,59 @@ impl AssetManager {
 				Some(serde_json::json!(pattern)),
 			));
 		}
-		// A graph and its material share a stem. Reserve both names before writing either source.
-		let available = |base: &str, extensions: &[&str], created: &[String]| {
-			free_stem(folder, base, |name| {
-				extensions.iter().any(|ext| {
-					let path = format!("{name}.{ext}");
-					sources.iter().chain(created).any(|source| source.eq_ignore_ascii_case(&path))
-				})
-			})
-		};
 		// Only an unbound, single-material model has a clear destination for a loose texture set.
-		if variants.is_empty()
-			&& group.selected_maps().any(|(role, _)| role == "base_color")
+		let loose = if variants.is_empty()
+			&& group.selected_maps().next().is_some()
 			&& let [material] = model.materials.as_slice()
 			&& material.binding == super::ModelMaterialBinding::Generated
 			&& let Some(key) = material.name.as_ref().filter(|name| *name != "*")
 		{
-			let name = available(&format!("{stem} Surface"), &["bema", "bemx"], created);
-			let graph = format!("{name}.bemx");
-			let parent = format!("{name}.bema");
-			let (nodes, definition, images) = group.surface(folder, &graph);
-			for (path, value) in [(graph, nodes), (parent.clone(), definition)] {
-				let bytes = serde_json::to_vec_pretty(&value).expect("A JSON value always serializes.");
-				self.write_source(&path, &bytes).await?;
-				created.push(path);
+			let variables: Vec<_> = group
+				.selected_maps()
+				.map(|(role, file)| serde_json::json!({"name": role, "value": format!("{folder}{file}")}))
+				.collect();
+			let mut source = serde_json::json!({"parent": "byte_engine/rendering/standard.bema", "variables": variables});
+			if group.selected_maps().any(|(role, _)| role == "opacity") {
+				source["alpha_mode"] = serde_json::json!("Mask");
 			}
-			variants.push(TextureVariant {
-				key: key.clone(),
-				parent,
-				images,
-			});
-		}
-		for variant in variants {
-			// A name shared by several materials cannot select their distinct textures.
-			let matches = model.materials.iter().filter(|m| m.name.as_deref() == Some(&variant.key));
-			if variant.key == "*" || matches.count() != 1 {
-				continue;
-			}
-			let base = format!("{stem} {}", file_stem(&variant.key, "material"));
-			let name = available(&base, &["bema"], created);
-			let path = format!("{name}.bema");
+			Some((key.as_str(), source))
+		} else {
+			None
+		};
+		// Authored texture slots keep the graph and ordering provided by the model.
+		let authored = variants.iter().map(|variant| {
 			let variables: Vec<_> = variant
 				.images
 				.iter()
 				.enumerate()
-				.map(|(slot, image)| {
-					serde_json::json!({
-						"name": crate::formats::bemx::material_texture_parameter_name(slot), "value": image
-					})
-				})
+				.map(
+					|(slot, image)| serde_json::json!({"name": crate::formats::bemx::material_texture_parameter_name(slot), "value": image}),
+				)
 				.collect();
-			let source = serde_json::json!({"parent": variant.parent, "variables": variables});
+			(
+				variant.key.as_str(),
+				serde_json::json!({"parent": variant.parent, "variables": variables}),
+			)
+		});
+		for (key, source) in authored.chain(loose) {
+			// A name shared by several materials cannot select their distinct textures.
+			let matches = model.materials.iter().filter(|m| m.name.as_deref() == Some(key));
+			if key == "*" || matches.count() != 1 {
+				continue;
+			}
+			let base = format!("{stem} {}", file_stem(key, "material"));
+			let name = free_stem(folder, &base, |name| {
+				let path = format!("{name}.bema");
+				sources
+					.iter()
+					.chain(created.iter())
+					.any(|source| source.eq_ignore_ascii_case(&path))
+			});
+			let path = format!("{name}.bema");
 			let text = serde_json::to_vec_pretty(&source).expect("A JSON value always serializes.");
 			self.write_source(&path, &text).await?;
 			changes.push((
-				vec!["asset".to_owned(), variant.key],
+				vec!["asset".to_owned(), key.to_owned()],
 				Some(serde_json::json!({"asset": path})),
 			));
 			created.push(path);
@@ -844,6 +842,17 @@ mod tests {
 			shading::material::{ValueModel, VariantModel},
 		};
 		let mut project = Project::new("siblings");
+		let engine = project.directory.join("assets/byte_engine/rendering");
+		std::fs::create_dir_all(&engine).unwrap();
+		for file in ["standard.bema", "standard.bemx"] {
+			std::fs::copy(
+				Path::new(env!("CARGO_MANIFEST_DIR"))
+					.join("../byte-engine/assets/rendering")
+					.join(file),
+				engine.join(file),
+			)
+			.unwrap();
+		}
 		project.assets.set_program_generator("World", MinimalTestShaderGenerator);
 		project.assets.add_asset_handler(BEMAAssetHandler);
 		let fine = project.export("Fern_LOD0.FBX", include_bytes!("test_data/leaf_lod0_ascii.fbx"));
@@ -855,6 +864,7 @@ mod tests {
 			"Fern_Roughness.png",
 			"Fern_AO.png",
 			"Fern_Metallic.png",
+			"Fern_Opacity.png",
 			"Fern_2K_Emissive.png",
 			"Fern_4K_Emissive.png",
 			"Fern_Pot_Normal.png",
@@ -867,7 +877,7 @@ mod tests {
 		assert_eq!(folder[0].0, fine);
 		assert_eq!(folder, project.assets.check_drop(&coarse).await.unwrap());
 		let (check, original) = folder[0].1.as_ref().unwrap();
-		assert_eq!(check.files.len(), 6);
+		assert_eq!(check.files.len(), 7);
 		assert!(check.files.contains(&"Fern_LOD1.FBX".to_owned()));
 		// The reviewed selection wins over a fresh scan, including a choice between resolutions.
 		let mut plan = original.clone();
@@ -892,6 +902,7 @@ mod tests {
 		let mesh: MeshModel = stored_model(&project.assets, &id);
 		assert_eq!(mesh.primitives[0].lods.last().unwrap().vertex_count, 4);
 		let variant: VariantModel = stored_model(&project.assets, mesh.materials[0].id().as_ref());
+		assert_eq!(variant.alpha_mode, crate::types::AlphaMode::Mask(0.5));
 		let mut bound = variant
 			.variables
 			.iter()
@@ -907,6 +918,7 @@ mod tests {
 				"plants/Fern_4K_Albedo.png",
 				"plants/Fern_AO.png",
 				"plants/Fern_Metallic.png",
+				"plants/Fern_Opacity.png",
 				"plants/Fern_Roughness.png",
 				"plants/textures/Fern_Normal_4K.png"
 			]

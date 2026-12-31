@@ -730,3 +730,58 @@ async fn assembled_shaders_reject_colliding_keys() {
 	bake_variants(&manager, colors.len()).await;
 	assert!(manager.bake("shaders.uber").await.is_err());
 }
+
+#[r#async::test]
+async fn optional_images_share_programs_by_presence_and_leave_constants_when_omitted() {
+	let manager = bema_manager(
+		&[
+			(
+				"surface.bema",
+				r#"{domain:"World",graph:"surface.bemx",variables:[{name:"map",data_type:"Texture2D",fallback:0.75}]}"#,
+			),
+			(
+				"surface.bemx",
+				r#"{nodes:[{name:"sample",node:"image",texture:"map",type:"float"},{name:"surface",node:"surface",roughness:"sample"}]}"#,
+			),
+			("a.bema", r#"{parent:"surface.bema",variables:[{name:"map",value:"a.png"}]}"#),
+			("b.bema", r#"{parent:"surface.bema",variables:[{name:"map",value:"b.png"}]}"#),
+			("plain.bema", r#"{parent:"surface.bema",variables:[]}"#),
+		],
+		MinimalTestShaderGenerator,
+	);
+	for id in ["a.bema", "b.bema", "plain.bema"] {
+		let _: Link<VariantModel> = manager.bake_if_not_exists(id).await.unwrap();
+	}
+	let storage = manager.memory_storage();
+	let a = stored_variant(&storage, "a.bema");
+	let b = stored_variant(&storage, "b.bema");
+	let plain = stored_variant(&storage, "plain.bema");
+	assert_eq!(a.material.id(), b.material.id());
+	assert_ne!(a.material.id(), plain.material.id());
+	assert!(matches!(&a.variables[0].value,ValueModel::Image(image) if image.id().as_ref()=="a.png"));
+	assert!(matches!(&b.variables[0].value,ValueModel::Image(image) if image.id().as_ref()=="b.png"));
+	let textured = stored_material(&storage, a.material.id().as_ref());
+	assert!(matches!(
+		textured.program.graph().unwrap().nodes()[0],
+		bemx::Node::Image { .. }
+	));
+	let solid = stored_material(&storage, plain.material.id().as_ref());
+	assert!(plain.variables.is_empty());
+	assert!(matches!(
+		solid.program.graph().unwrap().nodes(),
+		[bemx::Node::Constant(bemx::Value::Float(0.75)), bemx::Node::Surface(_)]
+	));
+}
+
+#[r#async::test]
+async fn a_bound_texture_still_requires_a_fallback_matching_the_sample_type() {
+	let manager = bema_manager(
+		&[
+			("root.bema", r#"{domain:"World",graph:"color.bemx",variables:[{name:"map",data_type:"Texture2D",fallback:1}]}"#),
+			("color.bemx", r#"{nodes:[{name:"rgb",node:"image",texture:"map",type:"vector3"},{name:"surface",node:"surface",base_color:"rgb"}]}"#),
+			("variant.bema", r#"{parent:"root.bema",variables:[{name:"map",value:"color.png"}]}"#),
+		],
+		MinimalTestShaderGenerator,
+	);
+	assert!(manager.bake("variant.bema").await.is_err());
+}

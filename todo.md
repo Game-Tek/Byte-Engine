@@ -558,3 +558,7 @@ Deferred on 2026-12-30 while packaging a standalone portable editor application 
 ## Billboard imports (deferred)
 
 - Add billboard support for Megascans assets. Match billboard textures to their billboard geometry and keep them separate from the mesh material.
+
+## Project-specific base materials (deferred)
+
+- Let a project choose its own base material for imported mesh variants. Keep the engine-provided universal material as the default.

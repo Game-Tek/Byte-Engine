@@ -119,6 +119,7 @@ fn texture(name: &str, base: &str) -> Option<&'static str> {
 		Semantic::Normal => Some("normal"),
 		Semantic::Metallic => Some("metalness"),
 		Semantic::Roughness => Some("roughness"),
+		Semantic::Opacity => Some("opacity"),
 		Semantic::AO => Some("occlusion"),
 		Semantic::Emissive => Some("emission"),
 		_ => None,
@@ -326,36 +327,5 @@ impl ImportPlan {
 	/// Only the chosen files contribute parameters to the material and its variant.
 	pub(super) fn selected_maps(&self) -> impl Iterator<Item = (&'static str, &str)> {
 		self.maps.iter().filter_map(|map| Some((map.role, map.selected()?)))
-	}
-
-	/// A model without texture slots needs a surface graph for its maps. Keep both sources editable in the project.
-	pub(super) fn surface(&self, folder: &str, graph: &str) -> (serde_json::Value, serde_json::Value, Vec<String>) {
-		use serde_json::json;
-		let mut nodes = Vec::new();
-		let mut surface = json!({"node": "surface", "name": "surface"});
-		let mut variables = Vec::new();
-		let mut images = Vec::new();
-		for (slot, (role, file)) in self.selected_maps().enumerate() {
-			let parameter = crate::formats::bemx::material_texture_parameter_name(slot);
-			let path = format!("{folder}{file}");
-			variables.push(json!({"name": parameter, "data_type": "Texture2D", "value": path}));
-			images.push(path);
-			let texel = format!("{role}_texel");
-			nodes.push(json!({"name": texel, "node": "image", "texture": parameter, "type": "vector3"}));
-			match role {
-				"base_color" | "emission" => surface[role] = json!(texel),
-				"normal" => {
-					nodes.push(json!({"name": role, "node": "normalmap", "in": texel}));
-					surface[role] = json!(role);
-				}
-				_ => {
-					nodes.push(json!({"name": role, "node": "extract", "in": texel, "index": 0}));
-					surface[role] = json!(role);
-				}
-			}
-		}
-		nodes.push(surface);
-		let parent = json!({"domain": "World", "type": "Surface", "graph": graph, "variables": variables});
-		(json!({"nodes": nodes}), parent, images)
 	}
 }

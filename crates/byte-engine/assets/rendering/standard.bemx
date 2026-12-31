@@ -1,0 +1,17 @@
+{
+	nodes: [
+		{ name: "color", node: "image", texture: "base_color", type: "vector3" },
+		{ name: "normal_texel", node: "image", texture: "normal", type: "vector3" },
+		{ name: "world_normal", node: "normalmap", in: "normal_texel" },
+		{ name: "roughness", node: "image", texture: "roughness", type: "float" },
+		{ name: "metalness", node: "image", texture: "metalness", type: "float" },
+		{ name: "occlusion", node: "image", texture: "occlusion", type: "float" },
+		{ name: "emission", node: "image", texture: "emission", type: "vector3" },
+		{ name: "opacity", node: "image", texture: "opacity", type: "float" },
+		{
+			name: "surface", node: "surface", base_color: "color", normal: "world_normal",
+			roughness: "roughness", metalness: "metalness", occlusion: "occlusion",
+			emission: "emission", opacity: "opacity",
+		},
+	],
+}

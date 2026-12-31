@@ -59,7 +59,7 @@ use crate::inspector::{
 	PickResponse, RaycastResponse, TRANSFORMATION_UPDATE_MESSAGE_TYPE, ViewportSnapshot,
 };
 use crate::math::{Point, Vector};
-use crate::rendering::{Camera, DetailLevel};
+use crate::rendering::{Camera, DetailLevel, Pointer};
 use crate::simulation::space::Transform;
 use crate::ui::layout::engine::Engine;
 use crate::ui::{InteractionStep, Key, RenderRevision, Size, UiPoint, UiVector};
@@ -174,6 +174,10 @@ struct WindowUi {
 	in_flight: bool,
 	thumbnails_seen: Option<(u64, u64)>,
 	accessible: bool,
+	/// Last pointer shape resolved by the UI engine (used when no viewport override is active).
+	ui_pointer: Pointer,
+	/// Last pointer shape sent to the host for this window.
+	sent_pointer: Pointer,
 	/// What tools asked to do in the window and wasn't played yet.
 	interactions: crate::ui::Interactions,
 }
@@ -186,6 +190,8 @@ impl WindowUi {
 			in_flight: false,
 			thumbnails_seen: None,
 			accessible: false,
+			ui_pointer: Pointer::Default,
+			sent_pointer: Pointer::Default,
 			interactions: crate::ui::Interactions::default(),
 		}
 	}
@@ -205,10 +211,24 @@ impl WindowUi {
 			return;
 		}
 		self.engine.evaluate(viewport, alloc);
+		if let Some(pointer) = self.engine.take_pointer_change() {
+			self.ui_pointer = pointer;
+		}
+		let desired_pointer = if self.engine.ctx().locked_notice_visible {
+			Pointer::Hidden
+		} else if self.engine.hovered().is_none() && self.engine.ctx().hovered_locked {
+			Pointer::NotAllowed
+		} else {
+			self.ui_pointer
+		};
 		if let Some(window) = window
-			&& let Some(pointer) = self.engine.take_pointer_change()
+			&& desired_pointer != self.sent_pointer
 		{
-			host.send(OverlayCommand::SetPointer { window, pointer });
+			self.sent_pointer = desired_pointer;
+			host.send(OverlayCommand::SetPointer {
+				window,
+				pointer: desired_pointer,
+			});
 		}
 		if let Some(window) = window.filter(|_| self.accessible)
 			&& let Some(update) = self.engine.accessibility_update(window_transform(&self.engine))
@@ -360,6 +380,14 @@ pub(crate) struct EditorState {
 	helpers: crate::inspector::HelperSettings,
 	/// Intangible scene entity currently hovered by the pointer, highlighted with expanded extents.
 	hovered_helper: Option<Handle>,
+	/// Pending non-blocking GPU pick used while hovering the 3D viewport when locked entities exist.
+	hover_picking: Option<(PickResponse, [u32; 2])>,
+	/// Last pixel queried by `hover_picking` so stationary pointers do not re-query the GPU.
+	hover_pick_pixel: Option<[u32; 2]>,
+	/// Whether the current viewport press landed on a locked entity (suppresses marquee and holds the notice).
+	locked_press: bool,
+	/// Monotonic pulse counter for the reddish glass "Locked" notice.
+	locked_notice_pulse: u64,
 	/// Cached local-space AABBs for stored mesh resources so visual selection framing is instant after first load.
 	mesh_bounds: HashMap<String, Option<crate::inspector::SelectionBounds>>,
 	/// When the main screen's text last moved on, while any shows.
@@ -486,6 +514,10 @@ impl EditorRuntime {
 				helpers_visible: true,
 				helpers: crate::inspector::HelperSettings::editor_defaults(),
 				hovered_helper: None,
+				hover_picking: None,
+				hover_pick_pixel: None,
+				locked_press: false,
+				locked_notice_pulse: 0,
 				mesh_bounds: HashMap::default(),
 				pictured: None,
 				greeted: false,
@@ -1311,20 +1343,33 @@ impl EditorState {
 					ActionPhase::Started => {
 						let editing = scene && engine.ctx().layers.editing();
 						if !engine.pointer_pressed(pointer) && editing && !self.grab(engine, pointer) {
-							let additive = self.held.contains(interaction::bindings::Key::Shift)
-								|| self.held.contains(interaction::bindings::Key::Cmd);
-							self.marquee = Some(Marquee {
-								start: pointer,
-								current: pointer,
-								active: false,
-								additive,
-							});
+							if engine.ctx().hovered_locked {
+								// Already hovering a locked entity: scale the "Locked" notice in on press and hide the cursor.
+								self.locked_press = true;
+								self.trigger_locked_notice(engine, pointer, true);
+							} else {
+								let additive = self.held.contains(interaction::bindings::Key::Shift)
+									|| self.held.contains(interaction::bindings::Key::Cmd);
+								self.marquee = Some(Marquee {
+									start: pointer,
+									current: pointer,
+									active: false,
+									additive,
+								});
+							}
 						}
 					}
+					ActionPhase::Updated if self.locked_press => self.move_locked_notice(engine, pointer),
 					ActionPhase::Updated if self.drag.is_some() => self.drag_to(engine, pointer),
 					ActionPhase::Updated if self.marquee.is_some() => self.update_marquee(engine, pointer),
 					ActionPhase::Updated => {
 						engine.pointer_moved(pointer);
+					}
+					ActionPhase::Ended | ActionPhase::Cancelled if self.locked_press => {
+						self.locked_press = false;
+						if let Some(notice) = engine.ctx_mut().locked_notice.as_mut() {
+							notice.held = false;
+						}
 					}
 					ActionPhase::Ended | ActionPhase::Cancelled if self.drag.is_some() => self.finish_drag(engine),
 					ActionPhase::Ended if self.marquee.is_some() => self.finish_marquee(engine, pointer),
@@ -1343,6 +1388,7 @@ impl EditorState {
 				engine.pointer_moved(pointer);
 				if scene {
 					self.pointer = pointer;
+					self.move_locked_notice(engine, pointer);
 					self.hover(engine, pointer);
 				}
 			}
@@ -1877,8 +1923,15 @@ impl EditorState {
 		if self.flight.take().is_some() {
 			self.inspector.set_debug_camera(DebugCameraCommand::Release);
 		}
-		engine.ctx_mut().view_camera = None;
+		let shell = engine.ctx_mut();
+		shell.view_camera = None;
+		shell.hovered_locked = false;
+		shell.locked_notice = None;
+		shell.locked_notice_visible = false;
 		self.hovered_helper = None;
+		self.hover_picking = None;
+		self.hover_pick_pixel = None;
+		self.locked_press = false;
 		self.thrust = [0.0; 3];
 		self.turned = [0.0; 2];
 		self.look = None;
@@ -1979,11 +2032,15 @@ impl EditorState {
 		self.mesh_bounds.get(mesh_id).copied().flatten()
 	}
 
-	/// Applies a single pick result to selection: ignores locked entities, replaces selection normally, or toggles
-	/// `entity` when `additive`.
+	/// Applies a single pick result to selection: triggers the "Locked" notice and keeps selection intact when
+	/// clicking a locked entity; otherwise replaces selection or toggles `entity` when `additive`.
 	fn apply_pick(&mut self, engine: &mut Engine<Shell>, entity: Option<Handle>, additive: bool) {
+		if entity.is_some_and(|handle| engine.ctx().is_locked(handle)) {
+			let pointer = self.pointer;
+			self.trigger_locked_notice(engine, pointer, false);
+			return;
+		}
 		let shell = engine.ctx_mut();
-		let entity = entity.filter(|handle| !shell.is_locked(*handle));
 		match (entity, additive) {
 			(Some(handle), true) => shell.toggle_selection(handle),
 			(None, true) => {}
@@ -1992,29 +2049,61 @@ impl EditorState {
 		}
 	}
 
+	/// Triggers or restarts the reddish glass "Locked" notice centered at `pointer`, hiding the cursor while it shows.
+	fn trigger_locked_notice(&mut self, engine: &mut Engine<Shell>, pointer: UiPoint, held: bool) {
+		self.locked_notice_pulse += 1;
+		let pulse = self.locked_notice_pulse;
+		let shell = engine.ctx_mut();
+		let position = pointer_layout_position(shell, pointer);
+		shell.locked_notice = Some(shell::LockedNotice { pulse, position, held });
+		shell.locked_notice_visible = true;
+	}
+
+	/// Keeps the active "Locked" notice centered on the hidden cursor as the pointer moves.
+	fn move_locked_notice(&self, engine: &mut Engine<Shell>, pointer: UiPoint) {
+		let shell = engine.ctx_mut();
+		if shell.locked_notice.is_some() {
+			let position = pointer_layout_position(shell, pointer);
+			if let Some(notice) = shell.locked_notice.as_mut() {
+				notice.position = position;
+			}
+		}
+	}
+
 	/// Selects the scene helper under `pointer` immediately if one was hit; otherwise issues a non-blocking GPU
 	/// screen pick query through [`DefaultInspector::request_screen_pick`].
 	fn pick(&mut self, engine: &mut Engine<Shell>, pointer: UiPoint, additive: bool) {
-		if let Some(helper) = self.hit_helper(engine, pointer) {
+		if let Some((helper, locked)) = self.hit_helper_any(engine, pointer) {
 			self.picking = None;
-			self.apply_pick(engine, Some(helper), additive);
+			if locked {
+				self.trigger_locked_notice(engine, pointer, false);
+			} else {
+				self.apply_pick(engine, Some(helper), additive);
+			}
 			return;
 		}
 		let shell = engine.ctx();
 		let Some(camera) = shell.camera() else {
 			return;
 		};
-		let pixel = |normalized: f32, extent: f32| ((normalized + 1.0) * 0.5 * extent).clamp(0.0, extent - 1.0) as u32;
-		let [width, height] = [shell.viewport.x() * shell.scale, shell.viewport.y() * shell.scale];
-		let point = [pixel(pointer.x, width), pixel(-pointer.y, height)];
+		let point = pointer_pixel(shell, pointer);
 		if let Ok(pending) = self.inspector.request_screen_pick(camera, point) {
 			self.picking = Some((pending, additive));
 		}
 	}
 
-	/// Hit-tests visible scene helpers in screen space around `pointer`, returning the closest to the camera within
-	/// [`HELPER_HIT_RADIUS_PX`] logical pixels.
+	/// Hit-tests visible unlocked scene helpers in screen space around `pointer`, returning the closest to the camera
+	/// within [`HELPER_HIT_RADIUS_PX`] logical pixels.
+	#[cfg(test)]
 	fn hit_helper(&self, engine: &Engine<Shell>, pointer: UiPoint) -> Option<Handle> {
+		self.hit_helper_any(engine, pointer)
+			.filter(|(_, locked)| !*locked)
+			.map(|(handle, _)| handle)
+	}
+
+	/// Hit-tests visible scene helpers (including locked ones) in screen space around `pointer`, returning the closest
+	/// handle and whether it is locked.
+	fn hit_helper_any(&self, engine: &Engine<Shell>, pointer: UiPoint) -> Option<(Handle, bool)> {
 		let shell = engine.ctx();
 		if !self.helpers_visible || !matches!(shell.layers.top(), Some(Layer::Scene)) {
 			return None;
@@ -2031,11 +2120,9 @@ impl EditorState {
 		let max_dist_sq = radius * radius;
 		let eye = view.eye();
 
-		let mut best: Option<(Handle, f32)> = None;
+		let mut best: Option<(Handle, bool, f32)> = None;
 		for entity in &shell.scene {
-			if shell.is_locked(entity.handle) {
-				continue;
-			}
+			let locked = shell.is_locked(entity.handle);
 			let Some(kind) = entity.helper_kind() else {
 				continue;
 			};
@@ -2056,11 +2143,11 @@ impl EditorState {
 				continue;
 			}
 			let depth = maths_rs::length(world_pos.into_maths() - eye);
-			if best.is_none_or(|(_, best_depth)| depth < best_depth) {
-				best = Some((entity.handle, depth));
+			if best.is_none_or(|(_, _, best_depth)| depth < best_depth) {
+				best = Some((entity.handle, locked, depth));
 			}
 		}
-		best.map(|(handle, _)| handle)
+		best.map(|(handle, locked, _)| (handle, locked))
 	}
 
 	/// Toggles one scene helper category from the command palette.
@@ -2131,19 +2218,34 @@ impl EditorState {
 		}
 	}
 
-	/// Polls any pending screen scene pick response without blocking.
+	/// Polls any pending click or hover screen scene pick responses without blocking.
 	fn poll_pick(&mut self, engine: &mut Engine<Shell>) {
-		let Some((pending, additive)) = &self.picking else {
-			return;
-		};
-		let additive = *additive;
-		match pending.try_recv() {
-			Ok(entity) => {
-				self.picking = None;
-				self.apply_pick(engine, entity, additive);
+		if let Some((pending, additive)) = &self.picking {
+			let additive = *additive;
+			match pending.try_recv() {
+				Ok(entity) => {
+					self.picking = None;
+					self.apply_pick(engine, entity, additive);
+				}
+				Err(TryRecvError::Empty) => {}
+				Err(TryRecvError::Disconnected) => self.picking = None,
 			}
-			Err(TryRecvError::Empty) => {}
-			Err(TryRecvError::Disconnected) => self.picking = None,
+		}
+		if let Some((pending, pixel)) = &self.hover_picking {
+			let pixel = *pixel;
+			match pending.try_recv() {
+				Ok(entity) => {
+					self.hover_picking = None;
+					self.hover_pick_pixel = Some(pixel);
+					let in_scene = matches!(engine.ctx().layers.top(), Some(Layer::Scene))
+						&& engine.hit(self.pointer).is_none()
+						&& self.gizmo.hovered.is_none();
+					engine.ctx_mut().hovered_locked =
+						in_scene && entity.is_some_and(|handle| engine.ctx().is_locked(handle));
+				}
+				Err(TryRecvError::Empty) => {}
+				Err(TryRecvError::Disconnected) => self.hover_picking = None,
+			}
 		}
 	}
 
@@ -2906,24 +3008,65 @@ impl EditorState {
 		}
 	}
 
-	/// Lights the gizmo part or scene helper under `pointer`, unless a part is being dragged or pointer is over UI.
-	fn hover(&mut self, engine: &Engine<Shell>, pointer: UiPoint) {
-		let shell = engine.ctx();
-		if self.drag.is_some() || !matches!(shell.layers.top(), Some(Layer::Scene)) || engine.hit(pointer).is_some() {
+	/// Lights the gizmo part or scene helper under `pointer`, and tracks whether `pointer` hovers a locked entity in
+	/// the 3D viewport so the window shows [`Pointer::NotAllowed`].
+	fn hover(&mut self, engine: &mut Engine<Shell>, pointer: UiPoint) {
+		let clear_locked = |this: &mut Self, engine: &mut Engine<Shell>| {
+			this.hover_picking = None;
+			this.hover_pick_pixel = None;
+			engine.ctx_mut().hovered_locked = false;
+		};
+		let over_ui = engine.hit(pointer).is_some();
+		let on_scene = matches!(engine.ctx().layers.top(), Some(Layer::Scene));
+		if self.drag.is_some() || !on_scene || over_ui {
 			self.gizmo.hovered = None;
 			self.hovered_helper = None;
+			clear_locked(self, engine);
 			return;
 		}
-		let target = shell.unlocked_selection_pivot();
+		let target = engine.ctx().unlocked_selection_pivot();
 		let state = &mut self.gizmo;
 		state.hovered = target
 			.and_then(|target| state.placement(&target))
 			.and_then(|placement| placement.pick(placement.pixel([pointer.x, pointer.y])));
-		self.hovered_helper = if self.gizmo.hovered.is_some() {
-			None
-		} else {
-			self.hit_helper(engine, pointer)
+		if self.gizmo.hovered.is_some() {
+			self.hovered_helper = None;
+			clear_locked(self, engine);
+			return;
+		}
+		match self.hit_helper_any(engine, pointer) {
+			Some((handle, false)) => {
+				self.hovered_helper = Some(handle);
+				clear_locked(self, engine);
+				return;
+			}
+			Some((_, true)) => {
+				self.hovered_helper = None;
+				self.hover_picking = None;
+				self.hover_pick_pixel = None;
+				engine.ctx_mut().hovered_locked = true;
+				return;
+			}
+			None => {
+				self.hovered_helper = None;
+			}
+		}
+		let shell = engine.ctx();
+		if shell.locked.is_empty() || self.look.is_some() || self.marquee.is_some() {
+			clear_locked(self, engine);
+			return;
+		}
+		let Some(camera) = shell.camera() else {
+			clear_locked(self, engine);
+			return;
 		};
+		let pixel = pointer_pixel(shell, pointer);
+		if self.hover_picking.is_none()
+			&& self.hover_pick_pixel != Some(pixel)
+			&& let Ok(pending) = self.inspector.request_screen_pick(camera, pixel)
+		{
+			self.hover_picking = Some((pending, pixel));
+		}
 	}
 
 	/// Copies the selected entities into the editor's clipboard (Cmd+C).
@@ -3669,6 +3812,21 @@ fn post(inspector: &DefaultInspector, entity: &mut scene::SceneEntity, action: &
 
 /// Screen-space click/hover radius around a scene helper's projected anchor, in logical pixels.
 const HELPER_HIT_RADIUS_PX: f32 = 18.0;
+
+/// Converts normalized window coordinates (`[-1, 1]`, Y up) to logical viewport coordinates (`[0..width, 0..height]`, Y down).
+fn pointer_layout_position(shell: &Shell, pointer: UiPoint) -> [f32; 2] {
+	[
+		(pointer.x + 1.0) * 0.5 * shell.viewport.x(),
+		(1.0 - pointer.y) * 0.5 * shell.viewport.y(),
+	]
+}
+
+/// Converts normalized window coordinates (`[-1, 1]`, Y up) to physical render pixel coordinates for GPU picking.
+fn pointer_pixel(shell: &Shell, pointer: UiPoint) -> [u32; 2] {
+	let pixel = |normalized: f32, extent: f32| ((normalized + 1.0) * 0.5 * extent).clamp(0.0, (extent - 1.0).max(0.0)) as u32;
+	let [width, height] = [shell.viewport.x() * shell.scale, shell.viewport.y() * shell.scale];
+	[pixel(pointer.x, width), pixel(-pointer.y, height)]
+}
 
 /// Whether the palette's panel is under `pointer`, in the last frame.
 fn over_palette(engine: &Engine<Shell>, pointer: UiPoint) -> bool {
@@ -5837,6 +5995,11 @@ mod tests {
 		assert!(stage.runtime.ui.engine.ctx().selected.is_empty(), "marquee ignores locked entity");
 
 		// Still selectable from the outliner to unlock with L, after which gizmo, grabs, and Delete work again.
+		assert!(
+			stage.runtime.ui.engine.ctx().locked_notice_visible,
+			"clicking a locked entity triggers the Locked notice and hides the cursor"
+		);
+		assert!(stage.runtime.ui.engine.ctx().locked_notice.is_some());
 		stage.runtime.ui.engine.ctx_mut().select_one(entity);
 		stage.runtime.step();
 		stage.tap(&[Key::L]);

@@ -51,8 +51,8 @@ use crate::rendering::DetailLevel;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
 use crate::ui::{
-	Animation, AnimationHandle, Smoothing, Anchor, Curve, Easing, FlowInput, FlowOutput, Id, LayoutExtent, Offset, Position, Properties, Scroll, Size, Sizing, Spring, Transform, UiPoint, Vector,
-	flow,
+	Anchor, Animation, AnimationHandle, Curve, Depth, Easing, FlowInput, FlowOutput, Id, LayoutExtent, Offset, Position,
+	Properties, Scroll, Size, Sizing, Smoothing, Spring, Transform, UiPoint, Vector, flow,
 };
 use crate::utils::RGBA;
 use crate::utils::r#async::{FutureExt as _, select};
@@ -112,6 +112,18 @@ pub(crate) enum ShellAction {
 	RemoveSwatch(usize),
 }
 
+/// The `LockedNotice` struct holds the reddish glass "Locked" pill that replaces the cursor when clicking a locked
+/// entity in the viewport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LockedNotice {
+	/// Monotonic trigger counter so repeated clicks restart the hold timer.
+	pub(crate) pulse: u64,
+	/// Logical viewport coordinates `[x, y]` where the notice centers, tracking the hidden cursor.
+	pub(crate) position: [f32; 2],
+	/// Whether the mouse button is still held down on the locked click.
+	pub(crate) held: bool,
+}
+
 /// Reactive UI state updated each editor frame; custom app panels access it via [`Panel`](crate::editor::Panel) inside [`EvaluationContext`].
 pub struct Shell {
 	/// The window's layout size, its pixels over [`Self::scale`]; see [Scale](/docs/reference/gui#scale).
@@ -132,6 +144,12 @@ pub struct Shell {
 	pub(crate) personal: Vec<Handle>,
 	/// Entities locked against viewport picking, marquee selection, transforms, and deletion; still selectable from the outliner.
 	pub(crate) locked: utils::hash::HashSet<Handle>,
+	/// Whether the pointer is currently over a locked entity in the 3D viewport (shows [`Pointer::NotAllowed`]).
+	pub(crate) hovered_locked: bool,
+	/// Active "Locked" notice request triggered by clicking a locked entity in the viewport.
+	pub(crate) locked_notice: Option<LockedNotice>,
+	/// Whether the "Locked" notice is currently visible/animating so the OS cursor stays hidden behind it.
+	pub(crate) locked_notice_visible: bool,
 	/// What the search field holds.
 	pub(crate) search: String,
 	/// Whether a key asked the search field to take text, as a click on it does, until the field takes the focus.
@@ -228,6 +246,9 @@ impl Shell {
 			marquee: None,
 			personal: Vec::new(),
 			locked: utils::hash::HashSet::default(),
+			hovered_locked: false,
+			locked_notice: None,
+			locked_notice_visible: false,
 			search: String::new(),
 			search_scene: false,
 			searching: false,
@@ -546,6 +567,10 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	root.element("marquee")
 		.component(async |ctx| marquee_overlay(ctx).await)
 		.await;
+	// Above everything so the reddish glass "Locked" pill stands in for the hidden cursor.
+	root.element("locked_notice")
+		.component(async |ctx| locked_notice_overlay(ctx).await)
+		.await;
 	// The scene drawer goes over the entity's.
 	let (entity, mut fields) = entity_drawer(root).await;
 	let (mut sidebar, mut content) = sidebar(root).await;
@@ -735,6 +760,111 @@ async fn marquee_overlay(ctx: &mut EvaluationContext<Shell>) {
 			}
 			None => {
 				box_el.update_container(|c| c.opacity(0.0)).await;
+			}
+		}
+	}
+}
+
+/// Floating reddish glass pill saying "Locked" that scales in from the cursor hotspot on click, follows the hidden
+/// cursor while held and for a short beat after release, then scales back out so the system cursor returns cleanly.
+async fn locked_notice_overlay(ctx: &mut EvaluationContext<Shell>) {
+	const WIDTH: f32 = 64.0;
+	const HEIGHT: f32 = 24.0;
+	const HOLD: std::time::Duration = std::time::Duration::from_millis(450);
+
+	let scale_transform = |shown: f32| {
+		let scale = 0.15 + 0.85 * shown;
+		Transform::identity().scale(scale).origin(UiPoint::new(0.5, 0.5))
+	};
+	let mut pill = ctx
+		.element("pill")
+		.container(|c| {
+			c.depth(Depth::absolute(theme::TOAST_DEPTH + 1))
+				.absolute_position(0.0, 0.0)
+				.width(WIDTH.into())
+				.height(HEIGHT.into())
+				.corner_radius(HEIGHT * 0.5)
+				.corner_exponent(SQUIRCLE)
+				.flow(flow::center)
+				.hit_testable(false)
+				.opacity(0.0)
+				.transform(scale_transform(0.0))
+				.style(theme::locked_glass())
+		})
+		.await;
+	pill.element("label")
+		.text("Locked", |t| kit::text_style(TextRole::Body)(t).style([solid(TEXT)]))
+		.await;
+
+	let pill_id = pill.id();
+	let shown = ctx
+		.animation(drawer::shown(0.0), move |frame, v| {
+			frame.update_container(pill_id, |c| {
+				c.opacity(v.current).transform(scale_transform(v.current))
+			});
+		})
+		.await;
+
+	let mut notice = ctx.proactive(|shell: &Shell| shell.locked_notice);
+	let mut active_pulse: Option<u64> = None;
+	let mut showing = false;
+	let mut waiting_hide = false;
+
+	loop {
+		let should_hold = showing
+			&& !waiting_hide
+			&& notice.latest().copied().flatten().is_some_and(|n| !n.held);
+		enum Step {
+			Changed(Option<LockedNotice>),
+			HoldExpired,
+			Settled,
+		}
+		let step = select! {
+			next = notice.next() => Step::Changed(*next),
+			_ = when(should_hold.then(|| ctx.wait(HOLD))).fuse() => Step::HoldExpired,
+			_ = when(waiting_hide.then(|| shown.settled())).fuse() => Step::Settled,
+		};
+
+		match step {
+			Step::Changed(Some(next)) => {
+				pill.update_container(|c| {
+					c.absolute_position(next.position[0] - WIDTH * 0.5, next.position[1] - HEIGHT * 0.5)
+				})
+				.await;
+				if active_pulse != Some(next.pulse) {
+					active_pulse = Some(next.pulse);
+					showing = true;
+					waiting_hide = false;
+					ctx.with(|shell: &mut Shell| shell.locked_notice_visible = true).await;
+					shown
+						.update(|s| drawer::head(s, true, drawer::ENTER, drawer::EXIT))
+						.await;
+				}
+			}
+			Step::Changed(None) => {
+				if showing && !waiting_hide {
+					waiting_hide = true;
+					shown
+						.update(|s| drawer::head(s, false, drawer::ENTER, drawer::EXIT))
+						.await;
+				}
+			}
+			Step::HoldExpired => {
+				waiting_hide = true;
+				shown
+					.update(|s| drawer::head(s, false, drawer::ENTER, drawer::EXIT))
+					.await;
+			}
+			Step::Settled => {
+				showing = false;
+				waiting_hide = false;
+				ctx.with(|shell: &mut Shell| {
+					shell.locked_notice_visible = false;
+					if shell.locked_notice.is_some_and(|n| Some(n.pulse) == active_pulse) {
+						shell.locked_notice = None;
+					}
+				})
+				.await;
 			}
 		}
 	}

@@ -646,7 +646,7 @@ impl App {
 		});
 		if open && cursor_in_client(window_handle(window)) {
 			unsafe {
-				SetCursor(Some(cursor));
+				SetCursor((!cursor.is_invalid()).then_some(cursor));
 			}
 		}
 	}
@@ -926,6 +926,7 @@ fn system_cursor(pointer: Pointer) -> HCURSOR {
 		Pointer::Grabbing => IDC_SIZEALL,
 		Pointer::Crosshair => IDC_CROSS,
 		Pointer::NotAllowed => IDC_NO,
+		Pointer::Hidden => return HCURSOR::default(),
 		Pointer::ResizeColumn => IDC_SIZEWE,
 		Pointer::ResizeRow => IDC_SIZENS,
 	};
@@ -986,7 +987,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 			Reply::Default => DefWindowProcW(hwnd, msg, wparam, lparam),
 			Reply::Handled => LRESULT(0),
 			Reply::SetCursor(cursor) => {
-				SetCursor(Some(cursor));
+				SetCursor((!cursor.is_invalid()).then_some(cursor));
 				LRESULT(1)
 			}
 			Reply::MoveTo(suggested) => {

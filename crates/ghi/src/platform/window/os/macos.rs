@@ -127,6 +127,8 @@ struct CursorCapture {
 	shapes: Vec<(WindowId, Pointer)>,
 	/// The window holding the cursor and the screen point, in Core Graphics coordinates, the cursor is held at.
 	held: Option<(WindowId, NSPoint)>,
+	/// Whether [`NSCursor::hide`] is active for [`Pointer::Hidden`] independently of `held`.
+	hidden: bool,
 	/// Accumulated warp offset (downward `y`) subtracted from the next AppKit motion delta.
 	warp: (f64, f64),
 }
@@ -194,10 +196,32 @@ impl CursorCapture {
 		(dx - warp_x, dy - warp_y)
 	}
 
+	/// Applies `pointer` to the system cursor, balancing [`NSCursor::hide`] and [`NSCursor::unhide`] for [`Pointer::Hidden`].
+	fn apply_shape(&mut self, pointer: Pointer) {
+		if pointer == Pointer::Hidden {
+			if !self.hidden {
+				NSCursor::hide();
+				self.hidden = true;
+			}
+		} else {
+			self.unhide_shape();
+			system_cursor(pointer).set();
+		}
+	}
+
+	/// Restores cursor visibility if hidden by [`Pointer::Hidden`].
+	fn unhide_shape(&mut self) {
+		if self.hidden {
+			NSCursor::unhide();
+			self.hidden = false;
+		}
+	}
+
 	/// Forgets `window`, releasing the cursor if it holds it.
 	fn forget(&mut self, window: WindowId) {
 		self.windows.retain(|capturing| *capturing != window);
 		self.shapes.retain(|(shaped, _)| *shaped != window);
+		self.unhide_shape();
 		if self.holds(window) {
 			self.release();
 		}
@@ -628,6 +652,7 @@ fn system_cursor(pointer: Pointer) -> Retained<NSCursor> {
 		Pointer::Grabbing => NSCursor::closedHandCursor(),
 		Pointer::Crosshair => NSCursor::crosshairCursor(),
 		Pointer::NotAllowed => NSCursor::operationNotAllowedCursor(),
+		Pointer::Hidden => NSCursor::arrowCursor(),
 		Pointer::ResizeColumn => NSCursor::columnResizeCursor(),
 		Pointer::ResizeRow => NSCursor::rowResizeCursor(),
 	}
@@ -1187,7 +1212,7 @@ impl App {
 			app.sendEvent(event);
 		}
 		if let Some(shape) = shape {
-			system_cursor(shape).set();
+			self.cursor.apply_shape(shape);
 		}
 	}
 
@@ -1210,6 +1235,9 @@ impl App {
 				}
 			}
 			(_, None) => self.cursor.release(),
+		}
+		if self.cursor.hidden && !app.isActive() {
+			self.cursor.unhide_shape();
 		}
 	}
 
@@ -1264,7 +1292,9 @@ impl App {
 				.is_some_and(|view| contains(view.frame(), window.mouseLocationOutsideOfEventStream()));
 		self.cursor.set_shape(id, pointer);
 		if hovered && !self.cursor.holds(id) {
-			system_cursor(pointer).set();
+			self.cursor.apply_shape(pointer);
+		} else if !hovered {
+			self.cursor.unhide_shape();
 		}
 	}
 

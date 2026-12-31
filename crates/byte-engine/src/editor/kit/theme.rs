@@ -230,6 +230,18 @@ pub(crate) fn glass() -> [ConcreteLayer; 5] {
 	]
 }
 
+/// A pane of reddish frosted glass, for brief cursor-attached notices that tell the user an action is blocked, such as
+/// clicking a locked entity.
+pub(crate) fn locked_glass() -> [ConcreteLayer; 5] {
+	[
+		soft_shadow(GLASS.shadow),
+		tight_shadow(GLASS.contact),
+		ConcreteLayer::default().backdrop_blur(GLASS_BLUR),
+		pane_fill([hex(0x7A2028, 0.58), hex(0x4E1319, 0.72)]),
+		ConcreteLayer::default().color(hex(0xFF9EA6, 0.5).into()).stroke(1.0),
+	]
+}
+
 /// A [`panel`] that turns into the drop area as `area` goes from 0 to 1: a pane of [`glass`] tinted and edged in `accent`,
 /// which says what a drop does. It's one surface all the way, so nothing shows through where the two would cross.
 pub(crate) fn drop_area(area: f32, accent: RGBA) -> [ConcreteLayer; 9] {

@@ -292,6 +292,8 @@ pub enum Pointer {
 	Crosshair,
 	/// A sign that a press here does nothing, such as over a drop target that refuses the dragged item.
 	NotAllowed,
+	/// Hides the system pointer so custom UI drawn at the cursor can stand in for it.
+	Hidden,
 	/// A left-right arrow, over an edge or splitter that resizes horizontally.
 	ResizeColumn,
 	/// An up-down arrow, over an edge or splitter that resizes vertically.

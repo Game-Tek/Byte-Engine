@@ -510,7 +510,7 @@ impl AppData {
 		let Some(window) = self.window(id) else {
 			return;
 		};
-		if window.captures_cursor {
+		if window.captures_cursor || window.pointer == Pointer::Hidden {
 			// A null cursor surface hides the cursor.
 			pointer.set_cursor(serial, None, 0, 0);
 		} else if let Some(shape) = &self.cursor_shape {
@@ -624,6 +624,7 @@ fn cursor_shape(pointer: Pointer) -> wp_cursor_shape_device_v1::Shape {
 		Pointer::Grabbing => Shape::Grabbing,
 		Pointer::Crosshair => Shape::Crosshair,
 		Pointer::NotAllowed => Shape::NotAllowed,
+		Pointer::Hidden => Shape::Default,
 		Pointer::ResizeColumn => Shape::ColResize,
 		Pointer::ResizeRow => Shape::RowResize,
 	}

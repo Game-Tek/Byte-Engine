@@ -42,17 +42,19 @@ const GPU_HISTORY_WINDOW: usize = 8;
 /// Ring buffer capacity mapping recently submitted frame indices to the shadow maps they drew.
 const SUBMITTED_RING_LEN: usize = 8;
 /// Fixed safety margin (ms) reserved below the frame budget for Metal pass overlap, OS compositing, and DVFS jitter.
-const SHADOW_SAFETY_MARGIN_MS: f32 = 0.75;
+const SHADOW_SAFETY_MARGIN_MS: f32 = 0.50;
 /// Multiplicative safety pad applied to predicted shadow redraw durations.
 const SHADOW_COST_PAD: f32 = 1.15;
 /// Maximum upward non-shadow GPU trend padding (ms) added to absorb 2–3 frames of pipeline feedback latency.
-const MAX_TREND_PAD_MS: f32 = 1.0;
+const MAX_TREND_PAD_MS: f32 = 0.50;
 /// Target redraw cadence (frames) for moving (`ViewChanged`) directional cascades 0..3 under time-budgeted scheduling.
-const MOVING_CASCADE_PERIODS: [f32; SHADOW_CASCADE_COUNT] = [1.0, 2.0, 6.0, 6.0];
+const MOVING_CASCADE_PERIODS: [f32; SHADOW_CASCADE_COUNT] = [1.0, 2.0, 4.0, 6.0];
 /// Target redraw cadence (frames) for stationary (`Current`) directional cascades 0..3 when dynamic casters exist.
-const STATIC_CASCADE_PERIODS: [f32; SHADOW_CASCADE_COUNT] = [4.0, 8.0, 16.0, 16.0];
+const STATIC_CASCADE_PERIODS: [f32; SHADOW_CASCADE_COUNT] = [4.0, 8.0, 12.0, 16.0];
+/// Hard maximum frames a moving directional cascade may wait before forcing one refresh so shadows never appear frozen.
+const MAX_MOVING_CASCADE_AGE: [u32; SHADOW_CASCADE_COUNT] = [2, 5, 12, 18];
 /// Initial conservative cost estimates (ms) per directional cascade before the first measured redraws complete.
-const INITIAL_CASCADE_COSTS_MS: [f32; SHADOW_CASCADE_COUNT] = [0.4, 0.9, 1.5, 1.0];
+const INITIAL_CASCADE_COSTS_MS: [f32; SHADOW_CASCADE_COUNT] = [0.5, 1.3, 1.8, 1.5];
 /// Initial conservative cost estimate (ms) per local shadow map (cone or point face).
 const INITIAL_LOCAL_COST_MS: f32 = 0.35;
 /// The most maps that compete for one frame's budget: all cascades per sun, every cone map, and every point cube face.
@@ -548,7 +550,7 @@ impl ShadowTimeBudget {
 
 	/// Returns the GPU time (ms) available for shadow redraws this frame, or `None` when no budget/history exists yet.
 	fn available_shadow_ms(&self) -> Option<f32> {
-		let budget = self.frame_budget_ms?;
+		let refresh = self.frame_budget_ms?;
 		if self.non_shadow_count == 0 {
 			return None;
 		}
@@ -571,6 +573,13 @@ impl ShadowTimeBudget {
 		} else {
 			highest
 		};
+		// When non-shadow work already exceeds one display refresh (e.g. a 120 Hz panel running at 60 Hz pacing),
+		// budget against the next integer multiple of the refresh interval so shadows never deadlock at 0 ms.
+		let effective_budget = if base_non_shadow > refresh {
+			(base_non_shadow / refresh).ceil() * refresh
+		} else {
+			refresh
+		};
 		// Positive trend over the last 3 completed frames pads against the 2–3 frame GPU pipeline latency blind spot.
 		let trend = if self.non_shadow_count >= 3 {
 			let two_ago = self.non_shadow_ms[(self.non_shadow_cursor + GPU_HISTORY_WINDOW - 3) % GPU_HISTORY_WINDOW];
@@ -578,7 +587,7 @@ impl ShadowTimeBudget {
 		} else {
 			0.0
 		};
-		Some((budget - base_non_shadow - trend - SHADOW_SAFETY_MARGIN_MS).max(0.0))
+		Some((effective_budget - base_non_shadow - trend - SHADOW_SAFETY_MARGIN_MS).max(0.0))
 	}
 
 	/// Predicts the GPU cost (ms) of redrawing `unit` given its `age`, applying a 15% safety pad that relaxes toward
@@ -658,12 +667,13 @@ fn schedule_updates_timed(
 	let mut drew_any_cascade = false;
 	let mut drew_heavy_cascade = false;
 	let mut drew_non_reserved_cascade = false;
+	let mut forced_stale = false;
 	for &index in &order {
 		let c = &candidates[index];
 		let is_cascade = matches!(c.unit, Unit::Cascade { .. });
 		let is_non_reserved = matches!(c.unit, Unit::Cascade { cascade, .. } if cascade >= RESERVED_CASCADES);
-		// Heavy far cascades (2 and 3) never pair with other directional cascades in the same frame so cost stays
-		// even across frames and each run avoids two separate render passes; near cascades (0 and 1) can still merge.
+		// Heavy far cascades (2 and 3) draw alone so shadow cost stays even across frames and avoids two separate
+		// render passes; near cascades (0 and 1) can still merge in one pass when both fit.
 		let is_heavy = matches!(c.unit, Unit::Cascade { cascade, .. } if cascade >= 2);
 		if is_cascade && drew_heavy_cascade {
 			continue;
@@ -674,10 +684,22 @@ fn schedule_updates_timed(
 		if is_non_reserved && drew_non_reserved_cascade {
 			continue;
 		}
-		if c.texels > remaining_texels || c.cost_ms > remaining_ms {
+		if c.texels > remaining_texels {
 			continue;
 		}
-		remaining_ms -= c.cost_ms;
+		let past_max_age = match (c.unit, c.tier) {
+			(Unit::Cascade { cascade, .. }, UpdateTier::ViewChanged) => c.age >= MAX_MOVING_CASCADE_AGE[cascade],
+			_ => false,
+		};
+		if c.cost_ms > remaining_ms {
+			// Enforce hard staleness cap: at most one overdue cascade per frame may bypass a tight headroom window so
+			// moving shadows never freeze for seconds.
+			if !(past_max_age && !forced_stale && !drew_any_cascade) {
+				continue;
+			}
+			forced_stale = true;
+		}
+		remaining_ms = (remaining_ms - c.cost_ms).max(0.0);
 		remaining_texels -= c.texels;
 		drawn[index] = true;
 		if is_cascade {
@@ -1517,10 +1539,10 @@ mod tests {
 		// Warm up all four cascades without GPU timings so every cascade is drawn.
 		states.update(&selection, layout, &sun_views(0.0), 1.0, 64, u64::MAX);
 
-		// Feed tight 60 Hz headroom: non-shadow = 15.0 ms -> available = 16.67 - 15.0 - 0.75 = 0.92 ms.
-		// Initial C0 cost is 0.4 * 1.15 = 0.46 ms (fits), while C1 is 0.9 * 1.15 = 1.035 ms (does not fit).
+		// Feed tight 60 Hz headroom: non-shadow = 15.2 ms -> available = 16.67 - 15.2 - 0.50 = 0.97 ms.
+		// Initial C0 cost is 0.5 * 1.15 = 0.575 ms (fits), while C1 is 1.3 * 1.15 = 1.495 ms (does not fit).
 		for frame in 1..=4 {
-			states.observe_frame_gpu(frame, ms(15.0), ms(0.0), Some(ms(16.67)));
+			states.observe_frame_gpu(frame, ms(15.2), ms(0.0), Some(ms(16.67)));
 		}
 
 		let (plan, draws) = states.plan(&selection, layout, &sun_views(10.0), 1.0, 64, u64::MAX, false);
@@ -1559,8 +1581,20 @@ mod tests {
 		let trending = budget.available_shadow_ms().expect("available headroom");
 		let expected_flat = 16.67 - 14.0 - SHADOW_SAFETY_MARGIN_MS;
 		assert!(
-			trending < expected_flat - 0.5,
+			trending < expected_flat - 0.25,
 			"Upward trend should tighten headroom below flat {expected_flat:.3} ms, got {trending:.3} ms."
+		);
+
+		// Multi-vblank pacing: on a 120 Hz display (8.33 ms refresh) when non-shadow takes 13.0 ms, budget snaps to
+		// the next refresh multiple (16.67 ms) so shadows never deadlock at 0 ms.
+		let mut high_hz = ShadowTimeBudget::default();
+		for frame in 1..=4 {
+			high_hz.observe_completed(frame, ms(13.0), ms(0.0), Some(ms(8.333)));
+		}
+		let high_hz_avail = high_hz.available_shadow_ms().expect("multi-vblank headroom");
+		assert!(
+			high_hz_avail > 2.5,
+			"120 Hz display running at 13 ms should budget against 16.67 ms, got {high_hz_avail:.3} ms."
 		);
 	}
 
@@ -1572,10 +1606,10 @@ mod tests {
 		let mut states = ShadowMapStates::default();
 
 		states.update(&selection, layout, &sun_views(0.0), 1.0, 64, u64::MAX);
-		// Give 2.2 ms of headroom: enough for C2 (1.5 * 1.15 = 1.725 ms) AND C0 (0.46 ms) combined if pairing were
+		// Give 2.6 ms of headroom: enough for C2 (1.8 * 1.15 = 2.07 ms) and C0 (0.575 ms) combined if pairing were
 		// allowed, so this verifies heavy far cascades draw alone rather than pairing with C0.
 		for frame in 1..=4 {
-			states.observe_frame_gpu(frame, ms(13.7), ms(0.0), Some(ms(16.67)));
+			states.observe_frame_gpu(frame, ms(13.5), ms(0.0), Some(ms(16.67)));
 		}
 		// Advance ages by 6 moving frames with zero headroom so C2/C3 become overdue.
 		for step in 1..=6 {
@@ -1677,6 +1711,47 @@ mod tests {
 		assert!(
 			draws.is_empty(),
 			"Low explicit texel budget must still cap shadow draws: {draws:?}"
+		);
+	}
+
+	#[test]
+	fn timed_scheduler_enforces_max_age_freshness_cap_under_zero_headroom() {
+		let (light, transform) = (cone(), Transform::default());
+		let selection = selection(&light, &transform, 0, 0, 1);
+		let layout = layout_of(&selection);
+		let mut states = ShadowMapStates::default();
+
+		states.update(&selection, layout, &sun_views(0.0), 1.0, 64, u64::MAX);
+		// Sustained tight frames leaving 0 ms headroom at 60 Hz.
+		for frame in 1..=4 {
+			states.observe_frame_gpu(frame, ms(16.4), ms(0.0), Some(ms(16.67)));
+		}
+
+		// Moving for 20 frames with 0 ms headroom must still refresh every cascade once it hits MAX_MOVING_CASCADE_AGE,
+		// drawing at most one forced cascade per frame.
+		let mut counts = [0u32; SHADOW_CASCADE_COUNT];
+		for step in 1..=20 {
+			let v = sun_views(step as f32);
+			let (plan, draws) = states.plan(&selection, layout, &v, 1.0, 64, u64::MAX, false);
+			let layers = cascade_layers(&draws);
+			assert!(
+				layers.len() <= 1,
+				"At most one overdue cascade should force-draw per tight frame: {layers:?}"
+			);
+			for layer in layers {
+				counts[layer as usize] += 1;
+			}
+			states.commit(
+				10 + step,
+				plan,
+				&v,
+				#[cfg(debug_assertions)]
+				u64::MAX,
+			);
+		}
+		assert!(
+			counts[0] > 0 && counts[1] > 0 && counts[2] > 0 && counts[3] > 0,
+			"Every cascade should refresh within MAX_MOVING_CASCADE_AGE instead of freezing: {counts:?}"
 		);
 	}
 }

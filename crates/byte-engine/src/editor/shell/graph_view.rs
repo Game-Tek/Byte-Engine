@@ -7,7 +7,7 @@ use serde_json::Value as Json;
 use super::resource_panels::{BASE_COLOR, base};
 use super::{Shell, find_icon, typing};
 use crate::editor::kit;
-use crate::editor::kit::theme::{self, ACCENT, AXIS_COLORS, CONTROL_CORNER, INSET, MARGIN, MUTED, SQUIRCLE, TEXT, TextRole, hairline, hex, solid, top_highlight, vertical};
+use crate::editor::kit::theme::{self, ACCENT, AXIS_COLORS, CONTROL_CORNER, INSET, MARGIN, MUTED, SQUIRCLE, TEXT, TextRole, hex, solid, vertical};
 use crate::editor::views::graph::{
 	Graph, HEADER_HEIGHT, NODE_WIDTH, PLUG_REACH, PendingWire, ROW_HEIGHT, Row, Source, Wire, distance,
 };
@@ -50,7 +50,7 @@ const VALUE_HEIGHT: f32 = ROW_HEIGHT - 3.0;
 /// Numeric scrub delta per graph unit so scrubbing feels identical across zoom levels.
 const SCRUB_STEP: f64 = 0.01;
 /// The color of a value the file leaves out, which its kind gives.
-const DEFAULT_VALUE: RGBA = hex(0x8A8F98, 0.6);
+const DEFAULT_VALUE: RGBA = hex(0x999999, 0.6);
 
 /// Shows the open graph's canvas while a graph is open, declaring it again for each graph that opens.
 pub(super) async fn graph_view(ctx: &mut EvaluationContext<Shell>) {
@@ -401,14 +401,7 @@ async fn draw_world(
 					.corner_radius(12.0)
 					.corner_exponent(SQUIRCLE)
 					.clip(false)
-					.style([
-						ConcreteLayer::default()
-							.color(hex(0x000000, 0.35).into())
-							.drop_shadow([0.0, 4.0], 10.0),
-						ConcreteLayer::default().color(vertical(hex(0x2C2D33, 1.0), hex(0x232429, 1.0))),
-						top_highlight(0.07),
-						hairline(0.55),
-					])
+					.style(theme::panel())
 			})
 			.await;
 		let mut header = node
@@ -812,18 +805,7 @@ async fn seat(square: &mut EvaluationContext<Shell>, half: Half, connected: Opti
 		half.draw(square, RING, [plug_fill(color)]).await;
 		ring(square).await;
 	} else {
-		half.draw(
-			square,
-			0.0,
-			[
-				solid(hex(0x0E0F11, 1.0)),
-				ConcreteLayer::default()
-					.color(hex(0x000000, 0.75).into())
-					.inset_shadow([0.0, 2.0], 2.5),
-				hairline(0.6),
-			],
-		)
-		.await;
+		half.draw(square, 0.0, theme::well()).await;
 	}
 }
 

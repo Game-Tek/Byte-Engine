@@ -86,7 +86,7 @@ fn primary_swatch(shell: &Shell) -> RGBA {
 		.selection()
 		.and_then(|entity| entity.light.as_ref())
 		.and_then(light_swatch)
-		.unwrap_or(hex(0x666870, 1.0))
+		.unwrap_or(hex(0x6A6A6A, 1.0))
 }
 
 /// The width of the label column of a row whose control has the drawer's usual width, so every value in the light's
@@ -169,7 +169,7 @@ async fn color_controls(ctx: &mut EvaluationContext<Shell>, width: f32) {
 			ColorAction::Refresh => {}
 		}
 
-		let (mode, color, picker_open) = state.latest().copied().unwrap_or((None, hex(0x666870, 1.0), false));
+		let (mode, color, picker_open) = state.latest().copied().unwrap_or((None, hex(0x6A6A6A, 1.0), false));
 		swatch.update_container(|c| c.style(swatch_style(color))).await;
 		match mode {
 			Some(mode) => mode_select.show(mode.label(), TEXT).await,

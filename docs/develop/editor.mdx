@@ -53,7 +53,7 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   `select!` first and acts on the handle after.
 - **Uniform look.** The UI engine has no inherited styles, so the look is kept
   by convention in `kit/theme.rs`: design tokens, such as colors, radii, and
-  sizes, and style recipes, such as `raised(hovered)`. A component picks a
+  sizes, and style recipes, such as `raised(hovered, held)`. A component picks a
   recipe by role and state and never takes raw colors; copy picks a
   `TextRole`. The theme is fixed at compile time.
 - **Dropdowns.** One `Select` serves every setting with a few known values. It

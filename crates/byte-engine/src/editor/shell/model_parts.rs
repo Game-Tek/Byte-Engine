@@ -140,9 +140,9 @@ async fn node_row(ctx: &mut EvaluationContext<Shell>, node: ModelNode, width: f3
 		row.element.update_container(|c| c.toggled(picked)).await;
 		tick.update_container(|c| {
 			c.opacity(if can_pick { 1.0 } else { 0.35 }).style(if picked {
-				theme::accent_key(true, false)
+				theme::accent_key(true, false, false)
 			} else {
-				theme::well()
+				theme::flat(theme::well())
 			})
 		})
 		.await;

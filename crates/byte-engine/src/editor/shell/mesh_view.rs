@@ -17,8 +17,7 @@ use super::resource_panels::{Drawer, Side, base, hold, list};
 use super::{Shell, changes_view};
 use crate::editor::kit;
 use crate::editor::kit::theme::{
-	CONTROL_CORNER, INSET, MUTED, ROW_GAP, ROW_HEIGHT, SQUIRCLE, TEXT, TextRole, VALUE_FONT, hairline, hex, solid,
-	top_highlight,
+	CONTROL_CORNER, INSET, MUTED, ROW_GAP, ROW_HEIGHT, SQUIRCLE, TEXT, TextRole, VALUE_FONT, hex, lit_edge, solid,
 };
 use crate::editor::views::layers;
 use crate::ui::layout::engine::EvaluationContext;
@@ -362,7 +361,7 @@ async fn primitive_card(list: &mut EvaluationContext<Shell>, index: usize, card:
 				.height(CARD_HEIGHT.into())
 				.corner_radius(CONTROL_CORNER)
 				.corner_exponent(SQUIRCLE)
-				.style([solid(hex(0xFFFFFF, 0.03)), top_highlight(0.05), hairline(0.35)])
+				.style([solid(hex(0xFFFFFF, 0.03)), lit_edge([0.1, 0.03])])
 		})
 		.await;
 	let mut lines = frame

@@ -1779,7 +1779,7 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		| palette::Kind::NewMaterial
 		| palette::Kind::NewVariant => [hex(0xF29BD4, 1.0), hex(0xD9539F, 1.0)],
 		palette::Kind::Texture => [hex(0x8CC4FF, 1.0), hex(0x3D8BE0, 1.0)],
-		palette::Kind::Node => [hex(0xB9BCC4, 1.0), hex(0x6E737C, 1.0)],
+		palette::Kind::Node => [hex(0xBDBDBD, 1.0), hex(0x707070, 1.0)],
 		palette::Kind::Setting(_)
 		| palette::Kind::Helper(_)
 		| palette::Kind::TogglePause
@@ -1791,7 +1791,7 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		palette::Kind::Import(Answer::Start(_)) => [ACCENT_LIGHT, ACCENT],
 		palette::Kind::Import(Answer::Ask) => [hex(0xFFD27A, 1.0), hex(0xF5A524, 1.0)],
 		palette::Kind::Import(Answer::Slot(_) | Answer::Use(_)) => [hex(0x8CC4FF, 1.0), hex(0x3D8BE0, 1.0)],
-		palette::Kind::Import(Answer::Back | Answer::Unused) => [hex(0xB9BCC4, 1.0), hex(0x6E737C, 1.0)],
+		palette::Kind::Import(Answer::Back | Answer::Unused) => [hex(0xBDBDBD, 1.0), hex(0x707070, 1.0)],
 		palette::Kind::Create(icons::NEW_MATERIAL | icons::NEW_VARIANT) => [hex(0xF29BD4, 1.0), hex(0xD9539F, 1.0)],
 		palette::Kind::ImportAsset
 		| palette::Kind::Reimport
@@ -1818,7 +1818,7 @@ fn entity_tint(purpose: &str) -> [RGBA; 2] {
 		icons::LIGHT_ENTITY => [hex(0xFFE08A, 1.0), hex(0xF5A524, 1.0)],
 		icons::DECAL_ENTITY => [hex(0x6EE7B7, 1.0), hex(0x10B981, 1.0)],
 		icons::MESH_ENTITY => [ACCENT_LIGHT, ACCENT],
-		_ => [hex(0xB9BCC4, 1.0), hex(0x6E737C, 1.0)],
+		_ => [hex(0xBDBDBD, 1.0), hex(0x707070, 1.0)],
 	}
 }
 
@@ -2280,7 +2280,7 @@ async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationCon
 		if is_scale {
 			let mut slot = line
 				.element("lock")
-				.container(|c| c.width(SCALE_LOCK_SIZE.into()).height(FIELD_HEIGHT.into()))
+				.container(|c| c.width(SCALE_LOCK_SIZE.into()).height(FIELD_HEIGHT.into()).clip(false))
 				.await;
 			slot.element("button")
 				.component(async |ctx| scale_lock_button(ctx).await)
@@ -2696,9 +2696,12 @@ fn setting_change(setting: &Setting, entity: &SceneEntity, value: Option<f32>, s
 /// Toggle button on the Scale row locking uniform proportional scaling across X, Y, and Z.
 async fn scale_lock_button(ctx: &mut EvaluationContext<Shell>) {
 	let icon = find_icon(ctx, icons::LOCK_SCALE).await;
-	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Icon(&icon, 12.0), |c| {
-		c.width(SCALE_LOCK_SIZE.into())
-			.height(FIELD_HEIGHT.into())
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Icon(&icon, 10.0), |c| {
+		// A small key, clear of the field beside it.
+		let size = SCALE_LOCK_SIZE - 4.0;
+		c.absolute_position(0.0, (FIELD_HEIGHT - size) * 0.5)
+			.size(size.into())
+			.corner_radius(6.0)
 			.label("Lock uniform scale")
 	})
 	.await;
@@ -2976,7 +2979,7 @@ async fn play_pause_button(ctx: &mut EvaluationContext<Shell>) {
 
 /// Single-step button inside [`playback`] advancing world simulation by one frame while paused.
 async fn step_button(ctx: &mut EvaluationContext<Shell>) {
-	let mut button = kit::Button::declare(ctx, "button", kit::Look::Quiet(TEXT), kit::Face::Label("Step"), |c| {
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Raised, kit::Face::Label("Step"), |c| {
 		c.width(TOOL_WIDTH.into()).height(TOOL_HEIGHT.into())
 	})
 	.await;
@@ -3052,7 +3055,8 @@ async fn toggle_bars(button: &mut EvaluationContext<Shell>) -> [EvaluationContex
 /// Field inside [`toolbar`] showing the active tool's snap step, which a drag or a typed one changes.
 async fn snap_step_field(ctx: &mut EvaluationContext<Shell>) {
 	let mut field = kit::Field::declare(ctx, "well", OPTION_WIDTH, true, TextRole::Value, None, |c| {
-		c.label("Snap step")
+		// As tall as the keys beside it.
+		c.height(OPTION_HEIGHT.into()).label("Snap step")
 	})
 	.await;
 	field.set_scrubbing(true).await;

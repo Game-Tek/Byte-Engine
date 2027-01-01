@@ -92,6 +92,7 @@ pub(crate) fn layers(features: VisibilityFeatures, ray_tracing: bool) -> Vec<Lay
 		VELOCITY,
 		BACKDROP,
 		SCREEN_QUERY,
+		MARKED,
 		HIZ_BASE,
 		HIZ_TAIL,
 		SHADOW_DEPTH_PYRAMID,
@@ -226,6 +227,8 @@ layouts! {
 	SHADING_RATE_HARDWARE, "layouts::shading_rate::ShadingRateHardware", "shading-rate-hardware";
 	/// The per-sink set the screen scene query reads find the instance under each queried pixel through.
 	SCREEN_QUERY, "layouts::screen_query::ScreenQuery", "screen-query";
+	/// The per-sink set the mask of marked instances is made from their visibility IDs and depth through.
+	MARKED, "layouts::marked::Marked", "marked";
 	HIZ_BASE, "layouts::hiz_base::HizBase", "hiz-base";
 	HIZ_TAIL, "layouts::hiz_tail::HizTail", "hiz-tail";
 	SHADOW_DEPTH_PYRAMID, "layouts::shadow_depth_pyramid::ShadowDepthPyramid", "directional-shadow-depth-pyramid";

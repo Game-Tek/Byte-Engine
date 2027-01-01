@@ -7,3 +7,4 @@ pub(super) mod gizmo;
 pub(super) mod grab;
 pub(super) mod history;
 pub(super) mod input;
+pub(super) mod outline;

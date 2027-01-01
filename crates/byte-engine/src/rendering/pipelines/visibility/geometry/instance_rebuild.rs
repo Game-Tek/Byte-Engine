@@ -139,6 +139,11 @@ impl Kept {
 		}
 	}
 
+	/// Returns the raster phase that lists the slot's instance, or `None` for a slot the frame doesn't draw.
+	pub(in super::super) fn phase(&self) -> Option<usize> {
+		Some(self.phase as usize).filter(|&phase| phase != PHASES)
+	}
+
 	/// Returns whether detail level selection hid this slot's instance (e.g. replaced by another primitive).
 	pub(in super::super) fn is_hidden(&self) -> bool {
 		self.held.wanted.is_none()

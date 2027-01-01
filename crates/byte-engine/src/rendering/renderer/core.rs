@@ -669,6 +669,8 @@ pub struct Renderer {
 
 	render_finished_synchronizer: ghi::SynchronizerHandle,
 	defer_first_frame_sink_setup: bool,
+	/// Whether any entity is marked, so the mask's targets hold the sinks' extents; see [`Self::mark_entities`].
+	marks: bool,
 	/// Whether renderer state changed in a way that the last presented frame does not show.
 	redraw_requested: bool,
 
@@ -838,6 +840,7 @@ impl Renderer {
 
 			render_finished_synchronizer,
 			defer_first_frame_sink_setup,
+			marks: false,
 			redraw_requested: true,
 
 			frame_counter,
@@ -990,6 +993,19 @@ impl Renderer {
 
 	/// Requests a redraw for `render-on-demand` after scene or camera changes the renderer does not observe directly.
 	pub fn request_redraw(&mut self) {
+		self.redraw_requested = true;
+	}
+
+	/// Marks `entities` in place of the ones marked before, so every sink also draws them alone into the
+	/// [`MARKED_TARGET`](crate::rendering::MARKED_TARGET) mask. Read that target from a pass to outline or tint them.
+	///
+	/// The mask costs a second draw of the marked entities and three images the size of the output. An empty list costs
+	/// neither.
+	pub fn mark_entities(&mut self, entities: &[Handle]) {
+		self.marks = !entities.is_empty();
+		for (_, pipeline_manager) in &mut self.pipeline_managers {
+			pipeline_manager.mark_entities(entities);
+		}
 		self.redraw_requested = true;
 	}
 
@@ -1375,7 +1391,11 @@ impl Renderer {
 						// Targets before the upscaling pass follow the render extent, and the rest the output extent.
 						let extents = SinkExtents { render: sink.render_extent(), output: sink.output_extent() };
 						// Resize the sink's images to their extent, divided for reduced-resolution targets.
-						for (image, extent) in self.graph.render_targets.get_images_for_sink(sink.index(), extents, debug_slots_taken) {
+						for (image, extent) in
+							self.graph
+								.render_targets
+								.get_images_for_sink(sink.index(), extents, debug_slots_taken, self.marks)
+						{
 							frame.resize_image(image, extent);
 						}
 					}

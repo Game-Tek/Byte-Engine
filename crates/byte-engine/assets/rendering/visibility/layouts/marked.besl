@@ -1,0 +1,16 @@
+// The descriptor set of the mask of marked instances: their visibility IDs and depth, drawn alone at the output extent,
+// the scene's depth, and the mask the pass makes from them.
+
+marked_scene_depth_texel: sampler<{ filter: nearest, mip_filter: nearest, address: clamp }>;
+
+Marked: layer {
+	// The ID of the marked triangle at each pixel, or `VISIBILITY_EMPTY`. Only whether there is one matters here.
+	ids: descriptor<{ type: StorageImage<r32ui>, binding: 0, access: read }>;
+	// The marked instances' own reversed depth.
+	depth: descriptor<{ type: Texture2D, binding: 1, access: read, sampler: marked_scene_depth_texel }>;
+	// The opaque scene's reversed depth, at the render extent.
+	scene_depth: descriptor<{ type: Texture2D, binding: 2, access: read, sampler: marked_scene_depth_texel }>;
+	// r: how much of the pixel the marked instances cover. g: 1 where the scene shows them, 0 where it hides them.
+	// b: 1 in the 8x8 blocks that hold any coverage.
+	mask: descriptor<{ type: StorageImage<rgba8>, binding: 3, access: write }>;
+}

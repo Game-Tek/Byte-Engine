@@ -28,6 +28,7 @@ impl PipelineManager for VisibilityPipelineManager {
 			for pending in self.pending_sinks.drain(..) {
 				world.finish_sink(context, pending);
 			}
+			world.marked = std::mem::take(&mut self.pending_marks);
 			self.world = Some(world);
 		}
 		self.world.is_some()
@@ -41,6 +42,18 @@ impl PipelineManager for VisibilityPipelineManager {
 		if let Some(world) = &mut self.world {
 			world.update(transforms);
 		}
+	}
+
+	fn mark_entities(&mut self, entities: &[Handle]) {
+		let marked = match &mut self.world {
+			Some(world) => {
+				world.marks_changed = true;
+				&mut world.marked
+			}
+			None => &mut self.pending_marks,
+		};
+		marked.clear();
+		marked.extend_from_slice(entities);
 	}
 
 	fn has_in_place_motion(&self) -> bool {
@@ -131,6 +144,7 @@ impl PipelineManager for VisibilityPipelineManager {
 		let transparent_visibility = render_pass_builder.create_transient_render_target(
 			ghi::resources::image::Builder::new(ghi::Formats::U32, ghi::Uses::RenderTarget).name("Transparent Visibility"),
 		);
+		let marked = create_marked_targets(render_pass_builder);
 		let transparent_reflections = create_transparent_reflection_targets(render_pass_builder);
 		let max_depth_pyramid =
 			super::super::render_pass::create_max_depth_pyramid(render_pass_builder.context());
@@ -186,6 +200,7 @@ impl PipelineManager for VisibilityPipelineManager {
 				visibility: visibility.into(),
 				transparent_depth: transparent_depth.into(),
 				transparent_visibility: transparent_visibility.into(),
+				marked,
 				transparent_reflections,
 				indirect_diffuse,
 				diffuse_radiance,
@@ -289,6 +304,7 @@ impl VisibilityWorld {
 		self.adopted_frame = Some(frame.key());
 
 		let scene_dirty = std::mem::take(&mut self.scene_dirty);
+		let marks_changed = std::mem::take(&mut self.marks_changed);
 		let pending_work = scene_dirty
 			|| scene_updated
 			|| settings_changed
@@ -308,7 +324,7 @@ impl VisibilityWorld {
 			|| self.displacement_arms.loading;
 		if pending_work {
 			crate::rendering::render_pass::SceneDirty::Full
-		} else if self.screen_queries.has_pending() {
+		} else if marks_changed || self.screen_queries.has_pending() {
 			crate::rendering::render_pass::SceneDirty::Shallow
 		} else {
 			crate::rendering::render_pass::SceneDirty::None
@@ -409,6 +425,14 @@ impl VisibilityWorld {
 		if std::mem::take(&mut self.stale_work[sequence]) {
 			self.mesh_work.write_lists(frame, &self.scene.render_info);
 		}
+		let instances = &self.scene.scene_mesh_instances;
+		let marked = self
+			.marked
+			.iter()
+			.flat_map(|&entity| self.scene.renderables.primitives(entity))
+			.filter(|&&slot| instances.get(slot).is_some())
+			.filter_map(|slot| Some((self.instance_kept.get(slot.index())?.phase()?, slot.index() as u32)));
+		self.mesh_work.write_marked(frame, marked);
 		let dispatches = self.mesh_work.dispatches();
 
 		// Decals blend into the surfaces the opaque evaluation shaders shade, so every sink reads one table.
@@ -825,6 +849,8 @@ impl VisibilityWorld {
 					self.fog.as_ref(),
 					&mut *background,
 					query_stages,
+					// The unjittered views follow the sinks' cameras in the same order.
+					(!self.marked.is_empty()).then_some(camera_view - CAMERA_VIEW_OFFSET + MARKED_VIEW_OFFSET),
 					count_meshlets,
 					frame_allocator,
 				);

@@ -84,6 +84,12 @@ pub trait PipelineManager {
 		fields: &Fields,
 	) -> SmallVec<[(usize, FrameSchedule<'a>); 16]>;
 
+	/// Replaces the marked entities, which every sink also draws alone into the
+	/// [`MARKED_TARGET`](crate::rendering::MARKED_TARGET) mask, so a later pass can outline or tint them.
+	///
+	/// The default ignores them, for a manager that draws no mask.
+	fn mark_entities(&mut self, _entities: &[crate::core::handle::Handle]) {}
+
 	/// Creates the persistent pass state needed by one new render sink.
 	fn create_sink(&mut self, sink_id: usize, render_pass_builder: &mut RenderPassBuilder);
 

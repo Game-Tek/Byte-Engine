@@ -41,9 +41,9 @@ use super::layout::shader_data::{
 };
 use super::layout::{
 	CAMERA_VIEW_OFFSET, CONE_SHADOW_VIEW_OFFSET, DEFAULT_SHADOW_MAP_BUDGET_MIB, DEFAULT_SHADOW_MAP_RESOLUTION,
-	DIRECTIONAL_SHADOW_VIEW_OFFSET, MAX_BINDLESS_TEXTURES, MAX_DECALS, MAX_LIGHTMAPS, MAX_LIGHTS, MAX_MATERIAL_PARAMETERS,
-	MAX_MATERIALS, MAX_SINK_CAMERAS, NO_EVALUATION, POINT_SHADOW_FACE_COUNT, POINT_SHADOW_VIEW_OFFSET, SHADOW_CASCADE_COUNT,
-	SHADOW_VIEW_COUNT, VERTEX_UV_BUFFER_STRIDE,
+	DIRECTIONAL_SHADOW_VIEW_OFFSET, MARKED_VIEW_OFFSET, MAX_BINDLESS_TEXTURES, MAX_DECALS, MAX_LIGHTMAPS, MAX_LIGHTS,
+	MAX_MATERIAL_PARAMETERS, MAX_MATERIALS, MAX_SINK_CAMERAS, NO_EVALUATION, POINT_SHADOW_FACE_COUNT, POINT_SHADOW_VIEW_OFFSET,
+	SHADOW_CASCADE_COUNT, SHADOW_VIEW_COUNT, VERTEX_UV_BUFFER_STRIDE,
 };
 use super::lightmaps::Lightmaps;
 use super::loader::{
@@ -65,8 +65,8 @@ use super::render_pass::{
 	ReflectionSettings, SURFEL_CAPACITY_RANGE, SURFEL_RAY_BUDGET_STEP, ShadingRateSettings, ShadowMaps, ShadowWork,
 	SinkHistory, SinkTargets, SunCascades, SurfelGiSettings, SurfelLight, SurfelPool, VirtualShadowMaps, VisibilityRenderPass,
 	create_ambient_occlusion_targets, create_backdrop_target, create_diffuse_radiance_target, create_fog_light_target,
-	create_indirect_diffuse_targets, create_shading_rate_targets, create_subsurface_targets, create_sun_visibility_targets,
-	create_surfel_targets, create_transparent_reflection_targets, create_velocity_targets,
+	create_indirect_diffuse_targets, create_marked_targets, create_shading_rate_targets, create_subsurface_targets,
+	create_sun_visibility_targets, create_surfel_targets, create_transparent_reflection_targets, create_velocity_targets,
 };
 use super::scene::{
 	DeformState, DeformStates, InstanceCapacity, MaterialEvaluation, OwnVertices, RenderInfo, RenderSkin, SceneMeshInstance,
@@ -944,6 +944,8 @@ pub struct VisibilityPipelineManager {
 	build: Option<Box<dyn FnOnce(&mut ghi::implementation::Context, &mut PendingCommands, SetLayouts) -> VisibilityWorld>>,
 	/// Sinks created before [`Self::world`] was built; promoted in [`PipelineManager::try_build`].
 	pending_sinks: Vec<PendingSink>,
+	/// The entities marked before [`Self::world`] was built.
+	pending_marks: Vec<Handle>,
 	world: Option<VisibilityWorld>,
 }
 
@@ -1030,6 +1032,10 @@ struct VisibilityWorld {
 	stale_records: [std::ops::Range<usize>; ghi::MAX_FRAMES_IN_FLIGHT],
 	/// Which frame sequences' copies of the phases' instance lists are older than the lists.
 	stale_work: [bool; ghi::MAX_FRAMES_IN_FLIGHT],
+	/// The entities every sink draws again into its mask; see [`PipelineManager::mark_entities`].
+	marked: Vec<Handle>,
+	/// Whether the marks changed since a frame last adopted them.
+	marks_changed: bool,
 	/// The detail view the instances were last rebuilt or followed for.
 	instances_lod_view: Option<LodView>,
 	/// The work ranges of the current instances.
@@ -1360,6 +1366,8 @@ impl VisibilityPipelineManager {
 				refreshed_lods: HashSet::default(),
 				stale_records: std::array::from_fn(|_| 0..0),
 				stale_work: [true; ghi::MAX_FRAMES_IN_FLIGHT],
+				marked: Vec::new(),
+				marks_changed: false,
 				instances_lod_view: None,
 				mesh_work,
 				skinning_pass,
@@ -1439,6 +1447,7 @@ impl VisibilityPipelineManager {
 			layout_pipelines,
 			build: Some(Box::new(build)),
 			pending_sinks: Vec::new(),
+			pending_marks: Vec::new(),
 			world: None,
 		}
 	}
@@ -2342,9 +2351,11 @@ impl VisibilityWorld {
 		}
 		// Rasterize and shade through each sink's jittered view (`layout::CAMERA_VIEW_OFFSET`).
 		let views = frame.map(self.scene.views_buffer);
-		let sink_views = &mut views[CAMERA_VIEW_OFFSET..];
-		for (view, sink) in sink_views.iter_mut().zip(sinks) {
+		let (sink_views, marked_views) = views[CAMERA_VIEW_OFFSET..].split_at_mut(MAX_SINK_CAMERAS);
+		for ((view, marked), sink) in sink_views.iter_mut().zip(marked_views).zip(sinks) {
 			*view = ShaderViewData::from(sink.jittered_view());
+			// The mask is drawn over the image after the temporal blend, so it takes the view without jitter.
+			*marked = ShaderViewData::from(sink.view());
 		}
 		// The shadow views a frame doesn't place below hold the first sink's camera.
 		let first = sink_views[0];

@@ -26,7 +26,7 @@ use crate::core::handle::Handle;
 use crate::core::messaging::channel::{Channel as _, DefaultChannel};
 use crate::core::messaging::listener::{DefaultListener, Listener as _};
 use crate::editor::ascii;
-use crate::editor::interaction::{gizmo, input};
+use crate::editor::interaction::{gizmo, input, outline};
 use crate::editor::kit::theme::{TITLE_FONT, VALUE_FONT};
 use crate::editor::shell;
 use crate::editor::views::icons::{self, Icons};
@@ -143,6 +143,8 @@ pub(crate) enum OverlayCommand {
 	CloseWindow(Handle),
 	/// Updates the engine's gizmo overlay state for the next frame.
 	SetGizmo(gizmo::State),
+	/// Outlines `entities` in the view of `camera`, in place of the ones outlined before.
+	SetOutline { camera: Option<Handle>, entities: Vec<Handle> },
 	/// Updates the engine's main-screen ASCII overlay request for the next frame.
 	SetAscii(Option<ascii::Request>),
 	/// Opens a material, mesh, or gym level preview on the stage, answering with [`HostEvent::PreviewOpened`].
@@ -276,6 +278,7 @@ pub(crate) struct OverlayHost {
 	close_windows: DefaultChannel<CloseWindow>,
 	window_events: DefaultListener<WindowEvent>,
 	interactions: DefaultListener<UiInteraction>,
+	outline_feature: RenderFeatureId<outline::Outline>,
 	gizmo_feature: RenderFeatureId<gizmo::Gizmo>,
 	ascii_feature: RenderFeatureId<ascii::Ascii>,
 	last_ascii_status: Option<(Size, bool)>,
@@ -311,6 +314,7 @@ impl OverlayHost {
 		icons::warn_unknown(icons);
 		let default_icons = icons::defaults();
 		let main_renders = crate::core::standalone::factory();
+		let outline_feature = outline::register(app.renderer_mut());
 		let gizmo_feature = gizmo::register(app.renderer_mut());
 		let ascii_feature = ascii::register(app.renderer_mut());
 		let overlay_feature = app.setup_ui_render_pass(None, "editor", &main_renders, &[]);
@@ -364,6 +368,7 @@ impl OverlayHost {
 			close_windows: app.messages().channel(),
 			window_events: app.messages().channel::<WindowEvent>().listener(),
 			interactions: app.messages().channel::<UiInteraction>().listener(),
+			outline_feature,
 			gizmo_feature,
 			ascii_feature,
 			last_ascii_status: None,
@@ -702,6 +707,13 @@ impl OverlayHost {
 				}
 				OverlayCommand::SetGizmo(state) => {
 					app.renderer_mut().render_feature_mut(self.gizmo_feature).show(&state);
+				}
+				OverlayCommand::SetOutline { camera, entities } => {
+					let renderer = app.renderer_mut();
+					renderer.mark_entities(&entities);
+					renderer
+						.render_feature_mut(self.outline_feature)
+						.show(camera.filter(|_| !entities.is_empty()));
 				}
 				OverlayCommand::SetAscii(request) => {
 					app.renderer_mut().render_feature_mut(self.ascii_feature).ask(request);

@@ -5,6 +5,7 @@ mod backdrop;
 mod deferred;
 mod indirect;
 mod lighting;
+mod marked;
 mod materials;
 mod min_depth_pyramid;
 mod occlusion;
@@ -227,6 +228,7 @@ pub(crate) use self::lighting::shadows::{DIRECTIONAL_SHADOW_PYRAMID_FIRST_LEVEL,
 pub(crate) use self::lighting::shadows::{DIRECTIONAL_SHADOW_RESOLUTION_MULTIPLE, ShadowMaps, ShadowWork, SunCascades};
 pub(crate) use self::lighting::sun_visibility::{ContactShadowSettings, SunVisibilityTargets, create_sun_visibility_targets};
 pub(crate) use self::lighting::virtual_shadows::{VirtualShadowMaps, VirtualShadowMark};
+pub(crate) use self::marked::{MarkedPass, MarkedTargets, create_marked_targets};
 use self::materials::{MaterialEvaluationPass, MaterialPrepasses, ScreenSpaceLighting, evaluation_is_active};
 use self::min_depth_pyramid::MinDepthPyramidPass;
 // Only the layout tests compare the record with the stride its layer reflects.
@@ -395,6 +397,8 @@ stage_counters! {
 	transparent_ssr_temporal: "transparent-ssr-temporal",
 	/// The blended surfaces' additive reflection upsample onto `Lit`.
 	transparent_ssr_composite: "transparent-ssr-composite",
+	/// The mask of the marked instances: their draw, then the coverage made from it.
+	marked: "marked",
 }
 
 /// The `SinkTargets` struct names the render-graph images a sink gives the visibility pass.
@@ -412,6 +416,8 @@ pub(crate) struct SinkTargets {
 	pub(crate) transparent_depth: ghi::BaseImageHandle,
 	/// Transient transparent visibility IDs used when no screen queries need to read them back.
 	pub(crate) transparent_visibility: ghi::BaseImageHandle,
+	/// The mask of the marked instances and what it's made from.
+	pub(crate) marked: MarkedTargets,
 	/// The half-resolution images of the transparent reflections.
 	pub(crate) transparent_reflections: TransparentReflectionTargets,
 	/// The half-resolution indirect diffuse light and its normals, which SSGI, surfel GI, or probe GI writes.
@@ -631,6 +637,7 @@ pub(crate) struct VisibilityRenderPass {
 	backdrop: BackdropPass,
 	/// Reads the visibility buffer at the pixels of the sink's screen scene queries.
 	screen_query: ScreenQueryPass,
+	marked: MarkedPass,
 	material_evaluation: MaterialEvaluationPass,
 	fog_light: FogLightPass,
 	stage_counters: StageCounters,
@@ -770,6 +777,14 @@ impl VisibilityRenderPass {
 		);
 		let backdrop = BackdropPass::new(context, layouts, &pipeline_manager, evaluation, targets.lit, targets.backdrop);
 		let screen_query = ScreenQueryPass::new(context, layouts, &pipeline_manager, base_descriptor_set, targets.visibility);
+		let marked = MarkedPass::new(
+			context,
+			layouts,
+			&pipeline_manager,
+			[base_descriptor_set, occlusion.static_descriptor_set()],
+			targets.marked,
+			depth,
+		);
 		let shading_rate = targets.shading_rate.map(|rates| {
 			ShadingRatePass::new(
 				context,
@@ -945,6 +960,7 @@ impl VisibilityRenderPass {
 			reflections,
 			backdrop,
 			screen_query,
+			marked,
 			stage_counters,
 			virtual_shadow_mark,
 			pipeline_manager,
@@ -995,7 +1011,8 @@ impl VisibilityRenderPass {
 
 	/// Prepares opaque visibility, `background`, and transparent passes for `camera_view` ([`super::layout::CAMERA_VIEW_OFFSET`])
 	/// as a multi-queue [`crate::rendering::render_pass::FrameSchedule`], returning `None` while any required fixed
-	/// pipeline compiles; only the first sink receives `frame_work` (cascades, GI updates).
+	/// pipeline compiles; only the first sink receives `frame_work` (cascades, GI updates). A `marked_view`, the sink's view at
+	/// [`super::layout::MARKED_VIEW_OFFSET`], also draws the mask of the marked instances.
 	pub(crate) fn prepare<'a>(
 		&'a self,
 		frame: &mut ghi::implementation::Frame,
@@ -1019,6 +1036,7 @@ impl VisibilityRenderPass {
 		fog: Option<&crate::rendering::ExponentialHeightFog>,
 		background: &mut crate::rendering::SceneBackgroundFrame<'_>,
 		screen_queries: Option<ScreenQueryStages>,
+		marked_view: Option<usize>,
 		count_meshlets: bool,
 		frame_allocator: &'a bumpalo::Bump,
 	) -> Option<crate::rendering::render_pass::FrameSchedule<'a>> {
@@ -1086,6 +1104,16 @@ impl VisibilityRenderPass {
 			double_sided_masked,
 			render_info.coverage_pipelines.map(|coverage| coverage.impostor[0]),
 		];
+		let marked = match marked_view {
+			Some(view) => Some(self.marked.prepare(
+				&pipelines,
+				visibility_pipelines,
+				dispatches.marked,
+				view,
+				sink.output_extent(),
+			)?),
+			None => None,
+		};
 		// Deferred mode requires the lighting pipelines and the one that shades the background.
 		// Surfel GI, Probe GI, and GI-off frames omit `surface_indirect` (attachment 7) via the compact 7-color pipelines.
 		let use_gbuffer_indirect = matches!(
@@ -1596,6 +1624,9 @@ impl VisibilityRenderPass {
 			}
 			if let Some(queries) = &screen_queries {
 				ghi::TransferRecording::copy_buffers(c, &[queries.copy]);
+			}
+			if let Some(marked) = &marked {
+				c.counter(counters.marked, |c| marked.record(c));
 			}
 			// The CPU logs the counts from this frame's copy once the frame completes.
 			if let Some((_, copy)) = kept_meshlet_count {

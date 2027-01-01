@@ -972,6 +972,19 @@ impl<'a> RenderPassBuilder<'a> {
 		self.register_render_target(name, format, uses, image.into(), TargetScale::FULL, Placement::Persistent)
 	}
 
+	/// Creates a target of the marked entities' mask, which has the output extent and takes memory only while
+	/// [`Renderer::mark_entities`](crate::rendering::Renderer::mark_entities) marks any.
+	pub(crate) fn create_marked_target(&mut self, builder: ghi::resources::image::Builder<'_>) -> RenderToResult {
+		let name = target_identity(&builder).0.to_string();
+		let target = self.create_persistent_render_target(builder);
+		let index = self
+			.images
+			.get_image_index(&name, self.sink_id)
+			.expect("The target was just created.");
+		self.images.follow_marks(index);
+		target
+	}
+
 	/// Creates a [`ghi::Uses::Transient`] pass-local target (no backing memory on tile GPUs, not capturable).
 	pub fn create_transient_render_target(&mut self, builder: ghi::resources::image::Builder<'_>) -> RenderToResult {
 		let builder = builder.additional_uses(ghi::Uses::RenderTarget | ghi::Uses::InputAttachment | ghi::Uses::Transient);

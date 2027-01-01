@@ -16,6 +16,10 @@ push_constant: push_constant {
 	double_sided_masked_end: u32,
 	transparent_end: u32,
 	impostor_end: u32,
+	// The marked instances, drawn again into the mask: solid, masked, and impostor.
+	marked_solid_end: u32,
+	marked_masked_end: u32,
+	marked_impostor_end: u32,
 	// The words the work buffer holds, its ranges included.
 	capacity: u32,
 }
@@ -25,13 +29,16 @@ main: fn (input: StageInput, work_build: WorkBuild) -> void {
 	let first_group: u32 = 0;
 	// The ranges take the first words of the work buffer.
 	let first_item: u32 = WORK_HEADER;
-	for (let phase: u32 = 0; phase < 6; phase = phase + 1) {
+	for (let phase: u32 = 0; phase < 9; phase = phase + 1) {
 		let end_group: u32 = push_constant.opaque_end;
 		when phase == 1 { true => { end_group = push_constant.masked_end; } false => {} }
 		when phase == 2 { true => { end_group = push_constant.double_sided_end; } false => {} }
 		when phase == 3 { true => { end_group = push_constant.double_sided_masked_end; } false => {} }
 		when phase == 4 { true => { end_group = push_constant.transparent_end; } false => {} }
 		when phase == 5 { true => { end_group = push_constant.impostor_end; } false => {} }
+		when phase == 6 { true => { end_group = push_constant.marked_solid_end; } false => {} }
+		when phase == 7 { true => { end_group = push_constant.marked_masked_end; } false => {} }
+		when phase == 8 { true => { end_group = push_constant.marked_impostor_end; } false => {} }
 
 		let phase_groups: u32 = end_group - first_group;
 		let cell_count: u32 = phase_groups * WORK_BUCKETS;

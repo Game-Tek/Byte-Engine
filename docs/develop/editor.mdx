@@ -20,7 +20,7 @@ two narrow boundaries:
 - **Overlay presentation (`editor/host.rs`).** `OverlayHost` is the only editor module that touches
   `GraphicsApplication`, `Renderer`, input sinks, or the preview `Stage`. It runs inside a lightweight per-tick host
   hook registered by `editor::install`, forwarding pointer/keyboard/action events and preview pick results to
-  `OverlayClient`, and applying rendered UI snapshots, gizmo updates, ASCII transitions, window requests, and preview
+  `OverlayClient`, and applying rendered UI snapshots, gizmo and outline updates, ASCII transitions, window requests, and preview
   stage commands produced by the editor thread.
 
 Because the editor thread never calls synchronous engine `MessageBus` sends, asset `block_on` calls, or world queries
@@ -124,6 +124,38 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   the glass's tint in a layer of its own.
 
 The toast stack isn't in the kit yet; see "Editor kit" in `todo.md`.
+
+## Selection outline
+
+`EditorState::sync_helpers` sends the selected entities that draw a mesh as
+`OverlayCommand::SetOutline`, only when they or the camera change. `OverlayHost`
+gives them to `Renderer::mark_entities`, which has the scene pipeline draw a
+[mask of them](/docs/develop/rendering/visibility/marked-mask), and the
+`editor-outline` pixel step (`editor/interaction/outline.rs`) draws the line from
+that mask. It runs before the gizmo, so the handles stay on top. Selected
+entities without a mesh, such as lights and cameras, keep their markers.
+
+`outline.besl` takes the distance from each pixel to the nearest part of the
+silhouette, which each mask pixel's coverage places within that pixel. Because
+the distance changes smoothly along a slope, so does the line's outer edge. A
+pixel reads the 9×9 square around it, so it first reads the mask's
+block flags and stops where nothing is near.
+
+Where the mask says the scene hides the mesh, diagonal stripes replace the line
+and fill the mesh. Both take one pattern from the pixel's place on the screen,
+so each stripe runs from the line into the fill at one width, and they stay in
+place while the mesh moves under them. The stripes are stronger in the line,
+which keeps the silhouette readable.
+
+A change must keep these rules:
+
+- **Nothing covers the visible part of a mesh.** The line fades out over the
+  pixels the mesh covers in part, and the stripes fill only what's hidden.
+- **Nothing selected costs nothing.** The step records nothing unless the
+  sink shows the outline's camera.
+
+The tests in `editor/interaction/outline.rs` guard the smooth outer edge and the
+striped hidden parts.
 
 ## Main screen
 

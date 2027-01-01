@@ -214,14 +214,14 @@ pub struct HelperOverlayState {
 	pub hovered: Option<Handle>,
 	/// Optional local-space bounds of [`Self::selected`] (e.g. a stored mesh's AABB) for the viewport selection frame.
 	pub selection_bounds: Option<SelectionBounds>,
-	/// Additional selected entities beyond [`Self::selected`] with their optional local-space bounds.
-	pub extra_selected: Vec<(Handle, Option<SelectionBounds>)>,
+	/// Additional selected entities beyond [`Self::selected`].
+	pub extra_selected: Vec<Handle>,
 }
 
 impl HelperOverlayState {
 	/// Reports whether `handle` is currently selected (either primary or in [`Self::extra_selected`]).
 	pub fn is_selected(&self, handle: Handle) -> bool {
-		self.selected == Some(handle) || self.extra_selected.iter().any(|(other, _)| *other == handle)
+		self.selected == Some(handle) || self.extra_selected.contains(&handle)
 	}
 }
 
@@ -458,7 +458,8 @@ impl HelperStore {
 					.extra_selected
 					.iter()
 					.copied()
-					.filter(|(handle, _)| self.overlay.selected != Some(*handle)),
+					.filter(|&handle| self.overlay.selected != Some(handle))
+					.map(|handle| (handle, None)),
 			)
 			.filter_map(|(handle, bounds)| transforms.get(handle).map(|transform| (handle, transform, bounds)));
 		let same = next_selected.clone().count() == self.selected_transforms.len()
@@ -1547,7 +1548,7 @@ mod tests {
 			selected: Some(first),
 			hovered: None,
 			selection_bounds: None,
-			extra_selected: vec![(second, None)],
+			extra_selected: vec![second],
 		});
 		harness.sync();
 

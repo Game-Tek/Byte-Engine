@@ -377,6 +377,8 @@ pub(crate) struct EditorState {
 	gizmo: interaction::gizmo::State,
 	/// Last gizmo state sent to the host (avoids redundant sends when unchanged).
 	gizmo_sent: Option<interaction::gizmo::State>,
+	/// The camera and the entities of the last outline sent to the host.
+	outline_sent: (Option<Handle>, Vec<Handle>),
 	/// Whether the editor's scene helpers are enabled while editing the scene.
 	helpers_visible: bool,
 	/// Per-category scene helper toggles owned by the editor.
@@ -518,6 +520,7 @@ impl EditorRuntime {
 				raycast: None,
 				gizmo: interaction::gizmo::State::default(),
 				gizmo_sent: None,
+				outline_sent: (None, Vec::new()),
 				helpers_visible: true,
 				helpers: crate::inspector::HelperSettings::editor_defaults(),
 				hovered_helper: None,
@@ -2117,39 +2120,48 @@ impl EditorState {
 		}
 	}
 
-	/// Publishes the editor's active scene helper state, selection, selection bounds, and hover to
-	/// [`DefaultInspector::set_helpers`].
+	/// Publishes the editor's active scene helper state, selection, and hover to [`DefaultInspector::set_helpers`], and
+	/// has [`OverlayHost`] outline the selected entities that draw a mesh, which need no marker.
 	fn sync_helpers(&mut self, engine: &Engine<Shell>) {
 		let shell = engine.ctx();
 		let editing_scene = self.host.is_open() && !shell.layers.home() && shell.layers.gym().is_none();
 		let active = editing_scene && self.helpers_visible;
-		let mut resolve_bounds = |handle: Handle| -> Option<crate::inspector::SelectionBounds> {
-			let entity = shell.scene.iter().find(|entity| entity.handle == handle)?;
-			self.known_bounds(entity).unwrap_or_else(|mesh_id| {
+		let selection: &[Handle] = if editing_scene { &shell.selected } else { &[] };
+		let meshes = selection
+			.iter()
+			.filter_map(|&handle| shell.scene.iter().find(|entity| entity.handle == handle))
+			.filter(|entity| entity.property("mesh").is_some());
+		// The gizmo sits at the center of these boxes, and framing fits them.
+		for mesh in meshes.clone() {
+			if let Err(mesh_id) = self.known_bounds(mesh) {
 				self.preparing.load_selection_bounds(&self.inspector, mesh_id);
-				None
-			})
-		};
+			}
+		}
+		let drawn = meshes.clone().map(|entity| entity.handle);
+		let camera = shell.camera();
+		let (outlined_in, outlined) = &mut self.outline_sent;
+		if *outlined_in != camera || !drawn.clone().eq(outlined.iter().copied()) {
+			*outlined_in = camera;
+			outlined.clear();
+			outlined.extend(drawn.clone());
+			self.host.send(OverlayCommand::SetOutline {
+				camera,
+				entities: outlined.clone(),
+			});
+		}
+		let keeps_marker = |handle: &Handle| !drawn.clone().any(|drawn| drawn == *handle);
 		let selected = editing_scene.then(|| shell.primary()).flatten();
-		let selection_bounds = selected.and_then(&mut resolve_bounds);
-		let extra_selected = if editing_scene && shell.selected.len() > 1 {
-			shell
-				.selected
-				.iter()
-				.copied()
-				.filter(|&handle| Some(handle) != selected)
-				.map(|handle| (handle, resolve_bounds(handle)))
-				.collect()
-		} else {
-			Vec::new()
-		};
 		let next = crate::inspector::HelperOverlayState {
 			active,
 			categories: self.helpers,
-			selected,
+			selected: selected.filter(keeps_marker),
 			hovered: active.then_some(self.hovered_helper).flatten(),
-			selection_bounds,
-			extra_selected,
+			selection_bounds: None,
+			extra_selected: selection
+				.iter()
+				.copied()
+				.filter(|handle| Some(*handle) != selected && keeps_marker(handle))
+				.collect(),
 		};
 		if self.inspector.set_helpers(next) {
 			self.waker.wake();
@@ -4353,8 +4365,7 @@ mod tests {
 		actions: interaction::input::Actions,
 		actions_tx: std::sync::mpsc::Sender<ResolvedAction>,
 		events_tx: std::sync::mpsc::Sender<HostEvent>,
-		// Dropping it would close the editor's channel.
-		_commands_rx: std::sync::mpsc::Receiver<OverlayCommand>,
+		commands_rx: std::sync::mpsc::Receiver<OverlayCommand>,
 	}
 
 	impl Stage {
@@ -4403,7 +4414,7 @@ mod tests {
 					math::UnitVector::z_axis(),
 				)),
 			});
-			let (client, events_tx, actions_tx, _commands_rx) = OverlayClient::mock(inspector.event_signal());
+			let (client, events_tx, actions_tx, commands_rx) = OverlayClient::mock(inspector.event_signal());
 			let actions = client.actions.clone();
 			let mut runtime = EditorRuntime::new(
 				Size::new(1280, 720),
@@ -4422,7 +4433,7 @@ mod tests {
 				entity,
 				actions_tx,
 				events_tx,
-				_commands_rx,
+				commands_rx,
 			};
 			stage.play(stage.actions.toggle, Value::Bool(true), ActionPhase::Started);
 			stage.runtime.ui.engine.ctx_mut().select_one(entity);
@@ -5209,6 +5220,38 @@ mod tests {
 		stage.play(drag, at(scene), ActionPhase::Ended);
 		stage.tap(&[interaction::bindings::Key::Enter]);
 		opens(&mut stage);
+	}
+
+	#[test]
+	fn selected_meshes_are_outlined_and_other_entities_keep_their_marker() {
+		let mut stage = Stage::new("editor-outline-test");
+		let marker = stage.entity;
+		let mesh = (stage.world.create(Name::new("box")))
+			.with(Transform::identity())
+			.with(crate::rendering::RenderableMesh::r#box(maths_rs::Vec3f::new(1.0, 1.0, 1.0)))
+			.handle();
+		stage.runtime.step();
+		// The entities of the newest outline the editor sent since the last call, if it sent any.
+		let outlined = |stage: &Stage| {
+			let sent = stage.commands_rx.try_iter().filter_map(|command| match command {
+				OverlayCommand::SetOutline { entities, .. } => Some(entities),
+				_ => None,
+			});
+			sent.last()
+		};
+		outlined(&stage);
+
+		stage.runtime.ui.engine.ctx_mut().select_many([mesh, marker], false);
+		stage.runtime.step();
+		assert_eq!(outlined(&stage), Some(vec![mesh]));
+		assert!(stage.inspector.helpers().is_selected(marker));
+		assert!(!stage.inspector.helpers().is_selected(mesh));
+
+		stage.runtime.step();
+		assert_eq!(outlined(&stage), None, "an unchanged outline isn't sent again");
+
+		stage.play(stage.actions.toggle, Value::Bool(true), ActionPhase::Started);
+		assert_eq!(outlined(&stage), Some(vec![]), "a closed editor outlines nothing");
 	}
 
 	#[test]

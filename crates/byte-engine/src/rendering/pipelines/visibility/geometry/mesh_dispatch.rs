@@ -22,6 +22,7 @@ use super::super::layout::{
 	MAX_ADDRESSABLE_INSTANCES, MAX_INSTANCE_MESHLETS, MESHLET_CULLING_TASK_GROUP_SIZE, ShaderPrimitiveLod,
 };
 use super::super::scene::{DrawnMeshInstance, RenderInfo};
+use super::instance_rebuild::IMPOSTOR_PHASE;
 use crate::rendering::shaders::set_layout::SetLayouts;
 use crate::rendering::{PipelineManagerClient, PipelineRef};
 
@@ -69,9 +70,9 @@ impl MeshDispatchWorkItem {
 	}
 }
 
-/// The work ranges a frame has: for each of the six raster phases, the items of its large instances, then the items
-/// its small instances share. `scene_records.besl` spells it `WORK_RANGES`.
-pub(crate) const WORK_RANGES: usize = 12;
+/// The work ranges a frame has: for each of the [`PHASES`], the items of its large instances, then the items its
+/// small instances share. `scene_records.besl` spells it `WORK_RANGES`.
+pub(crate) const WORK_RANGES: usize = 18;
 
 /// The `MeshDispatch` struct identifies the work of one raster phase: the instances one pipeline draws.
 ///
@@ -132,6 +133,9 @@ pub(crate) struct PhaseDispatches {
 	pub(crate) transparent: MeshDispatch,
 	/// The impostor layer's work, which the visibility and shadow passes draw with the impostor raster shaders.
 	pub(crate) impostor: MeshDispatch,
+	/// The marked instances' work, which [`super::super::render_pass::MarkedPass`] draws into the mask: solid, masked,
+	/// and impostor. Shadow passes have none.
+	pub(crate) marked: [MeshDispatch; MARKED_PHASES],
 }
 
 /// The words at the start of the work buffer that hold each range's first item and workgroup count, which the task
@@ -183,10 +187,24 @@ struct VirtualShadowWorkCountPushConstant {
 	view_texels: f32,
 }
 
-/// One workgroup scans all six phases. Matches the workgroup in `work-ranges.besl.bead`.
+/// One workgroup scans every phase. Matches the workgroup in `work-ranges.besl.bead`.
 pub(in super::super) const RANGE_LANES: u32 = 64;
-/// The raster phases, each a run of the instance list.
+/// The phases, each a run of the instance list: the scene's raster phases, then the marked ones.
 const PHASES: usize = WORK_RANGES / 2;
+/// The phases that draw marked instances again: solid, masked, and impostor.
+const MARKED_PHASES: usize = 3;
+/// The raster phases that draw the scene, which shadow views take their casters from.
+const SCENE_PHASES: usize = PHASES - MARKED_PHASES;
+
+/// Returns the marked phase that draws an instance of raster phase `phase` again. Marked instances draw without
+/// back-face culling, and blended ones as solid, since the mask needs only their silhouette.
+fn marked_phase(phase: usize) -> usize {
+	match phase {
+		IMPOSTOR_PHASE => 2,
+		1 | 3 => 1,
+		_ => 0,
+	}
+}
 
 /// The `ShadowWorkDispatch` struct holds the GPU handles and counts needed to cull casters for one shadow run on the GPU
 /// right before its raster render pass and supply the culled [`PhaseDispatches`].
@@ -194,7 +212,7 @@ const PHASES: usize = WORK_RANGES / 2;
 pub(crate) struct ShadowWorkDispatch {
 	descriptor_set: ghi::DescriptorSetHandle,
 	pipelines: [ghi::PipelineHandle; 3],
-	phase_ends: [u32; PHASES],
+	phase_ends: [u32; SCENE_PHASES],
 	shadow_header: u32,
 	total_capacity: u32,
 	pub(crate) dispatches: PhaseDispatches,
@@ -275,7 +293,7 @@ impl ShadowWorkDispatch {
 	}
 
 	fn work_layout(self) -> (u32, u32, u32) {
-		let entries = self.phase_ends[PHASES - 1] * GROUP_ENTRIES as u32;
+		let entries = self.phase_ends[SCENE_PHASES - 1] * GROUP_ENTRIES as u32;
 		(entries, self.phase_ends[3], self.phase_ends[4])
 	}
 
@@ -369,8 +387,8 @@ impl MeshWork {
 	) -> Self {
 		let fixed = |name, uses| ghi::resources::buffer::Builder::new(uses).name(name);
 		let device = |name, uses, length: usize| fixed(name, uses).length(length);
-		// Room for every instance, with each phase padded to whole groups.
-		let entries = (instances as usize).next_multiple_of(GROUP_ENTRIES) + PHASES * GROUP_ENTRIES;
+		// Room for every instance twice, since a marked one draws again, with each phase padded to whole groups.
+		let entries = 2 * (instances as usize).next_multiple_of(GROUP_ENTRIES) + PHASES * GROUP_ENTRIES;
 		let camera_capacity = (meshlet_groups as usize).next_multiple_of(2);
 		let shadow_header = WORK_HEADER + camera_capacity;
 		let total_words = shadow_header + SHADOW_WORK_HEADER + camera_capacity;
@@ -487,6 +505,43 @@ impl MeshWork {
 		});
 	}
 
+	/// Writes the instances this frame draws again into the mask after the scene's own, each given as its raster phase
+	/// and its slot.
+	///
+	/// Call it every frame, after [`Self::write_lists`]. Marked work comes last in the work buffer, so when the buffer
+	/// is full the mask loses instances and the scene doesn't.
+	pub(crate) fn write_marked(
+		&mut self,
+		frame: &mut ghi::implementation::Frame,
+		marked: impl Iterator<Item = (usize, u32)> + Clone,
+	) {
+		let mut end = self.phase_ends[SCENE_PHASES - 1];
+		let mut entries = marked.clone().next().is_some().then(|| frame.map(self.instance_list));
+		for marked_as in 0..MARKED_PHASES {
+			let mut slots = marked
+				.clone()
+				.filter(|&(phase, _)| marked_phase(phase) == marked_as)
+				.map(|(_, slot)| slot)
+				.peekable();
+			let phase = SCENE_PHASES + marked_as;
+			self.listed[phase] = 0;
+			if let Some(entries) = &mut entries {
+				for group in &mut entries.as_chunks_mut::<GROUP_ENTRIES>().0[end as usize..] {
+					if slots.peek().is_none() {
+						break;
+					}
+					for entry in group {
+						let slot = slots.next();
+						self.listed[phase] += u32::from(slot.is_some());
+						*entry = slot.unwrap_or(MeshDispatchWorkItem::EMPTY.packed);
+					}
+					end += 1;
+				}
+			}
+			self.phase_ends[phase] = end;
+		}
+	}
+
 	/// Returns the frame's work, by raster phase.
 	pub(crate) fn dispatches(&self) -> PhaseDispatches {
 		let dispatch = |phase: usize| MeshDispatch {
@@ -499,6 +554,7 @@ impl MeshWork {
 			opaque_layer: [dispatch(0), dispatch(1), dispatch(2), dispatch(3)],
 			transparent: dispatch(4),
 			impostor: dispatch(5),
+			marked: std::array::from_fn(|marked| dispatch(SCENE_PHASES + marked)),
 		}
 	}
 
@@ -515,6 +571,12 @@ impl MeshWork {
 			listed: self.listed[listed_phase],
 			records: self.shadow_records,
 		};
+		let none = MeshDispatch {
+			phase: 0,
+			work_range_base: 0,
+			listed: 0,
+			records: self.shadow_records,
+		};
 		Some(ShadowWorkDispatch {
 			descriptor_set: self.shadow_descriptor_set,
 			pipelines: [
@@ -522,18 +584,14 @@ impl MeshWork {
 				pipelines.pipeline(ranges)?,
 				pipelines.pipeline(scatter)?,
 			],
-			phase_ends: self.phase_ends,
+			phase_ends: std::array::from_fn(|phase| self.phase_ends[phase]),
 			shadow_header: self.shadow_header,
 			total_capacity: self.total_capacity,
 			dispatches: PhaseDispatches {
 				opaque_layer: [dispatch(0, 0), dispatch(1, 1), dispatch(2, 2), dispatch(3, 3)],
-				transparent: MeshDispatch {
-					phase: 0,
-					work_range_base: 0,
-					listed: 0,
-					records: self.shadow_records,
-				},
+				transparent: none,
 				impostor: dispatch(4, 5),
+				marked: [none; MARKED_PHASES],
 			},
 		})
 	}
@@ -582,19 +640,10 @@ impl MeshWork {
 		bound.dispatch(groups());
 		let bound = c.bind_compute_pipeline(ranges);
 		bound.bind_descriptor_sets(&[self.descriptor_set]);
-		let [opaque, masked, double_sided, double_sided_masked, transparent, impostor] = self.phase_ends;
-		bound.write_push_constant(
-			0,
-			[
-				opaque,
-				masked,
-				double_sided,
-				double_sided_masked,
-				transparent,
-				impostor,
-				self.capacity,
-			],
-		);
+		// The phases' ends, then the capacity.
+		let mut constants = [self.capacity; PHASES + 1];
+		constants[..PHASES].copy_from_slice(&self.phase_ends);
+		bound.write_push_constant(0, constants);
 		let range_workgroup = utils::Extent::line(RANGE_LANES);
 		bound.dispatch(ghi::DispatchExtent::new(range_workgroup, range_workgroup));
 		let bound = c.bind_compute_pipeline(scatter);

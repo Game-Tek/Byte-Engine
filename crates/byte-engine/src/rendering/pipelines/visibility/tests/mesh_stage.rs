@@ -657,6 +657,25 @@ fn mesh_work_preserves_instance_order_across_long_phase() {
 	assert_eq!(dispatches[6..12], [130, 1, 1, 6, 1, 1]);
 }
 
+/// Verifies the marked phases' work follows the scene's, in ranges of its own, and is what a full buffer leaves out.
+#[test]
+fn marked_instances_draw_after_the_scene() {
+	let phases: [&[Option<u32>]; 9] = [&[Some(33)], &[], &[], &[], &[], &[], &[Some(33)], &[], &[Some(64)]];
+	let (items, ranges, _) = build_mesh_work(phases, 6);
+	assert_eq!(items[..2], [work_item(0, 0), work_item(0, 1)]);
+	assert_eq!(
+		items[2..6],
+		[work_item(1, 0), work_item(1, 1), work_item(2, 0), work_item(2, 1)]
+	);
+	assert_eq!([ranges[0], ranges[1]], [0, 2]);
+	assert_eq!([ranges[24], ranges[25]], [2, 2]);
+	assert_eq!([ranges[32], ranges[33]], [4, 2]);
+
+	let (items, ranges, _) = build_mesh_work(phases, 3);
+	assert_eq!(items[..3], [work_item(0, 0), work_item(0, 1), work_item(1, 0)]);
+	assert_eq!([ranges[1], ranges[25], ranges[33]], [2, 1, 0]);
+}
+
 #[test]
 fn mesh_work_clamps_to_work_buffer_capacity() {
 	let (items, ranges, dispatches) = build_mesh_work([&[Some(33)], &[Some(60 * 32)], &[], &[], &[Some(1)], &[]], 40);

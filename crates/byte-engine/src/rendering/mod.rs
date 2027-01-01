@@ -88,6 +88,12 @@ pub use targets::xr_display::{SetXrCamera, XrDisplay};
 
 use crate::simulation::space::{Orientable, Positionable};
 
+/// The mask of the entities [`Renderer::mark_entities`] marks, at the output extent and without jitter, drawn whole even
+/// where the scene hides them. Red is how much of the pixel they cover, antialiased, and green is how much of that the
+/// scene shows. Blue is 1 in the 8×8 pixel blocks they touch, so a reader can skip the rest. Read it only while
+/// entities are marked; otherwise it holds no image.
+pub const MARKED_TARGET: &str = "Marked";
+
 /// Scene rendering stays linear and HDR until the final tone-mapping pass.
 ///
 /// Scene color carries no coverage: the scene background is drawn before transparent surfaces blend over it. HDR

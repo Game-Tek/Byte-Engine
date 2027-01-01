@@ -344,15 +344,16 @@ pub(super) fn fog_light_of_a_cone_light_stays_inside_its_cone() {
 	assert_rgba_close(away, [0.0, 0.0, 0.0, away[3]], 1e-6);
 }
 
-pub(super) fn build_mesh_work(phases: [&[Option<u32>]; 6], capacity: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
-	let positioned: [Vec<Option<(u32, [f32; 3])>>; 6] =
+/// Builds the work of the first `N` raster phases, leaving the ones after them empty.
+pub(super) fn build_mesh_work<const N: usize>(phases: [&[Option<u32>]; N], capacity: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+	let positioned: [Vec<Option<(u32, [f32; 3])>>; N] =
 		phases.map(|phase| phase.iter().map(|m| m.map(|count| (count, [0.0; 3]))).collect());
-	let slices: [&[Option<(u32, [f32; 3])>]; 6] = std::array::from_fn(|i| positioned[i].as_slice());
+	let slices: [&[Option<(u32, [f32; 3])>]; N] = std::array::from_fn(|i| positioned[i].as_slice());
 	build_mesh_work_with_positions(slices, [0.0; 3], capacity)
 }
 
-pub(super) fn build_mesh_work_with_positions(
-	phases: [&[Option<(u32, [f32; 3])>]; 6],
+pub(super) fn build_mesh_work_with_positions<const N: usize>(
+	phases: [&[Option<(u32, [f32; 3])>]; N],
 	camera_eye: [f32; 3],
 	capacity: u32,
 ) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
@@ -370,7 +371,7 @@ pub(super) fn build_mesh_work_with_positions(
 	let mut mesh_instances = count.array_buffer(MESH_INSTANCES, instances.max(1));
 	let mut primitive_lods = count.array_buffer(PRIMITIVE_LODS, instances.max(1));
 	let mut list = Vec::new();
-	let mut phase_ends = [0; 6];
+	let mut phase_ends = [0; WORK_HEADER / 4];
 	for (phase, listed) in phases.into_iter().enumerate() {
 		for &entry in listed {
 			let inst = list.iter().filter(|&&e| e != u32::MAX).count();
@@ -391,7 +392,7 @@ pub(super) fn build_mesh_work_with_positions(
 			list.push(inst as u32);
 		}
 		list.resize(list.len().next_multiple_of(GROUP), u32::MAX);
-		phase_ends[phase] = (list.len() / GROUP) as u32;
+		phase_ends[phase..].fill((list.len() / GROUP) as u32);
 	}
 	let groups = list.len() / GROUP;
 	let mut instance_list = count.array_buffer("instance_list", list.len().max(1));
@@ -437,6 +438,9 @@ pub(super) fn build_mesh_work_with_positions(
 		"double_sided_masked_end",
 		"transparent_end",
 		"impostor_end",
+		"marked_solid_end",
+		"marked_masked_end",
+		"marked_impostor_end",
 	]
 	.into_iter()
 	.zip(phase_ends)

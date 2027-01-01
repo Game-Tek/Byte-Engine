@@ -76,7 +76,7 @@ pub(crate) const fn local_shadow_map_resolution(size_class: usize) -> u32 {
 pub(crate) const CONE_SHADOW_MAP_FORMAT: ghi::Formats = ghi::Formats::Depth16;
 pub(crate) const POINT_SHADOW_MAP_FORMAT: ghi::Formats = ghi::Formats::Depth16;
 pub(crate) const DIRECTIONAL_SHADOW_MAP_FORMAT: ghi::Formats = ghi::Formats::Depth16;
-/// `views` buffer layout: view 0 (frame-wide primary camera), directional cascades (`1 + 4s..`), cone layers, point faces, then per-sink cameras at [`CAMERA_VIEW_OFFSET`].
+/// `views` buffer layout: view 0 (frame-wide primary camera), directional cascades (`1 + 4s..`), cone layers, point faces, then per-sink cameras at [`CAMERA_VIEW_OFFSET`] and [`MARKED_VIEW_OFFSET`].
 /// Directional view `v` renders into cascade layer `v - 1`.
 pub(crate) const DIRECTIONAL_SHADOW_VIEW_OFFSET: usize = 1;
 pub(crate) const CONE_SHADOW_VIEW_OFFSET: usize =
@@ -89,13 +89,16 @@ pub(crate) const SHADOW_VIEW_COUNT: usize = POINT_SHADOW_VIEW_OFFSET + MAX_POINT
 pub(crate) const CAMERA_VIEW_OFFSET: usize = SHADOW_VIEW_COUNT;
 /// The most sinks one scene draws with the visibility pipeline at once, each with a camera view of its own.
 pub(crate) const MAX_SINK_CAMERAS: usize = 16;
+/// The first sink camera's view without jitter, which marked instances draw through; sinks take them in the order of
+/// [`CAMERA_VIEW_OFFSET`]'s.
+pub(crate) const MARKED_VIEW_OFFSET: usize = CAMERA_VIEW_OFFSET + MAX_SINK_CAMERAS;
 /// The shaders declare the `views` buffer, and the task stage's per-view meshlet counts, with this many entries.
-pub(crate) const VIEW_COUNT: usize = CAMERA_VIEW_OFFSET + MAX_SINK_CAMERAS;
+pub(crate) const VIEW_COUNT: usize = MARKED_VIEW_OFFSET + MAX_SINK_CAMERAS;
 /// The camera and every sun's cascades, the views the directional shadow passes declare.
 pub(crate) const DIRECTIONAL_VIEW_COUNT: usize = CONE_SHADOW_VIEW_OFFSET;
 const _: () = assert!(
-	VIEW_COUNT == 145 && DIRECTIONAL_VIEW_COUNT == 17 && MAX_TASK_VIEWS == 6 && SHADOW_CASCADE_COUNT <= MAX_TASK_VIEWS,
-	"Update the `View[145]` declaration in `layouts/scene.besl`, the `atomicu32[145]` one in `layouts/occlusion.besl`, the `View[17]` declarations in the directional shadow shaders, and the task payload, when shadow view limits change."
+	VIEW_COUNT == 161 && DIRECTIONAL_VIEW_COUNT == 17 && MAX_TASK_VIEWS == 6 && SHADOW_CASCADE_COUNT <= MAX_TASK_VIEWS,
+	"Update the `View[161]` declarations in `layouts/scene.besl` and `layouts/shadow_work_build.besl`, the `atomicu32[161]` one in `layouts/occlusion.besl`, the `View[17]` declarations in the directional shadow shaders, and the task payload, when shadow view limits change."
 );
 
 /* Light clusters */

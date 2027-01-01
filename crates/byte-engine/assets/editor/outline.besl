@@ -1,0 +1,89 @@
+// Draws a line around the selected entities, and diagonal stripes where something hides them, over the finished image,
+// from the renderer's mask of them.
+//
+// The line's outer edge is a fixed distance from the entities' silhouette. The mask holds how much of each pixel they
+// cover, which places the silhouette within its pixel, so the distance to it changes smoothly along any slope, as in
+// Gustavson and Strand, "Anti-aliased Euclidean distance transform" (2011).
+
+Outline: layer {
+	// r: how much of the pixel the selected entities cover. g: how much of that the scene shows. b: 1 in the 8x8 blocks
+	// that hold any coverage.
+	marked: descriptor<{ type: Texture2D, binding: 0, access: read }>;
+}
+
+// Byte Engine green, as `ACCENT_RGB` in `editor/kit/theme.rs`.
+OUTLINE_COLOR: const vec3f = vec3f(0.2549, 0.8471, 0.4);
+// How far the line reaches from the silhouette, in pixels.
+OUTLINE_WIDTH: const f32 = 3.0;
+// The distance between the diagonal stripes that replace the line and fill the entity where something hides it, and
+// their width. Each stripe runs from the line into the fill.
+STRIPE_PERIOD: const f32 = 8.0;
+STRIPE_WIDTH: const f32 = 3.0;
+// How present a stripe is in the line, and in the fill.
+LINE_STRIPE_OPACITY: const f32 = 0.7;
+FILL_STRIPE_OPACITY: const f32 = 0.35;
+// The farthest pixel that can hold the nearest silhouette, `OUTLINE_WIDTH` + 1.
+OUTLINE_REACH: const u32 = 4;
+
+pixel: fn (scene: vec4f, coordinate: vec2u, extent: vec2u, outline: Outline) -> vec4f {
+	let first: vec2u = vec2u(
+		max(coordinate.x, OUTLINE_REACH) - OUTLINE_REACH,
+		max(coordinate.y, OUTLINE_REACH) - OUTLINE_REACH
+	);
+	let last: vec2u = vec2u(
+		min(coordinate.x + OUTLINE_REACH, extent.x - 1),
+		min(coordinate.y + OUTLINE_REACH, extent.y - 1)
+	);
+	// The square touches at most four blocks, which its corners name. Most of the image has nothing near it.
+	let near: f32 = fetch(outline.marked, first).z
+		+ fetch(outline.marked, last).z
+		+ fetch(outline.marked, vec2u(first.x, last.y)).z
+		+ fetch(outline.marked, vec2u(last.x, first.y)).z;
+	when near == 0.0 {
+		true => {
+			return scene;
+		}
+		false => {}
+	}
+
+	// The stripes stay in place on the screen, so the line's continue those of the fill.
+	let center: vec4f = fetch(outline.marked, coordinate);
+	let own: f32 = center.x;
+	let across: f32 = (f32(coordinate.x) + f32(coordinate.y)) * 0.70710678;
+	let from_stripe: f32 = abs(fract(across / STRIPE_PERIOD) - 0.5) * STRIPE_PERIOD;
+	let stripe: f32 = clamp(STRIPE_WIDTH * 0.5 + 0.5 - from_stripe, 0.0, 1.0);
+	let fill: f32 = stripe * FILL_STRIPE_OPACITY * own * (1.0 - center.y);
+	let striped: vec3f = vec3f(scene.x, scene.y, scene.z) * (1.0 - fill) + OUTLINE_COLOR * fill;
+	when own >= 1.0 {
+		true => {
+			return vec4f(striped.x, striped.y, striped.z, scene.w);
+		}
+		false => {}
+	}
+
+	let nearest: f32 = 1000.0;
+	let weight: f32 = 0.0;
+	let shown: f32 = 0.0;
+	for (let y: u32 = first.y; y <= last.y; y = y + 1) {
+		for (let x: u32 = first.x; x <= last.x; x = x + 1) {
+			let texel: vec4f = fetch(outline.marked, vec2u(x, y));
+			when texel.x > 0.0 {
+				true => {
+					let offset: vec2f = vec2f(f32(x) - f32(coordinate.x), f32(y) - f32(coordinate.y));
+					let apart: f32 = length(offset);
+					// A pixel covered by half has the silhouette through its center, and a full one half a pixel past it.
+					nearest = min(nearest, apart + 0.5 - texel.x);
+					// Blending what the scene shows around the pixel turns the line to stripes gradually where it goes behind something.
+					let share: f32 = texel.x / (1.0 + apart * apart);
+					weight = weight + share;
+					shown = shown + share * texel.y;
+				}
+				false => {}
+			}
+		}
+	}
+	let presence: f32 = mix(stripe * LINE_STRIPE_OPACITY, 1.0, shown / max(weight, 0.000001));
+	let alpha: f32 = clamp(OUTLINE_WIDTH + 0.5 - nearest, 0.0, 1.0) * (1.0 - own) * presence;
+	let color: vec3f = striped * (1.0 - alpha) + OUTLINE_COLOR * alpha;
+	return vec4f(color.x, color.y, color.z, scene.w);
+}

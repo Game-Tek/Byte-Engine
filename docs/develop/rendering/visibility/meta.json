@@ -4,6 +4,7 @@
 	"pages": [
 		"ambient-occlusion",
 		"lightmaps",
+		"marked-mask",
 		"material-evaluation",
 		"material-parameters",
 		"meshlet-dispatch",

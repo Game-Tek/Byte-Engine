@@ -1,0 +1,148 @@
+// Makes the antialiased mask of the marked instances from a draw with one sample per pixel.
+//
+// A mask that only says whether a pixel's center is covered steps by a whole pixel, and an outline around it would show
+// every step. So each pixel on a boundary finds the straight run of the boundary it lies on, and from how the run ends,
+// the sloped edge the run stands for. This is morphological antialiasing (Reshetnikov, "Morphological Antialiasing",
+// 2009) applied to a mask instead of to colors.
+
+use ::byte_engine::rendering::visibility::layouts::scene_records::VISIBILITY_EMPTY;
+use ::byte_engine::rendering::visibility::layouts::marked::*;
+
+// Whether the workgroup's block holds any coverage.
+block_covered: workgroup<atomicu32>;
+
+// How far along a boundary to look for the end of its run, in pixels. Flatter edges than one pixel in twice this keep a
+// trace of their steps.
+RUN_REACH: const f32 = 24.0;
+// How much nearer, as a share of its depth, a marked surface is taken to be when it's compared with the scene, whose
+// depth is drawn with jitter and maybe at another resolution.
+DEPTH_TOLERANCE: const f32 = 1.004;
+
+// Returns whether a marked instance covers the center of the pixel at `position`. Past the image, its edge pixels repeat.
+covered: fn (marked: Marked, position: vec2f) -> bool {
+	let extent: vec2u = image_size(marked.ids);
+	let pixel: vec2u = vec2u(
+		u32(clamp(position.x, 0.0, f32(extent.x - 1))),
+		u32(clamp(position.y, 0.0, f32(extent.y - 1)))
+	);
+	return image_load_u32(marked.ids, pixel) != VISIBILITY_EMPTY;
+}
+
+// Follows the boundary between `position` and its neighbor `across` in the direction `along` to where its run ends.
+// x: the distance from the pixel's center to that end. y: how far the real edge lies toward the uncovered side there,
+// half a pixel either way, or zero for a run that goes on.
+run_end: fn (marked: Marked, position: vec2f, along: vec2f, across: vec2f, inside: bool) -> vec2f {
+	for (let step: f32 = 1.0; step <= RUN_REACH; step = step + 1.0) {
+		let here: bool = covered(marked, position + along * step);
+		let beyond: bool = covered(marked, position + along * step + across);
+		when here == beyond {
+			true => {
+				// An edge this flat steps by one pixel. A taller step is a corner of the silhouette, which stays sharp.
+				let further: vec2f = when here == inside { true => { across * 2.0 } false => { vec2f(0.0, 0.0) - across } };
+				let corner: bool = covered(marked, position + along * step + further) == here;
+				let height: f32 = when here { true => { 0.5 } false => { 0.0 - 0.5 } };
+				return vec2f(step - 0.5, when corner { true => { 0.0 } false => { height } });
+			}
+			false => {}
+		}
+		when here != inside {
+			true => {
+				return vec2f(step - 0.5, 0.0);
+			}
+			false => {}
+		}
+	}
+	return vec2f(RUN_REACH + 0.5, 0.0);
+}
+
+// Returns how much coverage the pixel at `position` gains, or loses when it's `inside`, from the sloped edge that the
+// boundary with its neighbor `across` stands for.
+edge_change: fn (marked: Marked, position: vec2f, along: vec2f, across: vec2f, inside: bool) -> f32 {
+	when covered(marked, position + across) == inside {
+		true => {
+			return 0.0;
+		}
+		false => {}
+	}
+	let before: vec2f = run_end(marked, position, vec2f(0.0, 0.0) - along, across, inside);
+	let after: vec2f = run_end(marked, position, along, across, inside);
+	// The edge runs from its height at each end to zero in the run's middle.
+	let half_length: f32 = (before.x + after.x) * 0.5;
+	let change: f32 = 0.0;
+	for (let sample: f32 = 0.0 - 0.375; sample < 0.5; sample = sample + 0.25) {
+		let height: f32 = before.y * max(1.0 - (before.x + sample) / half_length, 0.0)
+			+ after.y * max(1.0 - (after.x - sample) / half_length, 0.0);
+		change = change + when inside { true => { min(height, 0.0) } false => { max(height, 0.0) } };
+	}
+	return change * 0.25;
+}
+
+main: fn (input: StageInput, marked: Marked) -> void {
+	when input.thread_idx == 0 { true => { atomic_store(block_covered, 0); } false => {} }
+	workgroup_barrier();
+	let pixel: vec2u = input.thread_id;
+	let extent: vec2u = image_size(marked.ids);
+	let coverage: f32 = 0.0;
+	let shown: f32 = 0.0;
+	when pixel.x < extent.x && pixel.y < extent.y {
+		true => {
+			let position: vec2f = vec2f(f32(pixel.x), f32(pixel.y));
+			let inside: bool = covered(marked, position);
+			let right: vec2f = vec2f(1.0, 0.0);
+			let down: vec2f = vec2f(0.0, 1.0);
+			let left: vec2f = vec2f(0.0 - 1.0, 0.0);
+			let up: vec2f = vec2f(0.0, 0.0 - 1.0);
+			// At a corner both boundaries stand for the same edge, so only the one that says more counts.
+			let rows: f32 = edge_change(marked, position, right, up, inside) + edge_change(marked, position, right, down, inside);
+			let columns: f32 = edge_change(marked, position, down, left, inside) + edge_change(marked, position, down, right, inside);
+			let change: f32 = when abs(rows) > abs(columns) { true => { rows } false => { columns } };
+			coverage = clamp(when inside { true => { 1.0 } false => { 0.0 } } + change, 0.0, 1.0);
+			// A gap one pixel wide is a crack between triangles or parts more often than background, and an outline would
+			// fill it with a stray dot.
+			let crack: bool = (covered(marked, position + left) && covered(marked, position + right))
+				|| (covered(marked, position + up) && covered(marked, position + down));
+			when crack && inside == false {
+				true => { coverage = 1.0; }
+				false => {}
+			}
+		}
+		false => {}
+	}
+	when coverage > 0.0 {
+		true => {
+			atomic_or(block_covered, 1);
+			// The nearest marked and the farthest scene surface around the pixel, so an object's own steep or jittered
+			// edge never hides it. Reversed depth is larger when nearer.
+			let scene_extent: vec2u = texture_size(marked.scene_depth);
+			let center: vec2f = vec2f(
+				floor((f32(pixel.x) + 0.5) * f32(scene_extent.x) / f32(extent.x)),
+				floor((f32(pixel.y) + 0.5) * f32(scene_extent.y) / f32(extent.y))
+			);
+			let marked_depth: f32 = 0.0;
+			let scene_depth: f32 = 1.0;
+			for (let y: f32 = 0.0 - 1.0; y < 1.5; y = y + 1.0) {
+				for (let x: f32 = 0.0 - 1.0; x < 1.5; x = x + 1.0) {
+					let own: vec2u = vec2u(
+						u32(clamp(f32(pixel.x) + x, 0.0, f32(extent.x - 1))),
+						u32(clamp(f32(pixel.y) + y, 0.0, f32(extent.y - 1)))
+					);
+					let behind: vec2u = vec2u(
+						u32(clamp(center.x + x, 0.0, f32(scene_extent.x - 1))),
+						u32(clamp(center.y + y, 0.0, f32(scene_extent.y - 1)))
+					);
+					marked_depth = max(marked_depth, fetch(marked.depth, own).x);
+					scene_depth = min(scene_depth, fetch(marked.scene_depth, behind).x);
+				}
+			}
+			shown = when marked_depth * DEPTH_TOLERANCE >= scene_depth { true => { 1.0 } false => { 0.0 } };
+		}
+		false => {}
+	}
+	workgroup_barrier();
+	when pixel.x < extent.x && pixel.y < extent.y {
+		true => {
+			write(marked.mask, pixel, vec4f(coverage, shown, f32(atomic_load(block_covered)), 1.0));
+		}
+		false => {}
+	}
+}

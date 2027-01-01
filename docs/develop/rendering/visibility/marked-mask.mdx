@@ -1,0 +1,67 @@
+---
+title: Marked mask
+description: Understand how marked entities draw into an antialiased mask that later passes read, and the rules a change to the mask must keep.
+icon: Layers
+---
+
+Read this page before you change how the pipeline draws the entities that
+`Renderer::mark_entities` marks. The editor outlines its selection from the
+mask, and any pass after the scene can read it under the name `MARKED_TARGET`.
+The pipeline doesn't know what the mask is for.
+
+## Why the entities draw again
+
+The visibility buffer already names the instance at each pixel, but only the
+nearest one. It can't say where an entity continues behind another, it has no
+blended surfaces, and it's drawn with jitter at the render extent. An outline
+made from it would shake, and grow coarse under upscaling. So `MarkedPass`, in
+`render_pass/marked.rs`, draws only the marked instances again into an ID image
+and a depth image of their own, without jitter and at the output extent.
+
+The draw has no shaders of its own. `MeshWork::write_marked` lists the marked
+instances in three phases after the scene's six: solid, masked, and impostor.
+The visibility pass's pipelines draw them, the solid and masked ones without
+back-face culling. Blended instances draw as solid, since the mask needs only
+their silhouette.
+
+## From IDs to coverage
+
+The draw has one sample for each pixel, so its silhouette is a staircase.
+`marked.besl` recovers the edge that the staircase stands for with
+[morphological antialiasing](https://dl.acm.org/doi/10.1145/1572769.1572787)
+(Reshetnikov, 2009), applied to the mask instead of to colors. Each pixel on a
+boundary follows it both ways to the ends of its straight run. How the run ends
+gives the slope, and the slope gives the part of the pixel that's covered.
+
+A run that ends in a step taller than one pixel is a corner, not a slope, and
+stays sharp. A gap one pixel wide is filled, because cracks between triangles
+would otherwise show as dots in an outline.
+
+The same pass compares the marked depth with the scene's depth and writes
+whether the scene shows each pixel. It takes the nearest marked depth and the
+farthest scene depth around the pixel, because the two images differ in jitter
+and maybe in extent.
+
+## Rules a change must keep
+
+- **Marked phases come last.** When the work buffer is full, the mask loses
+  instances and the scene doesn't. Shadow work reads only the scene's phases.
+- **Marks rebuild nothing.** They change neither the instance table nor the
+  scene's phase lists, so a selection costs one redraw.
+- **No marks, no memory.** `create_marked_target` keeps the three images at one
+  pixel while nothing is marked, and the pass records nothing.
+- **Readers check first.** Without marks the mask holds no image, so a pass
+  reads it only while it knows that entities are marked.
+
+Masked foliage varies its cutoff over frames for the temporal blend, which the
+mask doesn't have, so its edge can shimmer slightly.
+
+## Tests
+
+- The tests in `visibility/tests/marked.rs` run `marked.besl` in the BESL VM:
+  slopes without steps, sharp corners, filled cracks, hidden parts, and the
+  block flags.
+- `marked_instances_draw_after_the_scene` in `visibility/tests/mesh_stage.rs`
+  covers the marked phases' place in the work.
+- `marked_targets_take_memory_only_while_entities_are_marked` in
+  `render_targets.rs` covers the images' extents.

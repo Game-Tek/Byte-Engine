@@ -12,7 +12,7 @@ SHADOW_WORK_RANGES: const u32 = 10;
 SHADOW_WORK_HEADER: const u32 = 20;
 
 ShadowWorkViews: struct {
-	views: View[145],
+	views: View[161],
 }
 
 ShadowWorkFrame: struct {

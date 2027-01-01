@@ -150,6 +150,8 @@ struct Target {
 	at_output: bool,
 	/// How the image gets its memory and its first contents each frame.
 	placement: Placement,
+	/// Whether the image holds the mask of marked entities or what it's made from, which stays `1×1` without marks.
+	marked: bool,
 	/// The debug target pool slot this image is, if it is one. A free slot is sized `1×1`; see [`RenderTargets::debug_pool`].
 	debug_slot: Option<u32>,
 }
@@ -254,11 +256,19 @@ impl RenderTargets {
 			scale,
 			at_output,
 			placement,
+			marked: false,
 			debug_slot: None,
 		});
 		self.by_name.push((sink_id, name, index));
 
 		index
+	}
+
+	/// Makes the target at `index` follow the output extent while a frame marks entities, and stay `1×1` otherwise. The
+	/// mask overlays the final image, so it has the output's extent even though the scene draws it before upscaling.
+	pub(crate) fn follow_marks(&mut self, index: usize) {
+		self.targets[index].marked = true;
+		self.targets[index].at_output = true;
 	}
 
 	/// Allows `replacement` to alias `source` when `node` is idle (avoiding a copy) if both are compatible group members.
@@ -481,12 +491,14 @@ impl RenderTargets {
 			})
 	}
 
-	/// Yields non-group targets and their extents; untaken debug slots (`debug_slots_taken` bit 0) stay `1×1`.
+	/// Yields non-group targets and their extents; untaken debug slots (`debug_slots_taken` bit 0), and the
+	/// mask's targets unless `marks`, stay `1×1`.
 	pub(in super::super) fn get_images_for_sink(
 		&self,
 		index: usize,
 		extents: SinkExtents,
 		debug_slots_taken: u32,
+		marks: bool,
 	) -> impl Iterator<Item = (ghi::BaseImageHandle, Extent)> {
 		self.targets
 			.iter()
@@ -495,6 +507,7 @@ impl RenderTargets {
 				let extent = match target.debug_slot {
 					// A debug slot no view holds keeps the smallest image, so an idle pool costs almost nothing.
 					Some(slot) if debug_slots_taken & (1 << slot) == 0 => Extent::rectangle(1, 1),
+					_ if target.marked && !marks => Extent::rectangle(1, 1),
 					_ => target.extent(extents),
 				};
 				(target.image, extent)
@@ -756,7 +769,7 @@ mod tests {
 		assert!(plan.members.iter().all(|member| member.extent == extent));
 		assert_eq!(
 			targets
-				.get_images_for_sink(0, SinkExtents::uniform(extent), 0)
+				.get_images_for_sink(0, SinkExtents::uniform(extent), 0, false)
 				.collect::<Vec<_>>(),
 			[(persistent, Extent::rectangle(4, 2))]
 		);
@@ -787,7 +800,7 @@ mod tests {
 		assert_eq!(targets.history("History", 1), None);
 		assert_eq!(
 			targets
-				.get_images_for_sink(0, SinkExtents::uniform(Extent::rectangle(1919, 1080)), 0)
+				.get_images_for_sink(0, SinkExtents::uniform(Extent::rectangle(1919, 1080)), 0, false)
 				.collect::<Vec<_>>(),
 			[(history.into(), Extent::rectangle(959, 540))]
 		);
@@ -810,7 +823,7 @@ mod tests {
 
 		let extents = |targets: &RenderTargets, taken: u32| {
 			targets
-				.get_images_for_sink(0, SinkExtents::uniform(extent), taken)
+				.get_images_for_sink(0, SinkExtents::uniform(extent), taken, false)
 				.map(|(_, extent)| extent)
 				.collect::<Vec<_>>()
 		};
@@ -846,11 +859,35 @@ mod tests {
 		};
 
 		assert_eq!(
-			targets.get_images_for_sink(0, extents, 0).collect::<Vec<_>>(),
+			targets.get_images_for_sink(0, extents, 0, false).collect::<Vec<_>>(),
 			[(scene, Extent::rectangle(1280, 720)), (upscaled, Extent::rectangle(960, 540))]
 		);
 		assert!(targets.is_output(0));
 		assert!(!targets.is_output(1));
+	}
+
+	/// Marked targets take the output extent, and only while entities are marked.
+	#[test]
+	fn marked_targets_take_memory_only_while_entities_are_marked() {
+		let mut targets = RenderTargets::new();
+		let marked = image_handle(1);
+		insert(
+			&mut targets,
+			"marked",
+			marked,
+			member(ghi::Uses::empty()),
+			TargetScale::FULL,
+			Placement::Persistent,
+		);
+		targets.follow_marks(0);
+		let extents = SinkExtents {
+			render: Extent::rectangle(1280, 720),
+			output: Extent::rectangle(1920, 1080),
+		};
+		for (marks, extent) in [(false, Extent::square(1)), (true, extents.output)] {
+			let sized: Vec<_> = targets.get_images_for_sink(0, extents, 0, marks).collect();
+			assert_eq!(sized, [(marked, extent)]);
+		}
 	}
 
 	/// Scene and pass nodes record before the presentation copy, overlays after it, and the debug views last.

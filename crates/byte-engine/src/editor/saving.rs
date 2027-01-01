@@ -400,6 +400,38 @@ impl Saving {
 		self.scene.current().is_some()
 	}
 
+	/// Whether a save would have anything to do.
+	pub(super) fn has_changes(&self) -> bool {
+		let differs = |level| self.scene.groups.iter().any(|group| group.differs(level));
+		!self.unsaved.is_empty() || (0..self.scene.levels.len()).any(differs)
+	}
+
+	/// Notes that the spawn at `root` takes the place of the scene's shared levels, and returns the entities to delete
+	/// for that: the roots of their other spawns, and what the editor placed into them. [`Self::hide`] returns their
+	/// personal ones next.
+	pub(super) fn leave(&mut self, root: Handle) -> Vec<Handle> {
+		self.settle();
+		let mut gone = Vec::new();
+		let scene = &mut self.scene;
+		for group in scene.groups.iter().filter(|group| !group.deleted) {
+			// What's still part of a level's spawn goes with its root.
+			if group.level.is_some_and(|level| !scene.levels[level].file.personal)
+				&& let Some(placed) = group.root
+			{
+				// Those below an entity go too, since an application without a scene graph keeps them.
+				let members = group.members.iter().map(|member| member.handle);
+				gone.extend(members.filter(|entity| *entity != placed).chain([placed]));
+			}
+		}
+		for spawn in scene.levels.iter_mut().flat_map(|level| &mut level.spawns) {
+			if spawn.live && spawn.root != root {
+				spawn.live = false;
+				gone.push(spawn.root);
+			}
+		}
+		gone
+	}
+
 	/// Returns whether a background save is currently running.
 	pub(super) fn is_saving(&self) -> bool {
 		self.writing.is_some()
@@ -1383,6 +1415,12 @@ impl EditorRuntime {
 			self.ui.engine.ctx_mut().toasts.post(views::toasts::Tone::Done, &saved);
 		} else if failed.is_empty() && unsavable.is_empty() {
 			self.ui.engine.ctx_mut().toasts.post(log::Level::Info, "Nothing to save.");
+		}
+		// A failure left changes that opening a level would leave behind, and its toast says what to do.
+		if let Some(id) = self.state.opening.take()
+			&& failed.is_empty()
+		{
+			self.state.open_level(&mut self.ui.engine, &id);
 		}
 	}
 }

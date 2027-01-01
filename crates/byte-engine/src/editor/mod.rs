@@ -419,6 +419,8 @@ pub(crate) struct EditorState {
 	history: interaction::history::History,
 	/// What the editor changed since the last save, and the levels it saves into.
 	saving: saving::Saving,
+	/// The level to open once the save under way ends.
+	opening: Option<String>,
 	/// Cloned entity snapshots copied with Cmd+C and pasted with Cmd+V.
 	clipboard: Vec<ClonedEntity>,
 	/// Reads palette thumbnails on the inspector's background lane.
@@ -541,6 +543,7 @@ impl EditorRuntime {
 				applying: Vec::new(),
 				history: interaction::history::History::default(),
 				saving: saving::Saving::new(persistent_path.with_file_name("personal")),
+				opening: None,
 				clipboard: Vec::new(),
 				thumbnails: thumbnails::ThumbnailLoader::default(),
 				thumbnail_arrived: Vec::new(),
@@ -831,10 +834,10 @@ impl EditorRuntime {
 				}
 				HostEvent::IconsLoaded(icons) => {
 					self.state.icons = icons;
-					self.ui.engine.ctx_mut().icons = self.state.icons.clone();
+					self.ui.engine.ctx_mut().set_icons(self.state.icons.clone());
 					self.ui.published = None;
 					for resource in &mut self.resources {
-						resource.ui.engine.ctx_mut().icons = self.state.icons.clone();
+						resource.ui.engine.ctx_mut().set_icons(self.state.icons.clone());
 						resource.ui.published = None;
 					}
 				}
@@ -2711,6 +2714,12 @@ impl EditorState {
 					self.place_entry(engine, &entry, true);
 				}
 				shell::ShellAction::PickEntry(_) | shell::ShellAction::DragEntry(_) => {}
+				shell::ShellAction::OpenLevel { id, save } => {
+					if save {
+						self.save_levels(engine);
+					}
+					self.open_level(engine, &id);
+				}
 				shell::ShellAction::OpenDocs(page) => self.host.send(OverlayCommand::OpenUrl(crate::online_docs_url(page))),
 				shell::ShellAction::CopyText(text) => self.host.send(OverlayCommand::SetClipboard(text)),
 				shell::ShellAction::TurnPreview(from, to) => {
@@ -3495,6 +3504,38 @@ impl EditorState {
 		kept.is_ok()
 	}
 
+	/// Opens the level `id` in place of the scene's, whose unsaved changes it asks to save first: undo doesn't reach back
+	/// into a level that left. The levels leave once `id` has spawned, so one that can't be opened changes nothing.
+	pub(super) fn open_level(&mut self, engine: &mut Engine<Shell>, id: &str) {
+		if self.saving.is_saving() {
+			self.opening = Some(id.to_owned());
+		} else if self.saving.has_changes() {
+			let does = shell::ShellAction::OpenLevel {
+				id: id.to_owned(),
+				save: true,
+			};
+			let action = views::toasts::Action {
+				label: "Save and open",
+				does,
+			};
+			let message = format!("Save your changes before you open {id}. It takes the place of the levels in the scene.");
+			engine.ctx_mut().toasts.offer(log::Level::Info, &message, action);
+		} else {
+			self.preparing.open_level(&self.inspector, id);
+		}
+	}
+
+	/// Takes the scene's levels out of it, except the spawn at `root`, which takes their place.
+	fn leave_levels(&mut self, root: Handle) {
+		self.saving.sync_origins(&self.inspector.level_origins());
+		for entity in self.saving.leave(root) {
+			self.delete(entity);
+		}
+		// The steps to undo are about entities that are gone.
+		self.history = Default::default();
+		self.applying.clear();
+	}
+
 	/// Keeps the personal entities in the scene while the editor is open, and out of it otherwise, and tells the shell
 	/// which entities they are; see [presence](/docs/reference/editor/personal-entities#presence).
 	fn sync_personal(&mut self, engine: &mut Engine<Shell>) {
@@ -3851,6 +3892,7 @@ fn immediate_palette_entries(
 				entries.push(Entry::new("Import asset from disk", Kind::ImportAsset));
 				entries.push(Entry::new("Rename an asset", Kind::Rename));
 				entries.push(Entry::new("New level", Kind::NewLevel));
+				entries.push(Entry::new("Open level", Kind::OpenLevel));
 				entries.push(Entry::new("New material", Kind::NewMaterial));
 				entries.push(Entry::new("New variant", Kind::NewVariant));
 				entries.extend(
@@ -3917,7 +3959,7 @@ fn start_palette_load(
 			load.assets = Some(inspector.assets_async(&["Variant"]));
 			load.headers = Some(inspector.material_headers_async());
 		}
-		Scope::Gyms => {
+		Scope::Levels | Scope::Gyms => {
 			load.sources = Some(inspector.source_assets_async("level"));
 		}
 		Scope::Folders(_) => {
@@ -4024,6 +4066,7 @@ fn build_loaded_palette(
 				.map(|asset| Entry::asset(asset, Kind::Decal))
 				.collect();
 		}
+		Scope::Levels => return listed(&load.sources_done, "levels", Kind::Level),
 		Scope::Gyms => {
 			return listed(&load.sources_done, "levels", Kind::Gym);
 		}
@@ -4077,6 +4120,7 @@ fn build_loaded_palette(
 		entries.push(Entry::new("Import asset from disk", Kind::ImportAsset));
 		entries.push(Entry::new("Rename an asset", Kind::Rename));
 		entries.push(Entry::new("New level", Kind::NewLevel));
+		entries.push(Entry::new("Open level", Kind::OpenLevel));
 		entries.push(Entry::new("New material", Kind::NewMaterial));
 		entries.push(Entry::new("New variant", Kind::NewVariant));
 		entries.extend(

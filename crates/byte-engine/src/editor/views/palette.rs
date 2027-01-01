@@ -75,6 +75,8 @@ pub(crate) enum Scope {
 	Textures(String),
 	/// The `Decal`-domain materials the selected decal entity (or entities) can project, opened from the entity drawer.
 	DecalMaterial,
+	/// The levels to open, opened by the Open level command.
+	Levels,
 	/// The levels to browse as a gym, opened by the Browse gym command.
 	Gyms,
 	/// The waypoints of the scene, or of the gym being browsed, to go to, opened with Cmd+G.
@@ -239,6 +241,7 @@ impl Scope {
 			Self::Name { what: Create::Variant(_), .. } => "Name the new variant",
 			Self::Textures(_) => "Find the texture the parameter shows",
 			Self::DecalMaterial => "Find a decal material",
+			Self::Levels => "Find the level to open",
 			Self::Gyms => "Find the level to pick an asset from",
 			Self::Waypoints => "Find the waypoint to go to",
 			Self::Entities => "Find an entity to look at",
@@ -391,6 +394,10 @@ pub(crate) enum Kind {
 	NewName,
 	/// Lists the folders a new level can go in.
 	NewLevel,
+	/// Lists the levels to open.
+	OpenLevel,
+	/// Opens the level the label names in place of the scene's.
+	Level,
 	/// Lists the folders a new material can go in.
 	NewMaterial,
 	/// Lists the root materials a new variant can specialize.
@@ -453,6 +460,8 @@ impl Kind {
 			Self::ImportAsset | Self::Reimport => IMPORT_ASSET,
 			Self::Rename | Self::NewName => RENAME_ASSET,
 			Self::NewLevel => NEW_LEVEL,
+			Self::OpenLevel => OPEN_LEVELS,
+			Self::Level => OPEN_LEVEL,
 			Self::NewMaterial => NEW_MATERIAL,
 			Self::NewVariant => NEW_VARIANT,
 			Self::Material => PICK_ROOT_MATERIAL,
@@ -502,6 +511,7 @@ impl Kind {
 			|| matches!(
 				self,
 				Self::Gym
+					| Self::Level
 					| Self::Waypoint(_)
 					| Self::SaveWaypoint { .. }
 					| Self::SaveCamera
@@ -639,6 +649,7 @@ impl Entry {
 			| Kind::Material
 			| Kind::Create(_)
 			| Kind::NewName
+			| Kind::Level
 			| Kind::Gym => entity_name(&self.label),
 			Kind::Light(_)
 			| Kind::Inspect
@@ -650,6 +661,7 @@ impl Entry {
 			| Kind::Rename
 			| Kind::ImportAsset
 			| Kind::NewLevel
+			| Kind::OpenLevel
 			| Kind::NewMaterial
 			| Kind::NewVariant
 			| Kind::Folder

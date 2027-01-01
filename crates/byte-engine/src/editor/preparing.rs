@@ -139,6 +139,14 @@ enum Job {
 		loaded: Option<Result<Loaded, String>>,
 		at: Option<Point>,
 	},
+	/// Loads the level that takes the place of the scene's, which bakes it first.
+	OpenLevel {
+		id: String,
+		level: Option<AsyncRequest<Loaded>>,
+		level_done: Option<Result<Loaded, String>>,
+	},
+	/// Waits for the level that takes the place of the scene's to spawn.
+	SpawnLevel { id: String, response: LevelResponse },
 	/// Waits for a tick-queued prefab spawn to complete.
 	SpawnPrefab { id: String, at: Point, response: LevelResponse },
 	/// Waits for a tick-queued carried mesh, decal, or light spawn to complete.
@@ -283,6 +291,7 @@ impl Job {
 			| Self::OpenGraph { id, .. }
 			| Self::OpenVariant { id, .. }
 			| Self::OpenVariantParent { id, .. }
+			| Self::OpenLevel { id, .. }
 			| Self::OpenGym { id, .. } => Some(id.as_str()),
 			Self::BakeImported { assets, .. } => {
 				let (id, ..) = assets.iter().find(|(_, request, _)| request.is_some())?;
@@ -415,6 +424,15 @@ impl Preparing {
 			id: id.to_owned(),
 			req: inspector.class_async(id),
 			root,
+		});
+	}
+
+	/// Queues loading the level `id`, to open in place of the scene's.
+	pub(super) fn open_level(&mut self, inspector: &DefaultInspector, id: &str) {
+		self.jobs.push(Job::OpenLevel {
+			id: id.to_owned(),
+			level: Some(inspector.load_level_async(id)),
+			level_done: None,
 		});
 	}
 
@@ -695,6 +713,11 @@ impl Preparing {
 	}
 }
 
+/// Says in `engine` that the level `id` wasn't opened, and why.
+fn say_not_opened(engine: &mut Engine<Shell>, id: &str, error: &str) {
+	toast_failure(engine, &format!("The editor couldn't open '{id}'. {error}"));
+}
+
 impl EditorRuntime {
 	/// Polls all in-flight non-blocking inspector requests without blocking and applies any completed results.
 	pub(super) fn adopt_prepared(&mut self) {
@@ -733,7 +756,12 @@ impl EditorRuntime {
 						);
 					loaded.is_some() && !carried
 				}
-				Job::SpawnPrefab { response, .. }
+				Job::OpenLevel { level, level_done, .. } => {
+					poll_opt(level, level_done);
+					level.is_none()
+				}
+				Job::SpawnLevel { response, .. }
+				| Job::SpawnPrefab { response, .. }
 				| Job::SpawnCarried { response, .. }
 				| Job::SpawnView { response, .. }
 				| Job::SpawnClone { response, .. }
@@ -1071,6 +1099,20 @@ impl EditorRuntime {
 					),
 				},
 				Job::PlacePrefab { .. } => {}
+				Job::OpenLevel {
+					id,
+					level_done: Some(level),
+					..
+				} => {
+					let spawning = level.and_then(|level| {
+						let response = self.state.inspector.request_spawn_loaded(level, Transform::identity());
+						response.map_err(|_| "The engine spawn queue is full. Try again.".to_owned())
+					});
+					match spawning {
+						Ok(response) => self.state.preparing.jobs.push(Job::SpawnLevel { id, response }),
+						Err(error) => say_not_opened(&mut self.ui.engine, &id, &error),
+					}
+				}
 				Job::OpenMesh {
 					id,
 					imported,
@@ -1434,6 +1476,16 @@ impl EditorRuntime {
 	fn finish_level_job(&mut self, job: Job, result: Result<Result<Handle, String>, String>) {
 		let flattened = result.and_then(|inner| inner);
 		match job {
+			Job::SpawnLevel { id, .. } => match flattened {
+				Ok(root) => {
+					self.state.leave_levels(root);
+					let shell = self.ui.engine.ctx_mut();
+					// The main screen gives way to the level's scene.
+					shell.layers.close(|layer| matches!(layer, Layer::Home));
+					shell.toasts.post(views::toasts::Tone::Done, &format!("Opened {id}."));
+				}
+				Err(error) => say_not_opened(&mut self.ui.engine, &id, &error),
+			},
 			Job::SpawnPrefab { id, at, .. } => match flattened {
 				Ok(root) => {
 					let transform = saving::transform_payload(&Transform::from_position(at));

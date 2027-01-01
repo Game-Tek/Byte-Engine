@@ -20,6 +20,7 @@ mod model_settings;
 mod panels;
 mod preview_view;
 mod resource_panels;
+mod scene_list;
 mod texture_view;
 mod toasts;
 mod variant_view;
@@ -53,12 +54,13 @@ use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
 use crate::ui::{
 	Anchor, Animation, AnimationHandle, Curve, Depth, Easing, FlowInput, FlowOutput, Id, LayoutExtent, Offset, Position,
-	Properties, Scroll, Size, Sizing, Smoothing, Spring, Transform, UiPoint, Vector, flow,
+	Properties, Scroll, Size, Sizing, Smoothing, Transform, UiPoint, Vector, flow,
 };
 use crate::utils::RGBA;
 use crate::utils::r#async::{FutureExt as _, select};
 
 /// One-shot commands queued by UI components on [`Shell`] for [`Editor`](crate::editor::Editor) to drain each frame.
+#[derive(Clone)]
 pub(crate) enum ShellAction {
 	EditEntities(Vec<(Handle, Change)>),
 	DeleteEntities(Vec<Handle>),
@@ -93,6 +95,11 @@ pub(crate) enum ShellAction {
 	PickEntry(palette::Entry),
 	/// Places the palette's entry in the scene once the pointer that drags its row leaves the palette.
 	DragEntry(palette::Entry),
+	/// Opens the level `id` in place of the scene's, after saving the changes to those when `save`.
+	OpenLevel {
+		id: String,
+		save: bool,
+	},
 	/// Opens a section of the online docs, by its path for [`crate::online_docs_url`].
 	OpenDocs(&'static str),
 	CopyText(String),
@@ -168,6 +175,8 @@ pub struct Shell {
 	scene_bar: Option<[f32; 2]>,
 	/// The other filtered entity handles in display order from [`Editor::frame`](crate::editor::Editor::frame); changes bump `scene_revision`.
 	pub(crate) shown: Vec<Handle>,
+	/// The rows the scene list draws, which follow `shown` and `pinned`.
+	rows: scene_list::Rows,
 	/// The editor's modes, from the scene up: what shows, and what takes input.
 	pub(crate) layers: Layers,
 	/// What the gizmo does to the selection, as the toolbar picked it.
@@ -222,6 +231,8 @@ pub struct Shell {
 	pub(crate) picture: crate::editor::ascii::Picture,
 	/// The icons the editor draws, by purpose; see [`crate::editor::views::icons`].
 	pub(crate) icons: Box<[(&'static str, Vector)]>,
+	/// How many times the game's icons took the place of the editor's own, for what draws them already.
+	icons_revision: usize,
 	/// Loaded thumbnails for the open palette keyed by resource ID; cleared when the palette closes.
 	pub(crate) thumbnails: utils::hash::HashMap<String, crate::ui::ImageSource>,
 	/// Advanced whenever `thumbnails` gains one, so the palette draws its rows again.
@@ -242,6 +253,7 @@ impl Shell {
 		Self {
 			viewport,
 			icons,
+			icons_revision: 0,
 			scale: 1.0,
 			scene: Vec::new(),
 			scene_revision: 0,
@@ -261,6 +273,7 @@ impl Shell {
 			pinned: None,
 			scene_bar: None,
 			shown: Vec::new(),
+			rows: scene_list::Rows::default(),
 			layers: Layers::default(),
 			tool: Tool::Move,
 			local: false,
@@ -299,6 +312,13 @@ impl Shell {
 	/// Queues a one-shot UI→Editor command to be drained on the editor's next pass.
 	pub(crate) fn queue(&mut self, action: ShellAction) {
 		self.pending.push(action);
+	}
+
+	/// Draws `icons`, which the game loaded, from now on, in the rows the scene list shows already too.
+	pub(crate) fn set_icons(&mut self, icons: Box<[(&'static str, Vector)]>) {
+		self.icons = icons;
+		self.icons_revision += 1;
+		self.scene_revision += 1;
 	}
 
 	/// Removes every unlocked selected entity from local state immediately and queues their deletion for the game.
@@ -579,7 +599,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	// The scene drawer goes over the entity's.
 	let (entity, mut fields) = entity_drawer(root).await;
 	let (mut sidebar, mut content) = sidebar(root).await;
-	let (mut list, mut empty) = scene_list(&mut content).await;
+	let (mut list, mut empty) = scene_list::scene_list(&mut content).await;
 	// Declared after the list and before the lines where the drawers meet, so it lies over the one and under the others.
 	let search = search_sheet(&mut sidebar.frame).await;
 	kit::shade_end(&mut list, search.shadow).await;
@@ -915,77 +935,6 @@ async fn point(ctx: &mut EvaluationContext<Shell>) {
 		ctx.on(Events::PointerExited).await;
 		ctx.with(|shell: &mut Shell| shell.pointed = false).await;
 	}
-}
-
-/// Declares the scene's rows via [`EvaluationContext::each`]: the selected entity's in place at the top, over the list
-/// of the others, which scrolls. Returns the list, to scroll, and its empty-state label.
-async fn scene_list(content: &mut EvaluationContext<Shell>) -> (EvaluationContext<Shell>, EvaluationContext<Shell>) {
-	let width = CONTENT_WIDTH;
-	// The other rows make room as the selected one leaves the list for the top.
-	let make_room = Spring::default().stiffness(900.0).damping(60.0);
-	let mut scene = content
-		.element("scene")
-		.container(|c| {
-			// The rows take the drawer's height over the search field.
-			c.width(width.into())
-				.height(Sizing::fill())
-				.flow(flow::column)
-				.placement(make_room)
-				.role(crate::ui::Role::List)
-				.label("Scene")
-		})
-		.await;
-	// As tall as what it holds, so the list starts at the top while nothing is selected.
-	scene
-		.element("pinned")
-		.container(|c| c.width(width.into()).height(Sizing::fit()).flow(flow::column))
-		.await
-		.each(
-			|shell: &Shell| shell.pinned.as_slice(),
-			async move |ctx, handle| {
-				let mut place = ctx
-					.element("place")
-					.container(|c| {
-						c.width(width.into())
-							.height((ROW_HEIGHT + ROW_GAP as f32).into())
-							.flow(flow::column)
-					})
-					.await;
-				row(&mut place, handle, true).await
-			},
-		)
-		.await;
-	let mut list = scene
-		.element("list")
-		.container(|c| {
-			c.width(width.into())
-				.height(Sizing::fill())
-				.clip(true)
-				.scroll(Scroll::y())
-				.flow(flow::column_with_gap(ROW_GAP))
-				.placement(make_room)
-		})
-		.await;
-	// Out of the list's flow, so it takes no row's place.
-	let mut empty_line = list
-		.element("empty")
-		.container(|c| {
-			c.absolute_position(0, 0)
-				.width(width.into())
-				.height(ROW_HEIGHT.into())
-				.flow(flow::centered_row)
-		})
-		.await;
-	let empty = kit::label(&mut empty_line, "text", "", TextRole::Label).await;
-	list.each(|shell: &Shell| &shell.shown, async |ctx, handle| row(ctx, handle, false).await)
-		.await;
-	kit::scroll_bar(&mut list, |shell: &mut Shell, bar| shell.scene_bar = bar).await;
-	// The list ends where the search's sheet begins.
-	content
-		.element("search room")
-		.container(|c| c.width(width.into()).height((SEARCH_HEIGHT - INSET).into()))
-		.await;
-	(list, empty)
 }
 
 /// How tall the seam is: beyond any window, so it never follows the window's height.
@@ -1849,6 +1798,8 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		| palette::Kind::Rename
 		| palette::Kind::NewName
 		| palette::Kind::NewLevel
+		| palette::Kind::OpenLevel
+		| palette::Kind::Level
 		| palette::Kind::Create(_)
 		| palette::Kind::Folder
 		| palette::Kind::Import(_)
@@ -1872,7 +1823,7 @@ fn entity_tint(purpose: &str) -> [RGBA; 2] {
 }
 
 /// Scene list row button, as wide as its parent, that selects `handle` on click (supporting Cmd+click toggle and
-/// Shift+click range selection) and updates its name/type on `scene_revision`.
+/// Shift+click range selection) and updates its name/type on `scene_revision`. A `pinned` one draws over the list.
 async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, pinned: bool) {
 	// The pinned row opens into the entity's drawer with the seam recess behind it, so it stays quiet; list rows
 	// highlight in the accent while selected in a multi-selection.
@@ -1883,8 +1834,24 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, pinned: bool) {
 			.clip(false)
 			.padding(ROW_PADDING, 0.0)
 			.flow(flow::centered_row_with_gap(ICON_GAP))
+			.opacity(0.0)
+			.position(if pinned {
+				Position::absolute(0.0, 0.0)
+			} else {
+				Position::Flow
+			})
 	})
 	.await;
+	row.element
+		.element("travel")
+		.component(async move |ctx| {
+			if pinned {
+				scene_list::travel_over(ctx, handle).await
+			} else {
+				scene_list::come_and_go(ctx, handle).await
+			}
+		})
+		.await;
 	let mut mark = row
 		.element
 		.element("mark")
@@ -1893,10 +1860,20 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, pinned: bool) {
 	// The pinned row is over the list, so the bar is never beside it, only near.
 	let clear = move |shell: &Shell| shell.scene_bar.filter(|_| shell.pinned != Some(handle));
 	kit::make_way(&mut row.element, clear).await;
-	// The mark's icon, by its purpose.
-	let mut marked: Option<(&'static str, EvaluationContext<Shell>)> = None;
+	// The mark's icon, by its purpose and the icons it's from.
+	let mut marked: Option<((&'static str, usize), EvaluationContext<Shell>)> = None;
 	let mut label = kit::label(&mut row.element, "label", "", TextRole::Body).await;
+	// The type is at the row's end, so types line up in a column of their own.
+	row.element
+		.element("room")
+		.container(|c| c.width(Sizing::fill()).height(1.0.into()).hit_testable(false))
+		.await;
 	let mut kind = kit::label(&mut row.element, "kind", "", TextRole::Detail).await;
+	// The gap before this keeps the type clear of the scroll bar.
+	row.element
+		.element("end")
+		.container(|c| c.width(0.0.into()).height(1.0.into()).hit_testable(false))
+		.await;
 	// The scene's revision, which a rename advances, so the row reads its names only when they may have changed.
 	let mut revision = ctx.proactive(|shell: &Shell| shell.scene_revision);
 	let mut selected = ctx.proactive(move |shell: &Shell| shell.is_selected(handle));
@@ -1923,21 +1900,23 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, pinned: bool) {
 						let personal = shell.personal.contains(&handle);
 						let locked = shell.is_locked(handle);
 						let color = if entity.name.is_empty() { MUTED } else { TEXT };
-						Some((entity.label().to_string(), color, entity.kind.clone(), entity.icon(), personal, locked))
+						let icon = (entity.icon(), shell.icons_revision);
+						Some((entity.label().to_string(), color, entity.kind.clone(), icon, personal, locked))
 					})
 					.await;
-				if let Some((name, color, type_name, purpose, personal, locked)) = names {
-					if marked.as_ref().is_none_or(|(shown, _)| *shown != purpose) {
+				if let Some((name, color, type_name, mark_icon, personal, locked)) = names {
+					if marked.as_ref().is_none_or(|(shown, _)| *shown != mark_icon) {
 						if let Some((_, mut old)) = marked.take() {
 							old.remove().await;
 						}
+						let (purpose, _) = mark_icon;
 						let icon = find_icon(ctx, purpose).await;
-						let mut place = mark.element(purpose).container(|c| c.flow(flow::row)).await;
+						let mut place = mark.element(mark_icon).container(|c| c.flow(flow::row)).await;
 						kit::badge(&mut place, &icon, ICON_SIZE, entity_tint(purpose)).await;
-						marked = Some((purpose, place));
+						marked = Some((mark_icon, place));
 					}
 					label.update_text(|t| t.content(&name).style([solid(color)])).await;
-					// The type shows beside the name only when it says something the name doesn't.
+					// The type shows only when it says something the name doesn't.
 					let type_name = if type_name != name { type_name.as_str() } else { "" };
 					let mut detail = String::new();
 					for part in [

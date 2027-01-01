@@ -251,9 +251,10 @@ says Cmd+F.
    parameters' defaults. Lights have nothing to click, so a gym can't give one.
 
 6. Press Cmd+S to save what you moved, renamed, set, placed, and deleted into your `.level` files. The rest of each
-   file keeps its text and comments. What you place goes into the first level your game spawned, and what's only for you
-   into `.byte-editor/personal` in your package directory. A toast says which files were saved, and how many entities
-   have changes you need to write yourself, such as a camera that your game's code creates. To see what else a save leaves out, see [Saving](/docs/reference/editor/history-management#saving).
+   file keeps its text and comments. What you place goes into the level you opened, or else the first one your game
+   spawned, and what's only for you into `.byte-editor/personal` in your package directory. A toast says which
+   files were saved, and how many entities have changes you need to write yourself, such as a camera that your game's
+   code creates. To see what else a save leaves out, see [Saving](/docs/reference/editor/history-management#saving).
 
    The inspector tracks which files spawned levels came from as soon as the application starts, so saving works even
    for levels spawned before the editor opens. Saving writes source assets, so it works in development builds only.
@@ -321,7 +322,11 @@ says Cmd+F.
    the **New folder** row; the editor creates the folder with the level. Then type the level's name, such as `cave`,
    and press Enter. The row under the field shows the file you get: `levels/cave.level`. When that name is taken, the
    row says so and adds a number, such as `cave 2`, so a new level never replaces another. Without a name, the level is
-   `untitled.level`. The editor writes an empty level, and doesn't load it into the running game.
+   `untitled.level`. The editor writes an empty level and a toast says so. Click **Open** on the toast to switch to it.
+
+   To switch to any other level, press K, pick **Open level**, and pick the level. It takes the place of the levels in
+   the scene, and what you place from then on goes into it. What your game's code created stays. If you have unsaved
+   changes, a toast asks you to save them first; click **Save and open** to do both. Undo starts over in the level you open.
 
 10. To start a new material, press K, pick **New material**, and pick its folder and type its name as for a level.
     For the name `wood`, the editor writes a [root material](/docs/reference/assets/bema#material-files) with no
@@ -534,6 +539,9 @@ instead, so it never covers what you're about to click. In each corner the newes
 ones behind it, up to three toasts in all. Move the pointer over a corner's toasts to spread them out and keep them
 from leaving; otherwise each one leaves after four seconds, or when you click its ×. A message that repeats counts up
 on its toast instead of adding another.
+
+Some toasts offer the next step as a button, such as **Open** after you create a level. A click does it and closes the
+toast.
 
 Toasts show what `log.level` lets through, which is only errors unless you change it. To see warnings too, run with
 `RUST_LOG=warn` or set [`log.level`](/docs/reference/console#parameters) to `warn`.

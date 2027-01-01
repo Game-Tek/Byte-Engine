@@ -75,6 +75,10 @@ pub const MAIN_SCREEN: &str = "main-screen";
 pub const IMPORT_ASSET: &str = "import-asset";
 /// The palette entry that starts a new level.
 pub const NEW_LEVEL: &str = "new-level";
+/// The palette entry that lists the levels to open.
+pub const OPEN_LEVELS: &str = "open-levels";
+/// The palette entry that opens a level in place of the scene's.
+pub const OPEN_LEVEL: &str = "open-level";
 /// The palette entry that starts a new material.
 pub const NEW_MATERIAL: &str = "new-material";
 /// The palette entry that starts a new material variant.
@@ -103,7 +107,7 @@ pub const RENAME_ASSET: &str = "rename-asset";
 pub const PAGE_BACK: &str = "page-back";
 
 /// Every purpose the editor draws an icon for.
-pub const PURPOSES: [&str; 44] = [
+pub const PURPOSES: [&str; 46] = [
 	DELETE_ENTITY,
 	LOCK_ENTITY,
 	LOCK_SCALE,
@@ -135,6 +139,8 @@ pub const PURPOSES: [&str; 44] = [
 	MAIN_SCREEN,
 	IMPORT_ASSET,
 	NEW_LEVEL,
+	OPEN_LEVELS,
+	OPEN_LEVEL,
 	NEW_MATERIAL,
 	NEW_VARIANT,
 	PICK_ROOT_MATERIAL,

@@ -2,7 +2,7 @@
 //! [`Toasts::placement`](crate::editor::views::toasts::Toasts::placement) gives it. A card lands in the window's
 //! bottom-right corner, or in the top-right one when the pointer is where it would land.
 
-use super::{Shell, find_icon};
+use super::{Shell, find_icon, when};
 use crate::editor::kit;
 use crate::editor::kit::theme::{ACCENT, CORNER, ERROR, INFO, MARGIN, MUTED, SQUIRCLE, TEXT, WARNING, panel, solid};
 use crate::editor::views::icons;
@@ -11,7 +11,7 @@ use crate::ui::animation::{Animation, Smoothing};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
 use crate::ui::{Anchor, Depth, LayoutExtent, Position, Sizing, Transform, UiPoint, flow};
-use crate::utils::r#async::select;
+use crate::utils::r#async::{FutureExt as _, select};
 
 /// How far past its place a new card starts, on the side its stack doesn't run toward, so it slides in.
 const ENTER: f32 = 24.0;
@@ -95,16 +95,24 @@ async fn holder_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 	}
 }
 
-/// One toast's card: an icon in its tone's color, the title over the detail, a count once the message repeats, and a
-/// close button. It follows the pointer, so the stack spreads out, and eases toward its placement.
+/// The room for the button of a toast's action and its height, and how far it's from the card's right, where the close button is.
+const ACTION: [f32; 2] = [108.0, 26.0];
+const ACTION_END: f32 = 42.0;
+
+/// One toast's card: an icon in its tone's color, the title over the detail, the button of its action, a count once the
+/// message repeats, and a close button. It follows the pointer, so the stack spreads out, and eases toward its placement.
 async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
-	let Some(toast) = ctx
-		.with(move |shell: &mut Shell| shell.toasts.get_mut(id).map(|toast| toast.clone()))
+	let Some((tone, title, detail, offer)) = ctx
+		.with(move |shell: &mut Shell| {
+			let toast = shell.toasts.get_mut(id)?;
+			let label = toast.action.as_ref().map(|action| action.label);
+			Some((toast.tone, toast.title.clone(), toast.detail.clone(), label))
+		})
 		.await
 	else {
 		return;
 	};
-	let (color, badge) = match toast.tone {
+	let (color, badge) = match tone {
 		Tone::Done => (ACCENT, icons::TOAST_DONE),
 		Tone::Note => (INFO, icons::TOAST_NOTE),
 		Tone::Warning => (WARNING, icons::TOAST_WARNING),
@@ -147,18 +155,20 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 	let mut words = card
 		.element("words")
 		.container(|c| {
-			c.width((WIDTH - 44.0 - 64.0).into())
+			// The button takes the count's room, since a message that offers something isn't one that repeats.
+			let taken = if offer.is_some() { ACTION[0] + ACTION_END + 8.0 } else { 64.0 };
+			c.width((WIDTH - 44.0 - taken).into())
 				.height(Sizing::fit())
 				.flow(flow::column_with_gap(2))
 		})
 		.await;
 	words
 		.element("title")
-		.text(&toast.title, |t| t.font_size(13.0).wrap(true).style([solid(TEXT)]))
+		.text(&title, |t| t.font_size(13.0).wrap(true).style([solid(TEXT)]))
 		.await;
 	words
 		.element("detail")
-		.text(&toast.detail, |t| t.font_size(12.0).wrap(true).style([solid(MUTED)]))
+		.text(&detail, |t| t.font_size(12.0).wrap(true).style([solid(MUTED)]))
 		.await;
 	let mut count = card
 		.element("count")
@@ -171,6 +181,17 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 		.await
 		.text("", |t| t.font_size(11.0).style([solid(MUTED)]))
 		.await;
+	let mut action = None;
+	if let Some(label) = offer {
+		let button = kit::Button::declare(&mut card, "action", kit::Look::Raised, kit::Face::Label(label), |c| {
+			c.width(Sizing::fit())
+				.height(ACTION[1].into())
+				.padding(12.0, 0.0)
+				.flow(flow::centered_row)
+				.position(Position::anchored(Anchor::End(ACTION_END), Anchor::Center(0.0)))
+		});
+		action = Some(button.await);
+	}
 	let cross = find_icon(&card, icons::CLOSE_TOAST).await;
 	let mut close = kit::Button::declare(&mut card, "close", kit::Look::Quiet(TEXT), kit::Face::Icon(&cross, 12.0), |c| {
 		c.width(22.into()).height(22.into()).absolute_position(WIDTH - 32.0, 10.0).label("Dismiss")
@@ -232,6 +253,14 @@ async fn card_view(ctx: &mut EvaluationContext<Shell>, id: u64) {
 		select! {
 			_ = close.clicked() => {
 				ctx.with(move |shell: &mut Shell| shell.toasts.dismiss(id)).await;
+			},
+			_ = when(action.as_mut().map(|action| action.clicked())).fuse() => {
+				ctx.with(move |shell: &mut Shell| {
+					if let Some(action) = shell.toasts.act(id) {
+						shell.queue(action);
+					}
+				})
+				.await;
 			},
 			_ = card.on(Events::PointerEntered) => hovered = true,
 			_ = card.on(Events::PointerExited) => hovered = false,
@@ -321,5 +350,45 @@ mod tests {
 		let panel = render.elements().find(|element| element.placement.size == Size::new(800, 600));
 		assert!(depth("Behind.") > panel.expect("the panel shows").placement.position.z());
 		assert!(depth("Front.") > depth("Behind."), "the newest toast is in front");
+	}
+
+	#[test]
+	fn a_click_on_what_a_toast_offers_does_it_once_and_sends_the_toast_away() {
+		use crate::editor::shell::ShellAction;
+		use crate::editor::views::toasts::Action;
+
+		let size = Size::new(800, 600);
+		let mut engine = Engine::with_context(Shell::new(size, icons::defaults()));
+		engine.mount(async |ctx| toasts(ctx).await);
+		let action = Action {
+			label: "Open",
+			does: ShellAction::CopyText("cave".to_owned()),
+		};
+		engine.ctx_mut().toasts.offer(Tone::Done, "Created cave.level.", action);
+		let run = |engine: &mut Engine<Shell>, frames: usize| {
+			for _ in 0..frames {
+				engine.advance_clock(MediaTime::from_seconds_f32(0.016));
+				engine.evaluate(size, &bumpalo::Bump::new());
+			}
+		};
+		run(&mut engine, 30);
+		let button = engine
+			.render()
+			.texts()
+			.find(|text| text.content == "Open")
+			.map(|text| text.placement.position);
+		let at = button.expect("the toast shows its button");
+		let at = UiPoint::new((at.x() + 4.0) * 2.0 / size.x() - 1.0, 1.0 - (at.y() + 4.0) * 2.0 / size.y());
+		for _ in 0..2 {
+			engine.pointer_moved(at);
+			engine.pointer_pressed(at);
+			engine.pointer_released(at);
+			run(&mut engine, 1);
+		}
+		let pending = &engine.ctx().pending;
+		assert_eq!(pending.len(), 1);
+		assert!(matches!(&pending[0], ShellAction::CopyText(text) if text == "cave"));
+		run(&mut engine, 30);
+		assert!(engine.ctx().toasts.list().is_empty());
 	}
 }

@@ -1125,7 +1125,7 @@ pub(super) mod tests {
 	use crate::ui::TextEdit;
 	use resource_management::asset::FileStorageBackend;
 	use resource_management::asset::handler::implementations::{
-		FontAssetHandler, GLTFAssetHandler, ImageAssetHandler, WAVAssetHandler,
+		FontAssetHandler, GLTFAssetHandler, ImageAssetHandler, WAVAssetHandler, models::level::LevelAssetHandler,
 	};
 	use resource_management::formats::bemx;
 	use resource_management::resource::storage_backend::MemoryStorageBackend;
@@ -1160,12 +1160,22 @@ pub(super) mod tests {
 
 			let bus = MessageBus::default();
 			bus.observe().expect("observe bus");
+			let world = bus.new_scope(name);
 			let inspector = EntityHandle::from(DefaultInspector::new(
 				crate::core::standalone::channel(),
 				Configuration::new(),
-				bus.new_scope(name),
+				world.clone(),
 				Arc::new(Metrics::new()),
 			));
+			inspector.register_message(
+				TRANSFORMATION_UPDATE_MESSAGE_TYPE,
+				world.channel::<crate::simulation::space::TransformationUpdate>(),
+			);
+			inspector.register_message(
+				DELETE_MESSAGE_TYPE,
+				world.channel::<crate::core::messaging::message::DeleteMessage>(),
+			);
+			inspector.set_spawner(Arc::new(crate::gameplay::Spawner::with_engine_kinds()));
 			let store = ResourceManager::hosted(MemoryStorageBackend::new());
 			store.install_assets(FileStorageBackend::new(directory.join("assets")), |assets| {
 				assets.set_program_generator("World", EmptyShader);
@@ -1173,6 +1183,7 @@ pub(super) mod tests {
 				assets.add_asset_handler(ImageAssetHandler);
 				assets.add_asset_handler(WAVAssetHandler);
 				assets.add_asset_handler(FontAssetHandler);
+				assets.add_asset_handler(LevelAssetHandler::default());
 			});
 			inspector.set_resource_manager(EntityHandle::from(store));
 
@@ -1282,6 +1293,42 @@ pub(super) mod tests {
 			}
 			// What the last answer queued, such as a window, opens on the next step.
 			self.runtime.step();
+		}
+
+		/// Runs the editor and its game until a toast says `message`, then clears the toasts, except one that offers
+		/// something.
+		pub(in crate::editor) fn play_until(&mut self, message: &str) {
+			let mut alley = crate::core::execution::alley::Alley::with_parallelism(1);
+			let deadline = Instant::now() + Duration::from_secs(20);
+			while !self.toasts().iter().any(|toast| toast.contains(message)) {
+				assert!(Instant::now() < deadline, "no toast says '{message}': {:?}", self.toasts());
+				std::thread::sleep(Duration::from_millis(1));
+				let inspector = &self.runtime.state.inspector;
+				inspector.deliver_queued_messages();
+				inspector.spawn_requested_levels(&mut alley);
+				self.runtime.step();
+			}
+			let toasts = &mut self.runtime.ui.engine.ctx_mut().toasts;
+			if toasts.list().iter().all(|toast| toast.action.is_none()) {
+				*toasts = Default::default();
+			}
+			// What the last step deleted leaves.
+			self.runtime.state.inspector.deliver_queued_messages();
+			self.runtime.step();
+		}
+
+		/// Clicks the button of the newest toast, which offers `label`.
+		pub(in crate::editor) fn take_offer(&mut self, label: &str) {
+			let shell = self.runtime.ui.engine.ctx_mut();
+			let toast = shell.toasts.list().last().expect("no toast shows");
+			assert_eq!(
+				toast.action.as_ref().map(|action| action.label),
+				Some(label),
+				"{}",
+				toast.title
+			);
+			let action = shell.toasts.act(toast.id).unwrap();
+			shell.queue(action);
 		}
 
 		/// What the open palette lists, best first.

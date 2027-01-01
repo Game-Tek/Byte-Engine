@@ -72,7 +72,17 @@ impl EditorState {
 				match create::create(&self.inspector, &what, &folder, entry.name()) {
 					Ok((id, next)) => {
 						let created = format!("Created {id}.");
-						engine.ctx_mut().toasts.post(views::toasts::Tone::Done, &created);
+						let toasts = &mut engine.ctx_mut().toasts;
+						if what == views::palette::Create::Level {
+							let does = shell::ShellAction::OpenLevel { id, save: false };
+							toasts.offer(
+								views::toasts::Tone::Done,
+								&created,
+								views::toasts::Action { label: "Open", does },
+							);
+						} else {
+							toasts.post(views::toasts::Tone::Done, &created);
+						}
 						if let Some(next) = next {
 							self.choose(engine, &next, false);
 						}
@@ -260,6 +270,10 @@ impl EditorState {
 				};
 				self.open_palette(engine, self.active_window, scope);
 			}
+			views::palette::Kind::OpenLevel => {
+				self.open_palette(engine, self.active_window, views::palette::Scope::Levels);
+			}
+			views::palette::Kind::Level => self.open_level(engine, id),
 			views::palette::Kind::MainScreen => engine.ctx_mut().layers.push(Layer::Home),
 			views::palette::Kind::BrowseGym => {
 				self.open_palette(engine, self.active_window, views::palette::Scope::Gyms);
@@ -478,5 +492,89 @@ mod tests {
 		name(&mut project, Create::Variant("props/Wood.bema".to_owned()), "Oak");
 		project.pick("props/Oak.bema");
 		assert!(project.asset("props/Oak.bema").unwrap().contains("props/Wood.bema"));
+	}
+
+	#[test]
+	fn a_new_level_opens_from_its_toast_in_place_of_the_scenes_and_changes_are_saved_first() {
+		use crate::editor::interaction::history::{Action, Delta, Operation};
+		use crate::editor::views::palette::{Entry, Kind};
+		use crate::gameplay::level::level_entity_handle_from_root;
+		use crate::math::Point;
+		use crate::simulation::space::Transform;
+
+		let mut project = Project::new("open-level");
+		let inspector = project.runtime.state.inspector.clone();
+		let old = "{ entities: [{ components: { name: 'Desk', transform: { position: [1, 0, 0] } } }] }";
+		inspector.write_source_asset("props/Old.level", old).unwrap();
+		let open = |project: &mut Project, id: &str| {
+			let engine = &mut project.runtime.ui.engine;
+			project
+				.runtime
+				.state
+				.choose(engine, &Entry::new("Open level", Kind::OpenLevel), false);
+			project.settle();
+			let entry = Entry::new(id, Kind::Level);
+			project.runtime.state.pick_entry(&mut project.runtime.ui.engine, &entry);
+		};
+		let levels = || -> Vec<String> { inspector.level_origins().into_iter().map(|(_, origin)| origin.id).collect() };
+
+		open(&mut project, "props/Old.level");
+		project.play_until("Opened props/Old.level.");
+		assert_eq!(levels(), ["props/Old.level"]);
+
+		name(&mut project, Create::Level, "Cave");
+		project.pick("props/Cave.level");
+		project
+			.runtime
+			.ui
+			.engine
+			.ctx_mut()
+			.layers
+			.push(crate::editor::views::layers::Layer::Home);
+		project.take_offer("Open");
+		project.play_until("Opened props/Cave.level.");
+		assert!(!project.runtime.ui.engine.ctx().layers.home(), "the level's scene shows");
+		assert_eq!(levels(), ["props/Cave.level"]);
+
+		// Going back works the same way, and then a change stands in the way until it's saved.
+		name(&mut project, Create::Level, "Attic");
+		project.pick("props/Attic.level");
+		open(&mut project, "props/Old.level");
+		project.play_until("Opened props/Old.level.");
+		let desk = level_entity_handle_from_root(inspector.level_origins()[0].0, 0);
+		let there = Transform::from_position(Point::new(4.0, 0.0, 0.0));
+		let action = Action::Transform(Delta::between(&Transform::identity(), &there));
+		let engine = &mut project.runtime.ui.engine;
+		project.runtime.state.edit(engine, Operation { entity: desk, action });
+		open(&mut project, "props/Attic.level");
+		project.play_until("Save your changes before you open props/Attic.level.");
+		assert_eq!(levels(), ["props/Old.level"]);
+		assert_eq!(project.asset("props/Old.level").as_deref(), Some(old));
+
+		project.take_offer("Save and open");
+		project.play_until("Opened props/Attic.level.");
+		assert_eq!(levels(), ["props/Attic.level"]);
+		assert_ne!(project.asset("props/Old.level").as_deref(), Some(old), "the change was saved");
+	}
+
+	#[test]
+	fn a_level_that_cant_be_opened_leaves_the_scene_as_it_is() {
+		let mut project = Project::new("open-broken-level");
+		let inspector = project.runtime.state.inspector.clone();
+		inspector.write_source_asset("props/Good.level", "{ entities: [] }").unwrap();
+		inspector.write_source_asset("props/Broken.level", "{ entities: [").unwrap();
+		project
+			.runtime
+			.state
+			.open_level(&mut project.runtime.ui.engine, "props/Good.level");
+		project.play_until("Opened props/Good.level.");
+		project
+			.runtime
+			.state
+			.open_level(&mut project.runtime.ui.engine, "props/Broken.level");
+		project.play_until("couldn't open 'props/Broken.level'");
+		let origins = inspector.level_origins();
+		assert_eq!(origins.len(), 1);
+		assert_eq!(origins[0].1.id, "props/Good.level");
 	}
 }

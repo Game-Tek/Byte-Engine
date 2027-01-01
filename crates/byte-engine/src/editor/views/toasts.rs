@@ -6,6 +6,8 @@
 //! A toast appears in the window's bottom-right corner, or in the top-right one when the pointer is where its card
 //! would land, so each corner keeps its own stack.
 
+use crate::editor::shell::ShellAction;
+
 /// How long a toast shows before it leaves on its own, in seconds, as Sonner's default.
 pub(crate) const LIFETIME: f32 = 4.0;
 /// How many toasts the stack shows; posting another sends the oldest away.
@@ -67,8 +69,18 @@ impl From<log::Level> for Tone {
 	}
 }
 
+/// The `Action` struct is what a toast offers to do next, such as opening the level it says was created, as the button of
+/// Sonner's `action`.
+#[derive(Clone)]
+pub(crate) struct Action {
+	/// What the button says.
+	pub(crate) label: &'static str,
+	/// What a click queues, which also sends the toast away.
+	pub(crate) does: ShellAction,
+}
+
 /// The `Toast` struct is one message the stack shows.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Toast {
 	/// Names the toast's card, which stays the same while it moves through the stack.
 	pub(crate) id: u64,
@@ -77,6 +89,8 @@ pub(crate) struct Toast {
 	pub(crate) title: String,
 	/// The rest of the message's first line, such as the likely cause.
 	pub(crate) detail: String,
+	/// What the toast offers to do, until it's done.
+	pub(crate) action: Option<Action>,
 	/// How many times the message was posted while the toast showed.
 	pub(crate) count: u32,
 	/// The corner the toast's card landed in, which the card reports once it's laid out. Until then the toast holds
@@ -116,10 +130,19 @@ pub(crate) struct Toasts {
 }
 
 impl Toasts {
-	/// Shows `message` in `tone`, which a log's level stands for too, or, when a showing toast already says it, counts it again and brings that toast
-	/// back to the front with its full time.
+	/// Shows `message` in `tone`, which a log's level stands for too, or, when a showing toast already says it, counts it
+	/// again and brings that toast back to the front with its full time. To offer what the user may want to do
+	/// about it, use [`Self::offer`].
 	pub(crate) fn post(&mut self, tone: impl Into<Tone>, message: &str) {
-		let tone = tone.into();
+		self.show(tone.into(), message, None);
+	}
+
+	/// Shows `message` as [`Self::post`] does, with a button that does `action`.
+	pub(crate) fn offer(&mut self, tone: impl Into<Tone>, message: &str, action: Action) {
+		self.show(tone.into(), message, Some(action));
+	}
+
+	fn show(&mut self, tone: Tone, message: &str, action: Option<Action>) {
 		let (title, detail) = split(message);
 		let repeated = self.list.iter().position(|toast| {
 			toast.leaving.is_none() && toast.tone == tone && toast.title == title && toast.detail == detail
@@ -138,6 +161,7 @@ impl Toasts {
 					tone,
 					title: title.to_string(),
 					detail: detail.to_string(),
+					action,
 					count: 1,
 					corner: None,
 					hovered: false,
@@ -154,6 +178,13 @@ impl Toasts {
 		{
 			oldest.leaving = Some(0.0);
 		}
+	}
+
+	/// Sends the toast `id` away and returns what it offered, to do, or `None` when that's done already.
+	pub(crate) fn act(&mut self, id: u64) -> Option<ShellAction> {
+		let action = self.get_mut(id)?.action.take()?;
+		self.dismiss(id);
+		Some(action.does)
 	}
 
 	/// Sends the toast `id` away.

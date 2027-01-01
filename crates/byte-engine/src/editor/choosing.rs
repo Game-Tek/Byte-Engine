@@ -119,10 +119,7 @@ impl EditorState {
 			views::palette::Scope::Entities => (engine.ctx().scene.iter())
 				.map(|entity| views::palette::Entry {
 					detail: entity.kind.clone(),
-					..views::palette::Entry::new(
-						if entity.name.is_empty() { &entity.kind } else { &entity.name },
-						views::palette::Kind::Entity(entity.handle, entity.icon()),
-					)
+					..views::palette::Entry::new(&entity.name, views::palette::Kind::Entity(entity.handle, entity.icon()))
 				})
 				.collect(),
 			views::palette::Scope::Import(import) => import::choices(import),
@@ -162,9 +159,7 @@ impl EditorState {
 		// is a guide to the next answer.
 		if matches!(
 			entry.kind,
-			views::palette::Kind::Review(_)
-				| views::palette::Kind::Replace
-				| views::palette::Kind::OtherFolder
+			views::palette::Kind::Import(_)
 				| views::palette::Kind::Create(_)
 				| views::palette::Kind::Inspect
 				| views::palette::Kind::Place
@@ -276,9 +271,7 @@ impl EditorState {
 			}
 			views::palette::Kind::Folder
 			| views::palette::Kind::Create(_)
-			| views::palette::Kind::Review(_)
-			| views::palette::Kind::Replace
-			| views::palette::Kind::OtherFolder
+			| views::palette::Kind::Import(_)
 			| views::palette::Kind::Inspect
 			| views::palette::Kind::Place => {}
 			_ => self.spawn_carry(engine, entry, held),

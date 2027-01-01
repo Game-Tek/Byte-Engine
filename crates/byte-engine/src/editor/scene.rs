@@ -133,10 +133,21 @@ impl HelperKind {
 	}
 }
 
+/// What shows where the name of an entity without one goes.
+pub(crate) const UNNAMED: &str = "Unnamed";
+
 impl SceneEntity {
-	/// The text a row shows: the name, or the type for an unnamed entity.
+	/// The text to show where the entity's name goes: that an entity without one is unnamed, never something that passes
+	/// for its name. Show [`Self::kind`] beside it to tell unnamed entities apart.
 	pub(crate) fn label(&self) -> &str {
-		if self.name.is_empty() { &self.kind } else { &self.name }
+		if self.name.is_empty() { UNNAMED } else { &self.name }
+	}
+
+	/// The property the inspector tracks as `name`, serialized, when the entity has it.
+	pub(crate) fn property(&self, name: &str) -> Option<&serde_json::Value> {
+		self.properties
+			.iter()
+			.find_map(|(property, value)| (*property == name).then_some(value))
 	}
 
 	/// Whether this entity projects a decal.
@@ -185,7 +196,7 @@ impl SceneEntity {
 			icons::LIGHT_ENTITY
 		} else if self.is_decal() {
 			icons::DECAL_ENTITY
-		} else if self.properties.iter().any(|(name, _)| *name == "mesh") {
+		} else if self.property("mesh").is_some() {
 			icons::MESH_ENTITY
 		} else {
 			icons::ENTITY
@@ -193,7 +204,8 @@ impl SceneEntity {
 	}
 }
 
-/// Builds the scene from the inspector's `entities`, keeping only entities with a transform, sorted by label.
+/// Builds the scene from the inspector's `entities`, keeping only entities with a transform, sorted by name, with
+/// the unnamed ones last, by kind.
 ///
 /// Compare it with the scene the shell holds and write it only when it differs, so components that follow the scene
 /// stay asleep; see [`relisted`] for whether the list must be rebuilt.
@@ -207,12 +219,7 @@ pub(crate) fn collect(entities: &[InspectedEntity]) -> Vec<SceneEntity> {
 			continue;
 		};
 		let name = entity.name().to_string();
-		let kind = entity
-			.types()
-			.first()
-			.map(|name| short_type(name))
-			.unwrap_or_default()
-			.to_string();
+		let kind = entity.kind().to_string();
 		let camera = entity.property("camera").and_then(|camera| Camera::deserialize(camera).ok());
 		let light = LightKind::ALL.into_iter().find_map(|kind| {
 			let payload = entity.property(kind.property())?.clone();
@@ -236,7 +243,10 @@ pub(crate) fn collect(entities: &[InspectedEntity]) -> Vec<SceneEntity> {
 		});
 	}
 	// A stable order keeps rows from jumping when the inspector reports entities in another order.
-	rows.sort_by(|a, b| a.label().cmp(b.label()).then(a.handle.id().cmp(&b.handle.id())));
+	fn order(row: &SceneEntity) -> (bool, &str, &str, u32) {
+		(row.name.is_empty(), &row.name, &row.kind, row.handle.id())
+	}
+	rows.sort_by(|a, b| order(a).cmp(&order(b)));
 
 	rows
 }
@@ -265,22 +275,4 @@ pub(crate) fn shown(entities: &[InspectedEntity], scene: &[SceneEntity], search:
 		// The overview lists only entities with a place in the world.
 		.filter(|handle| scene.iter().any(|entity| entity.handle == *handle))
 		.collect()
-}
-
-/// Cuts a Rust type name to its last path segment and drops its generic arguments, so
-/// `my_game::npc::Npc<f32>` becomes `Npc`.
-fn short_type(name: &str) -> &str {
-	let name = name.split('<').next().unwrap_or(name);
-	name.rsplit("::").next().unwrap_or(name)
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn short_types_drop_paths_and_generics() {
-		assert_eq!(short_type("my_game::npc::Npc<alloc::string::String>"), "Npc");
-		assert_eq!(short_type("Camera"), "Camera");
-	}
 }

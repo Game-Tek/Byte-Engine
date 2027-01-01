@@ -309,11 +309,19 @@ impl AssetHandler for FBXAssetHandler {
 			.collect();
 		files.extend(material_library(name, bytes).map(str::to_owned));
 		Ok(Outline {
-			materials: scene
-				.materials
-				.iter()
-				.filter_map(|material| non_empty_name(&material.element.name))
-				.collect(),
+			plain: {
+				let mut materials: Vec<_> = scene.meshes.iter().flat_map(|mesh| &mesh.materials).collect();
+				let mut seen = std::collections::HashSet::new();
+				materials.retain(|material| seen.insert(material.element.element_id));
+				crate::asset::import::plain(materials.iter().map(|material| {
+					// Only the textures its surface draws with count, as in the bake.
+					let mut drawn = vec![None; scene.textures.len()];
+					if let Ok(material) = fbx_material(Some(material)) {
+						material.merge_image_semantics(&mut drawn);
+					}
+					(Some(&*material.element.name), drawn.iter().any(Option::is_some))
+				}))
+			},
 			holds: model_holds(
 				scene.nodes.iter().filter(|node| node.mesh.is_some()).count(),
 				scene.anim_stacks.len(),

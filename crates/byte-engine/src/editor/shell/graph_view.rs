@@ -582,13 +582,18 @@ async fn value_field(ctx: &mut EvaluationContext<Shell>, node: usize, row: usize
 		let revision = revision.latest().copied().flatten();
 		if revision.is_some() && shown != revision {
 			shown = revision;
-			let (text, color) = ctx
+			let (text, color, scrubs) = ctx
 				.with(move |shell: &mut Shell| {
-					let row = shell.layers.graph()?.nodes.get(node)?.rows.get(row)?;
-					Some(shown_value(row))
+					let graph = shell.layers.graph()?;
+					let row = graph.nodes.get(node)?.rows.get(row)?;
+					// Only one number can be dragged.
+					let scrubs = graph.number(node, row.field()).is_some();
+					let (text, color) = shown_value(row);
+					Some((text, color, scrubs))
 				})
 				.await
 				.unwrap_or_default();
+			field.set_scrubbing(scrubs).await;
 			field.show(&text, color).await;
 		}
 	}

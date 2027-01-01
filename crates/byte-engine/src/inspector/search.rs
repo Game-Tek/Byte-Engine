@@ -126,6 +126,27 @@ mod tests {
 	}
 
 	#[test]
+	fn an_entity_without_a_name_is_found_by_type_alone() {
+		let (inspector, scope) = world();
+		let unnamed = (scope.create(crate::simulation::space::Transform::identity()))
+			.with(crate::rendering::Camera::new())
+			.handle();
+		let rig = spawn(&scope, "camera rig");
+		let entities = inspector.entities(None, None);
+		let found = |search| -> Vec<_> {
+			find_entities(&entities, search)
+				.iter()
+				.map(|entity| entity.handle())
+				.collect()
+		};
+		assert_eq!(found("camera"), [rig]);
+		assert_eq!(found("type:camera"), [unnamed]);
+
+		let camera = entities.iter().find(|entity| entity.handle() == unnamed).unwrap();
+		assert_eq!(camera.kind(), "Camera", "that it has a place says nothing about it");
+	}
+
+	#[test]
 	fn fuzzy_find_ranks_any_names_best_first() {
 		let ids = ["meshes/barrel.glb", "props/crate.glb", "crate.glb", ""];
 		assert_eq!(fuzzy_find(&ids, "crate"), [2, 1]);

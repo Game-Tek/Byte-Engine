@@ -140,27 +140,47 @@ A dropped ZIP archive follows the same rules as a folder. It must contain unique
 or parent directory segments. Each imported file can contain up to 1 GiB of uncompressed data.
 
 A dropped folder includes models in its subfolders. When the folder contains models, only the models and their
-companion files are included. A folder without models includes each supported file. Hidden entries and symbolic
-links inside folders are excluded.
+companion files, sounds, videos, and other assets that aren't images or stages are included. A folder without models
+includes each supported file. Hidden entries and symbolic links inside folders are excluded.
+
+Assets from different subfolders keep those subfolders in the project, starting below the folder that holds them all.
 
 | Model files | Result |
 | --- | --- |
 | FBX files with the same name followed by a separator, `LOD`, and a number | One model. The lowest number identifies the primary file. The other files are [authored detail levels](#authored-detail-levels). The separator can be a space, underscore, hyphen, or period. |
 | A model with texture bindings | An editable [material variant](/docs/reference/assets/bema#variant-files) for each textured material with a unique name and no explicit binding. Existing bindings take precedence. |
-| A single unbound material without textures and at least one matching map | An editable variant of `byte_engine/rendering/standard.bema`. A selected opacity map enables the `Mask` alpha mode. |
+| A material without textures or a binding, whose name is unique in the model, and at least one [matching map](#matching-maps) | An editable variant of `byte_engine/rendering/standard.bema`. A selected opacity map enables the `Mask` alpha mode. |
 
 Megascans FBX variants with a suffix from `_VarA` through `_VarZ` before the detail level each form a separate model.
 They share maps named with the asset ID, resolution, and map name, separated by underscores. Billboard maps are excluded.
 A selected opacity map makes these variants double-sided.
 
-Matching maps share the model name without its detail level, followed by a separator and a map name.
-Map names include `Albedo`, `Diffuse`, `BaseColor`, `Base Color`, `Normal`, `Metallic`, `Roughness`, `AO`, `Opacity`, and `Emissive`.
+### Matching maps
+
+A map matches a material when its file name is one of these, followed by a separator and a map name. Matching ignores
+case.
+
+| The file name starts with | Matches |
+| --- | --- |
+| The material's name | That material |
+| The model's name without its detail level, a separator, and the material's name | That material |
+| The model's name without its detail level | The model's only material without textures |
+| A Megascans asset ID and a resolution | The only material without textures of each variant |
+
+Map names are `Albedo`, `BaseColor`, `Base Color`, `Diffuse`, `Normal`, `Metallic`, `Metalness`, `Roughness`,
+`AO`, `Occlusion`, `AmbientOcclusion`, `Opacity`, `Emissive`, and `Emission`.
 Packed maps use linear RGB. `ORM` and `ARM` store ambient occlusion, roughness, and metalness in that order.
 `RMA` stores roughness, metalness, and ambient occlusion. These maps share one selection. Separate maps take
 precedence for their individual channels.
 
 An optional resolution such as `4K` can come before or after the map name. Maps can be beside the model or in
-a `Textures` or `Maps` subfolder. Matching ignores case. When several files match the same map, none is selected.
+a `Textures` or `Maps` subfolder.
+
+| Several files match one map | Selected |
+| --- | --- |
+| They differ only in resolution or format | The one with the highest resolution |
+| Some are `Diffuse` maps and others aren't | One of the others, by these same rules |
+| Anything else, such as an `ORM` and an `RMA` map | None, until the user selects one |
 
 ## JSON5
 
@@ -505,15 +525,15 @@ name that matches no row is `other`.
 | --- | --- |
 | `base color`, `basecolor`, `albedo`, `diffuse` | albedo |
 | `normal` | normal |
-| `metallic` | metallic |
+| `metallic`, `metalness` | metallic |
 | `roughness` | roughness |
 | `gloss` | gloss |
 | `specular` | specular |
-| `emissive` | emissive |
+| `emissive`, `emission` | emissive |
 | `height`, `bump` | height |
 | `displacement` | displacement |
 | `opacity` | opacity |
-| `ao` | ambient occlusion |
+| `ao`, `occlusion`, `ambientocclusion` | ambient occlusion |
 | `cavity` | cavity |
 | `translucency` | translucency |
 | `fuzz`, `sheen` | sheen |

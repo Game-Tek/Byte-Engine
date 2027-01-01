@@ -294,7 +294,7 @@ pub enum Pointer {
 	NotAllowed,
 	/// Hides the system pointer so custom UI drawn at the cursor can stand in for it.
 	Hidden,
-	/// A left-right arrow, over an edge or splitter that resizes horizontally.
+	/// A left-right arrow, over an edge or splitter that resizes horizontally, or a value that a sideways drag changes.
 	ResizeColumn,
 	/// An up-down arrow, over an edge or splitter that resizes vertically.
 	ResizeRow,

@@ -9,6 +9,7 @@
 
 mod buttons;
 mod controls;
+mod counter;
 mod drawer;
 mod fields;
 mod highlight;

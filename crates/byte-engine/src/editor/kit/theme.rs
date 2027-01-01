@@ -166,13 +166,12 @@ pub(crate) fn panel() -> [ConcreteLayer; 4] {
 	[soft_shadow(shadow), pane_fill(fill), top_highlight(highlight), hairline(edge)]
 }
 
-/// A [`panel`] against the window's left edge that covers another as far as `over`, from 0, level with it, to 1, above
-/// it with a shadow. It has no line on its right, where the two run into each other.
-pub(crate) fn shelf(over: f32) -> [ConcreteLayer; 5] {
+/// A [`panel`] against the window's left edge that lies over another, with a shadow on it. It has no line on its right, where the two run into each other.
+pub(crate) fn shelf() -> [ConcreteLayer; 5] {
 	let [_, fill, highlight, edge] = panel();
 	// The shadow falls on another dark panel, so it's near black at the edge and gone within the strip that shows of
 	// that panel; a wide, even one would only look like a darker panel.
-	let shadow = |alpha: f32, across: f32, blur: f32| solid(hex(0x000000, alpha * over)).drop_shadow([across, 0.0], blur);
+	let shadow = |alpha: f32, across: f32, blur: f32| solid(hex(0x000000, alpha)).drop_shadow([across, 0.0], blur);
 	[
 		shadow(0.75, 9.0, 18.0),
 		shadow(0.8, 3.0, 8.0),
@@ -204,10 +203,10 @@ pub(crate) fn recess() -> [ConcreteLayer; 2] {
 	]
 }
 
-/// The end of a [`recess`] that opens into the panel below, `across` layout units from the recess's left. It darkens as
-/// far as the recess's own panel stands `over` that one, to meet the shadow [`shelf`] throws past the edge.
-pub(crate) fn opening(across: f32, over: f32) -> ConcreteLayer {
-	let (clear, dark) = (hex(0x000000, 0.0), hex(0x000000, 0.75 * over));
+/// The end of a [`recess`] that opens into the panel below, `across` layout units from the recess's left. It darkens to
+/// meet the shadow [`shelf`] throws past the edge.
+pub(crate) fn opening(across: f32) -> ConcreteLayer {
+	let (clear, dark) = (hex(0x000000, 0.0), hex(0x000000, 0.75));
 	ConcreteLayer::default().color(LinearGradient::new([across - 40.0, 0.0], [across, 0.0], clear, dark).into())
 }
 

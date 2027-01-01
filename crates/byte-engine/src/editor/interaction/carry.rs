@@ -172,20 +172,26 @@ pub(crate) fn level_entity(name: &str, transform: &Transform, kind: &str, settin
 }
 
 /// Returns the source of a level that holds only `entity`.
-pub(crate) fn level_source(entity: &serde_json::Value) -> String {
-	serde_json::json!({ "entities": [entity] }).to_string()
+pub(crate) fn level_source(entities: &[serde_json::Value]) -> String {
+	serde_json::json!({ "entities": entities }).to_string()
 }
 
-/// Returns where `ray` meets the ground, the plane through the world's origin facing up, or `None` when it points
-/// level or up.
+/// Returns where `ray` meets the ground, the plane through the world's origin facing up, or a point on the way there or
+/// into the sky when that's out of reach.
 ///
-/// The carried mesh lands there while nothing physical is under the pointer.
-pub(crate) fn ground_point(ray: Ray) -> Option<Point> {
-	let (origin, direction) = (ray.origin(), ray.direction());
-	if direction.y() > -1e-4 {
-		return None;
-	}
-	Some(ray.point_at(-origin.y() / direction.y()))
+/// The carried mesh goes there while nothing physical is under the pointer, so it's in view wherever the pointer is.
+pub(crate) fn ground_point(ray: Ray) -> Point {
+	// How far it reaches for each meter the camera is above the ground, and the least height to count with. The ground
+	// runs off to the horizon, where a mesh would be too small to see.
+	const REACH: f32 = 10.0;
+	let (height, down) = (ray.origin().y(), -ray.direction().y());
+	let reach = height.max(1.0) * REACH;
+	let distance = if height > 0.0 && down > 0.0 {
+		(height / down).min(reach)
+	} else {
+		reach
+	};
+	ray.point_at(distance)
 }
 
 #[cfg(test)]
@@ -194,15 +200,22 @@ mod tests {
 	use crate::math::Vector;
 
 	#[test]
-	fn a_downward_ray_lands_on_the_ground_and_a_level_one_does_not() {
-		let down = Ray::new(Point::new(1.0, 2.0, 0.0), Vector::new(0.0, -1.0, 1.0).normalized().unwrap());
-		let landed = ground_point(down).expect("a downward ray meets the ground").to_array();
-		for (got, want) in landed.into_iter().zip([1.0, 0.0, 2.0]) {
-			assert!((got - want).abs() < 1e-5, "landed at {landed:?}");
-		}
-
-		let level = Ray::new(Point::new(0.0, 2.0, 0.0), Vector::new(0.0, 0.0, 1.0).normalized().unwrap());
-		assert!(ground_point(level).is_none());
+	fn a_ray_lands_on_the_ground_or_stays_within_reach_of_the_camera() {
+		let landing = |origin: [f32; 3], direction: [f32; 3]| {
+			let direction = Vector::new(direction[0], direction[1], direction[2]).normalized().unwrap();
+			ground_point(Ray::new(Point::new(origin[0], origin[1], origin[2]), direction)).to_array()
+		};
+		let near = |got: [f32; 3], want: [f32; 3]| {
+			assert!(
+				got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-4),
+				"{got:?} isn't {want:?}"
+			);
+		};
+		near(landing([1.0, 2.0, 0.0], [0.0, -1.0, 1.0]), [1.0, 0.0, 2.0]);
+		// Level and up, and from under the ground.
+		near(landing([0.0, 2.0, 0.0], [0.0, 0.0, 1.0]), [0.0, 2.0, 20.0]);
+		near(landing([0.0, 0.5, 0.0], [0.0, 1.0, 0.0]), [0.0, 10.5, 0.0]);
+		near(landing([0.0, -2.0, 0.0], [0.0, -1.0, 0.0]), [0.0, -12.0, 0.0]);
 	}
 
 	#[test]
@@ -210,7 +223,7 @@ mod tests {
 		let transform = Transform::from_position(Point::new(1.0, 0.0, 2.0));
 		let settings = serde_json::json!({ "resource": { "$resource": "props/crate.glb" } });
 		let source: serde_json::Value =
-			serde_json::from_str(&level_source(&level_entity("crate", &transform, "mesh", settings))).unwrap();
+			serde_json::from_str(&level_source(&[level_entity("crate", &transform, "mesh", settings)])).unwrap();
 		let components = &source["entities"][0]["components"];
 		assert_eq!(components["name"], "crate");
 		assert_eq!(components["mesh"]["resource"]["$resource"], "props/crate.glb");
@@ -228,7 +241,7 @@ mod tests {
 		for light in &LIGHTS {
 			let transform = placed(Point::origin(), ground_normal(), Style::Light(light));
 			let settings = serde_json::from_str(light.settings).unwrap();
-			let source = level_source(&level_entity(light.name, &transform, light.kind, settings));
+			let source = level_source(&[level_entity(light.name, &transform, light.kind, settings)]);
 			let (level, payload, _) = bake_level(source.as_bytes()).unwrap_or_else(|error| panic!("{}: {error}", light.name));
 			spawner
 				.spawn(
@@ -264,12 +277,12 @@ mod tests {
 		let floor_z: Vector = floor_transform.get_orientation().rotate_vector(Vector::new(0.0, 0.0, 1.0));
 		assert!(floor_z.y() > 0.999, "ground decal +Z should point up, got {floor_z:?}");
 
-		let source = level_source(&level_entity(
+		let source = level_source(&[level_entity(
 			"hole",
 			&wall_transform,
 			"decal",
 			serde_json::json!({ "$resource": "decals/hole.bema" }),
-		));
+		)]);
 		let (level, payload, _) = bake_level(source.as_bytes()).expect("decal level bakes");
 		let world = crate::core::messaging::message_bus::MessageScope::standalone("world");
 		crate::gameplay::Spawner::with_engine_kinds()

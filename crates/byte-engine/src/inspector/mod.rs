@@ -136,6 +136,20 @@ impl InspectedEntity {
 		self.property("name").and_then(|name| name.as_str()).unwrap_or_default()
 	}
 
+	/// Returns the first of the entity's [`Self::types`] that says what it is, without its module path and generic
+	/// arguments, such as `Camera`, to show beside its name. It isn't a name: an entity without one has an empty
+	/// [`Self::name`].
+	pub fn kind(&self) -> &str {
+		// What nearly every entity has tells none apart.
+		const COMMON: [&str; 3] = ["SceneNode", "Name", "Transform"];
+		let mut kinds = self.types().iter().map(|name| {
+			let name = name.split('<').next().unwrap_or(name);
+			name.rsplit("::").next().unwrap_or(name)
+		});
+		let first = kinds.clone().next().unwrap_or_default();
+		kinds.find(|kind| !COMMON.contains(kind)).unwrap_or(first)
+	}
+
 	/// Returns the Rust type names in their first-published order.
 	pub fn types(&self) -> &[&'static str] {
 		self.entity.types()
@@ -868,8 +882,11 @@ mod tests {
 			serde_json::to_value(entities[0].property("mesh").expect("a mesh property")).unwrap()
 		};
 		assert_eq!(mesh("crate"), serde_json::json!({ "resource": "props/crate.glb" }));
-		// Generated geometry has no ID to look up.
-		assert_eq!(mesh("block"), serde_json::json!({}));
+		// Generated geometry has no ID to look up its size by, so it says its size itself.
+		assert_eq!(
+			mesh("block"),
+			serde_json::json!({ "bounds": { "center": [0.0, 0.0, 0.0], "half_extents": [1.0, 1.0, 1.0] } })
+		);
 	}
 
 	#[test]

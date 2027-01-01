@@ -3,53 +3,136 @@
 use super::*;
 use crate::processing::processors::image::{Semantic, guess_semantic_from_name, resolution};
 
-/// The `ImportPlan` struct lets a tool review the files discovered by [`AssetManager::check_drop`].
-/// Select optional levels and textures before passing the plan to [`AssetManager::import_plan`].
+/// The `ImportPlan` struct is one asset a drop makes, with what comes with it, so a tool can show it and let the user
+/// change it. [`AssetManager::check_drop`] makes the plans, and [`AssetManager::import_plan`] carries one out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportPlan {
 	pub(super) file: PathBuf,
 	pub(super) archive: Option<PathBuf>,
-	pub(super) shared_atlas: bool,
+	/// Where the file goes under the folder the user picks: empty, or a folder ID such as `rocks/`. It keeps files of one
+	/// name from different folders apart.
+	pub(super) folder: String,
 	pub(super) levels: Vec<(String, bool)>,
 	pub(super) pattern: Option<String>,
-	pub(super) maps: Vec<TextureChoice>,
+	pub(super) slots: Vec<TextureSlot>,
+	/// The model's name without its detail level, which its textures' names start with.
+	base: String,
+	/// The name several variants of one scanned plant share, which their common textures' names start with.
+	pub(super) shared: Option<String>,
+	/// The images beside the model that the model itself doesn't name.
+	images: Vec<PathBuf>,
 }
 
-/// The `TextureChoice` struct lets a tool select one candidate for a surface input or omit that input.
+/// The `TextureSlot` struct is one texture a model's material can draw with, for a tool to show and fill.
+///
+/// Only a material that the file gives no textures has slots, so an image in one is always drawn.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TextureChoice {
+pub struct TextureSlot {
+	pub(super) material: String,
 	role: &'static str,
-	candidates: Vec<String>,
-	selected: Option<usize>,
+	matches: Vec<PathBuf>,
+	chosen: Option<PathBuf>,
+	asks: bool,
 }
 
-impl TextureChoice {
+impl TextureSlot {
+	pub fn material(&self) -> &str {
+		&self.material
+	}
+
+	/// The input of the standard material it fills, such as `base_color`, or `packed` for a texture with several.
 	pub fn role(&self) -> &'static str {
 		self.role
 	}
 
-	pub fn candidates(&self) -> &[String] {
-		&self.candidates
+	/// The images whose names fit the slot.
+	pub fn matches(&self) -> &[PathBuf] {
+		&self.matches
 	}
 
-	pub fn selected(&self) -> Option<&str> {
-		self.selected.map(|i| self.candidates[i].as_str())
+	pub fn chosen(&self) -> Option<&Path> {
+		self.chosen.as_deref()
 	}
 
-	/// Cycles through the matching files, then leaves the input unassigned.
-	fn cycle(&mut self) {
-		let next = self.selected.map_or(0, |i| i + 1);
-		self.selected = (next < self.candidates.len()).then_some(next);
+	/// Whether several images fit and nothing tells which is right, so the user has to say.
+	pub fn asks(&self) -> bool {
+		self.asks
 	}
+
+	/// What the channels of `image` hold, in their order, when the slot takes an image with several maps in it.
+	pub fn packing(&self, image: &Path) -> Option<&'static str> {
+		match semantic(image) {
+			_ if self.role != "packed" => None,
+			Semantic::Rma => Some("Roughness, metalness, occlusion"),
+			Semantic::Orm => Some("Occlusion, roughness, metalness"),
+			_ => None,
+		}
+	}
+
+	/// The parameter of the standard material that `image` sets in this slot.
+	pub(super) fn parameter(&self, image: &Path) -> &'static str {
+		if self.role != "packed" {
+			return self.role;
+		}
+		match semantic(image) {
+			Semantic::Rma => "rma",
+			_ => "orm",
+		}
+	}
+}
+
+/// What a texture's name says it holds.
+fn semantic(image: &Path) -> Semantic {
+	guess_semantic_from_name(ResourceId::new(name_of(image)).get_base())
+}
+
+/// The file's name, or nothing for one that isn't text.
+fn name_of(path: &Path) -> &str {
+	path.file_name().and_then(|name| name.to_str()).unwrap_or_default()
+}
+
+/// Whether `path` ends in one of `extensions`, in any case.
+fn is_any(path: &Path, extensions: &[&str]) -> bool {
+	let extension = path.extension().and_then(|extension| extension.to_str());
+	extension.is_some_and(|extension| extensions.iter().any(|known| extension.eq_ignore_ascii_case(known)))
+}
+
+/// Whether `path` is an image a material can draw with.
+pub fn is_texture(path: &Path) -> bool {
+	is_any(path, &["png", "jpg", "jpeg", "exr"])
+}
+
+/// Whether `path` is a USD stage, which is a level.
+pub fn is_stage(path: &Path) -> bool {
+	is_any(path, &["usd", "usda", "usdc"])
+}
+
+/// The one of `matches` to use: the only one, or the largest of several sizes of the same image. `None` when they are
+/// different images, such as `Rock_ORM` and `Rock_RMA`.
+///
+/// Scans come with a diffuse image beside the base color, for renderers without metals. The standard material takes the
+/// base color, so that one wins.
+fn best(matches: &[PathBuf]) -> Option<&PathBuf> {
+	let diffuse = |path: &&PathBuf| name_of(path).to_ascii_lowercase().contains("diffuse");
+	let (other, rest): (Vec<_>, Vec<_>) = matches.iter().partition(diffuse);
+	let matches = if rest.is_empty() { other } else { rest };
+	// The name without its size and extension, and the size, such as 4 for `4K`.
+	let parts = |path: &Path| {
+		let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
+		let (sizes, name): (Vec<&str>, Vec<&str>) = stem.split(['_', '-', '.', ' ']).partition(|token| resolution(token));
+		let size = sizes.first().and_then(|size| size[..size.len() - 1].parse::<u32>().ok());
+		(name.join("_").to_lowercase(), size.unwrap_or(0))
+	};
+	let (name, _) = parts(matches.first()?);
+	let same = matches.iter().all(|path| parts(path).0 == name);
+	// The first of the largest, so a list in order gives the same answer every time.
+	same.then(|| matches.into_iter().rev().max_by_key(|path| parts(path).1))
+		.flatten()
 }
 
 /// Returns whether this format supports editable material bindings.
 fn model(path: &Path) -> bool {
-	path.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
-		["fbx", "glb", "gltf", "obj"]
-			.iter()
-			.any(|known| ext.eq_ignore_ascii_case(known))
-	})
+	is_any(path, &["fbx", "glb", "gltf", "obj"])
 }
 
 /// Collects ordinary files without following directory symlinks. A model folder contributes its models and their
@@ -92,13 +175,7 @@ fn level(stem: &str) -> Option<(&str, &str, &str)> {
 
 /// Matches the whole model stem followed by a map role, optionally with a resolution such as `4K`.
 fn texture(name: &str, base: &str) -> Option<&'static str> {
-	let (stem, ext) = name.rsplit_once('.')?;
-	if !["png", "jpg", "jpeg", "exr"]
-		.iter()
-		.any(|known| ext.eq_ignore_ascii_case(known))
-	{
-		return None;
-	}
+	let (stem, _) = name.rsplit_once('.')?;
 	let (prefix, tail) = stem.split_at_checked(base.len())?;
 	if !prefix.eq_ignore_ascii_case(base) || !tail.starts_with(['_', '-', '.', ' ']) {
 		return None;
@@ -145,31 +222,14 @@ fn siblings(file: PathBuf, files: Option<&[PathBuf]>) -> std::io::Result<ImportP
 			&& variant.len() == 1
 			&& variant.as_bytes()[0].is_ascii_uppercase()
 	});
-	found.shared_atlas = shared.is_some();
+	found.base = base.to_owned();
+	found.shared = shared.map(|(id, _)| id.to_owned());
 	let mut levels = Vec::new();
-	let mut add_map = |name: &str, directory: &str| {
-		if let Some(role) = texture(name, base).or_else(|| {
-			let (id, _) = shared?;
-			let (size, _) = name.strip_prefix(id)?.strip_prefix('_')?.split_once('_')?;
-			resolution(size).then(|| texture(name, id))?
-		}) {
-			let path = format!("{directory}{name}");
-			if let Some(map) = found.maps.iter_mut().find(|map| map.role == role) {
-				map.candidates.push(path);
-				map.selected = None;
-			} else {
-				found.maps.push(TextureChoice {
-					role,
-					candidates: vec![path],
-					selected: Some(0),
-				});
-			}
-		}
-	};
+	let mut images = Vec::new();
 	let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
 	let mut visit = |name: &str, directory: &str| {
 		if !directory.is_empty() {
-			return add_map(name, directory);
+			return images.push(folder.join(directory).join(name));
 		}
 		if let Some((_, marker, digits)) = lod
 			&& ext.eq_ignore_ascii_case("fbx")
@@ -182,7 +242,7 @@ fn siblings(file: PathBuf, files: Option<&[PathBuf]>) -> std::io::Result<ImportP
 		{
 			levels.push((number.parse::<u32>().unwrap(), name.to_owned()));
 		} else {
-			add_map(name, "");
+			images.push(folder.join(name));
 		}
 	};
 	let maps = |name: &str| name.eq_ignore_ascii_case("textures") || name.eq_ignore_ascii_case("maps");
@@ -219,10 +279,8 @@ fn siblings(file: PathBuf, files: Option<&[PathBuf]>) -> std::io::Result<ImportP
 			}
 		}
 	}
-	found.maps.sort_unstable_by_key(|map| map.role);
-	for map in &mut found.maps {
-		map.candidates.sort_unstable();
-	}
+	images.retain(|image| is_texture(image));
+	images.sort_unstable();
 	if let Some((_, marker, _)) = lod
 		&& levels.len() > 1
 	{
@@ -233,12 +291,31 @@ fn siblings(file: PathBuf, files: Option<&[PathBuf]>) -> std::io::Result<ImportP
 			found.levels = levels.into_iter().skip(1).map(|(_, name)| (name, true)).collect();
 		}
 	}
+	found.images = images;
 	Ok(found)
 }
 
+/// The deepest folder that holds all of `files`.
+fn common_folder<'a>(files: impl Iterator<Item = &'a Path>) -> Option<PathBuf> {
+	files.filter_map(Path::parent).map(Path::to_owned).reduce(|common, folder| {
+		common
+			.ancestors()
+			.find(|common| folder.starts_with(common))
+			.map(Path::to_owned)
+			.unwrap_or_default()
+	})
+}
+
+/// Joins the parts of a relative path as an asset ID does on every platform.
+fn joined(path: &Path) -> String {
+	path.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
 impl AssetManager {
-	/// Checks a dropped file, folder, or ZIP archive. Each result names one primary file to review before [`Self::import_plan`].
-	/// A damaged asset leaves the other results available.
+	/// Sorts what's in a dropped file, folder, or ZIP archive into the assets it makes. An asset that can't be added
+	/// leaves the others available, and [`DropCheck::files`] tells which files none of them use.
+	///
+	/// Next, show each asset's [`ImportPlan`], and pass those the user wants to [`Self::import_plan`].
 	pub async fn check_drop(&self, path: &Path) -> Result<DropCheck, String> {
 		let zipped = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
 		let (mut source, mut files) = if zipped {
@@ -251,10 +328,13 @@ impl AssetManager {
 		let mut results = Vec::new();
 		let mut seen = HashSet::new();
 		for file in &files {
-			if (models && !model(file)) || seen.contains(file) || (file != path && self.importer(file).is_err()) {
+			// Beside models, an image that no material takes is more likely a leftover than an asset, and a stage another
+			// export of the same model.
+			let beside = models && !model(file) && (is_texture(file) || is_stage(file));
+			if beside || seen.contains(file) || (file != path && self.importer(file).is_err()) {
 				continue;
 			}
-			let mut group = if zipped {
+			let group = if zipped {
 				let mut group = if models {
 					siblings(file.clone(), Some(&files)).map_err(|e| e.to_string())?
 				} else {
@@ -269,8 +349,7 @@ impl AssetManager {
 				continue;
 			}
 			seen.extend(group.levels.iter().map(|(name, _)| group.file.with_file_name(name)));
-			let check = self.check_group(&mut group, &mut source).await;
-			results.push((group.file.clone(), check.map(|check| (check, group))));
+			results.push((group.file.clone(), self.review(group, &mut source).await));
 		}
 		if results.is_empty() {
 			return Err(format!(
@@ -278,7 +357,16 @@ impl AssetManager {
 				path.display()
 			));
 		}
-		Ok(results)
+		let root = common_folder(results.iter().map(|(file, _)| file.as_path())).unwrap_or_default();
+		for (file, result) in &mut results {
+			if let Ok((_, plan)) = result
+				&& let Some(folder) = file.parent().and_then(|folder| folder.strip_prefix(&root).ok())
+				&& folder != Path::new("")
+			{
+				plan.folder = joined(folder) + "/";
+			}
+		}
+		Ok(DropCheck { assets: results, files })
 	}
 }
 
@@ -287,10 +375,13 @@ impl ImportPlan {
 		Self {
 			file,
 			archive: None,
-			shared_atlas: false,
+			folder: String::new(),
 			levels: Vec::new(),
 			pattern: None,
-			maps: Vec::new(),
+			slots: Vec::new(),
+			base: String::new(),
+			shared: None,
+			images: Vec::new(),
 		}
 	}
 
@@ -324,43 +415,127 @@ impl ImportPlan {
 		}
 	}
 
-	pub fn textures(&self) -> &[TextureChoice] {
-		&self.maps
+	pub fn slots(&self) -> &[TextureSlot] {
+		&self.slots
 	}
 
-	/// Changes the selected file for the surface input at `index`.
-	pub fn cycle_texture(&mut self, index: usize) {
-		if let Some(map) = self.maps.get_mut(index) {
-			map.cycle();
+	/// The images beside the model that can fill its slots, also those whose names say nothing.
+	pub fn images(&self) -> &[PathBuf] {
+		&self.images
+	}
+
+	/// Puts `image` in the slot at `index`, or leaves it empty for `None`. Any image will do, wherever it lies.
+	pub fn choose(&mut self, index: usize, image: Option<PathBuf>) {
+		if let Some(slot) = self.slots.get_mut(index) {
+			slot.chosen = image;
+			slot.asks = false;
 		}
 	}
 
-	/// Restore a previous selection from newly discovered candidates. Discard the plan if a file is missing.
-	pub fn restore_selection(&mut self, files: &[String]) -> bool {
+	/// Makes the file go right into the folder passed to [`AssetManager::import_plan`], such as the one it was added to
+	/// before.
+	pub fn flatten(&mut self) {
+		self.folder.clear();
+	}
+
+	/// The levels and textures the user chose, to [restore](Self::restore) when the same file is added again.
+	pub fn selection(&self) -> Selection {
+		let levels = self.levels.iter().filter(|(_, included)| *included);
+		let textures = self
+			.chosen()
+			.map(|(slot, image)| (slot.material.clone(), slot.role.to_owned(), image.to_owned()));
+		Selection {
+			levels: levels.map(|(name, _)| name.clone()).collect(),
+			textures: textures.collect(),
+		}
+	}
+
+	/// Takes an earlier selection. Returns false when the model lacks a level or a material it names.
+	pub fn restore(&mut self, selection: &Selection) -> bool {
 		for (name, included) in &mut self.levels {
-			*included = files.contains(name);
+			*included = selection.levels.contains(name);
 		}
-		for map in &mut self.maps {
-			map.selected = map.candidates.iter().position(|name| files.contains(name));
+		for slot in &mut self.slots {
+			let of = |(material, role, _): &&(String, String, PathBuf)| *material == slot.material && role == slot.role;
+			slot.chosen = selection.textures.iter().find(of).map(|(.., image)| image.clone());
+			slot.asks = false;
 		}
-		files.iter().all(|file| {
-			self.levels.iter().any(|(name, _)| name == file) || self.maps.iter().any(|map| map.selected() == Some(file))
-		})
+		self.selection() == *selection
 	}
 
-	/// Only the chosen files contribute parameters to the material and its variant.
-	pub(super) fn selected_maps(&self) -> impl Iterator<Item = (&'static str, &str)> {
-		self.maps.iter().filter_map(|map| {
-			let file = map.selected()?;
-			let role = if map.role == "packed" {
-				match guess_semantic_from_name(ResourceId::new(file).get_base()) {
-					Semantic::Rma => "rma",
-					_ => "orm",
-				}
-			} else {
-				map.role
+	/// Gives the images beside the model to the materials in `plain`, those the file gives no textures, by their names.
+	/// The model itself reads the files it `names`, so none of them is offered.
+	pub(super) fn assign(&mut self, plain: &[String], names: &[String]) {
+		let mut images = std::mem::take(&mut self.images);
+		images.retain(|image| !names.contains(&self.beside(image)));
+		self.images = images;
+		for material in plain {
+			let mut slots: Vec<TextureSlot> = Vec::new();
+			let slot = |role, matches| TextureSlot {
+				material: material.clone(),
+				role,
+				matches,
+				chosen: None,
+				asks: false,
 			};
-			Some((role, file))
-		})
+			let long = format!("{}_{material}", self.base);
+			for image in &self.images {
+				let name = name_of(image);
+				// An image named after the whole model fits its material only when there's just one to take it.
+				let whole = || {
+					let [_] = plain else { return None };
+					texture(name, &self.base).or_else(|| {
+						let id = self.shared.as_ref()?;
+						let (size, _) = name.strip_prefix(id.as_str())?.strip_prefix('_')?.split_once('_')?;
+						resolution(size).then(|| texture(name, id))?
+					})
+				};
+				let Some(role) = texture(name, material).or_else(|| texture(name, &long)).or_else(whole) else {
+					continue;
+				};
+				match slots.iter_mut().find(|slot| slot.role == role) {
+					Some(slot) => slot.matches.push(image.clone()),
+					None => slots.push(slot(role, vec![image.clone()])),
+				}
+			}
+			for slot in &mut slots {
+				slot.chosen = best(&slot.matches).cloned();
+				slot.asks = slot.chosen.is_none();
+			}
+			// What nearly every material has stays open for an image whose name says nothing.
+			for role in ["base_color", "normal", "roughness"] {
+				let packed = role == "roughness" && slots.iter().any(|slot| slot.role == "packed");
+				if !packed && !slots.iter().any(|slot| slot.role == role) {
+					slots.push(slot(role, Vec::new()));
+				}
+			}
+			const ORDER: [&str; 8] = [
+				"base_color",
+				"normal",
+				"packed",
+				"roughness",
+				"metalness",
+				"occlusion",
+				"opacity",
+				"emission",
+			];
+			slots.sort_by_key(|slot| ORDER.iter().position(|role| *role == slot.role));
+			self.slots.extend(slots);
+		}
+	}
+
+	/// Each filled slot with its image.
+	pub(super) fn chosen(&self) -> impl Iterator<Item = (&TextureSlot, &Path)> {
+		self.slots.iter().filter_map(|slot| Some((slot, slot.chosen()?)))
+	}
+
+	/// The path `file` gets relative to the model: the one it has, or its name alone when it lies outside the model's
+	/// folder.
+	pub fn beside(&self, file: &Path) -> String {
+		let folder = self.file.parent().unwrap_or(Path::new(""));
+		match file.strip_prefix(folder) {
+			Ok(path) => joined(path),
+			Err(_) => file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+		}
 	}
 }

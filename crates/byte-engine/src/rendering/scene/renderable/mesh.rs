@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use maths_rs::Vec3f;
 
+use crate::rendering::debug::helpers::SelectionBounds;
 use crate::rendering::mesh::generator::{BoxMeshGenerator, CapsuleMeshGenerator, MeshGenerator, SphereMeshGenerator};
 
 /// The `RenderableMesh` struct carries geometry source data from gameplay to rendering.
@@ -57,15 +58,20 @@ impl RenderableMesh {
 }
 
 /// Serializes as the inspector's `mesh` property, which an editor reads to find what an entity draws, such as to
-/// frame it by the stored mesh's bounds: `{ "resource": id }` for one stored mesh, and an empty object for generated
-/// geometry, which has no ID to look up.
+/// frame it by its bounds: `{ "resource": id }` for one stored mesh, whose bounds its resource holds, and
+/// `{ "bounds": ... }`, a [`SelectionBounds`], for generated geometry, which has no ID to look up.
 impl serde::Serialize for RenderableMesh {
 	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
 		use serde::ser::SerializeMap as _;
 
 		let mut map = serializer.serialize_map(None)?;
-		if let MeshSource::Resource(id) = &self.source {
-			map.serialize_entry("resource", id.as_ref())?;
+		match &self.source {
+			MeshSource::Resource(id) => map.serialize_entry("resource", id.as_ref())?,
+			MeshSource::Generated(generator) => {
+				if let Some(bounds) = SelectionBounds::around(generator.positions().iter().map(|&(x, y, z)| [x, y, z])) {
+					map.serialize_entry("bounds", &bounds)?;
+				}
+			}
 		}
 		map.end()
 	}

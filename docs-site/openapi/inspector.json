@@ -1936,7 +1936,11 @@
 							},
 							"mesh": {
 								"type": "object",
-								"description": "Latest mesh reference published for the entity."
+								"description": "Latest mesh published for the entity: a stored mesh's `resource`, or the `bounds` of generated geometry. Empty for copies drawn as one mesh.",
+								"properties": {
+									"resource": { "type": "string" },
+									"bounds": { "$ref": "#/components/schemas/SelectionBounds" }
+								}
 							},
 							"level_origin": {
 								"type": "object",

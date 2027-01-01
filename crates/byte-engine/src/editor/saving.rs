@@ -46,6 +46,17 @@ pub(super) struct Saving {
 	writing: Option<JoinHandle<Saved>>,
 	/// How the last save ended, until the editor says so.
 	outcome: Option<Outcome>,
+	/// The number that the IDs of the last copy end with; see [`Self::name_copy`].
+	copies: u32,
+}
+
+/// The `Copied` struct is an entity and those below it, taken to make more of. Next, give each copy
+/// [IDs of its own](Saving::name_copy), spawn a level of its `sources`, and [place](Saving::place) it.
+pub(super) struct Copied {
+	/// The entities it was taken from, parents first.
+	pub(super) entities: Vec<Handle>,
+	/// Each of them as a level writes it, unsaved changes included.
+	pub(super) sources: Vec<Value>,
 }
 
 /// The `Saved` struct is what a save's thread hands back.
@@ -413,25 +424,98 @@ impl Saving {
 	}
 
 	/// Adds what the editor placed, shown by the spawn at `root`, to the current level: the first one still spawned.
-	/// `handle` is the spawned entity, or `root` for a prefab, and `source` the entity as a level file writes it. A
-	/// `personal` one goes into the user's file for that level.
-	pub(super) fn place(&mut self, root: Handle, handle: Handle, source: Value, personal: bool) {
+	/// `handle` is the spawned entity, or `root` for a prefab, and `sources` that entity and those below it, as a level
+	/// file writes them in the order they spawned. A `personal` one goes into the user's file for that level.
+	pub(super) fn place(&mut self, root: Handle, handle: Handle, sources: Vec<Value>, personal: bool) {
 		self.settle();
+		let members = (0..).zip(sources).map(|(index, source)| Member {
+			handle: if index == 0 {
+				handle
+			} else {
+				level_entity_handle_from_root(root, index)
+			},
+			source,
+			place: None,
+			left: Vec::new(),
+		});
 		let current = self.scene.current();
 		let level = current.map(|level| self.scene.pair(level, personal));
 		self.scene.groups.push(Group {
 			level,
 			root: Some(root),
 			parts: 0,
-			members: vec![Member {
-				handle,
-				source,
-				place: None,
-				left: Vec::new(),
-			}],
+			members: members.collect(),
 			unread: None,
 			deleted: false,
 		});
+	}
+
+	/// Returns `entity`, which stays in the scene, and those below it, to make a copy of. Reads its level's file with
+	/// `read`. Fails for an entity that refers to one outside of them, whose copy couldn't spawn.
+	pub(super) fn copy(
+		&mut self,
+		entity: Handle,
+		read: impl Fn(&LevelFile) -> Result<String, String>,
+	) -> Result<Copied, String> {
+		const HOMELESS: &str = "The most likely cause is that no level file places it. Place it with the editor instead.";
+		const REFERS: &str = "The most likely cause is that it refers to an entity above it, such as a hinge to its bodies. Duplicate the topmost of them, which takes along what's below it.";
+		self.settle();
+		// Only what left its level has its source at hand, so a copy of the scene lets the entity leave.
+		let mut scene = self.scene.clone();
+		scene.detach(entity).ok_or(HOMELESS)?;
+		let sources = scene.source(entity, &self.unsaved, read)?;
+		let ids: Vec<_> = sources.iter().filter_map(|source| source.get("id")).collect();
+		if sources.iter().any(|source| refers_outside(source, &ids)) {
+			return Err(REFERS.to_owned());
+		}
+		let group = scene.led_by(entity).ok_or(HOMELESS)?;
+		let entities = group.members.iter().map(|member| member.handle).collect();
+		Ok(Copied { entities, sources })
+	}
+
+	/// Gives the `sources` of a copy IDs that nothing has in the file that takes it, the user's own when `personal`, such
+	/// as `door_2` for `door`. References among them follow.
+	pub(super) fn name_copy(
+		&mut self,
+		sources: &mut [Value],
+		personal: bool,
+		read: impl Fn(&LevelFile) -> Result<String, String>,
+	) -> Result<(), String> {
+		let id = |source: &Value| source.get("id").and_then(Value::as_str).map(str::to_owned);
+		let ids: Vec<String> = sources.iter().filter_map(id).collect();
+		if ids.is_empty() {
+			return Ok(());
+		}
+		self.settle();
+		let text = match self.scene.current() {
+			Some(level) => {
+				let level = self.scene.pair(level, personal);
+				read(&self.scene.levels[level].file)?
+			}
+			None => String::new(),
+		};
+		// The number only goes up, so copies that haven't spawned yet keep theirs.
+		let suffix = loop {
+			self.copies += 1;
+			let suffix = format!("_{}", self.copies + 1);
+			let taken = |id: &String| {
+				let id = format!("{id}{suffix}");
+				let members = self.scene.groups.iter().flat_map(|group| &group.members);
+				text.contains(&id) || members.into_iter().any(|member| member.source["id"] == id)
+			};
+			if !ids.iter().any(taken) {
+				break suffix;
+			}
+		};
+		for source in sources {
+			for field in ["id", "parent"] {
+				if let Some(Value::String(id)) = source.get_mut(field) {
+					id.push_str(&suffix);
+				}
+			}
+			extend_references(source, &suffix);
+		}
+		Ok(())
 	}
 
 	/// Forgets what [`Self::place`] added for the spawn at `root`, which turned out not to be one.
@@ -1094,6 +1178,20 @@ fn refers_outside(value: &Value, ids: &[&Value]) -> bool {
 	}
 }
 
+/// Adds `suffix` to the ID in each entity reference that `value` holds, at any depth.
+fn extend_references(value: &mut Value, suffix: &str) {
+	match value {
+		Value::Array(values) => values.iter_mut().for_each(|value| extend_references(value, suffix)),
+		Value::Object(fields) => {
+			if let Some(Value::String(id)) = fields.get_mut(ENTITY_REFERENCE) {
+				id.push_str(suffix);
+			}
+			fields.values_mut().for_each(|value| extend_references(value, suffix));
+		}
+		_ => {}
+	}
+}
+
 /// The kind of the component `action` changes, or `None` when it changes none.
 fn component(action: &Action) -> Option<&'static str> {
 	match action {
@@ -1551,7 +1649,7 @@ mod tests {
 		rig.saving.place(
 			root,
 			entity,
-			json!({ "components": { "name": "crate", "transform": {} } }),
+			vec![json!({ "components": { "name": "crate", "transform": {} } })],
 			false,
 		);
 		rig.saving.record(moved_by(entity, [5.0, 0.0, 0.0]));
@@ -1574,7 +1672,7 @@ mod tests {
 		let mut rig = Rig::new(LEVEL, Transform::identity());
 		let root = Handle::run(2);
 		let entity = level_entity_handle_from_root(root, 0);
-		rig.saving.place(root, entity, json!({ "components": {} }), false);
+		rig.saving.place(root, entity, vec![json!({ "components": {} })], false);
 		rig.saving.record(moved_by(entity, [1.0, 0.0, 0.0]));
 		assert_eq!(rig.saving.delete(entity), Some(root));
 		assert_eq!(rig.save(), Outcome::default());
@@ -1611,7 +1709,7 @@ mod tests {
 		let root = Handle::run(2);
 		let placed = level_entity_handle_from_root(root, 0);
 		rig.saving.record(moved_by(entity, [1.0, 0.0, 0.0]));
-		rig.saving.place(root, placed, json!({}), false);
+		rig.saving.place(root, placed, vec![json!({})], false);
 		assert_eq!(rig.saving.delete(entity), None);
 		let outcome = rig.save();
 		assert_eq!(outcome.unsavable, [entity, placed]);
@@ -1692,12 +1790,43 @@ mod tests {
 	}
 
 	#[test]
+	fn a_copy_takes_along_what_is_below_it_under_ids_of_its_own() {
+		const DOOR: &str = "{ entities: [\n\t{ id: 'post', components: { mesh: { box: {} } } },\n\t{ id: 'door', parent: 'post' },\n\t{ parent: 'post', components: { hinge: { first: { $entity: 'post' }, second: { $entity: 'door' } } } },\n] }";
+		let mut rig = Rig::new(DOOR, Transform::identity());
+		let [post, hinge] = [0, 2].map(|index| rig.entity(index));
+		rig.saving.record(moved_by(post, [1.0, 0.0, 0.0]));
+		let read = |_: &LevelFile| Ok(DOOR.to_owned());
+
+		assert!(rig.saving.copy(hinge, read).is_err(), "a hinge alone has no bodies");
+		let copied = rig.saving.copy(post, read).unwrap();
+		assert_eq!(copied.entities, [0, 1, 2].map(|index| rig.entity(index)));
+		// Each copy has its own IDs, though none has spawned yet.
+		for id in ["post_2", "post_3"] {
+			let mut sources = copied.sources.clone();
+			rig.saving.name_copy(&mut sources, false, read).unwrap();
+			let door = id.replace("post", "door");
+			assert_eq!(
+				sources,
+				[
+					json!({ "id": id, "components": { "mesh": { "box": {} }, "transform": { "position": [1.0, 0.0, 0.0] } } }),
+					json!({ "id": door, "parent": id }),
+					json!({ "parent": id, "components": { "hinge": { "first": { "$entity": id }, "second": { "$entity": door } } } }),
+				]
+			);
+			let root = Handle::run(4);
+			rig.saving.place(root, level_entity_handle_from_root(root, 0), sources, false);
+		}
+		rig.wrote();
+		assert_eq!(rig.entities().len(), 9, "the originals stay beside both copies");
+	}
+
+	#[test]
 	fn what_is_placed_goes_where_it_was_asked_to() {
 		let mut rig = Rig::new(LEVEL, Transform::identity());
 		for (id, personal) in [("mine", true), ("ours", false)] {
 			let root = Handle::run(2);
 			let entity = level_entity_handle_from_root(root, 0);
-			rig.saving.place(root, entity, json!({ "id": id }), personal);
+			rig.saving.place(root, entity, vec![json!({ "id": id })], personal);
 			assert_eq!(rig.saving.keeps(entity), Some(personal));
 		}
 		assert_eq!(rig.save().saved.len(), 2);

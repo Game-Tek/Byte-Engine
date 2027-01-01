@@ -87,10 +87,13 @@ pub(super) async fn hint_bar(ctx: &mut EvaluationContext<Shell>) {
 /// How long a pick prepares before the shell says so, so an asset that's ready at once shows nothing.
 const PATIENCE: Duration = Duration::from_millis(200);
 
+/// How long the camera's speed stays after the last scroll that changed it.
+const SPEED_SHOWN: Duration = Duration::from_millis(1200);
+
 /// Says what's under way, over the hint bar's place, for as long as the shell runs: how far G or R took the
-/// selection, or which picked asset still loads or bakes.
+/// selection, how fast a scroll just set the camera to fly, or which picked asset still loads or bakes.
 ///
-/// It follows [`Shell::grab`] and [`Shell::preparing`], so it runs only when those change or its wait ends.
+/// It follows [`Shell::grab`], [`Shell::fly_speed`], and [`Shell::preparing`], so it runs only when those change or its wait ends.
 pub(super) async fn status(ctx: &mut EvaluationContext<Shell>) {
 	let mut pill = Pill::declare(ctx, "pill", MARGIN * 2.0 + HEIGHT).await;
 	let mut label = pill
@@ -98,12 +101,13 @@ pub(super) async fn status(ctx: &mut EvaluationContext<Shell>) {
 		.element("label")
 		.text("", |t| t.font_size(LABEL_SIZE).style([solid(GLASS_MUTED)]))
 		.await;
-	let mut status = ctx.proactive(|shell: &Shell| (shell.grab.clone(), shell.preparing.clone()));
+	let mut status = ctx.proactive(|shell: &Shell| (shell.grab.clone(), shell.fly_speed, shell.preparing.clone()));
 	let mut current = status.next().await.clone();
 	loop {
 		let text = match &current {
-			(Some((_, label)), _) => Some(label.clone()),
-			(None, Some(asset)) => {
+			(Some((_, label)), ..) => Some(label.clone()),
+			(None, Some(speed), _) => Some(speed_label(*speed)),
+			(None, None, Some(asset)) => {
 				select! {
 					next = status.next() => {
 						current = next.clone();
@@ -113,15 +117,37 @@ pub(super) async fn status(ctx: &mut EvaluationContext<Shell>) {
 				}
 				Some(format!("Preparing {asset}…"))
 			}
-			(None, None) => None,
+			(None, None, None) => None,
 		};
 		let open = text.is_some();
 		if let Some(text) = text {
 			label.update_text(|t| t.content(text)).await;
 		}
 		pill.show(open).await;
+		if let (None, Some(_), _) = &current {
+			select! {
+				next = status.next() => {
+					current = next.clone();
+					continue;
+				},
+				_ = ctx.wait(SPEED_SHOWN) => {},
+			}
+			ctx.with(|shell: &mut Shell| shell.fly_speed = None).await;
+		}
 		current = status.next().await.clone();
 	}
+}
+
+/// Says that the camera flies at `speed`, in meters per second, with two significant digits at least.
+fn speed_label(speed: f32) -> String {
+	let decimals = if speed < 1.0 {
+		2
+	} else if speed < 10.0 {
+		1
+	} else {
+		0
+	};
+	format!("Camera speed {speed:.decimals$} m/s")
 }
 
 /// The `Pill` struct is a bar of glass over the window's bottom that arrives and leaves as the palette does.
@@ -218,6 +244,26 @@ mod tests {
 		engine.ctx_mut().held = Held::default();
 		frame(&mut engine);
 		assert_eq!(engine.next_tick(), None, "letting go of the modifier left the wait running");
+	}
+
+	#[test]
+	fn the_cameras_speed_shows_while_it_changes_and_then_leaves() {
+		let mut engine = Engine::with_context(Shell::new(Size::new(800, 600), crate::editor::views::icons::defaults()));
+		engine.mount(async |ctx| status(ctx).await);
+		frame(&mut engine);
+		for (speed, text) in [(21.7, "Camera speed 22 m/s"), (0.339, "Camera speed 0.34 m/s")] {
+			engine.ctx_mut().fly_speed = Some(speed);
+			frame(&mut engine);
+			frame(&mut engine);
+			assert!(
+				engine.render().texts().any(|shown| shown.content == text),
+				"{text} isn't shown"
+			);
+		}
+		std::thread::sleep(SPEED_SHOWN + Duration::from_millis(20));
+		frame(&mut engine);
+		frame(&mut engine);
+		assert_eq!(engine.ctx().fly_speed, None, "it stays until the next scroll");
 	}
 
 	/// The bar's hints arrive over several frames, stay while it leaves, and ask for no frames once it's at rest.

@@ -12,7 +12,9 @@ use math::Degrees;
 
 use crate::configuration::constants::up;
 use crate::editor::views::drawer;
+use crate::inspector::SelectionBounds;
 use crate::math::{Point, Scale, UnitVector, Vector, direction_from_orientation};
+use crate::rendering::Camera;
 use crate::simulation::space::Transform;
 use crate::ui::animation::Motion;
 
@@ -32,9 +34,6 @@ const DAMPING: f32 = 0.01;
 const PITCH_MARGIN: f32 = 0.01;
 /// The steepest a camera can look up or down, in radians.
 const PITCH_LIMIT: f32 = FRAC_PI_2 - PITCH_MARGIN;
-/// How far the camera stands from an entity without a stored mesh's bounds, such as a light, in meters, for one of
-/// scale 1: far enough to see a person or a crate whole in the default field of view.
-const LOOK_DISTANCE: f32 = 4.0;
 /// How many radii of its subject a camera stands from it when it frames it, as a preview does when it opens, which fits the subject in the default
 /// field of view with a margin.
 pub(crate) const FRAMING: f32 = 3.0;
@@ -50,7 +49,16 @@ pub(crate) struct Fly {
 	/// Meters per second, in the world.
 	velocity: Vector,
 	/// Where the camera glides to as it frames an entity, until it arrives there or keys steer it; see [`Self::glide`].
-	destination: Option<Point>,
+	destination: Option<Destination>,
+}
+
+/// The `Destination` struct is the view a glide of [`Fly`] ends at.
+#[derive(Clone, Debug, PartialEq)]
+struct Destination {
+	position: Point,
+	/// The yaw the short way around from the glide's start, so it may be past a full circle.
+	yaw: f32,
+	pitch: f32,
 }
 
 impl Fly {
@@ -85,17 +93,26 @@ impl Fly {
 		if thrust != [0.0; 3] {
 			self.destination = None;
 		}
-		if let Some(destination) = self.destination {
-			// Each axis chases the destination on the selection's curve, so the camera lands with the list's highlight.
+		if let Some(destination) = &self.destination {
+			// Each axis and angle chases the destination on the selection's curve, so the camera lands with the list's
+			// highlight.
 			let motion = drawer::following();
-			let (at, to) = (self.position, destination);
-			let mut lanes = [(at.x(), to.x()), (at.y(), to.y()), (at.z(), to.z())];
+			let (at, to) = (self.position, destination.position);
+			let mut lanes = [
+				(at.x(), to.x()),
+				(at.y(), to.y()),
+				(at.z(), to.z()),
+				(self.yaw, destination.yaw),
+				(self.pitch, destination.pitch),
+			];
 			for (at, to) in &mut lanes {
 				motion.step(at, *to, dt);
 			}
-			self.position = Point::new(lanes[0].0, lanes[1].0, lanes[2].0);
-			if lanes.iter().all(|(at, to)| motion.is_settled(at, *to)) {
-				self.position = destination;
+			let settled = lanes.iter().all(|(at, to)| motion.is_settled(at, *to));
+			let [x, y, z, yaw, pitch] = lanes.map(|(at, to)| if settled { to } else { at });
+			self.position = Point::new(x, y, z);
+			(self.yaw, self.pitch) = (yaw, pitch);
+			if settled {
 				self.destination = None;
 			}
 			return self.transform();
@@ -115,7 +132,7 @@ impl Fly {
 	pub(crate) fn carry(&mut self, offset: Vector) -> Transform {
 		self.position += offset;
 		if let Some(destination) = &mut self.destination {
-			*destination += offset;
+			destination.position += offset;
 		}
 		self.transform()
 	}
@@ -137,11 +154,16 @@ impl Fly {
 		}
 	}
 
-	/// Sends the camera gliding, at rest and turned no way, to where `to` stands, as when the editor frames an entity
-	/// someone found. Each [`Self::step`] moves it on until it arrives, or until keys or a drag steer it.
+	/// Sends the camera gliding from rest to where `to` stands, and turning to look as it does, as when the editor frames
+	/// an entity someone found. Each [`Self::step`] moves it on until it arrives, or until keys or a drag steer it.
 	pub(crate) fn glide(&mut self, to: &Self) {
 		self.velocity = Vector::new(0.0, 0.0, 0.0);
-		self.destination = Some(to.position);
+		let turn = (to.yaw - self.yaw + PI).rem_euclid(2.0 * PI) - PI;
+		self.destination = Some(Destination {
+			position: to.position,
+			yaw: self.yaw + turn,
+			pitch: to.pitch,
+		});
 	}
 
 	/// Whether the camera is still gliding, so the editor knows to keep moving it.
@@ -182,37 +204,78 @@ fn rightward(forward: UnitVector) -> Vector {
 		.into_vector()
 }
 
-/// How far to stand from a subject that fits a whole `window`, its width and height, from `distance`, and how far right
-/// of the view's middle to keep it, both in meters, so it sits in the middle of `room` instead: the left and right
-/// edges of the part of the window that panels leave open. `fov` is the camera's vertical field of view.
+/// How far to stand from a round subject that fits a whole `window`, its width and height, from `distance`, and how far
+/// right of the view's middle to keep it, both in meters, so it sits in the middle of `room` instead, and all of it
+/// shows there: the left and right edges of the part of the window that panels leave open. `fov` is the camera's
+/// vertical field of view.
 ///
 /// Next, pass both to [`Fly::framing`].
 pub(crate) fn beside(room: [f32; 2], window: [f32; 2], fov: Degrees, distance: f32) -> (f32, f32) {
 	let [width, height] = window;
-	let [left, right] = room;
-	// A subject fits a square as tall as the window. A room narrower than that shows it from farther, up to four times
-	// as far, so a window with hardly any room doesn't send the camera away.
-	let distance = distance * (height / (right - left).max(1.0)).clamp(1.0, 4.0);
-	// The view's height at the subject, in meters, over the window's gives the meters one layout unit covers there.
-	let unit = 2.0 * distance * (fov.to_radians().value() * 0.5).tan() / height.max(1.0);
-	(distance, ((left + right) - width) * 0.5 * unit)
+	let half_fov = fov.to_radians().value() * 0.5;
+	// The room's edges, and how wide it is, as meters to the right for each meter ahead.
+	let [left, right] = room.map(|edge| (edge * 2.0 - width) / height.max(1.0) * half_fov.tan());
+	let open = (right - left).max(f32::EPSILON);
+	// A view stretches what's away from its middle, so a sphere in a room off to a side covers more of the window. The
+	// farther edge of the room is the one it would cross: `hypot` turns the meters to it across the view into the
+	// shortest way to it. The camera stands up to four times as far, so a window with hardly any room doesn't send it
+	// away.
+	let clear = half_fov.sin() * 2.0 * left.abs().max(right.abs()).hypot(1.0) / open;
+	let distance = distance * clear.clamp(1.0, 4.0);
+	(distance, (left + right) * 0.5 * distance)
 }
 
-/// Where to look at an entity placed by `transform`, and how far to stand from it. With `bounds`, its stored mesh's box
-/// in the mesh's own space as a center and half extents, the camera looks at the box's middle from as many of the
-/// box's radii away as a preview frames a mesh from, so the whole entity fits the view. Without, it looks at the
-/// entity's origin from [`LOOK_DISTANCE`] times its largest scale.
-pub(crate) fn subject(transform: &Transform, bounds: Option<([f32; 3], [f32; 3])>) -> (Point, f32) {
-	let [x, y, z] = transform.scale().to_array();
-	let size = x.abs().max(y.abs()).max(z.abs()).max(f32::EPSILON);
-	match bounds {
-		Some(([cx, cy, cz], [hx, hy, hz])) => {
-			let center = transform.compose(&Transform::from_position(Point::new(cx, cy, cz)));
-			let radius = (hx * hx + hy * hy + hz * hz).sqrt() * size;
-			(center.get_position(), radius * FRAMING)
-		}
-		None => (transform.get_position(), LOOK_DISTANCE * size),
-	}
+/// The box of an entity that draws no mesh, such as a light, for [`subject`]: as large as a person or a crate, so the
+/// camera stands a few meters from one of scale 1.
+pub(crate) const POINT: SelectionBounds = SelectionBounds {
+	center: [0.0; 3],
+	half_extents: [0.77; 3],
+};
+
+/// Returns the middle and the radius of the sphere around `boxes`, each in the space of the transform beside it, or
+/// `None` without any. One box keeps its own orientation, and more share the smallest upright box around their corners.
+///
+/// Next, pass the radius to [`fitting`].
+pub(crate) fn subject(boxes: &[(&Transform, SelectionBounds)]) -> Option<(Point, f32)> {
+	let corner = |transform: &Transform, bounds: &SelectionBounds, side: [f32; 3]| {
+		let [x, y, z] = std::array::from_fn(|axis| bounds.center[axis] + bounds.half_extents[axis] * side[axis]);
+		transform
+			.compose(&Transform::from_position(Point::new(x, y, z)))
+			.get_position()
+	};
+	let (center, half) = if let [(transform, bounds)] = boxes {
+		let scale = transform.scale().to_array();
+		let half: [f32; 3] = std::array::from_fn(|axis| bounds.half_extents[axis] * scale[axis]);
+		(corner(transform, bounds, [0.0; 3]), half)
+	} else {
+		let corners = boxes.iter().flat_map(|(transform, bounds)| {
+			(0..8).map(move |index| {
+				let side = [1, 2, 4].map(|bit| if index & bit == 0 { -1.0 } else { 1.0 });
+				let corner = corner(transform, bounds, side);
+				[corner.x(), corner.y(), corner.z()]
+			})
+		});
+		let around = SelectionBounds::around(corners)?;
+		let [x, y, z] = around.center;
+		(Point::new(x, y, z), around.half_extents)
+	};
+	Some((center, half.iter().map(|half| half * half).sum::<f32>().sqrt()))
+}
+
+/// How far to stand from the middle of a sphere of `radius` so that all of it shows with a margin in a window `fov` tall:
+/// [`FRAMING`] radii in the default field of view, and closer in a wider one.
+///
+/// Next, pass it to [`beside`].
+pub(crate) fn fitting(radius: f32, fov: Degrees) -> f32 {
+	let half = |fov: Degrees| (fov.to_radians().value() * 0.5).sin();
+	radius * FRAMING * half(Camera::new().vertical_fov()) / half(fov)
+}
+
+/// The speed the camera settles at while a key is held, in meters per second, when flown at `speed` times its starting
+/// speed.
+pub(crate) fn top_speed(speed: f32) -> f32 {
+	// Where a second's push makes up for what the damping takes of it.
+	ACCELERATION * speed / -DAMPING.ln()
 }
 
 #[cfg(test)]
@@ -273,10 +336,27 @@ mod tests {
 		);
 		let (x, ahead) = shown([560.0, 800.0], [800.0, 450.0]);
 		assert!((x - 680.0).abs() < 0.1, "a narrow room too: {x}");
-		assert!(
-			(ahead - 5.0 * 450.0 / 240.0).abs() < 1e-3,
-			"it's seen from farther, so it fits: {ahead}"
-		);
+		assert!(ahead > 5.0, "it's seen from farther, so it fits: {ahead}");
+
+		// A sphere that fits the whole window from 5 meters shows whole in the room too, though a view stretches what's
+		// off to a side.
+		let half = fov.to_radians().value() * 0.5;
+		let radius = 5.0 * half.sin();
+		for (room, window) in [
+			([560.0, 800.0], [800.0, 450.0]),
+			([356.0, 1000.0], [1000.0, 562.0]),
+			([300.0, 1100.0], [1100.0, 1000.0]),
+		] {
+			let (distance, aside) = beside(room, window, fov, 5.0);
+			let middle = aside.atan2(distance);
+			let reach = (radius / distance.hypot(aside)).asin();
+			let [left, right] =
+				[middle - reach, middle + reach].map(|angle| window[0] * 0.5 + angle.tan() / half.tan() * window[1] * 0.5);
+			assert!(
+				left >= room[0] - 0.1 && right <= room[1] + 0.1,
+				"it spans {left} to {right} in {room:?}"
+			);
+		}
 	}
 
 	#[test]
@@ -328,24 +408,82 @@ mod tests {
 	}
 
 	#[test]
-	fn an_entity_is_looked_at_by_the_middle_of_its_mesh() {
+	fn what_is_framed_fits_the_view_whole() {
 		// A mesh standing on its origin, two meters tall, on an entity scaled twice over.
 		let placed = Transform::new(
 			Point::new(5.0, 0.0, 0.0),
 			Scale::new(2.0, 2.0, 2.0),
 			looking(Vector::new(0.0, 0.0, 1.0)).get_orientation(),
 		);
-		let (target, distance) = subject(&placed, Some(([0.0, 1.0, 0.0], [0.5, 1.0, 0.5])));
+		let person = SelectionBounds {
+			center: [0.0, 1.0, 0.0],
+			half_extents: [0.5, 1.0, 0.5],
+		};
+		let (center, radius) = subject(&[(&placed, person)]).unwrap();
 		assert!(
-			(target - Point::new(5.0, 2.0, 0.0)).length() < 1e-4,
-			"its middle, scaled: {target:?}"
+			(center - Point::new(5.0, 2.0, 0.0)).length() < 1e-4,
+			"its middle, scaled: {center:?}"
 		);
-		let radius = (0.5f32 * 0.5 + 1.0 + 0.5 * 0.5).sqrt() * 2.0;
-		assert!((distance - radius * FRAMING).abs() < 1e-4);
-		// Without a mesh, its origin, from farther for a larger entity.
-		let (origin, near) = subject(&placed, None);
-		assert_eq!(origin, placed.get_position());
-		assert!(near > subject(&Transform::identity(), None).1);
+		assert!(
+			(radius - 1.5f32.sqrt() * 2.0).abs() < 1e-4,
+			"its corners are on the sphere: {radius}"
+		);
+
+		// Two of them: the sphere reaches the far corners of both.
+		let other = Transform::from_position(Point::new(-5.0, 0.0, 0.0));
+		let (center, radius) = subject(&[(&placed, person), (&other, person)]).unwrap();
+		for corner in [Point::new(6.0, 4.0, 1.0), Point::new(-5.5, 0.0, -0.5)] {
+			assert!(
+				(corner - center).length() <= radius + 1e-4,
+				"{corner:?} is outside {radius} of {center:?}"
+			);
+		}
+		assert!(subject(&[]).is_none());
+
+		// The view's cone, as narrow or wide as it's set, holds the whole sphere.
+		for fov in [10.0, 45.0, 120.0] {
+			let fov = Degrees::new(fov);
+			let sphere = (radius / fitting(radius, fov)).asin();
+			assert!(sphere < fov.to_radians().value() * 0.5, "{fov:?} cuts it off");
+		}
+	}
+
+	#[test]
+	fn a_glide_to_another_view_turns_the_short_way_and_lands_on_it() {
+		let mut fly = Fly::from_transform(&looking(Vector::new(0.1, 0.0, -1.0)));
+		let view_there = looking(Vector::new(-0.1, 0.5, -1.0));
+		let there = Fly::from_transform(&Transform::new(
+			Point::new(9.0, 8.0, 7.0),
+			Scale::identity(),
+			view_there.get_orientation(),
+		));
+		fly.glide(&there);
+		for _ in 0..120 {
+			let shown = view(&fly.step([0.0; 3], 1.0, 1.0 / 120.0));
+			assert!(shown.z() < -0.5, "it never looks away: {shown:?}");
+		}
+		assert!(!fly.moving());
+		let landed = fly.transform();
+		assert!((landed.get_position() - there.transform().get_position()).length() < 1e-4);
+		assert!((view(&landed) - view(&view_there)).length() < 1e-4);
+	}
+
+	#[test]
+	fn a_held_key_flies_at_the_speed_shown() {
+		let mut fly = Fly::from_transform(&looking(Vector::new(0.0, 0.0, 1.0)));
+		for _ in 0..1200 {
+			fly.step([0.0, 0.0, 1.0], 2.0, 1.0 / 240.0);
+		}
+		let before = fly.transform().get_position();
+		for _ in 0..240 {
+			fly.step([0.0, 0.0, 1.0], 2.0, 1.0 / 240.0);
+		}
+		let flown = (fly.transform().get_position() - before).length();
+		assert!(
+			(flown / top_speed(2.0) - 1.0).abs() < 0.02,
+			"{flown} against {}",
+			top_speed(2.0)
+		);
 	}
 
 	#[test]

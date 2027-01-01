@@ -24,6 +24,7 @@ ignored.
 | --- | --- | --- |
 | `configuration` | An object that maps the full name of a [runtime setting](/docs/reference/parameters#runtime-settings), such as `render.lod.bias`, to a Boolean, a number, or a string. Names are flat: nested objects aren't accepted. | No setting is changed at startup. |
 | `imports` | Project asset IDs mapped to the original file or ZIP, primary file, and selected levels and textures. Reimport uses these local paths and keeps existing material edits. | No remembered imports. |
+| `import_folder` | The folder picked last for added files, such as `props/`, which the next import goes to. | The next import goes to the asset folder itself. |
 | `camera` | The view of the editor's camera, as an object with `position`, `scale`, and `orientation`, in the form a [level](/docs/reference/assets/levels) gives a transform. | The editor opens on the game's camera. |
 | `gizmo` | An object with the [gizmo settings](#gizmo-settings). | Each setting has its default. |
 | `recent` | An array of the [palette entries used most recently](#palette-history), newest first. | The palette lists no entry first. |
@@ -37,12 +38,12 @@ Each member of `gizmo` is optional too.
 | `tool` | `"move"`, `"rotate"`, or `"scale"`. | `"move"` |
 | `snap.enabled` | Whether drags snap without a key held. | `false` |
 | `snap.grid` | Where Move counts its steps from: `"relative"` for where the drag starts, or `"world"` for the world's origin. | `"relative"` |
-| `snap.move_step` | Meters: 0.1, 0.25, 0.5, 1, or 2. | 1 |
-| `snap.turn_step` | Degrees: 5, 15, 45, or 90. | 5 |
-| `snap.scale_step` | Factor: 0.1, 0.25, 0.5, or 1. | 0.1 |
+| `snap.move_step` | Meters, from 0.01 to 1000. | 1 |
+| `snap.turn_step` | Degrees, from 0.1 to 180. | 5 |
+| `snap.scale_step` | Factor, from 0.01 to 10. | 0.1 |
 
-Members written with a dot are inside the `snap` object. A step of another size
-counts as the nearest one listed.
+Members written with a dot are inside the `snap` object. A step outside
+its range counts as the nearest end of it.
 
 ### Palette history
 

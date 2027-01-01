@@ -26,7 +26,6 @@ use crate::editor::import;
 use crate::editor::interaction::carry::Light;
 use crate::editor::interaction::gizmo::SnapGrid;
 use crate::editor::views::icons;
-use crate::editor::views::layers::Loading;
 use crate::inspector::fuzzy_find;
 use crate::ui::TextEdit;
 
@@ -46,7 +45,7 @@ pub(crate) const ROW_HEIGHT: f32 = 30.0;
 pub(crate) const MAX_ROWS: usize = 8;
 
 /// The `Scope` enum is which of the palette's versions is open, picked by the shortcut that opened it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum Scope {
 	/// Everything the palette finds, opened with K or P.
 	#[default]
@@ -94,35 +93,55 @@ pub(crate) enum Create {
 
 /// The `Import` struct is how far adding dropped files has come, which the palette shows from the drop until they're
 /// baked, or until the window that shows the file takes its place.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Import {
-	/// The reviewed selections, kept through destination conflicts and retries.
-	pub(crate) assets: Vec<import::PreviewAsset>,
+	/// What the user dropped or picked.
+	pub(crate) dropped: Vec<PathBuf>,
+	/// Every file in it, once it's read.
 	pub(crate) files: Vec<PathBuf>,
-	/// What the files hold, once they're read.
-	pub(crate) holds: String,
+	/// The assets it makes, with the user's choices.
+	pub(crate) assets: Vec<import::PreviewAsset>,
+	/// What can't be added, with the reason.
+	pub(crate) failed: Vec<(PathBuf, String)>,
 	/// The folders they can go in, which are listed while the files are read, so the step that asks waits for nothing.
 	pub(crate) folders: Vec<String>,
+	/// The folder they go in.
+	pub(crate) folder: String,
+	pub(crate) then: import::Then,
+	/// The asset its source is read again for.
+	pub(crate) reimport: Option<String>,
+	/// What's been added so far, kept while the user is asked about the rest.
+	pub(crate) added: Vec<import::Added>,
 	pub(crate) step: Step,
 }
 
-/// The `Step` enum is one step of an [`Import`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The `Step` enum is one step of an [`Import`]. Assets and slots are named by their indices.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Step {
 	/// The files are read and checked.
 	Reading,
-	/// Read the original source and restore the selection for this project asset.
-	Reimport(String),
-	/// The user reviews one asset at a time before choosing a destination.
-	Preview { expanded: Option<usize>, page: usize },
+	/// The user adds them as they are, or picks what to look at first.
+	Overview,
+	/// The choices one asset offers.
+	Asset(usize),
+	/// The images one texture can draw with. `asked` when only the user can tell, so the next question follows.
+	Slot { asset: usize, slot: usize, asked: bool },
+	/// The detail levels of an asset.
+	Levels(usize),
+	/// The files no asset uses.
+	Unused,
+	/// What can't be added.
+	Failed,
 	/// The user picks the folder they go in.
 	Folder,
-	/// They're copied into this folder.
-	Adding(String),
-	/// The user picks what to do about files that are in `folder` with other contents, the assets `taken`.
-	Taken { folder: String, taken: Vec<String> },
-	/// The added assets bake, and nothing opens once they have.
+	/// They're copied.
+	Adding,
+	/// The user picks what to do about the assets `waiting`, whose files `taken` are there with other contents.
+	Taken { waiting: Vec<usize>, taken: Vec<String> },
+	/// The added assets bake.
 	Baking(Vec<String>),
+	/// The user picks which of the added assets goes in the scene.
+	Place(Vec<Entry>),
 	/// The added asset `id` bakes, and the palette grows, from `since` on, to the size of the window that shows it.
 	Opening { id: String, since: Instant },
 }
@@ -148,19 +167,6 @@ impl Create {
 	}
 }
 
-impl Import {
-	/// What the palette says while it has nothing to ask, or `None` while it asks.
-	pub(crate) fn loading(&self) -> Option<Loading> {
-		match &self.step {
-			Step::Reading | Step::Reimport(_) => Some(import::reading(&self.files)),
-			Step::Adding(folder) => Some(import::adding(&self.files, folder)),
-			Step::Baking(ids) => Some(import::baking(ids)),
-			Step::Opening { id, .. } => Some(Loading::baking(id)),
-			Step::Preview { .. } | Step::Folder | Step::Taken { .. } => None,
-		}
-	}
-}
-
 /// The [pages](Scope::page) that only say what's going on. The first also says what a drop does, while files are dragged
 /// over the window.
 pub(crate) const LOADING_PAGES: [u8; 2] = [1, 3];
@@ -174,11 +180,17 @@ impl Scope {
 	pub(crate) fn page(&self) -> u8 {
 		match self {
 			Self::Import(import) => match import.step {
-				Step::Reading | Step::Reimport(_) => 1,
-				Step::Preview { .. } => 7,
+				Step::Reading => 1,
+				Step::Overview => 7,
+				Step::Asset(_) => 8,
+				Step::Slot { .. } => 9,
+				Step::Levels(_) => 10,
+				Step::Unused => 11,
+				Step::Place(_) => 12,
+				Step::Failed => 13,
 				Step::Folder => 2,
 				// These are one wait to the user.
-				Step::Adding(_) | Step::Baking(_) | Step::Opening { .. } => 3,
+				Step::Adding | Step::Baking(_) | Step::Opening { .. } => 3,
 				Step::Taken { .. } => 4,
 			},
 			Self::Name { .. } => 5,
@@ -187,18 +199,22 @@ impl Scope {
 		}
 	}
 
+	/// Whether going from page `from` to page `to` is a step back, so the palette slides the other way.
+	pub(crate) fn goes_back(from: u8, to: u8) -> bool {
+		match from {
+			// What to do with a mesh goes back to the search.
+			6 => true,
+			2 | 8 | 11 | 13 => to == 7,
+			9 | 10 => matches!(to, 7 | 8),
+			_ => false,
+		}
+	}
+
 	/// What the search field says while it's empty.
 	pub(crate) fn prompt(&self) -> Cow<'static, str> {
 		Cow::Borrowed(match self {
 			Self::Mesh { id, .. } => return Cow::Owned(format!("Inspect {0}, or place it in the scene", entity_name(id))),
-			Self::Import(import) => {
-				return Cow::Owned(match &import.step {
-					Step::Preview { expanded: None, .. } => "Review import · Select an asset for details".to_owned(),
-					Step::Preview { expanded: Some(_), .. } => "Select a level or texture to change it".to_owned(),
-					Step::Taken { folder, taken } => import::taken_prompt(taken, folder),
-					_ => import::folder_prompt(&import.files),
-				});
-			}
+			Self::Import(import) => return Cow::Owned(import.prompt()),
 			Self::All => "Find something to place, a resource to open, or a setting",
 			Self::Place => "Find a mesh, prefab, decal, or light to place",
 			Self::Explore => "Find a material, variant, or texture to open",
@@ -352,12 +368,8 @@ pub(crate) enum Kind {
 	Folder,
 	/// Creates the asset the label names, whose icon is drawn for this purpose.
 	Create(&'static str),
-	/// Changes a file selection or continues from the import preview.
-	Review(import::Review),
-	/// Replaces the files that are taken with the dropped ones.
-	Replace,
-	/// Lists the folders again for dropped files that are taken in the one picked.
-	OtherFolder,
+	/// Answers what an import asks.
+	Import(import::Answer),
 	/// Lists the levels to browse as a gym.
 	BrowseGym,
 	/// Opens the level the label names as a gym, to pick an asset from.
@@ -409,13 +421,9 @@ impl Kind {
 			Self::NewMaterial => NEW_MATERIAL,
 			Self::NewVariant => NEW_VARIANT,
 			Self::Material => PICK_ROOT_MATERIAL,
-			Self::Folder | Self::OtherFolder => PICK_FOLDER,
+			Self::Folder => PICK_FOLDER,
 			Self::Create(icon) => icon,
-			Self::Review(import::Review::Texture(_)) => PREVIEW_TEXTURE,
-			Self::Review(import::Review::Level(_)) => PREVIEW_MESH,
-			Self::Review(import::Review::Continue) => PICK_FOLDER,
-			Self::Review(_) => IMPORT_ASSET,
-			Self::Replace => REPLACE_MODEL,
+			Self::Import(answer) => answer.icon(),
 			Self::BrowseGym => BROWSE_GYMS,
 			Self::Gym => OPEN_GYM,
 			Self::Waypoint(_) => GO_TO_WAYPOINT,
@@ -581,9 +589,11 @@ impl Entry {
 		}
 	}
 
-	/// The name the row leads with: a resource's file name without its extension, or the whole label otherwise.
+	/// The name the row leads with: a resource's file name without its extension, or the whole label otherwise. An entity
+	/// without a name has an empty label, which no search finds, and its row says that it's unnamed.
 	pub(crate) fn name(&self) -> &str {
 		match self.kind {
+			Kind::Entity(..) | Kind::Waypoint(_) if self.label.is_empty() => crate::editor::scene::UNNAMED,
 			Kind::Mesh
 			| Kind::MeshPreview
 			| Kind::Prefab
@@ -606,9 +616,7 @@ impl Entry {
 			| Kind::NewMaterial
 			| Kind::NewVariant
 			| Kind::Folder
-			| Kind::Review(_)
-			| Kind::OtherFolder
-			| Kind::Replace
+			| Kind::Import(_)
 			| Kind::BrowseGym
 			| Kind::Waypoint(_)
 			| Kind::SaveWaypoint { .. }
@@ -671,9 +679,15 @@ pub(crate) struct State {
 	pub(crate) entries: Vec<Entry>,
 	/// The entries used most recently, newest first, as indices into `entries`; an empty search lists them first.
 	recent: Vec<usize>,
-	/// The entries the search finds, best first, at most [`MAX_ROWS`].
+	/// Everything the search finds, best first, as indices into `entries`, where one past the last is `new_folder`.
+	found: Vec<usize>,
+	/// The folder the search names that doesn't exist yet.
+	new_folder: Option<Entry>,
+	/// How many of `found` are scrolled out above the rows.
+	first: usize,
+	/// The rows on screen: at most [`MAX_ROWS`] of `found`, from `first` on.
 	pub(crate) results: Vec<Entry>,
-	/// The result Enter picks.
+	/// The row Enter picks, among `results`.
 	pub(crate) highlight: usize,
 	/// Advanced whenever the results or the highlight change, so the shell redraws the rows.
 	pub(crate) revision: u64,
@@ -730,14 +744,17 @@ impl State {
 	/// the history doesn't order.
 	pub(crate) fn find(&mut self) {
 		self.highlight = 0;
+		self.first = 0;
 		self.revision += 1;
+		self.new_folder = None;
 		if let Scope::Name { what, folder } = &self.scope {
 			// The entries are the sources whose names are taken, and the one result is what the typed name creates.
 			self.results = vec![what.entry(folder, &self.search, &self.entries)];
+			self.found.clear();
 			return;
 		}
 		let rank = |index: &usize| self.entries[*index].rank(&self.search);
-		let found: Vec<usize> = if self.search.trim().is_empty() {
+		self.found = if self.search.trim().is_empty() {
 			// The history must always be respected: what was used leads in the order it was used, whatever its reach.
 			// Only the entries it doesn't name are ranked by reach.
 			let mut rest: Vec<usize> = (0..self.entries.len()).filter(|index| !self.recent.contains(index)).collect();
@@ -750,11 +767,6 @@ impl State {
 			found.sort_by_key(rank);
 			found
 		};
-		self.results = found
-			.into_iter()
-			.take(MAX_ROWS)
-			.map(|index| self.entries[index].clone())
-			.collect();
 		if self.scope.finds_folders()
 			&& let Some(folder) = typed_folder(&self.search)
 			&& !self.entries.iter().any(|entry| entry.label == folder)
@@ -769,16 +781,65 @@ impl State {
 				detail: "New folder".to_owned(),
 				..Entry::new(folder, Kind::Folder)
 			};
-			self.results.truncate(MAX_ROWS - 1);
-			let at = if leads { 0 } else { self.results.len() };
-			self.results.insert(at, entry);
+			let at = if leads { 0 } else { self.found.len().min(MAX_ROWS - 1) };
+			self.found.insert(at, self.entries.len());
+			self.new_folder = Some(entry);
+		}
+		self.show_rows();
+	}
+
+	/// Puts the found entries from `first` on in the rows.
+	fn show_rows(&mut self) {
+		let rows = self.found.iter().skip(self.first).take(MAX_ROWS);
+		self.results = rows
+			.filter_map(|index| self.entries.get(*index).or(self.new_folder.as_ref()).cloned())
+			.collect();
+	}
+
+	/// Moves the highlight by `step` results, turning around past the first and the last, and scrolls to it.
+	pub(crate) fn move_highlight(&mut self, step: isize) {
+		self.reveal(wrapped(self.first + self.highlight, step, self.found.len()));
+	}
+
+	/// Highlights the result that does what `kind` says, if there is one.
+	pub(crate) fn point_at(&mut self, kind: Kind) {
+		let does = |index: &usize| self.entries.get(*index).is_some_and(|entry| entry.kind == kind);
+		if let Some(at) = self.found.iter().position(does) {
+			self.reveal(at);
 		}
 	}
 
-	/// Moves the highlight by `step` results, turning around past the first and the last.
-	pub(crate) fn move_highlight(&mut self, step: isize) {
-		self.highlight = wrapped(self.highlight, step, self.results.len());
+	/// Highlights the result `at`, scrolled just far enough to see it.
+	fn reveal(&mut self, at: usize) {
+		let first = self.first.clamp((at + 1).saturating_sub(MAX_ROWS), at);
+		if first != self.first {
+			self.first = first;
+			self.show_rows();
+		}
+		self.highlight = at - first;
 		self.revision += 1;
+	}
+
+	/// Scrolls by `rows`. The highlight stays on its result while that's on screen.
+	pub(crate) fn scroll(&mut self, rows: isize) {
+		let first = self
+			.first
+			.saturating_add_signed(rows)
+			.min(self.found.len().saturating_sub(MAX_ROWS));
+		if first == self.first {
+			return;
+		}
+		let at = (self.first + self.highlight).clamp(first, first + MAX_ROWS - 1);
+		self.first = first;
+		self.highlight = at - first;
+		self.show_rows();
+		self.revision += 1;
+	}
+
+	/// Where the rows start in all that's found, and how much of it they are, from 0 to 1; `None` while they're all of it.
+	pub(crate) fn scrolled(&self) -> Option<[f32; 2]> {
+		let found = self.found.len() as f32;
+		(self.found.len() > MAX_ROWS).then_some([self.first as f32 / found, MAX_ROWS as f32 / found])
 	}
 
 	/// The entry that places what `entry` stands for in the scene, or `None` when it can't be placed. A mesh can, even
@@ -981,6 +1042,17 @@ mod tests {
 	}
 
 	#[test]
+	fn what_has_no_name_is_listed_but_not_searched() {
+		let waypoint = |name: &str, index| Entry::new(name, Kind::Waypoint(index));
+		let mut state = State::new(Scope::Waypoints, vec![waypoint("", 0), waypoint("gate", 1)], &[]);
+		assert_eq!(state.results[0].name(), "Unnamed");
+		assert_eq!(state.results.len(), 2);
+		state.search = "unnamed".to_owned();
+		state.find();
+		assert_eq!(labels(&state), [""; 0]);
+	}
+
+	#[test]
 	fn the_search_finds_resources_best_first_and_highlights_the_best() {
 		let mut state = palette(&["props/barrel.glb", "props/crate.glb", "crate.glb"]);
 		assert_eq!(state.results.len(), 3);
@@ -1004,6 +1076,32 @@ mod tests {
 			Some("crate.glb"),
 			"down from the last goes to the first"
 		);
+	}
+
+	#[test]
+	fn a_long_list_scrolls_with_the_highlight_and_the_wheel() {
+		let names: Vec<String> = (0..12).map(|index| format!("{index:02}.glb")).collect();
+		let mut state = palette(&names.iter().map(String::as_str).collect::<Vec<_>>());
+		let shown = |state: &State| (state.results[0].label.clone(), state.highlighted().unwrap().label.clone());
+		assert_eq!(state.results.len(), MAX_ROWS);
+		assert_eq!(state.scrolled(), Some([0.0, MAX_ROWS as f32 / 12.0]));
+		state.move_highlight(MAX_ROWS as isize);
+		assert_eq!(shown(&state), ("01.glb".to_owned(), "08.glb".to_owned()));
+		state.move_highlight(4);
+		assert_eq!(
+			shown(&state),
+			("00.glb".to_owned(), "00.glb".to_owned()),
+			"it turns around past the last"
+		);
+
+		// The wheel stops at the ends, and takes the highlight along once its row would leave.
+		state.scroll(100);
+		assert_eq!(shown(&state), ("04.glb".to_owned(), "04.glb".to_owned()));
+		state.scroll(-100);
+		assert_eq!(shown(&state), ("00.glb".to_owned(), "04.glb".to_owned()));
+		state.search = "03".to_owned();
+		state.find();
+		assert_eq!((state.scrolled(), state.results.len()), (None, 1));
 	}
 
 	#[test]

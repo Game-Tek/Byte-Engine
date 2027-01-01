@@ -8,7 +8,7 @@
 use std::sync::mpsc::TryRecvError;
 
 use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
-use resource_management::asset::import::{DropCheck, FileImport, ModelPart};
+use resource_management::asset::import::{DropCheck, FileImport, ImportPlan, ModelPart};
 use resource_management::asset::settings::SettingChange;
 use resource_management::asset::{Asset, ModelSource, ResolvedImageSettings};
 use resource_management::processing::processors::Preview;
@@ -113,11 +113,11 @@ enum Job {
 		folders: Option<AsyncRequest<Vec<String>>>,
 		folders_done: Option<Result<Vec<String>, String>>,
 	},
-	/// Copies dropped files into a folder, in order.
+	/// Copies assets of a drop into the project, in order, each by its index in the import.
 	Import {
 		import: views::palette::Import,
 		replace: bool,
-		files: Vec<Awaited<PathBuf, FileImport>>,
+		files: Vec<Awaited<usize, FileImport>>,
 	},
 	/// Bakes the assets a drop added that no window shows.
 	BakeImported {
@@ -160,7 +160,7 @@ enum Job {
 	},
 	/// Waits for a tick-queued duplicate/paste/Alt+Drag clone spawn to complete.
 	SpawnClone {
-		source: serde_json::Value,
+		sources: Vec<serde_json::Value>,
 		personal: bool,
 		select: bool,
 		first_in_batch: bool,
@@ -173,8 +173,6 @@ enum Job {
 	},
 	/// Waits for an undo-restore spawn to complete.
 	RestoreEntity { old_handle: Handle, response: LevelResponse },
-	/// Reads a mesh's bounds to frame an entity on Cmd+F without blocking.
-	FrameEntity { entity: Handle, req: AsyncRequest<Mesh> },
 	/// Reads a mesh's local AABB for drawing a visual selection box in the viewport.
 	SelectionBounds { mesh_id: String, req: AsyncRequest<Mesh> },
 	/// Reads a `.bemx` graph file to open its window.
@@ -366,32 +364,31 @@ impl Preparing {
 		});
 	}
 
-	/// Starts copying the files of `import` into `folder`.
+	/// Starts copying assets of `import`: for each its index there, its plan, and the folder it goes in.
 	pub(super) fn import(
 		&mut self,
 		inspector: &DefaultInspector,
 		import: &views::palette::Import,
-		folder: &str,
+		plans: Vec<(usize, ImportPlan, String)>,
 		replace: bool,
 	) {
-		let request = |file: &PathBuf| {
-			// A conflict retry contains only the files that still need a decision.
-			let asset = import
-				.assets
-				.iter()
-				.find(|asset| asset.plan.file() == file)
-				.expect("Every file was reviewed.");
-			(
-				file.clone(),
-				Some(inspector.import_plan_async(asset.plan.clone(), folder, replace)),
-				None,
-			)
+		let request = |(index, plan, folder): (usize, ImportPlan, String)| {
+			(index, Some(inspector.import_plan_async(plan, &folder, replace)), None)
 		};
 		self.jobs.push(Job::Import {
 			import: import.clone(),
 			replace,
-			files: import.files.iter().map(request).collect(),
+			files: plans.into_iter().map(request).collect(),
 		});
+	}
+
+	/// The name of the entity on its way to hang from the pointer.
+	#[cfg(all(test, debug_assertions))]
+	pub(super) fn carried(&self) -> Option<&str> {
+		self.jobs.iter().find_map(|job| match job {
+			Job::SpawnCarried { asset_id, .. } => asset_id.as_deref(),
+			_ => None,
+		})
 	}
 
 	/// Starts baking the assets `ids`, which a drop added to `folder`.
@@ -476,14 +473,14 @@ impl Preparing {
 	/// Tracks a non-blocking duplicate/paste/Alt+Drag clone spawn request.
 	pub(super) fn spawn_clone(
 		&mut self,
-		source: serde_json::Value,
+		sources: Vec<serde_json::Value>,
 		personal: bool,
 		select: bool,
 		first_in_batch: bool,
 		response: LevelResponse,
 	) {
 		self.jobs.push(Job::SpawnClone {
-			source,
+			sources,
 			personal,
 			select,
 			first_in_batch,
@@ -499,15 +496,6 @@ impl Preparing {
 	/// Tracks a non-blocking undo-restore level spawn request.
 	pub(super) fn restore_entity(&mut self, old_handle: Handle, response: LevelResponse) {
 		self.jobs.push(Job::RestoreEntity { old_handle, response });
-	}
-
-	/// Reads mesh bounds asynchronously to frame `entity` on Cmd+F.
-	pub(super) fn frame_entity(&mut self, inspector: &DefaultInspector, entity: Handle, mesh_id: &str) {
-		self.jobs.retain(|job| !matches!(job, Job::FrameEntity { .. }));
-		self.jobs.push(Job::FrameEntity {
-			entity,
-			req: inspector.mesh_async(mesh_id),
-		});
 	}
 
 	/// Reads a stored mesh's local bounding box asynchronously for viewport selection highlighting (deduplicated).
@@ -692,7 +680,6 @@ impl EditorRuntime {
 			let growing = self.growing();
 			let done = match &mut self.state.preparing.jobs[index] {
 				Job::PlaceMesh { .. }
-				| Job::FrameEntity { .. }
 				| Job::SelectionBounds { .. }
 				| Job::OpenGraph { .. }
 				| Job::OpenVariant { .. }
@@ -885,24 +872,6 @@ impl EditorRuntime {
 					}
 					Err(TryRecvError::Empty) => false,
 				},
-				Job::FrameEntity { req, .. } => match req.try_recv() {
-					Ok(res) => {
-						let Job::FrameEntity { entity, .. } = self.state.preparing.jobs.remove(index) else {
-							unreachable!()
-						};
-						let bounds = res.ok().and_then(|mesh| mesh.bounding_box()).map(|bounds| {
-							let (center, half) = (bounds.center(), bounds.half_extents());
-							([center.x(), center.y(), center.z()], [half.x(), half.y(), half.z()])
-						});
-						self.state.finish_look_at(&mut self.ui.engine, entity, bounds);
-						true
-					}
-					Err(TryRecvError::Disconnected) => {
-						self.state.preparing.jobs.remove(index);
-						true
-					}
-					Err(TryRecvError::Empty) => false,
-				},
 				Job::SelectionBounds { req, .. } => match req.try_recv() {
 					Ok(res) => {
 						let Job::SelectionBounds { mesh_id, .. } = self.state.preparing.jobs.remove(index) else {
@@ -916,6 +885,9 @@ impl EditorRuntime {
 							}
 						});
 						self.state.mesh_bounds.insert(mesh_id, bounds);
+						if std::mem::take(&mut self.state.framing) {
+							self.state.focus(&mut self.ui.engine);
+						}
 						true
 					}
 					Err(TryRecvError::Disconnected) => {
@@ -1412,7 +1384,7 @@ impl EditorRuntime {
 				Err(error) => log::warn!("The editor couldn't mark the view. {error}"),
 			},
 			Job::SpawnClone {
-				source,
+				sources,
 				personal,
 				select,
 				first_in_batch,
@@ -1420,7 +1392,7 @@ impl EditorRuntime {
 			} => match flattened {
 				Ok(root) => {
 					let entity = level_entity_handle_from_root(root, 0);
-					self.state.saving.place(root, entity, source, personal);
+					self.state.saving.place(root, entity, sources, personal);
 					let op = Operation {
 						entity,
 						action: Action::Spawn,

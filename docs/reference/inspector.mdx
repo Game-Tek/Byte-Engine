@@ -84,7 +84,7 @@ its type serializes to. Every application has these:
 | `point_light`, `cone_light`, `directional_light` | The latest settings published for the light the entity is, as authored, in its update message's payload shape. |
 | `decal` | The latest material published for the decal the entity is, in the `DecalUpdate` payload's shape: `material`, the decal material variant's resource ID. |
 | `action` | For an input action created after the inspector started, `type`: the type of value it takes, as the `type` tag of an input value, such as `Vector3`. |
-| `mesh` | The latest mesh published for the entity: `resource`, the stored mesh's resource ID, when it draws one stored mesh, or an empty object for generated geometry and for copies drawn as one mesh. |
+| `mesh` | The latest mesh published for the entity: `resource`, the stored mesh's resource ID, when it draws one stored mesh; `bounds`, the box around generated geometry, as its `center` and `half_extents` in meters in the entity's space; or an empty object for copies drawn as one mesh. |
 | `level_origin` | For a spawned level root, the source file `id` and spawn `count` it came from. |
 
 A property is present only when the entity has it. Because `transform`,

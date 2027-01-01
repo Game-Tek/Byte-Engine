@@ -25,7 +25,7 @@ mod toasts;
 mod variant_view;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) use loading_view::Dropping;
 pub use panels::{Button, Label, Panel};
@@ -33,6 +33,7 @@ pub(crate) use panels::{Mount, Registration};
 pub(crate) use resource_panels::{fits, open_room};
 
 use crate::core::handle::Handle;
+use crate::editor::import::Answer;
 use crate::editor::interaction::bindings::Key as HeldKey;
 use crate::editor::interaction::gizmo::{Snap, SnapConfig, SnapGrid, Tool};
 use crate::editor::kit::theme::{
@@ -105,7 +106,8 @@ pub(crate) enum ShellAction {
 	ToggleSnap,
 	ToggleSnapGrid,
 	ToggleSpace,
-	CycleSnapStep,
+	/// Makes the tool's snapped drags go in steps of this size.
+	SetSnapStep(Tool, f32),
 	/// Adds or updates a named color swatch in the project's shared editor palette (`.byte-editor/palettes.json`).
 	AddSwatch(Swatch),
 	/// Removes the swatch at the given index from the project's shared editor palette.
@@ -158,6 +160,8 @@ pub struct Shell {
 	pub(crate) searching: bool,
 	/// Whether the pointer is on the scene drawer, which keeps it whole; see [`point`].
 	pub(crate) pointed: bool,
+	/// How fast held keys fly the camera, in meters per second, for a moment after a scroll changed it.
+	pub(crate) fly_speed: Option<f32>,
 	/// The selected entity while the search finds it, whose row stays over the list as the list scrolls.
 	pub(crate) pinned: Option<Handle>,
 	/// Where the scene list's scroll bar starts and ends down the window while it shows, for the row beside it.
@@ -253,6 +257,7 @@ impl Shell {
 			search_scene: false,
 			searching: false,
 			pointed: false,
+			fly_speed: None,
 			pinned: None,
 			scene_bar: None,
 			shown: Vec::new(),
@@ -546,7 +551,7 @@ const TOOLS_WIDTH: f32 = TOOL_TAB_WIDTH * Tool::ALL.len() as f32;
 const TOOLS_HEIGHT: f32 = TOOLBAR_HEIGHT + OPTIONS_HEIGHT;
 /// Gap between buttons in the gizmo toolbar's options pane.
 const OPTION_GAP: f32 = 4.0;
-/// Width of each of the four option buttons (`Snap`, step, `World`/`Local`, `Rel`/`Grid`) inside the options pane.
+/// Width of each of the four controls (`Snap`, step, `World`/`Local`, `Rel`/`Grid`) inside the options pane.
 const OPTION_WIDTH: f32 = (TOOLS_WIDTH - TOOLBAR_INSET * 2.0 - OPTION_GAP * 3.0) / 4.0;
 /// The height of a button in the gizmo toolbar's pane, which leaves room under its label for [`toggle_bars`].
 const OPTION_HEIGHT: f32 = 34.0;
@@ -602,14 +607,12 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 		.animation(drawer::shown(1.0), move |frame, v| {
 			let width = SLIM_WIDTH + (PANEL_WIDTH - SLIM_WIDTH) * v.current;
 			let inner = width - INSET * 2.0;
-			frame.update_container(frame_id, |c| {
-				c.display_width((kit::TUCK + width).into()).style(theme::shelf(v.current))
-			});
+			frame.update_container(frame_id, |c| c.display_width((kit::TUCK + width).into()));
 			for id in [content_id, search.well] {
 				frame.update_container(id, |c| c.display_width(inner.into()));
 			}
 			frame.update_curve(seam_line, |c| seam_outline(c, width));
-			frame.update_container(recess_id, |c| seam_recess_place(c, width, v.current));
+			frame.update_container(recess_id, |c| seam_recess_place(c, width));
 			frame.update_container(divider_id, |c| c.transform(Transform::identity().translate_x(width)));
 			for id in [search.room, search.shadow, search.sheet] {
 				frame.update_container(id, |c| c.display_width(width.into()));
@@ -809,11 +812,14 @@ async fn locked_notice_overlay(ctx: &mut EvaluationContext<Shell>) {
 	let mut active_pulse: Option<u64> = None;
 	let mut showing = false;
 	let mut waiting_hide = false;
+	// When the beat after the release ends. It's a time rather than a wait, since each move of the pointer changes the
+	// notice, and a wait started over by every move would never end while the pointer moves.
+	let mut hides_at: Option<Instant> = None;
 
 	loop {
-		let should_hold = showing
-			&& !waiting_hide
-			&& notice.latest().copied().flatten().is_some_and(|n| !n.held);
+		let left = hides_at
+			.filter(|_| showing && !waiting_hide)
+			.map(|at| at.saturating_duration_since(Instant::now()));
 		enum Step {
 			Changed(Option<LockedNotice>),
 			HoldExpired,
@@ -821,7 +827,7 @@ async fn locked_notice_overlay(ctx: &mut EvaluationContext<Shell>) {
 		}
 		let step = select! {
 			next = notice.next() => Step::Changed(*next),
-			_ = when(should_hold.then(|| ctx.wait(HOLD))).fuse() => Step::HoldExpired,
+			_ = when(left.map(|left| ctx.wait(left))).fuse() => Step::HoldExpired,
 			_ = when(waiting_hide.then(|| shown.settled())).fuse() => Step::Settled,
 		};
 
@@ -835,10 +841,14 @@ async fn locked_notice_overlay(ctx: &mut EvaluationContext<Shell>) {
 					active_pulse = Some(next.pulse);
 					showing = true;
 					waiting_hide = false;
+					hides_at = None;
 					ctx.with(|shell: &mut Shell| shell.locked_notice_visible = true).await;
 					shown
 						.update(|s| drawer::head(s, true, drawer::ENTER, drawer::EXIT))
 						.await;
+				}
+				if !next.held {
+					hides_at.get_or_insert_with(|| Instant::now() + HOLD);
 				}
 			}
 			Step::Changed(None) => {
@@ -875,7 +885,7 @@ async fn locked_notice_overlay(ctx: &mut EvaluationContext<Shell>) {
 async fn sidebar(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shell>, EvaluationContext<Shell>) {
 	let (mut sidebar, mut content) =
 		kit::Drawer::declare(root, "sidebar", kit::Side::Left, PANEL_WIDTH, Sizing::full(), 0.0).await;
-	sidebar.frame.update_container(|c| c.style(theme::shelf(1.0))).await;
+	sidebar.frame.update_container(|c| c.style(theme::shelf())).await;
 	// The clip cuts the rows off where the slim drawer ends.
 	content
 		.update_container(|c| c.clip(true).flow(flow::column))
@@ -1002,7 +1012,7 @@ async fn seam(frame: &mut EvaluationContext<Shell>) -> (EvaluationContext<Shell>
 				.opacity(0.0)
 				// Under the drawer's content, so the row's icon and name draw over it.
 				.depth(crate::ui::Depth::Relative(-1));
-			seam_recess_place(c, PANEL_WIDTH, 1.0)
+			seam_recess_place(c, PANEL_WIDTH)
 		})
 		.await;
 	// The shade is wider than the recess ever is, so the clip cuts its right edge off and leaves that side open.
@@ -1037,17 +1047,13 @@ async fn seam(frame: &mut EvaluationContext<Shell>) -> (EvaluationContext<Shell>
 	(recess, seam, line)
 }
 
-/// Fits the selected row's recess inside the seam of a scene drawer that shows `width` of itself, `over` of the way
-/// open.
+/// Fits the selected row's recess inside the seam of a scene drawer that shows `width` of itself.
 fn seam_recess_place(
 	recess: Properties<crate::ui::Container>,
 	width: f32,
-	over: f32,
 ) -> Properties<crate::ui::Container> {
 	let across = width - INSET;
-	recess
-		.display_width(across.into())
-		.style([theme::opening(across, over)])
+	recess.display_width(across.into()).style([theme::opening(across)])
 }
 
 /// Routes the seam of a scene drawer that shows `width` of itself: down the drawers' shared edge, except around the
@@ -1135,47 +1141,78 @@ async fn search_sheet(frame: &mut EvaluationContext<Shell>) -> SearchSheet {
 }
 
 /// Scene search field for [`Shell::search`]; only grabs keyboard focus when clicked or `/` is pressed so keys fly the camera otherwise.
+/// While it holds a search, a button at its end clears it.
 async fn search_field(ctx: &mut EvaluationContext<Shell>, mut field: kit::SearchField<Shell>) {
 	// A click on the well, or the `/` key through the shell, starts the typing.
 	let mut asked = ctx.proactive(|shell: &Shell| shell.search_scene);
+	let mut search = ctx.proactive(|shell: &Shell| shell.search.clone());
+	let mut clear: Option<kit::Button<Shell>> = None;
+	let mut typing_now = false;
 
 	loop {
-		select! {
-			_ = field.well.on(Events::Actuated) => {},
-			wanted = asked.next() => if !*wanted { continue },
+		enum Step {
+			Start,
+			Edit(crate::ui::TextEdit),
+			Clear,
+			Changed,
+			Stop,
 		}
-		ctx.with(|shell: &mut Shell| {
-			shell.search_scene = false;
-			shell.searching = true;
-			typing(shell, true);
-		})
-		.await;
-		field.set_typing(true).await;
-		field.input.request_focus().await;
-		loop {
-			select! {
-				edit = field.input.on_text_edit() => {
-					let search = ctx
-						.with(move |shell: &mut Shell| {
-							edit.edit.apply_to(&mut shell.search);
-							shell.search.clone()
-						})
-						.await;
-					field.show(&search).await;
-				},
-				_ = field.input.on_key(Key::Enter) => break,
-				_ = field.input.on_key(Key::Escape) => break,
-				// A press outside the well takes the focus, which ends the typing.
-				_ = field.input.focus_change(true) => break,
+		let step = select! {
+			_ = when(clear.as_mut().map(|clear| clear.clicked())).fuse() => Step::Clear,
+			_ = field.well.on(Events::Actuated) => Step::Start,
+			wanted = asked.next() => if *wanted { Step::Start } else { continue },
+			edit = field.input.on_text_edit() => Step::Edit(edit.edit),
+			_ = search.next() => Step::Changed,
+			_ = field.input.on_key(Key::Enter) => Step::Stop,
+			_ = field.input.on_key(Key::Escape) => Step::Stop,
+			// A press outside the well takes the focus, which ends the typing.
+			_ = when(typing_now.then(|| field.input.focus_change(true))).fuse() => Step::Stop,
+		};
+		match step {
+			Step::Start if !typing_now => {
+				typing_now = true;
+				ctx.with(|shell: &mut Shell| {
+					shell.search_scene = false;
+					shell.searching = true;
+					typing(shell, true);
+				})
+				.await;
+				field.set_typing(true).await;
+				field.input.request_focus().await;
+			}
+			Step::Stop if typing_now => {
+				typing_now = false;
+				field.input.release_focus().await;
+				ctx.with(|shell: &mut Shell| {
+					shell.searching = false;
+					typing(shell, false);
+				})
+				.await;
+				field.set_typing(false).await;
+			}
+			Step::Start | Step::Stop => {}
+			Step::Edit(edit) => ctx.with(move |shell: &mut Shell| edit.apply_to(&mut shell.search)).await,
+			Step::Clear => ctx.with(|shell: &mut Shell| shell.search.clear()).await,
+			Step::Changed => {
+				let text = search.latest().cloned().unwrap_or_default();
+				field.show(&text).await;
+				if text.is_empty() {
+					if let Some(mut clear) = clear.take() {
+						clear.element.remove().await;
+					}
+				} else if clear.is_none() {
+					let cross = find_icon(ctx, icons::CLEAR_SEARCH).await;
+					let look = kit::Look::Quiet(TEXT);
+					let button = kit::Button::declare(&mut field.well, "clear", look, kit::Face::Icon(&cross, 10.0), |c| {
+						c.width(20.into())
+							.height(20.into())
+							.position(Position::anchored(Anchor::End(4.0), Anchor::Center(0.0)))
+							.label("Clear search")
+					});
+					clear = Some(button.await);
+				}
 			}
 		}
-		field.input.release_focus().await;
-		ctx.with(|shell: &mut Shell| {
-			shell.searching = false;
-			typing(shell, false);
-		})
-		.await;
-		field.set_typing(false).await;
 	}
 }
 
@@ -1325,11 +1362,12 @@ impl Search {
 				let thumbnails: Vec<_> = (shown.0.iter())
 					.map(|entry| shell.thumbnails.get(&entry.label).filter(|_| entry.has_thumbnail()).cloned())
 					.collect();
-				let holds = shell.layers.import().map(|import| import.holds.clone()).unwrap_or_default();
-				Some((shown, thumbnails, holds))
+				// A setting typed over the palette lists its own few values.
+				let palette = shell.layers.palette().filter(|_| shell.layers.setting().is_none());
+				Some((shown, thumbnails, palette.and_then(|palette| palette.scrolled())))
 			})
 			.await;
-		let Some(((results, highlight, search, prompt), thumbnails, holds)) = shown else {
+		let Some(((results, highlight, search, prompt), thumbnails, scrolled)) = shown else {
 			return;
 		};
 		self.field.set_hint(&prompt, &search).await;
@@ -1352,13 +1390,21 @@ impl Search {
 			for (index, (entry, thumbnail)) in results.into_iter().zip(thumbnails).enumerate() {
 				palette_row(&mut list, index, entry, thumbnail, width).await;
 			}
-			// What's being added stays in sight under where it can go.
-			if !holds.is_empty() {
-				let mut note = list
-					.element("holds")
-					.container(|c| c.width(width.into()).height(palette::ROW_HEIGHT.into()).padding(12.0, 0.0).flow(flow::centered_row))
+			// How far the rows are down all that's found.
+			if let Some([start, share]) = scrolled {
+				let height = palette::MAX_ROWS as f32 * palette::ROW_HEIGHT;
+				// The bar of a very long list stays long enough to see, and moves over what it leaves.
+				let bar = (share * height).max(20.0);
+				let top = start / (1.0 - share) * (height - bar);
+				list.element("bar")
+					.container(|c| {
+						c.absolute_position(width - 3.0, top)
+							.width(3.0.into())
+							.height(bar.into())
+							.corner_radius(1.5)
+							.style([solid(MUTED)])
+					})
 					.await;
-				kit::label(&mut note, "text", &holds, TextRole::Detail).await;
 			}
 			self.rows = Some(list);
 		}
@@ -1449,6 +1495,8 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 		.await;
 
 	let mut pages = 0;
+	// How far the wheel turned toward the next row.
+	let mut turned = 0.0;
 	// The page that shows, by its scope's, and the one sliding out.
 	let mut current: Option<(u8, Page)> = None;
 	let mut leaving: Option<Page> = None;
@@ -1486,12 +1534,10 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 				}
 			}
 			let before = current.take();
-			// Going back to pick another folder is a step back, and so is dragging other files over an open palette.
+			// Dragging other files over an open palette is a step back too.
 			let from = match &before {
 				None => 0.0,
-				Some((4, _)) if kind == 2 => -1.0,
-				// So is going from what to do with a mesh back to the search.
-				Some((6, _)) => -1.0,
+				Some((from, _)) if palette::Scope::goes_back(*from, kind) => -1.0,
 				Some(_) if matches!(room, Room::DropArea { .. }) => -1.0,
 				Some(_) => 1.0,
 			};
@@ -1588,6 +1634,19 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 					seen.set_target(height).await;
 				} else if !fits && page.search.is_some() {
 					shape.update(|shape| reshape(shape, page_shape(height))).await;
+				}
+			},
+			event = page.element.on(Events::Scrolled) => {
+				turned += event.delta.map_or(0.0, |delta| delta.y);
+				let rows = (turned / palette::ROW_HEIGHT).trunc();
+				turned -= rows * palette::ROW_HEIGHT;
+				if rows != 0.0 {
+					ctx.with(move |shell: &mut Shell| {
+						if let Some(palette) = shell.layers.palette_mut() {
+							palette.scroll(-rows as isize);
+						}
+					})
+					.await;
 				}
 			},
 			_ = when(leaving.as_ref().map(|page| page.slide.settled())).fuse() => {
@@ -1779,15 +1838,18 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		| palette::Kind::ToggleSnap
 		| palette::Kind::ToggleSnapGrid => [hex(0x7FE3E0, 1.0), hex(0x2BA8A4, 1.0)],
 		palette::Kind::MainScreen => [ACCENT_LIGHT, ACCENT],
-		palette::Kind::Replace => [hex(0xFF9BA0, 1.0), DANGER],
+		palette::Kind::Import(Answer::Replace | Answer::Failures | Answer::Failed(_)) => [hex(0xFF9BA0, 1.0), DANGER],
+		palette::Kind::Import(Answer::Start(_)) => [ACCENT_LIGHT, ACCENT],
+		palette::Kind::Import(Answer::Ask) => [hex(0xFFD27A, 1.0), hex(0xF5A524, 1.0)],
+		palette::Kind::Import(Answer::Slot(_) | Answer::Use(_)) => [hex(0x8CC4FF, 1.0), hex(0x3D8BE0, 1.0)],
+		palette::Kind::Import(Answer::Back | Answer::Unused) => [hex(0xB9BCC4, 1.0), hex(0x6E737C, 1.0)],
 		palette::Kind::Create(icons::NEW_MATERIAL | icons::NEW_VARIANT) => [hex(0xF29BD4, 1.0), hex(0xD9539F, 1.0)],
 		palette::Kind::ImportAsset
 		| palette::Kind::Reimport
 		| palette::Kind::NewLevel
 		| palette::Kind::Create(_)
 		| palette::Kind::Folder
-		| palette::Kind::Review(_)
-		| palette::Kind::OtherFolder
+		| palette::Kind::Import(_)
 		| palette::Kind::BrowseGym
 		| palette::Kind::Gym
 		| palette::Kind::Waypoint(_)
@@ -1858,10 +1920,11 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, pinned: bool) {
 						let entity = shell.scene.iter().find(|entity| entity.handle == handle)?;
 						let personal = shell.personal.contains(&handle);
 						let locked = shell.is_locked(handle);
-						Some((entity.label().to_string(), entity.kind.clone(), entity.icon(), personal, locked))
+						let color = if entity.name.is_empty() { MUTED } else { TEXT };
+						Some((entity.label().to_string(), color, entity.kind.clone(), entity.icon(), personal, locked))
 					})
 					.await;
-				if let Some((name, type_name, purpose, personal, locked)) = names {
+				if let Some((name, color, type_name, purpose, personal, locked)) = names {
 					if marked.as_ref().is_none_or(|(shown, _)| *shown != purpose) {
 						if let Some((_, mut old)) = marked.take() {
 							old.remove().await;
@@ -1871,7 +1934,7 @@ async fn row(ctx: &mut EvaluationContext<Shell>, handle: Handle, pinned: bool) {
 						kit::badge(&mut place, &icon, ICON_SIZE, entity_tint(purpose)).await;
 						marked = Some((purpose, place));
 					}
-					label.update_text(|t| t.content(&name)).await;
+					label.update_text(|t| t.content(&name).style([solid(color)])).await;
 					// The type shows beside the name only when it says something the name doesn't.
 					let type_name = if type_name != name { type_name.as_str() } else { "" };
 					let mut detail = String::new();
@@ -2466,9 +2529,7 @@ async fn name_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
 		let count = shell.selection_count();
 		match count {
 			0 => None,
-			1 => shell
-				.selection()
-				.map(|entity| Ok((entity.handle, entity.label().to_owned(), entity.name.clone()))),
+			1 => shell.selection().map(|entity| Ok((entity.handle, entity.name.clone()))),
 			many => Some(Err(many)),
 		}
 	});
@@ -2480,13 +2541,14 @@ async fn name_field(ctx: &mut EvaluationContext<Shell>, width: f32) {
 		let state = current.latest().cloned().flatten();
 		if !clicked {
 			match &state {
-				Some(Ok((_, label, _))) => field.show(label, TEXT).await,
+				Some(Ok((_, name))) if name.is_empty() => field.show(super::scene::UNNAMED, MUTED).await,
+				Some(Ok((_, name))) => field.show(name, TEXT).await,
 				Some(Err(count)) => field.show(&format!("{count} entities"), MUTED).await,
 				None => field.show("–", TEXT).await,
 			}
 			continue;
 		}
-		let Some(Ok((entity, _, name))) = state else {
+		let Some(Ok((entity, name))) = state else {
 			continue;
 		};
 		if let Some(typed) = field
@@ -2542,6 +2604,8 @@ pub(super) async fn setting_field_with_caption(
 		c.label(setting.label)
 	})
 	.await;
+
+	field.set_scrubbing(true).await;
 
 	// The selected entities when the pointer pressed, which a scrub measures from, and each entity's value then.
 	let mut pressed: Vec<(SceneEntity, Option<f32>)> = Vec::new();
@@ -2742,7 +2806,7 @@ async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 		.await;
 	options
 		.element("snap_step")
-		.component(async |ctx| snap_step_button(ctx).await)
+		.component(async |ctx| snap_step_field(ctx).await)
 		.await;
 	options
 		.element("space_toggle")
@@ -3004,21 +3068,51 @@ async fn toggle_bars(button: &mut EvaluationContext<Shell>) -> [EvaluationContex
 	]
 }
 
-/// Step-size cycler inside [`toolbar`] showing and cycling the active tool's snap increment.
-async fn snap_step_button(ctx: &mut EvaluationContext<Shell>) {
-	let mut button = kit::Button::declare(ctx, "button", kit::Look::Quiet(TEXT), kit::Face::Label("1 m"), |c| {
-		c.width(OPTION_WIDTH.into()).height(OPTION_HEIGHT.into())
+/// Field inside [`toolbar`] showing the active tool's snap step, which a drag or a typed one changes.
+async fn snap_step_field(ctx: &mut EvaluationContext<Shell>) {
+	let mut field = kit::Field::declare(ctx, "well", OPTION_WIDTH, true, TextRole::Value, None, |c| {
+		c.label("Snap step")
 	})
 	.await;
-	let mut label = ctx.proactive(|shell: &Shell| shell.snap.step_label(shell.active_tool()));
+	field.set_scrubbing(true).await;
+	// The tool whose step the pointer pressed, and the step then, which a drag measures from.
+	let mut pressed = None;
+	let mut current = ctx.proactive(|shell: &Shell| (shell.active_tool(), shell.snap));
 	loop {
-		let now = select! {
-			_ = button.clicked() => None,
-			label = label.next() => Some(*label),
+		let event = select! {
+			event = field.scrub() => Some(event),
+			_ = current.next() => None,
 		};
-		match now {
-			None => ctx.with(|shell: &mut Shell| shell.queue(ShellAction::CycleSnapStep)).await,
-			Some(text) => button.set_label(text).await,
+		match event {
+			Some(kit::Scrub::Pressed) => {
+				pressed = Some(
+					ctx.with(|shell: &mut Shell| (shell.active_tool(), shell.snap.step(shell.active_tool())))
+						.await,
+				);
+			}
+			Some(kit::Scrub::Dragged(across)) => {
+				if let Some((tool, start)) = pressed {
+					let step = SnapConfig::dragged_step(tool, start, across);
+					ctx.with(move |shell: &mut Shell| shell.queue(ShellAction::SetSnapStep(tool, step)))
+						.await;
+				}
+			}
+			Some(kit::Scrub::Released) => pressed = None,
+			Some(kit::Scrub::Clicked) => {
+				if let Some((tool, _)) = pressed.take()
+					&& let Some(typed) = field.type_text(typing).await
+					&& let Some(step) = SnapConfig::parse_step(tool, &typed)
+				{
+					ctx.with(move |shell: &mut Shell| shell.queue(ShellAction::SetSnapStep(tool, step)))
+						.await;
+				}
+			}
+			Some(kit::Scrub::Linked) => {}
+			None => {
+				if let Some(&(tool, snap)) = current.latest() {
+					field.show(&snap.step_label(tool), TEXT).await;
+				}
+			}
 		}
 	}
 }
@@ -3294,6 +3388,40 @@ mod tests {
 	}
 
 	#[test]
+	fn a_search_has_a_button_that_clears_it() {
+		use crate::editor::views::layers::Layer;
+		use crate::simulation::time::MediaTime;
+		use crate::ui::{Engine, Size, UiPoint};
+
+		let size = Size::new(800, 600);
+		let allocator = bumpalo::Bump::new();
+		let mut shell = super::Shell::new(size, super::icons::defaults());
+		shell.layers.push(Layer::Scene);
+		let mut engine = Engine::with_context(shell);
+		engine.mount(async |ctx| super::shell(ctx).await);
+		let settle = |engine: &mut Engine<super::Shell>| {
+			for _ in 0..25 {
+				engine.advance_clock(MediaTime::from_seconds_f32(0.05));
+				engine.evaluate(size, &allocator);
+			}
+		};
+		// Where the button is at the end of the field, which covers it only while there's a search to clear.
+		let [x, y] = [super::INSET + super::CONTENT_WIDTH - 14.0, 600.0 - super::SEARCH_HEIGHT * 0.5];
+		let at = UiPoint::new(x * 2.0 / size.x() - 1.0, 1.0 - y * 2.0 / size.y());
+		settle(&mut engine);
+		let well = engine.hit(at).expect("the search field is there");
+		engine.ctx_mut().search = "camera".to_owned();
+		settle(&mut engine);
+		assert_ne!(engine.hit(at), Some(well), "the button is over the field");
+		engine.pointer_moved(at);
+		engine.pointer_pressed(at);
+		engine.pointer_released(at);
+		settle(&mut engine);
+		assert_eq!(engine.ctx().search, "");
+		assert_eq!(engine.hit(at), Some(well), "the button left with the search");
+	}
+
+	#[test]
 	fn the_scene_list_turns_slim_beside_a_selection_and_opens_while_the_pointer_is_on_it() {
 		use crate::editor::scene::SceneEntity;
 		use crate::editor::views::layers::Layer;
@@ -3479,7 +3607,7 @@ mod tests {
 		click(&mut engine, rotate);
 		assert_eq!(engine.ctx().tool, super::Tool::Rotate);
 		let step = engine.ctx().snap.step_label(super::Tool::Rotate);
-		assert!(middle(&mut engine, step).is_some());
+		assert!(middle(&mut engine, &step).is_some());
 		click(&mut engine, grid);
 		assert_eq!(engine.ctx().pending.len(), 1, "Rotate has no grid to switch");
 	}
@@ -3653,13 +3781,10 @@ mod tests {
 			frames
 		};
 		let ask = |engine: &mut Engine<super::Shell>, step: Step| {
-			let folders = vec!["/".to_owned(), "props/".to_owned()];
 			let import = Import {
-				assets: Vec::new(),
-				files: files.clone(),
-				holds: String::new(),
-				folders,
+				folders: vec!["/".to_owned(), "props/".to_owned()],
 				step,
+				..Import::new(files.clone())
 			};
 			let entries = crate::editor::import::choices(&import);
 			let layers = &mut engine.ctx_mut().layers;

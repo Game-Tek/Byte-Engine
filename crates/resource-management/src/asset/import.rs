@@ -17,7 +17,7 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-pub use discovery::{ImportPlan, TextureChoice};
+pub use discovery::{ImportPlan, TextureSlot, is_stage, is_texture};
 
 use super::{
 	ResourceId,
@@ -64,25 +64,51 @@ pub struct Held {
 /// Return one from [`AssetHandler::outline`](super::handler::AssetHandler::outline).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outline {
-	/// Material names declared by this source, for the expanded import details.
-	pub materials: Vec<String>,
+	/// The materials a mesh draws with that the file gives no textures, which images beside it can fill. See [`plain`].
+	pub plain: Vec<String>,
 	pub holds: Vec<Held>,
 	/// The files its bake reads, by the paths it names them by, relative to its own folder.
 	pub files: Vec<String>,
 }
 
-/// The primary files a drop identifies, each paired with its summary or a problem to show before importing.
-pub type DropCheck = Vec<(PathBuf, Result<(FileCheck, ImportPlan), String>)>;
+/// The names among `materials`, each with whether it draws with a texture, that name exactly one, which draws with none.
+/// Settings bind a material by its name, so one that shares it can't get textures of its own.
+pub(crate) fn plain<'a>(materials: impl Iterator<Item = (Option<&'a str>, bool)>) -> Vec<String> {
+	let materials: Vec<_> = materials.collect();
+	let only = |name| materials.iter().filter(|(other, _)| *other == Some(name)).count() == 1;
+	(materials.iter())
+		.filter(|(_, textured)| !textured)
+		.filter_map(|(name, _)| *name)
+		.filter(|name| !name.is_empty() && *name != "*" && only(name))
+		.map(str::to_owned)
+		.collect()
+}
+
+/// The `DropCheck` struct says what a drop makes, so a tool can show it before anything is copied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DropCheck {
+	/// Each asset by its file, or why it can't be added.
+	pub assets: Vec<(PathBuf, Result<(FileCheck, ImportPlan), String>)>,
+	/// Every file in the drop, in order, also those that no asset uses.
+	pub files: Vec<PathBuf>,
+}
+
+/// The `Selection` struct is what the user chose for an asset, kept to add a changed file the same way again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Selection {
+	pub levels: Vec<String>,
+	/// Each filled slot's material and role, with its image.
+	pub textures: Vec<(String, String, PathBuf)>,
+}
 
 /// The `FileCheck` struct tells the user what a file outside the project holds, before they pick a folder for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileCheck {
-	/// Distinct material names across the model and its selected levels.
-	pub materials: Vec<String>,
 	pub holds: Vec<Held>,
 	/// The bytes the file takes with [`Self::files`].
 	pub bytes: u64,
-	/// The files that come with it, by their paths relative to its folder.
+	/// The detail levels and the files it names, by their paths relative to its folder.
 	pub files: Vec<String>,
 }
 
@@ -128,20 +154,31 @@ impl AssetManager {
 	/// Reads the file at `file`, from outside the project, and checks that the files it names are there. Writes nothing,
 	/// and fails for a file [`Self::import_file`] couldn't add to any folder, which is what to call next.
 	pub async fn check_file(&self, file: &Path) -> Result<FileCheck, String> {
-		self.check_group(&mut ImportPlan::for_file(file).await?, &mut archive::Source::default())
-			.await
+		let plan = ImportPlan::for_file(file).await?;
+		Ok(self.review(plan, &mut archive::Source::default()).await?.0)
 	}
 
-	/// Checks every level's explicit references and counts shared files only once.
-	async fn check_group(&self, group: &mut ImportPlan, source: &mut archive::Source) -> Result<FileCheck, String> {
+	/// Checks `plan` and gives the images beside it their slots.
+	async fn review(&self, mut plan: ImportPlan, source: &mut archive::Source) -> Result<(FileCheck, ImportPlan), String> {
+		let (mut check, plain) = self.check_group(&plan, source).await?;
+		plan.assign(&plain, &check.files);
+		for (_, image) in plan.chosen() {
+			check.bytes += source.size(image).await?;
+		}
+		Ok((check, plan))
+	}
+
+	/// Checks every level's explicit references and counts shared files only once. Returns the
+	/// [plain](Outline::plain) materials with it.
+	async fn check_group(&self, group: &ImportPlan, source: &mut archive::Source) -> Result<(FileCheck, Vec<String>), String> {
 		let file = &group.file;
 		let (name, handler) = self.importer(file)?;
 		let mut check = FileCheck {
-			materials: Vec::new(),
 			holds: Vec::new(),
 			bytes: source.size(file).await?,
 			files: Vec::new(),
 		};
+		let mut plain = Vec::new();
 		let mut seen = HashSet::from([name.clone()]);
 		// The files to read for the ones they name, each with the file on disk.
 		let mut unread = vec![(name.clone(), file.to_path_buf())];
@@ -160,7 +197,6 @@ impl AssetManager {
 			let outline = handler
 				.outline(ResourceId::new(&namer), &bytes)
 				.map_err(|problem| format!("'{}' was not added. {problem}", path.display()))?;
-			check.materials.extend(outline.materials);
 			for named in outline.files {
 				let Some(relative) = path_beside(&namer, &named) else {
 					return Err(format!(
@@ -181,10 +217,9 @@ impl AssetManager {
 			}
 			if namer == name {
 				check.holds = outline.holds;
+				plain = outline.plain;
 			}
 		}
-		check.materials.sort_unstable();
-		check.materials.dedup();
 		let included = group.levels.iter().filter(|(_, enabled)| *enabled).count();
 		if included > 0 {
 			check.holds.push(Held {
@@ -193,17 +228,7 @@ impl AssetManager {
 				many: "detail levels",
 			});
 		}
-		// A texture the model names is required. Never offer to exclude or replace it by filename.
-		group
-			.maps
-			.retain(|map| !map.candidates().iter().any(|path| seen.contains(path)));
-		for (_, map) in group.selected_maps() {
-			if seen.insert(map.to_owned()) {
-				check.bytes += source.size(&file.with_file_name(map)).await?;
-				check.files.push(map.to_owned());
-			}
-		}
-		Ok(check)
+		Ok((check, plain))
 	}
 
 	/// Copies the file at `file` into `folder`, as `/` or a folder ID such as `props/`, with the files it names, which
@@ -214,20 +239,25 @@ impl AssetManager {
 	/// binding get editable variants beside the model. Reimport keeps existing bindings and variant edits. Next,
 	/// request the returned ID, which bakes the asset.
 	pub async fn import_file(&self, file: &Path, folder: &str, replace: bool) -> Result<FileImport, String> {
-		self.import_plan(ImportPlan::for_file(file).await?, folder, replace).await
+		let plan = ImportPlan::for_file(file).await?;
+		let (_, plan) = self.review(plan, &mut archive::Source::default()).await?;
+		self.import_plan(plan, folder, replace).await
 	}
 
-	/// Copies the reviewed selection. Recheck required dependencies without rediscovering optional files.
-	pub async fn import_plan(&self, mut group: ImportPlan, folder: &str, replace: bool) -> Result<FileImport, String> {
+	/// Copies what `group` says into `folder`, as [`Self::import_file`] does, after checking again that it's all there.
+	pub async fn import_plan(&self, group: ImportPlan, folder: &str, replace: bool) -> Result<FileImport, String> {
 		let mut source = archive::Source::for_plan(&group).await?;
-		let needed = self.check_group(&mut group, &mut source).await?.files;
+		let needed = self.check_group(&group, &mut source).await?.0.files;
+		for (_, image) in group.chosen() {
+			source.size(image).await?;
+		}
 		let file = &group.file;
 		let (name, _) = self.importer(file)?;
 		let sources = self.sources().await?;
 		// Names that differ only in case are one file on macOS and Windows. An asset that's there under one keeps it,
 		// since its settings and the levels that use it name that ID.
 		let existing = |target: &str| sources.iter().find(|id| id.eq_ignore_ascii_case(target)).cloned();
-		let id = format!("{}{name}", folder.strip_prefix('/').unwrap_or(folder));
+		let id = format!("{}{}{name}", folder.strip_prefix('/').unwrap_or(folder), group.folder);
 		let id = existing(&id).unwrap_or(id);
 
 		// The file itself goes last, so a bake that starts as soon as it appears finds the rest.
@@ -243,6 +273,13 @@ impl AssetManager {
 				(target, file.with_file_name(path))
 			})
 			.collect();
+		for (_, image) in group.chosen() {
+			let target = ResourceId::new(&id).resolve_relative(&group.beside(image));
+			// One image can fill several slots.
+			if !targets.iter().any(|(known, _)| *known == target) {
+				targets.push((target, image.to_owned()));
+			}
+		}
 		targets.push((id.clone(), file.to_path_buf()));
 
 		let mut taken = Vec::new();
@@ -316,29 +353,34 @@ impl AssetManager {
 				Some(serde_json::json!(pattern)),
 			));
 		}
-		// Only an unbound, single-material model has a clear destination for a loose texture set.
-		let loose = if variants.is_empty()
-			&& group.selected_maps().next().is_some()
-			&& let [material] = model.materials.as_slice()
-			&& material.binding == super::ModelMaterialBinding::Generated
-			&& let Some(key) = material.name.as_ref().filter(|name| *name != "*")
-		{
-			let variables: Vec<_> = group
-				.selected_maps()
-				.map(|(role, file)| serde_json::json!({"name": role, "value": format!("{folder}{file}")}))
+		// The images in a material's slots make a variant of the standard surface for it.
+		let mut plain: Vec<&str> = group.chosen().map(|(slot, _)| slot.material()).collect();
+		plain.dedup();
+		let bound = |material: &str| {
+			let generated = |m: &super::ModelMaterial| {
+				m.name.as_deref() == Some(material) && m.binding == super::ModelMaterialBinding::Generated
+			};
+			model.materials.iter().any(generated) && !variants.iter().any(|variant| variant.key == material)
+		};
+		plain.retain(|material| bound(material));
+		let filled = plain.into_iter().map(|material| {
+			let slots = || group.chosen().filter(|(slot, _)| slot.material() == material);
+			let variables: Vec<_> = slots()
+				.map(|(slot, image)| {
+					let value = ResourceId::new(id).resolve_relative(&group.beside(image));
+					serde_json::json!({"name": slot.parameter(image), "value": value})
+				})
 				.collect();
 			let mut source = serde_json::json!({"parent": "byte_engine/rendering/standard.bema", "variables": variables});
-			if group.selected_maps().any(|(role, _)| role == "opacity") {
+			if slots().any(|(slot, _)| slot.role() == "opacity") {
 				source["alpha_mode"] = serde_json::json!("Mask");
 				// Megascans vegetation variants use a shared cutout atlas on thin leaf cards.
-				if group.shared_atlas {
+				if group.shared.is_some() {
 					source["double_sided"] = serde_json::json!(true);
 				}
 			}
-			Some((key.as_str(), source))
-		} else {
-			None
-		};
+			(material, source)
+		});
 		// Authored texture slots keep the graph and ordering provided by the model.
 		let authored = variants.iter().map(|variant| {
 			let variables: Vec<_> = variant
@@ -354,7 +396,7 @@ impl AssetManager {
 				serde_json::json!({"parent": variant.parent, "variables": variables}),
 			)
 		});
-		for (key, source) in authored.chain(loose) {
+		for (key, source) in authored.chain(filled) {
 			// A name shared by several materials cannot select their distinct textures.
 			let matches = model.materials.iter().filter(|m| m.name.as_deref() == Some(key));
 			if key == "*" || matches.count() != 1 {
@@ -589,6 +631,13 @@ mod tests {
 		}
 	}
 
+	/// The filled slots of `plan`, each with the name of its image.
+	fn filled(plan: &ImportPlan) -> Vec<(&str, &str)> {
+		plan.chosen()
+			.map(|(slot, image)| (slot.role(), image.file_name().unwrap().to_str().unwrap()))
+			.collect()
+	}
+
 	/// Build an ordinary compressed export with the same relative names as a downloaded bundle.
 	fn bundle(project: &Project, entries: &[(&str, &[u8])]) -> PathBuf {
 		use std::io::Write;
@@ -620,16 +669,21 @@ mod tests {
 				("plants/other_4K_Normal.png", &png),
 			],
 		);
-		let mut assets = project.assets.check_drop(&path).await.unwrap();
-		assert_eq!(assets.len(), 2);
+		let DropCheck { mut assets, files } = project.assets.check_drop(&path).await.unwrap();
+		assert_eq!((assets.len(), files.len()), (2, 7), "the files no asset uses are listed too");
 		assert!(project.sources().await.is_empty());
 		let (_, second) = assets.pop().unwrap().1.unwrap();
 		let (_, first) = assets.pop().unwrap().1.unwrap();
 		assert_eq!(first.levels(), &[("uddmcgbia_VarA_LOD1.fbx".into(), true)]);
 		assert!(second.levels().is_empty());
-		assert_eq!(first.textures(), second.textures());
-		assert_eq!(first.textures().len(), 2);
-		assert_eq!(first.textures()[0].selected(), Some("uddmcgbia_4K_Basecolor.png"));
+		assert_eq!(first.slots(), second.slots());
+		assert_eq!(
+			filled(&first),
+			[
+				("base_color", "uddmcgbia_4K_Basecolor.png"),
+				("opacity", "uddmcgbia_4K_Opacity.png")
+			]
+		);
 		let FileImport::Added { id, created, .. } = project.assets.import_plan(first, "plants/", false).await.unwrap() else {
 			panic!()
 		};
@@ -652,9 +706,19 @@ mod tests {
 			("objects/Leaf_RMA.png", pixels),
 		]);
 		let path = pack(b"original");
-		let (_, mut plan) = project.assets.check_drop(&path).await.unwrap().remove(0).1.unwrap();
-		assert_eq!(plan.textures()[0].selected(), None);
-		assert!(plan.restore_selection(&["Leaf_RMA.png".into()]));
+		let (_, mut plan) = project.assets.check_drop(&path).await.unwrap().assets.remove(0).1.unwrap();
+		let packed = plan.slots().iter().position(|slot| slot.role() == "packed").unwrap();
+		assert!(plan.slots()[packed].asks(), "nothing tells which of the two is right");
+		assert_eq!(plan.slots()[packed].chosen(), None);
+		let rma = plan.slots()[packed]
+			.matches()
+			.iter()
+			.find(|image| image.ends_with("Leaf_RMA.png"))
+			.cloned();
+		plan.choose(packed, rma);
+		let selection = plan.selection();
+		let (_, mut plan) = project.assets.check_drop(&path).await.unwrap().assets.remove(0).1.unwrap();
+		assert!(plan.restore(&selection), "the choice is taken again");
 		let FileImport::Added { created, .. } = project.assets.import_plan(plan.clone(), "plants/", false).await.unwrap()
 		else {
 			panic!("first import must succeed");
@@ -673,6 +737,86 @@ mod tests {
 		));
 		assert_eq!(project.assets.read_source(variant).await.unwrap(), edited);
 		assert_eq!(project.assets.read_source("plants/Leaf_RMA.png").await.unwrap(), b"updated");
+	}
+
+	/// A glTF triangle per name in `materials`, each drawn with its own material that has no textures.
+	fn painted(materials: &[&str]) -> String {
+		let primitives: Vec<_> = (0..materials.len())
+			.map(|material| json!({ "attributes": { "POSITION": 0 }, "material": material }))
+			.collect();
+		let mut source: serde_json::Value = serde_json::from_slice(&model("shared.bin", "unused.png", &["Kit"])).unwrap();
+		source["buffers"][0]["uri"] = json!(format!("data:application/octet-stream;base64,{}", "A".repeat(48)));
+		source["images"] = json!([]);
+		source["materials"] = materials.iter().map(|name| json!({ "name": name })).collect();
+		source["meshes"][0]["primitives"] = json!(primitives);
+		source.to_string()
+	}
+
+	#[crate::r#async::test]
+	async fn images_go_on_the_material_their_name_says() {
+		let project = Project::new("materials");
+		let file = project.export("Kit.gltf", painted(&["Oak", "Iron"]));
+		for name in [
+			"Oak_Albedo.png",
+			// The standard material takes the base color, so nothing has to be asked.
+			"Oak_Diffuse.png",
+			"Kit_Iron_Albedo.png",
+			"Iron_ORM.png",
+			"Kit_Normal.png",
+			"Brass_Albedo.png",
+		] {
+			project.export(name, "png");
+		}
+		let (_, plan) = project.assets.check_drop(&file).await.unwrap().assets.remove(0).1.unwrap();
+		let taken: Vec<_> = plan
+			.chosen()
+			.map(|(slot, image)| (slot.material(), slot.role(), image.file_name().unwrap().to_str().unwrap()))
+			.collect();
+		// What's named after the whole model could go on either, so neither takes it.
+		assert_eq!(
+			taken,
+			[
+				("Oak", "base_color", "Oak_Albedo.png"),
+				("Iron", "base_color", "Kit_Iron_Albedo.png"),
+				("Iron", "packed", "Iron_ORM.png"),
+			]
+		);
+		let FileImport::Added { id, created, .. } = project.assets.import_plan(plan, "props/", false).await.unwrap() else {
+			panic!("the folder is empty");
+		};
+		assert!(!created.contains(&"props/Kit_Normal.png".to_owned()), "{created:?}");
+		let model = project.assets.model(&id, &[]).await.unwrap();
+		for (material, image) in [("Oak", "props/Oak_Albedo.png"), ("Iron", "props/Kit_Iron_Albedo.png")] {
+			let material = model
+				.materials
+				.iter()
+				.find(|other| other.name.as_deref() == Some(material))
+				.unwrap();
+			let crate::asset::ModelMaterialBinding::Variant(path) = &material.binding else {
+				panic!("{material:?} must draw with its images");
+			};
+			let source: serde_json::Value = serde_json::from_slice(&project.assets.read_source(path).await.unwrap()).unwrap();
+			assert_eq!(source["variables"][0], json!({ "name": "base_color", "value": image }));
+		}
+	}
+
+	#[crate::r#async::test]
+	async fn files_of_one_name_keep_the_folders_they_came_in() {
+		let project = Project::new("folders");
+		for folder in ["a", "b"] {
+			std::fs::create_dir_all(project.directory.join("export/pack").join(folder)).unwrap();
+			project.export(&format!("pack/{folder}/Rock.gltf"), painted(&[folder]));
+		}
+		let dropped = project
+			.assets
+			.check_drop(&project.directory.join("export/pack"))
+			.await
+			.unwrap();
+		for (_, asset) in dropped.assets {
+			let imported = project.assets.import_plan(asset.unwrap().1, "props/", false).await.unwrap();
+			assert!(matches!(imported, FileImport::Added { .. }), "{imported:?}");
+		}
+		assert_eq!(project.sources().await, ["props/a/Rock.gltf", "props/b/Rock.gltf"]);
 	}
 
 	#[crate::r#async::test]
@@ -773,7 +917,6 @@ mod tests {
 		assert_eq!(
 			summary,
 			FileCheck {
-				materials: Vec::new(),
 				holds: vec![Held { count: 2, one: "mesh", many: "meshes" }],
 				bytes,
 				files: vec!["kit.bin".into(), "textures/wood.png".into()],
@@ -916,19 +1059,19 @@ mod tests {
 		] {
 			project.export(name, &png);
 		}
-		let folder = project.assets.check_drop(fine.parent().unwrap()).await.unwrap();
+		let folder = project.assets.check_drop(fine.parent().unwrap()).await.unwrap().assets;
 		assert_eq!(folder.len(), 1);
 		assert_eq!(folder[0].0, fine);
-		assert_eq!(folder, project.assets.check_drop(&coarse).await.unwrap());
+		assert_eq!(folder, project.assets.check_drop(&coarse).await.unwrap().assets);
 		let (check, original) = folder[0].1.as_ref().unwrap();
-		assert_eq!(check.files.len(), 7);
-		assert!(check.files.contains(&"Fern_LOD1.FBX".to_owned()));
-		// The reviewed selection wins over a fresh scan, including a choice between resolutions.
+		assert_eq!(check.files, ["Fern_LOD1.FBX"]);
+		// Of two sizes of one image the larger is taken, and the user's choice wins over it.
+		assert!(filled(original).contains(&("emission", "Fern_4K_Emissive.png")));
 		let mut plan = original.clone();
 		plan.toggle_level(0);
-		let emission = plan.textures().iter().position(|map| map.role() == "emission").unwrap();
-		plan.cycle_texture(emission);
-		let chosen = plan.textures()[emission].selected().unwrap().to_owned();
+		let emission = plan.slots().iter().position(|slot| slot.role() == "emission").unwrap();
+		plan.choose(emission, Some(fine.with_file_name("Fern_2K_Emissive.png")));
+		let chosen = "Fern_2K_Emissive.png";
 		let FileImport::Added { id, created, .. } = project.assets.import_plan(plan, "review/", false).await.unwrap() else {
 			panic!("the destination is empty");
 		};
@@ -960,6 +1103,7 @@ mod tests {
 			bound,
 			[
 				"plants/Fern_4K_Albedo.png",
+				"plants/Fern_4K_Emissive.png",
 				"plants/Fern_AO.png",
 				"plants/Fern_Metallic.png",
 				"plants/Fern_Opacity.png",

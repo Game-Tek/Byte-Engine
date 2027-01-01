@@ -103,8 +103,10 @@ handlers name:
 - `AssetHandler::outline` reads one file, and returns what it holds and the paths of the files its bake reads. Return the
   paths as the file writes them. The asset manager resolves them, refuses any outside the file's folder, and reads each
   one with an importable extension of the same handler, such as an OpenUSD layer, for more.
-- Refuse a file in `outline` that could never bake, when finding out is cheap. The user then hears it before picking a
-  folder.
+- `Outline::plain` names the materials that the file gives no textures. `AssetManager::check_drop` offers them the
+  images beside the file by [name](/docs/reference/assets#matching-maps).
+- Refuse a file in `outline` that could never bake, when finding out is cheap. The user then hears it before anything is
+  copied.
 
 Add a new format to the table in [Files from outside a project](/docs/reference/assets#files-from-outside-a-project).
 

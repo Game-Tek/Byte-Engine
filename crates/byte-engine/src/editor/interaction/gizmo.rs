@@ -42,27 +42,13 @@ const MIN_STRETCH_PIXELS: f32 = 10.0;
 const MIN_STRETCH: f32 = 0.01;
 /// The steps a snapped drag moves, turns, and scales by: Blender's increments, a metre, five degrees, and a tenth.
 const MOVE_STEP: f32 = 1.0;
+const TURN_STEP: f32 = 5.0;
 const SCALE_STEP: f32 = 0.1;
 /// How much finer the steps of a [`Snap::Fine`] drag are.
 const FINE: f32 = 0.1;
 
-/// Selectable Move snap increments (meters) and their compact toolbar labels.
-pub(crate) const MOVE_STEPS: [(f32, &str); 5] = [
-	(0.1, "0.1 m"),
-	(0.25, "0.25 m"),
-	(0.5, "0.5 m"),
-	(MOVE_STEP, "1 m"),
-	(2.0, "2 m"),
-];
-/// Selectable Rotate snap increments (degrees) and their compact toolbar labels.
-pub(crate) const TURN_STEPS: [(f32, &str); 4] = [(5.0, "5°"), (15.0, "15°"), (45.0, "45°"), (90.0, "90°")];
-/// Selectable Scale snap increments and their compact toolbar labels.
-pub(crate) const SCALE_STEPS: [(f32, &str); 4] = [
-	(SCALE_STEP, "0.1×"),
-	(0.25, "0.25×"),
-	(0.5, "0.5×"),
-	(1.0, "1×"),
-];
+/// How far the pointer drags the toolbar's step to double it, in layout units.
+const STEP_DOUBLING: f32 = 60.0;
 
 /// The `SnapGrid` enum names where the steps of a snapped Move drag are counted from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,8 +74,7 @@ impl SnapGrid {
 /// Persistent gizmo snapping configuration edited from the toolbar or command palette, and saved in
 /// [`PersistentState`](crate::editor::persistence::PersistentState).
 ///
-/// It holds step sizes instead of places in the preset lists, so a saved step keeps its size when a list changes. A
-/// step that isn't a preset counts as the nearest one.
+/// A step out of its tool's range, which only a saved file can hold, counts as the nearest one in it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SnapConfig {
@@ -97,11 +82,11 @@ pub(crate) struct SnapConfig {
 	pub(crate) enabled: bool,
 	/// The grid Move drags snap to.
 	pub(crate) grid: SnapGrid,
-	/// The Move step, in meters, from [`MOVE_STEPS`].
+	/// The Move step, in meters.
 	move_step: f32,
-	/// The Rotate step, in degrees, from [`TURN_STEPS`].
+	/// The Rotate step, in degrees.
 	turn_step: f32,
-	/// The Scale step, from [`SCALE_STEPS`].
+	/// The Scale step, as a factor.
 	scale_step: f32,
 }
 
@@ -111,52 +96,77 @@ impl Default for SnapConfig {
 			enabled: false,
 			grid: SnapGrid::default(),
 			move_step: MOVE_STEP,
-			turn_step: TURN_STEPS[0].0,
+			turn_step: TURN_STEP,
 			scale_step: SCALE_STEP,
 		}
 	}
 }
 
-/// Returns the index of the preset in `steps` nearest to `step`.
-fn nearest_preset(steps: &[(f32, &str)], step: f32) -> usize {
-	let distance = |index: &usize| (steps[*index].0 - step).abs();
-	(0..steps.len())
-		.min_by(|a, b| distance(a).total_cmp(&distance(b)))
-		.unwrap_or(0)
+/// The `StepRule` struct says which steps a tool's drags can snap to, and how the toolbar shows and changes them.
+struct StepRule {
+	/// The smallest and the largest step.
+	range: [f32; 2],
+	/// What a step dragged in the toolbar is a multiple of, so a drag lands on round steps. A typed one needn't be.
+	round: f32,
+	/// What follows the step in the toolbar.
+	unit: &'static str,
+}
+
+impl StepRule {
+	fn of(tool: Tool) -> Self {
+		let (range, round, unit) = match tool {
+			Tool::Move => ([0.01, 1000.0], 0.05, " m"),
+			Tool::Rotate => ([0.1, 180.0], 1.0, "°"),
+			Tool::Scale => ([0.01, 10.0], 0.05, "×"),
+		};
+		Self { range, round, unit }
+	}
+
+	fn clamp(&self, step: f32) -> f32 {
+		step.clamp(self.range[0], self.range[1])
+	}
 }
 
 impl SnapConfig {
-	/// Returns `tool`'s presets and the index of the one in effect.
-	fn preset(self, tool: Tool) -> (&'static [(f32, &'static str)], usize) {
-		let (steps, step): (&'static [_], f32) = match tool {
-			Tool::Move => (&MOVE_STEPS, self.move_step),
-			Tool::Rotate => (&TURN_STEPS, self.turn_step),
-			Tool::Scale => (&SCALE_STEPS, self.scale_step),
+	/// Returns `tool`'s step: meters for Move, degrees for Rotate, and a factor for Scale.
+	pub(crate) fn step(self, tool: Tool) -> f32 {
+		let step = match tool {
+			Tool::Move => self.move_step,
+			Tool::Rotate => self.turn_step,
+			Tool::Scale => self.scale_step,
 		};
-		(steps, nearest_preset(steps, step))
+		StepRule::of(tool).clamp(step)
 	}
 
-	/// Returns `tool`'s step in effect: meters for Move, degrees for Rotate, and a factor for Scale.
-	fn step(self, tool: Tool) -> f32 {
-		let (steps, index) = self.preset(tool);
-		steps[index].0
-	}
-
-	/// Returns the compact toolbar label for `tool`'s active snap step.
-	pub(crate) fn step_label(self, tool: Tool) -> &'static str {
-		let (steps, index) = self.preset(tool);
-		steps[index].1
-	}
-
-	/// Advances the step preset for `tool`, wrapping back to the first preset.
-	pub(crate) fn cycle_step(&mut self, tool: Tool) {
-		let (steps, index) = self.preset(tool);
-		let next = steps[(index + 1) % steps.len()].0;
+	/// Makes `tool` snap to `step`, or to the nearest one it can.
+	pub(crate) fn set_step(&mut self, tool: Tool, step: f32) {
+		let step = StepRule::of(tool).clamp(step);
 		match tool {
-			Tool::Move => self.move_step = next,
-			Tool::Rotate => self.turn_step = next,
-			Tool::Scale => self.scale_step = next,
+			Tool::Move => self.move_step = step,
+			Tool::Rotate => self.turn_step = step,
+			Tool::Scale => self.scale_step = step,
 		}
+	}
+
+	/// Returns `tool`'s step as the toolbar shows it, such as `0.25 m`.
+	pub(crate) fn step_label(self, tool: Tool) -> String {
+		format!("{}{}", self.step(tool), StepRule::of(tool).unit)
+	}
+
+	/// Reads a step typed for `tool`, with or without its unit, or returns `None` for text that isn't a number over 0.
+	pub(crate) fn parse_step(tool: Tool, text: &str) -> Option<f32> {
+		let number = text.trim().trim_end_matches(StepRule::of(tool).unit.trim()).trim();
+		number.parse().ok().filter(|step: &f32| step.is_finite() && *step > 0.0)
+	}
+
+	/// Returns `tool`'s step after dragging it `across` layout units right from `start`: a round one, which doubles over
+	/// equal distances, so small and large steps are as easy to reach.
+	pub(crate) fn dragged_step(tool: Tool, start: f32, across: f32) -> f32 {
+		let round = StepRule::of(tool).round;
+		let step = start * (across / STEP_DOUBLING).exp2();
+		// Dividing by a whole number gives the float nearest to the decimal, which shows without a tail.
+		let per_unit = (1.0 / round).round();
+		(step * per_unit).round() / per_unit
 	}
 
 	/// Resolves the effective drag [`Snap`] from persistent [`Self::enabled`] and held `Cmd` / `Shift` modifiers.
@@ -1525,7 +1535,31 @@ mod tests {
 	}
 
 	#[test]
-	fn snap_config_inverts_modifiers_cycles_presets_and_snaps_to_world_grid() {
+	fn a_snap_step_is_typed_exactly_and_dragged_to_round_steps_in_its_range() {
+		let mut config = SnapConfig::default();
+		assert_eq!(Tool::ALL.map(|tool| config.step_label(tool)), ["1 m", "5°", "0.1×"]);
+
+		config.set_step(Tool::Rotate, SnapConfig::parse_step(Tool::Rotate, " 22.5° ").unwrap());
+		assert_eq!(config.step_label(Tool::Rotate), "22.5°");
+		assert_eq!(SnapConfig::parse_step(Tool::Move, "0.3 m"), Some(0.3));
+		for refused in ["", "0", "-1", "inf", "wide"] {
+			assert_eq!(SnapConfig::parse_step(Tool::Move, refused), None, "{refused:?}");
+		}
+
+		let drag = |tool, start, across| {
+			let mut config = SnapConfig::default();
+			config.set_step(tool, SnapConfig::dragged_step(tool, start, across));
+			config.step_label(tool)
+		};
+		assert_eq!(drag(Tool::Move, 1.0, 60.0), "2 m");
+		assert_eq!(drag(Tool::Move, 1.0, -25.0), "0.75 m");
+		assert_eq!(drag(Tool::Rotate, 5.0, 10.0), "6°");
+		assert_eq!(drag(Tool::Rotate, 5.0, 10_000.0), "180°");
+		assert_eq!(drag(Tool::Scale, 0.1, -10_000.0), "0.01×");
+	}
+
+	#[test]
+	fn snap_config_inverts_modifiers_and_snaps_to_world_grid() {
 		let mut config = SnapConfig::default();
 		// Disabled by default: Cmd snaps, Cmd+Shift snaps finely.
 		assert_eq!(config.resolve(false, false), Snap::Free);
@@ -1538,16 +1572,7 @@ mod tests {
 		assert_eq!(config.resolve(false, true), Snap::Fine);
 		assert_eq!(config.resolve(true, false), Snap::Free);
 
-		// Cycling Move step from default 1 m -> 2 m -> 0.1 m -> 0.25 m -> 0.5 m.
-		assert_eq!(config.step_label(Tool::Move), "1 m");
-		config.cycle_step(Tool::Move);
-		assert_eq!(config.step_label(Tool::Move), "2 m");
-		config.cycle_step(Tool::Move);
-		assert_eq!(config.step_label(Tool::Move), "0.1 m");
-		config.cycle_step(Tool::Move);
-		assert_eq!(config.step_label(Tool::Move), "0.25 m");
-		config.cycle_step(Tool::Move);
-		assert_eq!(config.step_label(Tool::Move), "0.5 m");
+		config.set_step(Tool::Move, 0.5);
 
 		// World-grid mode aligns an off-grid entity (x = 0.37) to multiples of 0.5 m along X while keeping Y/Z intact.
 		config.grid = SnapGrid::World;

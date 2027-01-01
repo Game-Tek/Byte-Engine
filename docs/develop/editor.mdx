@@ -68,14 +68,18 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   moves onto the field as the list leaves. A value the user has to complete,
   such as a cutoff, carries an `Ask`: picking it slides the list out and a text
   field in, and Escape slides back. It's a small palette: its rows, its search, and its highlight look and
-  move like the palette's.
+  move like the palette's. In a row, the name stands at the right, where the
+  field shows it, and a detail, such as a temperature, stands at the left, so
+  each makes a column of its own.
 - **Fields.** One `Field` serves every value the user edits in place, from an
   entity's position to an input of a graph's node, so they all look, scrub, and
   type alike. Its value stands at its right, and the setting's name stands
   beside the field, never in it. Only the axes of a vector, which share one
   field, show their letters inside. Typing
   starts with the value selected, and leaving it untouched changes nothing.
-  The view shows the value and says what a typed one means.
+  The view shows the value and says what a typed one means. While a drag
+  changes the value, a `Counter` stands in for its text and rolls each digit to
+  the next one. With reduced motion, the digits change at once.
 - **Squircles.** Every rounded corner takes `SQUIRCLE` as its exponent, except a
   graph's plugs, which are circles. A box inside another leaves its parent's
   radius less the gap between them, so the corners are concentric.
@@ -209,21 +213,35 @@ arrives as a drop, so both take the same steps from there. One palette scope, `S
 import has come as a `Step`, and `shell.rs::palette_panel` slides from one step's page to the next. The drop area is one of its
 pages too, so a single panel resizes all the way, from the area over the window to the size of the model's window. Each
 step's work starts with the motion to it, such as listing the folders once files are dragged over the window, and the palette skips a
-step whose work ends within `loading_view::GRACE`. The last step grows the palette
-to the size of the model's window, which `EditorRuntime::open_grown` then opens over the middle of the main one. The
-palette closes when that window's first picture is on screen, so nothing shows between the two. The copying is `AssetManager::import_file`'s, which checks every target before it
+step whose work ends within `loading_view::GRACE`.
+
+`Step::Overview` is the page every import meets, and its first row imports with what the editor chose by itself. Keep
+that row first, and keep the page short:
+
+| Rule | Why |
+| --- | --- |
+| List a row only when there's something to choose or see behind it. | A model that fits the defaults then shows three rows. |
+| Put a question in the first row's place while `TextureSlot::asks` holds for a slot. | An import can't start with a guess that the user never saw. |
+| Name the files that aren't imported, and why. | A file that's left out silently looks like a failed import. |
+| End a model's import in the scene, on the pointer. | A file that's only copied looks like nothing happened. |
+
+`AssetManager::check_drop` finds the assets and gives each material without textures its slots. `ImportPlan` holds them
+with the user's choices, and `AssetManager::import_plan` copies what it says. It checks every target before it
 writes and writes the dropped file last, so a bake that starts as soon as it appears finds the files it names. The
 [handlers](/docs/develop/resource-management/assets#files-from-outside-a-project) decide which files can come. The
 editor asks for their extensions once, as it first opens.
+
+`Then` says what follows. With `Then::Place`, the palette stays on `Step::Baking`, and
+`EditorState::finish_baking_imported` then carries the mesh or prefab as the palette's own rows do, or lists several on
+`Step::Place`. With `Then::Open`, and for an image, the last step grows the palette to the size of the asset's window,
+which `EditorRuntime::open_grown` then opens over the middle of the main one. The palette closes when that window's
+first picture is on screen, so nothing shows between the two.
 
 Between two pages that ask for something, the panel keeps fitting both, and only the
 [display height](/docs/reference/gui/layout#display-size) it's seen at moves. Animating its height instead would replay
 the layout each frame, and [a layout replay draws without motion blur](/docs/reference/gui/rendering#motion-blur), so the
 slide would look like it skips. `the_palette_blurs_from_the_first_step_between_its_pages_and_never_jumps_in_height` in
 `editor/shell.rs` guards this.
-
-Only a file that bakes to a `Mesh` or an `Image` gets a window. For the rest, and for several files at once, the palette
-stays on `Step::Baking` until they're baked.
 
 A mesh's or texture's window opens before what it shows is read, on `Layer::Loading`. `EditorRuntime::show_mesh` and
 `EditorRuntime::show_texture` put it, or why there's none, in that layer's place. The palette and the window draw the wait with the same view, `shell/loading_view.rs`.

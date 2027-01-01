@@ -4,6 +4,7 @@
 //! typed text takes a [`Typing`] hook, which it calls as the typing starts and ends, so the application can stand its
 //! shortcuts down meanwhile, such as the editor keeping Escape from closing it.
 
+use super::counter::{Counter, Reading};
 use super::surfaces::{Name, icon, text_style};
 use super::theme::{self, CONTROL_CORNER, FIELD_HEIGHT, SQUIRCLE, TextRole, solid};
 use crate::rendering::Pointer;
@@ -29,7 +30,8 @@ pub(crate) type Typing<C> = fn(&mut C, bool);
 /// clicked, and reports drags across it.
 ///
 /// The owner tells it what to show with [`Self::show`], and waits on [`Self::clicked`] or, for a value a drag also
-/// changes, on [`Self::scrub`]. On a click it reads a typed value with [`Self::type_text`].
+/// changes, on [`Self::scrub`]. On a click it reads a typed value with [`Self::type_text`]. A number that changes during a
+/// drag rolls like a tally counter's.
 ///
 /// A framed field is a rounded well of its own; an unframed one is a part of a well its parent draws, such as one axis
 /// of a vector.
@@ -39,12 +41,16 @@ pub(crate) struct Field<C: 'static> {
 	/// The value's place in the well, which the typed text takes while there is one.
 	slot: EvaluationContext<C>,
 	value: EvaluationContext<C>,
+	/// The digits that roll in the value's place, from the first change of a drag until they settle after it.
+	counter: Option<Counter<C>>,
 	/// What the field shows, which typing starts from.
 	shown: String,
 	role: TextRole,
 	framed: bool,
 	hovered: bool,
-	/// Whether the pointer dragged since it last pressed, which tells a scrub's release from a click.
+	/// Whether a drag changes the value, which the pointer's double arrow says.
+	scrubbing: bool,
+	/// Whether the pointer dragged since it pressed and still holds, which tells a scrub's release from a click.
 	dragged: bool,
 	/// Whether a press on the field follows its caption's link.
 	linking: bool,
@@ -123,20 +129,59 @@ impl<C: 'static> Field<C> {
 			caption,
 			slot,
 			value,
+			counter: None,
 			shown: String::new(),
 			role,
 			framed,
 			hovered: false,
+			scrubbing: false,
 			dragged: false,
 			linking: false,
 			link: false,
 		}
 	}
 
-	/// Shows `text` as the value, in `color`, such as a muted one for a value the user didn't set.
+	/// Shows `text` as the value, in `color`, such as a muted one for a value the user didn't set. During a drag, a number
+	/// rolls to the next one.
 	pub(crate) async fn show(&mut self, text: &str, color: RGBA) {
+		// The digits a drag left rolling take its last value too.
+		let rolls = self.dragged || self.counter.is_some();
+		let readings = Reading::parse(&self.shown).zip(Reading::parse(text)).filter(|_| rolls);
+		if let Some((shown, next)) = readings {
+			let counter = match &mut self.counter {
+				Some(counter) => counter,
+				None => self
+					.counter
+					.insert(Counter::declare(&mut self.slot, SLOT_HEIGHT, self.role).await),
+			};
+			counter.roll(shown, next, color).await;
+			counter.draw(next).await;
+			self.value.update_text(|t| t.content("").style([solid(color)])).await;
+		} else {
+			self.stop_counter().await;
+			self.value.update_text(|t| t.content(text).style([solid(color)])).await;
+		}
 		self.shown.replace_range(.., text);
-		self.value.update_text(|t| t.content(text).style([solid(color)])).await;
+	}
+
+	/// Draws the digits that roll, or puts the value back in their place once they settled after a drag.
+	async fn draw_counter(&mut self) {
+		let Some(counter) = &mut self.counter else {
+			return;
+		};
+		if !self.dragged && counter.is_still().await {
+			self.stop_counter().await;
+			let shown = &self.shown;
+			self.value.update_text(|t| t.content(shown)).await;
+		} else if let Some(reading) = Reading::parse(&self.shown) {
+			counter.draw(reading).await;
+		}
+	}
+
+	async fn stop_counter(&mut self) {
+		if let Some(counter) = self.counter.take() {
+			counter.remove().await;
+		}
 	}
 
 	/// Waits for the next click, lifting the well while the pointer is over it.
@@ -157,6 +202,8 @@ impl<C: 'static> Field<C> {
 	pub(crate) fn scrub(&mut self) -> impl FusedFuture<Output = Scrub> + '_ {
 		async move {
 			loop {
+				// Each frame that turns the digits ends the wait under this, as does all else that can change them.
+				self.draw_counter().await;
 				let well = &mut self.well;
 				let scrub = select! {
 					_ = well.on(Events::Grabbed) => {
@@ -169,7 +216,7 @@ impl<C: 'static> Field<C> {
 						Scrub::Dragged(event.delta.map_or(0.0, |delta| delta.x))
 					},
 					_ = well.on(Events::DragEnded) => {
-						match (self.dragged, self.link) {
+						match (std::mem::take(&mut self.dragged), self.link) {
 							(true, _) => Scrub::Released,
 							(false, true) => return Scrub::Linked,
 							(false, false) => Scrub::Clicked,
@@ -180,6 +227,7 @@ impl<C: 'static> Field<C> {
 						self.show_link().await;
 						continue;
 					},
+					_ = turned(&self.counter) => continue,
 				};
 				if !self.link {
 					return scrub;
@@ -196,13 +244,35 @@ impl<C: 'static> Field<C> {
 		self.show_link().await;
 	}
 
+	/// Says whether a drag changes the value, which the pointer shows with a double arrow. Until this is called, the
+	/// pointer shows that the field takes text.
+	pub(crate) async fn set_scrubbing(&mut self, scrubbing: bool) {
+		self.scrubbing = scrubbing;
+		self.show_pointer().await;
+	}
+
 	async fn show_link(&mut self) {
-		let linked = self.linking && self.hovered;
+		let linked = self.linked();
 		if let Some(caption) = &mut self.caption {
 			caption.set_linked(linked).await;
-			let pointer = if linked { Pointer::Hand } else { Pointer::Text };
-			self.well.update_container(|c| c.pointer(pointer)).await;
 		}
+		self.show_pointer().await;
+	}
+
+	/// Whether the caption shows as a link.
+	fn linked(&self) -> bool {
+		self.linking && self.hovered && self.caption.is_some()
+	}
+
+	async fn show_pointer(&mut self) {
+		let pointer = if self.linked() {
+			Pointer::Hand
+		} else if self.scrubbing {
+			Pointer::ResizeColumn
+		} else {
+			Pointer::Text
+		};
+		self.well.update_container(|c| c.pointer(pointer)).await;
 	}
 
 	/// Lifts the well while `hovered`.
@@ -223,7 +293,11 @@ impl<C: 'static> Field<C> {
 	pub(crate) async fn type_text(&mut self, typing: Typing<C>) -> Option<String> {
 		let framed = self.framed;
 		self.well.with(move |ctx: &mut C| typing(ctx, true)).await;
-		self.well.update_container(|c| c.style(theme::typing(framed))).await;
+		// A drag selects nothing and changes nothing until the typing ends.
+		self.well
+			.update_container(|c| c.style(theme::typing(framed)).pointer(Pointer::Text))
+			.await;
+		self.stop_counter().await;
 		// The typed text takes the value's place.
 		self.value.update_text(|t| t.content("")).await;
 		self.slot.update_container(|c| c.style([theme::selected_text()])).await;
@@ -261,8 +335,20 @@ impl<C: 'static> Field<C> {
 		self.value.update_text(|t| t.content(shown)).await;
 		let hovered = self.hovered;
 		self.well.update_container(|c| c.style(theme::field(framed, hovered))).await;
+		self.show_pointer().await;
 		typed.filter(|_| applied)
 	}
+}
+
+/// Waits for the next frame that turns the digits of `counter`, which never comes without one.
+fn turned<C: 'static>(counter: &Option<Counter<C>>) -> impl FusedFuture<Output = ()> + '_ {
+	async move {
+		match counter {
+			Some(counter) => counter.turned().await,
+			None => std::future::pending().await,
+		}
+	}
+	.fuse()
 }
 
 /// Waits for the pointer to enter `element` or leave it, and returns whether it's over it.
@@ -423,6 +509,70 @@ mod tests {
 		engine.pointer_moved(point);
 		engine.pointer_pressed(point);
 		engine.pointer_released(point);
+	}
+
+	#[test]
+	fn a_drag_rolls_the_digits_to_the_new_value_under_a_double_arrow() {
+		let size = Size::new(400, 200);
+		let allocator = bumpalo::Bump::new();
+		let mut engine = Engine::with_context(9.0f32);
+		engine.mount(async |ctx: &mut EvaluationContext<f32>| {
+			let mut field = Field::declare(ctx, "well", 100.0, true, TextRole::Value, None, |c| c.label("Width")).await;
+			field.set_scrubbing(true).await;
+			field.show("9 m", theme::TEXT).await;
+			loop {
+				if let Scrub::Dragged(along) = field.scrub().await {
+					let value = ctx
+						.with(move |value: &mut f32| {
+							*value += along;
+							*value
+						})
+						.await;
+					field.show(&format!("{value:.0} m"), theme::TEXT).await;
+				}
+			}
+		});
+		let frames = |engine: &mut Engine<f32>, count: usize| {
+			for _ in 0..count {
+				engine.advance_clock(MediaTime::from_millis(8));
+				engine.evaluate(size, &allocator);
+			}
+		};
+		// The digits that show, left to right, those passing each other in one place from the top.
+		let shown = |engine: &mut Engine<f32>| -> String {
+			let render = engine.render();
+			let mut texts: Vec<_> = (render.texts())
+				.filter(|text| text.placement.opacity > 0.0 && !text.content.trim().is_empty())
+				.map(|text| text.content.to_string())
+				.collect();
+			texts.sort();
+			texts.concat()
+		};
+		let at = |x: f32| UiPoint::new(x / 400.0 * 2.0 - 1.0, 1.0 - 13.0 / 200.0 * 2.0);
+		frames(&mut engine, 4);
+		engine.pointer_moved(at(50.0));
+		frames(&mut engine, 2);
+		assert_eq!(engine.take_pointer_change(), Some(Pointer::ResizeColumn));
+
+		engine.pointer_pressed(at(50.0));
+		frames(&mut engine, 2);
+		engine.pointer_moved(at(61.0));
+		frames(&mut engine, 4);
+		let value = format!("{:.0}", engine.ctx());
+		assert_ne!(value, "9", "the drag changes the value");
+		let rolling = shown(&mut engine);
+		assert!(
+			rolling.len() > value.len() + 1,
+			"digits on their way to {value} pass each other: {rolling}"
+		);
+
+		engine.pointer_released(at(61.0));
+		frames(&mut engine, 200);
+		let mut rest: Vec<char> = format!("{value}m").chars().collect();
+		rest.sort();
+		let settled: String = shown(&mut engine).chars().filter(|character| *character != ' ').collect();
+		assert_eq!(settled.chars().count(), rest.len(), "only the value is left: {settled}");
+		assert!(value.chars().all(|digit| settled.contains(digit)), "{settled} isn't {value}");
 	}
 
 	#[test]

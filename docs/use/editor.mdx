@@ -98,8 +98,8 @@ says Cmd+F.
 
 2. Look around the scene with the editor's own camera. The first time, the editor opens on your game's camera; press W, A, S, or D to
    fly forward, left, back, or right, Space to rise, and Shift to sink, and hold the right mouse button and drag to
-   turn. Scroll up over the scene to fly faster, or down to fly slower; the editor keeps that speed while your game
-   runs. Hold Alt while you scroll to narrow or widen the editor camera's field of view instead, which leaves your
+   turn. Scroll up over the scene to fly faster, or down to fly slower; the bottom of the window shows the speed while
+   you change it, and the editor keeps that speed while your game runs. Hold Alt while you scroll to narrow or widen the editor camera's field of view instead, which leaves your
    game's camera as it is. The first move switches the view to the editor's camera, which starts where your game's
    camera stands, so your game's camera stays where your game puts it. Closing the editor goes back to your game's camera. The next
    time you open the editor, even after you restart your application, it opens on the view you left.
@@ -112,15 +112,18 @@ says Cmd+F.
    either. To mark a view for yourself without adding it to the level your team shares, pick **Save view as personal
    waypoint** instead.
 
-   To find an entity, press Cmd+F and type part of its name; an entity without a name goes by its type. Each has the
-   same icon as in the scene list. Press Enter or click one, and the editor selects it and glides the camera, without
-   turning it, until the entity sits in the middle of the space beside the drawers. When that space is narrow, the
+   To find an entity, press Cmd+F and type part of its name. An entity without a name shows as **Unnamed**, with its type
+   beside it, and no typed name finds it; to find one in the scene list, search by type, such as `type:camera`. Each has
+   the same icon as in the scene list. Press Enter or click one, and the editor selects it and glides the camera,
+   without turning it, until the entity sits in the middle of the space beside the drawers. When that space is narrow, the
    camera stands farther back.
    With reduced motion, the camera jumps there.
-   An entity that draws a stored mesh is framed whole, by the box around its mesh; any other entity is framed by its
-   origin, at least 4 meters away for an entity of scale 1 and farther for larger ones.
+   An entity that draws a mesh is framed whole, by the box around its mesh. Any other entity is framed by its
+   origin, from a few meters away, and from farther when its scale is larger. For a camera, the editor looks through it
+   instead: it takes the camera's place, direction, and field of view.
 
-   To frame the entity that's already selected the same way, press F, or press K and pick **Focus selection**.
+   To frame the entity that's already selected the same way, press F, or press K and pick **Focus selection**. With
+   several selected, all of them fit the view.
    Under it, **Focus an entity** opens the same search as Cmd+F, and is the only one of the two while nothing is
    selected.
 
@@ -141,7 +144,8 @@ says Cmd+F.
    Scroll over the list or the panel to reach what doesn't fit the window. A bar on the right shows how far you've
    scrolled, and the search throws a shadow on the list until you reach its end. The selected entity's row stays at
    the top while the rest of the list scrolls, and its name stays in place while its settings scroll. Typing in the
-   search brings the list back to its top.
+   search brings the list back to its top. To empty the search, click the cross at its end, which shows while there's
+   text in it.
 
    To read what a setting does, hold Cmd and click its name. The online docs open at the section that defines it. This
    works in every window with settings, such as a model's or a texture's.
@@ -151,8 +155,8 @@ says Cmd+F.
    grows back over the panel for you to pick another entity. Move the pointer away to shrink it again.
 
    To rename the entity, click its name, type the new one, and press Enter or click somewhere else; Escape keeps the old name. An entity
-   without a name shows its type, which you can type over to name it. Undoing an entity's first name
-   leaves it named after its type.
+   without a name shows **Unnamed**, which you can type over to name it. An entity that has a name can't go back to
+   having none, so you can't undo its first name.
 
    To keep an entity to yourself, such as a waypoint or a light to work by, turn on **Only for me** in its panel. The
    entity moves to a file of your own when you save, together with the entities below it, and shows only while your
@@ -162,14 +166,14 @@ says Cmd+F.
 
 4. Pick Move, Rotate, or Scale in the toolbar, which shows while an entity is selected, then drag a handle of the
    gizmo. The selected mesh also shows a gold oriented bounding box with overlay corner brackets in the viewport so
-   you can see its bounds even behind other geometry. To set a value exactly, drag a property field sideways, or click
-   it and type the value, which replaces the old one. Press Enter or click somewhere else to keep what you typed, or
+   you can see its bounds even behind other geometry. To set a value exactly, drag a property field sideways, where the
+   pointer turns into a double arrow and the digits roll to the new value, or click it and type the value, which replaces the old one. Press Enter or click somewhere else to keep what you typed, or
    Escape to drop it.
 
    Click **Snap** under the tools (or press K and pick **Gizmo snap**) to keep snapping on for every drag. Its bar is
-   green while drags snap and red while they don't. Click the step
-   button beside it to cycle increments (`0.1 m` to `2 m` for Move, `5°` to `90°` for Rotate, `0.1×` to `1×` for Scale),
-   and click **Rel** / **Grid** to switch Move snapping between relative drag increments and absolute world-grid
+   green while drags snap and red while they don't. To change
+   the step each tool snaps to, drag the field beside it sideways, or click the field and type a step, such as `2.5`.
+   Click **Rel** / **Grid** to switch Move snapping between relative drag increments and absolute world-grid
    multiples. Holding Cmd temporarily inverts snapping mid-drag (snapping while Snap is off, or freeing the drag while
    Snap is on), which **Snap** shows while you hold it, and holding Shift uses steps a tenth the active increment.
    The editor remembers the tool and the snap settings the next time your application starts.
@@ -189,6 +193,9 @@ says Cmd+F.
 
    Hold Alt while you move an entity to bring the camera along: the camera moves as far as the entity does, so the
    entity stays in place on screen while the scene slides past. Use it to carry an entity farther than the view shows.
+
+   Press Cmd+D to duplicate what's selected, together with the entities below it. The copies start in the same place,
+   selected, so drag one or press G to move it away.
 
    Press Cmd+Z to undo what you did to the scene, and Cmd+Shift+Z to redo it: a move, a name, a light's or camera's
    setting, a mesh you placed, or an entity you deleted. One drag, from press to release, undoes at once, and so does
@@ -355,25 +362,41 @@ development builds, on macOS, Windows, and Wayland. For every format you can add
    the window and says what a drop does. It's green when the editor can take the files, and red when it can't take any.
    To pick a file from a dialog instead, press K, type `import`, and pick **Import asset from disk**. Your system's
    file dialog opens and offers the types of files the editor can take. Pick one, and carry on from step 3.
-2. Drop the files. The pane shrinks into the palette, which asks for a folder once it has read them. A file that can't be
-   added says why here, before you pick anything.
-3. Pick the folder they go in; `/` is the asset folder itself. To put them in a folder that doesn't exist yet, type its
-   path, such as `props/kitchen`, and pick the **New folder** row. The line under the folders says what the files hold.
+2. Drop the files. You can also drop a folder or a ZIP archive. The pane shrinks into the palette, which reads them.
+3. Press Enter to take the first row, **Import and place in the scene**. The model follows the pointer once it's ready.
+4. Click where it goes. Press Escape instead to leave it out of the scene; it stays in your project, and Cmd+A lists it.
 
-   The editor copies each file with those it names, such as a model's textures, so you only need to drop the model. For
-   one model or image, the palette grows into a window of its own with the file's settings. On Wayland, the desktop
-   decides where that window opens. For anything else, the palette says what it's preparing, and a message tells you when
-   it's ready.
-4. If the folder already has one of the files with other contents, choose what to do. **Pick another folder** leaves the
-   old file alone. **Replace** writes over it, which you can't undo. The settings you gave the old file stay.
+The editor copies each model with the files it names and the images that match its materials, so you only need to drop
+the model. To change something first, use the other rows. The palette shows only those that apply:
 
-Press Escape while the palette reads the files to add nothing.
+| Row | What it does |
+| --- | --- |
+| **Import and open settings** | Adds the model and opens its [settings](#change-a-models-settings) in a window, without placing it. |
+| **Change folder** | Changes the folder the files go in, which the row names. To make a new one, type its path, such as `props/kitchen`, and pick the **New folder** row. The editor offers the same folder next time. |
+| **See details** | Shows the image each material map uses, and the detail levels. Pick a map to use another image. |
+| **Choose the … map** | Asks which image to use when several match and their names don't tell which is right. Importing waits for your answer. |
+| **See files left out** | Lists the files that no asset uses. |
+| **See files that can't be imported** | Lists the files with a problem. Pick one to see what's wrong. |
+
+When you drop several assets, the first row imports them all, and each has a row of its own. Pick an asset to see its
+details or to skip it. Once they're ready, the palette asks which one to place.
+
+An image opens in a window with its settings. On Wayland, the desktop decides where that window opens. For anything
+else, a message tells you when it's ready.
+
+If the folder already has one of the files with other contents, choose what to do:
+
+- **Keep both** puts the new files in a folder of their own.
+- **Skip** leaves the old files alone and doesn't import the new ones.
+- **Replace** writes over the old files, which you can't undo. The settings you gave them stay.
+
+Press Escape to go back a page, or, on the first page or while the palette reads the files, to add nothing.
 
 A file that reads another from outside its own folder isn't added. Export it again with that file beside it. For a model,
 you can also export a `.glb`, which holds everything in one file.
 
-To take a file back out, click **Remove import** in the window that adding it opened, then click it again within a few
-seconds. It deletes the files that adding it and that window created, for good. Only a window opened by adding a file
+To take a model back out, add it with **Import and open settings**, or an image as usual. Then click **Remove import** in
+the window that opens, and click it again within a few seconds. It deletes the files that adding it and that window created, for good. Only a window opened by adding a file
 has the button, and not one that replaced a file. Closing the window keeps everything.
 
 ### Change a model's settings

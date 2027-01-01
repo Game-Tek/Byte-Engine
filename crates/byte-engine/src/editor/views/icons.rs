@@ -23,6 +23,8 @@ pub const LOCK_SCALE: &str = "lock-scale";
 pub const CLOSE_TOAST: &str = "close-toast";
 /// The button on a graph node that removes the node.
 pub const REMOVE_NODE: &str = "remove-node";
+/// The button that clears the scene's search.
+pub const CLEAR_SEARCH: &str = "clear-search";
 /// The badge of a toast that says that what the user asked for is done.
 pub const TOAST_DONE: &str = "toast-done";
 /// The badge of a toast that reports a note.
@@ -95,14 +97,17 @@ pub const SAVE_WAYPOINT: &str = "save-waypoint";
 pub const FIND_ENTITY: &str = "find-entity";
 /// The palette entry that moves the camera to the selected entity.
 pub const FOCUS_ENTITY: &str = "focus-entity";
+/// The palette's row that goes back to the page before.
+pub const PAGE_BACK: &str = "page-back";
 
 /// Every purpose the editor draws an icon for.
-pub const PURPOSES: [&str; 41] = [
+pub const PURPOSES: [&str; 43] = [
 	DELETE_ENTITY,
 	LOCK_ENTITY,
 	LOCK_SCALE,
 	CLOSE_TOAST,
 	REMOVE_NODE,
+	CLEAR_SEARCH,
 	TOAST_DONE,
 	TOAST_NOTE,
 	TOAST_WARNING,
@@ -139,6 +144,7 @@ pub const PURPOSES: [&str; 41] = [
 	SAVE_WAYPOINT,
 	FIND_ENTITY,
 	FOCUS_ENTITY,
+	PAGE_BACK,
 ];
 
 /// Warns about any icon override whose name is not one of [`PURPOSES`].
@@ -175,7 +181,8 @@ pub(crate) fn own(purpose: &str) -> Vector {
 	match purpose {
 		DELETE_ENTITY => trash_can(),
 		LOCK_ENTITY | LOCK_SCALE => padlock(),
-		CLOSE_TOAST | REMOVE_NODE => cross(),
+		CLOSE_TOAST | REMOVE_NODE | CLEAR_SEARCH => cross(),
+		PAGE_BACK => chevron(),
 		TOAST_DONE => badge(
 			&rectangle([1.0, 1.0, 23.0, 23.0], 11.0),
 			// A check mark. The radius of its inner corner cancels the copy's growth there, which keeps it sharp.
@@ -279,6 +286,33 @@ fn cross() -> Vector {
 		Corner(high - HALF, low - HALF, RADIUS),
 	];
 	picture(VectorLayer::plain(back, FillRule::NonZero), glass(&front, &[], CLEAR))
+}
+
+/// A ‹: an arm in the place's color under a glass one.
+fn chevron() -> Vector {
+	const HALF: f32 = 1.4;
+	const RADIUS: f32 = HALF * std::f32::consts::SQRT_2;
+	let (point, end) = (8.0, 15.5);
+	// The arm from the point, in the middle, to its end, which lies below for a `side` of 1 and above for -1.
+	let arm = |side: f32| {
+		let (low, high) = (12.0, 12.0 + (end - point) * side);
+		let corners = [
+			Corner(point, low - 2.0 * HALF * side, RADIUS),
+			Corner(end + 2.0 * HALF, high, RADIUS),
+			Corner(end, high + 2.0 * HALF * side, RADIUS),
+			Corner(point - 2.0 * HALF, low, RADIUS),
+		];
+		// Corners go around clockwise, which the mirrored arm turns around.
+		if side < 0.0 {
+			let [a, b, c, d] = corners;
+			[d, c, b, a]
+		} else {
+			corners
+		}
+	};
+	let mut back = Vec::new();
+	outline(&mut back, &arm(-1.0), 0.0);
+	picture(VectorLayer::plain(back, FillRule::NonZero), glass(&arm(1.0), &[], CLEAR))
 }
 
 /// A toast's badge: `shape` in glass of a `color`, with `marks` cut out of it that show a white copy of them behind.

@@ -1,14 +1,18 @@
 //! Adding files dropped on the main window, or picked in the system's file dialog: what the palette says over dragged
-//! files, the steps the palette slides through, and what opens once the files are in the project.
+//! files, the steps the palette slides through, and how what was added gets into the scene.
 //!
-//! The palette goes from [`Step`] to [`Step`]: it reads the files, previews the selection, asks for a folder, and copies them. For a model or an
-//! image it grows to the size of the window that shows it, which opens right over it and takes its place. Anything else
-//! bakes while the palette says so. The copying is [`DefaultInspector::import_plan_async`]'s, and [`super::preparing`]
-//! waits for it, so a drop never blocks the editor.
+//! The palette goes from [`Step`] to [`Step`]. It reads the files, then shows one short [overview](Step::Overview) whose
+//! first row adds them as they are. Everything else, such as which image a material draws with, is a row or a page
+//! further, and is listed only when there's something to choose. The copying is
+//! [`DefaultInspector::import_plan_async`]'s, and [`super::preparing`] waits for it, so a drop never blocks the editor.
+//!
+//! A model then hangs from the pointer, ready to place, or its settings open in a window the palette grows into.
 
 use std::path::{Path, PathBuf};
 
-use resource_management::asset::import::{DropCheck, FileCheck, FileImport, Held, ImportPlan};
+use resource_management::asset::import::{
+	DropCheck, FileCheck, FileImport, Held, ImportPlan, Selection, TextureSlot, free_stem, is_stage, is_texture,
+};
 
 use super::shell::Dropping;
 use super::views::layers::Loading;
@@ -16,15 +20,18 @@ use super::views::palette::{Entry, GROW, Import, Kind, Scope, Step};
 use super::*;
 use crate::ghi::platform::window::FileEvents;
 
-/// The `Origin` struct remembers the selection for one local import, including its primary ZIP member.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// The `Origin` struct remembers where an asset came from and what the user chose for it, to add it the same way again.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Origin {
 	source: PathBuf,
+	/// The asset's file, which lies in `source` when that's a ZIP archive.
 	primary: PathBuf,
-	selected: Vec<String>,
+	/// `None` in a file from before choices were kept this way; the import then takes its own.
+	#[serde(default)]
+	selection: Option<Selection>,
 }
 
-/// The `PreviewAsset` struct keeps one primary file's checked dependencies and the user's choices until copying.
+/// The `PreviewAsset` struct keeps one asset of a drop with the user's choices until it's copied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreviewAsset {
 	pub(super) plan: ImportPlan,
@@ -32,166 +39,505 @@ pub(crate) struct PreviewAsset {
 	included: bool,
 }
 
+/// The `Added` struct is one asset an import put in the project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Added {
+	id: String,
+	/// The files to delete with it, to remove it again.
+	created: Vec<String>,
+	classes: &'static [&'static str],
+}
+
+/// The `Then` enum is what happens with what was added.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Then {
+	/// What can be placed follows the pointer, for a click in the scene to place it.
+	#[default]
+	Place,
+	/// Its window opens, which shows its settings.
+	Open,
+}
+
+/// The `Answer` enum is what picking a row of an [`Import`] does. Indices are into the import's own lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+	/// Adds the files.
+	Start(Then),
+	/// Asks for the images that only the user can tell.
+	Ask,
+	/// Lists the folders to add to.
+	Folder,
+	/// Shows what an asset is made of.
+	Asset(usize),
+	/// Adds the shown asset, or leaves it out.
+	Include,
+	/// Lists the images for one of the shown asset's textures.
+	Slot(usize),
+	/// Draws with this one of the listed [`images`], or with none.
+	Use(Option<usize>),
+	/// Lists the shown asset's detail levels.
+	Levels,
+	/// Adds a detail level, or leaves it out.
+	Level(usize),
+	/// Lists the files no asset uses.
+	Unused,
+	/// Lists what can't be added.
+	Failures,
+	/// Says why one of them can't.
+	Failed(usize),
+	/// Goes back to the page before.
+	Back,
+	/// Adds what's taken into a folder of its own.
+	KeepBoth,
+	/// Replaces what's taken.
+	Replace,
+	/// Leaves out what's taken.
+	Skip,
+}
+
+impl Answer {
+	/// The purpose its row's icon is drawn for; see [`crate::editor::views::icons`].
+	pub(super) fn icon(self) -> &'static str {
+		use super::views::icons::*;
+		match self {
+			Self::Start(Then::Place) => PLACE_MESH,
+			Self::Start(Then::Open) | Self::Include | Self::Unused | Self::KeepBoth => IMPORT_ASSET,
+			Self::Ask | Self::Slot(_) | Self::Use(Some(_)) => PREVIEW_TEXTURE,
+			Self::Folder => PICK_FOLDER,
+			Self::Asset(_) | Self::Levels | Self::Level(_) => PREVIEW_MESH,
+			Self::Failures | Self::Failed(_) => TOAST_WARNING,
+			Self::Back => PAGE_BACK,
+			Self::Replace => REPLACE_MODEL,
+			Self::Use(None) | Self::Skip => CLEAR_SEARCH,
+		}
+	}
+}
+
 impl PreviewAsset {
-	/// Count discovered files, including alternatives, even when the user excludes one.
-	fn summary(&self) -> String {
-		if !self.included {
-			return "Excluded".to_owned();
+	fn new((check, plan): (FileCheck, ImportPlan)) -> Self {
+		Self {
+			plan,
+			check,
+			included: true,
 		}
-		if !self.is_model() {
-			return holds(&self.check.holds, self.check.bytes);
-		}
-		let levels = self.plan.levels().len() + 1;
-		let embedded = self
-			.check
-			.holds
-			.iter()
-			.filter(|item| item.one == "embedded texture")
-			.map(|item| item.count)
-			.sum::<usize>();
-		let referenced = self
-			.required()
-			.filter(|file| {
-				file.rsplit_once('.').is_some_and(|(_, ext)| {
-					["png", "jpg", "jpeg", "exr"]
-						.iter()
-						.any(|known| ext.eq_ignore_ascii_case(known))
-				})
-			})
-			.count();
-		let textures = embedded + referenced + self.plan.textures().iter().map(|map| map.candidates().len()).sum::<usize>();
-		let plural = |count| if count == 1 { "" } else { "s" };
-		format!("{levels} LOD{} · {textures} texture{}", plural(levels), plural(textures))
 	}
 
 	fn is_model(&self) -> bool {
-		self.check.holds.iter().any(|item| item.one == "mesh")
-			|| !self.plan.levels().is_empty()
-			|| !self.plan.textures().is_empty()
+		self.check.holds.iter().any(|held| held.one == "mesh")
 	}
 
-	/// Files named by the source are always copied, independent of optional selections.
-	fn required(&self) -> impl Iterator<Item = &String> {
-		self.check.files.iter().filter(|file| {
-			!self.plan.levels().iter().any(|(level, _)| level == *file)
-				&& !self.plan.textures().iter().any(|map| map.candidates().contains(file))
+	/// Whether the scene can hold it: a model, or a stage, which is a level.
+	fn places(&self) -> bool {
+		self.is_model() || is_stage(self.plan.file())
+	}
+
+	/// Whether more than one of its materials can take images, so a slot has to say whose it is.
+	fn several_materials(&self) -> bool {
+		self.plan
+			.slots()
+			.iter()
+			.any(|slot| slot.material() != self.plan.slots()[0].material())
+	}
+
+	/// How many of its textures only the user can tell.
+	fn questions(&self) -> usize {
+		if self.included {
+			self.plan.slots().iter().filter(|slot| slot.asks()).count()
+		} else {
+			0
+		}
+	}
+
+	/// Whether its page has something to choose.
+	fn has_choices(&self, files: &[PathBuf]) -> bool {
+		!self.plan.levels().is_empty() || (!self.plan.slots().is_empty() && !images(self, 0, files).is_empty())
+	}
+
+	/// What it adds, in a few words, such as `3 detail levels · Color, Normal`.
+	fn summary(&self) -> String {
+		if !self.included {
+			return "Skipped".to_owned();
+		}
+		match self.questions() {
+			0 => {}
+			1 => return "1 map to choose".to_owned(),
+			count => return format!("{count} maps to choose"),
+		}
+		let levels = self.plan.levels().iter().filter(|(_, included)| *included).count() + 1;
+		let mut roles: Vec<_> = self
+			.plan
+			.slots()
+			.iter()
+			.filter(|slot| slot.chosen().is_some())
+			.map(role)
+			.collect();
+		roles.sort_unstable();
+		roles.dedup();
+		let mut parts = Vec::new();
+		if levels > 1 {
+			parts.push(format!("{levels} detail levels"));
+		}
+		if !roles.is_empty() {
+			parts.push(roles.join(", "));
+		}
+		if parts.is_empty() {
+			return holds(&self.check.holds, self.check.bytes);
+		}
+		parts.join(" · ")
+	}
+
+	/// Whether it takes `file`, or offers it for one of its textures.
+	fn knows(&self, file: &Path) -> bool {
+		let main = self.plan.file();
+		main == file
+			|| (self.check.files.iter()).any(|path| main.with_file_name(path) == file)
+			|| (self.plan.levels().iter()).any(|(level, _)| main.with_file_name(level) == file)
+			|| (self.plan.slots().iter())
+				.any(|slot| slot.chosen() == Some(file) || slot.matches().iter().any(|path| path == file))
+	}
+}
+
+/// Names what `slot` is for, as the user sees it in the picture.
+fn role(slot: &TextureSlot) -> &'static str {
+	match slot.role() {
+		"base_color" => "Color",
+		"normal" => "Normal",
+		"metalness" => "Metalness",
+		"roughness" => "Roughness",
+		"occlusion" => "Occlusion",
+		"emission" => "Emission",
+		"packed" => "Roughness + metalness",
+		"opacity" => "Opacity",
+		other => other,
+	}
+}
+
+/// The images the texture `slot` of `asset` can draw with: those whose names fit first, then the others beside it, then
+/// those among the dropped `files`.
+fn images<'a>(asset: &'a PreviewAsset, slot: usize, files: &'a [PathBuf]) -> Vec<&'a PathBuf> {
+	let matches = asset.plan.slots().get(slot).map_or(&[][..], |slot| slot.matches());
+	let mut images: Vec<&PathBuf> = Vec::new();
+	let dropped = files.iter().filter(|file| is_texture(file));
+	for image in matches.iter().chain(asset.plan.images()).chain(dropped) {
+		if !images.contains(&image) {
+			images.push(image);
+		}
+	}
+	images
+}
+
+impl Import {
+	/// An import of the `dropped` files, which are read first.
+	pub(super) fn new(dropped: Vec<PathBuf>) -> Self {
+		Self {
+			dropped,
+			files: Vec::new(),
+			assets: Vec::new(),
+			failed: Vec::new(),
+			folders: Vec::new(),
+			folder: "/".to_owned(),
+			then: Then::default(),
+			reimport: None,
+			added: Vec::new(),
+			step: Step::Reading,
+		}
+	}
+
+	/// The files no asset uses, which aren't added.
+	fn unused(&self) -> Vec<&PathBuf> {
+		let used = |file: &PathBuf| {
+			self.failed.iter().any(|(failed, _)| failed == file) || self.assets.iter().any(|asset| asset.knows(file))
+		};
+		self.files.iter().filter(|file| !used(file)).collect()
+	}
+
+	/// The first texture only the user can tell, as its asset and slot.
+	fn question(&self) -> Option<(usize, usize)> {
+		let of = |(index, asset): (usize, &PreviewAsset)| {
+			let slot = asset.plan.slots().iter().position(|slot| slot.asks())?;
+			asset.included.then_some((index, slot))
+		};
+		self.assets.iter().enumerate().find_map(of)
+	}
+
+	/// The step that Escape goes back to, and the row it stands at there.
+	fn before(&self) -> Option<(Step, Answer)> {
+		Some(match &self.step {
+			Step::Asset(index) => (Step::Overview, Answer::Asset(*index)),
+			Step::Slot { asked: true, .. } => (Step::Overview, Answer::Ask),
+			Step::Slot { asset, slot, .. } => (Step::Asset(*asset), Answer::Slot(*slot)),
+			Step::Levels(asset) => (Step::Asset(*asset), Answer::Levels),
+			Step::Unused => (Step::Overview, Answer::Unused),
+			Step::Failed => (Step::Overview, Answer::Failures),
+			Step::Folder => (Step::Overview, Answer::Folder),
+			_ => return None,
 		})
 	}
-}
 
-/// The action a preview row offers. Indices refer to the current asset's ordered levels or texture roles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Review {
-	Continue,
-	Include,
-	Expand(usize),
-	Collapse,
-	Page(usize),
-	Level(usize),
-	Texture(usize),
-	Required,
-}
-
-/// Shows a compact list first. Only the expanded asset lists individual files and selection controls.
-fn preview(import: &Import, expanded: Option<usize>, page: usize) -> Vec<Entry> {
-	let row = |label: &str, detail: String, action| Entry {
-		detail,
-		..Entry::new(label, Kind::Review(action))
-	};
-	let mut rows = Vec::new();
-	let selected = import.assets.iter().filter(|a| a.included).count();
-	if selected > 0 {
-		rows.push(row("Choose folder", format!("{selected} selected"), Review::Continue));
+	/// Whether Escape goes back a page rather than closing the palette.
+	pub(super) fn goes_back(&self) -> bool {
+		self.asks_about_taken() || self.before().is_some()
 	}
-	let mut list = |items: Vec<Entry>, noun: &str| {
-		// Reserve a row for paging only when the palette would cut the list short.
-		let room = views::palette::MAX_ROWS - rows.len();
-		let per_page = room - usize::from(items.len() > room);
-		let pages = items.len().div_ceil(per_page);
-		rows.extend(items.into_iter().skip(page * per_page).take(per_page));
-		if pages > 1 {
+
+	/// Whether it waits for the user to say what to do about files that are there already.
+	pub(super) fn asks_about_taken(&self) -> bool {
+		matches!(self.step, Step::Taken { .. })
+	}
+
+	/// Names what's being added: the one asset, or how many they are.
+	fn what(&self) -> String {
+		let mut included = self.assets.iter().filter(|asset| asset.included);
+		match (included.next(), included.count()) {
+			(Some(asset), 0) => file_name(asset.plan.file()).into_owned(),
+			(_, more) => format!("{} assets", more + 1),
+		}
+	}
+
+	/// What the palette's field says before anything is typed.
+	pub(super) fn prompt(&self) -> String {
+		match &self.step {
+			Step::Overview => match &self.assets[..] {
+				[asset] => format!("{} · {}", self.what(), holds(&asset.check.holds, asset.check.bytes)),
+				assets => format!("Found {} assets", assets.len()),
+			},
+			Step::Asset(index) => file_name(self.assets[*index].plan.file()).into_owned(),
+			Step::Levels(_) => "Choose which detail levels to import".to_owned(),
+			Step::Slot { asset, slot, .. } => {
+				let asset = &self.assets[*asset];
+				let slot = &asset.plan.slots()[*slot];
+				let name = asset.plan.file().file_stem().unwrap_or_default().to_string_lossy();
+				let of = if asset.several_materials() {
+					format!("{} in {name}", slot.material())
+				} else {
+					name.into_owned()
+				};
+				format!("Which {} map should {of} use?", role(slot).to_lowercase())
+			}
+			Step::Unused => "No asset uses these files, so they're left out".to_owned(),
+			Step::Failed => "Pick a file to see why it can't be imported".to_owned(),
+			Step::Taken { taken, .. } => match &taken[..] {
+				[id] => format!("{id} already exists"),
+				_ => format!("{} files already exist in {}", taken.len(), place(&self.folder)),
+			},
+			Step::Place(_) => "Choose what to place in the scene".to_owned(),
+			_ => format!("Choose a folder for {}, or type a new one", self.what()),
+		}
+	}
+
+	/// What the palette says while it has nothing to ask, or `None` while it asks.
+	pub(super) fn loading(&self) -> Option<Loading> {
+		match &self.step {
+			Step::Reading => Some(Loading {
+				title: format!("Reading {}", what(&self.dropped)),
+				detail: String::new(),
+				busy: true,
+			}),
+			Step::Adding => Some(Loading {
+				title: format!("Adding {}", self.what()),
+				detail: format!("Copying to {}", place(&self.folder)),
+				busy: true,
+			}),
+			Step::Baking(ids) => Some(match &ids[..] {
+				[id] => Loading::baking(id),
+				_ => Loading::baking(&format!("{} files", ids.len())),
+			}),
+			Step::Opening { id, .. } => Some(Loading::baking(id)),
+			_ => None,
+		}
+	}
+}
+
+/// A row that gives `answer` when it's picked, with a `detail` in grey.
+fn row(label: impl Into<String>, detail: impl Into<String>, answer: Answer) -> Entry {
+	Entry {
+		detail: detail.into(),
+		..Entry::new(label, Kind::Import(answer))
+	}
+}
+
+/// The rows of the page `import` is at.
+pub(super) fn choices(import: &Import) -> Vec<Entry> {
+	let back = || row("Back", "", Answer::Back);
+	match &import.step {
+		Step::Overview => overview(import),
+		Step::Asset(index) => {
+			let asset = &import.assets[*index];
+			let mut rows = vec![back()];
+			if import.assets.len() > 1 {
+				let label = if asset.included {
+					"Skip this asset"
+				} else {
+					"Include this asset"
+				};
+				rows.push(row(label, "", Answer::Include));
+			}
+			for (index, slot) in asset.plan.slots().iter().enumerate() {
+				if images(asset, index, &import.files).is_empty() {
+					continue;
+				}
+				let label = if asset.several_materials() {
+					format!("{} · {}", slot.material(), role(slot))
+				} else {
+					role(slot).to_owned()
+				};
+				let detail = match slot.chosen() {
+					Some(image) => file_name(image),
+					None if slot.asks() => "Choose one".into(),
+					None => "None".into(),
+				};
+				rows.push(row(label, detail, Answer::Slot(index)));
+			}
+			let levels = asset.plan.levels();
+			if !levels.is_empty() {
+				let included = levels.iter().filter(|(_, included)| *included).count();
+				let detail = format!("{} of {}", included + 1, levels.len() + 1);
+				rows.push(row("Detail levels", detail, Answer::Levels));
+			}
+			rows
+		}
+		Step::Slot { asset, slot, asked } => {
+			let asset = &import.assets[*asset];
+			let of = &asset.plan.slots()[*slot];
+			let image = |(index, image): (usize, &PathBuf)| {
+				let detail = if of.chosen() == Some(image) {
+					"In use"
+				} else {
+					of.packing(image).unwrap_or_default()
+				};
+				row(file_name(image), detail, Answer::Use(Some(index)))
+			};
+			let mut rows: Vec<_> = images(asset, *slot, &import.files)
+				.into_iter()
+				.enumerate()
+				.map(image)
+				.collect();
+			// Only what fits answers a question. The images that don't can be many, so they come last otherwise.
+			if *asked {
+				rows.truncate(of.matches().len());
+			}
+			let none = format!("Import without a {} map", role(of).to_lowercase());
+			rows.insert(of.matches().len(), row("None", none, Answer::Use(None)));
+			rows
+		}
+		Step::Levels(asset) => {
+			let level = |(index, (name, included)): (usize, &(String, bool))| {
+				row(name, if *included { "On" } else { "Off" }, Answer::Level(index))
+			};
+			let levels = import.assets[*asset].plan.levels().iter().enumerate().map(level);
+			[back()].into_iter().chain(levels).collect()
+		}
+		Step::Unused => {
+			let file = |file: &PathBuf| {
+				let detail = if is_texture(file) {
+					"No material matches its name"
+				} else {
+					"Not used by any asset"
+				};
+				row(file_name(file), detail, Answer::Back)
+			};
+			[back()].into_iter().chain(import.unused().into_iter().map(file)).collect()
+		}
+		Step::Failed => {
+			let file = |(index, (file, _)): (usize, &(PathBuf, String))| row(file_name(file), "", Answer::Failed(index));
+			[back()]
+				.into_iter()
+				.chain(import.failed.iter().enumerate().map(file))
+				.collect()
+		}
+		Step::Folder => (import.folders.iter())
+			.map(|folder| Entry::new(folder.clone(), Kind::Folder))
+			.collect(),
+		// The answers that lose nothing come first, so Enter alone replaces no file.
+		Step::Taken { .. } => {
+			if import.reimport.is_some() {
+				return vec![
+					row("Keep the current version", "", Answer::Skip),
+					row("Replace with the new version", "Can't be undone", Answer::Replace),
+				];
+			}
+			vec![
+				row("Keep both", "Import into a new folder", Answer::KeepBoth),
+				row("Skip", "Keep the existing files", Answer::Skip),
+				row("Replace", "Overwrite the existing files. Can't be undone", Answer::Replace),
+			]
+		}
+		Step::Place(entries) => entries.clone(),
+		Step::Reading | Step::Adding | Step::Baking(_) | Step::Opening { .. } => Vec::new(),
+	}
+}
+
+/// The rows of the first page: what adds the files as they are, where to, and the rest only where there's something to see.
+fn overview(import: &Import) -> Vec<Entry> {
+	let included: Vec<_> = import.assets.iter().filter(|asset| asset.included).collect();
+	let unused = import.unused().len();
+	let plural = |count| if count == 1 { "" } else { "s" };
+	let mut rows = Vec::new();
+	match included.iter().map(|asset| asset.questions()).sum::<usize>() {
+		0 => match &included[..] {
+			[] => {}
+			[asset] if import.assets.len() == 1 && asset.places() => {
+				rows.push(row("Import and place in the scene", "", Answer::Start(Then::Place)));
+				if asset.is_model() {
+					rows.push(row("Import and open settings", "", Answer::Start(Then::Open)));
+				}
+			}
+			[_] if import.assets.len() == 1 => rows.push(row("Import", "", Answer::Start(Then::Open))),
+			_ => {
+				let label = format!("Import {} asset{}", included.len(), plural(included.len()));
+				rows.push(row(label, "", Answer::Start(Then::Place)));
+			}
+		},
+		1 => {
+			let (asset, slot) = import.question().expect("one texture is asked for");
+			let slot = &import.assets[asset].plan.slots()[slot];
 			rows.push(row(
-				noun,
-				format!("Page {} of {pages}", page + 1),
-				Review::Page((page + 1) % pages),
+				format!("Choose the {} map", role(slot).to_lowercase()),
+				format!("{} images match", slot.matches().len()),
+				Answer::Ask,
 			));
 		}
-	};
-	let Some(index) = expanded else {
-		let assets = import
-			.assets
-			.iter()
-			.enumerate()
-			.map(|(index, asset)| row(&file_name(asset.plan.file()), asset.summary(), Review::Expand(index)))
-			.collect();
-		list(assets, "More assets");
-		return rows;
-	};
-	let current = &import.assets[index];
-	let plan = &current.plan;
-	let mut files = vec![row(&file_name(plan.file()), "Collapse".to_owned(), Review::Collapse)];
-	if import.assets.len() > 1 {
-		files.push(row(
-			if current.included { "Exclude asset" } else { "Include asset" },
-			String::new(),
-			Review::Include,
+		count => rows.push(row(format!("Choose {count} maps"), "Several images match", Answer::Ask)),
+	}
+	if !included.is_empty() {
+		let to = format!("Imports to {}", place(&import.folder));
+		rows.push(row("Change folder", to, Answer::Folder));
+	}
+	if let [asset] = &import.assets[..] {
+		if asset.has_choices(&import.files) {
+			rows.push(row("See details", asset.summary(), Answer::Asset(0)));
+		}
+	} else {
+		for (index, asset) in import.assets.iter().enumerate() {
+			rows.push(row(file_name(asset.plan.file()), asset.summary(), Answer::Asset(index)));
+		}
+	}
+	let failed = import.failed.len();
+	if failed > 0 {
+		let label = format!("See {failed} file{} that can't be imported", plural(failed));
+		rows.push(row(label, "", Answer::Failures));
+	}
+	if unused > 0 {
+		rows.push(row(
+			format!("See {unused} file{} left out", plural(unused)),
+			"Not used by any asset",
+			Answer::Unused,
 		));
 	}
-	let levels = plan.levels().iter().enumerate().map(|(index, (name, included))| {
-		row(
-			name,
-			if *included { "LOD included" } else { "LOD excluded" }.to_owned(),
-			Review::Level(index),
-		)
-	});
-	let maps = plan.textures().iter().enumerate().map(|(index, map)| {
-		let label = match map.role() {
-			"base_color" => "Base color",
-			"normal" => "Normal",
-			"metalness" => "Metallic",
-			"roughness" => "Roughness",
-			"occlusion" => "Ambient occlusion",
-			"emission" => "Emissive",
-			"packed" => "Packed ORM / RMA",
-			"opacity" => "Opacity",
-			other => other,
-		};
-		let detail = match map.selected() {
-			Some(file) => file.to_owned(),
-			None if map.candidates().len() > 1 => format!("Choose from {} files", map.candidates().len()),
-			None => "Excluded".to_owned(),
-		};
-		row(label, detail, Review::Texture(index))
-	});
-	let materials = current
-		.check
-		.materials
-		.iter()
-		.map(|name| row(name, "Material".to_owned(), Review::Required));
-	let required = current
-		.required()
-		.map(|file| row(file, "Required".to_owned(), Review::Required));
-	files.extend(levels.chain(maps).chain(materials).chain(required));
-	list(files, "More files");
 	rows
 }
 
 impl EditorState {
-	/// Check the original file again before offering to replace any project files.
+	/// Reads the file `id` came from again, to replace the asset with it.
 	pub(super) fn reimport(&mut self, engine: &mut Engine<Shell>, id: &str) {
 		let Some(origin) = self.persistent.imports.get(id) else { return };
-		let files = vec![origin.source.clone()];
-		self.preparing.check(&self.inspector, &files);
-		self.ask(
-			engine,
-			Import {
-				files,
-				step: Step::Reimport(id.to_owned()),
-				assets: Vec::new(),
-				holds: String::new(),
-				folders: Vec::new(),
-			},
-		);
+		let dropped = vec![origin.source.clone()];
+		self.preparing.check(&self.inspector, &dropped);
+		let import = Import {
+			reimport: Some(id.to_owned()),
+			then: Then::Open,
+			..Import::new(dropped)
+		};
+		self.ask(engine, import);
 	}
 
 	/// Follows files dragged over the main window: the palette opens over all of it until they leave or are dropped, and
@@ -230,16 +576,7 @@ impl EditorState {
 			);
 		} else {
 			self.preparing.check(&self.inspector, &files);
-			self.ask(
-				engine,
-				Import {
-					files,
-					assets: Vec::new(),
-					holds: String::new(),
-					folders: Vec::new(),
-					step: Step::Reading,
-				},
-			);
+			self.ask(engine, Import::new(files));
 		}
 	}
 
@@ -270,8 +607,8 @@ impl EditorState {
 		files.iter().filter(takes).cloned().collect()
 	}
 
-	/// Asks for a folder for the files that can be added, and says why the others can't. Does nothing once the user left
-	/// the palette that waited for them.
+	/// Shows what the read files hold, or starts adding what's imported again. Does nothing once the user left the palette
+	/// that waited for them.
 	pub(super) fn finish_check(
 		&mut self,
 		engine: &mut Engine<Shell>,
@@ -279,287 +616,347 @@ impl EditorState {
 		folders: Vec<String>,
 	) {
 		let Some(import) = engine.ctx().layers.import() else { return };
-		if !import.files.iter().eq(drops.iter().map(|(file, _)| file)) {
+		if import.step != Step::Reading || !import.dropped.iter().eq(drops.iter().map(|(file, _)| file)) {
 			return;
 		}
-		// A reimport has one source and one destination, even when the ZIP contains many models.
-		if let Step::Reimport(id) = &import.step {
-			let Some(origin) = self.persistent.imports.get(id) else {
-				self.pop(engine);
-				return;
-			};
-			let result = drops.into_iter().next().expect("one reimport source").1.and_then(|files| {
-				files.into_iter()
-					.find(|(path, _)| *path == origin.primary)
-					.ok_or_else(|| "Reimport failed. The original file is missing. Import its new location from disk.".to_owned())?
-					.1
-			});
-			let (check, mut plan) = match result {
-				Ok(pair) => pair,
+		let mut import = import.clone();
+		import.folders = folders;
+		if let Some(id) = import.reimport.clone() {
+			return match self.restored(&id, drops) {
+				Ok(asset) => {
+					import.folder = id.rfind('/').map_or("/", |end| &id[..=end]).to_owned();
+					import.assets = vec![asset];
+					self.add(engine, import, vec![0], false);
+				}
 				Err(error) => {
 					self.pop(engine);
-					return toast_failure(engine, &error);
+					toast_failure(engine, &error);
 				}
 			};
-			if !plan.restore_selection(&origin.selected) {
-				self.pop(engine);
-				return toast_failure(
-					engine,
-					"Reimport failed. A selected level or texture is missing. Restore it or import the source again.",
-				);
-			}
-			let folder = id.rfind('/').map_or("/", |i| &id[..=i]);
-			let import = Import {
-				files: vec![plan.file().to_owned()],
-				assets: vec![PreviewAsset {
-					plan,
-					check,
-					included: true,
-				}],
-				step: Step::Adding(folder.to_owned()),
-				folders,
-				holds: String::new(),
-			};
-			self.preparing.import(&self.inspector, &import, folder, false);
-			return self.ask(engine, import);
 		}
-		if import.step != Step::Reading {
-			return;
-		}
-		// Several dropped levels, or a folder and a file in it, can identify the same model.
-		let mut results = Vec::new();
-		for (_, drop) in drops {
+		for (path, drop) in drops {
 			match drop {
-				Ok(files) => {
-					for (path, check) in files {
-						if !results.iter().any(|(seen, _)| *seen == path) {
-							results.push((path, check));
+				Ok(drop) => {
+					// Several dropped levels, or a folder and a file in it, can hold the same asset.
+					for (file, check) in drop.assets {
+						let known = import.assets.iter().any(|asset| asset.plan.file() == file)
+							|| import.failed.iter().any(|(failed, _)| *failed == file);
+						match check {
+							_ if known => {}
+							Ok(asset) => import.assets.push(PreviewAsset::new(asset)),
+							Err(error) => import.failed.push((file, error)),
 						}
 					}
+					import.files.extend(drop.files);
 				}
-				Err(error) => toast_failure(engine, &error),
+				Err(error) => import.failed.push((path, error)),
 			}
 		}
+		import.files.sort_unstable();
+		import.files.dedup();
 		// A file that comes with another, such as a model's texture, isn't added on its own too.
-		for index in (0..results.len()).rev() {
-			let brought = results.iter().enumerate().any(|(of, (file, check))| {
-				let brings = |(check, plan): &(FileCheck, ImportPlan)| {
-					check
-						.files
-						.iter()
-						.chain(plan.textures().iter().flat_map(|map| map.candidates()))
-						.any(|path| file.with_file_name(path) == results[index].0)
-				};
-				of != index && check.as_ref().is_ok_and(brings)
-			});
+		for index in (0..import.assets.len()).rev() {
+			let file = import.assets[index].plan.file();
+			let brought = (import.assets.iter().enumerate()).any(|(of, asset)| of != index && asset.knows(file));
 			if brought {
-				drop(results.remove(index));
+				import.assets.remove(index);
 			}
 		}
-		let mut files = Vec::new();
-		let mut assets = Vec::new();
-		for (file, result) in results {
-			match result {
-				Ok((check, plan)) => {
-					assets.push(PreviewAsset {
-						plan,
-						check,
-						included: true,
-					});
-					files.push(file);
-				}
-				Err(error) => toast_failure(engine, &error),
-			}
-		}
-		let Some(first) = assets.first() else {
+		if import.assets.is_empty() {
 			self.pop(engine);
+			for (_, error) in &import.failed {
+				toast_failure(engine, error);
+			}
 			return;
-		};
-		let (step, holds) = if assets.len() > 1 || first.is_model() {
-			(Step::Preview { expanded: None, page: 0 }, String::new())
-		} else {
-			(Step::Folder, first.summary())
-		};
-		self.ask(
-			engine,
-			Import {
-				step,
-				holds,
-				files,
-				assets,
-				folders,
-			},
-		);
+		}
+		if !self.persistent.import_folder.is_empty() {
+			import.folder = self.persistent.import_folder.clone();
+		}
+		import.step = Step::Overview;
+		self.ask(engine, import);
+	}
+
+	/// The asset `id` as its source now holds it, with what the user chose for it before.
+	fn restored(&self, id: &str, drops: Vec<(PathBuf, Result<DropCheck, String>)>) -> Result<PreviewAsset, String> {
+		let missing = || "Reimport failed. The original file is missing. Import its new location from disk.".to_owned();
+		let origin = self.persistent.imports.get(id).ok_or_else(missing)?;
+		let (_, drop) = drops.into_iter().next().ok_or_else(missing)?;
+		let asset = drop?.assets.into_iter().find(|(file, _)| *file == origin.primary);
+		let mut asset = PreviewAsset::new(asset.ok_or_else(missing)?.1?);
+		if let Some(selection) = &origin.selection
+			&& !asset.plan.restore(selection)
+		{
+			return Err(
+				"Reimport failed. A selected level or texture is missing. Restore it or import the source again.".to_owned(),
+			);
+		}
+		// It goes where it is, whatever folder it came in.
+		asset.plan.flatten();
+		Ok(asset)
 	}
 
 	/// Goes on with `import` as the user's answer, the palette's `entry`, says.
 	pub(super) fn answer_import(&mut self, engine: &mut Engine<Shell>, mut import: Import, entry: &Entry) {
-		if let Step::Preview { expanded, .. } = import.step {
-			let Kind::Review(action) = entry.kind else { return };
-			match (action, expanded.and_then(|index| import.assets.get_mut(index))) {
-				(Review::Continue, _) => {
-					import.files = import.assets.iter().filter(|a| a.included).map(|a| a.plan.file().to_owned()).collect();
-					import.step = Step::Folder;
+		let answer = match entry.kind {
+			Kind::Import(answer) => answer,
+			Kind::Folder => {
+				self.persistent.import_folder = entry.label.clone();
+				self.save_persistent();
+				import.folder = entry.label.clone();
+				import.step = Step::Overview;
+				return self.ask(engine, import);
+			}
+			// One of the assets to place.
+			_ => return self.choose(engine, entry, false),
+		};
+		// The row the page opens at, where it isn't the first.
+		let mut at = None;
+		match (answer, &import.step) {
+			(Answer::Start(then), _) => {
+				import.then = then;
+				let included = (0..import.assets.len())
+					.filter(|index| import.assets[*index].included)
+					.collect();
+				return self.add(engine, import, included, false);
+			}
+			(Answer::Ask, _) => {
+				if let Some((asset, slot)) = import.question() {
+					import.step = Step::Slot {
+						asset,
+						slot,
+						asked: true,
+					};
 				}
-				(Review::Expand(index), _) => import.step = Step::Preview { expanded: Some(index), page: 0 },
-				(Review::Collapse, _) => import.step = Step::Preview { expanded: None, page: 0 },
-				(Review::Page(page), _) => import.step = Step::Preview { expanded, page },
-				(Review::Include, Some(asset)) => asset.included = !asset.included,
-				(Review::Level(i), Some(asset)) => asset.plan.toggle_level(i),
-				(Review::Texture(i), Some(asset)) => asset.plan.cycle_texture(i),
-				_ => {}
 			}
-			return self.ask(engine, import);
+			(Answer::Folder, _) => import.step = Step::Folder,
+			(Answer::Asset(index), _) => import.step = Step::Asset(index),
+			(Answer::Unused, _) => import.step = Step::Unused,
+			(Answer::Failures, _) => import.step = Step::Failed,
+			(Answer::Failed(index), _) => {
+				toast_failure(engine, &import.failed[index].1);
+				at = Some(answer);
+			}
+			(Answer::Include, Step::Asset(index)) => {
+				let asset = &mut import.assets[*index];
+				asset.included = !asset.included;
+				at = Some(answer);
+			}
+			(Answer::Slot(slot), Step::Asset(asset)) => {
+				let asset = *asset;
+				import.step = Step::Slot {
+					asset,
+					slot,
+					asked: false,
+				};
+				let chosen = import.assets[asset].plan.slots()[slot].chosen();
+				let images = images(&import.assets[asset], slot, &import.files);
+				at = chosen.map(|chosen| Answer::Use(images.iter().position(|image| *image == chosen)));
+			}
+			(Answer::Use(image), Step::Slot { asset, slot, asked }) => {
+				let (asset, slot, asked) = (*asset, *slot, *asked);
+				let image = image.map(|index| images(&import.assets[asset], slot, &import.files)[index].clone());
+				import.assets[asset].plan.choose(slot, image);
+				// The next question follows, until none is left.
+				(import.step, at) = match import.question() {
+					Some((asset, slot)) if asked => (Step::Slot { asset, slot, asked }, None),
+					_ if asked => (Step::Overview, None),
+					_ => (Step::Asset(asset), Some(Answer::Slot(slot))),
+				};
+			}
+			(Answer::Levels, Step::Asset(index)) => import.step = Step::Levels(*index),
+			(Answer::Level(level), Step::Levels(index)) => {
+				import.assets[*index].plan.toggle_level(level);
+				at = Some(answer);
+			}
+			(Answer::Back, _) => {
+				if let Some((step, row)) = import.before() {
+					(import.step, at) = (step, Some(row));
+				}
+			}
+			(Answer::KeepBoth | Answer::Replace, Step::Taken { waiting, .. }) => {
+				let waiting = waiting.clone();
+				return self.add(engine, import, waiting, answer == Answer::Replace);
+			}
+			(Answer::Skip, _) => return self.finish_adding(engine, import),
+			_ => {}
 		}
-		let (folder, replace) = match &import.step {
-			Step::Folder => (entry.label.clone(), false),
-			Step::Taken { folder, .. } if entry.kind == Kind::Replace => (folder.clone(), true),
-			_ => {
-				return self.ask(
-					engine,
-					Import {
-						step: Step::Folder,
-						..import
-					},
-				);
-			}
+		self.ask(engine, import);
+		if let Some(at) = at
+			&& let Some(palette) = engine.ctx_mut().layers.palette_mut()
+		{
+			palette.point_at(Kind::Import(at));
+		}
+	}
+
+	/// Goes back from the page an import is at, as its Back row does, or closes the palette when there's none to go to.
+	/// What's been added already is still finished when the user leaves what's taken.
+	pub(super) fn back(&mut self, engine: &mut Engine<Shell>) {
+		let Some(import) = engine.ctx().layers.import().filter(|import| import.goes_back()).cloned() else {
+			return self.pop(engine);
 		};
-		let import = Import {
-			step: Step::Adding(folder.clone()),
-			..import
+		let answer = if import.asks_about_taken() {
+			Answer::Skip
+		} else {
+			Answer::Back
 		};
-		// `finish_import` ends the copying.
-		self.preparing.import(&self.inspector, &import, &folder, replace);
+		self.answer_import(engine, import, &Entry::new("", Kind::Import(answer)));
+	}
+
+	/// Starts copying the `assets` of `import`, by their indices. Those that were taken go into folders of their own unless
+	/// they `replace` what's there. [`Self::finish_import`] ends the copying.
+	fn add(&mut self, engine: &mut Engine<Shell>, mut import: Import, assets: Vec<usize>, replace: bool) {
+		let taken = matches!(import.step, Step::Taken { .. }) && !replace;
+		let to = |index: usize| {
+			let plan = &import.assets[index].plan;
+			let folder = if taken {
+				let exists = |stem: &str| import.folders.iter().any(|folder| folder.strip_suffix('/') == Some(stem));
+				let name = plan.file().file_stem().unwrap_or_default().to_string_lossy();
+				free_stem(&import.folder, &name, exists) + "/"
+			} else {
+				import.folder.clone()
+			};
+			(index, plan.clone(), folder)
+		};
+		let plans: Vec<_> = assets.into_iter().map(to).collect();
+		// The folders this makes are taken the next time.
+		import
+			.folders
+			.extend(plans.iter().map(|(.., folder)| folder.clone()).filter(|_| taken));
+		import.step = Step::Adding;
+		self.preparing.import(&self.inspector, &import, plans, replace);
 		self.ask(engine, import);
 	}
 
-	/// Opens the one model or image that was added, or bakes what was. Asks about those whose files are taken, and reports the rest.
+	/// Keeps what was added, asks about what's taken, and reports the rest.
 	pub(super) fn finish_import(
 		&mut self,
 		engine: &mut Engine<Shell>,
-		import: Import,
+		mut import: Import,
 		replaced: bool,
-		results: Vec<(PathBuf, Result<FileImport, String>)>,
+		results: Vec<(usize, Result<FileImport, String>)>,
 	) {
-		let Step::Adding(folder) = import.step.clone() else {
-			return;
-		};
-		// The palette waited for this, unless the user left it.
-		let waited = (engine.ctx().layers.import())
-			.is_some_and(|import| matches!(import.step, Step::Adding(_)));
-		if waited {
-			self.pop(engine);
-		}
-		let alone = results.len() == 1;
-		let mut added = Vec::new();
 		let (mut waiting, mut taken) = (Vec::new(), Vec::new());
-		for (file, result) in results {
+		for (index, result) in results {
 			match result {
-				// Deleting a replaced asset's files wouldn't bring the old ones back, so none of them count as created.
 				Ok(FileImport::Added { id, created, classes }) => {
-					if let Some(asset) = import.assets.iter().find(|asset| asset.plan.file() == file)
-						&& file.to_str().is_some()
-					{
-						let plan = &asset.plan;
-						let levels = plan
-							.levels()
-							.iter()
-							.filter(|(_, enabled)| *enabled)
-							.map(|(name, _)| name.clone());
-						let maps = plan.textures().iter().filter_map(|map| map.selected().map(str::to_owned));
-						self.persistent.imports.insert(
-							id.clone(),
-							Origin {
-								source: plan.source().to_owned(),
-								primary: file,
-								selected: levels.chain(maps).collect(),
-							},
-						);
+					let plan = &import.assets[index].plan;
+					// The file the state is kept in holds only paths that are text.
+					if plan.file().to_str().is_some() {
+						let origin = Origin {
+							source: plan.source().to_owned(),
+							primary: plan.file().to_owned(),
+							selection: Some(plan.selection()),
+						};
+						self.persistent.imports.insert(id.clone(), origin);
 					}
-					added.push((id, if replaced { Vec::new() } else { created }, classes));
+					// Deleting a replaced asset's files wouldn't bring the old ones back, so none of them count as created.
+					let created = if replaced { Vec::new() } else { created };
+					import.added.push(Added { id, created, classes });
 				}
 				Ok(FileImport::Taken(ids)) => {
-					waiting.push(file);
+					waiting.push(index);
 					taken.extend(ids);
 				}
 				Err(error) => toast_failure(engine, &error),
 			}
 		}
-		if !added.is_empty() {
+		if !import.added.is_empty() {
 			self.save_persistent();
 		}
-		let shown = |classes: &[&str]| classes.contains(&"Mesh") || classes.contains(&"Image");
-		if alone && let Some((id, created, classes)) = added.pop_if(|(.., classes)| shown(classes)) {
-			if classes.contains(&"Mesh") {
-				self.preparing.open_imported(&self.inspector, &id, created);
-			} else {
-				self.preparing.open_texture(&self.inspector, &id, Some(created));
-			}
-			if waited {
-				// The palette grows, and `open_grown` opens the window in its place.
-				let since = Instant::now();
-				self.ask(
-					engine,
-					Import {
-						files: Vec::new(),
-						step: Step::Opening { id, since },
-						..import
-					},
-				);
-			} else {
-				self.queue_loading(&id, false);
-			}
-			return;
-		}
-		if !added.is_empty() {
-			let ids: Vec<_> = added.into_iter().map(|(id, ..)| id).collect();
-			self.preparing.bake_imported(&self.inspector, ids.iter().cloned(), &folder);
-			// `finish_baking_imported` closes the palette, unless it has something to ask first.
-			if waited && waiting.is_empty() {
-				self.ask(
-					engine,
-					Import {
-						files: Vec::new(),
-						step: Step::Baking(ids),
-						..import.clone()
-					},
-				);
-			}
-		}
 		// The editor may have closed while the files were read, and asking would open it again.
-		if !waiting.is_empty() && engine.ctx().layers.open() {
-			self.ask(
-				engine,
-				Import {
-					files: waiting,
-					step: Step::Taken { folder, taken },
-					..import
-				},
-			);
+		if waiting.is_empty() || !engine.ctx().layers.open() {
+			return self.finish_adding(engine, import);
+		}
+		// Assets can share a texture.
+		taken.sort_unstable();
+		taken.dedup();
+		import.step = Step::Taken { waiting, taken };
+		self.ask(engine, import);
+	}
+
+	/// Opens the one model or image that was added, or bakes what was, which [`Self::finish_baking_imported`] ends.
+	fn finish_adding(&mut self, engine: &mut Engine<Shell>, mut import: Import) {
+		// The palette waited for this, unless the user left it. Its answer to what's taken closed it already.
+		let waited = matches!(import.step, Step::Taken { .. })
+			|| (engine.ctx().layers.import()).is_some_and(|import| import.step == Step::Adding);
+		if engine.ctx().layers.import().is_some() && waited {
+			self.pop(engine);
+		}
+		let shown = |classes: &[&str]| classes.contains(&"Image") || (import.then == Then::Open && classes.contains(&"Mesh"));
+		match &import.added[..] {
+			[] => {}
+			[Added { id, created, classes }] if shown(classes) => {
+				if classes.contains(&"Mesh") {
+					self.preparing.open_imported(&self.inspector, id, created.clone());
+				} else {
+					self.preparing.open_texture(&self.inspector, id, Some(created.clone()));
+				}
+				if waited {
+					// The palette grows, and `open_grown` opens the window in its place.
+					let (id, since) = (id.clone(), Instant::now());
+					import.step = Step::Opening { id, since };
+					self.ask(engine, import);
+				} else {
+					self.queue_loading(id, false);
+				}
+			}
+			added => {
+				let ids: Vec<_> = added.iter().map(|added| added.id.clone()).collect();
+				self.preparing
+					.bake_imported(&self.inspector, ids.iter().cloned(), &import.folder);
+				if waited {
+					import.step = Step::Baking(ids);
+					self.ask(engine, import);
+				}
+			}
 		}
 	}
 
-	/// Says which assets `folder` gained, and which of them couldn't be baked.
+	/// Says which assets `folder` gained, and which of them couldn't be baked. What the scene can hold then hangs from the
+	/// pointer, or is listed to pick from, unless the user left the palette.
 	pub(super) fn finish_baking_imported(
 		&mut self,
 		engine: &mut Engine<Shell>,
 		folder: &str,
 		results: Vec<(String, Result<String, String>)>,
 	) {
-		let waited = engine.ctx().layers.import().is_some_and(|import| {
-			matches!(&import.step, Step::Baking(ids) if ids.iter().eq(results.iter().map(|(id, _)| id)))
-		});
-		if waited {
+		let waited = engine
+			.ctx()
+			.layers
+			.import()
+			.cloned()
+			.filter(|import| matches!(&import.step, Step::Baking(ids) if ids.iter().eq(results.iter().map(|(id, _)| id))));
+		if waited.is_some() {
 			self.pop(engine);
 		}
-		let baked: Vec<_> = results.iter().filter(|(_, result)| result.is_ok()).map(|(id, _)| Path::new(id)).collect();
+		let baked: Vec<_> = results
+			.iter()
+			.filter_map(|(id, result)| Some((id, result.as_ref().ok()?)))
+			.collect();
+		let mut placeable: Vec<_> = (baked.iter())
+			.filter_map(|(id, class)| {
+				let kind = match class.as_str() {
+					"Mesh" => Kind::Mesh,
+					"Level" => Kind::Prefab,
+					_ => return None,
+				};
+				Some(Entry::new(id.as_str(), kind))
+			})
+			.collect();
+		let hint = if waited.is_some() && placeable.len() == 1 {
+			" Click in the scene to place it."
+		} else {
+			""
+		};
 		let added = match &baked[..] {
 			[] => None,
-			[id] => Some(format!("Added {} to {}.", file_name(id), place(folder))),
-			ids => {
-				let names: Vec<_> = ids.iter().map(|id| file_name(id)).collect();
-				Some(format!("Added {} files to {}: {}.", ids.len(), place(folder), names.join(", ")))
+			[(id, _)] => {
+				let (folder, name) = id
+					.rsplit_once('/')
+					.map_or(("/".to_owned(), id.as_str()), |(folder, name)| (format!("{folder}/"), name));
+				Some(format!("Added {name} to {}.{hint}", place(&folder)))
 			}
+			ids => Some(format!("Added {} assets to {}.{hint}", ids.len(), place(folder))),
 		};
 		if let Some(added) = added {
 			engine.ctx_mut().toasts.post(views::toasts::Tone::Done, &added);
@@ -567,6 +964,15 @@ impl EditorState {
 		for (id, result) in &results {
 			if let Err(error) = result {
 				toast_failure(engine, &format!("'{id}' was added, but it couldn't be baked. {error}"));
+			}
+		}
+		let Some(mut import) = waited else { return };
+		match placeable.len() {
+			0 => {}
+			1 => self.choose(engine, &placeable.remove(0), false),
+			_ => {
+				import.step = Step::Place(placeable);
+				self.ask(engine, import);
 			}
 		}
 	}
@@ -620,51 +1026,6 @@ pub(super) fn take_over(engine: &mut Engine<Shell>, asset: &str) {
 	}
 }
 
-/// What the user can answer at the step `import` is at.
-pub(super) fn choices(import: &Import) -> Vec<Entry> {
-	match &import.step {
-		Step::Preview { expanded, page } => preview(import, *expanded, *page),
-		Step::Folder => (import.folders.iter())
-			.map(|folder| Entry::new(folder.clone(), Kind::Folder))
-			.collect(),
-		// The answer that loses nothing comes first, so Enter alone replaces no file.
-		Step::Taken { .. } => vec![
-			Entry::new("Pick another folder", Kind::OtherFolder),
-			Entry {
-				detail: "Can't be undone".to_owned(),
-				..Entry::new("Replace", Kind::Replace)
-			},
-		],
-		_ => Vec::new(),
-	}
-}
-
-/// What the palette says while it reads the dropped `files`.
-pub(super) fn reading(files: &[PathBuf]) -> Loading {
-	Loading {
-		title: format!("Reading {}", what(files)),
-		detail: String::new(),
-		busy: true,
-	}
-}
-
-/// What the palette says while it copies `files` into `folder`.
-pub(super) fn adding(files: &[PathBuf], folder: &str) -> Loading {
-	Loading {
-		title: format!("Adding {}", what(files)),
-		detail: format!("Copying to {}", place(folder)),
-		busy: true,
-	}
-}
-
-/// What the palette says while the added assets `ids` bake.
-pub(super) fn baking(ids: &[String]) -> Loading {
-	match ids {
-		[id] => Loading::baking(id),
-		_ => Loading::baking(&format!("{} files", ids.len())),
-	}
-}
-
 /// What the files to add hold and take, such as `12 meshes, 1 clip, 24.0 MB`.
 fn holds(held: &[Held], bytes: u64) -> String {
 	let count = |held: &Held| format!("{} {}", held.count, if held.count == 1 { held.one } else { held.many });
@@ -673,20 +1034,6 @@ fn holds(held: &[Held], bytes: u64) -> String {
 		megabytes => format!("{megabytes:.1} MB"),
 	};
 	held.iter().map(count).chain([size]).collect::<Vec<_>>().join(", ")
-}
-
-/// What the palette's field says before anything is typed, while it asks where `files` go.
-pub(super) fn folder_prompt(files: &[PathBuf]) -> String {
-	let them = if files.len() == 1 { "goes" } else { "go" };
-	format!("Find the folder {} {them} in, or type a new one", what(files))
-}
-
-/// What the palette's field says before anything is typed, while it asks about the assets `taken` in `folder`.
-pub(super) fn taken_prompt(taken: &[String], folder: &str) -> String {
-	match taken {
-		[id] => format!("{id} already exists"),
-		_ => format!("{} files already exist in {}", taken.len(), place(folder)),
-	}
 }
 
 /// What the palette says over `files`, those among the dragged ones the project takes.
@@ -700,7 +1047,7 @@ pub(super) fn dropping(files: &[PathBuf]) -> Dropping {
 	}
 	Dropping {
 		title: format!("Drop to add {}", what(files)),
-		detail: "Then choose a folder".to_owned(),
+		detail: "You can review it before it's imported".to_owned(),
 		taken: true,
 	}
 }
@@ -815,21 +1162,68 @@ pub(super) mod tests {
 			self.settle();
 		}
 
-		/// Drops `file` on the window and picks `folder` for it.
+		/// Drops `file` on the window, and adds it to `folder` in the way that opens its window.
 		pub(in crate::editor) fn drop_into(&mut self, file: &Path, folder: &str) {
 			self.files(FileEvents::Dropped(vec![file.to_owned()]));
-			if self
-				.runtime
-				.ui
-				.engine
-				.ctx()
-				.layers
-				.import()
-				.is_some_and(|i| matches!(i.step, Step::Preview { .. }))
-			{
-				self.pick("Choose folder");
-			}
+			self.import_into(folder);
+			let opens = "Import and open settings";
+			let row = if self.listed().iter().any(|row| row == opens) {
+				opens
+			} else {
+				"Import"
+			};
+			self.pick(row);
+		}
+
+		/// Picks `folder` for what was dropped.
+		fn import_into(&mut self, folder: &str) {
+			self.pick("Change folder");
 			self.pick(folder);
+		}
+
+		/// What the palette's field says before anything is typed.
+		fn asked(&self) -> String {
+			let palette = self.runtime.ui.engine.ctx().layers.palette().expect("no palette is open");
+			palette.scope.prompt().into_owned()
+		}
+
+		/// What the row `label` of the open palette says after its name.
+		fn detail(&self, label: &str) -> String {
+			let palette = self.runtime.ui.engine.ctx().layers.palette().expect("no palette is open");
+			let row = palette.results.iter().find(|entry| entry.label == label);
+			row.unwrap_or_else(|| panic!("no '{label}' in {:?}", self.listed()))
+				.detail
+				.clone()
+		}
+
+		/// The asset that hangs from the pointer, or is on its way there.
+		fn carried(&self) -> Option<&str> {
+			self.runtime.state.preparing.carried()
+		}
+
+		/// Picks the row `label`, then waits only until the editor asks the engine to hang an asset from the pointer. No
+		/// engine runs here to answer.
+		fn pick_to_carry(&mut self, label: &str) {
+			let palette = self.runtime.ui.engine.ctx().layers.palette().expect("no palette is open");
+			let entry = palette.results.iter().find(|entry| entry.label == label).cloned();
+			let entry = entry.unwrap_or_else(|| panic!("no '{label}' in {:?}", self.listed()));
+			self.runtime.state.pick_entry(&mut self.runtime.ui.engine, &entry);
+			let deadline = Instant::now() + Duration::from_secs(60);
+			while self.carried().is_none() {
+				assert!(
+					Instant::now() < deadline,
+					"nothing hangs from the pointer: {:?}",
+					self.toasts()
+				);
+				std::thread::sleep(Duration::from_millis(1));
+				self.runtime.step();
+			}
+		}
+
+		/// Presses Escape in the palette.
+		fn back(&mut self) {
+			self.runtime.state.back(&mut self.runtime.ui.engine);
+			self.settle();
 		}
 
 		/// Runs the editor until everything it waits for has answered.
@@ -964,7 +1358,7 @@ pub(super) mod tests {
 	}
 
 	#[test]
-	fn a_dropped_model_asks_for_a_folder_then_opens() {
+	fn a_dropped_model_hangs_from_the_pointer_after_one_answer() {
 		let mut project = Project::new("folder");
 		let file = project.export("kit.gltf", &model(&["Chair", "Table"]));
 		let notes = project.export("notes.txt", "");
@@ -991,18 +1385,20 @@ pub(super) mod tests {
 
 		project.files(FileEvents::Dropped(vec![notes, file]));
 		assert_eq!(zone(&project), None);
-		assert_eq!(project.listed(), ["Choose folder", "kit.gltf"]);
-		project.pick("Choose folder");
-		assert_eq!(project.listed(), ["/", "props/"]);
+		// Nothing about it needs a choice, so there's no more to see.
 		assert_eq!(
-			project.asset("props/kit.gltf"),
-			None,
-			"nothing is copied before a folder is picked"
+			project.listed(),
+			["Import and place in the scene", "Import and open settings", "Change folder"]
 		);
-		project.pick("props/");
-		assert!(project.asset("props/kit.gltf").is_some());
-		assert_eq!(project.asset("props/notes.txt").as_deref(), Some(""));
-		assert_eq!(project.windows(), ["props/kit.gltf"], "{:?}", project.toasts());
+		assert_eq!(project.asked().split(" · ").next(), Some("kit.gltf"));
+		assert_eq!(project.asset("kit.gltf"), None, "nothing is copied before the user says so");
+		project.pick_to_carry("Import and place in the scene");
+		assert_eq!(project.carried(), Some("kit.gltf"));
+		assert!(project.asset("kit.gltf").is_some() && project.windows().is_empty());
+		assert_eq!(
+			project.toasts(),
+			["Added kit.gltf to the asset folder. Click in the scene to place it."]
+		);
 	}
 
 	#[test]
@@ -1088,14 +1484,16 @@ pub(super) mod tests {
 		project.drop_into(&file, "props/");
 		assert_eq!(
 			project.listed(),
-			["Pick another folder", "Replace"],
+			["Keep both", "Skip", "Replace"],
 			"Enter alone replaces nothing"
 		);
-		assert_eq!(project.asset("props/kit.gltf"), Some(first));
+		project.pick("Skip");
+		assert_eq!(project.asset("props/kit.gltf"), Some(first.clone()));
 
-		project.pick("Pick another folder");
-		project.pick("/");
-		assert_eq!(project.asset("kit.gltf"), Some(second.clone()));
+		project.drop_into(&file, "props/");
+		project.pick("Keep both");
+		assert_eq!(project.asset("props/kit.gltf"), Some(first));
+		assert_eq!(project.asset("props/kit/kit.gltf"), Some(second.clone()));
 
 		project.drop_into(&file, "props/");
 		project.pick("Replace");
@@ -1103,32 +1501,132 @@ pub(super) mod tests {
 	}
 
 	#[test]
-	fn review_starts_compact_and_imports_only_the_selected_files() {
+	fn leaving_what_is_taken_still_finishes_what_was_added() {
+		let mut project = Project::new("skip");
+		let files = ["a.gltf", "b.gltf"].map(|name| project.export(name, model(&[name])));
+		project.drop_into(&files[0], "/");
+		project.export("a.gltf", model(&["Other"]));
+		project.files(FileEvents::Dropped(files.to_vec()));
+		project.pick("Import 2 assets");
+		assert_eq!(project.asked(), "a.gltf already exists");
+		project.runtime.state.back(&mut project.runtime.ui.engine);
+		let deadline = Instant::now() + Duration::from_secs(60);
+		while project.carried().is_none() {
+			assert!(
+				Instant::now() < deadline,
+				"b.gltf hangs from the pointer: {:?}",
+				project.toasts()
+			);
+			project.runtime.step();
+		}
+		assert_eq!(project.carried(), Some("b.gltf"));
+	}
+
+	/// A glTF triangle drawn with the material `name`, which has no textures.
+	fn painted(name: &str) -> String {
+		model(&[name])
+			.replace("\"meshes\"", &format!(r#""materials":[{{"name":"{name}"}}],"meshes""#))
+			.replace("\"indices\":1", "\"indices\":1,\"material\":0")
+	}
+
+	#[test]
+	fn what_an_asset_offers_to_choose_is_a_page_further() {
 		let mut project = Project::new("review");
-		let first = project.export("Rock.gltf", model(&["Rock"]));
+		let first = project.export("Rock.gltf", painted("Stone"));
 		let other = project.export("Tree.gltf", model(&["Tree"]));
-		project.export("Rock_Normal_2K.png", PIXEL);
-		project.export("Rock_Normal_4K.png", PIXEL);
-		project.files(FileEvents::Dropped(vec![first, other]));
-		assert_eq!(project.listed(), ["Choose folder", "Rock.gltf", "Tree.gltf"]);
-		let palette = project.runtime.ui.engine.ctx().layers.palette().unwrap();
-		assert_eq!(palette.results[1].detail, "1 LOD · 2 textures");
+		for name in ["Rock_Normal_2K.png", "Rock_Normal_4K.png", "photo.png", "readme.pdf"] {
+			project.export(name, PIXEL);
+		}
+		project.files(FileEvents::Dropped(vec![first.parent().unwrap().to_owned()]));
+		assert_eq!(
+			project.listed(),
+			[
+				"Import 2 assets",
+				"Change folder",
+				"Rock.gltf",
+				"Tree.gltf",
+				"See 2 files left out"
+			]
+		);
+		assert_eq!(project.detail("Rock.gltf"), "Normal");
+		project.pick("See 2 files left out");
+		assert_eq!(project.listed(), ["Back", "photo.png", "readme.pdf"]);
+		project.back();
+
 		project.pick("Tree.gltf");
-		project.pick("Exclude asset");
-		project.pick("Tree.gltf");
+		project.pick("Skip this asset");
+		project.pick("Back");
+		assert_eq!(project.detail("Tree.gltf"), "Skipped");
+
+		// The larger image is taken, and any other can be.
 		project.pick("Rock.gltf");
-		assert!(project.listed().iter().any(|row| row == "Normal"));
+		assert_eq!(project.detail("Normal"), "Rock_Normal_4K.png");
+		project.pick("Color");
+		project.pick("photo.png");
+		assert_eq!(project.detail("Color"), "photo.png");
 		project.pick("Normal");
-		project.pick("Normal");
-		project.pick("Rock.gltf");
-		assert_eq!(project.listed(), ["Choose folder", "Rock.gltf", "Tree.gltf"]);
-		project.pick("Choose folder");
+		assert_eq!(project.listed()[..2], ["Rock_Normal_2K.png", "Rock_Normal_4K.png"]);
+		project.pick("Rock_Normal_2K.png");
+		// Escape goes back to where the page was opened.
+		project.back();
 		assert!(project.asset("Rock.gltf").is_none());
-		project.pick("/");
-		assert_eq!(project.windows(), ["Rock.gltf"]);
-		assert!(project.directory.join("assets/Rock_Normal_4K.png").exists());
-		assert!(!project.directory.join("assets/Rock_Normal_2K.png").exists());
-		assert!(project.asset("Tree.gltf").is_none());
+		assert!(other.exists());
+		project.pick("Import 1 asset");
+		// The project lacks the engine's standard material, so the bake fails, and nothing hangs from the pointer.
+		let toasts = project.toasts();
+		assert!(
+			toasts.len() == 1 && toasts[0].contains("'Rock.gltf' was added, but"),
+			"{toasts:?}"
+		);
+		let copied = |name: &str| project.directory.join("assets").join(name).exists();
+		assert!(copied("Rock_Normal_2K.png") && copied("photo.png"));
+		assert!(!copied("Rock_Normal_4K.png") && !copied("Tree.gltf"));
+	}
+
+	#[test]
+	fn a_texture_only_the_user_can_tell_is_asked_for_first() {
+		let mut project = Project::new("question");
+		let file = project.export("Rock.gltf", painted("Stone"));
+		project.export("Rock_ORM.png", PIXEL);
+		project.export("Rock_RMA.png", PIXEL);
+		project.files(FileEvents::Dropped(vec![file]));
+		assert_eq!(
+			project.listed(),
+			["Choose the roughness + metalness map", "Change folder", "See details"]
+		);
+		project.pick("Choose the roughness + metalness map");
+		assert_eq!(project.asked(), "Which roughness + metalness map should Rock use?");
+		assert_eq!(project.listed(), ["Rock_ORM.png", "Rock_RMA.png", "None"]);
+		project.back();
+		project.pick("Choose the roughness + metalness map");
+		project.pick("Rock_RMA.png");
+		assert_eq!(project.listed()[0], "Import and place in the scene");
+	}
+
+	#[test]
+	fn only_a_model_that_cannot_be_read_says_so_among_others() {
+		let mut project = Project::new("failed");
+		let good = project.export("good.gltf", model(&["Good"]));
+		let bad = project.export("bad.gltf", "{");
+		project.files(FileEvents::Dropped(vec![good, bad]));
+		assert!(project.toasts().is_empty());
+		assert_eq!(project.listed()[2..], ["Change folder", "See 1 file that can't be imported"]);
+		project.pick("See 1 file that can't be imported");
+		project.pick("bad.gltf");
+		assert!(project.toasts()[0].contains("bad.gltf"), "{:?}", project.toasts());
+		project.back();
+		project.pick_to_carry("Import and place in the scene");
+		assert_eq!(project.carried(), Some("good.gltf"));
+	}
+
+	#[test]
+	fn the_folder_picked_last_is_offered_next() {
+		let mut project = Project::new("last_folder");
+		let file = project.export("a.gltf", model(&["A"]));
+		project.drop_into(&file, "props/");
+		let file = project.export("b.gltf", model(&["B"]));
+		project.files(FileEvents::Dropped(vec![file]));
+		assert_eq!(project.detail("Change folder"), "Imports to props/");
 	}
 
 	#[test]
@@ -1138,22 +1636,21 @@ pub(super) mod tests {
 		project.export("b.gltf", model(&["B"]));
 		project.export("preview.png", PIXEL);
 		project.files(FileEvents::Dropped(vec![first.parent().unwrap().to_owned(), first]));
-		project.pick("Choose folder");
-		project.pick("/");
+		project.pick("Import 2 assets");
 		assert!(project.asset("a.gltf").is_some() && project.asset("b.gltf").is_some());
-		assert_eq!(project.toasts(), ["Added 2 files to the asset folder: a.gltf, b.gltf. "]);
+		assert_eq!(project.toasts(), ["Added 2 assets to the asset folder. "]);
 	}
 
 	#[test]
-	fn several_dropped_models_are_all_added_without_opening_a_window_each() {
+	fn the_user_picks_which_of_several_added_models_to_place() {
 		let mut project = Project::new("several");
 		let files = ["a.gltf", "b.gltf"].map(|name| project.export(name, &model(&[name])));
 		project.files(FileEvents::Dropped(files.to_vec()));
-		project.pick("Choose folder");
-		project.pick("/");
-		assert!(project.asset("a.gltf").is_some() && project.asset("b.gltf").is_some());
+		project.pick("Import 2 assets");
 		assert!(project.windows().is_empty());
-		assert_eq!(project.toasts(), ["Added 2 files to the asset folder: a.gltf, b.gltf. "]);
+		assert_eq!(project.listed(), ["a.gltf", "b.gltf"]);
+		project.pick_to_carry("b.gltf");
+		assert_eq!(project.carried(), Some("b.gltf"));
 	}
 
 	/// A PNG of one pixel.
@@ -1203,8 +1700,16 @@ pub(super) mod tests {
 		let mut project = Project::new("sound");
 		let file = project.export("step.wav", silence());
 		project.files(FileEvents::Dropped(vec![file]));
-		let palette = project.runtime.ui.engine.ctx().layers.palette().expect("the palette asks for a folder");
-		let entry = palette.results.iter().find(|entry| entry.label == "props/").unwrap().clone();
+		project.import_into("props/");
+		let palette = project
+			.runtime
+			.ui
+			.engine
+			.ctx()
+			.layers
+			.palette()
+			.expect("the palette asks what to do");
+		let entry = palette.results.iter().find(|entry| entry.label == "Import").unwrap().clone();
 		project.runtime.state.pick_entry(&mut project.runtime.ui.engine, &entry);
 		let deadline = Instant::now() + Duration::from_secs(60);
 		while project.runtime.state.preparing.has_pending() {
@@ -1227,13 +1732,9 @@ pub(super) mod tests {
 		);
 		let files = [project.export("kit_Albedo.png", PIXEL), project.export("kit.gltf", kit)];
 		project.files(FileEvents::Dropped(files.to_vec()));
-		assert_eq!(project.listed(), ["Choose folder", "kit.gltf"]);
-		project.pick("kit.gltf");
-		assert_eq!(project.listed(), ["Choose folder", "kit.gltf", "Oak", "kit_Albedo.png"]);
-		let palette = project.runtime.ui.engine.ctx().layers.palette().unwrap();
-		assert_eq!(palette.results[3].detail, "Required");
-		project.pick("Choose folder");
-		project.pick("props/");
+		assert_eq!(project.listed().len(), 3, "the image is the model's: {:?}", project.listed());
+		project.import_into("props/");
+		project.pick("Import and open settings");
 		assert_eq!(project.windows(), ["props/kit.gltf"], "one asset was dropped: {:?}", project.toasts());
 		assert!(project.directory.join("assets/props/kit_Albedo.png").exists());
 	}
@@ -1411,7 +1912,7 @@ pub(super) mod tests {
 				.edit_search(TextEdit::Inserted(character));
 		}
 		project.pick("Reimport props/kit.gltf");
-		project.pick("Replace");
+		project.pick("Replace with the new version");
 
 		assert_eq!(project.model().source.nodes.len(), 2, "the window shows the new model");
 		project.model().pick("Table");

@@ -283,10 +283,19 @@ impl AssetHandler for GLTFAssetHandler {
 			.map(|uri| urlencoding::decode(uri).map_or_else(|_| uri.to_string(), std::borrow::Cow::into_owned))
 			.collect();
 		Ok(Outline {
-			materials: gltf
-				.materials()
-				.filter_map(|material| material.name().map(str::to_owned))
-				.collect(),
+			plain: {
+				let primitives = gltf.meshes().flat_map(|mesh| mesh.primitives());
+				let (materials, _) = unique_gltf_materials(primitives.map(|primitive| primitive.material()));
+				crate::asset::import::plain(materials.iter().map(|material| {
+					let surface = material.pbr_metallic_roughness();
+					let textured = surface.base_color_texture().is_some()
+						|| surface.metallic_roughness_texture().is_some()
+						|| material.normal_texture().is_some()
+						|| material.occlusion_texture().is_some()
+						|| material.emissive_texture().is_some();
+					(material.name(), textured)
+				}))
+			},
 			holds: model_holds(
 				gltf.nodes().filter(|node| node.mesh().is_some()).count(),
 				gltf.animations().count(),

@@ -178,6 +178,21 @@ pub struct SelectionBounds {
 }
 
 impl SelectionBounds {
+	/// Returns the box around `points`, or `None` without any.
+	pub(crate) fn around(mut points: impl Iterator<Item = [f32; 3]>) -> Option<Self> {
+		let first = points.next()?;
+		let (min, max) = points.fold((first, first), |(min, max), point| {
+			(
+				std::array::from_fn(|axis| min[axis].min(point[axis])),
+				std::array::from_fn(|axis| max[axis].max(point[axis])),
+			)
+		});
+		Some(Self {
+			center: std::array::from_fn(|axis| (min[axis] + max[axis]) * 0.5),
+			half_extents: std::array::from_fn(|axis| (max[axis] - min[axis]) * 0.5),
+		})
+	}
+
 	/// Returns whether every coordinate is finite and every half-extent is non-negative.
 	pub fn is_valid(self) -> bool {
 		self.center.iter().all(|v| v.is_finite())

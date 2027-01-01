@@ -24,6 +24,8 @@ use crate::simulation::space::Transform;
 pub(crate) struct PersistentState {
 	/// Original paths stay on this machine, outside the project's asset sources.
 	pub(super) imports: BTreeMap<String, super::import::Origin>,
+	/// The folder files were last added to, which the next import offers; empty until the user picks one.
+	pub(super) import_folder: String,
 	/// The settings the user changed in the palette, by full name, such as `render.lod.bias`.
 	pub(crate) configuration: BTreeMap<String, ConfigurationValue>,
 	/// The editor camera's last view, or `None` until it first took over from the game's.
@@ -224,6 +226,7 @@ mod tests {
 		let direction: crate::math::UnitVector = crate::math::Vector::new(1.0, -0.5, 1.0).normalized().unwrap();
 		let state = PersistentState {
 			imports: BTreeMap::new(),
+			import_folder: "props/".to_owned(),
 			configuration: BTreeMap::from([
 				("physics.debug".to_owned(), ConfigurationValue::Bool(true)),
 				("render.debug.targets".to_owned(), ConfigurationValue::Integer(4)),
@@ -245,6 +248,7 @@ mod tests {
 		assert_eq!(read.configuration, state.configuration);
 		assert_eq!(read.gizmo, state.gizmo);
 		assert_eq!(read.recent, state.recent);
+		assert_eq!(read.import_folder, state.import_folder);
 		let (read, written) = (read.camera.unwrap(), state.camera.unwrap());
 		assert_eq!(read.get_position(), written.get_position());
 		let view = |transform: &Transform| crate::math::direction_from_orientation(transform.get_orientation()).into_vector();
@@ -255,7 +259,7 @@ mod tests {
 	fn gizmo_settings() -> GizmoSettings {
 		let mut snap = SnapConfig::default();
 		(snap.enabled, snap.grid) = (true, SnapGrid::World);
-		Tool::ALL.into_iter().for_each(|tool| snap.cycle_step(tool));
+		Tool::ALL.into_iter().for_each(|tool| snap.set_step(tool, 2.5));
 		GizmoSettings {
 			tool: Tool::Rotate,
 			local: true,
@@ -264,11 +268,11 @@ mod tests {
 	}
 
 	#[test]
-	fn a_saved_step_that_is_no_preset_counts_as_the_nearest() {
-		let gizmo = read_text(r#"{ "gizmo": { "snap": { "move_step": 0.45, "turn_step": 1000 } } }"#)
+	fn a_saved_step_out_of_range_counts_as_the_nearest_in_it() {
+		let gizmo = read_text(r#"{ "gizmo": { "snap": { "move_step": 0, "turn_step": 1000 } } }"#)
 			.unwrap()
 			.gizmo;
-		assert_eq!(Tool::ALL.map(|tool| gizmo.snap.step_label(tool)), ["0.5 m", "90°", "0.1×"]);
+		assert_eq!(Tool::ALL.map(|tool| gizmo.snap.step_label(tool)), ["0.01 m", "180°", "0.1×"]);
 	}
 
 	#[test]

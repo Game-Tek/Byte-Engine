@@ -684,8 +684,9 @@ impl<C: 'static> Rows<C> {
 	}
 }
 
-/// Declares the row of `choice`: its name, in the accent when it's `chosen`, with its detail before it. The row is
-/// `width` wide, and what it holds leaves `room` more at its end.
+/// Declares the row of `choice`: its detail at the start, and its name at the end, in the accent when it's `chosen`, so
+/// each lines up in a column of its own down the list. The row is `width` wide, and what it holds leaves `room` more at
+/// its end.
 ///
 /// The field shows its value at its right end, in the value font, so the name ends there too, in the same font: the row
 /// the list lands on the field as it closes then lies right over the value it leaves behind.
@@ -710,26 +711,29 @@ async fn row<C: 'static>(
 				.pointer(Pointer::Hand)
 		})
 		.await;
-	// The end-aligned flow places one child, so the name and its detail share a line that fits them.
-	let mut line = row
+	let mut copy = row
 		.element("copy")
 		.container(|c| {
 			c.width((width - VALUE_INSET * 2.0 - room).into())
 				.height(Sizing::full())
 				.clip(true)
-				.flow(flow::centered_end_row)
+				.flow(flow::centered_row_with_gap(8))
+		})
+		.await;
+	// The detail takes what the name leaves, which holds the name to the end, and is cut off before it.
+	copy.element("lead")
+		.container(|c| {
+			c.width(Sizing::fill())
+				.height(Sizing::full())
+				.clip(true)
+				.flow(flow::centered_row)
 		})
 		.await
-		.element("line")
-		.container(|c| c.width(Sizing::fit()).height(Sizing::full()).flow(flow::centered_row_with_gap(8)))
+		.element("detail")
+		.text(&choice.detail, |t| text_style(TextRole::Detail)(t).font(VALUE_FONT))
 		.await;
-	if !choice.detail.is_empty() {
-		line.element("detail")
-			.text(&choice.detail, |t| text_style(TextRole::Detail)(t).font(VALUE_FONT))
-			.await;
-	}
 	let color = if chosen { theme::ACCENT } else { TEXT };
-	line.element("name")
+	copy.element("name")
 		.text(&choice.label, |t| text_style(TextRole::Value)(t).style([solid(color)]))
 		.await;
 	row
@@ -848,7 +852,10 @@ mod tests {
 					.element("rest")
 					.container(|c| c.width(WIDTH.into()).height(300.0.into()))
 					.await;
-				let choice = |index| Choice::named(&format!("value {index}"));
+				let choice = |index| Choice {
+					detail: "9".repeat(index % 4),
+					..Choice::named(&format!("value {index}"))
+				};
 				select.offer((0..count).map(choice).collect(), Some(chosen));
 				loop {
 					let asked = select.asked().await;
@@ -1012,7 +1019,7 @@ mod tests {
 		let value = panel.engine.find(["column", "well", "rest", "slot", "value"]).unwrap().display;
 		panel.click(below(0.0));
 		let path = ["column", "well", "list", "stage", "panel", "values", "rows", "content"].map(ElementKey::from);
-		let name = [("row", 2).into(), "copy".into(), "line".into(), "name".into()];
+		let name = [("row", 2).into(), "copy".into(), "name".into()];
 		let name = panel.engine.find(path.into_iter().chain(name)).unwrap().display;
 		let ends = |drawn: crate::ui::Geometry| drawn.x() + drawn.width();
 		assert!(
@@ -1022,6 +1029,28 @@ mod tests {
 			ends(value)
 		);
 		assert!((name.width() - value.width()).abs() < 0.5, "the name and the value draw in one font");
+	}
+
+	#[test]
+	fn details_start_and_names_end_in_columns_of_their_own() {
+		let mut panel = Panel::new(4, 1);
+		panel.click(below(0.0));
+		let place = |row: usize, part: &[&'static str]| {
+			let path = ["column", "well", "list", "stage", "panel", "values", "rows", "content"].map(ElementKey::from);
+			let path = path.into_iter().chain([("row", row).into(), "copy".into()]);
+			panel
+				.engine
+				.find(path.chain(part.iter().map(|&part| part.into())))
+				.unwrap()
+				.display
+		};
+		// The details of these rows are of one, two, and three digits.
+		let [first, second, third] = [1, 2, 3].map(|row| (place(row, &["lead", "detail"]), place(row, &["name"])));
+		for (detail, name) in [second, third] {
+			assert!((detail.x() - first.0.x()).abs() < 0.5);
+			assert!((name.x() + name.width() - first.1.x() - first.1.width()).abs() < 0.5);
+			assert!(detail.x() + detail.width() < name.x(), "they don't touch");
+		}
 	}
 
 	#[test]

@@ -35,6 +35,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use resource_management::asset::Asset;
+use serde::Deserialize as _;
 use utils::hash::HashMap;
 
 pub use shell::Shell;
@@ -327,10 +328,12 @@ struct Marquee {
 	additive: bool,
 }
 
-/// Level-format snapshot of one entity held in the editor's clipboard for copy/paste and duplication.
+/// The `ClonedEntity` struct is an entity and those below it as a level writes them, which the clipboard holds and
+/// duplicates spawn from.
 #[derive(Clone)]
 struct ClonedEntity {
-	source: serde_json::Value,
+	/// The entity, then those below it, parents first.
+	sources: Vec<serde_json::Value>,
 	personal: bool,
 }
 
@@ -390,6 +393,8 @@ pub(crate) struct EditorState {
 	locked_notice_pulse: u64,
 	/// Cached local-space AABBs for stored mesh resources so visual selection framing is instant after first load.
 	mesh_bounds: HashMap<String, Option<crate::inspector::SelectionBounds>>,
+	/// Whether the selection is to be framed once the bounds of its meshes were read; see [`Self::focus`].
+	framing: bool,
 	/// When the main screen's text last moved on, while any shows.
 	pictured: Option<Instant>,
 	/// Whether the main screen has shown, which it does by itself only the first time the editor opens.
@@ -436,6 +441,8 @@ pub(crate) struct EditorState {
 	speed: f32,
 	/// Editor camera vertical FOV set by Alt+scroll, or `None` to inherit game camera FOV.
 	fov: Option<math::Degrees>,
+	/// How far the editor's camera has to see at least, in meters, to show what it last framed.
+	reach: f32,
 	/// Fly thrust this step: right, up, forward.
 	thrust: [f32; 3],
 	/// Right-button drag delta this step.
@@ -519,6 +526,7 @@ impl EditorRuntime {
 				locked_press: false,
 				locked_notice_pulse: 0,
 				mesh_bounds: HashMap::default(),
+				framing: false,
 				pictured: None,
 				greeted: false,
 				drag: None,
@@ -542,6 +550,7 @@ impl EditorRuntime {
 				flight: None,
 				speed: 1.0,
 				fov: None,
+				reach: 0.0,
 				thrust: [0.0; 3],
 				turned: [0.0; 2],
 				look: None,
@@ -1339,6 +1348,17 @@ impl EditorState {
 				if self.layer_takes(engine, action.phase, pointer) {
 					return;
 				}
+				// The interface was told of the press, whoever took it, so it's told of the release too. Otherwise it believes
+				// the button is still down, and the scene's list, for one, stays slim under the pointer as it does for a drag.
+				match action.phase {
+					ActionPhase::Ended => {
+						engine.pointer_released(pointer);
+					}
+					ActionPhase::Cancelled => {
+						engine.cancel();
+					}
+					_ => {}
+				}
 				match action.phase {
 					ActionPhase::Started => {
 						let editing = scene && engine.ctx().layers.editing();
@@ -1374,13 +1394,7 @@ impl EditorState {
 					ActionPhase::Ended | ActionPhase::Cancelled if self.drag.is_some() => self.finish_drag(engine),
 					ActionPhase::Ended if self.marquee.is_some() => self.finish_marquee(engine, pointer),
 					ActionPhase::Cancelled if self.marquee.is_some() => self.cancel_marquee(engine),
-					ActionPhase::Ended => {
-						engine.pointer_released(pointer);
-					}
-					ActionPhase::Cancelled => {
-						engine.cancel();
-					}
-					ActionPhase::Repeated => {}
+					ActionPhase::Ended | ActionPhase::Cancelled | ActionPhase::Repeated => {}
 				}
 			}
 			Value::Vector2(v) if handle == self.host.actions.pointer => {
@@ -1399,6 +1413,7 @@ impl EditorState {
 						self.widen(engine, v);
 					} else {
 						self.speed = interaction::fly::throttle(self.speed, v);
+						engine.ctx_mut().fly_speed = Some(interaction::fly::top_speed(self.speed));
 					}
 				} else if self.held.contains(interaction::bindings::Key::Alt) {
 					engine.adjust(UiVector::new(0.0, v));
@@ -1487,7 +1502,7 @@ impl EditorState {
 			.scene
 			.iter()
 			.filter(|entity| entity.types.contains(&waypoint))
-			.map(|entity| (entity.label().to_owned(), entity.transform.clone()))
+			.map(|entity| (entity.name.clone(), entity.transform.clone()))
 			.collect()
 	}
 
@@ -1515,111 +1530,59 @@ impl EditorState {
 		});
 	}
 
-	/// Selects `entity` immediately and frames it once mesh bounds load asynchronously (or right away if not a stored mesh).
+	/// Selects `entity` and frames it, as [`Self::focus`] does.
 	fn look_at(&mut self, engine: &mut Engine<Shell>, entity: Handle) {
-		let Some(found) = engine.ctx().scene.iter().find(|found| found.handle == entity) else {
-			return;
-		};
-		let mesh = (found.properties.iter())
-			.find(|(name, _)| *name == "mesh")
-			.and_then(|(_, mesh)| mesh["resource"].as_str())
-			.map(str::to_owned);
 		engine.ctx_mut().select_one(entity);
-		if let Some(mesh_id) = mesh {
-			self.preparing.frame_entity(&self.inspector, entity, &mesh_id);
-		} else {
-			self.finish_look_at(engine, entity, None);
+		self.focus(engine);
+	}
+
+	/// Glides the editor's camera until the whole selection is in view, by the bounds of what it draws, or to where the
+	/// selected camera looks from. Waits for the bounds of a stored mesh that haven't been read yet.
+	pub(super) fn focus(&mut self, engine: &mut Engine<Shell>) {
+		let selected: Vec<_> = engine.ctx().selected_entities().collect();
+		if let [camera] = selected[..]
+			&& let Some(settings) = &camera.camera
+		{
+			self.fov = Some(settings.vertical_fov());
+			self.reach = settings.far();
+			let view = interaction::fly::Fly::from_transform(&camera.transform);
+			return self.glide_camera(engine, |_| view);
 		}
-	}
-
-	/// Frames the selected entity or entities, as finding one in the palette does.
-	fn focus(&mut self, engine: &mut Engine<Shell>) {
-		let framed = {
-			let mut entities = engine.ctx().selected_entities();
-			let Some(first) = entities.next() else {
-				return;
-			};
-			let Some(second) = entities.next() else {
-				let handle = first.handle;
-				drop(entities);
-				return self.look_at(engine, handle);
-			};
-			let mut min = maths_rs::Vec3f::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
-			let mut max = maths_rs::Vec3f::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-			for entity in std::iter::once(first).chain(std::iter::once(second)).chain(entities) {
-				let pos = entity.transform.get_position().into_maths();
-				min = maths_rs::min(min, pos);
-				max = maths_rs::max(max, pos);
-				if let Some(bounds) = self.cached_bounds(entity) {
-					let center = maths_rs::Vec3f::new(bounds.center[0], bounds.center[1], bounds.center[2]);
-					let half =
-						maths_rs::Vec3f::new(bounds.half_extents[0], bounds.half_extents[1], bounds.half_extents[2]);
-					let scale = entity.transform.scale().into_maths();
-					let orientation = entity.transform.get_orientation();
-					for sx in [-1.0_f32, 1.0] {
-						for sy in [-1.0_f32, 1.0] {
-							for sz in [-1.0_f32, 1.0] {
-								let local = center + maths_rs::Vec3f::new(half.x * sx, half.y * sy, half.z * sz);
-								let scaled = crate::math::Vector::<crate::math::WorldSpace>::new(
-									local.x * scale.x,
-									local.y * scale.y,
-									local.z * scale.z,
-								);
-								let world = pos + orientation.rotate_vector(scaled).into_maths();
-								min = maths_rs::min(min, world);
-								max = maths_rs::max(max, world);
-							}
-						}
-					}
+		let mut boxes = Vec::with_capacity(selected.len());
+		for entity in selected {
+			let bounds = match self.known_bounds(entity) {
+				Ok(bounds) => bounds.unwrap_or(interaction::fly::POINT),
+				Err(mesh_id) => {
+					self.framing = true;
+					self.preparing.load_selection_bounds(&self.inspector, mesh_id);
+					continue;
 				}
-			}
-			let center = (min + max) * 0.5;
-			let half = (max - min) * 0.5;
-			(
-				Transform::from_position(crate::math::Point::from_maths(center)),
-				([-half.x, -half.y, -half.z], [half.x, half.y, half.z]),
-			)
-		};
-		self.frame_transform(engine, &framed.0, Some(framed.1));
-	}
-
-	/// Glides the editor camera to frame `entity` using optional mesh `bounds`.
-	pub(super) fn finish_look_at(
-		&mut self,
-		engine: &mut Engine<Shell>,
-		entity: Handle,
-		bounds: Option<([f32; 3], [f32; 3])>,
-	) {
-		let Some(found) = engine.ctx().scene.iter().find(|found| found.handle == entity) else {
+			};
+			boxes.push((&entity.transform, bounds));
+		}
+		let Some((center, radius)) = interaction::fly::subject(&boxes).filter(|_| !self.framing) else {
 			return;
 		};
-		let transform = found.transform.clone();
-		engine.ctx_mut().select_one(entity);
-		self.frame_transform(engine, &transform, bounds);
-	}
-
-	/// Glides the editor camera to frame `transform` with optional local-space `bounds`.
-	fn frame_transform(
-		&mut self,
-		engine: &mut Engine<Shell>,
-		transform: &Transform,
-		bounds: Option<([f32; 3], [f32; 3])>,
-	) {
 		let shell = engine.ctx();
 		let window = [shell.viewport.x(), shell.viewport.y()];
-		let fov = self.fov.unwrap_or_else(|| {
-			let settings = shell.game_view().and_then(|game| game.camera.as_ref());
-			settings.map_or(Camera::new().vertical_fov(), Camera::vertical_fov)
-		});
+		let game = shell.game_view().and_then(|game| game.camera.clone()).unwrap_or_default();
+		let fov = self.fov.unwrap_or(game.vertical_fov());
+		// The near plane would cut a small subject seen from as close as it fits.
+		let distance = interaction::fly::fitting(radius, fov).max(radius + game.near() * 2.0);
+		let room = shell::open_room(window[0], 1.0, [shell::DRAWERS_WIDTH, 0.0]);
+		let (distance, aside) = interaction::fly::beside(room, window, fov, distance);
+		self.reach = (distance + radius) * 1.5;
+		self.glide_camera(engine, |fly| fly.framing(center, distance, aside));
+	}
+
+	/// Glides the editor's camera to what `view` makes of it, or puts it there at once when the user reduced motion.
+	fn glide_camera(&mut self, engine: &mut Engine<Shell>, view: impl FnOnce(&interaction::fly::Fly) -> interaction::fly::Fly) {
 		let motion = self.motion;
 		self.move_camera(engine, |fly| {
-			let (target, distance) = interaction::fly::subject(transform, bounds);
-			let room = shell::open_room(window[0], 1.0, [shell::DRAWERS_WIDTH, 0.0]);
-			let (distance, aside) = interaction::fly::beside(room, window, fov, distance);
-			let framed = fly.framing(target, distance, aside);
+			let to = view(fly);
 			match motion {
-				MotionPreference::Full => fly.glide(&framed),
-				MotionPreference::Reduced => *fly = framed,
+				MotionPreference::Full => fly.glide(&to),
+				MotionPreference::Reduced => *fly = to,
 			}
 			fly.transform()
 		});
@@ -1664,7 +1627,7 @@ impl EditorState {
 		let entity = interaction::carry::level_entity(&name, &view, kind, settings);
 		match self
 			.inspector
-			.request_level(interaction::carry::level_source(&entity))
+			.request_level(interaction::carry::level_source(std::slice::from_ref(&entity)))
 		{
 			Ok(response) => self.preparing.spawn_view(name, entity, personal, response),
 			Err(_) => log::warn!("The editor couldn't mark the view. The engine spawn queue is full."),
@@ -1825,6 +1788,8 @@ impl EditorState {
 		if let Some(fov) = self.fov {
 			settings.set_fov(fov);
 		}
+		// What was framed from afar stays in view, though the game's camera wouldn't see that far.
+		settings.set_clip_planes(settings.near(), settings.far().max(self.reach));
 		Some(settings)
 	}
 
@@ -1834,45 +1799,22 @@ impl EditorState {
 		if self.flight.is_some() {
 			return;
 		}
-		let shell = engine.ctx();
-		let game = shell
-			.game_view()
-			.and_then(|entity| Some((entity.handle, entity.transform.clone(), entity.camera.clone()?)));
-		let Some((game, view, mut settings)) = game else {
+		let Some(game) = engine.ctx().game_view().filter(|entity| entity.camera.is_some()) else {
 			return;
 		};
-		if let Some(fov) = self.fov {
-			settings.set_fov(fov);
-		}
-		let fly = interaction::fly::Fly::from_transform(self.persistent.camera.as_ref().unwrap_or(&view));
-		self.inspector.set_debug_camera(DebugCameraCommand::Set {
-			camera: Some(settings),
-			transform: fly.transform(),
-		});
-		self.flight = Some((fly, game));
+		let fly = interaction::fly::Fly::from_transform(self.persistent.camera.as_ref().unwrap_or(&game.transform));
+		let transform = fly.transform();
+		self.flight = Some((fly, game.handle));
+		let camera = self.debug_camera_settings(engine);
+		self.inspector.set_debug_camera(DebugCameraCommand::Set { camera, transform });
 	}
 
 	/// Adjusts the debug camera's FOV by Alt+scroll `delta` without altering the game camera's FOV.
 	fn widen(&mut self, engine: &mut Engine<Shell>, delta: f32) {
 		self.take_over(engine);
-		let Some((fly, game)) = &self.flight else {
-			return;
-		};
-		let shell = engine.ctx();
-		let mut settings = shell
-			.scene
-			.iter()
-			.find(|entity| entity.handle == *game)
-			.and_then(|e| e.camera.clone())
-			.or_else(|| shell.game_view().and_then(|e| e.camera.clone()))
-			.unwrap_or_else(Camera::new);
-		let fov = interaction::fly::widen(self.fov.unwrap_or(settings.vertical_fov()), delta);
-		self.fov = Some(fov);
-		settings.set_fov(fov);
-		self.inspector.set_debug_camera(DebugCameraCommand::Set {
-			camera: Some(settings),
-			transform: fly.transform(),
-		});
+		let fov = self.debug_camera_settings(engine).unwrap_or_default().vertical_fov();
+		self.fov = Some(interaction::fly::widen(fov, delta));
+		self.move_camera(engine, |fly| fly.transform());
 	}
 
 	/// Saves where the editor's camera is, for the next time the editor opens. Without a flight, the last view stays.
@@ -2009,7 +1951,7 @@ impl EditorState {
 	/// Returns the world-space center of `entity`, using its cached mesh bounds center when available.
 	fn entity_world_center(&self, entity: &scene::SceneEntity) -> crate::math::Point {
 		let pos = entity.transform.get_position();
-		let Some(bounds) = self.cached_bounds(entity) else {
+		let Ok(Some(bounds)) = self.known_bounds(entity) else {
 			return pos;
 		};
 		let scale = entity.transform.scale().into_maths();
@@ -2022,14 +1964,18 @@ impl EditorState {
 		crate::math::Point::new(pos.x() + rotated.x(), pos.y() + rotated.y(), pos.z() + rotated.z())
 	}
 
-	/// Returns cached local-space mesh bounds for `entity` if it has a stored mesh whose bounds have loaded.
-	fn cached_bounds(&self, entity: &scene::SceneEntity) -> Option<crate::inspector::SelectionBounds> {
-		let mesh_id = entity
-			.properties
-			.iter()
-			.find(|(name, _)| *name == "mesh")
-			.and_then(|(_, mesh)| mesh["resource"].as_str())?;
-		self.mesh_bounds.get(mesh_id).copied().flatten()
+	/// Returns the box of what `entity` draws, in its own space, or `None` when it draws no mesh or one without a box.
+	/// Fails with the ID of a stored mesh that [`Preparing::load_selection_bounds`] has yet to read the box of.
+	fn known_bounds<'a>(&self, entity: &'a scene::SceneEntity) -> Result<Option<crate::inspector::SelectionBounds>, &'a str> {
+		let Some(mesh) = entity.property("mesh") else {
+			return Ok(None);
+		};
+		match mesh["resource"].as_str() {
+			Some(id) => self.mesh_bounds.get(id).copied().ok_or(id),
+			None => {
+				Ok(crate::inspector::SelectionBounds::deserialize(mesh.get("bounds").unwrap_or(&serde_json::Value::Null)).ok())
+			}
+		}
 	}
 
 	/// Applies a single pick result to selection: triggers the "Locked" notice and keeps selection intact when
@@ -2179,18 +2125,10 @@ impl EditorState {
 		let active = editing_scene && self.helpers_visible;
 		let mut resolve_bounds = |handle: Handle| -> Option<crate::inspector::SelectionBounds> {
 			let entity = shell.scene.iter().find(|entity| entity.handle == handle)?;
-			let mesh_id = entity
-				.properties
-				.iter()
-				.find(|(name, _)| *name == "mesh")
-				.and_then(|(_, mesh)| mesh["resource"].as_str())?;
-			match self.mesh_bounds.get(mesh_id) {
-				Some(cached) => *cached,
-				None => {
-					self.preparing.load_selection_bounds(&self.inspector, mesh_id);
-					None
-				}
-			}
+			self.known_bounds(entity).unwrap_or_else(|mesh_id| {
+				self.preparing.load_selection_bounds(&self.inspector, mesh_id);
+				None
+			})
 		};
 		let selected = editing_scene.then(|| shell.primary()).flatten();
 		let selection_bounds = selected.and_then(&mut resolve_bounds);
@@ -2439,6 +2377,11 @@ impl EditorState {
 			return true;
 		}
 		if pressed && !over_palette(engine, pointer) {
+			// What was added before the palette asked about the rest still has to be finished.
+			if engine.ctx().layers.import().is_some_and(|import| import.asks_about_taken()) {
+				self.back(engine);
+				return true;
+			}
 			engine.ctx_mut().layers.close_palettes();
 		}
 		match engine.ctx().layers.top() {
@@ -2464,11 +2407,9 @@ impl EditorState {
 		Some(view.ray([self.pointer.x, self.pointer.y]))
 	}
 
-	/// Returns where a carry starts: the ground under the pointer, or the origin when it points at none.
+	/// Returns where a carry starts: under the pointer, or at the origin until the camera's view is known.
 	fn pointed_ground(&self) -> Point {
-		self.pointer_ray()
-			.and_then(interaction::carry::ground_point)
-			.unwrap_or(Point::origin())
+		self.pointer_ray().map_or(Point::origin(), interaction::carry::ground_point)
 	}
 
 	/// Starts carrying `entry` at the ground under the pointer (`held` if dragged).
@@ -2529,7 +2470,7 @@ impl EditorState {
 		);
 		match self
 			.inspector
-			.request_level(interaction::carry::level_source(&entity))
+			.request_level(interaction::carry::level_source(std::slice::from_ref(&entity)))
 		{
 			Ok(response) => {
 				self.preparing.spawn_carried(
@@ -2566,18 +2507,15 @@ impl EditorState {
 			match pending.try_recv() {
 				Ok(hit) => {
 					self.raycast = None;
-					target = Some(
-						hit.map(|hit| {
+					target = Some(hit.map_or_else(
+						|| (interaction::carry::ground_point(ray), interaction::carry::ground_normal()),
+						|hit| {
 							(
 								Point::new(hit.point[0], hit.point[1], hit.point[2]),
 								Vector::new(hit.normal[0], hit.normal[1], hit.normal[2]),
 							)
-						})
-						.or_else(|| {
-							interaction::carry::ground_point(ray)
-								.map(|point| (point, interaction::carry::ground_normal()))
-						}),
-					);
+						},
+					));
 				}
 				Err(TryRecvError::Empty) => {}
 				Err(TryRecvError::Disconnected) => self.raycast = None,
@@ -2588,7 +2526,7 @@ impl EditorState {
 		{
 			self.raycast = Some(pending);
 		}
-		if let Some(Some((position, normal))) = target
+		if let Some((position, normal)) = target
 			&& (position != carry.position || normal != carry.normal)
 		{
 			carry.position = position;
@@ -2785,10 +2723,7 @@ impl EditorState {
 				shell::ShellAction::ToggleSpace => {
 					engine.ctx_mut().local = !engine.ctx().local;
 				}
-				shell::ShellAction::CycleSnapStep => {
-					let tool = engine.ctx().tool;
-					engine.ctx_mut().snap.cycle_step(tool);
-				}
+				shell::ShellAction::SetSnapStep(tool, step) => engine.ctx_mut().snap.set_step(tool, step),
 				shell::ShellAction::AddSwatch(swatch) => {
 					let shell = engine.ctx_mut();
 					if let Some(existing) = shell
@@ -2889,7 +2824,7 @@ impl EditorState {
 				Action::Transform(interaction::history::Delta::between(&entity.transform, &transform))
 			}
 			views::fields::Change::Name(name) => {
-				setting("name", serde_json::to_value(entity.label()), serde_json::to_value(name))
+				setting("name", serde_json::to_value(&entity.name), serde_json::to_value(name))
 			}
 			views::fields::Change::Camera(camera) => {
 				setting("camera", serde_json::to_value(&entity.camera), serde_json::to_value(camera))
@@ -3102,49 +3037,56 @@ impl EditorState {
 		}
 	}
 
-	/// Builds cloneable `.level` JSON snapshots for every currently selected entity, preserving current transforms,
-	/// names, and component settings (and stripping `id` fields so saved levels never collide).
-	fn snapshot_selected(&mut self, engine: &Engine<Shell>) -> Vec<ClonedEntity> {
+	/// Takes the selected entities, each with those below it, as a level writes them, to make copies of. Says why an
+	/// entity can't be copied.
+	fn snapshot_selected(&mut self, engine: &mut Engine<Shell>) -> Vec<ClonedEntity> {
 		let selected: Vec<_> = engine.ctx().selected_entities().cloned().collect();
-		let mut clones = Vec::with_capacity(selected.len());
-		let mut seen_roots = Vec::with_capacity(selected.len());
+		let mut copies: Vec<(saving::Copied, bool)> = Vec::with_capacity(selected.len());
 		for entity in &selected {
-			let personal = self.saving.keeps(entity.handle) == Some(true);
-			let source = if self.saving.holds(entity.handle) {
-				let whole = self.saving.whole(entity.handle);
-				if seen_roots.contains(&whole) {
-					continue;
-				}
-				seen_roots.push(whole);
+			let whole = self.saving.whole(entity.handle);
+			let copied = if self.saving.holds(whole) {
 				let read = self.saving.reader(&self.inspector);
-				self.saving
-					.source(whole, read)
-					.ok()
-					.and_then(|mut sources| sources.drain(..).next())
-					.unwrap_or_else(|| scene_entity_source(entity))
+				self.saving.copy(whole, read)
 			} else {
-				scene_entity_source(entity)
+				scene_entity_source(entity).map(|source| saving::Copied {
+					entities: vec![whole],
+					sources: vec![source],
+				})
 			};
-			let mut source = source;
-			// Strip authored `id` and `parent` so the clone spawns and saves independently without ID collisions.
-			if let Some(fields) = source.as_object_mut() {
-				fields.remove("id");
-				fields.remove("parent");
+			match copied {
+				Ok(copied) => copies.push((copied, self.saving.keeps(whole) == Some(true))),
+				Err(error) => toast_failure(engine, &format!("The editor couldn't copy '{}'. {error}", entity.label())),
 			}
-			clones.push(ClonedEntity { source, personal });
 		}
-		clones
+		// One below another that's selected, or two parts of one prefab, would come twice.
+		let covered = |index: usize| {
+			let lead = copies[index].0.entities[0];
+			copies.iter().enumerate().any(|(other, (copied, _))| {
+				let holds = if other < index { 0 } else { 1 };
+				copied.entities.iter().skip(holds).any(|held| other != index && *held == lead)
+			})
+		};
+		let keep: Vec<bool> = (0..copies.len()).map(|index| !covered(index)).collect();
+		(copies.into_iter().zip(keep))
+			.filter(|(_, keep)| *keep)
+			.map(|((copied, personal), _)| ClonedEntity {
+				sources: copied.sources,
+				personal,
+			})
+			.collect()
 	}
 
-	/// Queues asynchronous level spawns for each entity in `clones`. When `select` is true, the spawned clones replace
-	/// the current selection once they arrive.
+	/// Queues asynchronous level spawns for each entity in `clones`, under IDs of their own. When `select` is true, the
+	/// spawned clones replace the current selection once they arrive.
 	fn spawn_clones(&mut self, engine: &mut Engine<Shell>, clones: Vec<ClonedEntity>, select: bool) {
-		for (index, ClonedEntity { source, personal }) in clones.into_iter().enumerate() {
-			let level = interaction::carry::level_source(&source);
-			match self.inspector.request_level(level) {
-				Ok(response) => self
-					.preparing
-					.spawn_clone(source, personal, select, index == 0, response),
+		for (index, ClonedEntity { mut sources, personal }) in clones.into_iter().enumerate() {
+			let read = self.saving.reader(&self.inspector);
+			if let Err(error) = self.saving.name_copy(&mut sources, personal, read) {
+				toast_failure(engine, &format!("The editor couldn't duplicate the selection. {error}"));
+				break;
+			}
+			match self.inspector.request_level(interaction::carry::level_source(&sources)) {
+				Ok(response) => self.preparing.spawn_clone(sources, personal, select, index == 0, response),
 				Err(_) => {
 					toast_failure(
 						engine,
@@ -3206,7 +3148,13 @@ impl EditorState {
 				return true;
 			}
 			// A button already down when the grab started neither moves nor ends anything.
-			Value::Vector2(_) if handle == actions.drag && !pressed => return true,
+			Value::Vector2(_) if handle == actions.drag && !pressed => {
+				if matches!(action.phase, ActionPhase::Ended | ActionPhase::Cancelled) {
+					engine.cancel();
+					self.cancel_marquee(engine);
+				}
+				return true;
+			}
 			Value::Vector2(v) if handle == actions.pointer || handle == actions.drag => {
 				self.pointer = UiPoint::new(v.x, v.y);
 			}
@@ -3450,7 +3398,7 @@ impl EditorState {
 
 	/// Records a placed entity for undo and level saving, in the user's own file when it's `personal`.
 	fn adopt_placed(&mut self, root: Handle, handle: Handle, source: serde_json::Value, personal: bool) {
-		self.saving.place(root, handle, source, personal);
+		self.saving.place(root, handle, vec![source], personal);
 		self.history.record(Operation {
 			entity: handle,
 			action: Action::Spawn,
@@ -3608,7 +3556,7 @@ impl EditorState {
 		let source = self
 			.saving
 			.source(handle, read)
-			.map(|entities| serde_json::json!({ "entities": entities }).to_string());
+			.map(|entities| interaction::carry::level_source(&entities));
 		let source = match source {
 			Ok(source) => source,
 			Err(error) => return toast_failure(engine, &format!("The editor couldn't bring the entity back. {error}")),
@@ -3695,7 +3643,8 @@ impl EditorState {
 }
 
 /// Builds a `.level`-format JSON entity snapshot from a live [`scene::SceneEntity`] when no saved level source owns it.
-fn scene_entity_source(entity: &scene::SceneEntity) -> serde_json::Value {
+/// Fails for a mesh that code generated, which only the code knows how to make again.
+fn scene_entity_source(entity: &scene::SceneEntity) -> Result<serde_json::Value, String> {
 	let mut components = serde_json::Map::new();
 	if !entity.name.is_empty() {
 		components.insert("name".to_owned(), serde_json::Value::String(entity.name.clone()));
@@ -3715,12 +3664,10 @@ fn scene_entity_source(entity: &scene::SceneEntity) -> serde_json::Value {
 	if let Some(decal) = &entity.decal {
 		components.insert("decal".to_owned(), serde_json::json!({ "$resource": decal }));
 	}
-	if let Some(mesh_id) = entity
-		.properties
-		.iter()
-		.find(|(name, _)| *name == "mesh")
-		.and_then(|(_, mesh)| mesh["resource"].as_str())
-	{
+	if let Some(mesh) = entity.property("mesh") {
+		let mesh_id = mesh["resource"].as_str().ok_or(
+			"The most likely cause is that game code generates its mesh, so no level can spawn another. Write the mesh into a level file, and copy that.",
+		)?;
 		components.insert(
 			"mesh".to_owned(),
 			serde_json::json!({ "resource": { "$resource": mesh_id } }),
@@ -3729,7 +3676,7 @@ fn scene_entity_source(entity: &scene::SceneEntity) -> serde_json::Value {
 	if entity.types.contains(&std::any::type_name::<crate::gameplay::Waypoint>()) {
 		components.insert("waypoint".to_owned(), serde_json::json!({}));
 	}
-	serde_json::json!({ "components": components })
+	Ok(serde_json::json!({ "components": components }))
 }
 
 /// Posts a warning toast flattened onto one line.
@@ -4511,6 +4458,14 @@ mod tests {
 			self.play(self.actions.pointer, at, ActionPhase::Updated);
 		}
 
+		/// Runs a step after the last frame got on screen, as the next one waits for.
+		fn show(&mut self) {
+			self.events_tx
+				.send(HostEvent::UiAdopted { window: None })
+				.expect("the editor listens");
+			self.runtime.step();
+		}
+
 		/// Asks for each of `interactions` in the main window, as the inspector posts them, and lets the editor play them.
 		fn interact(&mut self, interactions: &[&str]) {
 			let window = *(self.runtime.state.main_window).get_or_insert_with(Handle::new);
@@ -4522,11 +4477,7 @@ mod tests {
 			}
 			let started = std::time::Instant::now();
 			loop {
-				// Each frame is on screen before the next one.
-				self.events_tx
-					.send(HostEvent::UiAdopted { window: None })
-					.expect("the editor listens");
-				self.runtime.step();
+				self.show();
 				let ui = &self.runtime.ui;
 				if !ui.interactions.waiting() && ui.engine.next_tick().is_none_or(|tick| tick > std::time::Instant::now()) {
 					return;
@@ -5145,6 +5096,180 @@ mod tests {
 	}
 
 	#[test]
+	fn a_duplicate_of_what_a_level_places_has_its_mesh_and_what_is_below_it() {
+		use crate::core::execution::alley::Alley;
+		use crate::gameplay::Spawner;
+		use crate::gameplay::level::LevelOrigin;
+
+		let bus = MessageBus::default();
+		bus.observe().expect("observe bus");
+		let world = bus.new_scope("editor-duplicate-level-test");
+		let inspector = EntityHandle::from(DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		));
+		inspector.register_message(DELETE_MESSAGE_TYPE, world.channel::<DeleteMessage>());
+		inspector.set_spawner(Arc::new(Spawner::with_engine_kinds()));
+		world.create(LevelOrigin {
+			id: "levels/arena.level".to_owned(),
+			entities: 0,
+			transform: Transform::identity(),
+		});
+		let path = persistence::test_path();
+		let level = r#"{ entities: [
+			{ id: "door", components: { name: "Door", transform: {}, mesh: { box: { half_extents: [1, 2, 3], material: { "$resource": "door.bema" } } } } },
+			{ id: "knob", parent: "door", components: { name: "Knob", waypoint: {}, transform: { position: [1, 0, 0] } } },
+		] }"#;
+		let file = path.with_file_name("personal").join("levels/arena.level");
+		utils::file::write_atomically(&file, level.as_bytes()).unwrap();
+
+		let (mut runtime, _events, toggle) = editor_at(&inspector, &path);
+		let mut alley = Alley::with_parallelism(1);
+		let mut tick = |runtime: &mut EditorRuntime| {
+			inspector.deliver_queued_messages();
+			inspector.spawn_requested_levels(&mut alley);
+			runtime.step();
+			runtime.step();
+		};
+		let all = |name: &str| -> Vec<InspectedEntity> {
+			let entities = inspector.entities(None, None);
+			entities.into_iter().filter(|entity| entity.name() == name).collect()
+		};
+		toggle(&mut runtime);
+		tick(&mut runtime);
+		let (door, knob) = (all("Door")[0].handle(), all("Knob")[0].handle());
+
+		// The knob is below the door, so it comes once.
+		runtime.ui.engine.ctx_mut().select_many([knob, door], false);
+		runtime.state.duplicate(&mut runtime.ui.engine);
+		tick(&mut runtime);
+		let doors = all("Door");
+		assert_eq!((doors.len(), all("Knob").len()), (2, 2));
+		assert_eq!(
+			doors[1]
+				.property("mesh")
+				.and_then(|mesh| mesh.pointer("/bounds/half_extents")),
+			Some(&serde_json::json!([1.0, 2.0, 3.0]))
+		);
+		assert_eq!(
+			runtime.ui.engine.ctx().selected,
+			[doors[1].handle()],
+			"the duplicate is selected"
+		);
+
+		// One undo takes the whole duplicate away.
+		runtime.state.step_history(&mut runtime.ui.engine, false);
+		tick(&mut runtime);
+		assert_eq!(all("Door").len(), 1);
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+	}
+
+	#[test]
+	fn the_scene_list_opens_under_the_pointer_after_a_press_in_the_scene() {
+		let mut stage = Stage::new("editor-list-hover-test");
+		let (scene, list) = ([0.3, 0.3], [-0.98, 0.5]);
+		let drag = stage.actions.drag;
+		let at = |[x, y]: [f32; 2]| Value::Vector2(crate::input::Axis2 { x, y });
+		let opens = |stage: &mut Stage| {
+			for (place, open) in [(list, true), (scene, false)] {
+				stage.point(place[0], place[1]);
+				for _ in 0..20 {
+					std::thread::sleep(Duration::from_millis(10));
+					stage.show();
+				}
+				let shell = stage.runtime.ui.engine.ctx();
+				assert_eq!(shell.pointed, open, "pointed at {place:?}");
+			}
+		};
+		opens(&mut stage);
+		// A click, a marquee, a press that's cancelled, and one that ends a grab.
+		let crate_entity = stage.entity;
+		for (to, end) in [
+			(scene, ActionPhase::Ended),
+			([0.5, 0.5], ActionPhase::Ended),
+			(scene, ActionPhase::Cancelled),
+		] {
+			stage.play(drag, at(scene), ActionPhase::Started);
+			stage.play(drag, at(to), ActionPhase::Updated);
+			stage.play(drag, at(to), end);
+			stage.runtime.ui.engine.ctx_mut().select_one(crate_entity);
+			opens(&mut stage);
+		}
+		stage.play(drag, at(scene), ActionPhase::Started);
+		stage.tap(&[interaction::bindings::Key::G]);
+		stage.play(drag, at(scene), ActionPhase::Ended);
+		stage.tap(&[interaction::bindings::Key::Enter]);
+		opens(&mut stage);
+	}
+
+	#[test]
+	fn the_locked_notice_leaves_while_the_pointer_moves_on() {
+		let mut stage = Stage::new("editor-locked-notice-test");
+		stage.point(0.3, 0.3);
+		stage.runtime.ui.engine.ctx_mut().hovered_locked = true;
+		let drag = stage.actions.drag;
+		let at = Value::Vector2(crate::input::Axis2 { x: 0.3, y: 0.3 });
+		stage.play(drag, at, ActionPhase::Started);
+		assert!(stage.runtime.ui.engine.ctx().locked_notice_visible);
+		stage.play(drag, at, ActionPhase::Ended);
+		let released = Instant::now();
+		let mut step = 0;
+		while stage.runtime.ui.engine.ctx().locked_notice_visible {
+			assert!(released.elapsed() < Duration::from_secs(5), "the notice never left");
+			step += 1;
+			stage.point(0.3 + (step % 10) as f32 * 0.01, 0.3);
+			stage.show();
+			std::thread::sleep(Duration::from_millis(8));
+		}
+		assert!(stage.runtime.ui.engine.ctx().locked_notice.is_none());
+	}
+
+	#[test]
+	fn framing_takes_in_a_whole_mesh_and_looks_through_a_camera() {
+		use crate::rendering::RenderableMesh;
+
+		let mut stage = Stage::new("editor-frame-test");
+		stage.runtime.state.motion = MotionPreference::Reduced;
+		let floor = stage
+			.world
+			.create(Name::new("floor"))
+			.with(Transform::identity())
+			.with(RenderableMesh::r#box(maths_rs::Vec3f::new(100.0, 0.5, 100.0)))
+			.handle();
+		let looking = Transform::new(
+			Point::new(3.0, 4.0, 5.0),
+			math::Scale::identity(),
+			crate::math::orientation_from_direction(math::UnitVector::<crate::math::WorldSpace>::x_axis()),
+		);
+		let camera = stage
+			.world
+			.create(Name::new("security camera"))
+			.with(looking.clone())
+			.with(Camera::new().with_fov(math::Degrees::new(70.0)))
+			.handle();
+		stage.runtime.step();
+		let frame = |stage: &mut Stage, entity: Handle| {
+			stage.runtime.ui.engine.ctx_mut().select_one(entity);
+			stage.tap(&[interaction::bindings::Key::F]);
+			let settings = stage.runtime.state.debug_camera_settings(&stage.runtime.ui.engine).unwrap();
+			(stage.runtime.state.flight.as_ref().unwrap().0.transform(), settings)
+		};
+		let (view, settings) = frame(&mut stage, floor);
+		let away = (view.get_position() - Point::origin()).length();
+		assert!(away > 141.0 * 2.0, "the floor's corners are out of view from {away} m");
+		assert!(settings.far() > away + 141.0, "the far plane cuts the floor off");
+
+		let (view, settings) = frame(&mut stage, camera);
+		assert!((view.get_position() - looking.get_position()).length() < 1e-4);
+		let direction =
+			|transform: &Transform| crate::math::direction_from_orientation(transform.get_orientation()).into_vector();
+		assert!((direction(&view) - direction(&looking)).length() < 1e-3);
+		assert!((settings.vertical_fov().value() - 70.0).abs() < 1e-3);
+	}
+
+	#[test]
 	fn the_gizmo_keeps_its_tool_and_snapping_in_the_next_run() {
 		let bus = MessageBus::default();
 		bus.observe().expect("observe bus");
@@ -5164,7 +5289,7 @@ mod tests {
 		shell.tool = interaction::gizmo::Tool::Rotate;
 		shell.queue(shell::ShellAction::ToggleSnap);
 		shell.queue(shell::ShellAction::ToggleSnapGrid);
-		shell.queue(shell::ShellAction::CycleSnapStep);
+		shell.queue(shell::ShellAction::SetSnapStep(shell.tool, 15.0));
 		runtime.step();
 		let set = (runtime.ui.engine.ctx().tool, runtime.ui.engine.ctx().snap);
 		assert!(set.1.enabled);

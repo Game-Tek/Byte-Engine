@@ -557,7 +557,7 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 		|s| matches!(s.top(), Some(Layer::Palette(_))) && !answers(s),
 		|editor, engine| editor.pop(engine),
 	),
-	&runs(&[Key::Escape], "Back", answers, |editor, engine| editor.pop(engine)),
+	&runs(&[Key::Escape], "Back", answers, |editor, engine| editor.back(engine)),
 	// A carried load, until a click places it; a field taking text answers Enter and Escape itself.
 	&runs(
 		&[Key::Escape],
@@ -639,7 +639,11 @@ fn can_place(s: &Situation) -> bool {
 fn answers(s: &Situation) -> bool {
 	match s.top() {
 		Some(Layer::Setting(_)) => true,
-		Some(Layer::Palette(palette)) => matches!(palette.scope, Scope::Mesh { .. }),
+		Some(Layer::Palette(palette)) => match &palette.scope {
+			Scope::Mesh { .. } => true,
+			Scope::Import(import) => import.goes_back(),
+			_ => false,
+		},
 		_ => false,
 	}
 }

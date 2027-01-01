@@ -366,6 +366,15 @@ pub(crate) fn accent_key(on: bool, hovered: bool) -> [ConcreteLayer; 3] {
 	]
 }
 
+/// A key that destroys: clear at rest, and red once it's `lit` under the pointer.
+pub(crate) fn danger_key(lit: bool) -> [ConcreteLayer; 3] {
+	if lit {
+		[solid(DANGER), top_highlight(0.1), hairline(0.6)]
+	} else {
+		row(false, false)
+	}
+}
+
 /// A row: clear at rest, a faint lift under the pointer, and, while selected, tinted with the accent and edged in it,
 /// as the docs site marks what's active, so the light text stays readable over the brand's own green.
 pub(crate) fn row(selected: bool, hovered: bool) -> [ConcreteLayer; 3] {

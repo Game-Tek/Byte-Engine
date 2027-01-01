@@ -185,12 +185,12 @@ pub(crate) fn find<'a>(icons: &'a [(&'static str, Vector)], purpose: &str) -> &'
 ///
 /// The icons are drawn in a 24 by 24 box in a frosted glass style: a solid shape at the back, and a translucent one
 /// with a lit rim in front, which blurs the part of the back shape it covers. A back shape without a paint takes the
-/// place's color, such as red for a delete button under the pointer, and the glass picks that color up.
+/// place's color, such as a lighter one under the pointer, and the glass picks that color up.
 pub(crate) fn own(purpose: &str) -> Vector {
 	match purpose {
-		DELETE_ENTITY => trash_can(),
+		DELETE_ENTITY | REMOVE_NODE => trash_can(),
 		LOCK_ENTITY | LOCK_SCALE => padlock(),
-		CLOSE_TOAST | REMOVE_NODE | CLEAR_SEARCH => cross(),
+		CLOSE_TOAST | CLEAR_SEARCH => cross(),
 		PAGE_BACK => chevron(),
 		TOAST_DONE => badge(
 			&rectangle([1.0, 1.0, 23.0, 23.0], 11.0),

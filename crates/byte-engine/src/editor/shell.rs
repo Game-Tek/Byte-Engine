@@ -2477,7 +2477,7 @@ async fn lock_button(ctx: &mut EvaluationContext<Shell>) {
 /// Trash button deleting the unlocked selected entities; dimmed when nothing unlocked is selected.
 async fn delete_button(ctx: &mut EvaluationContext<Shell>) {
 	let icon = find_icon(ctx, icons::DELETE_ENTITY).await;
-	let mut button = kit::Button::declare(ctx, "button", kit::Look::Quiet(DANGER), kit::Face::Icon(&icon, 14.0), |c| {
+	let mut button = kit::Button::declare(ctx, "button", kit::Look::Danger, kit::Face::Icon(&icon, 14.0), |c| {
 		c.width(DELETE_SIZE.into()).height(DELETE_SIZE.into()).label("Delete entity")
 	})
 	.await;

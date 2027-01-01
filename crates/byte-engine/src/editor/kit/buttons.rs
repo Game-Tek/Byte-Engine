@@ -31,6 +31,8 @@ pub(crate) enum Look {
 	/// color under the pointer, such as red for a button that destroys. It stays clear while chosen, for a row the list
 	/// marks itself, such as with a [`super::Highlight`].
 	Quiet(RGBA),
+	/// Clear at rest and red under the pointer, for a small icon button that destroys.
+	Danger,
 	/// A selectable list row: clear at rest, faintly lifted under the pointer, and tinted with the accent while chosen.
 	Row,
 }
@@ -170,6 +172,12 @@ impl<C: 'static> Button<C> {
 /// the pointer.
 fn style(look: Look, on: bool, chosen: bool, hovered: bool) -> ([ConcreteLayer; 3], RGBA) {
 	let lit = hovered && on;
+	// A clear button's face, which turns `lit_color` under the pointer and fades while the button is off.
+	let quiet = |lit_color| match (on, lit) {
+		(false, _) => RGBA { a: 0.35, ..MUTED },
+		(true, true) => lit_color,
+		(true, false) => MUTED,
+	};
 	match look {
 		Look::Raised => (theme::raised(lit), if on { TEXT } else { MUTED }),
 		Look::Accent => (theme::accent_key(on, hovered), if on { ON_ACCENT } else { MUTED }),
@@ -178,14 +186,8 @@ fn style(look: Look, on: bool, chosen: bool, hovered: bool) -> ([ConcreteLayer; 
 			theme::row(false, lit && !chosen),
 			if chosen || hovered { TEXT } else { GLASS_MUTED },
 		),
-		Look::Quiet(lit_color) => (
-			theme::row(false, lit && !chosen),
-			match (on, lit) {
-				(false, _) => RGBA { a: 0.35, ..MUTED },
-				(true, true) => lit_color,
-				(true, false) => MUTED,
-			},
-		),
+		Look::Quiet(lit_color) => (theme::row(false, lit && !chosen), quiet(lit_color)),
+		Look::Danger => (theme::danger_key(lit), quiet(TEXT)),
 		Look::Row => (theme::row(chosen, lit), if on { TEXT } else { MUTED }),
 	}
 }

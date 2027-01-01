@@ -1092,10 +1092,10 @@ async fn wires_of(ctx: &mut EvaluationContext<Shell>) -> Vec<Wire> {
 		.await
 }
 
-/// A node's × in its header's right corner, which removes the node from the graph.
+/// A node's trash can in its header's right corner, which removes the node from the graph.
 async fn remove_button(ctx: &mut EvaluationContext<Shell>, node: usize) {
 	let icon = find_icon(ctx, icons::REMOVE_NODE).await;
-	let mut button = kit::Button::declare(ctx, "well", kit::Look::Quiet(MUTED), kit::Face::Icon(&icon, 11.0), |c| {
+	let mut button = kit::Button::declare(ctx, "well", kit::Look::Danger, kit::Face::Icon(&icon, 13.0), |c| {
 		c.width(20.into()).height(20.into()).label("Remove node")
 	}).await;
 	loop {

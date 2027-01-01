@@ -25,6 +25,7 @@ pub mod manager;
 pub mod post_process;
 pub mod proxy;
 pub mod provenance;
+pub mod rename;
 pub mod settings;
 pub mod validation;
 pub mod workers;

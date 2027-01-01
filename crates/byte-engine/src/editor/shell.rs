@@ -1846,6 +1846,8 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		palette::Kind::Create(icons::NEW_MATERIAL | icons::NEW_VARIANT) => [hex(0xF29BD4, 1.0), hex(0xD9539F, 1.0)],
 		palette::Kind::ImportAsset
 		| palette::Kind::Reimport
+		| palette::Kind::Rename
+		| palette::Kind::NewName
 		| palette::Kind::NewLevel
 		| palette::Kind::Create(_)
 		| palette::Kind::Folder

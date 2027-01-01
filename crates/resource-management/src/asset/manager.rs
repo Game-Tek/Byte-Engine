@@ -19,7 +19,7 @@ pub struct AssetManager {
 	pub(in crate::asset) interceptor: Option<Box<dyn BakeInterceptor>>,
 	/// The post-processes every stored resource of their class goes through, in installation order.
 	pub(in crate::asset) post_processes: Vec<Box<dyn DynPostProcess>>,
-	storage_backend: Box<dyn StorageBackend>,
+	pub(super) storage_backend: Box<dyn StorageBackend>,
 	pub(in crate::asset) resource_storage_backend: Box<dyn ResourceStorageBackend>,
 	/// The bake of each ID that runs now, which later requests for the ID wait on instead of baking it again.
 	in_flight_bakes: Mutex<HashMap<String, announcement::Announcement<Result<BakeOutcome, LoadMessages>>>>,
@@ -723,6 +723,13 @@ impl AssetManager {
 	/// Deletes the source `id` for good, as a tool does to undo a file it created. A missing one counts as deleted.
 	pub async fn remove_source(&self, id: &str) -> Result<(), String> {
 		let result = self.storage_backend.remove(id).await;
+		self.epoch.fetch_add(1, Ordering::AcqRel);
+		result
+	}
+
+	/// Moves the source `from` to `to` and nothing else. Use [`Self::rename_source`] to keep what refers to it right.
+	pub(super) async fn move_source(&self, from: &str, to: &str) -> Result<(), String> {
+		let result = self.storage_backend.rename(from, to).await;
 		self.epoch.fetch_add(1, Ordering::AcqRel);
 		result
 	}

@@ -17,6 +17,7 @@ use std::{
 	path::{Path, PathBuf},
 };
 
+pub(super) use discovery::{is_model, level};
 pub use discovery::{ImportPlan, TextureSlot, is_stage, is_texture};
 
 use super::{
@@ -252,7 +253,7 @@ impl AssetManager {
 			source.size(image).await?;
 		}
 		let file = &group.file;
-		let (name, _) = self.importer(file)?;
+		let name = group.named(&self.importer(file)?.0);
 		let sources = self.sources().await?;
 		// Names that differ only in case are one file on macOS and Windows. An asset that's there under one keeps it,
 		// since its settings and the levels that use it name that ID.
@@ -264,12 +265,10 @@ impl AssetManager {
 		let mut targets: Vec<(String, PathBuf)> = needed
 			.iter()
 			.map(|path| {
-				let mut target = ResourceId::new(&id).resolve_relative(path);
-				// The level reader uses the primary model's normalized extension on every level.
-				if group.levels.iter().any(|(level, _)| level == path) {
-					target.truncate(target.len() - 3);
-					target.push_str("fbx");
-				}
+				// The level reader uses the primary model's name and normalized extension on every level.
+				let level = (group.levels.iter().any(|(level, _)| level == path))
+					.then(|| group.named(&format!("{}fbx", &path[..path.len() - 3])));
+				let target = ResourceId::new(&id).resolve_relative(level.as_ref().unwrap_or(path));
 				(target, file.with_file_name(path))
 			})
 			.collect();
@@ -798,6 +797,31 @@ mod tests {
 			let source: serde_json::Value = serde_json::from_slice(&project.assets.read_source(path).await.unwrap()).unwrap();
 			assert_eq!(source["variables"][0], json!({ "name": "base_color", "value": image }));
 		}
+	}
+
+	#[crate::r#async::test]
+	async fn an_asset_goes_in_under_the_name_the_user_gives_it() {
+		let project = Project::new("named");
+		let file = project.export("Kit.gltf", painted(&["Oak"]));
+		project.export("Oak_Albedo.png", "png");
+		let (_, mut plan) = project.assets.check_drop(&file).await.unwrap().assets.remove(0).1.unwrap();
+		assert_eq!(plan.name(), "Kit.gltf");
+		plan.rename("Garden: shed");
+		assert_eq!(plan.name(), "Garden_ shed.gltf");
+		let imported = project.assets.import_plan(plan, "props/", false).await.unwrap();
+		assert!(
+			matches!(imported, FileImport::Added { ref id, .. } if id == "props/Garden_ shed.gltf"),
+			"{imported:?}"
+		);
+		// The material made for it goes by its name too, and the image keeps its own.
+		assert_eq!(
+			project.sources().await,
+			[
+				"props/Garden_ shed Oak.bema",
+				"props/Garden_ shed.gltf",
+				"props/Oak_Albedo.png"
+			]
+		);
 	}
 
 	#[crate::r#async::test]

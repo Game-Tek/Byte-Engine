@@ -373,13 +373,14 @@ the model. To change something first, use the other rows. The palette shows only
 | --- | --- |
 | **Import and open settings** | Adds the model and opens its [settings](#change-a-models-settings) in a window, without placing it. |
 | **Change folder** | Changes the folder the files go in, which the row names. To make a new one, type its path, such as `props/kitchen`, and pick the **New folder** row. The editor offers the same folder next time. |
+| **Change name** | Changes the name the asset gets in your project. Type the new name and press Enter. |
 | **See details** | Shows the image each material map uses, and the detail levels. Pick a map to use another image. |
 | **Choose the … map** | Asks which image to use when several match and their names don't tell which is right. Importing waits for your answer. |
 | **See files left out** | Lists the files that no asset uses. |
 | **See files that can't be imported** | Lists the files with a problem. Pick one to see what's wrong. |
 
 When you drop several assets, the first row imports them all, and each has a row of its own. Pick an asset to see its
-details or to skip it. Once they're ready, the palette asks which one to place.
+details, to change its name, or to skip it. Once they're ready, the palette asks which one to place.
 
 An image opens in a window with its settings. On Wayland, the desktop decides where that window opens. For anything
 else, a message tells you when it's ready.
@@ -398,6 +399,22 @@ you can also export a `.glb`, which holds everything in one file.
 To take a model back out, add it with **Import and open settings**, or an image as usual. Then click **Remove import** in
 the window that opens, and click it again within a few seconds. It deletes the files that adding it and that window created, for good. Only a window opened by adding a file
 has the button, and not one that replaced a file. Closing the window keeps everything.
+
+### Rename an asset
+
+Give a model, image, or material in your project another name without breaking what uses it:
+
+1. Press K, type `rename`, and pick **Rename an asset**.
+2. Pick the asset.
+3. Type the new name and press Enter.
+
+The editor also changes the name in the levels, materials, and other assets that use this one, and a message says how
+many it updated. It closes the windows of the assets it changed. You can't undo a rename, but you can rename the asset
+back.
+
+If your game's code loads the asset by its ID, change the ID there too. An image that a model file names, as most
+exported models name theirs, keeps its name. To change it, rename the image in your modeling tool and export the model again. For
+everything a rename changes, see [Renamed assets](/docs/reference/assets#renamed-assets).
 
 ### Change a model's settings
 

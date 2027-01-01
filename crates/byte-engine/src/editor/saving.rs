@@ -16,10 +16,11 @@ use resource_management::asset::handler::implementations::models::level::{
 	ENTITY_REFERENCE,
 	edit::{ComponentEdit, LevelText},
 };
+use resource_management::asset::rename::with_new_ids;
 use serde::Deserialize as _;
 use serde_json::{Map, Value};
 
-use super::interaction::history::{Action, Delta, Operation, add_to_step, change, readdress};
+use super::interaction::history::{Action, Delta, Operation, add_to_step, change, readdress, rename_assets, rename_in};
 use super::*;
 use crate::gameplay::level::LevelOrigin;
 use crate::inspector::DefaultInspector;
@@ -549,6 +550,36 @@ impl Saving {
 		let moves = self.scene.restored(entity, root);
 		readdress(&mut self.unsaved, &moves);
 		moves
+	}
+
+	/// Makes what the editor is yet to save, and the personal files, name the assets that `moved` by their new IDs. The
+	/// shared levels name them so already. Fails with why a personal file still has an old one.
+	pub(super) fn rename_assets(&mut self, moved: &[(String, String)]) -> Result<(), String> {
+		self.settle();
+		let members = self.scene.groups.iter_mut().flat_map(|group| &mut group.members);
+		members.for_each(|member| rename_in(&mut member.source, moved));
+		rename_assets(&mut self.unsaved, moved);
+		// The level files may be gone from the scene, or not be in it yet, so the directory tells which there are.
+		let mut folders = vec![self.personal.clone()];
+		while let Some(folder) = folders.pop() {
+			for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+				let path = entry.path();
+				if path.is_dir() {
+					folders.push(path);
+				} else if path.extension().is_some_and(|extension| extension == "level")
+					&& let Ok(text) = std::fs::read_to_string(&path)
+					&& let Some(text) = with_new_ids("", &text, moved)
+				{
+					utils::file::write_atomically(&path, text.as_bytes()).map_err(|error| {
+						format!(
+							"The personal level '{}' still uses the asset's old name: {error}. The most likely cause is a file without write permission. Change the name in the file by hand.",
+							path.display()
+						)
+					})?;
+				}
+			}
+		}
+		Ok(())
 	}
 
 	/// Waits for the save under way, and takes in how it ended.
@@ -1286,8 +1317,8 @@ fn write_fields(fields: &mut Map<String, Value>, from: &Transform, to: &Transfor
 impl EditorState {
 	/// Starts saving what the editor changed into the levels it belongs to, on a thread of its own.
 	pub(super) fn save_levels(&mut self, engine: &mut Engine<Shell>) {
-		// A save under way holds changes this one would have to build on.
-		if self.saving.writing.is_some() {
+		// A save under way holds changes this one would have to build on, and a rename changes the same files.
+		if self.saving.writing.is_some() || self.preparing.renames() {
 			engine
 				.ctx_mut()
 				.toasts

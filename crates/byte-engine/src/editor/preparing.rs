@@ -9,12 +9,14 @@ use std::sync::mpsc::TryRecvError;
 
 use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
 use resource_management::asset::import::{DropCheck, FileImport, ImportPlan, ModelPart};
+use resource_management::asset::rename::Renamed;
 use resource_management::asset::settings::SettingChange;
 use resource_management::asset::{Asset, ModelSource, ResolvedImageSettings};
 use resource_management::processing::processors::Preview;
 use resource_management::resources::geometry::mesh::Mesh;
 
 use super::host::{OverlayCommand, PreviewSubject};
+use super::interaction::history::rename_in;
 use super::*;
 use crate::gameplay::level::Loaded;
 use crate::ghi::platform::window::input::SHORTCUT_NAME;
@@ -258,6 +260,14 @@ enum Job {
 		id: String,
 		removed: Option<AsyncRequest<()>>,
 		removed_done: Option<Result<(), String>>,
+	},
+	/// Gives an asset another name.
+	Rename {
+		id: String,
+		name: String,
+		/// `None` until no save is under way, since both change level files.
+		renamed: Option<AsyncRequest<Renamed>>,
+		renamed_done: Option<Result<Renamed, String>>,
 	},
 	/// Loads palette entries asynchronously so opening the palette never blocks.
 	Palette(PaletteLoad),
@@ -656,6 +666,21 @@ impl Preparing {
 		});
 	}
 
+	/// Queues giving the asset `id` another `name`. [`EditorRuntime::adopt_prepared`] starts it.
+	pub(super) fn rename(&mut self, id: String, name: String) {
+		self.jobs.push(Job::Rename {
+			id,
+			name,
+			renamed: None,
+			renamed_done: None,
+		});
+	}
+
+	/// Whether an asset is being renamed, which changes level files.
+	pub(super) fn renames(&self) -> bool {
+		self.jobs.iter().any(|job| matches!(job, Job::Rename { .. }))
+	}
+
 	/// Queues an async palette load, replacing any previous in-flight load for the same window.
 	pub(super) fn load_palette(&mut self, load: PaletteLoad) {
 		let window = load.window;
@@ -673,6 +698,7 @@ impl Preparing {
 impl EditorRuntime {
 	/// Polls all in-flight non-blocking inspector requests without blocking and applies any completed results.
 	pub(super) fn adopt_prepared(&mut self) {
+		self.start_renames();
 		let mut index = 0;
 		while index < self.state.preparing.jobs.len() {
 			// The window an added asset shows in opens once the palette has grown to its size, which may have begun with the
@@ -834,6 +860,12 @@ impl EditorRuntime {
 				Job::RemoveImport { removed, removed_done, .. } => {
 					poll_opt(removed, removed_done);
 					removed.is_none()
+				}
+				Job::Rename {
+					renamed, renamed_done, ..
+				} => {
+					poll_opt(renamed, renamed_done);
+					renamed_done.is_some()
 				}
 				Job::Check {
 					files,
@@ -1231,6 +1263,14 @@ impl EditorRuntime {
 						}
 					}
 				},
+				Job::Rename {
+					id,
+					renamed_done: Some(renamed),
+					..
+				} => match renamed {
+					Ok(renamed) => self.finish_rename(&id, &renamed),
+					Err(error) => toast_failure(&mut self.ui.engine, &error),
+				},
 				Job::Check { files, folders_done, .. } => {
 					let folders = folders_done.unwrap_or_else(|| Ok(Vec::new())).unwrap_or_else(|error| {
 						log::warn!("The palette couldn't list the game's folders. {error}");
@@ -1319,6 +1359,66 @@ impl EditorRuntime {
 			let awaited = awaited.map(str::to_owned);
 			self.ui.engine.ctx_mut().preparing = awaited;
 		}
+	}
+
+	/// Starts the renames that were asked for. A graph with unsaved changes would write the old name back, so none starts
+	/// while there's one.
+	fn start_renames(&mut self) {
+		let unsaved = self
+			.resources
+			.iter()
+			.any(|resource| resource.ui.engine.ctx().layers.unsaved());
+		let saving = self.state.saving.is_saving();
+		for job in &mut self.state.preparing.jobs {
+			let Job::Rename {
+				id,
+				name,
+				renamed: renamed @ None,
+				renamed_done,
+			} = job
+			else {
+				continue;
+			};
+			if unsaved {
+				*renamed_done = Some(Err(format!(
+					"'{id}' wasn't renamed. The most likely cause is an open graph with unsaved changes, which may use the asset. Save or close the graph, then try again."
+				)));
+			} else if !saving {
+				*renamed = Some(self.state.inspector.rename_source_asset_async(id, name));
+			}
+		}
+	}
+
+	/// Makes everything the editor keeps follow the asset that was called `id`, and says what changed.
+	fn finish_rename(&mut self, id: &str, renamed: &Renamed) {
+		let Renamed { id: new, moved, updated } = renamed;
+		// A window open on one of the files would write the old name back.
+		for file in moved.iter().map(|(from, _)| from).chain(updated) {
+			self.close_resource(file);
+		}
+		let state = &mut self.state;
+		for (from, to) in moved {
+			if let Some(origin) = state.persistent.imports.remove(from) {
+				state.persistent.imports.insert(to.clone(), origin);
+			}
+		}
+		state.persistent.recent.iter_mut().for_each(|recent| recent.rename(moved));
+		state.save_persistent();
+		state.history.rename_assets(moved);
+		for source in state.clipboard.iter_mut().flat_map(|copied| &mut copied.sources) {
+			rename_in(source, moved);
+		}
+		if let Err(error) = state.saving.rename_assets(moved) {
+			toast_failure(&mut self.ui.engine, &error);
+		}
+		let users = match updated.len() {
+			0 => String::new(),
+			1 => " Updated 1 file that uses it.".to_owned(),
+			count => format!(" Updated {count} files that use it."),
+		};
+		let [old, new] = [id, new].map(|id| id.rsplit('/').next().unwrap_or(id));
+		let message = format!("Renamed {old} to {new}.{users}");
+		self.ui.engine.ctx_mut().toasts.post(views::toasts::Tone::Done, &message);
 	}
 
 	/// Opens a variant once its parameter declarations are available.

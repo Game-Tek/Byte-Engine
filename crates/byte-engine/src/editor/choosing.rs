@@ -3,6 +3,7 @@
 
 use resource_management::asset::{ModelSource, ResolvedImageSettings};
 use resource_management::asset::import::ModelPart;
+use resource_management::asset::rename::split_name;
 use resource_management::processing::processors::Preview;
 use resource_management::resources::geometry::mesh::Mesh;
 
@@ -77,6 +78,15 @@ impl EditorState {
 						}
 					}
 					Err(error) => log::warn!("The editor couldn't create the asset. {error}"),
+				}
+			}
+			Some(views::palette::Scope::Rename) => {
+				let id = entry.label.clone();
+				self.open_palette(engine, self.active_window, views::palette::Scope::NewName(id));
+			}
+			Some(views::palette::Scope::NewName(id)) => {
+				if entry.label != id {
+					self.preparing.rename(id, split_name(&entry.label).1.to_owned());
 				}
 			}
 			Some(views::palette::Scope::Import(import)) => self.answer_import(engine, import, entry),
@@ -161,6 +171,7 @@ impl EditorState {
 			entry.kind,
 			views::palette::Kind::Import(_)
 				| views::palette::Kind::Create(_)
+				| views::palette::Kind::NewName
 				| views::palette::Kind::Inspect
 				| views::palette::Kind::Place
 		) {
@@ -262,6 +273,9 @@ impl EditorState {
 			views::palette::Kind::FindEntity => {
 				self.open_palette(engine, self.active_window, views::palette::Scope::Entities);
 			}
+			views::palette::Kind::Rename => {
+				self.open_palette(engine, self.active_window, views::palette::Scope::Rename);
+			}
 			views::palette::Kind::Helper(toggle) => self.toggle_helper(toggle),
 			views::palette::Kind::TogglePause => self.toggle_pause(engine),
 			views::palette::Kind::StepFrame => self.step_frame(engine),
@@ -271,6 +285,7 @@ impl EditorState {
 			}
 			views::palette::Kind::Folder
 			| views::palette::Kind::Create(_)
+			| views::palette::Kind::NewName
 			| views::palette::Kind::Import(_)
 			| views::palette::Kind::Inspect
 			| views::palette::Kind::Place => {}

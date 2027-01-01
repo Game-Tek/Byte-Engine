@@ -6,8 +6,11 @@
 
 use resource_management::asset::{
 	Asset,
-	import::{file_stem, free_stem},
+	import::{file_stem, free_stem, is_texture},
+	rename::split_name,
 };
+use resource_management::ResourceId;
+use resource_management::processing::processors::image::guess_semantic_from_name;
 use serde_json::{Value, json};
 
 use super::views::palette::{self, Create};
@@ -44,6 +47,40 @@ impl Create {
 		});
 		format!("{stem}.{extension}")
 	}
+}
+
+/// The entry that gives the asset `id` the typed `name`, which gets a number when one of `taken` has it. Its label is the
+/// new ID. An empty name keeps the one there is.
+pub(super) fn renamed(id: &str, name: &str, taken: &[palette::Entry]) -> palette::Entry {
+	let (folder, old, end) = split_name(id);
+	let name = name.trim();
+	// A name typed with its extension means the same file.
+	let wanted = file_stem(name.strip_suffix(end).unwrap_or(name), old);
+	let stem = free_stem(folder, &wanted, |stem| {
+		let new = format!("{stem}{end}");
+		// Names that differ only in case are one file on macOS and Windows.
+		!new.eq_ignore_ascii_case(id) && taken.iter().any(|entry| entry.label.eq_ignore_ascii_case(&new))
+	});
+	let new = format!("{stem}{end}");
+	let detail = if split_name(&new).1 != wanted {
+		"That name is taken".to_owned()
+	} else {
+		name_change(id, &new).unwrap_or_else(|| format!("Renames {}", &id[folder.len()..]))
+	};
+	palette::Entry {
+		detail,
+		..palette::Entry::new(new, palette::Kind::NewName)
+	}
+}
+
+/// What to tell the user about calling the file `old` by the name `new`, when there's more to it than the name. What an
+/// image holds, such as normals, is told from the end of its name.
+pub(super) fn name_change(old: &str, new: &str) -> Option<String> {
+	if old == new {
+		return Some("This is its name now".to_owned());
+	}
+	let [before, after] = [old, new].map(|id| guess_semantic_from_name(ResourceId::new(id).get_base()));
+	(is_texture(old.as_ref()) && before != after).then(|| "Changes how the image is read, which its name tells".to_owned())
 }
 
 /// Writes what `what` names into `folder`, as `/` or a folder ID such as `levels/`, under `name`; see [`Create::id`]. It

@@ -3837,6 +3837,7 @@ fn immediate_palette_entries(
 				));
 				entries.push(Entry::new("Save view as camera", Kind::SaveCamera));
 				entries.push(Entry::new("Import asset from disk", Kind::ImportAsset));
+				entries.push(Entry::new("Rename an asset", Kind::Rename));
 				entries.push(Entry::new("New level", Kind::NewLevel));
 				entries.push(Entry::new("New material", Kind::NewMaterial));
 				entries.push(Entry::new("New variant", Kind::NewVariant));
@@ -3888,7 +3889,7 @@ fn start_palette_load(
 				load.headers = Some(inspector.material_headers_async());
 			}
 		}
-		Scope::Explore => {
+		Scope::Explore | Scope::Rename => {
 			load.assets = Some(inspector.assets_async(&["Mesh", "Image", "Flipbook", "Material", "Variant"]));
 			load.graphs = Some(inspector.source_assets_async("bemx"));
 			load.headers = Some(inspector.material_headers_async());
@@ -3909,6 +3910,10 @@ fn start_palette_load(
 		}
 		Scope::Folders(_) => {
 			load.folders = Some(inspector.source_folders_async());
+		}
+		Scope::NewName(id) => {
+			let extension = resource_management::ResourceId::new(&id).get_asset_type();
+			load.sources = Some(inspector.source_assets_async(extension));
 		}
 		Scope::Name { what, .. } => {
 			let mut lists = what.extensions().iter().map(|extension| inspector.source_assets_async(extension));
@@ -3991,7 +3996,7 @@ fn build_loaded_palette(
 			return entries;
 		}
 		Scope::Configure => return settings().collect(),
-		Scope::Explore => {
+		Scope::Explore | Scope::Rename => {
 			append_explorable(assets, headers, &load.graphs_done, &mut entries);
 			entries.extend(of_class(assets, "Mesh").map(|asset| Entry::asset(asset, Kind::MeshPreview)));
 			return entries;
@@ -4013,6 +4018,7 @@ fn build_loaded_palette(
 		Scope::Folders(_) => {
 			return listed(&load.folders_done, "folders", Kind::Folder);
 		}
+		Scope::NewName(_) => return listed(&load.sources_done, "assets", Kind::NewName),
 		Scope::Name { what, .. } => {
 			let mut taken = listed(&load.sources_done, "assets", what.kind());
 			taken.extend(listed(&load.graphs_done, "graphs", what.kind()));
@@ -4057,6 +4063,7 @@ fn build_loaded_palette(
 		));
 		entries.push(Entry::new("Save view as camera", Kind::SaveCamera));
 		entries.push(Entry::new("Import asset from disk", Kind::ImportAsset));
+		entries.push(Entry::new("Rename an asset", Kind::Rename));
 		entries.push(Entry::new("New level", Kind::NewLevel));
 		entries.push(Entry::new("New material", Kind::NewMaterial));
 		entries.push(Entry::new("New variant", Kind::NewVariant));

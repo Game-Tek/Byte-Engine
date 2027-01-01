@@ -1,6 +1,7 @@
 //! Group dropped files before copying them. Only explicit model references and unambiguous sibling names join a model.
 
 use super::*;
+use crate::asset::rename::split_name;
 use crate::processing::processors::image::{Semantic, guess_semantic_from_name, resolution};
 
 /// The `ImportPlan` struct is one asset a drop makes, with what comes with it, so a tool can show it and let the user
@@ -21,6 +22,8 @@ pub struct ImportPlan {
 	pub(super) shared: Option<String>,
 	/// The images beside the model that the model itself doesn't name.
 	images: Vec<PathBuf>,
+	/// The name the user gave it instead of its file's.
+	name: Option<String>,
 }
 
 /// The `TextureSlot` struct is one texture a model's material can draw with, for a tool to show and fill.
@@ -131,7 +134,7 @@ fn best(matches: &[PathBuf]) -> Option<&PathBuf> {
 }
 
 /// Returns whether this format supports editable material bindings.
-fn model(path: &Path) -> bool {
+pub(crate) fn is_model(path: &Path) -> bool {
 	is_any(path, &["fbx", "glb", "gltf", "obj"])
 }
 
@@ -161,7 +164,7 @@ fn contents(path: PathBuf) -> std::io::Result<Vec<PathBuf>> {
 }
 
 /// Splits `Rock_LOD02` at the separator, keeping the exact spelling and padding the authored pattern needs.
-fn level(stem: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn level(stem: &str) -> Option<(&str, &str, &str)> {
 	let prefix = stem.trim_end_matches(|c: char| c.is_ascii_digit());
 	let digits = &stem[prefix.len()..];
 	let index = prefix.len().checked_sub(4)?;
@@ -324,13 +327,13 @@ impl AssetManager {
 			(archive::Source::default(), offloaded(path, contents).await?)
 		};
 		files.sort();
-		let models = files.iter().any(|file| model(file));
+		let models = files.iter().any(|file| is_model(file));
 		let mut results = Vec::new();
 		let mut seen = HashSet::new();
 		for file in &files {
 			// Beside models, an image that no material takes is more likely a leftover than an asset, and a stage another
 			// export of the same model.
-			let beside = models && !model(file) && (is_texture(file) || is_stage(file));
+			let beside = models && !is_model(file) && (is_texture(file) || is_stage(file));
 			if beside || seen.contains(file) || (file != path && self.importer(file).is_err()) {
 				continue;
 			}
@@ -382,12 +385,13 @@ impl ImportPlan {
 			base: String::new(),
 			shared: None,
 			images: Vec::new(),
+			name: None,
 		}
 	}
 
 	/// Keeps individual non-model imports independent of the directory contents.
 	pub(super) async fn for_file(file: &Path) -> Result<Self, String> {
-		if model(file) {
+		if is_model(file) {
 			offloaded(file, |path| siblings(path, None)).await
 		} else {
 			Ok(Self::single(file.to_owned()))
@@ -413,6 +417,23 @@ impl ImportPlan {
 		if let Some((_, included)) = self.levels.get_mut(index) {
 			*included = !*included;
 		}
+	}
+
+	/// The name its file gets in the project, such as `chair.glb`.
+	pub fn name(&self) -> String {
+		self.named(name_of(&self.file))
+	}
+
+	/// Gives it another name, without the extension; see [`split_name`]. Its detail levels take the name too.
+	pub fn rename(&mut self, name: &str) {
+		let file = name_of(&self.file);
+		self.name = Some(file_stem(name, split_name(file).1));
+	}
+
+	/// The name that `file`, the model or one of its levels, gets.
+	pub(super) fn named(&self, file: &str) -> String {
+		let (_, name, end) = split_name(file);
+		format!("{}{end}", self.name.as_deref().unwrap_or(name))
 	}
 
 	pub fn slots(&self) -> &[TextureSlot] {

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use resource_management::asset::import::{
 	DropCheck, FileCheck, FileImport, Held, ImportPlan, Selection, TextureSlot, free_stem, is_stage, is_texture,
 };
+use resource_management::asset::rename::split_name;
 
 use super::shell::Dropping;
 use super::views::layers::Loading;
@@ -67,6 +68,10 @@ pub(crate) enum Answer {
 	Ask,
 	/// Lists the folders to add to.
 	Folder,
+	/// Asks for another name for an asset.
+	Name(usize),
+	/// Gives it the name the row says.
+	Named,
 	/// Shows what an asset is made of.
 	Asset(usize),
 	/// Adds the shown asset, or leaves it out.
@@ -104,6 +109,7 @@ impl Answer {
 			Self::Start(Then::Open) | Self::Include | Self::Unused | Self::KeepBoth => IMPORT_ASSET,
 			Self::Ask | Self::Slot(_) | Self::Use(Some(_)) => PREVIEW_TEXTURE,
 			Self::Folder => PICK_FOLDER,
+			Self::Name(_) | Self::Named => RENAME_ASSET,
 			Self::Asset(_) | Self::Levels | Self::Level(_) => PREVIEW_MESH,
 			Self::Failures | Self::Failed(_) => TOAST_WARNING,
 			Self::Back => PAGE_BACK,
@@ -270,6 +276,8 @@ impl Import {
 			Step::Unused => (Step::Overview, Answer::Unused),
 			Step::Failed => (Step::Overview, Answer::Failures),
 			Step::Folder => (Step::Overview, Answer::Folder),
+			Step::Name(index) if self.assets.len() == 1 => (Step::Overview, Answer::Name(*index)),
+			Step::Name(index) => (Step::Asset(*index), Answer::Name(*index)),
 			_ => return None,
 		})
 	}
@@ -288,7 +296,7 @@ impl Import {
 	fn what(&self) -> String {
 		let mut included = self.assets.iter().filter(|asset| asset.included);
 		match (included.next(), included.count()) {
-			(Some(asset), 0) => file_name(asset.plan.file()).into_owned(),
+			(Some(asset), 0) => asset.plan.name(),
 			(_, more) => format!("{} assets", more + 1),
 		}
 	}
@@ -300,16 +308,18 @@ impl Import {
 				[asset] => format!("{} · {}", self.what(), holds(&asset.check.holds, asset.check.bytes)),
 				assets => format!("Found {} assets", assets.len()),
 			},
-			Step::Asset(index) => file_name(self.assets[*index].plan.file()).into_owned(),
+			Step::Asset(index) => self.assets[*index].plan.name(),
+			Step::Name(index) => format!("Type a name for {}", file_name(self.assets[*index].plan.file())),
 			Step::Levels(_) => "Choose which detail levels to import".to_owned(),
 			Step::Slot { asset, slot, .. } => {
 				let asset = &self.assets[*asset];
 				let slot = &asset.plan.slots()[*slot];
-				let name = asset.plan.file().file_stem().unwrap_or_default().to_string_lossy();
+				let file = asset.plan.name();
+				let name = split_name(&file).1;
 				let of = if asset.several_materials() {
 					format!("{} in {name}", slot.material())
 				} else {
-					name.into_owned()
+					name.to_owned()
 				};
 				format!("Which {} map should {of} use?", role(slot).to_lowercase())
 			}
@@ -322,6 +332,25 @@ impl Import {
 			Step::Place(_) => "Choose what to place in the scene".to_owned(),
 			_ => format!("Choose a folder for {}, or type a new one", self.what()),
 		}
+	}
+
+	/// What the palette's field holds as a page opens: the name an asset has, where it asks for another.
+	pub(super) fn typed(&self) -> String {
+		match self.step {
+			Step::Name(index) => split_name(&self.assets[index].plan.name()).1.to_owned(),
+			_ => String::new(),
+		}
+	}
+
+	/// The row that gives the asset the typed `name`, while that's asked for. Its label is the file's new name.
+	pub(super) fn named(&self, name: &str) -> Option<Entry> {
+		let Step::Name(index) = self.step else { return None };
+		let plan = &self.assets[index].plan;
+		let (old, mut renamed) = (plan.name(), plan.clone());
+		renamed.rename(name);
+		let new = renamed.name();
+		let detail = super::create::name_change(&old, &new).unwrap_or_default();
+		Some(row(new, detail, Answer::Named))
 	}
 
 	/// What the palette says while it has nothing to ask, or `None` while it asks.
@@ -355,6 +384,15 @@ fn row(label: impl Into<String>, detail: impl Into<String>, answer: Answer) -> E
 	}
 }
 
+/// The row that asks for another name for `asset`, the one at `index`.
+fn name_row(asset: &PreviewAsset, index: usize) -> Entry {
+	row(
+		"Change name",
+		format!("Imports as {}", asset.plan.name()),
+		Answer::Name(index),
+	)
+}
+
 /// The rows of the page `import` is at.
 pub(super) fn choices(import: &Import) -> Vec<Entry> {
 	let back = || row("Back", "", Answer::Back);
@@ -370,6 +408,7 @@ pub(super) fn choices(import: &Import) -> Vec<Entry> {
 					"Include this asset"
 				};
 				rows.push(row(label, "", Answer::Include));
+				rows.push(name_row(asset, *index));
 			}
 			for (index, slot) in asset.plan.slots().iter().enumerate() {
 				if images(asset, index, &import.files).is_empty() {
@@ -462,7 +501,8 @@ pub(super) fn choices(import: &Import) -> Vec<Entry> {
 			]
 		}
 		Step::Place(entries) => entries.clone(),
-		Step::Reading | Step::Adding | Step::Baking(_) | Step::Opening { .. } => Vec::new(),
+		// What's typed makes its one row; see `Import::named`.
+		Step::Name(_) | Step::Reading | Step::Adding | Step::Baking(_) | Step::Opening { .. } => Vec::new(),
 	}
 }
 
@@ -503,12 +543,13 @@ fn overview(import: &Import) -> Vec<Entry> {
 		rows.push(row("Change folder", to, Answer::Folder));
 	}
 	if let [asset] = &import.assets[..] {
+		rows.push(name_row(asset, 0));
 		if asset.has_choices(&import.files) {
 			rows.push(row("See details", asset.summary(), Answer::Asset(0)));
 		}
 	} else {
 		for (index, asset) in import.assets.iter().enumerate() {
-			rows.push(row(file_name(asset.plan.file()), asset.summary(), Answer::Asset(index)));
+			rows.push(row(asset.plan.name(), asset.summary(), Answer::Asset(index)));
 		}
 	}
 	let failed = import.failed.len();
@@ -690,8 +731,9 @@ impl EditorState {
 				"Reimport failed. A selected level or texture is missing. Restore it or import the source again.".to_owned(),
 			);
 		}
-		// It goes where it is, whatever folder it came in.
+		// It goes where it is, whatever folder it came in and name its file has.
 		asset.plan.flatten();
+		asset.plan.rename(split_name(id).1);
 		Ok(asset)
 	}
 
@@ -729,6 +771,7 @@ impl EditorState {
 				}
 			}
 			(Answer::Folder, _) => import.step = Step::Folder,
+			(Answer::Name(index), _) => import.step = Step::Name(index),
 			(Answer::Asset(index), _) => import.step = Step::Asset(index),
 			(Answer::Unused, _) => import.step = Step::Unused,
 			(Answer::Failures, _) => import.step = Step::Failed,
@@ -768,7 +811,10 @@ impl EditorState {
 				import.assets[*index].plan.toggle_level(level);
 				at = Some(answer);
 			}
-			(Answer::Back, _) => {
+			(Answer::Named | Answer::Back, _) => {
+				if let (Answer::Named, Step::Name(index)) = (answer, &import.step) {
+					import.assets[*index].plan.rename(split_name(&entry.label).1);
+				}
 				if let Some((step, row)) = import.before() {
 					(import.step, at) = (step, Some(row));
 				}
@@ -810,8 +856,7 @@ impl EditorState {
 			let plan = &import.assets[index].plan;
 			let folder = if taken {
 				let exists = |stem: &str| import.folders.iter().any(|folder| folder.strip_suffix('/') == Some(stem));
-				let name = plan.file().file_stem().unwrap_or_default().to_string_lossy();
-				free_stem(&import.folder, &name, exists) + "/"
+				free_stem(&import.folder, split_name(&plan.name()).1, exists) + "/"
 			} else {
 				import.folder.clone()
 			};
@@ -1249,8 +1294,10 @@ pub(super) mod tests {
 		pub(in crate::editor) fn pick(&mut self, label: &str) {
 			let palette = self.runtime.ui.engine.ctx().layers.palette().expect("no palette is open");
 			let entry: Entry = (palette.results.iter().find(|entry| entry.label == label))
-				.unwrap_or_else(|| panic!("the palette doesn't list '{label}'"))
+				.unwrap_or_else(|| panic!("no '{label}' in {:?}: {:?}", self.listed(), self.toasts()))
 				.clone();
+			// The pick is the main window's, as its input says.
+			self.runtime.state.active_window = None;
 			self.runtime.state.pick_entry(&mut self.runtime.ui.engine, &entry);
 			self.settle();
 		}
@@ -1388,7 +1435,12 @@ pub(super) mod tests {
 		// Nothing about it needs a choice, so there's no more to see.
 		assert_eq!(
 			project.listed(),
-			["Import and place in the scene", "Import and open settings", "Change folder"]
+			[
+				"Import and place in the scene",
+				"Import and open settings",
+				"Change folder",
+				"Change name"
+			]
 		);
 		assert_eq!(project.asked().split(" · ").next(), Some("kit.gltf"));
 		assert_eq!(project.asset("kit.gltf"), None, "nothing is copied before the user says so");
@@ -1407,10 +1459,7 @@ pub(super) mod tests {
 		let state = &mut project.runtime.state;
 		state.open_palette(&mut project.runtime.ui.engine, None, Scope::All);
 		project.settle();
-		let palette = project.runtime.ui.engine.ctx_mut().layers.palette_mut().expect("the palette is open");
-		for character in "import assets".chars() {
-			palette.edit_search(TextEdit::Inserted(character));
-		}
+		retype(&mut project, "import assets");
 		project.pick("Import asset from disk");
 		assert!(project.runtime.ui.engine.ctx().layers.palette().is_none());
 
@@ -1422,6 +1471,74 @@ pub(super) mod tests {
 		let extensions = asked.expect("the system's file dialog is asked for");
 		assert!(extensions.contains(&"gltf") && extensions.contains(&"png"), "{extensions:?}");
 		assert!(!extensions.contains(&"txt"), "{extensions:?}");
+	}
+
+	/// Types `name` in the palette's field over what it holds.
+	fn retype(project: &mut Project, name: &str) {
+		let palette = project
+			.runtime
+			.ui
+			.engine
+			.ctx_mut()
+			.layers
+			.palette_mut()
+			.expect("a palette is open");
+		for character in palette.search.clone().chars().rev() {
+			palette.edit_search(TextEdit::Deleted(character));
+		}
+		for character in name.chars() {
+			palette.edit_search(TextEdit::Inserted(character));
+		}
+	}
+
+	#[test]
+	fn an_asset_gets_another_name_before_and_after_it_is_imported() {
+		let mut project = Project::new("renamed");
+		let file = project.export("SM_kit_final2.gltf", &model(&["Chair"]));
+		project.files(FileEvents::Dropped(vec![file.clone()]));
+		assert_eq!(project.detail("Change name"), "Imports as SM_kit_final2.gltf");
+		project.pick("Change name");
+		assert_eq!(project.asked(), "Type a name for SM_kit_final2.gltf");
+		retype(&mut project, "chair");
+		assert_eq!(project.listed(), ["chair.gltf"]);
+		project.pick("chair.gltf");
+		assert_eq!(project.detail("Change name"), "Imports as chair.gltf");
+		project.pick("Import and open settings");
+		assert_eq!(project.windows(), ["chair.gltf"]);
+		assert_eq!(project.asset("SM_kit_final2.gltf"), None);
+
+		// A level that places it follows when it's renamed, and so does the reimport of its source.
+		let level = |id: &str| format!("{{ entities: [{{ components: {{ mesh: {{ $resource: \"{id}\" }} }} }}] }}");
+		std::fs::write(project.directory.join("assets/room.level"), level("chair.gltf")).unwrap();
+		std::fs::write(project.directory.join("assets/Stool.gltf"), "{}").unwrap();
+		let state = &mut project.runtime.state;
+		state.open_palette(&mut project.runtime.ui.engine, None, Scope::All);
+		project.settle();
+		retype(&mut project, "rename an asset");
+		project.pick("Rename an asset");
+		project.pick("chair.gltf");
+		retype(&mut project, "stool");
+		assert_eq!(project.listed(), ["stool 2.gltf"], "another file has the name");
+		retype(&mut project, "bench");
+		project.pick("bench.gltf");
+		assert!(project.asset("bench.gltf").is_some() && project.asset("chair.gltf").is_none());
+		assert_eq!(project.asset("room.level"), Some(level("bench.gltf")));
+		assert!(project.windows().is_empty(), "a window would write the old name back");
+		assert!(
+			project
+				.toasts()
+				.iter()
+				.any(|toast| toast.contains("Renamed chair.gltf to bench.gltf. Updated 1 file that uses it.")),
+			"{:?}",
+			project.toasts()
+		);
+
+		project.export("SM_kit_final2.gltf", &model(&["Chair", "Table"]));
+		project.runtime.state.reimport(&mut project.runtime.ui.engine, "bench.gltf");
+		project.settle();
+		project.pick("Replace with the new version");
+		assert!(project.asset("bench.gltf").unwrap().contains("Table"));
+		assert_eq!(project.asset("SM_kit_final2.gltf"), None);
 	}
 
 	#[test]
@@ -1592,7 +1709,12 @@ pub(super) mod tests {
 		project.files(FileEvents::Dropped(vec![file]));
 		assert_eq!(
 			project.listed(),
-			["Choose the roughness + metalness map", "Change folder", "See details"]
+			[
+				"Choose the roughness + metalness map",
+				"Change folder",
+				"Change name",
+				"See details"
+			]
 		);
 		project.pick("Choose the roughness + metalness map");
 		assert_eq!(project.asked(), "Which roughness + metalness map should Rock use?");
@@ -1610,7 +1732,10 @@ pub(super) mod tests {
 		let bad = project.export("bad.gltf", "{");
 		project.files(FileEvents::Dropped(vec![good, bad]));
 		assert!(project.toasts().is_empty());
-		assert_eq!(project.listed()[2..], ["Change folder", "See 1 file that can't be imported"]);
+		assert_eq!(
+			project.listed()[2..],
+			["Change folder", "Change name", "See 1 file that can't be imported"]
+		);
 		project.pick("See 1 file that can't be imported");
 		project.pick("bad.gltf");
 		assert!(project.toasts()[0].contains("bad.gltf"), "{:?}", project.toasts());
@@ -1732,7 +1857,7 @@ pub(super) mod tests {
 		);
 		let files = [project.export("kit_Albedo.png", PIXEL), project.export("kit.gltf", kit)];
 		project.files(FileEvents::Dropped(files.to_vec()));
-		assert_eq!(project.listed().len(), 3, "the image is the model's: {:?}", project.listed());
+		assert_eq!(project.listed().len(), 4, "the image is the model's: {:?}", project.listed());
 		project.import_into("props/");
 		project.pick("Import and open settings");
 		assert_eq!(project.windows(), ["props/kit.gltf"], "one asset was dropped: {:?}", project.toasts());

@@ -182,6 +182,23 @@ a `Textures` or `Maps` subfolder.
 | Some are `Diffuse` maps and others aren't | One of the others, by these same rules |
 | Anything else, such as an `ORM` and an `RMA` map | None, until the user selects one |
 
+## Renamed assets
+
+An asset's ID holds its name, so a renamed asset has a new ID. The folder, the extension, and the detail level in an FBX
+file's name stay.
+
+| What | Result of a rename |
+| --- | --- |
+| The asset's [sidecar](#sidecars) | Takes the new name. |
+| A `.bema` and a `.bemx` file with the same name | Both take the new name. |
+| [Detail levels](#authored-detail-levels) of one FBX model | All take the new name. |
+| An ID in a JSON5 asset, a sidecar, or a folder's `.bead` file | Becomes the new ID, with its fragment kept. Comments and formatting stay. |
+| A relative path in a sidecar or a [mesh part](/docs/reference/assets/mesh-parts) | Leads to the renamed file. |
+| A pattern in a sidecar, such as `{name}` | Stays as it is. |
+| An ID in BESL, in code, or in a configuration file | Stays as it is. |
+| An image or stage that a model or stage file names | The rename fails, and nothing changes. |
+| A name that another file with the same extension has, in any case | The rename fails, and nothing changes. |
+
 ## JSON5
 
 Byte Engine expects JSON5 wherever an asset format or sidecar uses JSON. Write

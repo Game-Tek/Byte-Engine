@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
+use resource_management::asset::rename::{new_id, split_name};
 use serde::{Deserialize, Serialize};
 
 use crate::configuration::{Accepts, Parameter};
@@ -64,6 +65,10 @@ pub(crate) enum Scope {
 	Folders(Create),
 	/// The name of what's being created in the folder picked for it, which the search field holds.
 	Name { what: Create, folder: String },
+	/// The assets to give another name, opened by the Rename an asset command.
+	Rename,
+	/// The new name of the asset this names, which the search field holds.
+	NewName(String),
 	/// The steps of adding dropped or picked files, which the palette slides through.
 	Import(Import),
 	/// The textures the open variant's `Texture2D` parameter this names can show, opened by clicking its value.
@@ -124,6 +129,8 @@ pub(crate) enum Step {
 	Overview,
 	/// The choices one asset offers.
 	Asset(usize),
+	/// The name an asset gets, which the search field holds.
+	Name(usize),
 	/// The images one texture can draw with. `asked` when only the user can tell, so the next question follows.
 	Slot { asset: usize, slot: usize, asked: bool },
 	/// The detail levels of an asset.
@@ -188,12 +195,13 @@ impl Scope {
 				Step::Unused => 11,
 				Step::Place(_) => 12,
 				Step::Failed => 13,
+				Step::Name(_) => 14,
 				Step::Folder => 2,
 				// These are one wait to the user.
 				Step::Adding | Step::Baking(_) | Step::Opening { .. } => 3,
 				Step::Taken { .. } => 4,
 			},
-			Self::Name { .. } => 5,
+			Self::Name { .. } | Self::NewName(_) => 5,
 			Self::Mesh { .. } => 6,
 			_ => 0,
 		}
@@ -205,7 +213,7 @@ impl Scope {
 			// What to do with a mesh goes back to the search.
 			6 => true,
 			2 | 8 | 11 | 13 => to == 7,
-			9 | 10 => matches!(to, 7 | 8),
+			9 | 10 | 14 => matches!(to, 7 | 8),
 			_ => false,
 		}
 	}
@@ -215,6 +223,8 @@ impl Scope {
 		Cow::Borrowed(match self {
 			Self::Mesh { id, .. } => return Cow::Owned(format!("Inspect {0}, or place it in the scene", entity_name(id))),
 			Self::Import(import) => return Cow::Owned(import.prompt()),
+			Self::NewName(id) => return Cow::Owned(format!("Type a new name for {}", split_name(id).1)),
+			Self::Rename => "Find the asset to rename",
 			Self::All => "Find something to place, a resource to open, or a setting",
 			Self::Place => "Find a mesh, prefab, decal, or light to place",
 			Self::Explore => "Find a material, variant, or texture to open",
@@ -233,6 +243,26 @@ impl Scope {
 			Self::Waypoints => "Find the waypoint to go to",
 			Self::Entities => "Find an entity to look at",
 		})
+	}
+
+	/// What the search field holds as the scope opens: the name there is, where it asks for another one.
+	fn typed(&self) -> String {
+		match self {
+			Self::NewName(id) => split_name(id).1.to_owned(),
+			Self::Import(import) => import.typed(),
+			_ => String::new(),
+		}
+	}
+
+	/// The one result of a scope that asks for a name, which the typed `name` makes. `taken` are the sources whose names
+	/// it can't have.
+	fn named(&self, name: &str, taken: &[Entry]) -> Option<Entry> {
+		match self {
+			Self::Name { what, folder } => Some(what.entry(folder, name, taken)),
+			Self::NewName(id) => Some(crate::editor::create::renamed(id, name, taken)),
+			Self::Import(import) => import.named(name),
+			_ => None,
+		}
 	}
 
 	/// Whether the scope finds folders, which a search can also name a new one of.
@@ -355,6 +385,10 @@ pub(crate) enum Kind {
 	/// Asks for a file in the system's file dialog, to add it as if it was dropped.
 	ImportAsset,
 	Reimport,
+	/// Lists the assets to give another name.
+	Rename,
+	/// Gives the asset a [`Scope::NewName`] asks about the ID the label names.
+	NewName,
 	/// Lists the folders a new level can go in.
 	NewLevel,
 	/// Lists the folders a new material can go in.
@@ -417,6 +451,7 @@ impl Kind {
 			Self::Setting(_) => OPEN_SETTING,
 			Self::MainScreen => MAIN_SCREEN,
 			Self::ImportAsset | Self::Reimport => IMPORT_ASSET,
+			Self::Rename | Self::NewName => RENAME_ASSET,
 			Self::NewLevel => NEW_LEVEL,
 			Self::NewMaterial => NEW_MATERIAL,
 			Self::NewVariant => NEW_VARIANT,
@@ -603,6 +638,7 @@ impl Entry {
 			| Kind::Variant
 			| Kind::Material
 			| Kind::Create(_)
+			| Kind::NewName
 			| Kind::Gym => entity_name(&self.label),
 			Kind::Light(_)
 			| Kind::Inspect
@@ -611,6 +647,7 @@ impl Entry {
 			| Kind::Setting(_)
 			| Kind::MainScreen
 			| Kind::Reimport
+			| Kind::Rename
 			| Kind::ImportAsset
 			| Kind::NewLevel
 			| Kind::NewMaterial
@@ -654,6 +691,13 @@ impl Recent {
 				Kind::Entity(entity, _) => Some(entity),
 				_ => None,
 			},
+		}
+	}
+
+	/// Follows an asset that was renamed; see [`new_id`].
+	pub(crate) fn rename(&mut self, moved: &[(String, String)]) {
+		if let Some(label) = new_id("", &self.label, moved) {
+			self.label = label;
 		}
 	}
 
@@ -709,10 +753,12 @@ impl State {
 		self.search.clone()
 	}
 
-	/// The palette's `scope` over `entries`, with an empty search, which lists those of `recent` it finds first.
+	/// The palette's `scope` over `entries`, with an empty search, which lists those of `recent` it finds first. Only a
+	/// scope that asks for another name starts with the one there is.
 	/// `recent` is what was used most recently in any scope, newest first.
 	pub(crate) fn new(scope: Scope, entries: Vec<Entry>, recent: &[Recent]) -> Self {
 		let mut state = Self {
+			search: scope.typed(),
 			scope,
 			..Self::default()
 		};
@@ -747,9 +793,8 @@ impl State {
 		self.first = 0;
 		self.revision += 1;
 		self.new_folder = None;
-		if let Scope::Name { what, folder } = &self.scope {
-			// The entries are the sources whose names are taken, and the one result is what the typed name creates.
-			self.results = vec![what.entry(folder, &self.search, &self.entries)];
+		if let Some(named) = self.scope.named(&self.search, &self.entries) {
+			self.results = vec![named];
 			self.found.clear();
 			return;
 		}

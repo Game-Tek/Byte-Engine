@@ -231,6 +231,12 @@ writes and writes the dropped file last, so a bake that starts as soon as it app
 [handlers](/docs/develop/resource-management/assets#files-from-outside-a-project) decide which files can come. The
 editor asks for their extensions once, as it first opens.
 
+**Rename an asset** goes through `AssetManager::rename_source`, which moves the files and changes the IDs in the
+project, or puts everything back when a step fails. `EditorRuntime::finish_rename` then does the same for what only the
+editor holds: unsaved changes, undo steps, copied entities, personal levels, and its own state. Anything new that keeps
+an asset's ID must be changed there too, or a later save writes the old ID back. A rename and a save change the same
+files, so neither starts during the other. A rename doesn't start either while a graph has unsaved changes.
+
 `Then` says what follows. With `Then::Place`, the palette stays on `Step::Baking`, and
 `EditorState::finish_baking_imported` then carries the mesh or prefab as the palette's own rows do, or lists several on
 `Step::Place`. With `Then::Open`, and for an image, the last step grows the palette to the size of the asset's window,

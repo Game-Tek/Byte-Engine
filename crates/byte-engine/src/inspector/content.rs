@@ -29,6 +29,7 @@ use resource_management::{
 		Asset, ModelSource, ResolvedImageSettings,
 		handler::implementations::models::level::bake_level,
 		import::{DropCheck, FileImport, ImportPlan, ModelPart},
+		rename::Renamed,
 		settings::SettingChange,
 	},
 	processing::processors::{Preview, preview_rgba8},
@@ -678,6 +679,17 @@ impl DefaultInspector {
 	/// Deletes the source assets `ids` for good, in order, in a development build. A missing one counts as deleted.
 	pub fn remove_source_assets(&self, ids: Vec<String>) -> Result<(), String> {
 		self.remove_source_assets_async(ids).recv()
+	}
+
+	/// Gives the source asset `id` another `name`, and changes its ID in the sources that refer to it, in a development
+	/// build; see [`AssetManager::rename_source`](resource_management::asset::manager::AssetManager::rename_source).
+	pub fn rename_source_asset_async(&self, id: &str, name: &str) -> AsyncRequest<Renamed> {
+		let (id, name) = (id.to_owned(), name.to_owned());
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"The source asset could not be renamed.",
+			async move |assets| assets.rename_source(&id, &name).await,
+		)
 	}
 
 	/// Non-blocking version of [`Self::model`] executed on the interactive asset lane, which describes the model as it would

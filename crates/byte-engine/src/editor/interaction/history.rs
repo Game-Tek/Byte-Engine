@@ -6,6 +6,7 @@
 
 use std::ops::{Add, Neg};
 
+use resource_management::asset::rename::new_id;
 use serde_json::Value;
 
 use crate::core::handle::Handle;
@@ -168,6 +169,30 @@ pub(crate) fn readdress(operations: &mut [Operation], moves: &[(Handle, Handle)]
 	}
 }
 
+/// Makes the `operations` name the assets that `moved` by their new IDs.
+pub(crate) fn rename_assets(operations: &mut [Operation], moved: &[(String, String)]) {
+	for operation in operations {
+		if let Action::Setting { from, to, .. } = &mut operation.action {
+			rename_in(from, moved);
+			rename_in(to, moved);
+		}
+	}
+}
+
+/// Replaces the ID of each asset that `moved` in the strings `value` holds, at any depth.
+pub(crate) fn rename_in(value: &mut Value, moved: &[(String, String)]) {
+	match value {
+		Value::String(named) => {
+			if let Some(new) = new_id("", named, moved) {
+				*named = new;
+			}
+		}
+		Value::Array(values) => values.iter_mut().for_each(|value| rename_in(value, moved)),
+		Value::Object(fields) => fields.values_mut().for_each(|value| rename_in(value, moved)),
+		_ => {}
+	}
+}
+
 /// The `History` struct keeps what the editor did as steps on two stacks, so Cmd+Z and Cmd+Shift+Z can take them back
 /// and apply them again. A step is a sum of operations, one per component it changed; a pointer gesture records one step.
 #[derive(Default)]
@@ -254,6 +279,13 @@ impl History {
 	pub(crate) fn readdress(&mut self, moves: &[(Handle, Handle)]) {
 		for step in self.undo.iter_mut().chain(&mut self.redo) {
 			readdress(step, moves);
+		}
+	}
+
+	/// Makes the steps on both stacks follow assets that were renamed; see [`rename_assets`].
+	pub(crate) fn rename_assets(&mut self, moved: &[(String, String)]) {
+		for step in self.undo.iter_mut().chain(&mut self.redo) {
+			rename_assets(step, moved);
 		}
 	}
 

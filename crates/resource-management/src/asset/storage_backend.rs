@@ -206,6 +206,18 @@ pub trait StorageBackend: Send + Sync {
 			))
 		})
 	}
+
+	/// Moves the source asset `from` to `to`, in the same mount, replacing nothing else.
+	///
+	/// Check that `to` is free first, as [`AssetManager::rename_source`](crate::asset::manager::AssetManager::rename_source)
+	/// does. A backend without writable sources keeps the default, which fails.
+	fn rename<'a>(&'a self, from: &'a str, _to: &'a str) -> BoxedFuture<'a, Result<(), String>> {
+		Box::pin(async move {
+			Err(format!(
+				"Source asset '{from}' could not be renamed. The most likely cause is that the storage backend has no writable sources. Rename sources through a local asset directory."
+			))
+		})
+	}
 }
 
 /// Returns the directory defaults that configure the source at `base`, least specific first: the `.bead` file of the
@@ -213,7 +225,7 @@ pub trait StorageBackend: Send + Sync {
 ///
 /// The asset root is the top of the source's mount, and every path keeps the mount name, so a source in the `app`
 /// mount is configured by `app:.bead`, not by the asset directory's `.bead`.
-fn directory_default_paths(base: &str) -> impl Iterator<Item = String> + '_ {
+pub(super) fn directory_default_paths(base: &str) -> impl Iterator<Item = String> + '_ {
 	let mount = crate::resource_id::split_mount(base).1;
 	// Everything before the path below the mount: the mount name and its colon, or nothing.
 	let prefix = &base[..base.len() - mount.len()];
@@ -732,6 +744,22 @@ impl StorageBackend for FileStorageBackend {
 				)),
 				_ => Ok(()),
 			}
+		})
+	}
+
+	fn rename<'a>(&'a self, from: &'a str, to: &'a str) -> BoxedFuture<'a, Result<(), String>> {
+		Box::pin(async move {
+			let (source, target) = (source_path(&self.base_path, from)?, source_path(&self.base_path, to)?);
+			let renamed = ensure_write_stays_within_root(&self.base_path, &source)
+				.and_then(|()| ensure_write_stays_within_root(&self.base_path, &target))
+				.and_then(|()| std::fs::rename(&source, &target));
+			#[cfg(target_os = "windows")]
+			self.clear_dir_cache();
+			renamed.map_err(|error| {
+				format!(
+					"Source asset '{from}' could not be renamed to '{to}': {error}. The most likely cause is that the file is read-only, open in another program, or outside the asset directory through a link. Close it there, then try again."
+				)
+			})
 		})
 	}
 

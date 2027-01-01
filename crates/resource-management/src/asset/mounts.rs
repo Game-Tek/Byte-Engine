@@ -216,6 +216,20 @@ impl StorageBackend for Mounts {
 			backend.remove(routed.as_str()).await
 		})
 	}
+
+	fn rename<'a>(&'a self, from: &'a str, to: &'a str) -> BoxedFuture<'a, Result<(), String>> {
+		Box::pin(async move {
+			let unmounted = |_| {
+				format!(
+					"Source asset '{from}' could not be renamed. The most likely cause is that its mount isn't defined. Define it under `assets.mounts`."
+				)
+			};
+			let (backend, source) = self.route(ResourceId::new(from)).map_err(unmounted)?;
+			// A rename stays in its folder, so both lie in one mount.
+			let (_, target) = self.route(ResourceId::new(to)).map_err(unmounted)?;
+			backend.rename(source.as_str(), target.as_str()).await
+		})
+	}
 }
 
 #[cfg(test)]

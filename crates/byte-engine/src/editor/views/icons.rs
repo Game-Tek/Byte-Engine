@@ -97,11 +97,13 @@ pub const SAVE_WAYPOINT: &str = "save-waypoint";
 pub const FIND_ENTITY: &str = "find-entity";
 /// The palette entry that moves the camera to the selected entity.
 pub const FOCUS_ENTITY: &str = "focus-entity";
+/// The palette's entries that give an asset another name.
+pub const RENAME_ASSET: &str = "rename-asset";
 /// The palette's row that goes back to the page before.
 pub const PAGE_BACK: &str = "page-back";
 
 /// Every purpose the editor draws an icon for.
-pub const PURPOSES: [&str; 43] = [
+pub const PURPOSES: [&str; 44] = [
 	DELETE_ENTITY,
 	LOCK_ENTITY,
 	LOCK_SCALE,
@@ -144,6 +146,7 @@ pub const PURPOSES: [&str; 43] = [
 	SAVE_WAYPOINT,
 	FIND_ENTITY,
 	FOCUS_ENTITY,
+	RENAME_ASSET,
 	PAGE_BACK,
 ];
 

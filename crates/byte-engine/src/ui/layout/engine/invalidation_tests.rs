@@ -287,6 +287,37 @@ fn text_edits_before_scope_removal_do_not_affect_replacement_content() {
 	}
 }
 
+/// Removing an element moves the ones after it to other tree indices, where they must keep their own sizes.
+#[test]
+fn texts_keep_their_sizes_when_one_before_them_is_removed_after_a_scale_change() {
+	let contents = ["a", "a longer one", "the longest of them all"];
+	let mut engine = mount(vec![0, 1, 2], async move |ctx| {
+		let mut list = ctx.element("list").container(|c| c.flow(flow::column)).await;
+		list.each(
+			|shown: &Vec<usize>| shown.as_slice(),
+			async move |ctx, item| {
+				ctx.element("name").text(contents[item], |t| t).await;
+			},
+		)
+		.await;
+	});
+	// The list mounts and removes its items over a few frames.
+	let settle = |engine: &mut Engine<Vec<usize>>| {
+		for _ in 0..4 {
+			engine.evaluate(Size::new(400, 200), &bumpalo::Bump::new());
+		}
+	};
+	settle(&mut engine);
+	engine.set_text_scale(2.0);
+	settle(&mut engine);
+	*engine.ctx_mut() = vec![2];
+	settle(&mut engine);
+	let render = engine.render();
+	let text = render.texts().next().unwrap();
+	assert_eq!(text.content, contents[2]);
+	assert_eq!(text.placement.size, TextSystem::new().measure(contents[2], None, 32.0, None));
+}
+
 fn shifted(x: f32) -> impl crate::ui::FlowFunction {
 	move |input: crate::ui::FlowInput| crate::ui::FlowOutput::new(crate::ui::Offset::new(x, 0.0), input.cursor())
 }

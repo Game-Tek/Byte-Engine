@@ -627,6 +627,8 @@ impl RetainedTree {
 		self.revisions.advance();
 		for element in &mut self.elements {
 			if matches!(element.primitive, Primitives::Text(_)) {
+				// Measurements are kept by tree index, which a removal shifts, so no two elements may share a revision.
+				self.revisions.advance();
 				element.revision = self.revisions.any;
 			}
 		}

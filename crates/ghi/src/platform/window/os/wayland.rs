@@ -250,6 +250,17 @@ struct WindowState {
 	child: Option<xdg_toplevel::XdgToplevel>,
 }
 
+impl WindowState {
+	/// Turns a place on the window's surface into the coordinates of [`Events::PointerPosition`], or `None` before the
+	/// window has a size.
+	fn normalize(&self, x: f64, y: f64) -> Option<(f32, f32)> {
+		let extent = self.extent?;
+		let [x, y] = [x, y].map(|at| at as f32 * self.scale as f32);
+		let [half_width, half_height] = [extent.width(), extent.height()].map(|side| side as f32 / 2.0);
+		Some(((x - half_width) / half_width, (half_height - y) / half_height))
+	}
+}
+
 /// Converts a refresh rate in millihertz to its interval, or `None` when unknown.
 fn refresh_interval(millihertz: i32) -> Option<Duration> {
 	(millihertz > 0).then(|| Duration::from_secs_f64(1000.0 / millihertz as f64))

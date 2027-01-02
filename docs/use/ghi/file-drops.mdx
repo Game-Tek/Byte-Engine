@@ -48,6 +48,7 @@ while let Some(event) = window_events.read() {
 	};
 	match event {
 		FileEvents::Entered(files) => show_drop_zone(window, &files),
+		FileEvents::Moved { x, y } => aim_drop_zone(window, x, y),
 		FileEvents::Left => hide_drop_zone(window),
 		FileEvents::Dropped(files) => {
 			hide_drop_zone(window);
@@ -60,6 +61,7 @@ while let Some(event) = window_events.read() {
 | Event | When it arrives |
 | --- | --- |
 | `Entered` | The user drags files over the window. |
+| `Moved` | The drag moves over the window. The position has the same coordinates as `Events::PointerPosition`. Use it when part of the window takes the files. |
 | `Left` | The drag leaves the window, or the user cancels it. |
 | `Dropped` | The user drops the files on the window. No `Left` follows. |
 

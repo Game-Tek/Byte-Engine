@@ -56,27 +56,134 @@ pub struct ModelMaterial {
 	pub name: Option<String>,
 	/// Where its variant comes from.
 	pub binding: ModelMaterialBinding,
+	/// The ID of the material the bake generates from the file, which a variant can have as its parent.
+	pub original: String,
+	/// Each texture parameter of [`original`](Self::original), with the asset ID of its image.
+	pub textures: Vec<(String, String)>,
 }
 
 /// The `ModelMaterialBinding` enum says where a model material's variant comes from.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelMaterialBinding {
 	/// The model's own material, which the bake generates.
 	Generated,
 	/// The `.bema` variant with this ID.
 	Variant(String),
-	/// A variant written in the settings, or a binding the bake can't read.
-	Inline,
+	/// A variant written in the settings under the material's name, with one parent and no templates. A tool changes its
+	/// fields one at a time, or makes a `.bema` of it with
+	/// [`AssetManager::hoist_material`](crate::asset::manager::AssetManager::hoist_material).
+	Inline {
+		/// The parent material's asset ID.
+		parent: String,
+		/// Every parameter of the parent, in the parent's order.
+		parameters: Vec<ModelParameter>,
+	},
+	/// A binding with rules or templates, one that `"*"` gives, or one the bake can't read. Only its author knows what a
+	/// change to it should do.
+	Custom,
 }
 
-impl From<Result<Option<MaterialBinding>, String>> for ModelMaterialBinding {
-	fn from(binding: Result<Option<MaterialBinding>, String>) -> Self {
-		match binding {
-			Ok(None) => Self::Generated,
-			Ok(Some(MaterialBinding::Asset(id))) => Self::Variant(id),
-			Ok(Some(MaterialBinding::Inline(_))) | Err(_) => Self::Inline,
+/// The `ModelParameter` struct is one parameter of an [inline variant](ModelMaterialBinding::Inline), for a tool to show
+/// and change.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct ModelParameter {
+	pub name: String,
+	/// As the parent declares it, such as `float` or `Texture2D`.
+	pub data_type: String,
+	/// The variant's value, or else the parent's, or `null` for a texture the parent does without.
+	pub value: serde_json::Value,
+}
+
+impl ModelMaterialBinding {
+	/// Says what `binding`, which the bake reads from `settings` for the material `name`, is to a tool. The parameters of an
+	/// inline variant hold only its own values until [`declare_parameters`] reads its parent.
+	pub(crate) fn of(binding: Result<Option<MaterialBinding>, String>, settings: &serde_json::Value, name: &str) -> Self {
+		use crate::asset::handler::implementations::shaders::bema::BindingValue;
+
+		let binding = match binding {
+			Ok(None) => return Self::Generated,
+			Ok(Some(MaterialBinding::Asset(id))) => return Self::Variant(id),
+			Ok(Some(MaterialBinding::Inline(binding))) => binding,
+			Err(_) => return Self::Custom,
+		};
+		let written = &settings["asset"][name];
+		let template = |value: &serde_json::Value| value.as_str().is_some_and(|id| id.contains('{'));
+		let templates = template(&written["parent"])
+			|| written["variables"]
+				.as_object()
+				.is_some_and(|variables| variables.values().any(template));
+		let [rule] = &binding.rules[..] else { return Self::Custom };
+		if binding.key != name || templates || !written["select"].is_null() {
+			return Self::Custom;
 		}
+		let parameters = binding.variables.iter().map(|(name, value)| {
+			let (data_type, value) = match value {
+				BindingValue::Candidates(ids) => match &ids[..] {
+					[id] => ("Texture2D", id.as_str().into()),
+					_ => return None,
+				},
+				BindingValue::Literal(value) => match value.as_array().map(Vec::len) {
+					Some(3) => ("vec3f", value.clone()),
+					Some(_) => ("vec4f", value.clone()),
+					None => ("float", value.clone()),
+				},
+			};
+			Some(ModelParameter {
+				name: name.clone(),
+				data_type: data_type.to_owned(),
+				value,
+			})
+		});
+		match parameters.collect() {
+			Some(parameters) => Self::Inline {
+				parent: rule.parent.clone(),
+				parameters,
+			},
+			None => Self::Custom,
+		}
+	}
+}
+
+/// Gives each inline variant of `materials` the parameters its parent declares, in place of those it happens to set. A
+/// parent that can't be read leaves the variant as it is, since the bake says what's wrong with it.
+async fn declare_parameters(backend: &dyn StorageBackend, materials: &mut [ModelMaterial]) {
+	let originals: Vec<_> = (materials.iter())
+		.map(|material| (material.original.clone(), material.textures.clone()))
+		.collect();
+	for material in materials {
+		let ModelMaterialBinding::Inline { parent, parameters } = &mut material.binding else {
+			continue;
+		};
+		let mut declared = Vec::new();
+		if let Some((_, textures)) = originals.iter().find(|(original, _)| original == parent) {
+			declared.extend(textures.iter().map(|(name, image)| ModelParameter {
+				name: name.clone(),
+				data_type: "Texture2D".to_owned(),
+				value: image.as_str().into(),
+			}));
+		} else if parent.ends_with(".bema")
+			&& let Ok(bytes) = backend.resolve(ResourceId::new(parent), &std::alloc::Global).await
+			&& let Some(source) = std::str::from_utf8(&bytes)
+				.ok()
+				.and_then(|text| crate::asset::parse_json(text).ok())
+			&& let Some(variables) = source["variables"].as_array()
+		{
+			let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+			declared.extend(variables.iter().map(|variable| ModelParameter {
+				name: text(&variable["name"]),
+				data_type: text(&variable["data_type"]),
+				value: variable["value"].clone(),
+			}));
+		} else {
+			continue;
+		}
+		for parameter in &mut declared {
+			if let Some(given) = parameters.iter().find(|given| given.name == parameter.name) {
+				parameter.value = given.value.clone();
+			}
+		}
+		*parameters = declared;
 	}
 }
 
@@ -134,7 +241,6 @@ pub(crate) async fn describe_model(
 	id: ResourceId<'_>,
 	own: Option<serde_json::Value>,
 	ignored: &'static [&'static str],
-	variants: Option<&mut Vec<crate::asset::import::TextureVariant>>,
 ) -> Result<ModelSource, String> {
 	let (source, file, settings) = load_model_settings(backend, id, own.as_ref()).await?;
 	let source_id = ResourceId::new(&source);
@@ -178,7 +284,7 @@ pub(crate) async fn describe_model(
 		.await
 		.map_err(|error| error.describe(&source, damaged))?;
 	if gltf {
-		describe_gltf(source_id, &data, &settings, &mut described, variants)?;
+		describe_gltf(source_id, &data, &settings, &mut described)?;
 	} else {
 		use super::super::fbx;
 		// An OBJ stores its texture assignments in a separate material library.
@@ -189,9 +295,16 @@ pub(crate) async fn describe_model(
 			})?),
 			None => None,
 		};
-		fbx::describe_fbx(source_id, &data, mtl.as_deref().unwrap_or_default(), &settings, &mut described, variants)
-			.ok_or_else(damaged)?;
+		fbx::describe_fbx(
+			source_id,
+			&data,
+			mtl.as_deref().unwrap_or_default(),
+			&settings,
+			&mut described,
+		)
+		.ok_or_else(damaged)?;
 	}
+	declare_parameters(backend, &mut described.materials).await;
 	Ok(described)
 }
 
@@ -236,7 +349,6 @@ fn describe_gltf(
 	data: &[u8],
 	settings: &serde_json::Value,
 	described: &mut ModelSource,
-	mut variants: Option<&mut Vec<crate::asset::import::TextureVariant>>,
 ) -> Result<(), String> {
 	let (gltf, _) = parse_gltf(source_id, data)
 		.map_err(|problem| format!("Model '{}' could not be read. {problem}", source_id.as_ref()))?;
@@ -248,35 +360,25 @@ fn describe_gltf(
 		.filter_map(|node| node.mesh())
 		.flat_map(|mesh| mesh.primitives())
 		.map(|primitive| primitive.material());
-	let semantics = variants.as_ref().map(|_| gltf_image_semantics(&gltf)).unwrap_or_default();
+	let semantics = gltf_image_semantics(&gltf);
 	described.materials = unique_gltf_materials(used)
 		.0
 		.iter()
 		.map(|material| {
 			let base_id = generated_material_base_id(source_id, material);
-			let binding = gltf_material_binding(Some(settings), source_id, material, &base_id).into();
+			let binding = gltf_material_binding(Some(settings), source_id, material, &base_id);
 			let name = material.name().unwrap_or_else(|| base_id.rsplit('/').next().unwrap());
-			if let Some(variants) = variants.as_deref_mut()
-				&& binding == ModelMaterialBinding::Generated
-				&& let Ok(imported) = generated_gltf_material(material, &semantics)
-				&& !imported.images.is_empty()
-			{
-				variants.push(crate::asset::import::TextureVariant {
-					key: name.to_owned(),
-					parent: format!("{base_id}.material"),
-					images: imported
-						.images
-						.into_iter()
-						.map(|(name, i)| {
-							let image = gltf.images().nth(i as usize);
-							(name, generated_gltf_image_id(source_id, i, image.and_then(|image| image.name())))
-						})
-						.collect(),
-				});
-			}
+			// A material that can't be generated fails its bake, which says why.
+			let images = generated_gltf_material(material, &semantics).map_or(Vec::new(), |material| material.images);
+			let image_id = |index: u32| {
+				let image = gltf.images().nth(index as usize);
+				generated_gltf_image_id(source_id, index, image.and_then(|image| image.name()))
+			};
 			ModelMaterial {
+				binding: ModelMaterialBinding::of(binding, settings, name),
 				name: Some(name.to_owned()),
-				binding,
+				original: format!("{base_id}.material"),
+				textures: images.into_iter().map(|(name, index)| (name, image_id(index))).collect(),
 			}
 		})
 		.collect();

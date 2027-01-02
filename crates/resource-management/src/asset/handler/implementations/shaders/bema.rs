@@ -1020,6 +1020,9 @@ async fn store_generated_materials(
 }
 
 /// Stores one generated material (with `shaders` and `program` for assembly) and its variant.
+///
+/// A bake of the material alone leaves the variant out: a sidecar can bind one of its own under the same ID, whose parent
+/// this material may be.
 async fn store_generated_variant(
 	context: BakeContext<'_>,
 	GeneratedMaterial { base_id, material }: GeneratedMaterial,
@@ -1045,6 +1048,11 @@ async fn store_generated_variant(
 		.store(ProcessedAsset::new(ResourceId::new(&material_id), model), &[])
 		.await?;
 
+	let variant_id = format!("{base_id}.variant");
+	if context.requested.as_ref() == material_id {
+		return Ok(Link::new(&variant_id));
+	}
+
 	let variant = VariantModel {
 		material: model.into(),
 		domain: WORLD_DOMAIN.to_string(),
@@ -1054,7 +1062,6 @@ async fn store_generated_variant(
 		displacement_bound: 0.0,
 	};
 
-	let variant_id = format!("{base_id}.variant");
 	let variant = context
 		.store(ProcessedAsset::new(ResourceId::new(&variant_id), variant), &[])
 		.await?;
@@ -1426,7 +1433,7 @@ async fn bake_inline_variant(
 		context,
 		&rule.parent,
 		&value_of,
-		&rule.coverage,
+		&rule.surface,
 		VariantSource::Inline,
 		&invalid,
 	)
@@ -1517,8 +1524,8 @@ use serde_json::Value;
 
 mod binding;
 
-use binding::{BindingValue, InlineBinding, MATERIAL_BINDINGS_DOCS_PATH};
-pub(crate) use binding::{MaterialBinding, TemplateScope, material_binding};
+use binding::{InlineBinding, MATERIAL_BINDINGS_DOCS_PATH};
+pub(crate) use binding::{BindingValue, MaterialBinding, SURFACE_FIELDS, TemplateScope, material_binding};
 
 use super::super::{
 	ResourceId,

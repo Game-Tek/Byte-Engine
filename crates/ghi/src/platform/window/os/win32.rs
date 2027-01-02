@@ -97,8 +97,8 @@ struct WindowSlot {
 	cursor_position: Option<(i32, i32)>,
 	/// One bit per virtual key the raw keyboard reports down, so its repeats can be told from presses.
 	held_keys: [u64; 4],
-	/// Whether the drag over the window carries files it can take.
-	dragged_files: bool,
+	/// Where on the screen the drag over the window is, while it carries files the window can take.
+	file_drag: Option<(i32, i32)>,
 	/// The first half of a character outside the Basic Multilingual Plane, which `WM_CHAR` delivers in two messages.
 	high_surrogate: Option<u16>,
 }
@@ -345,7 +345,7 @@ impl App {
 				pointer: system_cursor(Pointer::Default),
 				cursor_position: None,
 				held_keys: [0; 4],
-				dragged_files: false,
+				file_drag: None,
 				high_surrogate: None,
 			})
 		});
@@ -936,6 +936,7 @@ fn client_extent(hwnd: HWND) -> Option<(f32, f32)> {
 	Some((width, height))
 }
 
+/// Normalizes a place in the window's client area, in pixels from its top left.
 fn normalize_client_position(hwnd: HWND, x: f32, y: f32) -> Option<(f32, f32)> {
 	let (width, height) = client_extent(hwnd)?;
 	Some((x / width * 2.0 - 1.0, 1.0 - y / height * 2.0))

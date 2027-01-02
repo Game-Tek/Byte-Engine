@@ -217,6 +217,14 @@ pub(crate) fn sheet_shadow() -> [ConcreteLayer; 2] {
 	]
 }
 
+/// A card raised from a [`panel`], for an entry of a list with the settings it holds.
+pub(crate) fn card() -> [ConcreteLayer; 2] {
+	[
+		ConcreteLayer::default().color(vertical(hex(0x282828, 1.0), hex(0x202020, 1.0))),
+		lit_edge([0.16, 0.06]),
+	]
+}
+
 /// The shade inside a selected row that looks cut into its panel, equally deep along every edge.
 pub(crate) fn recess() -> [ConcreteLayer; 2] {
 	[

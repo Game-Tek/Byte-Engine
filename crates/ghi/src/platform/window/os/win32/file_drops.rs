@@ -1,12 +1,13 @@
 //! Reports files dragged over windows, for [`crate::platform::window::App::set_file_drops`].
 //!
 //! `WM_DROPFILES` only reports the drop, so each window that takes files registers an OLE drop target, which also hears
-//! the drag arrive and leave. OLE calls the target on the thread that registered it, while the pump dispatches messages.
+//! the drag arrive, move, and leave. OLE calls the target on the thread that registered it, while the pump dispatches messages.
 
 use std::{os::windows::ffi::OsStringExt as _, path::PathBuf};
 
 use windows::Win32::{
-	Foundation::POINTL,
+	Foundation::{POINT, POINTL},
+	Graphics::Gdi::ScreenToClient,
 	System::{
 		Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL},
 		Ole::{
@@ -22,7 +23,7 @@ use windows::Win32::{
 };
 use windows_core::{Ref, implement};
 
-use super::{State, window_handle};
+use super::{State, normalize_client_position, window_handle};
 use crate::platform::window::{Event, FileEvents, WindowId};
 
 /// The `Ole` struct keeps OLE running on the window thread for as long as its windows can take drops.
@@ -85,20 +86,40 @@ struct DropTarget {
 }
 
 impl DropTarget {
-	/// Reports `event`, and records whether the drag over the window still carries files.
-	fn push(&self, carries_files: bool, event: Option<FileEvents>) {
+	/// Reports `event`, and that no drag over the window carries files anymore.
+	fn end(&self, event: Option<FileEvents>) {
 		let window = self.window;
 		self.state.with(|state| {
 			if let Some(slot) = state.slot(window) {
-				slot.dragged_files = carries_files;
+				slot.file_drag = None;
 			}
 			state.events.extend(event.map(|event| Event::Files { window, event }));
 		});
 	}
 
+	/// Reports that a drag which carries files is at `point` on the screen, after `event`. OLE also tells of one that
+	/// rests, which reports nothing.
+	fn move_to(&self, point: &POINTL, event: Option<FileEvents>) {
+		let (window, at) = (self.window, (point.x, point.y));
+		let hwnd = window_handle(window);
+		let mut client = POINT { x: point.x, y: point.y };
+		// SAFETY: The window is open while OLE calls its drop target, and `client` outlives the call.
+		let place = unsafe { ScreenToClient(hwnd, &mut client) }.as_bool();
+		let place = place
+			.then(|| normalize_client_position(hwnd, client.x as f32, client.y as f32))
+			.flatten();
+		self.state.with(|state| {
+			let moved = state.slot(window).is_some_and(|slot| slot.file_drag.replace(at) != Some(at));
+			let place = place.filter(|_| moved).map(|(x, y)| FileEvents::Moved { x, y });
+			let events = event.into_iter().chain(place);
+			state.events.extend(events.map(|event| Event::Files { window, event }));
+		});
+	}
+
 	fn carries_files(&self) -> bool {
 		let window = self.window;
-		self.state.with(|state| state.slot(window).is_some_and(|slot| slot.dragged_files))
+		self.state
+			.with(|state| state.slot(window).is_some_and(|slot| slot.file_drag.is_some()))
 	}
 }
 
@@ -107,22 +128,29 @@ impl IDropTarget_Impl for DropTarget_Impl {
 		&self,
 		data: Ref<IDataObject>,
 		_: MODIFIERKEYS_FLAGS,
-		_: &POINTL,
+		point: &POINTL,
 		effect: *mut DROPEFFECT,
 	) -> windows_core::Result<()> {
 		let files = data.as_ref().map(files).unwrap_or_default();
 		answer(effect, !files.is_empty());
-		self.push(!files.is_empty(), (!files.is_empty()).then_some(FileEvents::Entered(files)));
+		self.end(None);
+		if !files.is_empty() {
+			self.move_to(point, Some(FileEvents::Entered(files)));
+		}
 		Ok(())
 	}
 
-	fn DragOver(&self, _: MODIFIERKEYS_FLAGS, _: &POINTL, effect: *mut DROPEFFECT) -> windows_core::Result<()> {
-		answer(effect, self.carries_files());
+	fn DragOver(&self, _: MODIFIERKEYS_FLAGS, point: &POINTL, effect: *mut DROPEFFECT) -> windows_core::Result<()> {
+		let carries_files = self.carries_files();
+		answer(effect, carries_files);
+		if carries_files {
+			self.move_to(point, None);
+		}
 		Ok(())
 	}
 
 	fn DragLeave(&self) -> windows_core::Result<()> {
-		self.push(false, self.carries_files().then_some(FileEvents::Left));
+		self.end(self.carries_files().then_some(FileEvents::Left));
 		Ok(())
 	}
 
@@ -141,7 +169,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
 			// SAFETY: The window is open while OLE calls its drop target.
 			let _ = unsafe { SetForegroundWindow(window_handle(self.window)) };
 		}
-		self.push(false, (!files.is_empty()).then_some(FileEvents::Dropped(files)));
+		self.end((!files.is_empty()).then_some(FileEvents::Dropped(files)));
 		Ok(())
 	}
 }

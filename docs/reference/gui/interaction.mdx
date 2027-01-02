@@ -11,6 +11,7 @@ icon: MousePointerClick
 | Actuated | Once per release since the last evaluation that ended a press without activating a drag, over the pressed surface; and once per Enter release that ends an Enter press on the same focused element; see [Accept](/docs/reference/gui/focus#accept) | The pressed surface, or the accepted element, no bubbling | |
 | Scrolled | Once per scroll recorded since the last evaluation | The surface under the cursor, then each ancestor | The scroll delta |
 | Adjusted | Once per adjustment recorded since the last evaluation: a scroll the application took as a change of the value under the pointer, such as with Alt held. No container scrolls. | The surface under the cursor, then each ancestor | The scroll delta |
+| Menu requested | Once per request for the menu of what's under the pointer, such as a right click | The surface under the pointer, then each ancestor | |
 | Grabbed | When a press finds a surface and no source is held | The pressed surface, at once | |
 | Dragged | At the start of an evaluation, when the capture is active and the pointer moved | The held source | The offset from the press point |
 | Dropped | When a release produces a drop | The surface under the release point in the last evaluated frame, excluding the source, then each ancestor | The released source |

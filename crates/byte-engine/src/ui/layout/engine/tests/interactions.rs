@@ -1,6 +1,7 @@
 //! Tests of the interactions a tool asks for by element, which must do what the pointer and the keys do.
 
 use super::*;
+use crate::utils::r#async::select;
 use crate::ui::{Interaction, Interactions, Scroll};
 
 /// Reads interactions as the inspector posts them.
@@ -240,4 +241,21 @@ fn a_focused_container_takes_keys() {
 	]);
 	play(&mut engine, posted);
 	assert_eq!(engine.ctx().events, ["accepted", "Escape"]);
+}
+
+#[test]
+fn a_menu_request_reaches_the_row_around_what_it_lands_on_and_clicks_nothing() {
+	let mut engine = mount(Log::default(), async move |ctx| {
+		let mut row = ctx.element("row").container(|c| c.size(40.into()).hit_testable(true)).await;
+		let mut name = row.element("name").container(|c| c.size(20.into()).hit_testable(true)).await;
+		loop {
+			let event = select! {
+				_ = row.on(Events::MenuRequested) => "menu",
+				_ = name.on(Events::Actuated) => "clicked",
+			};
+			ctx.with(move |log| log.add(event)).await;
+		}
+	});
+	play(&mut engine, interactions(&[r#"{ "Menu": { "element": ["row", "name"] } }"#]));
+	assert_eq!(engine.ctx().events, ["menu"]);
 }

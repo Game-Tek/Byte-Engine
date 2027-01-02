@@ -406,8 +406,10 @@ impl FBXAssetHandler {
 		let fragment = url.get_fragment();
 		let fragment = fragment.as_ref().map(|fragment| fragment.as_ref());
 		let request = ContainerRequest::of(fragment).or_else(|| file.map(|_| ContainerRequest::Mesh));
-		// Everything else a model stores stays the source's.
+		// Everything else a model stores stays the source's, except the variants the file's own settings hold.
+		let own_variant = request == Some(ContainerRequest::Material) && url.as_ref().ends_with(".variant");
 		if file.is_some()
+			&& !own_variant
 			&& !matches!(
 				request,
 				Some(ContainerRequest::Mesh | ContainerRequest::Impostor | ContainerRequest::Hull(_))
@@ -453,8 +455,16 @@ impl FBXAssetHandler {
 			let binding = spec.as_ref().filter(|_| !url.as_ref().ends_with(".material"));
 			let key = generated_material_key_for_id(&scene, binding, url, allocator)
 				.ok_or_else(|| missing_generated_material(context, url))?;
+			let name = fbx_material_for_key(&scene, key).1;
+			if file.is_some()
+				&& !matches!(
+					fbx_material_binding(binding, source_id, name),
+					Ok(Some(MaterialBinding::Inline(_)))
+				) {
+				return Err(crate::asset::missing_fragment(context, url));
+			}
 
-			return resolve_fbx_materials(context, binding, source_id, &scene, &[key])
+			return resolve_fbx_materials(context, binding, source_id, asset_id, &scene, &[key])
 				.await
 				.map(drop);
 		}
@@ -582,7 +592,8 @@ impl FBXAssetHandler {
 				let mut materials = Vec::new();
 				for stage in &stages {
 					materials.extend(
-						resolve_fbx_materials(context, spec.as_ref(), source_id, stage.scene, stage.material_keys).await?,
+						resolve_fbx_materials(context, spec.as_ref(), source_id, asset_id, stage.scene, stage.material_keys)
+							.await?,
 					);
 				}
 				Ok::<_, LoadErrors>(materials)

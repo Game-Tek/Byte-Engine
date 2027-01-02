@@ -26,9 +26,22 @@ pub(super) async fn resource_group(
 	resource: impl for<'a> Fn(&'a Shell) -> Option<&'a str> + Clone + 'static,
 ) -> EvaluationContext<Shell> {
 	let mut group = kit::group(parent, "resource", width).await;
+	open_key(&mut group, label, kit::Look::Raised, kind, resource).await;
+	group
+}
+
+/// Declares the key of a [`resource_group`] under `parent` in `look`, for a surface of another shape, such as a card's
+/// header.
+pub(super) async fn open_key(
+	parent: &mut EvaluationContext<Shell>,
+	label: &str,
+	look: kit::Look,
+	kind: Kind,
+	resource: impl for<'a> Fn(&'a Shell) -> Option<&'a str> + Clone + 'static,
+) {
 	let label = format!("Open {label}");
-	// Holds the key's place before the field, and takes no room while there's nothing to open.
-	let mut slot = group.element("open").container(|c| c.size(Sizing::fit())).await;
+	// Holds the key's place beside the field, and takes no room while there's nothing to open.
+	let mut slot = parent.element("open").container(|c| c.size(Sizing::fit())).await;
 	slot.element("resource")
 		.component(async move |ctx| {
 			// A resource inside a model file has no file to open, except a mesh, which bakes on its own.
@@ -38,7 +51,7 @@ pub(super) async fn resource_group(
 			loop {
 				while !*opens.next().await {}
 				let icon = find_icon(ctx, icons::OPEN_WINDOW).await;
-				let mut key = kit::Button::declare(ctx, "key", kit::Look::Raised, kit::Face::Icon(&icon, 10.0), |c| {
+				let mut key = kit::Button::declare(ctx, "key", look, kit::Face::Icon(&icon, 10.0), |c| {
 					kit::group_key(c, FIELD_KEY_WIDTH).label(label.clone())
 				})
 				.await;
@@ -66,7 +79,6 @@ pub(super) async fn resource_group(
 			}
 		})
 		.await;
-	group
 }
 
 /// The `ResourceRow` struct says what the row of a resource picked from the palette shows, for [`resource_row`] to
@@ -74,6 +86,7 @@ pub(super) async fn resource_group(
 #[derive(Clone, Copy)]
 pub(super) struct ResourceRow<'a> {
 	pub(super) label: &'a str,
+	pub(super) named: docs::Named,
 	/// The docs page the label links to.
 	pub(super) page: &'static str,
 	/// What the field is called for screen readers.
@@ -92,21 +105,24 @@ pub(super) struct ResourceRow<'a> {
 pub(super) async fn resource_row(
 	ctx: &mut EvaluationContext<Shell>,
 	row: ResourceRow<'_>,
-	resource: impl for<'a> Fn(&'a Shell) -> Option<&'a str> + Copy + 'static,
-	picks: impl Fn(&Shell) -> Option<Scope> + Copy + 'static,
+	resource: impl for<'a> Fn(&'a Shell) -> Option<&'a str> + Clone + 'static,
+	picks: impl Fn(&Shell) -> Option<Scope> + Clone + 'static,
 ) {
 	let size = [row.width, FIELD_HEIGHT];
-	let mut line = docs::labelled_row(ctx, row.label, row.page, size, row.width - row.field_width).await;
-	let mut group = resource_group(&mut line, row.field_width, row.field, row.kind, resource).await;
+	let mut line = docs::named_row(ctx, row.label, row.named, row.page, size, row.width - row.field_width).await;
+	let mut group = resource_group(&mut line, row.field_width, row.field, row.kind, resource.clone()).await;
 	let room = row.field_width - FIELD_KEY_WIDTH;
 	let mut field = kit::Field::declare(&mut group, "well", room, false, TextRole::Value, None, |c| {
 		c.width(Sizing::fill()).label(row.field.to_owned())
 	})
 	.await;
 	let missing = row.missing;
+	let offers = picks.clone();
 	let mut state = ctx.proactive(move |shell: &Shell| {
-		let name = resource(shell).map_or_else(|| missing(shell), resource_name).to_owned();
-		(name, picks(shell).is_some())
+		let name = resource(shell)
+			.map_or_else(|| missing(shell).into(), resource_name)
+			.into_owned();
+		(name, offers(shell).is_some())
 	});
 	loop {
 		let changed = select! {
@@ -118,6 +134,7 @@ pub(super) async fn resource_row(
 			Some((name, picks)) => field.show(&name, if picks { TEXT } else { MUTED }).await,
 			None => {
 				let from = group.geometry().await.map(|field| field.display);
+				let picks = picks.clone();
 				ctx.with(move |shell: &mut Shell| {
 					if let Some(scope) = picks(shell) {
 						shell.queue(ShellAction::OpenPalette(scope, from));

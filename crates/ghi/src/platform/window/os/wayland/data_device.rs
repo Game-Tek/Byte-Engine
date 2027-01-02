@@ -31,6 +31,8 @@ pub(super) struct FileDrag {
 	list: Vec<u8>,
 	/// The files of the whole list.
 	files: Vec<PathBuf>,
+	/// Where it is on the window's surface.
+	at: (f64, f64),
 	/// Whether the source lets its files be copied, which finishing a drop needs.
 	copies: bool,
 	dropped: bool,
@@ -45,7 +47,7 @@ impl FileDrag {
 
 impl AppData {
 	/// Asks the source of `offer`, whose drag entered `surface`, for its files, or refuses the drag.
-	fn start_file_drag(&mut self, serial: u32, surface: &wl_surface::WlSurface, offer: WlDataOffer) {
+	fn start_file_drag(&mut self, serial: u32, surface: &wl_surface::WlSurface, at: (f64, f64), offer: WlDataOffer) {
 		let carries_files = self
 			.data_offers
 			.iter()
@@ -84,6 +86,7 @@ impl AppData {
 			source: Some(source),
 			list: Vec::new(),
 			files: Vec::new(),
+			at,
 			copies: !chooses,
 			dropped: false,
 		});
@@ -112,9 +115,10 @@ impl AppData {
 					window: drag.window,
 					event: FileEvents::Entered(drag.files.clone()),
 				});
+				self.push_drag_position();
 			}
 		}
-		if drag.dropped {
+		if let Some(drag) = self.file_drag.as_mut().filter(|drag| drag.dropped) {
 			let (window, files) = (drag.window, std::mem::take(&mut drag.files));
 			if drag.copies && drag.offer.version() >= 3 {
 				drag.offer.finish();
@@ -126,6 +130,21 @@ impl AppData {
 					event: FileEvents::Dropped(files),
 				});
 			}
+		}
+	}
+
+	/// Reports where the drag is, once its files are known.
+	fn push_drag_position(&mut self) {
+		let Some(drag) = self.file_drag.as_ref().filter(|drag| !drag.files.is_empty()) else {
+			return;
+		};
+		let window = drag.window;
+		let place = self.window(window).and_then(|window| window.normalize(drag.at.0, drag.at.1));
+		if let Some((x, y)) = place {
+			self.events.push_back(Event::Files {
+				window,
+				event: FileEvents::Moved { x, y },
+			});
 		}
 	}
 
@@ -175,8 +194,15 @@ impl wayland_client::Dispatch<WlDataDevice, ()> for AppData {
 				serial,
 				surface,
 				id: Some(offer),
-				..
-			} => this.start_file_drag(serial, &surface, offer),
+				x,
+				y,
+			} => this.start_file_drag(serial, &surface, (x, y), offer),
+			wl_data_device::Event::Motion { x, y, .. } => {
+				if let Some(drag) = &mut this.file_drag {
+					drag.at = (x, y);
+				}
+				this.push_drag_position();
+			}
 			// Some compositors also send this after a drop, whose files may still be on their way.
 			wl_data_device::Event::Leave if this.file_drag.as_ref().is_some_and(|drag| !drag.dropped) => {
 				if let Some(drag) = this.file_drag.as_ref().filter(|drag| !drag.files.is_empty()) {

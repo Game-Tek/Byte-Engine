@@ -419,9 +419,9 @@ async fn footer(ctx: &mut EvaluationContext<Shell>, width: f32) {
 					let file = texture.id.rsplit('/').next().unwrap_or(&texture.id);
 					let (waiting, sidecar) = state?;
 					Some(match sidecar {
-						Some(_) if waiting => format!("Not saved in {file}.bead yet"),
+						Some(_) if waiting => "Unsaved changes".to_owned(),
 						Some(true) => format!("Saved in {file}.bead"),
-						Some(false) => format!("Defaults; a change creates {file}.bead"),
+						Some(false) => "Default settings".to_owned(),
 						None => "The settings couldn't be read".to_owned(),
 					})
 				})

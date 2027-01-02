@@ -13,6 +13,7 @@ mod counter;
 mod drawer;
 mod fields;
 mod highlight;
+mod menu;
 mod scroll;
 mod select;
 mod surfaces;
@@ -21,8 +22,9 @@ pub(crate) mod theme;
 pub(crate) use buttons::{Button, Face, Look};
 pub(crate) use controls::{SWITCH, StepSlider, Switch};
 pub(crate) use drawer::{Drawer, Side, TUCK};
-pub(crate) use fields::{Field, Scrub, SearchField, group, group_key, shortened};
+pub(crate) use fields::{Field, Scrub, SearchField, group, group_key, shortened, value_room, value_width};
 pub(crate) use highlight::Highlight;
+pub(crate) use menu::menu;
 pub(crate) use scroll::{make_way, scroll_bar, shade_end};
 pub(crate) use select::{Ask, Choice, Select};
 pub(crate) use surfaces::{

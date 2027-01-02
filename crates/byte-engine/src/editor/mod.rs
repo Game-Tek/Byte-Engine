@@ -457,6 +457,8 @@ pub(crate) struct EditorState {
 	pan: Option<Handle>,
 	/// The window that captures the cursor while a drag steers its camera, `Some(None)` for the main one.
 	captured: Option<Option<Handle>>,
+	/// The files dragged over one of the windows, while there are any.
+	dragged: Option<import::Dragged>,
 	/// Last fly camera step time.
 	flown: Option<Instant>,
 	/// Loaded font files shared with newly opened resource windows.
@@ -566,6 +568,7 @@ impl EditorRuntime {
 				look: false,
 				pan: None,
 				captured: None,
+				dragged: None,
 				flown: None,
 				fonts: Vec::new(),
 				icons: default_icons,
@@ -1132,12 +1135,17 @@ impl EditorRuntime {
 					});
 				}
 				let width = preview.framing.width(viewport[1]);
-				let drawer_open = shell::fits(width, viewport[0], shell.drawers);
+				// The drawers hold the cards that take dragged files, so they come back for those.
+				let drawer_open = self.state.drags_over(resource.window) || shell::fits(width, viewport[0], shell.drawers);
 				let image = self.state.preview_images.get(&preview.slot).copied();
 				if (drawer_open, image) != (shell.drawer_open, shell.preview) {
 					let shell = resource.ui.engine.ctx_mut();
 					(shell.drawer_open, shell.preview) = (drawer_open, image);
 				}
+			}
+			// A card moves with its drawer and its list.
+			if self.state.drags_over(resource.window) {
+				self.state.aim_drop(&mut resource.ui.engine);
 			}
 			resource.ui.present(
 				Some(resource.window),
@@ -1193,7 +1201,8 @@ impl EditorRuntime {
 				title: id.clone(),
 				extent,
 				over,
-				takes_files: matches!(layer, Layer::Variant(_)),
+				// A mesh is still loading as its window opens.
+				takes_files: matches!(layer, Layer::Variant(_) | Layer::Mesh(_) | Layer::Loading(_)),
 			});
 			let mut shell = Shell::new(Size::new(RESOURCE_WINDOW[0], RESOURCE_WINDOW[1]), self.state.icons.clone());
 			shell.layers.push(layer);
@@ -1280,8 +1289,11 @@ impl EditorState {
 				};
 				(action, Value::Bool(true), ActionPhase::Updated)
 			}
-			// No device does these, so nothing of the editor's comes before the engine.
-			InteractionStep::Focus(_) | InteractionStep::Reveal(_) | InteractionStep::Scroll(..) => return engine.play(step),
+			// Nothing of the editor's comes before the engine for these. A menu's element is over the scene, where the right
+			// button doesn't turn the camera.
+			InteractionStep::Menu(_) | InteractionStep::Focus(_) | InteractionStep::Reveal(_) | InteractionStep::Scroll(..) => {
+				return engine.play(step);
+			}
 		};
 		let Some(action) = action else {
 			return;
@@ -1329,7 +1341,11 @@ impl EditorState {
 			}
 			Value::Vector2(v) if handle == self.host.actions.look => match action.phase {
 				ActionPhase::Started => {
-					self.look = scene && self.flies(engine) && engine.hit(UiPoint::new(v.x, v.y)).is_none();
+					let at = UiPoint::new(v.x, v.y);
+					self.look = scene && self.flies(engine) && engine.hit(at).is_none();
+					if !self.look {
+						engine.request_menu(at);
+					}
 				}
 				ActionPhase::Ended | ActionPhase::Cancelled => {
 					self.look = false;
@@ -2691,6 +2707,14 @@ impl EditorState {
 							.create_parts(&self.inspector, window, &mesh.id, model.picked.clone());
 					}
 				}
+				shell::ShellAction::HoistMaterial(material) => {
+					if let Some(mesh) = engine.ctx().layers.mesh()
+						&& let Some(model) = &mesh.model
+					{
+						let changes = model.changes.waiting().to_vec();
+						self.preparing.hoist(&self.inspector, window, &mesh.id, changes, material);
+					}
+				}
 				shell::ShellAction::ListVariants => self.preparing.list_variants(&self.inspector, window),
 				shell::ShellAction::RemoveImport => {
 					if let Some((id, created)) = engine.ctx().layers.created() {
@@ -4040,7 +4064,7 @@ fn start_palette_load(
 			load.graphs = Some(inspector.source_assets_async("bemx"));
 			load.headers = Some(inspector.material_headers_async());
 		}
-		Scope::Materials | Scope::Parent => {
+		Scope::Materials | Scope::Parent(_) => {
 			load.assets = Some(inspector.assets_async(&["Material"]));
 			load.headers = Some(inspector.material_headers_async());
 		}
@@ -4128,7 +4152,7 @@ fn build_loaded_palette(
 			entries.extend(of_class(assets, "Mesh").map(|asset| Entry::asset(asset, Kind::MeshPreview)));
 			return entries;
 		}
-		Scope::Materials | Scope::Parent => {
+		Scope::Materials | Scope::Parent(_) => {
 			return create::root_materials(assets, headers)
 				.map(|(material, _)| Entry::asset(material, Kind::Material))
 				.collect();

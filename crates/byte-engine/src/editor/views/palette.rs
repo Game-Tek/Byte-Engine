@@ -62,8 +62,9 @@ pub(crate) enum Scope {
 	Nodes,
 	/// The root materials a new variant can specialize, opened by the New variant command.
 	Materials,
-	/// The root materials the open variant can specialize instead, opened by clicking its parent.
-	Parent,
+	/// The root materials a variant can specialize instead, opened by clicking its parent. It's the open variant, or the one
+	/// that the open mesh's settings hold at this path.
+	Parent(Vec<String>),
 	/// The folders what's being created can go in, opened by the New level, New material, and New variant commands.
 	Folders(Create),
 	/// The name of what's being created in the folder picked for it, which the search field holds.
@@ -74,8 +75,9 @@ pub(crate) enum Scope {
 	NewName(String),
 	/// The steps of adding dropped or picked files, which the palette slides through.
 	Import(Import),
-	/// The textures the open variant's `Texture2D` parameter this names can show, opened by clicking its value.
-	Textures(String),
+	/// The textures a `Texture2D` parameter can show, opened by clicking its value. It's the one of the open variant that
+	/// this names, or the one that the open mesh's settings hold at this path.
+	Textures(Vec<String>),
 	/// The `Decal`-domain materials the selected decal entity (or entities) can project, opened from the entity drawer.
 	DecalMaterial,
 	/// The meshes the selected entities can draw instead, opened by clicking the mesh in the entity drawer.
@@ -109,6 +111,9 @@ pub(crate) enum Create {
 pub(crate) struct Import {
 	/// The variant's window the files were dropped on, whose palette shows it, or `None` for the main one.
 	pub(crate) window: Option<Handle>,
+	/// The material of that window's mesh whose card they were dropped on, which takes the textures. Without one, each of
+	/// the mesh's materials takes those named after it.
+	pub(crate) material: Option<String>,
 	/// What the user dropped or picked.
 	pub(crate) dropped: Vec<PathBuf>,
 	/// Every file in it, once it's read.
@@ -250,7 +255,7 @@ impl Scope {
 			Self::Configure => "Find a setting to show or change",
 			Self::Nodes => "Find a node to add",
 			Self::Materials => "Find the material the new variant specializes",
-			Self::Parent => "Find the material the variant specializes",
+			Self::Parent(_) => "Find the material the variant specializes",
 			Self::Folders(Create::Level) => "Find the folder the new level goes in, or type a new one",
 			Self::Folders(Create::Material) => "Find the folder the new material goes in, or type a new one",
 			Self::Folders(Create::Variant(_)) => "Find the folder the new variant goes in, or type a new one",
@@ -1111,12 +1116,13 @@ pub(crate) fn entity_name(resource: &str) -> &str {
 	stem.unwrap_or_else(|| file.rsplit_once('.').map_or(file, |(stem, _)| stem))
 }
 
-/// The name a field shows for a resource: its file's name alone, as in [`entity_name`]. One inside a model also says
-/// which model and where in it.
-pub(crate) fn resource_name(id: &str) -> &str {
+/// The name a field shows for a resource: its file's name alone, as in [`entity_name`]. An image inside a model, which
+/// has no name of its own, shows its number, and anything else in one says which model and where in it.
+pub(crate) fn resource_name(id: &str) -> Cow<'_, str> {
 	match id.split_once('#') {
-		Some((model, _)) => &id[model.rfind('/').map_or(0, |slash| slash + 1)..],
-		None => entity_name(id),
+		Some((_, inside)) if inside.starts_with("images/") => format!("Image {}", &inside["images/".len()..]).into(),
+		Some((model, _)) => id[model.rfind('/').map_or(0, |slash| slash + 1)..].into(),
+		None => entity_name(id).into(),
 	}
 }
 
@@ -1127,7 +1133,11 @@ mod tests {
 	#[test]
 	fn a_resource_shows_its_files_name_or_its_place_in_a_model() {
 		assert_eq!(resource_name("ground/Ground_4K_AO.jpg"), "Ground_4K_AO");
-		assert_eq!(resource_name("props/rock.glb#images/0"), "rock.glb#images/0");
+		assert_eq!(resource_name("props/rock.glb#images/0"), "Image 0");
+		assert_eq!(
+			resource_name("props/rock.glb#materials/Moss.material"),
+			"rock.glb#materials/Moss.material"
+		);
 	}
 
 	fn palette(resources: &[&str]) -> State {

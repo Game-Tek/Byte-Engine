@@ -85,7 +85,14 @@ pub(crate) struct Select<C: 'static> {
 	field: Field<C>,
 	choices: Vec<Choice>,
 	chosen: Option<usize>,
+	/// The room its mark takes at its right end, past the value.
+	end: f32,
 }
+
+/// The size of the arrows that tell a dropdown from a field.
+const MARK: [f32; 2] = [7.0, 12.0];
+/// The room on both sides of them after a value.
+const MARK_GAP: f32 = 4.0;
 
 impl<C: 'static> Select<C> {
 	/// Declares a dropdown `width` wide under `parent`; `setup` names it. An unframed one is a part of a
@@ -103,33 +110,41 @@ impl<C: 'static> Select<C> {
 		})
 		.await;
 		// At the left, so the value still ends in line with the ones in the fields above and below.
-		const MARK: [f32; 2] = [7.0, 12.0];
-		field
-			.well
-			.element("mark")
-			.container(|c| {
-				c.absolute_position(TEXT_PADDING, (FIELD_HEIGHT - MARK[1]) * 0.5)
-					.width(MARK[0].into())
-					.height(MARK[1].into())
-			})
-			.await
-			.element("arrows")
-			.curve(|c| {
-				let [right, bottom] = MARK;
-				let (middle, rise) = (right * 0.5, 3.5);
-				c.width(right.into())
-					.height(bottom.into())
-					.style([ConcreteLayer::default().color(MUTED.into()).stroke(1.25)])
-					.line((0.5, 0.5 + rise), (middle, 0.5))
-					.line((middle, 0.5), (right - 0.5, 0.5 + rise))
-					.line((0.5, bottom - 0.5 - rise), (middle, bottom - 0.5))
-					.line((middle, bottom - 0.5), (right - 0.5, bottom - 0.5 - rise))
-			})
-			.await;
+		arrows(&mut field.well, |c| {
+			c.absolute_position(TEXT_PADDING, (FIELD_HEIGHT - MARK[1]) * 0.5)
+				.width(MARK[0].into())
+		})
+		.await;
 		Self {
 			field,
 			choices: Vec::new(),
 			chosen: None,
+			end: 0.0,
+		}
+	}
+
+	/// Declares a dropdown that is a whole surface of `parent`, such as a card's header, which it fills, `height` tall. It
+	/// has no well, and its arrows follow the value, which has `room` at the surface's right end; what the parent puts
+	/// over the rest of it, such as a name, lets the pointer through. `setup` names it.
+	pub(crate) async fn header(
+		parent: &mut EvaluationContext<C>,
+		key: impl Into<ElementKey>,
+		height: f32,
+		room: f32,
+		setup: impl Setup<Container>,
+	) -> Self {
+		let mut field = Field::declare(parent, key, room, false, TextRole::Value, None, |c| {
+			let c = c.width(Sizing::fill()).height(height.into());
+			setup(c.role(crate::ui::Role::ComboBox).pointer(Pointer::Hand))
+		})
+		.await;
+		let end = MARK[0] + MARK_GAP * 2.0;
+		arrows(&mut field.well, |c| c.width(end.into()).padding(MARK_GAP, 0.0)).await;
+		Self {
+			field,
+			choices: Vec::new(),
+			chosen: None,
+			end,
 		}
 	}
 
@@ -246,22 +261,16 @@ impl<C: 'static> Select<C> {
 		let window = cover.extent_change(LayoutExtent::default()).await;
 		let searches = self.choices.len() >= SEARCHES_FROM;
 		let head = if searches { FIELD_HEIGHT + PADDING * 2.0 } else { PADDING };
-		let inner = if searches {
-			field.width().max(SEARCH_WIDTH)
-		} else {
-			field.width()
-		};
+		// As far from the left of a header as the value ends from its right.
+		let over = field.width() - self.end * 2.0;
+		let inner = if searches { over.max(SEARCH_WIDTH) } else { over };
 		let width = inner + PADDING * 2.0;
 		let middle = field.y() + field.height() * 0.5;
 		// The rows end where the field does, so the list lies over it, even in a drawer at the window's edge.
-		let left = (field.x() + field.width() + PADDING - width)
-			.min(window.size.x() - width)
-			.max(0.0);
+		let right = field.x() + field.width() - self.end;
+		let left = (right + PADDING - width).min(window.size.x() - width).max(0.0);
 		// It grows from the end of the field, where the value is, so the value stays put.
-		let origin = UiPoint::new(
-			(field.x() + field.width()) / window.size.x().max(1.0),
-			middle / window.size.y().max(1.0),
-		);
+		let origin = UiPoint::new(right / window.size.x().max(1.0), middle / window.size.y().max(1.0));
 		let look = move |shown: f32| Transform::identity().scale(0.96 + 0.04 * shown).origin(origin);
 		// The panel moves in it, so the two motions don't share a transform.
 		let mut stage = cover
@@ -429,6 +438,26 @@ impl<C: 'static> Select<C> {
 		cover.remove().await;
 		picked
 	}
+}
+
+/// Declares the arrows of a [`Select`] in its `well`, where `setup` places them.
+async fn arrows<C: 'static>(well: &mut EvaluationContext<C>, setup: impl Setup<Container>) {
+	well.element("mark")
+		.container(|c| setup(c.height(MARK[1].into())))
+		.await
+		.element("arrows")
+		.curve(|c| {
+			let [right, bottom] = MARK;
+			let (middle, rise) = (right * 0.5, 3.5);
+			c.width(right.into())
+				.height(bottom.into())
+				.style([ConcreteLayer::default().color(MUTED.into()).stroke(1.25)])
+				.line((0.5, 0.5 + rise), (middle, 0.5))
+				.line((middle, 0.5), (right - 0.5, 0.5 + rise))
+				.line((0.5, bottom - 0.5 - rise), (middle, bottom - 0.5))
+				.line((middle, bottom - 0.5), (right - 0.5, bottom - 0.5 - rise))
+		})
+		.await;
 }
 
 /// Reads what the user types into `field` until Enter gives a text that `ask` takes. Returns `None` for Escape. A text it

@@ -7,11 +7,13 @@
 use resource_management::asset::import::ModelPart;
 use resource_management::asset::settings::{SettingChange, is_ignored, with_setting};
 use crate::editor::kit::{Ask, Choice};
-use resource_management::asset::{ModelMaterialBinding, ModelNode, ModelSource};
+use resource_management::asset::import::{STANDARD_SURFACE, inline_variant};
+use resource_management::asset::{ModelMaterial, ModelMaterialBinding, ModelNode, ModelParameter, ModelSource};
 use serde_json::Value;
 
 use super::changes::Changes;
 use super::palette::{Kind, entity_name, resource_name};
+use super::variant::{self, Kind as Holds};
 
 /// What a setting of a model's images says while each image's own defaults give it.
 const PER_IMAGE: &str = "per image";
@@ -35,8 +37,13 @@ pub(crate) enum Control {
 	Hull,
 	/// The name of a hull set to generate.
 	NewHull,
-	/// The variant the material this row names draws with, or the one the bake generates.
+	/// What the material this row names draws with: the model file's own look, a variant embedded in the settings, whose rows
+	/// it holds, or a variant asset.
 	Material,
+	/// The parent of an embedded variant.
+	Parent,
+	/// A parameter of an embedded variant.
+	Parameter(Holds),
 	/// Something the model's file says, which the row only shows.
 	Fixed(&'static str),
 }
@@ -48,6 +55,8 @@ pub(crate) struct Row {
 	/// Where the settings hold it.
 	pub(crate) path: Vec<String>,
 	pub(crate) control: Control,
+	/// The settings of what it picks, such as a material's embedded variant, which show in a panel of their own under it.
+	pub(crate) rows: Vec<Row>,
 }
 
 impl Row {
@@ -75,11 +84,18 @@ impl Row {
 		}
 	}
 
+	/// Whether it's an entry of a list that the model's file names, such as a material.
+	pub(crate) fn is_entry(&self) -> bool {
+		matches!(&self.path[..], [group, _] if group == "asset" || group == "hulls")
+	}
+
 	/// The palette entry that opens the resource the setting names, or `None` for a setting that names none.
 	pub(crate) fn resource(&self) -> Option<Kind> {
 		let key = |index: usize| self.path.get(index).map_or("", String::as_str);
 		match (key(0), key(1)) {
 			_ if self.control == Control::Material => Some(Kind::Variant),
+			_ if self.control == Control::Parent => Some(Kind::Variant),
+			_ if self.control == Control::Parameter(Holds::Texture) => Some(Kind::Texture),
 			("impostor", "material") => Some(Kind::Variant),
 			("skeleton", _) => Some(Kind::MeshPreview),
 			_ => None,
@@ -137,8 +153,10 @@ const IMPOSTOR: &[Listed] = &[
 	("material", "Material", Control::Text),
 ];
 
-/// What a material without a variant says it draws with.
-const GENERATED: &str = "Generated";
+/// What a material says to draw as the model's author made it.
+const GENERATED: &str = "Keep original";
+/// What a material with a variant in the model's settings says it draws with.
+const EMBEDDED: &str = "Embedded variant";
 
 /// The rows of the settings `key` holds.
 fn rows(key: &str, settings: &[Listed]) -> Vec<Row> {
@@ -146,6 +164,7 @@ fn rows(key: &str, settings: &[Listed]) -> Vec<Row> {
 		label: label.to_owned(),
 		path: vec![key.to_owned(), name.to_owned()],
 		control,
+		rows: Vec::new(),
 	};
 	settings.iter().map(row).collect()
 }
@@ -164,6 +183,7 @@ fn groups(source: &ModelSource) -> Vec<Group> {
 			label: "Enabled".to_owned(),
 			path: path.iter().map(|key| (*key).to_owned()).collect(),
 			control,
+			rows: Vec::new(),
 		})
 	};
 	let mut groups = vec![
@@ -193,13 +213,10 @@ fn groups(source: &ModelSource) -> Vec<Group> {
 		label: set.to_owned(),
 		path: vec!["hulls".to_owned(), set.to_owned()],
 		control,
+		rows: Vec::new(),
 	};
 	let generated = source.settings["hulls"].as_object().into_iter().flatten();
-	let mut hulls: Vec<_> = source
-		.hulls
-		.iter()
-		.map(|set| hull(set, Control::Fixed("In the file")))
-		.collect();
+	let mut hulls: Vec<_> = source.hulls.iter().map(|set| hull(set, Control::Fixed("Included"))).collect();
 	hulls.extend(
 		generated
 			.filter(|(_, how)| !how.is_null())
@@ -209,6 +226,7 @@ fn groups(source: &ModelSource) -> Vec<Group> {
 		label: "New hull set".to_owned(),
 		path: vec!["hulls".to_owned()],
 		control: Control::NewHull,
+		rows: Vec::new(),
 	});
 	groups.push(Group {
 		title: "Hulls",
@@ -218,38 +236,46 @@ fn groups(source: &ModelSource) -> Vec<Group> {
 	});
 
 	if !source.materials.is_empty() {
-		let material = |material: &resource_management::asset::ModelMaterial| {
+		let material = |material: &ModelMaterial| {
 			let name = material.name.as_deref();
+			let path = vec!["asset".to_owned(), name.unwrap_or_default().to_owned()];
 			Row {
 				label: name.map_or_else(|| "Unnamed".to_owned(), material_label),
-				path: vec!["asset".to_owned(), name.unwrap_or_default().to_owned()],
-				// A variant written out in the settings holds more than a row can show, and picking another would lose it.
+				rows: variant_rows(&path, &material.binding),
+				path,
+				// Rules and templates hold more than rows can show, and picking something else would lose them.
 				control: match (name, &material.binding) {
-					(_, ModelMaterialBinding::Inline) => Control::Fixed("Written in the file"),
-					(None, _) => Control::Fixed("Generated"),
+					(_, ModelMaterialBinding::Custom) => Control::Fixed("Custom"),
+					(None, _) => Control::Fixed(GENERATED),
 					(Some(_), _) => Control::Material,
 				},
 			}
 		};
 		// The settings know a material by its name, so those that share one, or have none, share a row.
 		let mut rows: Vec<Row> = Vec::with_capacity(source.materials.len());
-		for row in source.materials.iter().map(material) {
+		for of in &source.materials {
+			let row = material(of);
 			if !rows.iter().any(|listed| listed.path == row.path) {
 				rows.push(row);
 			}
 		}
-		groups.push(Group {
-			title: "Materials",
-			reset: None,
-			switch: None,
-			rows,
-		});
+		// First, since most visits to the settings are about the look.
+		groups.insert(
+			0,
+			Group {
+				title: "Materials",
+				reset: None,
+				switch: None,
+				rows,
+			},
+		);
 	}
 	if source.skeletal {
 		let row = |key: &str, label: &str, control| Row {
 			label: label.to_owned(),
 			path: vec![key.to_owned()],
 			control,
+			rows: Vec::new(),
 		};
 		groups.push(Group {
 			title: "Skeleton",
@@ -271,6 +297,27 @@ fn groups(source: &ModelSource) -> Vec<Group> {
 	}
 	groups.retain(|group| !group.rows.is_empty());
 	groups
+}
+
+/// The rows of the variant that `binding` embeds in the settings at `path`, or none for another binding.
+fn variant_rows(path: &[String], binding: &ModelMaterialBinding) -> Vec<Row> {
+	let ModelMaterialBinding::Inline { parameters, .. } = binding else {
+		return Vec::new();
+	};
+	let row = |label: &str, keys: &[&str], control| Row {
+		label: label.to_owned(),
+		path: path.iter().cloned().chain(keys.iter().map(|key| (*key).to_owned())).collect(),
+		control,
+		rows: Vec::new(),
+	};
+	// A type the bake doesn't know fails it, which says so.
+	let parameters = parameters.iter().filter_map(|parameter| {
+		let control = Control::Parameter(Holds::of(&parameter.data_type)?);
+		Some(row(&parameter.name, &["variables", &parameter.name], control))
+	});
+	std::iter::once(row("Parent", &["parent"], Control::Parent))
+		.chain(parameters)
+		.collect()
 }
 
 /// The value at `path` in `settings`, or `null` when there's none.
@@ -345,12 +392,11 @@ impl Model {
 		{
 			self.source.settings = settings;
 		}
-		if let ([group, name], Some(binding)) = (&path[..], &value)
+		if let ([group, name, keys @ ..], Some(value)) = (&path[..], &value)
 			&& group == "asset"
 			&& let Some(material) = (self.source.materials.iter_mut()).find(|material| material.name.as_ref() == Some(name))
-			&& let Some(variant) = binding["asset"].as_str()
 		{
-			material.binding = ModelMaterialBinding::Variant(variant.to_owned());
+			bind(material, keys, value);
 		}
 		self.changes.add((path, own_value));
 		let held = |source: &ModelSource| {
@@ -428,10 +474,16 @@ impl Model {
 				value => plain(value),
 			},
 			Control::NewHull => "name".to_owned(),
-			Control::Material => self.resource(row).map_or(GENERATED, resource_name).to_owned(),
+			Control::Material => match self.binding(row) {
+				Some(ModelMaterialBinding::Inline { .. }) => EMBEDDED.to_owned(),
+				_ => self.resource(row).map_or(GENERATED.into(), resource_name).into_owned(),
+			},
+			Control::Parameter(holds) if holds != Holds::Texture => self
+				.parameter(row)
+				.map_or_else(String::new, |parameter| variant::shown(&parameter.value)),
 			Control::Fixed(text) => text.to_owned(),
-			_ if row.resource().is_some() => self.resource(row).map_or("–", resource_name).to_owned(),
-			Control::Choice(..) | Control::Number | Control::Text => plain(value),
+			_ if row.resource().is_some() => self.resource(row).map_or("–".into(), resource_name).into_owned(),
+			_ => plain(value),
 		}
 	}
 
@@ -461,16 +513,20 @@ impl Model {
 			Control::Choice(unset, values) => unset.iter().chain(values).map(|value| Choice::named(value)).collect(),
 			Control::Material => {
 				let variants = self.variants.iter().flatten();
-				let chosen = match self.resource(row) {
-					Some(id) => variants.clone().position(|of| of.as_str() == id).map(|at| at + 1),
-					None => Some(0),
+				let chosen = match self.binding(row) {
+					Some(ModelMaterialBinding::Variant(id)) => variants.clone().position(|of| of == id).map(|at| at + 2),
+					Some(ModelMaterialBinding::Inline { .. }) => Some(1),
+					_ => Some(0),
 				};
 				let variants = variants.map(|id| Choice {
 					label: entity_name(id).to_owned(),
 					detail: id.rsplit_once('/').map_or("", |(folder, _)| folder).to_owned(),
 					asks: None,
 				});
-				return (std::iter::once(Choice::named(GENERATED)).chain(variants).collect(), chosen);
+				return (
+					[GENERATED, EMBEDDED].map(Choice::named).into_iter().chain(variants).collect(),
+					chosen,
+				);
 			}
 			Control::Coverage => {
 				let value = at(&self.source.settings, &row.path);
@@ -497,9 +553,30 @@ impl Model {
 			Control::Choice(Some(_), _) if index == 0 => Some((row.path.clone(), None)),
 			Control::Choice(unset, values) => set((*values.get(index - unset.iter().len())?).into()),
 			Control::Material if index == 0 => Some(self.drop_setting(&row.path)),
-			Control::Material => set(serde_json::json!({ "asset": self.variants.as_ref()?.get(index - 1)? })),
+			Control::Material if index == 1 => self.embedding(row),
+			Control::Material => set(serde_json::json!({ "asset": self.variants.as_ref()?.get(index - 2)? })),
 			_ => None,
 		}
+	}
+
+	/// The variant to embed for the material `row` names, or `None` when it has one already. It starts with
+	/// the look the model file gives it, whose textures it can change, or without any, on the standard surface.
+	fn embed(&self, row: &Row) -> Option<Value> {
+		let material = self.material(row)?;
+		if matches!(material.binding, ModelMaterialBinding::Inline { .. }) {
+			return None;
+		}
+		let parent = if material.textures.is_empty() {
+			STANDARD_SURFACE
+		} else {
+			&material.original
+		};
+		let mut variant = inline_variant(parent, material.textures.iter().cloned());
+		// An asset that the folder's settings name would win over the fields beside it.
+		if !self.owns(&row.path) && matches!(material.binding, ModelMaterialBinding::Variant(_)) {
+			variant["asset"] = Value::Null;
+		}
+		Some(variant)
 	}
 
 	/// The asset ID of the resource that `row` names, or `None` while it names none, such as for a material the bake
@@ -510,14 +587,57 @@ impl Model {
 				ModelMaterialBinding::Variant(id) => Some(id),
 				_ => None,
 			},
+			Control::Parent => match self.binding(row)? {
+				ModelMaterialBinding::Inline { parent, .. } => Some(parent),
+				_ => None,
+			},
+			Control::Parameter(_) => self.parameter(row)?.value.as_str(),
 			_ => at(&self.source.settings, &row.path).as_str(),
 		}
 	}
 
-	/// What the material `row` names draws with.
+	/// The material that `row`, one of its rows, is about.
+	fn material(&self, row: &Row) -> Option<&ModelMaterial> {
+		self.source
+			.materials
+			.iter()
+			.find(|material| material.name.as_ref() == row.path.get(1))
+	}
+
+	/// What that material draws with.
 	fn binding(&self, row: &Row) -> Option<&ModelMaterialBinding> {
-		let named = |material: &&resource_management::asset::ModelMaterial| material.name.as_ref() == row.path.last();
-		self.source.materials.iter().find(named).map(|material| &material.binding)
+		self.material(row).map(|material| &material.binding)
+	}
+
+	/// Whether `row` names a material that draws with an embedded variant.
+	pub(crate) fn embeds(&self, row: &Row) -> bool {
+		row.control == Control::Material && matches!(self.binding(row), Some(ModelMaterialBinding::Inline { .. }))
+	}
+
+	/// The row of the material `name`, whose card takes the files dragged over it.
+	pub(crate) fn material_row(&self, name: &str) -> Option<&Row> {
+		let mut rows = self.groups.iter().flat_map(|group| &group.rows);
+		rows.find(|row| row.control == Control::Material && row.path.last().is_some_and(|of| of == name))
+	}
+
+	/// The change that gives the material of `row` an embedded variant that starts as its original, or `None` when it has
+	/// one already.
+	pub(crate) fn embedding(&self, row: &Row) -> Option<SettingChange> {
+		Some((row.path.clone(), Some(self.embed(row)?)))
+	}
+
+	/// The parameter that `row` shows, of an embedded variant.
+	fn parameter(&self, row: &Row) -> Option<&ModelParameter> {
+		let ModelMaterialBinding::Inline { parameters, .. } = self.binding(row)? else {
+			return None;
+		};
+		parameters.iter().find(|parameter| Some(&parameter.name) == row.path.last())
+	}
+
+	/// Each texture parameter of the embedded variants, as the rows that change them.
+	pub(crate) fn texture_rows(&self) -> impl Iterator<Item = &Row> {
+		let rows = self.groups.iter().flat_map(|group| &group.rows).flat_map(|row| &row.rows);
+		rows.filter(|row| row.control == Control::Parameter(Holds::Texture))
 	}
 
 	/// The node's part, if there's one already.
@@ -550,6 +670,38 @@ impl Model {
 	}
 }
 
+/// Shows on `material` the change that gives `keys`, under its settings, the `value`, until the model is read again, which
+/// finds the parameters of another parent.
+fn bind(material: &mut ModelMaterial, keys: &[String], value: &Value) {
+	let text = |value: &Value| value.as_str().map(str::to_owned);
+	match (keys, &mut material.binding) {
+		([], binding) => {
+			if let Some(id) = text(&value["asset"]) {
+				*binding = ModelMaterialBinding::Variant(id);
+			} else if let Some(parent) = text(&value["parent"]) {
+				let parameters = material.textures.iter().map(|(name, image)| ModelParameter {
+					name: name.clone(),
+					data_type: "Texture2D".to_owned(),
+					value: image.as_str().into(),
+				});
+				*binding = ModelMaterialBinding::Inline {
+					parent,
+					parameters: parameters.collect(),
+				};
+			}
+		}
+		([key], ModelMaterialBinding::Inline { parent, .. }) if key == "parent" => {
+			*parent = text(value).unwrap_or_default();
+		}
+		([group, name], ModelMaterialBinding::Inline { parameters, .. }) if group == "variables" => {
+			if let Some(parameter) = parameters.iter_mut().find(|parameter| parameter.name == *name) {
+				parameter.value = value.clone();
+			}
+		}
+		_ => {}
+	}
+}
+
 /// The change `typed` into `row` makes, or `None` for text its setting can't take. Nothing typed brings back the default.
 pub(crate) fn typed(row: &Row, typed: &str) -> Option<SettingChange> {
 	let typed = typed.trim();
@@ -568,6 +720,7 @@ pub(crate) fn typed(row: &Row, typed: &str) -> Option<SettingChange> {
 			whole.or_else(|| typed.parse::<f64>().ok().and_then(finite)).and_then(set)
 		}
 		Control::Text => set(typed.into()),
+		Control::Parameter(holds) => holds.parse(typed).and_then(|value| set(holds.without_names(value))),
 		_ => None,
 	}
 }
@@ -595,53 +748,11 @@ pub(crate) fn parse_cutoff(typed: &str) -> Option<Value> {
 	(0.0..=1.0).contains(&cutoff).then(|| cutoff.into())
 }
 
-/// The name a material's row shows for `name`, the one the model file gives it, which the settings still key it by.
-///
-/// Modelling tools write their own paths and placeholders into the names, such as Maya's `/mat/initialShadingGroup`.
-/// The row shows the last part of the path in words, `Initial shading group`, and a tool's default material, which
-/// nobody named, as `Default material`.
+/// What a material's row calls the one a model's file calls `name`: the name as it's written, without what tools put
+/// before it. Paths and namespaces, such as `/mat/`, `group|`, and `rig:`, say where the material was, not what it is.
 fn material_label(name: &str) -> String {
-	// What a tool assigns before anyone picks a material: Maya, 3ds Max, Blender, and Unreal's defaults.
-	const DEFAULTS: [&str; 5] = ["initialShadingGroup", "lambert1", "default", "Material", "WorldGridMaterial"];
-	// Paths and namespaces, such as `/mat/`, `group|`, and `rig:`, say where the material was, not what it is.
-	let Some(last) = name.rsplit(['/', '|', ':']).map(str::trim).find(|part| !part.is_empty()) else {
-		return "Unnamed".to_owned();
-	};
-	if DEFAULTS.iter().any(|default| last.eq_ignore_ascii_case(default)) {
-		return "Default material".to_owned();
-	}
-	// Splits camelCase and snake_case into words in sentence case, keeping acronyms such as `PBR` whole.
-	let mut words = String::with_capacity(last.len() + 4);
-	let mut previous: Option<char> = None;
-	let mut characters = last.chars().peekable();
-	while let Some(character) = characters.next() {
-		if matches!(character, '_' | '-') || character.is_whitespace() {
-			if !words.is_empty() && !words.ends_with(' ') {
-				words.push(' ');
-			}
-			previous = None;
-			continue;
-		}
-		let next = characters.peek().copied();
-		let camel = previous.is_some_and(char::is_lowercase) && character.is_uppercase();
-		let acronym_ends = previous.is_some_and(char::is_uppercase)
-			&& character.is_uppercase()
-			&& next.is_some_and(char::is_lowercase);
-		if camel || acronym_ends {
-			words.push(' ');
-		}
-		// A later word's capital reads lowercase in a sentence, unless it starts an acronym.
-		let lone_capital = !next.is_some_and(char::is_uppercase);
-		if words.is_empty() {
-			words.extend(character.to_uppercase());
-		} else if words.ends_with(' ') && lone_capital {
-			words.extend(character.to_lowercase());
-		} else {
-			words.push(character);
-		}
-		previous = Some(character);
-	}
-	words
+	let mut parts = name.rsplit(['/', '|', ':']).map(str::trim);
+	parts.find(|part| !part.is_empty()).unwrap_or("Unnamed").to_owned()
 }
 
 #[cfg(test)]
@@ -668,7 +779,8 @@ mod tests {
 
 	fn row<'a>(model: &'a Model, group: &str, label: &str) -> &'a Row {
 		let group = model.groups.iter().find(|of| of.title == group).expect("the group shows");
-		group.rows.iter().find(|row| row.label == label).expect("the row shows")
+		let mut rows = group.rows.iter().flat_map(|row| std::iter::once(row).chain(&row.rows));
+		rows.find(|row| row.label == label).expect("the row shows")
 	}
 
 	fn switch<'a>(model: &'a Model, group: &str) -> &'a Row {
@@ -824,30 +936,99 @@ mod tests {
 	}
 
 	#[test]
-	fn a_materials_row_names_it_in_words_without_the_tools_path() {
-		assert_eq!(material_label("/mat/initialShadingGroup"), "Default material");
-		assert_eq!(material_label("lambert1"), "Default material");
-		assert_eq!(material_label("/mat/seatLeather"), "Seat leather");
-		assert_eq!(material_label("rig:Body_PBR_skin"), "Body PBR skin");
-		assert_eq!(material_label("Seat"), "Seat");
+	fn a_materials_row_names_it_as_the_file_does_without_the_tools_path() {
+		assert_eq!(material_label("/mat/initialShadingGroup"), "initialShadingGroup");
+		assert_eq!(material_label("rig:Body_PBR_skin"), "Body_PBR_skin");
 		assert_eq!(material_label("/"), "Unnamed");
 	}
 
 	#[test]
 	fn a_material_offers_the_listed_variants_with_their_folders() {
 		let mut model = model(json!({}), None);
-		model.source.materials.push(resource_management::asset::ModelMaterial {
-			name: Some("Seat".to_owned()),
-			binding: ModelMaterialBinding::Variant("materials/red/Leather.bema".into()),
-		});
+		model
+			.source
+			.materials
+			.push(seat(ModelMaterialBinding::Variant("materials/red/Leather.bema".into())));
 		model.describe(model.source.clone());
 		model.variants = Some(vec!["materials/Oak.bema".to_owned(), "materials/red/Leather.bema".to_owned()]);
 		let seat = row(&model, "Materials", "Seat");
 		let (choices, chosen) = model.choices(seat);
 		let shown: Vec<_> = choices.iter().map(|of| (of.label.as_str(), of.detail.as_str())).collect();
-		assert_eq!(shown, [("Generated", ""), ("Oak", "materials"), ("Leather", "materials/red")]);
-		assert_eq!(chosen, Some(2));
-		assert_eq!(model.choose(seat, 1, "").unwrap().1, Some(json!({ "asset": "materials/Oak.bema" })));
+		assert_eq!(
+			shown,
+			[
+				("Keep original", ""),
+				("Embedded variant", ""),
+				("Oak", "materials"),
+				("Leather", "materials/red")
+			]
+		);
+		assert_eq!(chosen, Some(3));
+		assert_eq!(
+			model.choose(seat, 2, "").unwrap().1,
+			Some(json!({ "asset": "materials/Oak.bema" }))
+		);
+	}
+
+	/// A material with a texture of its own.
+	fn seat(binding: ModelMaterialBinding) -> ModelMaterial {
+		ModelMaterial {
+			name: Some("Seat".to_owned()),
+			binding,
+			original: "sofa.glb#materials/Seat.material".to_owned(),
+			textures: vec![("base_color".to_owned(), "sofa.glb#images/0".to_owned())],
+		}
+	}
+
+	#[test]
+	fn an_embedded_variant_shows_its_parameters_and_starts_as_the_file_has_it() {
+		let mut model = model(json!({}), None);
+		model.source.materials.push(seat(ModelMaterialBinding::Generated));
+		model.describe(model.source.clone());
+		let material = row(&model, "Materials", "Seat").clone();
+		let edit = model.choose(&material, 1, "").unwrap();
+		assert_eq!(
+			edit.1,
+			Some(json!({
+				"parent": "sofa.glb#materials/Seat.material",
+				"variables": { "base_color": "sofa.glb#images/0" },
+			}))
+		);
+		model.edit(edit);
+		assert_eq!(model.text(&material), "Embedded variant");
+		assert!(model.choose(&material, 1, "").is_none(), "it has one already");
+		let color = row(&model, "Materials", "base_color");
+		assert_eq!(model.resource(color), Some("sofa.glb#images/0"));
+		assert_eq!(
+			model.resource(row(&model, "Materials", "Parent")),
+			Some("sofa.glb#materials/Seat.material")
+		);
+		model.edit((color.path.clone(), Some("blue.png".into())));
+		assert_eq!(model.resource(row(&model, "Materials", "base_color")), Some("blue.png"));
+
+		model.edit(model.choose(&material, 0, "").unwrap());
+		assert!(model.changes.waiting().is_empty(), "the file's own look is what was saved");
+		assert_eq!(model.text(&material), "Keep original");
+	}
+
+	#[test]
+	fn a_color_typed_by_name_is_kept_as_numbers() {
+		let mut model = model(json!({}), None);
+		let tint = ModelParameter {
+			name: "tint".to_owned(),
+			data_type: "vec3f".to_owned(),
+			value: json!([1, 1, 1]),
+		};
+		model.source.materials.push(seat(ModelMaterialBinding::Inline {
+			parent: "paint.bema".to_owned(),
+			parameters: vec![tint],
+		}));
+		model.describe(model.source.clone());
+		let tint = row(&model, "Materials", "tint");
+		assert_eq!(model.text(tint), "1, 1, 1");
+		let path = ["asset", "Seat", "variables", "tint"].map(str::to_owned);
+		assert_eq!(typed(tint, "purple"), Some((path.into(), Some(json!([1, 0, 1])))));
+		assert_eq!(typed(tint, "wide"), None);
 	}
 
 	#[test]

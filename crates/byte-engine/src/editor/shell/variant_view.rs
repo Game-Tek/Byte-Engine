@@ -64,6 +64,7 @@ async fn parameters_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 	let mut material = docs::section(&mut list, "material", "Material", None, width).await;
 	let row = ResourceRow {
 		label: "Parent",
+		named: docs::Named::Setting,
 		page: "reference/assets/bema#variant-files",
 		field: "Parent material",
 		width: inner,
@@ -74,7 +75,7 @@ async fn parameters_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 	material
 		.rows
 		.element("parent")
-		.component(async move |ctx| resource_row(ctx, row, parent, |_| Some(Scope::Parent)).await)
+		.component(async move |ctx| resource_row(ctx, row, parent, |_| Some(Scope::Parent(Vec::new()))).await)
 		.await;
 	let kit::Block { mut rows, .. } = docs::section(&mut list, "parameters", "Parameters", None, width).await;
 	for index in 0..count {
@@ -111,6 +112,7 @@ async fn parameter_row(ctx: &mut EvaluationContext<Shell>, index: usize, width: 
 	if kind == Kind::Texture {
 		let row = ResourceRow {
 			label: &name,
+			named: docs::Named::File,
 			page: PAGE,
 			field: &name,
 			width,
@@ -122,12 +124,24 @@ async fn parameter_row(ctx: &mut EvaluationContext<Shell>, index: usize, width: 
 			ctx,
 			row,
 			move |shell| shell.layers.variant()?.parameters.get(index)?.value.as_str(),
-			move |shell| Some(Scope::Textures(shell.layers.variant()?.parameters.get(index)?.name.clone())),
+			move |shell| {
+				Some(Scope::Textures(vec![
+					shell.layers.variant()?.parameters.get(index)?.name.clone(),
+				]))
+			},
 		)
 		.await;
 		return;
 	}
-	let mut line = docs::labelled_row(ctx, &name, PAGE, [width, FIELD_HEIGHT], width - field_width).await;
+	let mut line = docs::named_row(
+		ctx,
+		&name,
+		docs::Named::File,
+		PAGE,
+		[width, FIELD_HEIGHT],
+		width - field_width,
+	)
+	.await;
 	let label = name.clone();
 	let mut field = kit::Field::declare(&mut line, "well", field_width, true, TextRole::Value, None, move |c| c.label(label)).await;
 	let mut shown = None;

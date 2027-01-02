@@ -27,6 +27,16 @@ pub(super) const VALUE_INSET: f32 = SLOT_PADDING * 2.0;
 /// How wide a character of a [`TextRole::Value`] text is, in its monospaced font.
 const VALUE_CHARACTER: f32 = TextRole::Value.look().0 * 0.62;
 
+/// How wide `text` is as a [`TextRole::Value`], for what shares a line with it.
+pub(crate) fn value_width(text: &str) -> f32 {
+	text.chars().count() as f32 * VALUE_CHARACTER
+}
+
+/// How many characters of a [`TextRole::Value`] text fit in `width`, for [`shortened`].
+pub(crate) fn value_room(width: f32) -> usize {
+	(width / VALUE_CHARACTER) as usize
+}
+
 /// The hook a field calls with `true` as typing into it starts and `false` as it ends; see the module's documentation.
 pub(crate) type Typing<C> = fn(&mut C, bool);
 

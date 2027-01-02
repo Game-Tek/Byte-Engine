@@ -9,7 +9,6 @@ pub(crate) fn describe_fbx(
 	mtl: &[u8],
 	settings: &Value,
 	described: &mut ModelSource,
-	mut variants: Option<&mut Vec<crate::asset::import::TextureVariant>>,
 ) -> Option<()> {
 	let scene = if mtl.is_empty() {
 		load_fbx_scene(data, source_id.as_ref())
@@ -25,25 +24,15 @@ pub(crate) fn describe_fbx(
 		.into_iter()
 		.map(|key| {
 			let (material, name) = fbx_material_for_key(&scene, key);
-			let binding = fbx_material_binding(Some(settings), source_id, name).into();
-			if let Some(variants) = variants.as_deref_mut()
-				&& binding == crate::asset::ModelMaterialBinding::Generated
-				&& let Ok(imported) = fbx_material(material)
-				&& !imported.images.is_empty()
-			{
-				variants.push(crate::asset::import::TextureVariant {
-					key: name.to_owned(),
-					parent: format!("{}.material", generated_fbx_material_base_id(source_id, key, material)),
-					images: imported
-						.images
-						.into_iter()
-						.map(|(name, i)| (name, generated_fbx_image_id(source_id, &scene.textures[i as usize])))
-						.collect(),
-				});
-			}
+			let binding = fbx_material_binding(Some(settings), source_id, name);
+			// A material that can't be generated fails its bake, which says why.
+			let images = fbx_material(material).map_or(Vec::new(), |material| material.images);
+			let image_id = |index: u32| generated_fbx_image_id(source_id, &scene.textures[index as usize]);
 			ModelMaterial {
+				binding: crate::asset::ModelMaterialBinding::of(binding, settings, name),
 				name: Some(name.to_string()),
-				binding,
+				original: format!("{}.material", generated_fbx_material_base_id(source_id, key, material)),
+				textures: images.into_iter().map(|(name, index)| (name, image_id(index))).collect(),
 			}
 		})
 		.collect();

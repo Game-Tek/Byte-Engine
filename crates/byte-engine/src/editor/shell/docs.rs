@@ -11,9 +11,48 @@ use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::{ElementKey, flow};
 use crate::utils::r#async::select;
 
+/// How big the dot before an entry's name is, and how far before the name it starts.
+const DOT: f32 = 4.0;
+pub(super) const DOT_ROOM: f32 = 10.0;
+
+/// The `Named` enum is who gave a row its name, which the name's look tells, so a name from a file never reads as one of
+/// the editor's own.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Named {
+	/// The editor names a setting, in its own words.
+	Setting,
+	/// A file names it, such as a parameter of a material. It shows as the file has it, in the font of values.
+	File,
+	/// A file names it, and it's an entry of a list, such as a mesh's material, which a dot marks.
+	Entry,
+}
+
 /// Whether a click on a name opens its docs: while Cmd is held alone, as links open in a code editor.
 pub(super) fn linking(shell: &Shell) -> bool {
 	shell.held.modifiers() == Held::of(&[Key::Cmd])
+}
+
+/// Declares `text` under `parent`, a row, as the name `named` gave, whose docs are at `page`.
+pub(super) async fn row_name(parent: &mut EvaluationContext<Shell>, text: &str, named: Named, page: &'static str) {
+	if named == Named::Entry {
+		parent
+			.element("dot")
+			.container(|c| c.width(DOT_ROOM.into()).height(DOT.into()))
+			.await
+			.element("mark")
+			.container(|c| {
+				c.size(DOT.into())
+					.corner_radius(DOT * 0.5)
+					.style([kit::theme::solid(kit::theme::MUTED)])
+			})
+			.await;
+	}
+	let role = if named == Named::Setting {
+		TextRole::Label
+	} else {
+		TextRole::Value
+	};
+	name(parent, text, role, Some(page)).await;
 }
 
 /// Declares `text` in `role` under `parent`, as the name of a setting whose docs are at `page`, or as plain text
@@ -32,7 +71,7 @@ pub(super) async fn name(parent: &mut EvaluationContext<Shell>, text: &str, role
 
 async fn link(ctx: &mut EvaluationContext<Shell>, text: &str, role: TextRole, page: &'static str) {
 	let (_, color, _) = role.look();
-	let mut name = kit::Name::declare(ctx, text, role, color, |c| c.hit_testable(true)).await;
+	let mut name = kit::Name::declare(ctx, text, role, color, |c| c).await;
 	let mut linking = ctx.proactive(linking);
 	let mut over = false;
 	loop {
@@ -41,6 +80,8 @@ async fn link(ctx: &mut EvaluationContext<Shell>, text: &str, role: TextRole, pa
 			press = kit::press(&mut name.element) => Some(press),
 		};
 		let linking = linking.latest() == Some(&true);
+		// What the name is on takes the pointer otherwise, such as a card's header.
+		name.element.update_container(|c| c.hit_testable(linking)).await;
 		match press {
 			Some(kit::Press::Clicked) if linking => {
 				ctx.with(move |shell: &mut Shell| shell.queue(ShellAction::OpenDocs(page))).await;
@@ -52,11 +93,23 @@ async fn link(ctx: &mut EvaluationContext<Shell>, text: &str, role: TextRole, pa
 	}
 }
 
-/// Declares a line under `parent`, as wide and tall as `size`, with the setting's `text` in its first `label_width`, which links to
-/// `page`, and returns the line, so the caller adds the setting's control after the name.
+/// Declares a [`named_row`] for a setting, which the editor names.
 pub(super) async fn labelled_row(
 	parent: &mut EvaluationContext<Shell>,
 	text: &str,
+	page: &'static str,
+	size: [f32; 2],
+	label_width: f32,
+) -> EvaluationContext<Shell> {
+	named_row(parent, text, Named::Setting, page, size, label_width).await
+}
+
+/// Declares a line under `parent`, as wide and tall as `size`, with the `text` that `named` gave it in its first `label_width`,
+/// which links to `page`, and returns the line, so the caller adds the setting's control after the name.
+pub(super) async fn named_row(
+	parent: &mut EvaluationContext<Shell>,
+	text: &str,
+	named: Named,
 	page: &'static str,
 	[width, height]: [f32; 2],
 	label_width: f32,
@@ -73,7 +126,12 @@ pub(super) async fn labelled_row(
 				.flow(flow::centered_row)
 		})
 		.await;
-	name(&mut label, text, TextRole::Label, Some(page)).await;
+	// A file's name can be of any length, so a long one loses its middle and ends a character before the control.
+	let text = match named {
+		Named::Setting => text.into(),
+		_ => kit::shortened(text, kit::value_room(label_width) - 1),
+	};
+	row_name(&mut label, &text, named, page).await;
 	line
 }
 

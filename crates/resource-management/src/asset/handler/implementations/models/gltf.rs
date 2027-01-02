@@ -7,7 +7,7 @@ mod part;
 mod skeleton;
 
 pub(crate) use describe::*;
-pub use describe::{ModelMaterial, ModelMaterialBinding, ModelNode, ModelSource};
+pub use describe::{ModelMaterial, ModelMaterialBinding, ModelNode, ModelParameter, ModelSource};
 pub use handler::GLTFAssetHandler;
 pub use part::{MESH_FILE_ASSET_TYPE, PartProblem};
 pub(crate) use handler::*;
@@ -920,11 +920,19 @@ mod tests {
 		let mesh: MeshModel = stored_model(&assets, &id);
 		assert_eq!(mesh.materials.len(), 2);
 		for (material, image) in mesh.materials.iter().zip(["0_First", "1_Second"]) {
-			let path = material.id().as_ref().to_owned();
-			assert!(path.ends_with(".bema") && created.contains(&path));
-			let (_, _, images) = stored_binding(&assets, &path);
+			let (_, _, images) = stored_binding(&assets, material.id().as_ref());
 			assert_eq!(images, [("base_color".to_owned(), format!("{id}#images/{image}"))]);
 		}
+		assert_eq!(created, [id.clone(), format!("{id}.bead")]);
+
+		// Another texture stays when something bakes the model's own material, which the variant specializes.
+		let texture = ["asset", "First Material", "variables", "base_color"].map(str::to_owned);
+		let edit = (texture.into(), Some(json!(format!("{id}#images/1_Second"))));
+		assets.set_settings(&id, &[edit]).await.unwrap();
+		assets.bake(&id).await.unwrap();
+		assets.bake(&format!("{id}#materials/First_Material.material")).await.unwrap();
+		let (_, _, images) = stored_binding(&assets, mesh.materials[0].id().as_ref());
+		assert_eq!(images, [("base_color".to_owned(), format!("{id}#images/1_Second"))]);
 	}
 
 	#[r#async::test]

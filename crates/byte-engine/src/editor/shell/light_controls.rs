@@ -795,7 +795,7 @@ async fn ies_profile_row(ctx: &mut EvaluationContext<Shell>, width: f32) {
 		c.width(Sizing::fill()).label(LABEL)
 	})
 	.await;
-	let mut current = ctx.proactive(|shell: &Shell| profile(shell).map(|id| resource_name(id).to_owned()));
+	let mut current = ctx.proactive(|shell: &Shell| profile(shell).map(|id| resource_name(id).into_owned()));
 	loop {
 		let clicked = select! {
 			_ = field.clicked() => true,

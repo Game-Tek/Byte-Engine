@@ -138,19 +138,7 @@ impl wayland_client::Dispatch<wl_pointer::WlPointer, ()> for AppData {
 					return;
 				};
 
-				if let Some(extent) = window.extent {
-					let x = surface_x as f32 * window.scale as f32;
-					let y = surface_y as f32 * window.scale as f32;
-
-					let width = extent.width() as f32;
-					let height = extent.height() as f32;
-
-					let half_width = width / 2.0;
-					let half_height = height / 2.0;
-
-					let x = (x - half_width) / half_width;
-					let y = (half_height - y) / half_height;
-
+				if let Some((x, y)) = window.normalize(surface_x, surface_y) {
 					this.push(
 						id,
 						Events::PointerPosition {

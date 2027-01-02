@@ -375,7 +375,7 @@ says Cmd+F.
     unless you pick another. Once they're ready, it lists each parameter with the texture whose name matches:
     `Rock_Normal.png` goes to `normal` or `normal_map`, and the largest of several sizes of `Rock_Albedo` to
     `base_color`. Press Enter to update the variant, pick a parameter first to keep its current texture, or pick
-    **Leave it as it is**. For the names it reads, see
+    **Keep the current textures**. For the names it reads, see
     [Semantics from file names](/docs/reference/assets#semantics-from-file-names).
 
 11. To change a material, find its graph with Cmd+E or K and open it. The graph opens in a window of its own. In
@@ -473,8 +473,7 @@ impostor, hulls, and materials. To open the window again later, press Cmd+E and 
    or Escape to go back to the list. To step
    through the choices without opening the list, hold Alt and scroll over the field. A field for a number or a name takes
    what you type once you press Enter.
-2. To draw a material of the model with one of your variants, click its field under **Materials** and pick the variant.
-   Pick **Generated** to go back to the material from the file.
+2. To change how the model looks, use the cards under **Materials**. See [Set up a model's materials](#set-up-a-models-materials).
 3. To go back to a group's defaults, click **Reset** beside its title.
 4. The preview blurs once a setting changes, since it still shows the model as it was. Change as many settings as you
    want, then click **Bake** over the preview to see them all. To go back to the saved settings, click
@@ -482,7 +481,7 @@ impostor, hulls, and materials. To open the window again later, press Cmd+E and 
 
 Bright text is a value the model sets itself, and muted text is a default. **Bake** writes your changes to the
 model's sidecar, such as `kit.glb.bead`, and your application bakes the model again, so its counts and picture follow. The line
-at the bottom of the drawer names the file. It's written as plain JSON, so comments in it don't survive a change.
+at the bottom of the drawer says whether you have unsaved changes, and names the file once they're saved. It's written as plain JSON, so comments in it don't survive a change.
 
 Settings that your project's bake ignores aren't listed. For example, lightmap UVs show only while
 `render.baked-gi.enabled = true` is in your configuration. A sidecar that already sets one keeps it, so it applies again
@@ -493,6 +492,28 @@ A material graph's window asks the same about changes you didn't save. The edito
 changes. Quitting your application doesn't ask, and loses them.
 
 To read what a setting does, hold Cmd and click its name, or see [Sidecars](/docs/reference/assets#sidecars).
+
+### Set up a model's materials
+
+The model's window has a card for each of its materials, named as in the model's file. Click the card and pick what the
+material draws with:
+
+- **Keep original** draws it as the model's file says.
+- **Embedded variant** keeps a setup of its own in the model's settings. The card opens to show the material it
+  specializes and each parameter. Use it when only this model needs the setup.
+- The name of a variant draws it with that asset, which other models can share.
+
+To set all the textures at once, drag them from your file manager over the model's window. The card that takes them
+turns into a drop area. With several materials, move the pointer to the card you want. A card that draws with a variant
+asset takes none, so drop them on that variant's window instead. After you drop them, press Enter to import them. The
+palette then lists each parameter with the texture whose name matches; press Enter again to update the material. A
+material that kept its original look gets an embedded variant.
+
+To use an embedded variant on other models, right-click the material's name and pick **Use in other meshes**.
+The editor moves the setup to a variant asset and draws this model's material with it.
+
+An entry that you wrote by hand with rules or name patterns shows as **Custom**, and you change it in the sidecar. For
+what an entry can hold, see [Material bindings](/docs/reference/assets#material-bindings).
 
 ### Make assets from a model's parts
 

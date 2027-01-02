@@ -30,7 +30,7 @@ pub(crate) struct Parameter {
 }
 
 /// The `Kind` enum is what a parameter holds, by its parent's `data_type`, which decides what a typed value means.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Kind {
 	Float,
 	Vec3,
@@ -39,10 +39,17 @@ pub(crate) enum Kind {
 }
 
 /// The color names a `vec3f` or `vec4f` value can be instead of numbers.
-const COLORS: [&str; 6] = ["Red", "Green", "Blue", "Purple", "White", "Black"];
+const COLORS: [(&str, [u8; 4]); 6] = [
+	("Red", [1, 0, 0, 1]),
+	("Green", [0, 1, 0, 1]),
+	("Blue", [0, 0, 1, 1]),
+	("Purple", [1, 0, 1, 1]),
+	("White", [1, 1, 1, 1]),
+	("Black", [0, 0, 0, 1]),
+];
 
 impl Kind {
-	fn of(data_type: &str) -> Option<Self> {
+	pub(crate) fn of(data_type: &str) -> Option<Self> {
 		match data_type {
 			"float" => Some(Self::Float),
 			"vec3f" => Some(Self::Vec3),
@@ -68,7 +75,11 @@ impl Kind {
 	pub(crate) fn parse(self, typed: &str) -> Option<Value> {
 		let typed = typed.trim();
 		let components = |count: usize| -> Option<Value> {
-			if let Some(name) = COLORS.iter().find(|name| name.eq_ignore_ascii_case(typed)) {
+			if let Some(name) = COLORS
+				.iter()
+				.map(|(name, _)| name)
+				.find(|name| name.eq_ignore_ascii_case(typed))
+			{
 				return Some(json!(name));
 			}
 			let numbers: Vec<f64> = typed
@@ -84,6 +95,18 @@ impl Kind {
 			Self::Vec3 => components(3),
 			Self::Vec4 => components(4),
 			Self::Texture => (!typed.is_empty()).then(|| json!(typed)),
+		}
+	}
+
+	/// Returns `value` with a color's name as its numbers, as a model's settings need it: a string there is an asset ID.
+	pub(crate) fn without_names(self, value: Value) -> Value {
+		let count = if self == Self::Vec3 { 3 } else { 4 };
+		match COLORS
+			.iter()
+			.find(|(name, _)| self != Self::Texture && value.as_str() == Some(name))
+		{
+			Some((_, color)) => json!(color[..count]),
+			None => value,
 		}
 	}
 }

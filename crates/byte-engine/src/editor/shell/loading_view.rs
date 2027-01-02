@@ -17,7 +17,7 @@ use crate::editor::kit;
 use crate::editor::kit::theme::{ACCENT, ACCENT_LIGHT, DANGER, TEXT, TextRole, hex, solid};
 use crate::editor::views::icons;
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::{Sector, Sizing, Transform, flow};
+use crate::ui::{Geometry, Sector, Sizing, Transform, flow};
 use crate::utils::r#async::select;
 
 /// The side of the square the spinner turns in.
@@ -56,12 +56,14 @@ pub(super) async fn loading_view(ctx: &mut EvaluationContext<Shell>) {
 }
 
 /// The `Dropping` struct is what the palette says about the files dragged over the window.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Dropping {
 	pub(crate) title: String,
 	pub(crate) detail: String,
 	/// Whether dropping them adds something.
 	pub(crate) taken: bool,
+	/// The material whose card takes them, and where that is in the window, or `None` when the whole window does.
+	pub(crate) card: Option<(String, Geometry)>,
 }
 
 /// Declares what's on its way in the middle of its parent, and keeps it up to date. Once nothing is, the last of it

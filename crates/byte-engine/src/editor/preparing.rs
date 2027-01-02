@@ -279,6 +279,13 @@ enum Job {
 		parts_done: Option<Result<Vec<ModelPart>, String>>,
 	},
 	/// Lists the game's material variants, for a model's window to offer for its materials.
+	/// Makes an asset of the variant a model's settings hold for its `material`.
+	Hoist {
+		window: Option<Handle>,
+		material: String,
+		hoisted: Option<AsyncRequest<String>>,
+		hoisted_done: Option<Result<String, String>>,
+	},
 	ListVariants {
 		window: Option<Handle>,
 		assets: Option<AsyncRequest<Vec<Asset>>>,
@@ -712,6 +719,30 @@ impl Preparing {
 		});
 	}
 
+	/// Queues making an asset of the variant that the settings of the model `id`, with the `changes` that wait in `window`,
+	/// hold for its `material`. A second click while that's under way makes no second one.
+	pub(super) fn hoist(
+		&mut self,
+		inspector: &DefaultInspector,
+		window: Option<Handle>,
+		id: &str,
+		changes: Vec<SettingChange>,
+		material: String,
+	) {
+		if !self
+			.jobs
+			.iter()
+			.any(|job| matches!(job, Job::Hoist { window: of, .. } if *of == window))
+		{
+			self.jobs.push(Job::Hoist {
+				window,
+				hoisted: Some(inspector.hoist_material_async(id, changes, &material)),
+				hoisted_done: None,
+				material,
+			});
+		}
+	}
+
 	/// Queues deleting the files `created` for the asset `id`, the newest first, so nothing is left that names a file
 	/// that's gone. What `window` still waited for is given up.
 	pub(super) fn remove_import(
@@ -933,6 +964,12 @@ impl EditorRuntime {
 					poll_opt(assets, assets_done);
 					poll_opt(headers, headers_done);
 					assets.is_none() && headers.is_none()
+				}
+				Job::Hoist {
+					hoisted, hoisted_done, ..
+				} => {
+					poll_opt(hoisted, hoisted_done);
+					hoisted.is_none()
 				}
 				Job::RemoveImport { removed, removed_done, .. } => {
 					poll_opt(removed, removed_done);
@@ -1354,6 +1391,33 @@ impl EditorRuntime {
 					// An empty list still offers the generated material.
 					if let Some(model) = engine.ctx_mut().layers.mesh_mut().and_then(|mesh| mesh.model.as_mut()) {
 						model.variants = Some(listed.unwrap_or_default());
+					}
+				}
+				Job::Hoist {
+					window,
+					material,
+					hoisted_done: Some(hoisted),
+					..
+				} => {
+					let Some(engine) = self.engine_for_window(window) else {
+						continue;
+					};
+					let shell = engine.ctx_mut();
+					let model = shell.layers.mesh_mut().and_then(|mesh| mesh.model.as_mut());
+					match (hoisted, model) {
+						(Ok(id), Some(model)) => {
+							// Removing the import takes the variant along, since it takes its textures.
+							if !model.created.is_empty() {
+								model.created.push(id.clone());
+							}
+							let message = format!("Other meshes can use {} now.", views::palette::resource_name(&id));
+							let binding = serde_json::json!({ "asset": id });
+							let edit = (vec!["asset".to_owned(), material], Some(binding));
+							shell.queue(shell::ShellAction::EditSetting(edit));
+							shell.toasts.post(views::toasts::Tone::Done, &message);
+						}
+						(Err(error), _) => toast_failure(engine, &error),
+						_ => {}
 					}
 				}
 				Job::RemoveImport {

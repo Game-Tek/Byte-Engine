@@ -371,7 +371,23 @@ define_class!(
 				return NSDragOperation::None;
 			}
 			self.push_files(FileEvents::Entered(files));
+			self.push_drag_position(drag);
 			NSDragOperation::Copy
+		}
+
+		#[unsafe(method(draggingUpdated:))]
+		fn dragging_updated(&self, drag: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+			if dragged_files(drag).is_empty() {
+				return NSDragOperation::None;
+			}
+			self.push_drag_position(drag);
+			NSDragOperation::Copy
+		}
+
+		// Only motion updates a drag, so one that rests wakes nothing.
+		#[unsafe(method(wantsPeriodicDraggingUpdates))]
+		fn wants_periodic_dragging_updates(&self) -> bool {
+			false
 		}
 
 		#[unsafe(method(draggingExited:))]
@@ -502,6 +518,15 @@ impl WindowDelegate {
 		ivars.state.with(|state| state.events.push_back(Event::Files { window, event }));
 		// Drags arrive without an NSEvent, which would leave a waiting poll asleep.
 		post_wake_event();
+	}
+
+	/// Reports where `drag` is in the window.
+	fn push_drag_position(&self, drag: &ProtocolObject<dyn NSDraggingInfo>) {
+		let content = drag.draggingDestinationWindow().and_then(|window| window.contentView());
+		let place = content.and_then(|content| normalize_mouse_position(drag.draggingLocation(), content.frame()));
+		if let Some((x, y)) = place {
+			self.push_files(FileEvents::Moved { x, y });
+		}
 	}
 
 	/// Records whether the window is zoomed and returns whether it was before.

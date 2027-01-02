@@ -149,8 +149,8 @@ Assets from different subfolders keep those subfolders in the project, starting 
 | --- | --- |
 | FBX files with the same name followed by a separator, `LOD`, and a number | One model. The lowest number identifies the primary file. The other files are [authored detail levels](#authored-detail-levels). The separator can be a space, underscore, hyphen, or period. The project gets the files and a [mesh file](/docs/reference/assets/mesh-parts) that lists them, which is the asset to use. Its name is theirs without the detail level: `fern_LOD0.fbx` makes `fern.mesh.bead`. |
 | An FBX file added without other detail levels | The file itself is the asset, under its own name. |
-| A model with texture bindings | An editable [material variant](/docs/reference/assets/bema#variant-files) for each textured material with a unique name and no explicit binding. Existing bindings take precedence. |
-| A material without textures or a binding, whose name is unique in the model, and at least one [matching map](#matching-maps) | An editable variant of `byte_engine/rendering/standard.bema`. A selected opacity map enables the `Mask` alpha mode. |
+| A model with texture bindings | An embedded variant in the model's sidecar, as [Material bindings](#material-bindings) specifies, for each textured material with a unique name and no explicit binding. Existing bindings take precedence. |
+| A material without textures or a binding, whose name is unique in the model, and at least one [matching map](#matching-maps) | An embedded variant of `byte_engine/rendering/standard.bema` in the model's sidecar. A selected opacity map enables the `Mask` alpha mode. |
 
 Megascans FBX variants with a suffix from `_VarA` through `_VarZ` before the detail level each form a separate model.
 They share maps named with the asset ID, resolution, and map name, separated by underscores. Billboard maps are excluded.
@@ -928,15 +928,15 @@ such as `select`.
 
 A material without a key, and without `"*"`, is generated from the model. A
 binding is either `{ asset }`, the ID of an authored `.bema` variant that bakes
-as a dependency, or an inline variant with these fields. With `asset` present,
+as a dependency, or an embedded variant, which is part of the model's settings, with these fields. With `asset` present,
 every other field is ignored.
 
 | Field | Value |
 | --- | --- |
 | `parent` | The parent material's asset ID, a [template](#binding-templates). Required without `select`, and ignored with it. |
-| `select` | A non-empty array of rules `{ requires, parent, alpha_mode, alpha_cutoff, double_sided }`. `requires` is an optional array of variable names, and `parent` is a template. |
+| `select` | A non-empty array of rules `{ requires, parent, alpha_mode, alpha_cutoff, double_sided, displacement_bound }`. `requires` is an optional array of variable names, and `parent` is a template. |
 | `variables` | Optional. An object keyed by the parent's parameter names, whose values are templates, arrays of templates, numbers, or arrays of numbers. |
-| `alpha_mode`, `alpha_cutoff`, `double_sided` | Optional, with the values a [`.bema` variant](/docs/reference/assets/bema#variant-files) accepts. A field left out keeps the parent's value. |
+| `alpha_mode`, `alpha_cutoff`, `double_sided`, `displacement_bound` | Optional, with the values a [`.bema` variant](/docs/reference/assets/bema#variant-files) accepts. A field left out keeps the parent's value. |
 
 #### Binding templates
 
@@ -962,7 +962,8 @@ directory. Any other value is an asset ID from the asset root.
    error.
 2. Without `select`, the parent is `parent`. With it, the parent comes from the
    first rule whose `requires` variables all resolved; a rule without
-   `requires` always matches. The rule's coverage fields replace the block's,
+   `requires` always matches. The rule's `alpha_mode`, `alpha_cutoff`,
+   `double_sided`, and `displacement_bound` replace the block's,
    field by field.
 3. Each of the parent's parameters takes its variable's value. A parameter
    whose variable is unresolved or absent keeps the parent's value, static or
@@ -980,7 +981,7 @@ The bake fails when:
 - No `select` rule matches.
 - A resolved asset ID is given to a parameter that isn't `Texture2D`.
 
-An inline variant is stored as the model's resource
+An embedded variant is stored as the model's resource
 `<model ID>#materials/<material>.variant`, with `<material>` named as under
 [Container fragments](#container-fragments). It refers to its parent `Material`,
 which every model that names that parent shares. The model's bake depends on

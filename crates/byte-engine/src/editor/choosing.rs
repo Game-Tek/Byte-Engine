@@ -44,14 +44,16 @@ impl EditorState {
 		match palette {
 			Some(views::palette::Scope::Mesh { id, .. }) => self.open_mesh(&id),
 			// The textures palette answers the parameter that opened it.
-			Some(views::palette::Scope::Textures(parameter)) => {
-				engine.ctx_mut().queue(shell::ShellAction::EditVariant(
-					parameter,
-					serde_json::Value::String(entry.label.clone()),
-				));
+			Some(views::palette::Scope::Textures(path)) => {
+				let action = import::texture_edit(engine.ctx(), path, entry.label.clone());
+				engine.ctx_mut().queue(action);
 			}
-			Some(views::palette::Scope::Parent) => {
+			Some(views::palette::Scope::Parent(_)) if engine.ctx().layers.variant().is_some() => {
 				self.preparing.read_parent(&self.inspector, self.active_window, &entry.label);
+			}
+			Some(views::palette::Scope::Parent(path)) => {
+				let edit = (path, Some(entry.label.as_str().into()));
+				engine.ctx_mut().queue(shell::ShellAction::EditSetting(edit));
 			}
 			// The decal material palette swaps the material on all unlocked selected decal entities.
 			Some(views::palette::Scope::DecalMaterial) => {
@@ -546,7 +548,7 @@ mod tests {
 		project.runtime.state.active_window = Some(window.window);
 		let engine = &mut window.ui.engine;
 		let metal = Entry::new("props/Metal.bema", Kind::Material);
-		let palette = crate::editor::views::palette::State::new(Scope::Parent, vec![metal.clone()], &[]);
+		let palette = crate::editor::views::palette::State::new(Scope::Parent(Vec::new()), vec![metal.clone()], &[]);
 		let layers = &mut engine.ctx_mut().layers;
 		layers.push(crate::editor::views::layers::Layer::Palette(palette));
 		project.runtime.state.pick_entry(engine, &metal);

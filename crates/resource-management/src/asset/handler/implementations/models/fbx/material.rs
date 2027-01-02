@@ -9,10 +9,14 @@ pub(crate) enum MaterialKey {
 /// Maps each material to what its sidecar binds it to, an authored or inline variant, or else a generated BEMX graph,
 /// then resolves them all through [`resolve_container_materials`]. Returns the variants in the order of `keys`, which
 /// [`used_material_keys`] returns.
+///
+/// An inline variant belongs to `owner`, the model or the mesh file whose settings `spec` holds. What's generated belongs to
+/// the model `url`, which mesh files share.
 pub(crate) async fn resolve_fbx_materials(
 	context: BakeContext<'_>,
 	spec: Option<&Value>,
 	url: ResourceId<'_>,
+	owner: ResourceId<'_>,
 	scene: &ufbx::Scene,
 	keys: &[MaterialKey],
 ) -> Result<Vec<Link<VariantModel>>, LoadErrors> {
@@ -21,11 +25,18 @@ pub(crate) async fn resolve_fbx_materials(
 		.map(|&key| {
 			let (material, name) = fbx_material_for_key(scene, key);
 
+			let binding = fbx_material_binding(spec, url, name);
+			let holder = if matches!(binding, Ok(Some(MaterialBinding::Inline(_)))) {
+				owner
+			} else {
+				url
+			};
+
 			MaterialSource::new(
 				context,
 				url,
-				fbx_material_binding(spec, url, name),
-				generated_fbx_material_base_id(url, key, material),
+				binding,
+				generated_fbx_material_base_id(holder, key, material),
 				|base_id| {
 					let material = fbx_material(material).map_err(|error| {
 						log::error!("Failed to generate the FBX material '{base_id}': {error}");

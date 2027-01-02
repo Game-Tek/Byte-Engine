@@ -80,6 +80,12 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   The view shows the value and says what a typed one means. While a drag
   changes the value, a `Counter` stands in for its text and rolls each digit to
   the next one. With reduced motion, the digits change at once.
+- **Names.** A label in the editor's own words takes `Named::Setting`. A name that comes from a file, such as a
+  parameter's, takes `Named::File`: it shows as written, in the font of values, so nobody looks for it among the
+  editor's settings. An entry of a list, such as a material, takes `Named::Entry`, which adds a dot before it.
+- **Cards.** An entry with settings of its own is a card on the panel, whose header is the dropdown of what it
+  draws with (`Select::header`). The settings that the choice brings open under the header on the same surface, so
+  they read as part of the choice.
 - **Resource fields.** A field or dropdown whose value is an asset ID always has a key joined to it that opens the
   resource in a window. Declare it in a `resource_group` (`editor/shell/resource_field.rs`), which takes the kind of
   resource and how to read its ID, and shows, hides, and runs the key on its own. A resource picked from the palette
@@ -304,6 +310,12 @@ model as it would be with the changes. Only the last change's answer is kept, so
 refused one goes back to the last accepted settings and says why in the same window. **Bake** runs `Job::WriteSettings`,
 which writes every change at once, then `Job::BakeModel` or `Job::BakeTexture`. `shell/changes_view.rs` blurs the preview
 until it shows the window's settings again.
+
+Each material's card registers its element in `Shell::cards`. While files are dragged over a model's window,
+`EditorState::aim_drop` gives them to the card nearest the pointer, so a drop outside every card still lands somewhere
+the user can see. The drop area covers that card, and is the same panel that becomes the import's palette. A card that
+draws with a variant asset refuses, since a drop there would change other models too.
+`textures_dropped_on_a_materials_card_set_up_that_material_alone` in `editor/import.rs` guards this.
 
 The system's close button reaches the window's root component as `Events::CloseRequested`; see
 [the GUI's rules](/docs/develop/gui). It and Escape both end in `EditorState::leave_window`, which asks about changes

@@ -1089,6 +1089,16 @@ impl<C: 'static> Engine<C> {
 		self.input.adjustments.push(delta);
 	}
 
+	/// Asks what's at normalized `position` for its menu, sent as [`Events::MenuRequested`]. Call it when the button the
+	/// application picked for menus goes down, such as the right one.
+	pub fn request_menu(&mut self, position: UiPoint) {
+		self.input.cursor_position = position;
+		self.input.pending = true;
+		if let Some(target) = self.hit(position) {
+			self.route_bubbling_event(target, Events::MenuRequested, None, None);
+		}
+	}
+
 	/// Updates `key` state for focused [`on_key`](crate::ui::EvaluationContext::on_key) waits; [`Key::Enter`] also actuates via [`Events::Actuated`] on release.
 	pub fn update_key_state(&mut self, key: Key, pressed: bool) {
 		self.input.pending = true;
@@ -1324,6 +1334,7 @@ impl<C: 'static> Engine<C> {
 			InteractionStep::Release(at) => {
 				self.pointer_released(at);
 			}
+			InteractionStep::Menu(at) => self.request_menu(at),
 			InteractionStep::Cancel => {
 				self.cancel();
 			}

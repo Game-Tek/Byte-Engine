@@ -62,6 +62,8 @@ pub enum Interaction {
 	Click { element: ElementPath },
 	/// Moves the pointer to the element, where it stays until the pointer moves again.
 	Hover { element: ElementPath },
+	/// Moves the pointer to the element and asks for its menu, as a right click does.
+	Menu { element: ElementPath },
 	/// Presses the element, moves the pointer to `to`, and releases there.
 	Drag { element: ElementPath, to: ElementPath },
 	/// Makes a focusable container the one keys reach.
@@ -140,6 +142,8 @@ pub enum InteractionStep {
 	Drag(UiPoint),
 	/// The pointer lets go of the press.
 	Release(UiPoint),
+	/// The pointer asks for the menu of what's under it.
+	Menu(UiPoint),
 	/// The press ends without a click or a drop.
 	Cancel,
 	/// A key goes down and up.
@@ -243,6 +247,10 @@ impl Interactions {
 				smallvec![Step::Move(at), Step::Press(at), Step::Release(at)]
 			}
 			Interaction::Hover { element } => smallvec![Step::Move(aim(engine, &element)?)],
+			Interaction::Menu { element } => {
+				let at = aim(engine, &element)?;
+				smallvec![Step::Move(at), Step::Menu(at)]
+			}
 			Interaction::Drag { element, to } => {
 				let at = aim(engine, &element)?;
 				// A drag that can't end never begins.

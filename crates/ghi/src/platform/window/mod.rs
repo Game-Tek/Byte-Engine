@@ -62,10 +62,14 @@ pub enum Event {
 /// can show where they go and take them. Read it from [`Event::Files`]; see [File drops](/docs/use/ghi/file-drops).
 ///
 /// The paths may name folders. The files belong to the user, so copy what you keep.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FileEvents {
-	/// A drag of these files came over the window. [`Self::Left`] or [`Self::Dropped`] follows.
+	/// A drag of these files came over the window. A [`Self::Moved`] says where, and [`Self::Left`] or [`Self::Dropped`]
+	/// ends it.
 	Entered(Vec<std::path::PathBuf>),
+	/// The drag is at this place in the window, in the coordinates of [`Events::PointerPosition`], which isn't sent during
+	/// a drag. A drop lands on the last one.
+	Moved { x: f32, y: f32 },
 	/// The drag left the window, or the user cancelled it.
 	Left,
 	/// The user dropped these files on the window. On Wayland, a quick drop can arrive without [`Self::Entered`].

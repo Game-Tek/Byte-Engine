@@ -1033,7 +1033,7 @@ pub struct Asset {
 }
 
 pub use handler::implementations::models::gltf::{
-	ModelMaterial, ModelMaterialBinding, ModelNode, ModelSource, PartProblem,
+	ModelMaterial, ModelMaterialBinding, ModelNode, ModelParameter, ModelSource, PartProblem,
 };
 pub use mounts::Mounts;
 pub use provenance::{BakeInput, Provenance};

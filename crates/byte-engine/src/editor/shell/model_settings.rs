@@ -9,14 +9,17 @@ use std::time::Duration;
 use resource_management::asset::handler::implementations::models::gltf::MESH_FILE_ASSET_TYPE;
 
 use super::resource_panels::list;
-use super::resource_field::resource_group;
-use super::{FIELD_KEY_WIDTH, Shell, ShellAction, docs, typing};
+use super::resource_field::{open_key, resource_group};
+use super::{FIELD_KEY_WIDTH, ResourceRow, Shell, ShellAction, docs, resource_row, typing};
 use crate::editor::kit;
-use crate::editor::kit::theme::{ERROR, FIELD_HEIGHT, MUTED, ROW_HEIGHT, SECTION_GAP, TEXT, TextRole};
+use crate::editor::kit::theme::{self, CONTROL_CORNER, ERROR, FIELD_HEIGHT, MUTED, ROW_HEIGHT, SECTION_GAP, SQUIRCLE, TEXT, TEXT_INSET, TextRole};
 use crate::editor::views::drawer;
 use crate::editor::views::model::{Control, Group, Model, Row, typed};
+use crate::editor::views::palette::{Kind, Scope};
+use crate::editor::views::variant::Kind as Holds;
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::{Anchor, Container, Position, Setup, Sizing, flow};
+use crate::ui::primitive::Events;
+use crate::ui::{Anchor, Animation, Container, Position, Setup, Sizing, Transform, flow};
 use crate::utils::RGBA;
 use crate::utils::r#async::{FutureExt as _, select};
 
@@ -26,6 +29,12 @@ pub(super) const CONTROL_WIDTH: f32 = 132.0;
 const RESET_WIDTH: f32 = 48.0;
 /// The gap between that button and the group's switch.
 const SWITCH_GAP: f32 = 4.0;
+/// The height of a material's card without its settings.
+const CARD_HEADER: f32 = 32.0;
+/// The most characters of a material's name that show.
+const CARD_NAME: usize = 15;
+/// The width of a material's menu.
+const MENU_WIDTH: f32 = 168.0;
 /// How long the button that removes an import waits for the click that confirms it.
 const CONFIRMS_WITHIN: Duration = Duration::from_secs(4);
 
@@ -95,6 +104,8 @@ async fn group_block(ctx: &mut EvaluationContext<Shell>, group: Group, width: f3
 			.component(async move |ctx| collapsing_rows(ctx, title, height, width).await)
 			.await;
 	} else {
+		// A material's card reaches past the rows.
+		rows.update_container(|c| c.clip(false)).await;
 		group_rows(&mut rows, title, width).await;
 	}
 	let Some(key) = group.reset else {
@@ -212,9 +223,175 @@ fn row_height(row: &Row) -> f32 {
 	}
 }
 
-/// One setting's row: its name, and a switch, a dropdown, a field, or, for what the model's file says, its text.
+/// One setting's row: a card for a material, and a line for the rest.
 async fn setting_row(ctx: &mut EvaluationContext<Shell>, row: Row, width: f32) {
-	let mut line = docs::labelled_row(ctx, &row.label, row.docs(), [width, row_height(&row)], width - CONTROL_WIDTH).await;
+	match row.control {
+		Control::Material => material_card(ctx, row, width).await,
+		_ => setting(ctx, row, width).await,
+	}
+}
+
+/// A material's card. Its header is the dropdown of what the material draws with, and the settings of an embedded variant
+/// show under it, on the same surface.
+async fn material_card(ctx: &mut EvaluationContext<Shell>, row: Row, width: f32) {
+	// It reaches past the rows on both sides, so what it holds stays in line with what's outside it.
+	let across = width + TEXT_INSET * 2.0;
+	let mut card = ctx
+		.element("card")
+		.container(|c| {
+			c.width(across.into())
+				.height(Sizing::fit())
+				.transform(Transform::identity().translate_x(-TEXT_INSET))
+				.corner_radius(CONTROL_CORNER + TEXT_INSET * 0.5)
+				.corner_exponent(SQUIRCLE)
+				.clip(true)
+				.flow(flow::column)
+				.style(theme::card())
+		})
+		.await;
+	let mut header = card
+		.element("header")
+		.container(|c| c.width(across.into()).height(CARD_HEADER.into()).flow(flow::centered_row))
+		.await;
+	let (id, name) = (card.id(), row.path.last().cloned().unwrap_or_default());
+	ctx.with(move |shell: &mut Shell| {
+		shell.cards.retain(|(material, _)| *material != name);
+		shell.cards.push((name, id));
+	})
+	.await;
+	let path = row.path.clone();
+	card.element("settings")
+		.component(async move |ctx| held_rows(ctx, path, width).await)
+		.await;
+
+	// The name takes what it needs of the header, up to what leaves room for the longest of the editor's own values.
+	let name = kit::shortened(&row.label, CARD_NAME).into_owned();
+	let taken = docs::DOT_ROOM + kit::value_width(&name);
+	let label = row.label.clone();
+	let select = kit::Select::header(&mut header, "well", CARD_HEADER, across - taken - TEXT_INSET, |c| {
+		c.label(label)
+	})
+	.await;
+	let of = row.clone();
+	open_key(&mut header, &row.label, kit::Look::Quiet(TEXT), Kind::Variant, move |shell| {
+		model(shell)?.resource(&of)
+	})
+	.await;
+	let mut over = header
+		.element("name")
+		.container(|c| {
+			c.absolute_position(TEXT_INSET, 0.0)
+				.width(taken.into())
+				.height(Sizing::full())
+				.flow(flow::centered_row)
+		})
+		.await;
+	docs::row_name(&mut over, &name, docs::Named::Entry, row.docs()).await;
+	dropdown(ctx, &mut header, &row, select).await;
+}
+
+/// The rows that the one at `path` holds.
+fn held<'a>(shell: &'a Shell, path: &[String]) -> &'a [Row] {
+	let mut rows = model(shell)
+		.into_iter()
+		.flat_map(|model| &model.groups)
+		.flat_map(|group| &group.rows);
+	rows.find(|row| row.path == path).map_or(&[], |row| &row.rows)
+}
+
+/// The rows that the one at `path` holds, under a line that parts them from it, which slide open and closed as it gets
+/// some and loses them.
+async fn held_rows(ctx: &mut EvaluationContext<Shell>, path: Vec<String>, width: f32) {
+	let gap = kit::BLOCK_GAP as f32;
+	let of = path.clone();
+	let mut tall = ctx.proactive(move |shell: &Shell| {
+		let rows = held(shell, &of);
+		let gaps = if rows.is_empty() { 0.0 } else { gap };
+		gaps + rows.iter().map(|row| row_height(row) + gap).sum::<f32>()
+	});
+	let first = *tall.next().await;
+	let mut frame = ctx
+		.element("frame")
+		.container(|c| {
+			c.width((width + TEXT_INSET * 2.0).into())
+				.height(first.into())
+				.padding(TEXT_INSET, gap)
+				.clip(true)
+				.flow(flow::column_with_gap(kit::BLOCK_GAP))
+		})
+		.await;
+	frame
+		.element("line")
+		.container(|c| {
+			c.absolute_position(0.0, 0.0)
+				.width((width + TEXT_INSET * 2.0).into())
+				.height(2.0.into())
+				.style(theme::groove())
+		})
+		.await;
+	frame
+		.each_by(
+			move |shell: &Shell| held(shell, &path),
+			|row: &Row| (row.path.clone(), row.control),
+			async move |ctx, row| setting(ctx, row, width).await,
+		)
+		.await;
+	let id = frame.id();
+	let height = ctx
+		.animation(Animation::new(first, drawer::following()), move |frame, v| {
+			frame.update_container(id, |c| c.height(v.current.into()));
+		})
+		.await;
+	loop {
+		let tall = *tall.next().await;
+		height.set_target(tall).await;
+	}
+}
+
+/// Who gave `row` its name.
+fn named(row: &Row) -> docs::Named {
+	match row.control {
+		_ if row.is_entry() => docs::Named::Entry,
+		Control::Parameter(_) => docs::Named::File,
+		_ => docs::Named::Setting,
+	}
+}
+
+/// A setting's name, and a switch, a dropdown, a field, a button, or, for what the model's file says, its text.
+async fn setting(ctx: &mut EvaluationContext<Shell>, row: Row, width: f32) {
+	if let Control::Parent | Control::Parameter(Holds::Texture) = row.control {
+		let shown = ResourceRow {
+			label: &row.label,
+			named: named(&row),
+			page: row.docs(),
+			field: &row.label,
+			width,
+			field_width: CONTROL_WIDTH,
+			kind: row.resource().unwrap_or(Kind::Variant),
+			missing: |_| "–",
+		};
+		let of = row.clone();
+		let scope = match row.control {
+			Control::Parent => Scope::Parent(row.path.clone()),
+			_ => Scope::Textures(row.path.clone()),
+		};
+		return resource_row(
+			ctx,
+			shown,
+			move |shell| model(shell)?.resource(&of),
+			move |_| Some(scope.clone()),
+		)
+		.await;
+	}
+	let mut line = docs::named_row(
+		ctx,
+		&row.label,
+		named(&row),
+		row.docs(),
+		[width, row_height(&row)],
+		width - CONTROL_WIDTH,
+	)
+	.await;
 	match row.control {
 		Control::Switch | Control::Block | Control::Hull => {
 			let mut control = line
@@ -242,8 +419,27 @@ async fn setting_row(ctx: &mut EvaluationContext<Shell>, row: Row, width: f32) {
 			kit::label(&mut control, "text", text, TextRole::Label).await;
 			std::future::pending::<()>().await;
 		}
-		Control::Decided(_) | Control::Choice(..) | Control::Coverage | Control::Material => dropdown(ctx, &mut line, &row).await,
+		Control::Decided(_) | Control::Choice(..) | Control::Coverage => {
+			let label = row.label.clone();
+			let select = kit::Select::declare(&mut line, "well", CONTROL_WIDTH, true, |c| c.label(label)).await;
+			dropdown(ctx, &mut line, &row, select).await;
+		}
 		_ => field(ctx, &mut line, &row).await,
+	}
+}
+
+/// Opens the menu of the material `row` names, if it has an embedded variant, which can become an asset of its own.
+async fn material_menu(line: &mut EvaluationContext<Shell>, row: &Row) {
+	let of = row.clone();
+	let embeds = line
+		.with(move |shell: &mut Shell| model(shell).is_some_and(|model| model.embeds(&of)))
+		.await;
+	if embeds
+		&& kit::menu(line, MENU_WIDTH, &["Use in other meshes"], typing).await.is_some()
+		&& let Some(material) = row.path.get(1).cloned()
+	{
+		line.with(move |shell: &mut Shell| shell.queue(ShellAction::HoistMaterial(material)))
+			.await;
 	}
 }
 
@@ -336,18 +532,24 @@ async fn field(ctx: &mut EvaluationContext<Shell>, line: &mut EvaluationContext<
 	}
 }
 
-/// The dropdown of a setting that takes one of a few values. A material's lists the variants there are each time it's
-/// asked, so one made since the window opened is among them.
-async fn dropdown(ctx: &mut EvaluationContext<Shell>, line: &mut EvaluationContext<Shell>, row: &Row) {
-	let label = row.label.clone();
-	let mut group = resource(line, row).await;
-	let (framed, width, parent) = place(line, &mut group);
-	let mut field = kit::Select::declare(parent, "well", width, framed, move |c| c.label(label)).await;
+/// Follows `field`, the dropdown in `line` of a setting that takes one of a few values. A material's lists the variants
+/// there are each time it's asked, so one made since the window opened is among them, and a right click on its name opens
+/// its menu.
+async fn dropdown(
+	ctx: &mut EvaluationContext<Shell>,
+	line: &mut EvaluationContext<Shell>,
+	row: &Row,
+	mut field: kit::Select<Shell>,
+) {
 	let mut shown = None;
 	let mut changed = ctx.proactive(revision);
 	loop {
 		let asked = select! {
 			asked = field.asked() => Some(asked),
+			_ = line.on(Events::MenuRequested) => {
+				material_menu(line, row).await;
+				None
+			},
 			_ = changed.next() => None,
 		};
 		if let Some(asked) = asked {
@@ -404,7 +606,12 @@ async fn value(ctx: &mut EvaluationContext<Shell>, row: &Row) -> Option<(String,
 	ctx.with(move |shell: &mut Shell| {
 		let model = model(shell)?;
 		// A new set has no value of its own yet.
-		let own = of.control != Control::NewHull && model.owns(&of.path);
+		let own = match of.control {
+			Control::NewHull => false,
+			// The editor's own words for the other ways to draw stand back behind the material's name.
+			Control::Material => model.resource(&of).is_some(),
+			_ => model.owns(&of.path),
+		};
 		Some((model.text(&of), if own { TEXT } else { MUTED }))
 	})
 	.await
@@ -429,9 +636,9 @@ async fn footer(ctx: &mut EvaluationContext<Shell>, width: f32) {
 			})
 			.await;
 		let line = match (waiting, saved) {
-			(true, _) => format!("Not saved in {file} yet"),
+			(true, _) => "Unsaved changes".to_owned(),
 			(false, true) => format!("Saved in {file}"),
-			(false, false) => format!("Defaults; a change creates {file}"),
+			(false, false) => "Default settings".to_owned(),
 		};
 		text.update_text(|t| t.content(line)).await;
 	}

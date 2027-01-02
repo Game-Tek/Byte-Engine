@@ -12,8 +12,8 @@ pub(crate) const MATERIAL_BINDINGS_DOCS_PATH: &str = "reference/assets#material-
 /// The key that binds every material of a model without a key of its own.
 const ANY_MATERIAL_KEY: &str = "*";
 
-/// The fields of an inline variant that replace the parent material's coverage settings.
-const COVERAGE_FIELDS: [&str; 3] = ["alpha_mode", "alpha_cutoff", "double_sided"];
+/// The fields of an inline variant that replace the parent material's settings of the same names.
+pub(crate) const SURFACE_FIELDS: [&str; 4] = ["alpha_mode", "alpha_cutoff", "double_sided", "displacement_bound"];
 
 /// The `MaterialBinding` enum is what a model sidecar binds one container material to. glTF and FBX importers read it
 /// with [`material_binding`] and turn it into a [`super::MaterialSource`].
@@ -43,9 +43,9 @@ pub(crate) struct ParentRule {
 	pub(crate) requires: Vec<String>,
 	/// The parent material's asset ID.
 	pub(crate) parent: String,
-	/// `alpha_mode`, `alpha_cutoff`, and `double_sided`: the block's, replaced field by field by the rule's. Read with
-	/// the `.bema` variant rules, so a field left out keeps the parent's value.
-	pub(crate) coverage: Value,
+	/// The [`SURFACE_FIELDS`]: the block's, replaced field by field by the rule's. Read with the `.bema` variant rules, so
+	/// a field left out keeps the parent's value.
+	pub(crate) surface: Value,
 }
 
 /// The `BindingValue` enum is one variable of an [`InlineBinding`].
@@ -136,7 +136,7 @@ fn binding_entry<'a, 'b>(spec: Option<&'a Value>, name: Option<&'b str>) -> Opti
 fn inline_binding(key: &str, entry: &Map<String, Value>, scope: &TemplateScope<'_>) -> Result<InlineBinding, String> {
 	reject_unknown_fields(entry, &["asset", "parent", "select", "variables"])?;
 
-	let coverage = coverage_fields(entry, &Map::new());
+	let surface = surface_fields(entry, &Map::new());
 
 	let rules = match (field(entry, "select"), field(entry, "parent")) {
 		(Some(select), _) => {
@@ -148,14 +148,14 @@ fn inline_binding(key: &str, entry: &Map<String, Value>, scope: &TemplateScope<'
 				.iter()
 				.enumerate()
 				.map(|(index, rule)| {
-					parent_rule(rule, &coverage, scope).map_err(|problem| format!("rule {index} of `select` {problem}"))
+					parent_rule(rule, &surface, scope).map_err(|problem| format!("rule {index} of `select` {problem}"))
 				})
 				.collect::<Result<Vec<_>, _>>()?
 		}
 		(None, Some(parent)) => vec![ParentRule {
 			requires: Vec::new(),
 			parent: parent_id(parent, scope)?,
-			coverage: Value::Object(coverage),
+			surface: Value::Object(surface),
 		}],
 		(None, None) => {
 			return Err("has neither `asset`, `parent`, nor `select`. The most likely cause is a binding that lists only `variables`. Add the `parent` material's asset ID.".to_string());
@@ -195,9 +195,9 @@ fn field<'a>(object: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
 	object.get(name).filter(|value| !value.is_null())
 }
 
-/// Fails with the first field of `object` that is neither one of `allowed` nor a coverage field.
+/// Fails with the first field of `object` that is neither one of `allowed` nor a surface field.
 fn reject_unknown_fields(object: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
-	let allowed = allowed.iter().chain(&COVERAGE_FIELDS);
+	let allowed = allowed.iter().chain(&SURFACE_FIELDS);
 	match object.keys().find(|key| !allowed.clone().any(|allowed| allowed == key)) {
 		None => Ok(()),
 		Some(unknown) => Err(format!(
@@ -207,7 +207,7 @@ fn reject_unknown_fields(object: &Map<String, Value>, allowed: &[&str]) -> Resul
 	}
 }
 
-/// Reads one rule of `select`, whose coverage fields replace `block`'s.
+/// Reads one rule of `select`, whose surface fields replace `block`'s.
 fn parent_rule(rule: &Value, block: &Map<String, Value>, scope: &TemplateScope<'_>) -> Result<ParentRule, String> {
 	let rule = rule
 		.as_object()
@@ -230,19 +230,19 @@ fn parent_rule(rule: &Value, block: &Map<String, Value>, scope: &TemplateScope<'
 	Ok(ParentRule {
 		requires,
 		parent: parent_id(parent, scope)?,
-		coverage: Value::Object(coverage_fields(rule, block)),
+		surface: Value::Object(surface_fields(rule, block)),
 	})
 }
 
-/// Returns `block`'s coverage fields replaced by those `fields` holds.
-fn coverage_fields(fields: &Map<String, Value>, block: &Map<String, Value>) -> Map<String, Value> {
-	let mut coverage = block.clone();
-	for field in COVERAGE_FIELDS {
+/// Returns `block`'s surface fields replaced by those `fields` holds.
+fn surface_fields(fields: &Map<String, Value>, block: &Map<String, Value>) -> Map<String, Value> {
+	let mut surface = block.clone();
+	for field in SURFACE_FIELDS {
 		if let Some(value) = self::field(fields, field) {
-			coverage.insert(field.to_string(), value.clone());
+			surface.insert(field.to_string(), value.clone());
 		}
 	}
-	coverage
+	surface
 }
 
 /// Expands a `parent` template into the parent material's asset ID.
@@ -436,12 +436,12 @@ mod tests {
 				ParentRule {
 					requires: vec!["opacity".to_string()],
 					parent: "masked.bema".to_string(),
-					coverage: serde_json::json!({ "double_sided": true, "alpha_cutoff": 0.3 }),
+					surface: serde_json::json!({ "double_sided": true, "alpha_cutoff": 0.3 }),
 				},
 				ParentRule {
 					requires: Vec::new(),
 					parent: "MatID_1.bema".to_string(),
-					coverage: serde_json::json!({ "double_sided": false }),
+					surface: serde_json::json!({ "double_sided": false }),
 				},
 			]
 		);

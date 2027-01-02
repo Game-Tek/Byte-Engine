@@ -201,6 +201,7 @@
     "alphaMode": { "enum": ["Opaque", "Mask", "Blend"], "description": "Replaces the parent's alpha mode. Left out, the parent's applies." },
     "alphaCutoff": { "type": "number", "minimum": 0, "maximum": 1, "description": "Replaces the parent's cutoff for Mask. Left out, the parent's applies." },
     "doubleSided": { "type": "boolean", "description": "Replaces the parent's sidedness. Left out, the parent's applies." },
+    "displacementBound": { "type": "number", "minimum": 0, "description": "Replaces the parent's longest displacement offset, in meters. Left out, the parent's applies." },
     "materialBinding": {
       "oneOf": [
         {
@@ -213,7 +214,7 @@
         },
         {
           "type": "object",
-          "description": "An inline variant, stored as <model id>#materials/<material>.variant.",
+          "description": "An embedded variant, stored as <model id>#materials/<material>.variant.",
           "properties": {
             "parent": { "$ref": "#/$defs/template", "description": "The parent material's asset ID." },
             "select": {
@@ -228,7 +229,8 @@
                   "parent": { "$ref": "#/$defs/template" },
                   "alpha_mode": { "$ref": "#/$defs/alphaMode" },
                   "alpha_cutoff": { "$ref": "#/$defs/alphaCutoff" },
-                  "double_sided": { "$ref": "#/$defs/doubleSided" }
+                  "double_sided": { "$ref": "#/$defs/doubleSided" },
+                  "displacement_bound": { "$ref": "#/$defs/displacementBound" }
                 },
                 "additionalProperties": false
               }
@@ -247,7 +249,8 @@
             },
             "alpha_mode": { "$ref": "#/$defs/alphaMode" },
             "alpha_cutoff": { "$ref": "#/$defs/alphaCutoff" },
-            "double_sided": { "$ref": "#/$defs/doubleSided" }
+            "double_sided": { "$ref": "#/$defs/doubleSided" },
+            "displacement_bound": { "$ref": "#/$defs/displacementBound" }
           },
           "anyOf": [{ "required": ["parent"] }, { "required": ["select"] }],
           "additionalProperties": false

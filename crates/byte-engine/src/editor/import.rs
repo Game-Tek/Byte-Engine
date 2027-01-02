@@ -8,8 +8,9 @@
 //!
 //! A model then hangs from the pointer, ready to place, or its settings open in a window the palette grows into.
 //!
-//! Textures dropped on a variant's window go the same way in that window's palette. Instead of placing anything, it ends
-//! by offering to [update](Step::Update) the variant with those whose names match its parameters.
+//! Textures dropped on the window of a variant, or on a material's card in a mesh's, go the same way in that
+//! window's palette. Instead of placing anything, it ends by offering to [update](Step::Update) the material with those
+//! whose names match its parameters.
 
 use std::path::{Path, PathBuf};
 
@@ -52,11 +53,25 @@ pub(crate) struct Added {
 	classes: &'static [&'static str],
 }
 
-/// The `Fit` struct is a parameter of the variant that textures were dropped on, and the one its name matches, which the
-/// user can leave out before the variant is updated.
+/// The `Dragged` struct remembers the files dragged over a window until they leave it or are dropped, so what takes them
+/// can follow the pointer.
+pub(super) struct Dragged {
+	/// The resource window, or `None` for the main one.
+	window: Option<Handle>,
+	/// Those the window takes.
+	files: Vec<PathBuf>,
+	/// Where the pointer is, once the platform said so.
+	at: Option<UiPoint>,
+}
+
+/// The `Fit` struct pairs a parameter of the material that textures were dropped on with the texture its name matches,
+/// which the user can leave out before the material is updated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Fit {
-	parameter: String,
+	/// Where [`texture_edit`] sets it.
+	path: Vec<String>,
+	/// What the user knows it by.
+	label: String,
 	/// The texture's asset ID.
 	texture: String,
 	included: bool,
@@ -287,6 +302,7 @@ impl Import {
 	pub(super) fn new(window: Option<Handle>, dropped: Vec<PathBuf>) -> Self {
 		Self {
 			window,
+			material: None,
 			dropped,
 			files: Vec::new(),
 			assets: Vec::new(),
@@ -345,12 +361,19 @@ impl Import {
 		matches!(self.step, Step::Taken { .. })
 	}
 
+	/// `count` of what's being added, as textures when it's nothing else.
+	fn counted(&self, count: usize) -> String {
+		let textures = self.assets.iter().all(|asset| is_texture(asset.plan.file()));
+		let what = if textures { "texture" } else { "asset" };
+		format!("{count} {what}{}", if count == 1 { "" } else { "s" })
+	}
+
 	/// Names what's being added: the one asset, or how many they are.
 	fn what(&self) -> String {
 		let mut included = self.assets.iter().filter(|asset| asset.included);
 		match (included.next(), included.count()) {
 			(Some(asset), 0) => asset.plan.name(),
-			(_, more) => format!("{} assets", more + 1),
+			(_, more) => self.counted(more + 1),
 		}
 	}
 
@@ -360,7 +383,7 @@ impl Import {
 			Step::Related => format!("Import the files that belong to {} too?", what(&self.dropped)),
 			Step::Overview => match &self.assets[..] {
 				[asset] => format!("{} · {}", self.what(), holds(&asset.check.holds, asset.check.bytes)),
-				assets => format!("Found {} assets", assets.len()),
+				assets => format!("Found {}", self.counted(assets.len())),
 			},
 			Step::Asset(index) => self.assets[*index].plan.name(),
 			Step::Name(index) => format!("Type a name for {}", file_name(self.assets[*index].plan.file())),
@@ -384,7 +407,7 @@ impl Import {
 				_ => format!("{} files already exist in {}", taken.len(), place(&self.folder)),
 			},
 			Step::Place(_) => "Choose what to place in the scene".to_owned(),
-			Step::Update(_) => "Update the variant with the new textures?".to_owned(),
+			Step::Update(_) => "Use the new textures on this material?".to_owned(),
 			_ => format!("Choose a folder for {}, or type a new one", self.what()),
 		}
 	}
@@ -568,17 +591,17 @@ pub(super) fn choices(import: &Import) -> Vec<Entry> {
 				let detail = if fit.included {
 					file_name(Path::new(&fit.texture))
 				} else {
-					"Keep the current one".into()
+					"Keep current".into()
 				};
-				row(&fit.parameter, detail, Answer::Fit(index))
+				row(&fit.label, detail, Answer::Fit(index))
 			};
-			let mut rows = vec![row("Leave it as it is", "The textures stay in your project", Answer::Skip)];
+			let mut rows = vec![row("Keep the current textures", "", Answer::Skip)];
 			rows.extend(fits.iter().enumerate().map(fit));
 			// First, so Enter alone updates it, while there's something to update.
 			match fits.iter().filter(|fit| fit.included).count() {
 				0 => {}
-				1 => rows.insert(0, row("Update 1 parameter", "", Answer::Update)),
-				count => rows.insert(0, row(format!("Update {count} parameters"), "", Answer::Update)),
+				1 => rows.insert(0, row("Use 1 texture", "", Answer::Update)),
+				count => rows.insert(0, row(format!("Use {count} textures"), "", Answer::Update)),
 			}
 			rows
 		}
@@ -604,7 +627,7 @@ fn overview(import: &Import) -> Vec<Entry> {
 			}
 			[_] if import.assets.len() == 1 => rows.push(row("Import", "", Answer::Start(Then::Open))),
 			_ => {
-				let label = format!("Import {} asset{}", included.len(), plural(included.len()));
+				let label = format!("Import {}", import.counted(included.len()));
 				rows.push(row(label, "", Answer::Start(Then::Place)));
 			}
 		},
@@ -662,19 +685,29 @@ impl EditorState {
 		self.ask(engine, import);
 	}
 
-	/// Follows files dragged over `window`, the main one or a variant's, which takes only textures: the palette opens over
-	/// all of it until they leave or are dropped, and a drop starts adding those the project takes.
+	/// Follows files dragged over `window`, the main one or a resource's, which takes only textures for its materials. The
+	/// palette opens where they can be dropped until they leave, and a drop starts adding those the project takes.
 	///
 	/// What a step needs is asked for as the palette starts to slide or resize to it, so the motion covers the wait.
 	pub(super) fn follow_files(&mut self, engine: &mut Engine<Shell>, window: Option<Handle>, event: FileEvents) {
-		engine.ctx_mut().dropping = None;
+		let aimed = engine.ctx_mut().dropping.take();
 		// A drop can still arrive as the editor closes.
 		if !engine.ctx().layers.open() {
+			self.dragged = None;
 			return;
 		}
+		if let FileEvents::Moved { x, y } = event {
+			if let Some(dragged) = &mut self.dragged {
+				dragged.at = Some(UiPoint::new(x, y));
+				engine.ctx_mut().dropping = aimed;
+				self.aim_drop(engine);
+			}
+			return;
+		}
+		self.dragged = None;
 		let entered = matches!(event, FileEvents::Entered(_));
 		let mut files = match event {
-			FileEvents::Left => return,
+			FileEvents::Left | FileEvents::Moved { .. } => return,
 			FileEvents::Entered(files) | FileEvents::Dropped(files) => files,
 		};
 		// The drop area shares the palette with the current import. Keep its choices visible during a drag.
@@ -691,18 +724,36 @@ impl EditorState {
 		files.retain(|file| (window.is_none() || can_hold_textures(file)) && self.importable(file));
 		if entered {
 			self.preparing.list_folders(&self.inspector);
-			engine.ctx_mut().dropping = Some(if self.imports.as_ref().is_some_and(Vec::is_empty) {
-				Dropping {
-					title: "Can't add files here".to_owned(),
-					detail: "This build has no asset folder".to_owned(),
-					taken: false,
-				}
-			} else {
-				dropping(&files, window.is_some())
-			});
+			self.dragged = Some(Dragged { window, files, at: None });
+			self.aim_drop(engine);
 			return;
 		}
-		if files.is_empty() && window.is_some() {
+		// Only a card that was seen to take the files does.
+		let material = aimed.and_then(|aimed| Some(aimed.card?.0));
+		let model = engine.ctx().layers.mesh().and_then(|mesh| mesh.model.as_ref());
+		let row = material
+			.as_deref()
+			.zip(model)
+			.and_then(|(material, model)| Some((model, model.material_row(material)?)));
+		// Other meshes may draw with a variant asset too, so a drop on this one leaves it.
+		if let Some((model, row)) = row
+			&& let Some(variant) = model.resource(row)
+		{
+			let name = views::palette::resource_name(variant).into_owned();
+			toast_failure(
+				engine,
+				&format!(
+					"Nothing was added. {name} may be in use on other meshes too. Drop the textures on its own window, or pick Embedded variant for this material first."
+				),
+			);
+			return;
+		}
+		if window.is_some() && material.is_none() && texture_parameters(engine.ctx()).is_empty() {
+			toast_failure(
+				engine,
+				"Nothing was added. The most likely cause is a drop beside the mesh's materials. Drop the textures on a material's card.",
+			);
+		} else if files.is_empty() && window.is_some() {
 			toast_failure(engine, NO_TEXTURES);
 		} else if files.is_empty() {
 			toast_failure(
@@ -710,13 +761,85 @@ impl EditorState {
 				"Nothing was added. The most likely cause is a type of file the project doesn't bake. Add a model, image, video, sound, or font.",
 			);
 		} else {
+			// The textures go to parameters, so a material drawn as its original gets its own now. They're read from its parent
+			// while the user looks the import over.
+			if let Some(edit) = row.and_then(|(model, row)| model.embedding(row)) {
+				engine.ctx_mut().queue(shell::ShellAction::EditSetting(edit));
+			}
 			self.preparing.check(&self.inspector, window, &files);
-			self.ask(engine, Import::new(window, files));
+			let import = Import {
+				material,
+				..Import::new(window, files)
+			};
+			self.ask(engine, import);
+		}
+	}
+
+	/// Whether files are dragged over the resource window `window`.
+	pub(super) fn drags_over(&self, window: Handle) -> bool {
+		self.dragged.as_ref().is_some_and(|dragged| dragged.window == Some(window))
+	}
+
+	/// Shows in the window of `engine`, which the dragged files are over, what a drop does where they are now: over a mesh,
+	/// the card of the nearest material takes them.
+	pub(super) fn aim_drop(&self, engine: &mut Engine<Shell>) {
+		let Some(Dragged { window, files, at }) = &self.dragged else {
+			return;
+		};
+		let refused = |title: &str, detail: String| Dropping {
+			title: title.to_owned(),
+			detail,
+			taken: false,
+			card: None,
+		};
+		let shell = engine.ctx();
+		let model = shell.layers.mesh().and_then(|mesh| mesh.model.as_ref());
+		let rows = || {
+			shell
+				.cards
+				.iter()
+				.filter_map(|(name, id)| Some((model?.material_row(name)?, *id)))
+		};
+		let now = if self.imports.as_ref().is_some_and(Vec::is_empty) {
+			refused("Can't add files here", "This build has no asset folder".to_owned())
+		} else if let Some(first) = rows().next().map(|(_, id)| id) {
+			let seen = rows().filter_map(|(row, id)| Some((row, engine.geometry(id)?.display, engine.visible_center(id)?)));
+			// The pointer is told apart from a card by how far it is from its box, not its middle, as cards differ in height.
+			let pointer = at.map(|at| pointer_layout_position(shell, at));
+			let nearest = seen.min_by(|(_, a, _), (_, b, _)| distance(*a, pointer).total_cmp(&distance(*b, pointer)));
+			let Some((row, card, _)) = nearest else {
+				// It's scrolled out of its list, or its drawer is still on its way.
+				engine.play(InteractionStep::Reveal(first));
+				return;
+			};
+			let model = model.expect("A material's row is a model's.");
+			let mut dropping = match model.resource(row) {
+				_ if files.is_empty() => dropping(files, true),
+				Some(variant) => refused(
+					"Can't drop here",
+					format!("Open {} to change its textures", views::palette::resource_name(variant)),
+				),
+				None => Dropping {
+					title: format!("Drop {}", textures(files)),
+					detail: format!("Use them on {}", row.label),
+					taken: true,
+					card: None,
+				},
+			};
+			dropping.card = Some((row.path.last().cloned().unwrap_or_default(), card));
+			dropping
+		} else if window.is_some() && texture_parameters(shell).is_empty() {
+			refused("Can't add files here", "Drop them on the main window".to_owned())
+		} else {
+			dropping(files, window.is_some())
+		};
+		if engine.ctx().dropping.as_ref() != Some(&now) {
+			engine.ctx_mut().dropping = Some(now);
 		}
 	}
 
 	/// Asks for files the project takes in the system's file dialog. The answer arrives as a drop on the window in use when
-	/// it's a variant's, which offers only textures, and on the main one otherwise; see [`Self::follow_files`].
+	/// it has a material to give them to, which offers only textures, and on the main one otherwise; see [`Self::follow_files`].
 	pub(super) fn pick_files(&mut self, engine: &mut Engine<Shell>) {
 		if self.imports.as_ref().is_some_and(Vec::is_empty) {
 			toast_failure(
@@ -727,7 +850,7 @@ impl EditorState {
 		}
 		// Until the types are known it offers every file, as reading the picked one tells whether it can be added.
 		let mut extensions = self.imports.clone().unwrap_or_default();
-		let window = self.active_window.filter(|_| engine.ctx().layers.variant().is_some());
+		let window = self.active_window.filter(|_| !texture_parameters(engine.ctx()).is_empty());
 		if window.is_some() {
 			extensions.retain(|extension| can_hold_textures(&Path::new("file").with_extension(extension)));
 		}
@@ -819,9 +942,9 @@ impl EditorState {
 			}
 			return;
 		}
-		if let Some(variant) = engine.ctx().layers.variant().filter(|_| import.window.is_some()) {
+		if let Some(id) = edited(engine.ctx()).filter(|_| import.window.is_some()) {
 			// Beside what draws with them.
-			import.folder = folder(&variant.id).to_owned();
+			import.folder = folder(id).to_owned();
 		} else if !self.persistent.import_folder.is_empty() {
 			import.folder = self.persistent.import_folder.clone();
 		}
@@ -950,7 +1073,7 @@ impl EditorState {
 				let waiting = waiting.clone();
 				return self.add(engine, import, waiting, answer == Answer::Replace);
 			}
-			(Answer::Update, Step::Update(fits)) => return self.update_variant(engine, import.window, fits),
+			(Answer::Update, Step::Update(fits)) => return self.update_material(engine, import.window, fits),
 			(Answer::Fit(index), _) => {
 				if let Step::Update(fits) = &mut import.step {
 					fits[index].included = !fits[index].included;
@@ -1148,20 +1271,13 @@ impl EditorState {
 			}
 		}
 		let Some(mut import) = waited else { return };
-		if let Some(variant) = engine.ctx().layers.variant().filter(|_| import.window.is_some()) {
+		if import.window.is_some() {
 			let textures: Vec<_> = baked.iter().map(|(id, _)| PathBuf::from(id)).collect();
-			let parameters: Vec<_> = (variant.parameters.iter())
-				.filter(|parameter| parameter.kind == views::variant::Kind::Texture)
-				.map(|parameter| parameter.name.as_str())
-				.collect();
-			let fits: Vec<_> = fit_textures(&parameters, &textures)
-				.into_iter()
-				.map(|(index, texture)| Fit {
-					parameter: parameters[index].to_owned(),
-					texture: texture.to_string_lossy().into_owned(),
-					included: true,
-				})
-				.collect();
+			let mut parameters = texture_parameters(engine.ctx());
+			if import.material.is_some() {
+				parameters.retain(|parameter| parameter.material == import.material);
+			}
+			let fits = fits(&parameters, &textures);
 			if !fits.is_empty() {
 				import.step = Step::Update(fits);
 				self.ask(engine, import);
@@ -1181,13 +1297,18 @@ impl EditorState {
 		}
 	}
 
-	/// Gives the included textures of `fits` to the variant that `engine` shows in `window`, and writes it once.
-	fn update_variant(&mut self, engine: &mut Engine<Shell>, window: Option<Handle>, fits: &[Fit]) {
+	/// Gives the included textures of `fits` to the variant that `engine` shows in `window`, and writes it once, or to the
+	/// materials of its mesh, whose settings wait for the user to bake them.
+	fn update_material(&mut self, engine: &mut Engine<Shell>, window: Option<Handle>, fits: &[Fit]) {
+		let fits = fits.iter().filter(|fit| fit.included);
 		let Some(variant) = engine.ctx_mut().layers.variant_mut() else {
+			for fit in fits {
+				let action = texture_edit(engine.ctx(), fit.path.clone(), fit.texture.clone());
+				engine.ctx_mut().queue(action);
+			}
 			return;
 		};
-		let sources =
-			(fits.iter().filter(|fit| fit.included)).map(|fit| variant.set(&fit.parameter, fit.texture.as_str().into()));
+		let sources = fits.map(|fit| variant.set(&fit.label, fit.texture.as_str().into()));
 		if let Some(source) = sources.last() {
 			let id = variant.id.clone();
 			self.save_variant(window, &id, &source);
@@ -1256,6 +1377,98 @@ fn holds(held: &[Held], bytes: u64) -> String {
 /// Why a drop on a variant's window adds nothing.
 const NO_TEXTURES: &str = "Nothing was added. The most likely cause is a drop without textures. Drop PNG, JPEG, or EXR files.";
 
+/// The asset ID of the variant or the mesh that `shell` shows, which draws with the textures picked there.
+fn edited(shell: &Shell) -> Option<&str> {
+	let variant = shell.layers.variant().map(|variant| variant.id.as_str());
+	variant.or_else(|| Some(shell.layers.mesh()?.id.as_str()))
+}
+
+/// How far `point` is from `card`, and 0 in it or before the point is known.
+fn distance(card: crate::ui::Geometry, point: Option<[f32; 2]>) -> f32 {
+	let Some([x, y]) = point else { return 0.0 };
+	let past = |at: f32, start: f32, size: f32| (start - at).max(at - start - size).max(0.0);
+	past(x, card.x(), card.width()).hypot(past(y, card.y(), card.height()))
+}
+
+/// Says how many textures `files` are, or names the one.
+fn textures(files: &[PathBuf]) -> String {
+	match files {
+		[_] => "this texture".to_owned(),
+		_ => format!("{} textures", files.len()),
+	}
+}
+
+/// The `TextureParameter` struct is a texture parameter that `shell` shows, for dropped textures to go to.
+struct TextureParameter {
+	/// The mesh's material that has it, or `None` for a variant's own.
+	material: Option<String>,
+	name: String,
+	/// Where [`texture_edit`] sets it.
+	path: Vec<String>,
+}
+
+/// The texture parameters of the variant that `shell` shows, or of the variants its mesh's settings embed.
+fn texture_parameters(shell: &Shell) -> Vec<TextureParameter> {
+	if let Some(variant) = shell.layers.variant() {
+		let textures = variant
+			.parameters
+			.iter()
+			.filter(|parameter| parameter.kind == views::variant::Kind::Texture);
+		let own = |parameter: &views::variant::Parameter| TextureParameter {
+			material: None,
+			name: parameter.name.clone(),
+			path: vec![parameter.name.clone()],
+		};
+		return textures.map(own).collect();
+	}
+	let model = shell.layers.mesh().and_then(|mesh| mesh.model.as_ref());
+	let rows = model.into_iter().flat_map(|model| model.texture_rows());
+	rows.map(|row| TextureParameter {
+		material: row.path.get(1).cloned(),
+		name: row.label.clone(),
+		path: row.path.clone(),
+	})
+	.collect()
+}
+
+/// The action that gives the texture parameter at `path` the texture `id`: one of the open variant's, by its name, or one
+/// that the open mesh's settings hold.
+pub(super) fn texture_edit(shell: &Shell, mut path: Vec<String>, id: String) -> shell::ShellAction {
+	match path.pop() {
+		Some(name) if shell.layers.variant().is_some() => shell::ShellAction::EditVariant(name, id.into()),
+		name => {
+			path.extend(name);
+			shell::ShellAction::EditSetting((path, Some(id.into())))
+		}
+	}
+}
+
+/// The `parameters` that `textures` fit by their names. Of several materials, each takes only those named after it, since
+/// nothing else tells whose a texture is.
+fn fits(parameters: &[TextureParameter], textures: &[PathBuf]) -> Vec<Fit> {
+	let several = parameters
+		.iter()
+		.any(|parameter| parameter.material != parameters[0].material);
+	parameters
+		.chunk_by(|a, b| a.material == b.material)
+		.flat_map(|of| {
+			let material = of[0].material.as_deref().filter(|_| several);
+			let plain = |name: &str| name.to_lowercase().replace([' ', '-', '.'], "_");
+			let named =
+				|texture: &&PathBuf| material.is_none_or(|material| plain(&file_name(texture)).contains(&plain(material)));
+			let textures: Vec<_> = textures.iter().filter(named).cloned().collect();
+			let names: Vec<_> = of.iter().map(|parameter| parameter.name.as_str()).collect();
+			let fits = fit_textures(&names, &textures).into_iter().map(|(index, texture)| Fit {
+				path: of[index].path.clone(),
+				label: material.map_or_else(|| names[index].to_owned(), |material| format!("{material} {}", names[index])),
+				texture: texture.to_string_lossy().into_owned(),
+				included: true,
+			});
+			fits.collect::<Vec<_>>()
+		})
+		.collect()
+}
+
 /// What the palette says over `files`, those among the dragged ones the window takes: only `textures`, or any asset.
 pub(super) fn dropping(files: &[PathBuf], textures: bool) -> Dropping {
 	if files.is_empty() {
@@ -1268,12 +1481,14 @@ pub(super) fn dropping(files: &[PathBuf], textures: bool) -> Dropping {
 			}
 			.to_owned(),
 			taken: false,
+			card: None,
 		};
 	}
 	Dropping {
 		title: format!("Drop to add {}", what(files)),
 		detail: "You can review it before it's imported".to_owned(),
 		taken: true,
+		card: None,
 	}
 }
 
@@ -1683,17 +1898,17 @@ pub(super) mod tests {
 		assert!(project.asked().starts_with("kit.gltf"));
 		project.back();
 		// They go beside the variant, and it changes only once the user says so.
-		project.pick_on_window("Import 3 assets");
+		project.pick_on_window("Import 3 textures");
 		assert!(project.directory.join("assets/props/Oak_Height.png").exists());
 		assert_eq!(project.asset("props/Oak.bema"), before);
-		project.pick_on_window("Leave it as it is");
+		project.pick_on_window("Keep the current textures");
 		assert_eq!(project.asset("props/Oak.bema"), before);
 		assert!(project.window().layers.palette().is_none());
 
 		project.files_on_window(FileEvents::Dropped(files));
-		project.pick_on_window("Import 3 assets");
+		project.pick_on_window("Import 3 textures");
 		project.pick_on_window("normal");
-		project.pick_on_window("Update 1 parameter");
+		project.pick_on_window("Use 1 texture");
 		let saved = resource_management::asset::parse_json(&project.asset("props/Oak.bema").unwrap()).unwrap();
 		assert_eq!(
 			saved["variables"],
@@ -1719,6 +1934,70 @@ pub(super) mod tests {
 		});
 		let extensions = asked.expect("the dialog answers the variant's window");
 		assert!(extensions.contains(&"png") && !extensions.contains(&"gltf"), "{extensions:?}");
+	}
+
+	#[test]
+	fn textures_dropped_on_a_materials_card_set_up_that_material_alone() {
+		let mut project = Project::new("card");
+		let source = "{ domain: 'World', graph: 'byte_engine/rendering/standard.bemx', variables: [{ name: 'base_color', data_type: 'Texture2D' }, { name: 'normal', data_type: 'Texture2D' }] }";
+		let standard = resource_management::asset::import::STANDARD_SURFACE;
+		project.runtime.state.inspector.write_source_asset(standard, source).unwrap();
+		let mut chair: serde_json::Value = serde_json::from_str(&model(&["Chair"])).unwrap();
+		chair["materials"] = serde_json::json!([{ "name": "Seat" }, { "name": "Legs" }]);
+		let triangle = chair["meshes"][0]["primitives"][0].clone();
+		chair["meshes"][0]["primitives"] = [0, 1]
+			.map(|material| {
+				let mut part = triangle.clone();
+				part["material"] = material.into();
+				part
+			})
+			.to_vec()
+			.into();
+		let file = project.export("chair.gltf", chair.to_string());
+		project.drop_into(&file, "props/");
+		for _ in 0..40 {
+			project.settle();
+		}
+		let files: Vec<_> = ["Albedo.png", "Normal.png"].map(|name| project.export(name, PIXEL)).into();
+		project.files_on_window(FileEvents::Entered(files.clone()));
+		for _ in 0..40 {
+			project.settle();
+		}
+		// Each card takes the files while the pointer is on it.
+		let [seat, legs] = ["Seat", "Legs"].map(|material| {
+			let engine = &project.runtime.resources[0].ui.engine;
+			let (_, card) = engine
+				.ctx()
+				.cards
+				.iter()
+				.find(|(name, _)| name == material)
+				.expect("it has a card");
+			engine.visible_center(*card).expect("the card shows")
+		});
+		for (at, material) in [(legs, "Legs"), (seat, "Seat")] {
+			project.files_on_window(FileEvents::Moved { x: at.x, y: at.y });
+			let dropping = project.window().dropping.clone().unwrap();
+			assert!(dropping.taken);
+			assert_eq!(dropping.card.unwrap().0, material);
+		}
+		project.files_on_window(FileEvents::Dropped(files));
+		project.pick_on_window("Import 2 textures");
+		project.pick_on_window("Use 2 textures");
+		let settings = &project.model().source.settings["asset"];
+		assert_eq!(settings["Seat"]["variables"]["base_color"], "props/Albedo.png");
+		assert_eq!(settings["Seat"]["variables"]["normal"], "props/Normal.png");
+		assert!(settings["Legs"].is_null(), "{settings}");
+
+		// Its setup can then become an asset of its own, which it draws with like any other mesh.
+		project.act(shell::ShellAction::HoistMaterial("Seat".to_owned()));
+		for _ in 0..40 {
+			project.settle();
+		}
+		let settings = &project.model().source.settings["asset"]["Seat"];
+		let id = settings["asset"].as_str().expect("it draws with an asset").to_owned();
+		let variant = resource_management::asset::parse_json(&project.asset(&id).unwrap()).unwrap();
+		assert_eq!(variant["parent"], standard);
+		assert!(variant["variables"].to_string().contains("props/Albedo.png"), "{variant}");
 	}
 
 	fn toasts(shell: &Shell) -> Vec<String> {

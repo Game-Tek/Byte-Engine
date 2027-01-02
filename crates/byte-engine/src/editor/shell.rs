@@ -90,6 +90,9 @@ pub(crate) enum ShellAction {
 	SaveAndClose,
 	/// Makes an asset of each node ticked in the window's model.
 	CreateParts,
+	/// Makes an asset of the variant that the settings of the window's model hold for the material this names, and draws
+	/// with it.
+	HoistMaterial(String),
 	/// Lists the material variants the window's model can draw with, into its `variants`.
 	ListVariants,
 	/// Deletes the files the drop that opened the window created, and those the window created since.
@@ -231,6 +234,8 @@ pub struct Shell {
 	pub(crate) preparing: Option<String>,
 	/// What dropping the files dragged over the window does, while there are any.
 	pub(crate) dropping: Option<Dropping>,
+	/// The card of each of the open mesh's materials, by the material's name, for files dragged over them.
+	pub(crate) cards: Vec<(String, Id)>,
 	/// Whether a press ran a binding since the last modifiers went down, which finished what they started.
 	pub(crate) finished: bool,
 	/// Whether the scene drawer has left the window, which a closed editor draws until.
@@ -306,6 +311,7 @@ impl Shell {
 			grab: None,
 			preparing: None,
 			dropping: None,
+			cards: Vec::new(),
 			finished: false,
 			drawer_gone: true,
 			home_gone: true,
@@ -1271,8 +1277,9 @@ impl Page {
 enum Room {
 	/// As much as its page needs.
 	Page,
-	/// All of it, as the area to drop the files on that are dragged over it; `taken` says whether a drop adds something.
-	DropArea { taken: bool },
+	/// All of it, or the card `over` which the files are dragged, as the area to drop them on; `taken` says whether a drop
+	/// adds something.
+	DropArea { taken: bool, over: Option<Geometry> },
 	/// As much as the window that takes the palette's place, in that window's color.
 	ResourceWindow,
 }
@@ -1294,6 +1301,25 @@ fn field_shape(field: Geometry, width: f32) -> Shape {
 		[field.width(), field.height(), field.y(), across, CONTROL_CORNER, 0.0, 0.0],
 		ACCENT,
 	)
+}
+
+/// The least height of the area to drop files on, which holds what it says.
+const DROP_HEIGHT: f32 = 148.0;
+
+/// The panel as the area to drop files on, in a window of the size `viewport`: over the card at `over`, or all of it.
+fn drop_shape(over: Option<Geometry>, viewport: Size, taken: bool) -> Shape {
+	let accent = if taken { ACCENT } else { DANGER };
+	let Some(card) = over else {
+		let [width, height] = [viewport.x(), viewport.y()].map(|side| side - MARGIN * 2.0);
+		return ([width, height, MARGIN, 0.0, CORNER, 0.0, 1.0], accent);
+	};
+	let (mut shape, _) = field_shape(card, viewport.x());
+	let height = card.height().clamp(DROP_HEIGHT, viewport.y() - MARGIN * 2.0);
+	shape[1] = height;
+	// A card at the bottom of its list is moved up as far as it needs to fit.
+	shape[2] = card.y().min(viewport.y() - MARGIN - height).max(MARGIN);
+	shape[6] = 1.0;
+	(shape, accent)
 }
 
 /// Heads `shape` to `target`: over the time of a slide between pages, or, to or from filling the window, over a longer one.
@@ -1522,7 +1548,15 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 		let palette = layers.palette();
 		let revision = (palette.map(|palette| palette.revision), layers.revision, setting, shell.thumbnail_revision);
 		if let Some(dropping) = &shell.dropping {
-			return Some((palette::LOADING_PAGES[0], Room::DropArea { taken: dropping.taken }, revision, shell.viewport));
+			return Some((
+				palette::LOADING_PAGES[0],
+				Room::DropArea {
+					taken: dropping.taken,
+					over: dropping.card.as_ref().map(|(_, card)| *card),
+				},
+				revision,
+				shell.viewport,
+			));
 		}
 		let grows = layers.import().is_some_and(|import| matches!(import.step, palette::Step::Opening { .. }));
 		let room = if grows { Room::ResourceWindow } else { Room::Page };
@@ -1579,13 +1613,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 		};
 		// Where the panel heads at once; around a page that asks, it waits for the page's extent.
 		let target = match room {
-			Room::DropArea { taken } => {
-				let [width, height] = [viewport.x(), viewport.y()].map(|side| side - MARGIN * 2.0);
-				Some((
-					[width, height, MARGIN, 0.0, CORNER, 0.0, 1.0],
-					if taken { ACCENT } else { DANGER },
-				))
-			}
+			Room::DropArea { taken, over } => Some(drop_shape(over, viewport, taken)),
 			Room::ResourceWindow => {
 				let [width, height] = crate::editor::RESOURCE_WINDOW.map(|side| side as f32);
 				let (width, height) = (width.min(viewport.x()), height.min(viewport.y()));
@@ -2474,6 +2502,7 @@ async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> Ev
 /// The selected decals' material, which a click swaps on all of them that aren't locked.
 const DECAL_MATERIAL: ResourceRow = ResourceRow {
 	label: "Material",
+	named: docs::Named::Setting,
 	page: "use/decals#write-a-decal-material",
 	field: "Decal material",
 	width: ROWS_WIDTH,
@@ -2486,6 +2515,7 @@ const DECAL_MATERIAL: ResourceRow = ResourceRow {
 /// generated a mesh can make it again, so one without a file stays.
 const MESH: ResourceRow = ResourceRow {
 	label: "Mesh",
+	named: docs::Named::Setting,
 	page: "reference/assets/levels#kinds",
 	field: "Mesh",
 	width: ROWS_WIDTH,

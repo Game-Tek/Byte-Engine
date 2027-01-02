@@ -675,16 +675,6 @@ impl AssetManager {
 	///
 	/// Next, make the changes with [`Self::set_settings`].
 	pub async fn model(&self, id: &str, changes: &[SettingChange]) -> Result<asset::ModelSource, String> {
-		self.describe_model(id, changes, None).await
-	}
-
-	/// Collects texture bindings only during import. The editor also reads the model after every settings change.
-	pub(super) async fn describe_model(
-		&self,
-		id: &str,
-		changes: &[SettingChange],
-		variants: Option<&mut Vec<asset::import::TextureVariant>>,
-	) -> Result<asset::ModelSource, String> {
 		let own = if changes.is_empty() {
 			self.own_settings(id).await?
 		} else {
@@ -695,7 +685,6 @@ impl AssetManager {
 			ResourceId::new(id),
 			own,
 			self.ignored_settings(id),
-			variants,
 		)
 		.await
 	}

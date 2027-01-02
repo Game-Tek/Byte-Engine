@@ -19,6 +19,7 @@ fields.
 | Interaction | Fields | Effect |
 | --- | --- | --- |
 | `Click` | `element` | Moves the pointer to the element, presses, and releases. |
+| `Menu` | `element` | Moves the pointer to the element and asks for its menu, as a right click does. |
 | `Hover` | `element` | Moves the pointer to the element. It stays there until the pointer moves again. |
 | `Drag` | `element`, `to` | Presses `element`, moves the pointer to the element `to`, and releases. |
 | `Focus` | `element` | Makes a container with focusable on its layer's [focused element](/docs/reference/gui/focus). |
@@ -64,7 +65,7 @@ and the next one is played.
 | Reason | When |
 | --- | --- |
 | Not found | No element has the path. The warning names the longest part of the path that exists. |
-| Out of reach | A `Click`, `Hover`, or `Drag` names an element that's scrolled out of view or outside the window. |
+| Out of reach | A `Click`, `Menu`, `Hover`, or `Drag` names an element that's scrolled out of view or outside the window. |
 | Covered | Something else takes the pointer at the element's middle, or nothing does. An element that holds the named one, or that it holds, counts as the element. |
 | Not focusable | A `Focus` names something other than a container with focusable on. |
 | No scroll | A `Scroll` names something other than a container with a scroll. |

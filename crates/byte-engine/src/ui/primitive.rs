@@ -11,6 +11,10 @@ pub enum Events {
 	/// [`Engine::adjust`](crate::ui::Engine::adjust). Delivered like [`Self::Scrolled`], with the same
 	/// [`super::UiEvent::delta`], but nothing scrolls.
 	Adjusted,
+	/// The user asked for the menu of what's under the pointer, as with a right click; see
+	/// [`Engine::request_menu`](crate::ui::Engine::request_menu). Delivered to the surface under the pointer and then to
+	/// each ancestor, so a row can answer for the text in it.
+	MenuRequested,
 	/// The pointer was pressed on this element and the engine holds it until
 	/// release or cancellation. Delivered to the surface under the press.
 	Grabbed,

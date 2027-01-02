@@ -829,6 +829,20 @@ impl DefaultInspector {
 		)
 	}
 
+	/// Makes a `.bema` variant of the one that the settings of the model or mesh file `id`, with `changes` made, hold for its
+	/// `material`, on the interactive asset lane, and returns its asset ID; see
+	/// [`hoist_material`](resource_management::asset::manager::AssetManager::hoist_material).
+	///
+	/// Next, bind the material to it with [`Self::set_settings_async`].
+	pub fn hoist_material_async(&self, id: &str, changes: Vec<SettingChange>, material: &str) -> AsyncRequest<String> {
+		let (id, material) = (id.to_owned(), material.to_owned());
+		self.submit_assets(
+			AssetPriority::Interactive,
+			"The material could not be saved as an asset.",
+			async move |assets| assets.hoist_material(&id, &changes, &material).await,
+		)
+	}
+
 	/// Lists `.bema` material headers (root graph, variant status, and decal domain) off-thread so palettes never parse source files on a UI thread.
 	pub fn material_headers_async(&self) -> AsyncRequest<Vec<MaterialHeader>> {
 		self.submit_assets(

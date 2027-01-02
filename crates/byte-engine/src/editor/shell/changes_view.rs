@@ -127,9 +127,7 @@ async fn message(ctx: &mut EvaluationContext<Shell>) {
 			.await;
 		match now {
 			Stage::Waiting => {
-				kit::label(&mut column, "title", "Settings changed", TextRole::Headline).await;
-				gap(&mut column, "gap", LINE_GAP).await;
-				kit::label(&mut column, "detail", "Bake to see them here.", TextRole::Label).await;
+				kit::label(&mut column, "title", "Bake to see your changes", TextRole::Headline).await;
 				gap(&mut column, "space", SECTION_GAP).await;
 				let mut buttons = row(&mut column).await;
 				let mut undo = button(&mut buttons, "undo", Look::Raised, "Undo changes", 120.0).await;

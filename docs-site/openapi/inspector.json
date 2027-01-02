@@ -2254,6 +2254,19 @@
 					{
 						"type": "object",
 						"additionalProperties": false,
+						"required": ["Menu"],
+						"properties": {
+							"Menu": {
+								"type": "object",
+								"description": "Moves the pointer to the element and asks for its menu, as a right click does.",
+								"required": ["element"],
+								"properties": { "element": {"$ref": "#/components/schemas/ElementPath"} }
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
 						"required": ["Hover"],
 						"properties": {
 							"Hover": {

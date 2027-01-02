@@ -24,10 +24,14 @@ use super::{
 	ResourceId,
 	handler::{
 		DynAssetHandler,
-		implementations::models::gltf::{MESH_FILE_ASSET_TYPE, MeshFile},
+		implementations::{
+			models::gltf::{MESH_FILE_ASSET_TYPE, MeshFile},
+			shaders::bema::SURFACE_FIELDS,
+		},
 	},
 	manager::AssetManager,
 	rename::split_name,
+	settings::SettingChange,
 };
 
 /// The characters an asset ID, or a file name on one of the platforms, gives another meaning.
@@ -139,13 +143,14 @@ pub fn free_stem(folder: &str, base: &str, taken: impl Fn(&str) -> bool) -> Stri
 		.expect("An unbounded count always finds a free name.")
 }
 
-/// The `TextureVariant` struct is a generated material to save as an editable variant that binds the same textures.
-pub(crate) struct TextureVariant {
-	pub(super) key: String,
-	pub(super) parent: String,
-	/// Each texture parameter, with the asset ID of its image.
-	pub(super) images: Vec<(String, String)>,
+/// The variant that gives the material `parent` its `textures`, as a model's settings hold it.
+pub fn inline_variant(parent: &str, textures: impl Iterator<Item = (String, String)>) -> serde_json::Value {
+	let variables: serde_json::Map<_, _> = textures.map(|(name, image)| (name, image.into())).collect();
+	serde_json::json!({ "parent": parent, "variables": variables })
 }
+
+/// The material an imported model's other materials specialize when its images aren't its file's own.
+pub const STANDARD_SURFACE: &str = "byte_engine/rendering/standard.bema";
 
 impl AssetManager {
 	/// Lists the extensions, in lowercase, accepted by [`Self::check_drop`].
@@ -367,7 +372,7 @@ impl AssetManager {
 				ResourceId::new(&id).get_asset_type(),
 				"fbx" | "obj" | "gltf" | "glb" | MESH_FILE_ASSET_TYPE
 			) {
-			bound = self.bind_model(&id, &group, &sources, &mut created).await;
+			bound = self.bind_model(&id, &group, &mut created).await;
 		}
 		if let Err(error) = bound {
 			for source in &created {
@@ -377,7 +382,7 @@ impl AssetManager {
 		}
 		for (material, role, image) in group.level_maps() {
 			log::warn!(
-				"'{id}' was imported without a `{role}` map for its material '{material}'. The most likely cause is a map for each detail level, such as '{}', while a material draws every level with the same one. Import the model again and pick that map in its details, or give it to `{role}` in the material's variant. See {}.",
+				"'{id}' was imported without a `{role}` map for its material '{material}'. The most likely cause is a map for each detail level, such as '{}', while a material draws every level with the same one. Import the model again and pick that map in its details, or give it to `{role}` in the material's settings. See {}.",
 				group.beside(image),
 				crate::online_docs_url("reference/assets#matching-maps")
 			);
@@ -386,81 +391,52 @@ impl AssetManager {
 		Ok(FileImport::Added { id, created, classes })
 	}
 
-	/// Saves the model's texture choices as editable variants. Bind them together after every file exists.
-	async fn bind_model(
-		&self,
-		id: &str,
-		group: &ImportPlan,
-		sources: &[String],
-		created: &mut Vec<String>,
-	) -> Result<(), String> {
-		let mut variants = Vec::new();
-		let model = self.describe_model(id, &[], Some(&mut variants)).await?;
-		let (folder, file) = split_file(id);
-		let stem = &file[..file.len() - ResourceId::new(file).get_asset_type().len() - 1];
+	/// Writes a variant for each textured material of the model `id` into its settings, where its textures can be changed.
+	async fn bind_model(&self, id: &str, group: &ImportPlan, created: &mut Vec<String>) -> Result<(), String> {
+		let model = self.model(id, &[]).await?;
 		let mut changes = Vec::new();
-		// The images in a material's slots make a variant of the standard surface for it.
-		let mut plain: Vec<&str> = group.chosen().map(|(slot, _)| slot.material()).collect();
-		plain.dedup();
-		let bound = |material: &str| {
-			let generated = |m: &super::ModelMaterial| {
-				m.name.as_deref() == Some(material) && m.binding == super::ModelMaterialBinding::Generated
-			};
-			model.materials.iter().any(generated) && !variants.iter().any(|variant| variant.key == material)
-		};
-		plain.retain(|material| bound(material));
-		let filled = plain.into_iter().map(|material| {
-			let slots = || group.chosen().filter(|(slot, _)| slot.material() == material);
-			let variables: Vec<_> = slots()
-				.map(|(slot, image)| {
-					let value = ResourceId::new(id).resolve_relative(&group.beside(image));
-					serde_json::json!({"name": slot.parameter(image), "value": value})
-				})
-				.collect();
-			let mut source = serde_json::json!({"parent": "byte_engine/rendering/standard.bema", "variables": variables});
-			if slots().any(|(slot, _)| slot.role() == "opacity") {
-				source["alpha_mode"] = serde_json::json!("Mask");
-				// Megascans vegetation variants use a shared cutout atlas on thin leaf cards.
-				if group.shared.is_some() {
-					source["double_sided"] = serde_json::json!(true);
-				}
-			}
-			(material, source)
-		});
-		// Authored texture slots keep the graph and ordering provided by the model.
-		let authored = variants.iter().map(|variant| {
-			let variables: Vec<_> = variant
-				.images
-				.iter()
-				.map(|(name, image)| serde_json::json!({"name": name, "value": image}))
-				.collect();
-			(
-				variant.key.as_str(),
-				serde_json::json!({"parent": variant.parent, "variables": variables}),
-			)
-		});
-		for (key, source) in authored.chain(filled) {
-			// A name shared by several materials cannot select their distinct textures.
-			let matches = model.materials.iter().filter(|m| m.name.as_deref() == Some(key));
-			if key == "*" || matches.count() != 1 {
+		for material in &model.materials {
+			let Some(name) = material.name.as_deref() else { continue };
+			// A name several materials share can't select their distinct textures.
+			let shared = model.materials.iter().filter(|other| other.name == material.name).count() > 1;
+			if material.binding != super::ModelMaterialBinding::Generated || shared || name == "*" {
 				continue;
 			}
-			let base = format!("{stem} {}", file_stem(key, "material"));
-			let name = free_stem(folder, &base, |name| {
-				let path = format!("{name}.bema");
-				sources
-					.iter()
-					.chain(created.iter())
-					.any(|source| source.eq_ignore_ascii_case(&path))
+			let mut variant = if material.textures.is_empty() {
+				// The images in a material's slots make a variant of the standard surface for it.
+				let slots = || group.chosen().filter(|(slot, _)| slot.material() == name);
+				let textures = slots().map(|(slot, image)| {
+					let id = ResourceId::new(id).resolve_relative(&group.beside(image));
+					(slot.parameter(image).to_owned(), id)
+				});
+				let mut variant = inline_variant(STANDARD_SURFACE, textures);
+				if slots().any(|(slot, _)| slot.role() == "opacity") {
+					variant["alpha_mode"] = "Mask".into();
+					// Megascans vegetation variants use a shared cutout atlas on thin leaf cards.
+					if group.shared.is_some() {
+						variant["double_sided"] = true.into();
+					}
+				}
+				variant
+			} else {
+				// Authored texture slots keep the graph and ordering provided by the model.
+				inline_variant(&material.original, material.textures.iter().cloned())
+			};
+			let Some(variables) = variant["variables"].as_object_mut().filter(|variables| !variables.is_empty()) else {
+				continue;
+			};
+			// Settings read braces as templates, so they can't name these files.
+			variables.retain(|parameter, image| {
+				let named = image.as_str().is_some_and(|image| !image.contains(['{', '}']));
+				if !named {
+					log::warn!(
+						"Model '{id}' was imported without the `{parameter}` map of its material '{name}'. The most likely cause is an image whose name or folder has a brace, such as `{{` or `}}`, which model settings read as a template. Rename it, then pick it in the material's settings. See {}.",
+						crate::online_docs_url("reference/assets#binding-templates")
+					);
+				}
+				named
 			});
-			let path = format!("{name}.bema");
-			let text = serde_json::to_vec_pretty(&source).expect("A JSON value always serializes.");
-			self.write_source(&path, &text).await?;
-			changes.push((
-				vec!["asset".to_owned(), key.to_owned()],
-				Some(serde_json::json!({"asset": path})),
-			));
-			created.push(path);
+			changes.push((vec!["asset".to_owned(), name.to_owned()], Some(variant)));
 		}
 		if !changes.is_empty() {
 			self.set_settings(id, &changes).await?;
@@ -469,6 +445,43 @@ impl AssetManager {
 			}
 		}
 		Ok(())
+	}
+
+	/// Makes a `.bema` variant of the [inline](super::ModelMaterialBinding::Inline) one that the settings of the model `id`,
+	/// with `changes` made, hold for its `material`, so other models can draw with it too. Returns the new file's asset ID.
+	///
+	/// The file goes beside the model, under a free name made of both. The model's settings stay as they are. Next, give its
+	/// `asset.<material>` the value `{ asset: <ID> }` with [`Self::set_settings`].
+	pub async fn hoist_material(&self, id: &str, changes: &[SettingChange], material: &str) -> Result<String, String> {
+		let model = self.model(id, changes).await?;
+		let binding = (model.materials.iter().find(|of| of.name.as_deref() == Some(material))).map(|of| &of.binding);
+		let Some(super::ModelMaterialBinding::Inline { parent, parameters }) = binding else {
+			return Err(format!(
+				"The material '{material}' of '{id}' has no variant to save. The most likely cause is a model whose settings changed since. Set the material up in the model's settings first."
+			));
+		};
+		// A variant file has to give every parameter a value, where one in the settings can leave it to the parent.
+		let variables: Vec<_> = (parameters.iter().filter(|parameter| !parameter.value.is_null()))
+			.map(|parameter| serde_json::json!({ "name": parameter.name, "value": parameter.value }))
+			.collect();
+		let mut variant = serde_json::json!({ "parent": parent, "variables": variables });
+		for field in SURFACE_FIELDS {
+			let value = &model.settings["asset"][material][field];
+			if !value.is_null() {
+				variant[field] = value.clone();
+			}
+		}
+
+		let (folder, name, _) = split_name(id);
+		let sources = self.sources().await?;
+		let stem = free_stem(folder, &format!("{name} {}", file_stem(material, "material")), |stem| {
+			let path = format!("{stem}.bema");
+			sources.iter().any(|source| source.eq_ignore_ascii_case(&path))
+		});
+		let path = format!("{stem}.bema");
+		let text = serde_json::to_vec_pretty(&variant).expect("A JSON value always serializes.");
+		self.write_source(&path, &text).await?;
+		Ok(path)
 	}
 
 	/// Returns the name `file` gets in the asset directory, with its extension in lowercase, which picks its handler, and
@@ -770,10 +783,14 @@ mod tests {
 			panic!()
 		};
 		assert_eq!(id, "plants/uddmcgbia_VarA.mesh.bead");
-		let variant = created.iter().find(|name| name.ends_with(".bema")).unwrap();
-		let source: serde_json::Value = serde_json::from_slice(&project.assets.read_source(variant).await.unwrap()).unwrap();
-		assert_eq!(source["alpha_mode"], "Mask");
-		assert_eq!(source["double_sided"], true);
+		assert!(
+			!created.iter().any(|name| name.ends_with(".bema")),
+			"the mesh holds its material: {created:?}"
+		);
+		let model = project.assets.model(&id, &[]).await.unwrap();
+		let material = &model.settings["asset"][model.materials[0].name.as_deref().unwrap()];
+		assert_eq!(material["alpha_mode"], "Mask");
+		assert_eq!(material["double_sided"], true);
 		assert!(created.contains(&"plants/uddmcgbia_4K_Basecolor.png".into()));
 		assert!(created.contains(&"plants/uddmcgbia_VarA_LOD1.fbx".into()));
 	}
@@ -829,23 +846,27 @@ mod tests {
 		let selection = plan.selection();
 		let (_, mut plan) = project.assets.check_drop(&path).await.unwrap().assets.remove(0).1.unwrap();
 		assert!(plan.restore(&selection), "the choice is taken again");
-		let FileImport::Added { created, .. } = project.assets.import_plan(plan.clone(), "plants/", false).await.unwrap()
-		else {
+		let FileImport::Added { id, .. } = project.assets.import_plan(plan.clone(), "plants/", false).await.unwrap() else {
 			panic!("first import must succeed");
 		};
-		let variant = created.iter().find(|name| name.ends_with(".bema")).unwrap();
-		let mut source: serde_json::Value =
-			serde_json::from_slice(&project.assets.read_source(variant).await.unwrap()).unwrap();
-		assert_eq!(source["variables"][0], json!({"name":"rma","value":"plants/Leaf_RMA.png"}));
-		source["double_sided"] = json!(true);
-		let edited = serde_json::to_vec(&source).unwrap();
-		project.assets.write_source(variant, &edited).await.unwrap();
+		let model = project.assets.model(&id, &[]).await.unwrap();
+		let material = model.materials[0].name.clone().unwrap();
+		assert_eq!(
+			model.settings["asset"][&material]["variables"],
+			json!({ "rma": "plants/Leaf_RMA.png" })
+		);
+		let edit = (
+			vec!["asset".to_owned(), material, "double_sided".to_owned()],
+			Some(json!(true)),
+		);
+		project.assets.set_settings(&id, &[edit]).await.unwrap();
+		let edited = project.assets.model(&id, &[]).await.unwrap();
 		pack(b"updated");
 		assert!(matches!(
 			project.assets.import_plan(plan, "plants/", true).await.unwrap(),
 			FileImport::Added { .. }
 		));
-		assert_eq!(project.assets.read_source(variant).await.unwrap(), edited);
+		assert_eq!(project.assets.model(&id, &[]).await.unwrap(), edited);
 		assert_eq!(project.assets.read_source("plants/Leaf_RMA.png").await.unwrap(), b"updated");
 	}
 
@@ -902,11 +923,54 @@ mod tests {
 				.iter()
 				.find(|other| other.name.as_deref() == Some(material))
 				.unwrap();
-			let crate::asset::ModelMaterialBinding::Variant(path) = &material.binding else {
-				panic!("{material:?} must draw with its images");
-			};
-			let source: serde_json::Value = serde_json::from_slice(&project.assets.read_source(path).await.unwrap()).unwrap();
-			assert_eq!(source["variables"][0], json!({ "name": "base_color", "value": image }));
+			let name = material.name.as_deref().unwrap();
+			assert_eq!(model.settings["asset"][name]["variables"]["base_color"], image);
+		}
+	}
+
+	#[crate::r#async::test]
+	async fn a_models_material_is_hoisted_into_a_variant_that_gives_every_parameter() {
+		let project = Project::new("hoist");
+		let parent = "{ domain: 'World', graph: 'paint.bemx', variables: [
+			{ name: 'base_color', data_type: 'Texture2D', fallback: [1, 1, 1] },
+			{ name: 'normal', data_type: 'Texture2D', fallback: [0, 0, 1] },
+			{ name: 'shine', data_type: 'float', value: 0.5 },
+		] }";
+		project.assets.write_source("paint.bema", parent.as_bytes()).await.unwrap();
+		project
+			.assets
+			.write_source("props/kit.gltf", painted(&["Oak/2"]).as_bytes())
+			.await
+			.unwrap();
+		project.assets.write_source("props/kit Oak_2.bema", b"{}").await.unwrap();
+		let change = |binding| [(vec!["asset".to_owned(), "Oak/2".to_owned()], Some(binding))];
+		let binding = json!({ "parent": "paint.bema", "double_sided": true, "variables": { "base_color": "./oak.png" } });
+
+		let id = project
+			.assets
+			.hoist_material("props/kit.gltf", &change(binding), "Oak/2")
+			.await
+			.unwrap();
+		assert_eq!(id, "props/kit Oak_2 2.bema", "another asset has the first name");
+		let source: serde_json::Value = serde_json::from_slice(&project.assets.read_source(&id).await.unwrap()).unwrap();
+		assert_eq!(
+			source,
+			json!({
+				"parent": "paint.bema",
+				"double_sided": true,
+				"variables": [{ "name": "base_color", "value": "props/oak.png" }, { "name": "shine", "value": 0.5 }],
+			})
+		);
+		// A variant with patterns is its author's to change.
+		let pattern = json!({ "parent": "paint.bema", "variables": { "base_color": "./{stem}.png" } });
+		for binding in [pattern, json!({ "asset": id })] {
+			assert!(
+				project
+					.assets
+					.hoist_material("props/kit.gltf", &change(binding), "Oak/2")
+					.await
+					.is_err()
+			);
 		}
 	}
 
@@ -924,15 +988,8 @@ mod tests {
 			matches!(imported, FileImport::Added { ref id, .. } if id == "props/Garden_ shed.gltf"),
 			"{imported:?}"
 		);
-		// The material made for it goes by its name too, and the image keeps its own.
-		assert_eq!(
-			project.sources().await,
-			[
-				"props/Garden_ shed Oak.bema",
-				"props/Garden_ shed.gltf",
-				"props/Oak_Albedo.png"
-			]
-		);
+		// The image keeps its own name.
+		assert_eq!(project.sources().await, ["props/Garden_ shed.gltf", "props/Oak_Albedo.png"]);
 	}
 
 	#[crate::r#async::test]
@@ -1148,9 +1205,10 @@ mod tests {
 		let model = project.assets.model(&id, &[]).await.unwrap();
 		assert!(model.nodes.iter().any(|node| node.triangles == 1));
 		assert_eq!(model.materials[0].name.as_deref(), Some("Wood"));
-		assert!(
-			matches!(&model.materials[0].binding, crate::asset::ModelMaterialBinding::Variant(path) if created.contains(path))
-		);
+		assert!(matches!(
+			&model.materials[0].binding,
+			crate::asset::ModelMaterialBinding::Inline { parent, .. } if *parent == model.materials[0].original
+		));
 	}
 
 	#[crate::r#async::test]
@@ -1235,7 +1293,11 @@ mod tests {
 		let mesh: MeshModel = stored_model(&project.assets, &id);
 		assert_eq!(mesh.primitives[0].lods.last().unwrap().vertex_count, 4);
 		assert!(mesh.primitives[0].lods.iter().all(|level| level.authored));
-		let variant: VariantModel = stored_model(&project.assets, mesh.materials[0].id().as_ref());
+		// The mesh file's settings hold the variant, so it's the file's own, and bakes the same when it's asked for alone.
+		let variant_id = mesh.materials[0].id().as_ref().to_owned();
+		assert!(variant_id.starts_with("plants/Fern.mesh.bead#materials/"), "{variant_id}");
+		project.assets.bake(&variant_id).await.unwrap();
+		let variant: VariantModel = stored_model(&project.assets, &variant_id);
 		assert_eq!(variant.alpha_mode, crate::types::AlphaMode::Mask(0.5));
 		let mut bound = variant
 			.variables
@@ -1298,27 +1360,21 @@ mod tests {
 
 		let model = project.assets.model("props/chair.fbx", &[]).await.unwrap();
 		assert!(model.nodes.iter().any(|node| node.triangles > 0) && !model.materials.is_empty());
-		let crate::asset::ModelMaterialBinding::Variant(path) = &model.materials[0].binding else {
+		let material = model.materials[0].name.clone().unwrap();
+		let crate::asset::ModelMaterialBinding::Inline { parameters, .. } = &model.materials[0].binding else {
 			panic!("the textured material should have an editable variant");
 		};
-		assert!(created.contains(path));
-		let bytes = project.assets.read_source(path).await.unwrap();
-		let mut variant: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-		assert!(
-			variant["variables"][0]["value"]
-				.as_str()
-				.unwrap()
-				.starts_with("props/chair.fbx#images/")
-		);
+		assert!(parameters[0].value.as_str().unwrap().starts_with("props/chair.fbx#images/"));
 		project.assets.bake(&id).await.unwrap();
-		variant["variables"][0]["value"] = serde_json::json!("props/textures/normal.png");
-		let edited = variant.to_string();
-		project.assets.write_source(path, edited.as_bytes()).await.unwrap();
+		let parameter = ["asset", &material, "variables", &parameters[0].name].map(str::to_owned);
+		let edit = (parameter.into(), Some(serde_json::json!("props/textures/normal.png")));
+		project.assets.set_settings(&id, &[edit]).await.unwrap();
+		let edited = project.assets.model(&id, &[]).await.unwrap();
 		let FileImport::Added { created, .. } = project.assets.import_file(&file, "props/", false).await.unwrap() else {
 			panic!("the same model should import without conflicts");
 		};
 		assert!(created.is_empty());
-		assert_eq!(project.assets.read_source(path).await.unwrap(), edited.as_bytes());
+		assert_eq!(project.assets.model(&id, &[]).await.unwrap(), edited);
 		// Parts are made of a glTF's nodes only.
 		assert!(model.nodes.iter().all(|node| node.problem == Some(crate::asset::PartProblem::Format)));
 		assert!(!model.ignored.contains(&"skeleton"));

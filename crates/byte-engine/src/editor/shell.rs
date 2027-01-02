@@ -797,11 +797,13 @@ async fn marquee_overlay(ctx: &mut EvaluationContext<Shell>) {
 }
 
 /// Floating reddish glass pill saying "Locked" that scales in from the cursor hotspot on click, follows the hidden
-/// cursor while held and for a short beat after release, then scales back out so the system cursor returns cleanly.
+/// cursor while held, and scales back out on release, or once a quick click left time to read it, so the system cursor
+/// returns cleanly.
 async fn locked_notice_overlay(ctx: &mut EvaluationContext<Shell>) {
 	const WIDTH: f32 = 64.0;
 	const HEIGHT: f32 = 24.0;
-	const HOLD: std::time::Duration = std::time::Duration::from_millis(450);
+	/// How long it shows after the press at least, so a quick click leaves time to read it.
+	const SHORTEST: std::time::Duration = std::time::Duration::from_millis(300);
 
 	let scale_transform = |shown: f32| {
 		let scale = 0.15 + 0.85 * shown;
@@ -838,9 +840,10 @@ async fn locked_notice_overlay(ctx: &mut EvaluationContext<Shell>) {
 
 	let mut notice = ctx.proactive(|shell: &Shell| shell.locked_notice);
 	let mut active_pulse: Option<u64> = None;
+	let mut pressed_at = Instant::now();
 	let mut showing = false;
 	let mut waiting_hide = false;
-	// When the beat after the release ends. It's a time rather than a wait, since each move of the pointer changes the
+	// When it leaves, once the button is released. It's a time rather than a wait, since each move of the pointer changes the
 	// notice, and a wait started over by every move would never end while the pointer moves.
 	let mut hides_at: Option<Instant> = None;
 
@@ -867,6 +870,7 @@ async fn locked_notice_overlay(ctx: &mut EvaluationContext<Shell>) {
 				.await;
 				if active_pulse != Some(next.pulse) {
 					active_pulse = Some(next.pulse);
+					pressed_at = Instant::now();
 					showing = true;
 					waiting_hide = false;
 					hides_at = None;
@@ -876,7 +880,7 @@ async fn locked_notice_overlay(ctx: &mut EvaluationContext<Shell>) {
 						.await;
 				}
 				if !next.held {
-					hides_at.get_or_insert_with(|| Instant::now() + HOLD);
+					hides_at.get_or_insert(pressed_at + SHORTEST);
 				}
 			}
 			Step::Changed(None) => {

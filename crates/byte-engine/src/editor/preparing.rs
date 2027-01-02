@@ -126,7 +126,6 @@ enum Job {
 	/// Bakes the assets a drop added that no window shows.
 	BakeImported {
 		window: Option<Handle>,
-		folder: String,
 		assets: Vec<Awaited<String, String>>,
 	},
 	/// Verifies whether an unbaked placed asset actually holds a `Mesh` resource.
@@ -429,7 +428,6 @@ impl Preparing {
 	) {
 		self.jobs.push(Job::BakeImported {
 			window: import.window,
-			folder: import.folder.clone(),
 			assets: ids.map(|id| (id.clone(), Some(inspector.class_async(&id)), None)).collect(),
 		});
 	}
@@ -1390,9 +1388,9 @@ impl EditorRuntime {
 						self.state.finish_import(engine, import, replace, files);
 					}
 				}
-				Job::BakeImported { window, folder, assets } => {
+				Job::BakeImported { window, assets } => {
 					if let Some(engine) = engine_of(&mut self.ui, &mut self.resources, window) {
-						self.state.finish_baking_imported(engine, &folder, answers(assets));
+						self.state.finish_baking_imported(engine, answers(assets));
 					}
 				}
 				Job::ListImports {

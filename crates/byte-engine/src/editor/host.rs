@@ -87,8 +87,8 @@ pub(crate) enum HostEvent {
 		interaction: Interaction,
 	},
 	/// Files dragged from another application moved over the main window (`window: None`) or a resource window that takes
-	/// files (`Some`), left it, or were dropped on it. The answer to [`OverlayCommand::PickFile`] is a drop on the main
-	/// window too, so a picked file is added just as a dropped one.
+	/// files (`Some`), left it, or were dropped on it. The answer to [`OverlayCommand::PickFiles`] is a drop on the
+	/// window that asked, so picked files are added just as dropped ones.
 	Files { window: Option<Handle>, event: FileEvents },
 	/// Assembled fonts updated after async font loading completed.
 	FontsLoaded(Vec<(&'static str, Arc<[u8]>)>),
@@ -129,9 +129,12 @@ pub(crate) enum OverlayCommand {
 	SetClipboard(String),
 	/// Opens a web page in the user's browser.
 	OpenUrl(String),
-	/// Asks for one file with one of these extensions in the system's file dialog, or for any file when there are none,
-	/// answering with [`HostEvent::Files`] once the user picks it.
-	PickFile { extensions: Vec<&'static str> },
+	/// Asks for files with these extensions in the system's file dialog, or for any files when there are none, answering
+	/// with [`HostEvent::Files`] for `window`, the main one or a resource window, once the user picks them.
+	PickFiles {
+		window: Option<Handle>,
+		extensions: Vec<&'static str>,
+	},
 	/// Opens a dedicated resource window with pre-allocated handle `window`.
 	OpenWindow {
 		window: Handle,
@@ -296,8 +299,8 @@ pub(crate) struct OverlayHost {
 	stage: Stage,
 	stage_images_sent: Vec<Option<crate::ghi::ImageHandle>>,
 	pending_preview_picks: Vec<(Handle, u64)>,
-	/// The open file dialog, whose answer [`OverlayCommand::PickFile`] waits for.
-	file_dialog: Option<DialogId>,
+	/// The open file dialog, whose answer [`OverlayCommand::PickFiles`] waits for, and the window that asked for it.
+	file_dialog: Option<(DialogId, Option<Handle>)>,
 	close_events: DefaultListener<AppEvents>,
 	/// Whether the editor is currently open (used to apply editor window features as soon as the main window arrives).
 	open: bool,
@@ -548,12 +551,13 @@ impl OverlayHost {
 						sent = true;
 					}
 				}
-				WindowEvent::App(WindowAppEvents::Dialog { id, result }) if self.file_dialog == Some(id) => {
-					self.file_dialog = None;
+				WindowEvent::App(WindowAppEvents::Dialog { id, result })
+					if let Some((_, window)) = self.file_dialog.take_if(|(asked, _)| *asked == id) =>
+				{
 					match result {
 						DialogResult::Files(files) => {
 							let event = FileEvents::Dropped(files);
-							let _ = self.events_tx.send(HostEvent::Files { window: None, event });
+							let _ = self.events_tx.send(HostEvent::Files { window, event });
 							sent = true;
 						}
 						DialogResult::Failed(error) => log::warn!("{error}"),
@@ -668,21 +672,21 @@ impl OverlayHost {
 					}
 				}
 				// The dialog that's open already asks for the file.
-				OverlayCommand::PickFile { .. } if self.file_dialog.is_some() => {}
-				OverlayCommand::PickFile { extensions } => {
+				OverlayCommand::PickFiles { .. } if self.file_dialog.is_some() => {}
+				OverlayCommand::PickFiles { window, extensions } => {
 					let filter = FileFilter {
 						name: "Assets",
 						extensions: &extensions,
 					};
 					let dialog = Dialog::Open {
-						title: "Import asset",
+						title: "Import assets",
 						directory: None,
 						filters: if extensions.is_empty() { &[] } else { &[filter] },
-						multiple: false,
+						multiple: true,
 						folders: false,
 					};
 					match app.renderer_mut().open_dialog(&dialog) {
-						Ok(id) => self.file_dialog = Some(id),
+						Ok(id) => self.file_dialog = Some((id, window)),
 						Err(error) => log::warn!("{error}"),
 					}
 				}

@@ -361,6 +361,7 @@ says Cmd+F.
     again. It writes plain JSON, so comments in the file don't survive a change.
 
     To set a material's textures all at once, drop them on the variant's window, as files, a folder, or a ZIP archive.
+    To pick them from a dialog instead, press K in that window and pick **Import asset from disk**.
     The window's palette imports them [as the main window's does](#add-files-to-your-project), to the variant's folder
     unless you pick another. Once they're ready, it lists each parameter with the texture whose name matches:
     `Rock_Normal.png` goes to `normal` or `normal_map`, and the largest of several sizes of `Rock_Albedo` to
@@ -384,8 +385,8 @@ development builds, on macOS, Windows, and Wayland. For every format you can add
 
 1. Drag one or more files from your file manager over the game's window while the editor is open. A pane of glass covers
    the window and says what a drop does. It's green when the editor can take the files, and red when it can't take any.
-   To pick a file from a dialog instead, press K, type `import`, and pick **Import asset from disk**. Your system's
-   file dialog opens and offers the types of files the editor can take. Pick one, and carry on from step 3.
+   To pick files from a dialog instead, press K, type `import`, and pick **Import asset from disk**. Your system's
+   file dialog opens and offers the types of files the editor can take. Pick one or more, and carry on from step 3.
 2. Drop the files. You can also drop a folder or a ZIP archive. The pane shrinks into the palette, which reads them.
 3. Press Enter to take the first row, **Import and place in the scene**. The model follows the pointer once it's ready.
 4. Click where it goes. Press Escape instead to leave it out of the scene; it stays in your project, and Cmd+A lists it.

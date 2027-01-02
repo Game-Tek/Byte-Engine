@@ -624,16 +624,9 @@ impl EditorState {
 	///
 	/// What a step needs is asked for as the palette starts to slide or resize to it, so the motion covers the wait.
 	pub(super) fn follow_files(&mut self, engine: &mut Engine<Shell>, window: Option<Handle>, event: FileEvents) {
-		// Only what's in a folder or an archive tells whether it holds textures.
-		let takes = |file: &PathBuf| {
-			let archive = file
-				.extension()
-				.is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
-			window.is_none() || is_texture(file) || archive || file.is_dir()
-		};
 		let importable = |state: &Self, files: &[PathBuf]| {
 			let mut files = state.importable(files);
-			files.retain(takes);
+			files.retain(|file| window.is_none() || can_hold_textures(file));
 			files
 		};
 		let open = engine.ctx().layers.open();
@@ -673,9 +666,9 @@ impl EditorState {
 		}
 	}
 
-	/// Asks for a file the project takes in the system's file dialog. Its answer arrives as a drop; see
-	/// [`Self::follow_files`].
-	pub(super) fn pick_file(&mut self, engine: &mut Engine<Shell>) {
+	/// Asks for files the project takes in the system's file dialog. The answer arrives as a drop on the window in use when
+	/// it's a variant's, which offers only textures, and on the main one otherwise; see [`Self::follow_files`].
+	pub(super) fn pick_files(&mut self, engine: &mut Engine<Shell>) {
 		if self.imports.as_ref().is_some_and(Vec::is_empty) {
 			toast_failure(
 				engine,
@@ -684,8 +677,12 @@ impl EditorState {
 			return;
 		}
 		// Until the types are known it offers every file, as reading the picked one tells whether it can be added.
-		let extensions = self.imports.clone().unwrap_or_default();
-		self.host.send(OverlayCommand::PickFile { extensions });
+		let mut extensions = self.imports.clone().unwrap_or_default();
+		let window = self.active_window.filter(|_| engine.ctx().layers.variant().is_some());
+		if window.is_some() {
+			extensions.retain(|extension| can_hold_textures(&Path::new("file").with_extension(extension)));
+		}
+		self.host.send(OverlayCommand::PickFiles { window, extensions });
 	}
 
 	/// The files among `files` the project takes. While that isn't known yet all of them are, since checking them tells.
@@ -1029,12 +1026,11 @@ impl EditorState {
 		}
 	}
 
-	/// Says which assets `folder` gained, and which of them couldn't be baked. What the scene can hold then hangs from the
+	/// Says which assets were imported, and which of them couldn't be baked. What the scene can hold then hangs from the
 	/// pointer, or is listed to pick from, or the variant is offered its new textures, unless the user left the palette.
 	pub(super) fn finish_baking_imported(
 		&mut self,
 		engine: &mut Engine<Shell>,
-		folder: &str,
 		results: Vec<(String, Result<String, String>)>,
 	) {
 		let waited = engine
@@ -1068,12 +1064,14 @@ impl EditorState {
 		let added = match &baked[..] {
 			[] => None,
 			[(id, _)] => {
-				let (folder, name) = id
-					.rsplit_once('/')
-					.map_or(("/".to_owned(), id.as_str()), |(folder, name)| (format!("{folder}/"), name));
-				Some(format!("Added {name} to {}.{hint}", place(&folder)))
+				let name = id.rsplit('/').next().unwrap_or(id);
+				Some(format!("Imported {name}.{hint}"))
 			}
-			ids => Some(format!("Added {} assets to {}.{hint}", ids.len(), place(folder))),
+			ids => {
+				let textures = ids.iter().all(|(_, class)| *class == "Image");
+				let what = if textures { "textures" } else { "assets" };
+				Some(format!("Imported {} {what}.{hint}", ids.len()))
+			}
 		};
 		if let Some(added) = added {
 			engine.ctx_mut().toasts.post(views::toasts::Tone::Done, &added);
@@ -1228,6 +1226,14 @@ fn file_name(path: &Path) -> std::borrow::Cow<'_, str> {
 /// The folder the asset `id` is in, whose ID is `/` for the asset directory's own.
 fn folder(id: &str) -> &str {
 	id.rfind('/').map_or("/", |end| &id[..=end])
+}
+
+/// Whether `file` is a texture, or a folder or an archive, which only its content tells whether it holds some.
+fn can_hold_textures(file: &Path) -> bool {
+	let archive = file
+		.extension()
+		.is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
+	is_texture(file) || archive || file.is_dir()
 }
 
 /// Names `folder`, whose ID is `/` for the asset directory's own.
@@ -1619,6 +1625,23 @@ pub(super) mod tests {
 				{ "name": "base_color", "value": "props/Oak_Albedo.png" },
 			])
 		);
+
+		// Picking them in a dialog from the variant's window answers that window too.
+		let window = &mut project.runtime.resources[0];
+		let asking = window.window;
+		project.runtime.state.active_window = Some(asking);
+		let import = Entry::new("Import asset from disk", Kind::ImportAsset);
+		project.runtime.state.choose(&mut window.ui.engine, &import, false);
+		let asked = (project.toggle)(&mut project.runtime);
+		let asked = asked.iter().find_map(|command| match command {
+			OverlayCommand::PickFiles {
+				window: Some(window),
+				extensions,
+			} if *window == asking => Some(extensions),
+			_ => None,
+		});
+		let extensions = asked.expect("the dialog answers the variant's window");
+		assert!(extensions.contains(&"png") && !extensions.contains(&"gltf"), "{extensions:?}");
 	}
 
 	fn toasts(shell: &Shell) -> Vec<String> {
@@ -1710,14 +1733,11 @@ pub(super) mod tests {
 		project.pick_to_carry("Import and place in the scene");
 		assert_eq!(project.carried(), Some("kit.gltf"));
 		assert!(project.asset("kit.gltf").is_some() && project.windows().is_empty());
-		assert_eq!(
-			project.toasts(),
-			["Added kit.gltf to the asset folder. Click in the scene to place it."]
-		);
+		assert_eq!(project.toasts(), ["Imported kit.gltf. Click in the scene to place it."]);
 	}
 
 	#[test]
-	fn importing_from_the_palette_asks_for_one_of_the_files_the_project_takes() {
+	fn importing_from_the_palette_asks_for_the_files_the_project_takes() {
 		let mut project = Project::new("picker");
 		let state = &mut project.runtime.state;
 		state.open_palette(&mut project.runtime.ui.engine, None, Scope::All);
@@ -1728,7 +1748,10 @@ pub(super) mod tests {
 
 		let asked = (project.toggle)(&mut project.runtime);
 		let asked = asked.iter().find_map(|command| match command {
-			OverlayCommand::PickFile { extensions } => Some(extensions),
+			OverlayCommand::PickFiles {
+				window: None,
+				extensions,
+			} => Some(extensions),
 			_ => None,
 		});
 		let extensions = asked.expect("the system's file dialog is asked for");
@@ -2027,7 +2050,7 @@ pub(super) mod tests {
 		project.files(FileEvents::Dropped(vec![first.parent().unwrap().to_owned(), first]));
 		project.pick("Import 2 assets");
 		assert!(project.asset("a.gltf").is_some() && project.asset("b.gltf").is_some());
-		assert_eq!(project.toasts(), ["Added 2 assets to the asset folder. "]);
+		assert_eq!(project.toasts(), ["Imported 2 assets. "]);
 	}
 
 	#[test]
@@ -2107,7 +2130,7 @@ pub(super) mod tests {
 			assert!(loading.is_some_and(|loading| loading.busy && loading.title.contains("step.wav")));
 			project.runtime.step();
 		}
-		assert_eq!(project.toasts(), ["Added step.wav to props/. "]);
+		assert_eq!(project.toasts(), ["Imported step.wav. "]);
 		assert!(project.runtime.ui.engine.ctx().layers.palette().is_none());
 		assert!(project.windows().is_empty());
 	}

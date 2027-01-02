@@ -80,22 +80,12 @@ pub const MAX_PARALLAX_STEPS: u32 = 256;
 /// The input names of a [`Node::NormalMap`] or [`Node::Parallax`] frame, in the order its `frame` lists the axes.
 pub const NORMAL_MAP_FRAME_INPUTS: [&str; 3] = ["tangent", "bitangent", "normal"];
 
-/// The prefix of the texture parameters importers number by slot.
-const MATERIAL_TEXTURE_PREFIX: &str = "material_texture_";
-
-/// Names the material texture parameter an importer binds texture slot `slot` to.
+/// Names the texture parameter of slot `slot` when nothing says what its image holds.
 ///
 /// Importers number the textures a generated material samples from zero, in first-use order, so materials that
-/// differ only in their images build identical graphs and share one shader. [`material_texture_slot`] reads the slot
-/// back.
+/// differ only in their images build identical graphs and share one shader.
 pub(crate) fn material_texture_parameter_name(slot: usize) -> String {
-	format!("{MATERIAL_TEXTURE_PREFIX}{slot}")
-}
-
-/// Returns the slot a texture parameter named by [`material_texture_parameter_name`] binds, or `None` for any other
-/// name.
-pub(crate) fn material_texture_slot(name: &str) -> Option<usize> {
-	name.strip_prefix(MATERIAL_TEXTURE_PREFIX)?.parse().ok()
+	format!("material_texture_{slot}")
 }
 
 #[cfg(test)]

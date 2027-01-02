@@ -854,7 +854,7 @@ const GENERATED_SHADER_COMPILE_CONCURRENCY: usize = 4;
 pub(crate) struct GeneratedMaterial {
 	/// The material and variant are stored as `<base_id>.material` and `<base_id>.variant`.
 	pub(crate) base_id: String,
-	/// The material. Its `images` index the container's image IDs.
+	/// The material. Its `images` bind parameters to indices into the container's image IDs.
 	pub(crate) material: ImportedMaterial,
 }
 
@@ -979,7 +979,7 @@ async fn store_generated_materials(
 	// Each sampled image is linked once, in first-use order, however many materials sample it.
 	let mut linked_images: Vec<(u32, Link<crate::resources::image::Image>)> = Vec::new();
 
-	for &image_index in materials.iter().flat_map(|generated| &generated.material.images) {
+	for &(_, image_index) in materials.iter().flat_map(|generated| &generated.material.images) {
 		if !linked_images.iter().any(|(linked, _)| *linked == image_index) {
 			let id = image_ids.get(image_index as usize).ok_or(LoadErrors::FailedToProcess)?;
 			linked_images.push((image_index, context.link(id)));
@@ -997,8 +997,7 @@ async fn store_generated_materials(
 			.material
 			.images
 			.iter()
-			.enumerate()
-			.map(|(slot, image_index)| {
+			.map(|(name, image_index)| {
 				let image = linked_images
 					.iter()
 					.find(|(linked, _)| linked == image_index)
@@ -1006,7 +1005,7 @@ async fn store_generated_materials(
 					.expect("every sampled image was linked");
 
 				VariantVariableModel {
-					name: material_texture_parameter_name(slot),
+					name: name.clone(),
 					r#type: "Texture2D".to_string(),
 					value: ValueModel::Image(image),
 					dynamic: false,
@@ -1063,11 +1062,13 @@ async fn store_generated_variant(
 	Ok(variant.into())
 }
 
-/// Declares the texture parameters a generated material binds: one per image, named by slot.
+/// Declares the texture parameters a generated material binds: one per image.
 fn generated_material_parameters(material: &ImportedMaterial) -> Vec<MaterialParameter> {
-	(0..material.images.len())
-		.map(|slot| MaterialParameter {
-			name: material_texture_parameter_name(slot),
+	material
+		.images
+		.iter()
+		.map(|(name, _)| MaterialParameter {
+			name: name.clone(),
 			kind: ParameterKind::Texture,
 		})
 		.collect()
@@ -1526,7 +1527,7 @@ use super::super::{
 	store_model, store_model_owned,
 };
 use crate::asset::handler::implementations::shaders::besl::shader_compilation_error_message;
-use crate::formats::bemx::{self, import::ImportedMaterial, material_texture_parameter_name, material_texture_slot};
+use crate::formats::bemx::{self, import::ImportedMaterial};
 use crate::resource::storage_backend::Query;
 use crate::shader::program::{
 	AssembledArm, AssembledMaterial, MaterialParameter, ParameterKind, PreparedBeslShader, ProgramGenerator, ProgramModules,

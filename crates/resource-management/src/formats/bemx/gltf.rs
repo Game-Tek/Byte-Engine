@@ -1,7 +1,7 @@
 //! Converts glTF materials into BEMX graphs.
 
 use super::graph::{BinaryOperator, GraphError, Node, NodeId, Surface, Type, Value};
-use super::import::{ImportedGraphBuilder, ImportedMaterial};
+use super::import::{ImportedGraphBuilder, ImportedMaterial, METALLIC_ROUGHNESS_USE};
 use crate::types::AlphaMode;
 
 /// The channel glTF stores roughness in, inside its metallic-roughness texture.
@@ -21,12 +21,13 @@ pub(crate) fn material_from_gltf(material: &gltf::Material) -> Result<ImportedMa
 	let base_color = graph.factor_times_image(
 		Value::Vector4(pbr.base_color_factor()),
 		pbr.base_color_texture().map(|texture| image_index(&texture.texture())),
+		"base_color",
 	)?;
 	let (rgb, opacity) = graph.color_and_opacity(base_color)?;
 
 	let metallic_roughness = pbr
 		.metallic_roughness_texture()
-		.map(|texture| graph.image(image_index(&texture.texture()), Type::Vector4))
+		.map(|texture| graph.image(image_index(&texture.texture()), Type::Vector4, METALLIC_ROUGHNESS_USE))
 		.transpose()?;
 	let metalness = graph.factor_times_channel(pbr.metallic_factor(), metallic_roughness, METALNESS_CHANNEL)?;
 	let roughness = graph.factor_times_channel(pbr.roughness_factor(), metallic_roughness, ROUGHNESS_CHANNEL)?;
@@ -39,7 +40,7 @@ pub(crate) fn material_from_gltf(material: &gltf::Material) -> Result<ImportedMa
 	let occlusion = material
 		.occlusion_texture()
 		.map(|texture| {
-			let sample = graph.image(image_index(&texture.texture()), Type::Vector4)?;
+			let sample = graph.image(image_index(&texture.texture()), Type::Vector4, "occlusion")?;
 			let occlusion = graph.builder.add(Node::Extract { value: sample, index: 0 })?;
 
 			if texture.strength() == 1.0 {
@@ -61,6 +62,7 @@ pub(crate) fn material_from_gltf(material: &gltf::Material) -> Result<ImportedMa
 	let emission = graph.factor_times_image(
 		Value::Vector3(material.emissive_factor()),
 		material.emissive_texture().map(|texture| image_index(&texture.texture())),
+		"emission",
 	)?;
 
 	graph.finish(
@@ -100,7 +102,7 @@ fn alpha_mode(material: &gltf::Material) -> AlphaMode {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::formats::bemx::{Graph, material_texture_slot};
+	use crate::formats::bemx::Graph;
 
 	#[test]
 	fn converts_gltf_scalar_vector_and_alpha_properties() {
@@ -140,7 +142,7 @@ mod tests {
 	}
 
 	#[test]
-	fn texture_factors_multiply_their_textures_in_first_use_slots() {
+	fn texture_factors_multiply_the_textures_their_parameters_name() {
 		let gltf = parse_gltf(gltf_with_textures(
 			r#"{
 				"pbrMetallicRoughness":{
@@ -159,14 +161,17 @@ mod tests {
 		let graph = &material.graph;
 		let surface = graph.surface();
 
-		// Base colour samples image 2 first, so it takes slot zero, which the emission texture shares.
-		assert_eq!(material.images, vec![2, 0]);
+		// No one map is both the base color and the emission, so the parameter they share keeps its number.
+		assert_eq!(
+			names(&material),
+			[("material_texture_0", 2), ("metallic_roughness_packed", 0)]
+		);
 
 		let (factor, texture) = multiply(graph, surface.metalness.unwrap());
 		assert_eq!(constant(graph, Some(factor)), Some(Value::Float(0.7)));
 		assert!(matches!(
 			graph.node(texture),
-			Node::Extract { value, index: METALNESS_CHANNEL } if image(graph, *value) == Some((1, Type::Vector4))
+			Node::Extract { value, index: METALNESS_CHANNEL } if image(graph, *value) == Some(("metallic_roughness_packed", Type::Vector4))
 		));
 
 		let (factor, texture) = multiply(graph, surface.roughness.unwrap());
@@ -181,7 +186,20 @@ mod tests {
 
 		let (factor, texture) = multiply(graph, surface.emission.unwrap());
 		assert_eq!(constant(graph, Some(factor)), Some(Value::Vector3([0.4, 0.5, 0.6])));
-		assert_eq!(image(graph, texture), Some((0, Type::Vector3)));
+		assert_eq!(image(graph, texture), Some(("material_texture_0", Type::Vector3)));
+	}
+
+	#[test]
+	fn a_metallic_roughness_texture_with_occlusion_is_an_orm_map() {
+		let gltf = parse_gltf(gltf_with_textures(
+			r#"{
+				"pbrMetallicRoughness":{"baseColorTexture":{"index":1},"metallicRoughnessTexture":{"index":0}},
+				"occlusionTexture":{"index":0},
+				"emissiveTexture":{"index":2}
+			}"#,
+		));
+		let material = material_from_gltf(&gltf.materials().next().unwrap()).expect("material should convert");
+		assert_eq!(names(&material), [("base_color", 1), ("orm", 0), ("emission", 2)]);
 	}
 
 	#[test]
@@ -203,7 +221,7 @@ mod tests {
 		let Node::NormalMap { value, scale, .. } = graph.node(surface.normal.unwrap()) else {
 			panic!("A normal texture should become a normal map.");
 		};
-		assert_eq!(image(graph, *value), Some((0, Type::Vector3)));
+		assert_eq!(image(graph, *value), Some(("normal", Type::Vector3)));
 		assert_eq!(constant(graph, Some(*scale)), Some(Value::Float(0.5)));
 
 		let Node::Mix {
@@ -237,10 +255,15 @@ mod tests {
 		}
 	}
 
-	/// Returns the slot and type of an image node.
-	fn image(graph: &Graph, node: NodeId) -> Option<(usize, Type)> {
+	/// Returns the material's texture parameters, each with the image it binds.
+	fn names(material: &ImportedMaterial) -> Vec<(&str, u32)> {
+		material.images.iter().map(|(name, image)| (name.as_str(), *image)).collect()
+	}
+
+	/// Returns the texture parameter and type of an image node.
+	fn image(graph: &Graph, node: NodeId) -> Option<(&str, Type)> {
 		match graph.node(node) {
-			Node::Image { texture, r#type, .. } => material_texture_slot(texture).map(|slot| (slot, *r#type)),
+			Node::Image { texture, r#type, .. } => Some((texture, *r#type)),
 			_ => None,
 		}
 	}

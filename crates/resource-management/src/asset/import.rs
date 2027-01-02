@@ -135,11 +135,12 @@ pub fn free_stem(folder: &str, base: &str, taken: impl Fn(&str) -> bool) -> Stri
 		.expect("An unbounded count always finds a free name.")
 }
 
-/// The `TextureVariant` struct keeps texture slots in the order the imported graph samples them.
+/// The `TextureVariant` struct is a generated material to save as an editable variant that binds the same textures.
 pub(crate) struct TextureVariant {
 	pub(super) key: String,
 	pub(super) parent: String,
-	pub(super) images: Vec<String>,
+	/// Each texture parameter, with the asset ID of its image.
+	pub(super) images: Vec<(String, String)>,
 }
 
 impl AssetManager {
@@ -385,10 +386,7 @@ impl AssetManager {
 			let variables: Vec<_> = variant
 				.images
 				.iter()
-				.enumerate()
-				.map(
-					|(slot, image)| serde_json::json!({"name": crate::formats::bemx::material_texture_parameter_name(slot), "value": image}),
-				)
+				.map(|(name, image)| serde_json::json!({"name": name, "value": image}))
 				.collect();
 			(
 				variant.key.as_str(),
@@ -676,6 +674,11 @@ mod tests {
 		);
 		// Nothing tells which of two rocks the roughness is, or which of two normals the image is for.
 		assert_eq!(fits(&["roughness", "rock_normal", "moss_normal"]), []);
+		// An image with the roughness alone can't replace one that also holds the metalness.
+		assert_eq!(
+			fit_textures(&["metallic_roughness_packed"], &["Rock_Roughness.png", "Rock_ORM.png"].map(PathBuf::from)),
+			[]
+		);
 	}
 
 	#[crate::r#async::test]

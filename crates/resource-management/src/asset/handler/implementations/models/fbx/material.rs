@@ -329,11 +329,15 @@ pub(crate) fn fbx_material(material: Option<&ufbx::Material>) -> Result<Imported
 	let metalness_texture = material_map_texture(&material.pbr.metalness).filter(|_| is_pbr);
 	let roughness_texture = material_map_texture(&material.pbr.roughness).filter(|_| is_pbr);
 
-	let base_color_node = graph.factor_times_image(bemx::Value::Vector4(base_color), base_color_texture.map(texture_image))?;
+	let base_color_node = graph.factor_times_image(
+		bemx::Value::Vector4(base_color),
+		base_color_texture.map(texture_image),
+		"base_color",
+	)?;
 	let (rgb, mut opacity) = graph.color_and_opacity(base_color_node)?;
 
 	if let Some(texture) = opacity_texture {
-		let sample = graph.image(texture_image(texture), bemx::Type::Vector4)?;
+		let sample = graph.image(texture_image(texture), bemx::Type::Vector4, "opacity")?;
 		let coverage = graph.builder.add(bemx::Node::Extract { value: sample, index: 0 })?;
 
 		opacity = graph.builder.add(bemx::Node::Binary {
@@ -347,23 +351,29 @@ pub(crate) fn fbx_material(material: Option<&ufbx::Material>) -> Result<Imported
 		&mut graph,
 		material_map_scalar(&material.pbr.metalness, 0.0).clamp(0.0, 1.0),
 		metalness_texture,
+		"metalness",
 	)?;
 	let roughness = red_channel_times_factor(
 		&mut graph,
 		material_map_scalar(&material.pbr.roughness, 1.0).clamp(0.0, 1.0),
 		roughness_texture,
+		"roughness",
 	)?;
 	let normal = normal_texture
 		.map(|texture| graph.normal_map(texture_image(texture), 1.0))
 		.transpose()?;
 	let occlusion = occlusion_texture
 		.map(|texture| {
-			let sample = graph.image(texture_image(texture), bemx::Type::Vector4)?;
+			let sample = graph.image(texture_image(texture), bemx::Type::Vector4, "occlusion")?;
 
 			graph.builder.add(bemx::Node::Extract { value: sample, index: 0 })
 		})
 		.transpose()?;
-	let emission = graph.factor_times_image(bemx::Value::Vector3(emission), emission_texture.map(texture_image))?;
+	let emission = graph.factor_times_image(
+		bemx::Value::Vector3(emission),
+		emission_texture.map(texture_image),
+		"emission",
+	)?;
 
 	// An opacity map is a cutout: FBX has no alpha mode, and sorting blended geometry per texel is not possible.
 	let alpha_mode = if opacity_texture.is_some() {
@@ -396,14 +406,15 @@ pub(crate) fn fbx_material(material: Option<&ufbx::Material>) -> Result<Imported
 }
 
 /// Adds a scalar factor, multiplied by the red channel of `texture` when the material has one, which is where FBX
-/// grayscale maps store their value.
+/// grayscale maps store their value. `usage` is the surface input the product feeds.
 fn red_channel_times_factor(
 	graph: &mut ImportedGraphBuilder,
 	factor: f32,
 	texture: Option<&ufbx::Texture>,
+	usage: &'static str,
 ) -> Result<bemx::NodeId, bemx::GraphError> {
 	let sample = texture
-		.map(|texture| graph.image(texture_image(texture), bemx::Type::Vector4))
+		.map(|texture| graph.image(texture_image(texture), bemx::Type::Vector4, usage))
 		.transpose()?;
 
 	graph.factor_times_channel(factor, sample, 0)

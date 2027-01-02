@@ -1084,6 +1084,21 @@ in a resource ID names which one. The same fragments work in debug baking and in
 A material that a sidecar binds to an inline variant keeps its `materials/<material>.variant` ID, which then bakes the inline variant. For a material bound to an authored `.bema` variant, the variant ID is the file’s asset ID. The `materials/<material>.material` fragment always identifies the original material, including its texture defaults.
 A `materials/` fragment that matches no generated material fails to bake.
 
+### Texture parameters
+
+A generated material has one texture parameter for each image it samples. What the material reads the image for names
+the parameter, and the material's variants set it by that name:
+
+| The material reads the image for | Parameter |
+| --- | --- |
+| One [surface](/docs/reference/assets/bemx#surface) input | The input: `base_color`, `opacity`, `metalness`, `roughness`, `normal`, `occlusion`, or `emission`. A base color image whose alpha gives the opacity is `base_color`. |
+| glTF occlusion, roughness, and metalness, in red, green, and blue | `orm` |
+| glTF roughness and metalness, without occlusion | `metallic_roughness_packed` |
+| Any other combination | `material_texture_<n>`, where `<n>` counts the material's images from 0, in the order of the inputs: base color, opacity, metalness, roughness, normal, occlusion, and emission |
+
+A `metallic_roughness_packed` image can bake into two channels, so an image with another layout, such as an `orm` one,
+can't replace it.
+
 ## Skeletal models
 
 glTF, GLB, and FBX use one import-neutral skeletal representation.

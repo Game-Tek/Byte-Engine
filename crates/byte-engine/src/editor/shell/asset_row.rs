@@ -59,9 +59,10 @@ pub(super) async fn asset_row(ctx: &mut EvaluationContext<Shell>, row: AssetRow)
 		};
 		match step {
 			Step::Pick => {
+				let from = group.geometry().await.map(|field| field.display);
 				ctx.with(move |shell: &mut Shell| {
 					if let Some(scope) = (row.picks)(shell) {
-						shell.queue(ShellAction::OpenPalette(scope));
+						shell.queue(ShellAction::OpenPalette(scope, from));
 					}
 				})
 				.await;

@@ -111,6 +111,8 @@ enum Job {
 	},
 	/// Reads and checks dropped files, and lists the folders they can go in, before the user picks one.
 	Check {
+		/// The window they were dropped on; see [`views::palette::Import::window`].
+		window: Option<Handle>,
 		files: Vec<Awaited<PathBuf, DropCheck>>,
 		folders: Option<AsyncRequest<Vec<String>>>,
 		folders_done: Option<Result<Vec<String>, String>>,
@@ -123,6 +125,7 @@ enum Job {
 	},
 	/// Bakes the assets a drop added that no window shows.
 	BakeImported {
+		window: Option<Handle>,
 		folder: String,
 		assets: Vec<Awaited<String, String>>,
 	},
@@ -378,8 +381,9 @@ impl Preparing {
 	}
 
 	/// Starts reading the dropped `files` to check them, and listing the folders they can go in unless that began already.
-	pub(super) fn check(&mut self, inspector: &DefaultInspector, files: &[PathBuf]) {
+	pub(super) fn check(&mut self, inspector: &DefaultInspector, window: Option<Handle>, files: &[PathBuf]) {
 		self.jobs.push(Job::Check {
+			window,
 			files: files
 				.iter()
 				.map(|file| (file.clone(), Some(inspector.check_drop_async(file)), None))
@@ -416,10 +420,16 @@ impl Preparing {
 		})
 	}
 
-	/// Starts baking the assets `ids`, which a drop added to `folder`.
-	pub(super) fn bake_imported(&mut self, inspector: &DefaultInspector, ids: impl Iterator<Item = String>, folder: &str) {
+	/// Starts baking the assets `ids`, which `import` added.
+	pub(super) fn bake_imported(
+		&mut self,
+		inspector: &DefaultInspector,
+		ids: impl Iterator<Item = String>,
+		import: &views::palette::Import,
+	) {
 		self.jobs.push(Job::BakeImported {
-			folder: folder.to_owned(),
+			window: import.window,
+			folder: import.folder.clone(),
 			assets: ids.map(|id| (id.clone(), Some(inspector.class_async(&id)), None)).collect(),
 		});
 	}
@@ -915,6 +925,7 @@ impl EditorRuntime {
 					files,
 					folders,
 					folders_done,
+					..
 				} => {
 					poll_opt(folders, folders_done);
 					poll_all(files) && folders.is_none()
@@ -1343,12 +1354,20 @@ impl EditorRuntime {
 					Ok(renamed) => self.finish_rename(&id, &renamed),
 					Err(error) => toast_failure(&mut self.ui.engine, &error),
 				},
-				Job::Check { files, folders_done, .. } => {
+				Job::Check {
+					window,
+					files,
+					folders_done,
+					..
+				} => {
 					let folders = folders_done.unwrap_or_else(|| Ok(Vec::new())).unwrap_or_else(|error| {
 						log::warn!("The palette couldn't list the game's folders. {error}");
 						Vec::new()
 					});
-					self.state.finish_check(&mut self.ui.engine, answers(files), folders);
+					// A window that closed since leaves nobody to ask.
+					if let Some(engine) = engine_of(&mut self.ui, &mut self.resources, window) {
+						self.state.finish_check(engine, answers(files), folders);
+					}
 				}
 				Job::Import {
 					import,
@@ -1362,11 +1381,19 @@ impl EditorRuntime {
 							self.close_resource(id);
 						}
 					}
-					self.state.finish_import(&mut self.ui.engine, import, replace, files);
+					// What was added for a window that closed since stays, and the main one says so.
+					let window = import
+						.window
+						.filter(|window| self.resources.iter().any(|r| r.window == *window));
+					let import = views::palette::Import { window, ..import };
+					if let Some(engine) = engine_of(&mut self.ui, &mut self.resources, window) {
+						self.state.finish_import(engine, import, replace, files);
+					}
 				}
-				Job::BakeImported { folder, assets } => {
-					self.state
-						.finish_baking_imported(&mut self.ui.engine, &folder, answers(assets));
+				Job::BakeImported { window, folder, assets } => {
+					if let Some(engine) = engine_of(&mut self.ui, &mut self.resources, window) {
+						self.state.finish_baking_imported(engine, &folder, answers(assets));
+					}
 				}
 				Job::ListImports {
 					imports_done: Some(imports),

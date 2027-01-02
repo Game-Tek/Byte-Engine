@@ -744,14 +744,7 @@ impl EditorRuntime {
 
 	/// Looks up the UI engine for `window` (`None` = main overlay, `Some` = resource window).
 	pub(super) fn engine_for_window(&mut self, window: Option<Handle>) -> Option<&mut Engine<Shell>> {
-		match window {
-			None => Some(&mut self.ui.engine),
-			Some(handle) => self
-				.resources
-				.iter_mut()
-				.find(|resource| resource.window == handle)
-				.map(|resource| &mut resource.ui.engine),
-		}
+		engine_of(&mut self.ui, &mut self.resources, window)
 	}
 
 	/// Drains non-blocking host events (window resizes, closed windows, assets, preview responses, custom panels).
@@ -822,7 +815,11 @@ impl EditorRuntime {
 						self.ui.interactions.push(interaction);
 					}
 				}
-				HostEvent::Files(event) => self.state.follow_files(&mut self.ui.engine, event),
+				HostEvent::Files { window, event } => {
+					if let Some(engine) = engine_of(&mut self.ui, &mut self.resources, window) {
+						self.state.follow_files(engine, window, event);
+					}
+				}
 				HostEvent::FontsLoaded(fonts) => {
 					self.state.fonts = fonts;
 					self.ui.engine.set_fonts(&self.state.fonts);
@@ -1189,6 +1186,7 @@ impl EditorRuntime {
 				title: id.clone(),
 				extent,
 				over,
+				takes_files: matches!(layer, Layer::Variant(_)),
 			});
 			let mut shell = Shell::new(Size::new(RESOURCE_WINDOW[0], RESOURCE_WINDOW[1]), self.state.icons.clone());
 			shell.layers.push(layer);
@@ -2690,7 +2688,12 @@ impl EditorState {
 						self.save_variant(window, &id, &source);
 					}
 				}
-				shell::ShellAction::OpenPalette(scope) => self.open_palette(engine, window, scope),
+				shell::ShellAction::OpenPalette(scope, from) => {
+					self.open_palette(engine, window, scope);
+					if let Some(palette) = engine.ctx_mut().layers.palette_mut() {
+						palette.from = from;
+					}
+				}
 				shell::ShellAction::Open(entry) => self.choose(engine, &entry, false),
 				// A second click lands on rows that leave, whose entry the palette doesn't list anymore.
 				shell::ShellAction::PickEntry(entry) if engine.ctx().layers.lists(&entry) => {
@@ -3749,6 +3752,22 @@ fn scene_entity_source(entity: &scene::SceneEntity) -> Result<serde_json::Value,
 		components.insert("waypoint".to_owned(), serde_json::json!({}));
 	}
 	Ok(serde_json::json!({ "components": components }))
+}
+
+/// The UI engine of `window` among `resources`, or of the main overlay `ui` for `None`. Unlike
+/// [`EditorRuntime::engine_for_window`], it leaves the runtime's state free to use with it.
+fn engine_of<'a>(
+	ui: &'a mut WindowUi,
+	resources: &'a mut [ResourceWindow],
+	window: Option<Handle>,
+) -> Option<&'a mut Engine<Shell>> {
+	match window {
+		None => Some(&mut ui.engine),
+		Some(window) => resources
+			.iter_mut()
+			.find(|resource| resource.window == window)
+			.map(|resource| &mut resource.ui.engine),
+	}
 }
 
 /// Posts a warning toast flattened onto one line.

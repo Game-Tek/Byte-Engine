@@ -125,7 +125,8 @@ async fn parameter_row(ctx: &mut EvaluationContext<Shell>, index: usize, width: 
 		// A texture is picked from the palette, by name, rather than typed.
 		if clicked && kind == Kind::Texture {
 			let scope = crate::editor::views::palette::Scope::Textures(name.clone());
-			ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::OpenPalette(scope)))
+			let from = field.place().await;
+			ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::OpenPalette(scope, from)))
 				.await;
 		} else if clicked {
 			// Text that doesn't read as the parameter's kind changes nothing.

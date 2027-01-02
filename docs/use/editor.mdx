@@ -360,6 +360,14 @@ says Cmd+F.
     parameter shows. The editor writes the change to the variant's file, and your application bakes the material
     again. It writes plain JSON, so comments in the file don't survive a change.
 
+    To set a material's textures all at once, drop them on the variant's window, as files, a folder, or a ZIP archive.
+    The window's palette imports them [as the main window's does](#add-files-to-your-project), to the variant's folder
+    unless you pick another. Once they're ready, it lists each parameter with the texture whose name matches:
+    `Rock_Normal.png` goes to `normal` or `normal_map`, and the largest of several sizes of `Rock_Albedo` to
+    `base_color`. Press Enter to update the variant, pick a parameter first to keep its current texture, or pick
+    **Leave it as it is**. For the names it reads, see
+    [Semantics from file names](/docs/reference/assets#semantics-from-file-names).
+
 11. To change a material, find its graph with Cmd+E or K and open it. The graph opens in a window of its own. In
     that window, drag between sockets to connect nodes, press Cmd+A to add one, and press Cmd+S to save the graph; your
     application reloads the material. A wire's color is the type of value it carries: green for a float, yellow,

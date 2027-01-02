@@ -85,7 +85,7 @@ async fn menu(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
 			_ = level.clicked() => Some(Scope::Folders(Create::Level)),
 		};
 		if let Some(scope) = asked {
-			ctx.with(move |shell: &mut Shell| shell.queue(ShellAction::OpenPalette(scope)))
+			ctx.with(move |shell: &mut Shell| shell.queue(ShellAction::OpenPalette(scope, None)))
 				.await;
 		}
 		let open = open.latest().copied().unwrap_or(true);

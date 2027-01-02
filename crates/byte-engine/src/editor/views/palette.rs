@@ -28,7 +28,7 @@ use crate::editor::interaction::carry::Light;
 use crate::editor::interaction::gizmo::SnapGrid;
 use crate::editor::views::icons;
 use crate::inspector::fuzzy_find;
-use crate::ui::TextEdit;
+use crate::ui::{Geometry, TextEdit};
 
 /// The palette's width, in pixels.
 pub(crate) const WIDTH: f32 = 520.0;
@@ -106,6 +106,8 @@ pub(crate) enum Create {
 /// baked, or until the window that shows the file takes its place.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Import {
+	/// The variant's window the files were dropped on, whose palette shows it, or `None` for the main one.
+	pub(crate) window: Option<Handle>,
 	/// What the user dropped or picked.
 	pub(crate) dropped: Vec<PathBuf>,
 	/// Every file in it, once it's read.
@@ -155,6 +157,8 @@ pub(crate) enum Step {
 	Baking(Vec<String>),
 	/// The user picks which of the added assets goes in the scene.
 	Place(Vec<Entry>),
+	/// The user picks whether the variant they were dropped on takes the added textures, and which.
+	Update(Vec<import::Fit>),
 	/// The added asset `id` bakes, and the palette grows, from `since` on, to the size of the window that shows it.
 	Opening { id: String, since: Instant },
 }
@@ -202,6 +206,7 @@ impl Scope {
 				Step::Place(_) => 12,
 				Step::Failed => 13,
 				Step::Name(_) => 14,
+				Step::Update(_) => 15,
 				Step::Folder => 2,
 				// These are one wait to the user.
 				Step::Adding | Step::Baking(_) | Step::Opening { .. } => 3,
@@ -753,6 +758,8 @@ pub(crate) struct State {
 	pub(crate) highlight: usize,
 	/// Advanced whenever the results or the highlight change, so the shell redraws the rows.
 	pub(crate) revision: u64,
+	/// The field it opened from to pick another value for, which the palette grows out of and shrinks back into.
+	pub(crate) from: Option<Geometry>,
 }
 
 /// What the palette shows: its rows, the highlighted one, the field's text, and what the field says while it's empty.
@@ -1078,6 +1085,8 @@ impl Setting {
 /// How long the palette takes to come in, and to go out, in seconds.
 pub(crate) const ENTER: f32 = 0.15;
 pub(crate) const EXIT: f32 = 0.09;
+/// How long the palette takes to shrink back into the field it opened from, in seconds.
+pub(crate) const SHRINK: f32 = 0.2;
 
 /// The name a resource's entity gets: its file name without its extension, such as `MotusMan_v55` or, for a mesh part,
 /// `Chair`.

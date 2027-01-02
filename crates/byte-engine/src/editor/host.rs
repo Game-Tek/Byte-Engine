@@ -86,9 +86,10 @@ pub(crate) enum HostEvent {
 		window: Handle,
 		interaction: Interaction,
 	},
-	/// Files dragged from another application moved over the main window, left it, or were dropped on it. The answer to
-	/// [`OverlayCommand::PickFile`] is a drop too, so a picked file is added just as a dropped one.
-	Files(FileEvents),
+	/// Files dragged from another application moved over the main window (`window: None`) or a resource window that takes
+	/// files (`Some`), left it, or were dropped on it. The answer to [`OverlayCommand::PickFile`] is a drop on the main
+	/// window too, so a picked file is added just as a dropped one.
+	Files { window: Option<Handle>, event: FileEvents },
 	/// Assembled fonts updated after async font loading completed.
 	FontsLoaded(Vec<(&'static str, Arc<[u8]>)>),
 	/// Custom SVG icons updated after async vector loading completed.
@@ -138,6 +139,8 @@ pub(crate) enum OverlayCommand {
 		extent: [u32; 2],
 		/// Whether it opens over the middle of the main window.
 		over: bool,
+		/// Whether files can be dropped on it, which [`HostEvent::Files`] reports.
+		takes_files: bool,
 	},
 	/// Closes a previously opened resource window.
 	CloseWindow(Handle),
@@ -531,15 +534,26 @@ impl OverlayHost {
 						sent = true;
 					}
 				}
-				WindowEvent::Files { window: id, event } if main_window.is_some_and(|(_, main)| main == id) => {
-					let _ = self.events_tx.send(HostEvent::Files(event));
-					sent = true;
+				WindowEvent::Files { window: id, event } => {
+					let window = match main_window {
+						Some((_, main)) if main == id => Some(None),
+						_ => self
+							.resource_windows
+							.iter()
+							.find(|r| r.id == Some(id))
+							.map(|r| Some(r.window)),
+					};
+					if let Some(window) = window {
+						let _ = self.events_tx.send(HostEvent::Files { window, event });
+						sent = true;
+					}
 				}
 				WindowEvent::App(WindowAppEvents::Dialog { id, result }) if self.file_dialog == Some(id) => {
 					self.file_dialog = None;
 					match result {
 						DialogResult::Files(files) => {
-							let _ = self.events_tx.send(HostEvent::Files(FileEvents::Dropped(files)));
+							let event = FileEvents::Dropped(files);
+							let _ = self.events_tx.send(HostEvent::Files { window: None, event });
 							sent = true;
 						}
 						DialogResult::Failed(error) => log::warn!("{error}"),
@@ -682,11 +696,15 @@ impl OverlayHost {
 					title,
 					extent,
 					over,
+					takes_files,
 				} => {
 					let rect = utils::Extent::rectangle(extent[0], extent[1]);
 					let mut opened = Window::new(&title, rect)
 						.with_feature(Features::DECORATIONS)
 						.with_feature(Features::ASKS_TO_CLOSE);
+					if takes_files {
+						opened = opened.with_feature(Features::FILE_DROPS);
+					}
 					if let Some((main, _)) = self.main_window.filter(|_| over) {
 						opened = opened.opening_over(main);
 					}

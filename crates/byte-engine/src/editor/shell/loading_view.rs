@@ -37,7 +37,11 @@ const LINE: f32 = 460.0;
 /// Fills a window that opened before its asset was ready, until the asset takes its place.
 pub(super) async fn loading_view(ctx: &mut EvaluationContext<Shell>) {
 	loop {
-		let mut open = ctx.proactive(|shell: &Shell| shell.layers.loading().map(|_| shell.viewport));
+		// What a palette waits for, it says itself, over what the window shows.
+		let mut open = ctx.proactive(|shell: &Shell| {
+			let loading = shell.layers.loading().filter(|_| shell.layers.import().is_none());
+			loading.map(|_| shell.viewport)
+		});
 		let viewport = loop {
 			if let Some(viewport) = *open.next().await {
 				break viewport;

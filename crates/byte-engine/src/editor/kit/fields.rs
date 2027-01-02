@@ -10,7 +10,7 @@ use super::theme::{self, CONTROL_CORNER, FIELD_HEIGHT, SQUIRCLE, TextRole, solid
 use crate::rendering::Pointer;
 use crate::ui::layout::engine::{EvaluationContext, Properties};
 use crate::ui::primitive::{Events, Key};
-use crate::ui::{Container, ElementKey, Setup, Sizing, Vector, flow};
+use crate::ui::{Container, ElementKey, Geometry, Setup, Sizing, Vector, flow};
 use crate::utils::RGBA;
 use crate::utils::r#async::{FusedFuture, FutureExt as _, select, select_biased};
 
@@ -182,6 +182,11 @@ impl<C: 'static> Field<C> {
 		if let Some(counter) = self.counter.take() {
 			counter.remove().await;
 		}
+	}
+
+	/// Where the well is in the window, such as for a list or a palette to open from.
+	pub(crate) async fn place(&self) -> Option<Geometry> {
+		Some(self.well.geometry().await?.display)
 	}
 
 	/// Waits for the next click, lifting the well while the pointer is over it.

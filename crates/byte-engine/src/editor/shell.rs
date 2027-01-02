@@ -54,7 +54,7 @@ use crate::editor::persistence::Swatch;
 use crate::rendering::DetailLevel;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
-use crate::ui::{
+use crate::ui::{Geometry, 
 	Anchor, Animation, AnimationHandle, Curve, Depth, Easing, FlowInput, FlowOutput, Id, LayoutExtent, Offset, Position,
 	Properties, Scroll, Size, Sizing, Smoothing, Transform, UiPoint, Vector, flow,
 };
@@ -95,7 +95,8 @@ pub(crate) enum ShellAction {
 	/// Deletes the files the drop that opened the window created, and those the window created since.
 	RemoveImport,
 	EditVariant(String, serde_json::Value),
-	OpenPalette(crate::editor::views::palette::Scope),
+	/// Opens the palette, out of the field whose value it picks when there is one.
+	OpenPalette(crate::editor::views::palette::Scope, Option<Geometry>),
 	/// Opens what this entry names in a window of its own, as picking it in the palette does.
 	Open(palette::Entry),
 	/// Picks the palette's entry, whose row was clicked.
@@ -1264,13 +1265,23 @@ enum Room {
 	ResourceWindow,
 }
 
-/// How the palette's panel stands: its width, height, and place from the top, and from 0 to 1 how much it has of the
-/// color of the window that takes its place, and how much it's the drop area; and that area's color.
-type Shape = ([f32; 5], RGBA);
+/// How the palette's panel stands: its width, height, place from the top, place across from the window's middle, and
+/// corner radius, and from 0 to 1 how much it has of the color of the window that takes its place, and how much it's the
+/// drop area; and that area's color.
+type Shape = ([f32; 7], RGBA);
 
 /// The panel around a page `height` tall.
 fn page_shape(height: f32) -> Shape {
-	([palette::WIDTH, height, palette::TOP, 0.0, 0.0], ACCENT)
+	([palette::WIDTH, height, palette::TOP, 0.0, CORNER, 0.0, 0.0], ACCENT)
+}
+
+/// The panel right over `field`, in a window `width` wide.
+fn field_shape(field: Geometry, width: f32) -> Shape {
+	let across = field.x() + (field.width() - width) * 0.5;
+	(
+		[field.width(), field.height(), field.y(), across, CONTROL_CORNER, 0.0, 0.0],
+		ACCENT,
+	)
 }
 
 /// Heads `shape` to `target`: over the time of a slide between pages, or, to or from filling the window, over a longer one.
@@ -1373,14 +1384,27 @@ impl Search {
 ///
 /// Files dragged over the window are one of its pages, for which it fills the window as the area to drop them on. So a drop
 /// is a step like the others, which the same panel resizes and slides to.
+///
+/// A palette that picks a field's value grows out of that field, and shrinks back into it, so it shows what it's for.
 async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
+	let field = ctx
+		.with(|shell: &mut Shell| {
+			let field = shell.layers.palette()?.from?;
+			Some(field_shape(field, shell.viewport.x()))
+		})
+		.await;
+	// Over its field it's in place from its first frame, which draws before any animation moves it.
+	let start = if field.is_some() { 1.0 } else { 0.0 };
+	let ([width, height, top, across, corner, ..], _) = field.unwrap_or(page_shape(0.0));
+	let height = if field.is_some() { height.into() } else { Sizing::fit() };
 	let mut frame = kit::panel(ctx, "frame", |c| {
 		c.role(crate::ui::Role::Dialog)
 			.label("Command palette")
-			.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(palette::TOP)))
+			.position(Position::anchored(Anchor::Center(across), Anchor::Start(top)))
+			.corner_radius(corner)
 			.size(Sizing::fit())
-			.opacity(0.0)
-			.transform(look(0.0, Edge::Top))
+			.opacity(start)
+			.transform(look(start, Edge::Top))
 	})
 	.await;
 	// The pages lie over each other in the track, each centered across it, and it clips the ones on their way. It fits
@@ -1388,9 +1412,10 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	let mut track = frame
 		.element("track")
 		.container(|c| {
-			c.width(palette::WIDTH.into())
-				.height(Sizing::fit())
-				.corner_radius(CORNER)
+			c.width(width.into())
+				.height(height)
+				.opacity(1.0 - start)
+				.corner_radius(corner)
 				.corner_exponent(SQUIRCLE)
 				.clip(true)
 				.flow(|input: FlowInput| {
@@ -1412,7 +1437,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	// The panel arrives as the engine moves it, while the loop waits for the rest.
 	let (frame_id, track_id, mat_id) = (frame.id(), track.id(), mat.id());
 	let arrival = ctx
-		.animation(drawer::shown(0.0), move |frame, v| {
+		.animation(drawer::shown(start), move |frame, v| {
 			frame.update_container(frame_id, |c| c.opacity(v.current).transform(look(v.current, Edge::Top)))
 		})
 		.await;
@@ -1423,10 +1448,14 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 		.animation(
 			Animation::new(page_shape(0.0), crate::ui::ease_out_cubic(palette::SLIDE)),
 			move |frame, v| {
-				let ([width, height, top, mat, area], accent) = v.current;
-				frame.update_container(track_id, |c| c.width(width.into()).height(height.into()));
+				let ([width, height, top, across, corner, mat, area], accent) = v.current;
+				frame.update_container(track_id, |c| {
+					c.width(width.into()).height(height.into()).corner_radius(corner)
+				});
 				frame.update_container(frame_id, |c| {
-					let c = c.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(top)));
+					let c = c
+						.position(Position::anchored(Anchor::Center(across), Anchor::Start(top)))
+						.corner_radius(corner);
 					// At rest it blurs nothing behind it.
 					if area > 0.0 {
 						c.style(theme::drop_area(area, accent))
@@ -1438,6 +1467,17 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			},
 		)
 		.await;
+	// What a panel over its field holds shows as it grows, since the field is too small for it.
+	let holds = ctx
+		.animation(
+			Animation::new(1.0, crate::ui::ease_out_cubic(palette::SLIDE)),
+			move |frame, v| frame.update_container(track_id, |c| c.opacity(v.current)),
+		)
+		.await;
+	if field.is_some() {
+		holds.snap(0.0).await;
+		holds.set_target(1.0).await;
+	}
 	// Only the height the panel is seen at moves between two pages that ask. Its layout stays, so the slide blurs.
 	let seen = ctx
 		.animation(
@@ -1529,14 +1569,19 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 		let target = match room {
 			Room::DropArea { taken } => {
 				let [width, height] = [viewport.x(), viewport.y()].map(|side| side - MARGIN * 2.0);
-				Some(([width, height, MARGIN, 0.0, 1.0], if taken { ACCENT } else { DANGER }))
+				Some((
+					[width, height, MARGIN, 0.0, CORNER, 0.0, 1.0],
+					if taken { ACCENT } else { DANGER },
+				))
 			}
 			Room::ResourceWindow => {
 				let [width, height] = crate::editor::RESOURCE_WINDOW.map(|side| side as f32);
 				let (width, height) = (width.min(viewport.x()), height.min(viewport.y()));
-				Some(([width, height, (viewport.y() - height) * 0.5, 1.0, 0.0], ACCENT))
+				Some(([width, height, (viewport.y() - height) * 0.5, 0.0, CORNER, 1.0, 0.0], ACCENT))
 			}
 			Room::Page if loading => Some(page_shape(LOADING_HEIGHT)),
+			// From its field, it grows to the page once that's laid out.
+			Room::Page if opens => field,
 			Room::Page => None,
 		};
 		if let Some(target) = target {
@@ -1621,7 +1666,25 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			},
 		}
 	}
-	// The palette closed: the panel leaves from wherever it stands before it's removed.
+	// The palette closed: the panel goes back into its field, or leaves from wherever it stands, before it's removed.
+	if let Some(field) = field {
+		if fits {
+			shape.snap(page_shape(known.size.y())).await;
+			show_height(&mut frame, &mut track, Sizing::full()).await;
+		}
+		holds
+			.update(|holds| holds.set_motion(crate::ui::ease_out_cubic(palette::SHRINK)))
+			.await;
+		holds.set_target(0.0).await;
+		shape
+			.update(move |shape| {
+				shape.set_motion(crate::ui::ease_out_cubic(palette::SHRINK));
+				shape.set_target(field);
+			})
+			.await;
+		shape.settled().await;
+		return frame;
+	}
 	arrival
 		.update(|arrival| drawer::head(arrival, false, palette::ENTER, palette::EXIT))
 		.await;
@@ -1795,9 +1858,9 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		| palette::Kind::ToggleSnapGrid => [hex(0x7FE3E0, 1.0), hex(0x2BA8A4, 1.0)],
 		palette::Kind::MainScreen => [ACCENT_LIGHT, ACCENT],
 		palette::Kind::Import(Answer::Replace | Answer::Failures | Answer::Failed(_)) => [hex(0xFF9BA0, 1.0), DANGER],
-		palette::Kind::Import(Answer::Start(_)) => [ACCENT_LIGHT, ACCENT],
+		palette::Kind::Import(Answer::Start(_) | Answer::Update) => [ACCENT_LIGHT, ACCENT],
 		palette::Kind::Import(Answer::Ask) => [hex(0xFFD27A, 1.0), hex(0xF5A524, 1.0)],
-		palette::Kind::Import(Answer::Slot(_) | Answer::Use(_)) => [hex(0x8CC4FF, 1.0), hex(0x3D8BE0, 1.0)],
+		palette::Kind::Import(Answer::Slot(_) | Answer::Use(_) | Answer::Fit(_)) => [hex(0x8CC4FF, 1.0), hex(0x3D8BE0, 1.0)],
 		palette::Kind::Import(Answer::Back | Answer::Unused) => [hex(0xBDBDBD, 1.0), hex(0x707070, 1.0)],
 		palette::Kind::Create(icons::NEW_MATERIAL | icons::NEW_VARIANT) => [hex(0xF29BD4, 1.0), hex(0xD9539F, 1.0)],
 		palette::Kind::ImportAsset
@@ -3777,7 +3840,7 @@ mod tests {
 			let import = Import {
 				folders: vec!["/".to_owned(), "props/".to_owned()],
 				step,
-				..Import::new(files.clone())
+				..Import::new(None, files.clone())
 			};
 			let entries = crate::editor::import::choices(&import);
 			let layers = &mut engine.ctx_mut().layers;
@@ -3795,7 +3858,7 @@ mod tests {
 			assert!(off < 0.5, "{panel:?} isn't at {place:?}");
 		};
 
-		engine.ctx_mut().dropping = Some(crate::editor::import::dropping(&files));
+		engine.ctx_mut().dropping = Some(crate::editor::import::dropping(&files, false));
 		let area = *run(&mut engine).last().expect("files over the window open the panel");
 		let margin = super::MARGIN;
 		near(area, [margin, margin, 1280.0 - margin * 2.0, 800.0 - margin * 2.0]);
@@ -3818,7 +3881,7 @@ mod tests {
 		near([page.x(), page.y(), page.width(), page.height()], [left, top, width, height]);
 
 		// Other files dragged over it take the same panel back to the area, and it returns once they leave.
-		engine.ctx_mut().dropping = Some(crate::editor::import::dropping(&[]));
+		engine.ctx_mut().dropping = Some(crate::editor::import::dropping(&[], false));
 		let frames = run(&mut engine);
 		steady(&frames);
 		near(frames[frames.len() - 1], area);
@@ -3826,6 +3889,56 @@ mod tests {
 		let frames = run(&mut engine);
 		steady(&frames);
 		near(frames[frames.len() - 1], [left, top, width, height]);
+	}
+
+	#[test]
+	fn a_palette_grows_out_of_the_field_it_picks_for_and_shrinks_back_into_it() {
+		use crate::editor::views::layers::Layer;
+		use crate::editor::views::palette::{self, Entry, Kind, Scope, State};
+		use crate::simulation::time::MediaTime;
+		use crate::ui::{Engine, Geometry, Location3, Size};
+
+		let size = Size::new(1280, 800);
+		let allocator = bumpalo::Bump::new();
+		let mut engine = Engine::with_context(super::Shell::new(size, super::icons::defaults()));
+		engine.mount(async |ctx| super::shell(ctx).await);
+		engine.ctx_mut().layers.push(Layer::Scene);
+		let field = [60.0, 400.0, 140.0, 26.0];
+		// Runs a second, and returns the panel's place and size in every frame that shows it.
+		let run = |engine: &mut Engine<super::Shell>| -> Vec<[f32; 4]> {
+			let mut frames = Vec::new();
+			for _ in 0..100 {
+				engine.advance_clock(MediaTime::from_millis(10));
+				engine.evaluate(size, &allocator);
+				if let Some(panel) = engine.find(["palette", "frame"]) {
+					let panel = panel.display;
+					frames.push([panel.x(), panel.y(), panel.width(), panel.height()]);
+				}
+			}
+			frames
+		};
+		// The panel's own corners and edges round to a pixel.
+		let near = |panel: [f32; 4], place: [f32; 4], most: f32| {
+			let off = (0..4).map(|side| (panel[side] - place[side]).abs()).fold(0.0, f32::max);
+			assert!(off < most, "{panel:?} isn't at {place:?}");
+		};
+
+		let mut state = State::new(Scope::EntityMesh, vec![Entry::new("Rock.glb", Kind::Mesh)], &[]);
+		state.from = Some(Geometry::new(Location3::new(field[0], field[1], 0), Size::new(140, 26)));
+		engine.ctx_mut().layers.push(Layer::Palette(state));
+		let opening = run(&mut engine);
+		near(opening[0], field, 0.5);
+		let [left, top, width, _] = opening[opening.len() - 1];
+		near(
+			[left, top, width, 0.0],
+			[(1280.0 - palette::WIDTH) * 0.5, palette::TOP, palette::WIDTH, 0.0],
+			0.5,
+		);
+
+		engine.ctx_mut().layers.pop();
+		let closing = run(&mut engine);
+		near(closing[closing.len() - 1], field, 2.0);
+		assert!(engine.find(["palette", "frame"]).is_none(), "the panel left");
 	}
 
 	/// The switch resizes the panel around pages of different heights, which only blurs while no layout replays.

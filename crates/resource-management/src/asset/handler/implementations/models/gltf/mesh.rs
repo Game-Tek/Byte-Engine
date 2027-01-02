@@ -89,9 +89,9 @@ impl MeshPrimitiveSource for GltfPrimitiveSource<'_> {
 		let Some(normals) = self.reader().read_normals() else {
 			return Ok(None);
 		};
-		let normal_transform = gltf_normal_transform(self.transform)?;
+		let normal_transform = gltf_normal_transform(&self.transform);
 		Ok(Some(
-			normals.map(move |normal| transform_gltf_unit_direction(&normal_transform, normal)),
+			normals.map(move |normal| transform_gltf_unit_direction(normal_transform, normal)),
 		))
 	}
 
@@ -104,7 +104,7 @@ impl MeshPrimitiveSource for GltfPrimitiveSource<'_> {
 			return Ok(None);
 		};
 		let transform = self.transform;
-		let orientation = gltf_transform_orientation(transform)?;
+		let orientation = gltf_transform_orientation(&transform);
 		Ok(Some(tangents.map(move |tangent| {
 			transform_gltf_tangent(&transform, orientation, tangent)
 		})))

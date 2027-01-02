@@ -26,31 +26,29 @@ impl GLTFAssetHandler {
 	/// The work is synchronous, so it yields between primitives to let futures joined with it, such as the material
 	/// bakes, keep dispatching and collecting their work.
 	async fn process_geometry<'a>(
+		context: BakeContext<'_>,
 		url: ResourceId<'_>,
 		buffers: &[Cow<'_, [u8]>],
 		vertex_layout: Vec<VertexComponent>,
 		skeleton: Option<Link<SkeletonModel>>,
 		skin_bindings: Vec<SkinBinding>,
-		primitives: &[(gltf::Primitive<'a>, math::Matrix, Option<u32>, Option<u32>)],
+		primitives: &[(gltf::Node<'a>, gltf::Primitive<'a>, math::Matrix, Option<u32>, Option<u32>)],
 		material_slots: &[usize],
 		settings: MeshSettings,
 	) -> Result<MeshProcessorSession, LoadErrors> {
 		let skin_joint_counts = skin_bindings.iter().map(|skin| skin.entries.len()).collect::<Vec<_>>();
 		let mut mesh_processor = MeshProcessorSession::new(vertex_layout, skeleton, skin_bindings, settings);
 
-		for ((primitive, transform, transform_node, skin), material_slot) in primitives.iter().zip(material_slots) {
-			validate_gltf_flattened_animation_transform(*transform, *transform_node).map_err(|error| {
-				log::error!("Failed to import glTF animated mesh transform '{}': {error}", url.as_ref());
+		for ((node, primitive, transform, transform_node, skin), material_slot) in primitives.iter().zip(material_slots) {
+			let valid = validate_gltf_flattened_animation_transform(*transform, *transform_node).and_then(|()| {
+				// A mesh may be instanced by both skinned and rigid nodes; rigid instances deliberately ignore complete
+				// skin streams.
+				skin.map_or(Ok(()), |_| validate_gltf_skin_attribute_sets(primitive))
+			});
+			valid.map_err(|error| {
+				context.error(format_args!("Failed to import glTF mesh '{}', {}", url.as_ref(), error.at(node)));
 				LoadErrors::FailedToProcess
 			})?;
-			// A mesh may be instanced by both skinned and rigid nodes; rigid instances deliberately ignore complete skin
-			// streams.
-			if skin.is_some() {
-				validate_gltf_skin_attribute_sets(primitive).map_err(|error| {
-					log::error!("Failed to import glTF vertex layout '{}': {error}", url.as_ref());
-					LoadErrors::FailedToProcess
-				})?;
-			}
 
 			let source = GltfPrimitiveSource {
 				primitive,
@@ -62,14 +60,12 @@ impl GLTFAssetHandler {
 				skin_joint_count: skin.map(|skin| skin_joint_counts[skin as usize]),
 			};
 			mesh_processor.push_primitive(&source).map_err(|error| {
-				match error {
-					MeshPrimitiveProcessingError::Source(error) => {
-						log::error!("Failed to import glTF mesh '{}': {error}", url.as_ref());
-					}
-					MeshPrimitiveProcessingError::Processing(error) => {
-						log::error!("Failed to process glTF mesh '{}': {error}", url.as_ref());
-					}
-				}
+				context.error(format_args!(
+					"Failed to import glTF mesh '{}', {}, primitive {}: {error}",
+					url.as_ref(),
+					gltf_node_label(node),
+					primitive.index()
+				));
 				LoadErrors::FailedToProcess
 			})?;
 			crate::r#async::yield_now().await;
@@ -107,7 +103,7 @@ impl GLTFAssetHandler {
 			return Err(LoadErrors::FailedToProcess);
 		}
 		let mut graph = import_gltf_node_graph(gltf).map_err(|error| {
-			log::error!("Failed to import glTF node hierarchy '{}': {error}", url.as_ref());
+			context.error(format_args!("Failed to import glTF node hierarchy '{}': {error}", url.as_ref()));
 			LoadErrors::FailedToProcess
 		})?;
 		declare_root_bone(&context, spec, &mut graph.skeleton)?;
@@ -126,7 +122,7 @@ impl GLTFAssetHandler {
 				continue;
 			}
 			let binding = import_gltf_skin_binding(node, buffers, &graph).map_err(|error| {
-				log::error!("Failed to import glTF skin binding '{}': {error}", url.as_ref());
+				context.error(format_args!("Failed to import glTF skin binding '{}', {}", url.as_ref(), error.at(node)));
 				LoadErrors::FailedToProcess
 			})?;
 			let binding_index = skin_bindings.len() as u32;
@@ -146,7 +142,7 @@ impl GLTFAssetHandler {
 				let skin = skin_binding_by_node.get(&node.index()).copied();
 				Some(
 					mesh.primitives()
-						.map(move |primitive| (primitive, transform, transform_node, skin)),
+						.map(move |primitive| (node.clone(), primitive, transform, transform_node, skin)),
 				)
 			})
 			.flatten()
@@ -160,7 +156,7 @@ impl GLTFAssetHandler {
 		// Geometry doesn't depend on material contents, so it is packed while the material textures and shaders bake on
 		// the worker pool, and the resolved materials are attached when the mesh is committed.
 		let (unique_materials, material_slots) =
-			unique_gltf_materials(primitives_and_transform.iter().map(|(primitive, ..)| primitive.material()));
+			unique_gltf_materials(primitives_and_transform.iter().map(|(_, primitive, ..)| primitive.material()));
 		let (materials, mesh) = std::future::join!(
 			async {
 				match part {
@@ -169,6 +165,7 @@ impl GLTFAssetHandler {
 				}
 			},
 			Self::process_geometry(
+				context,
 				url,
 				buffers,
 				vertex_layout,
@@ -214,7 +211,7 @@ async fn store_gltf_hull(
 	part: Option<&str>,
 ) -> Result<(), LoadErrors> {
 	let graph = import_gltf_node_graph(gltf).map_err(|error| {
-		log::error!("Failed to import glTF node hierarchy '{}': {error}", url.as_ref());
+		context.error(format_args!("Failed to import glTF node hierarchy '{}': {error}", url.as_ref()));
 		LoadErrors::FailedToProcess
 	})?;
 	// The same nodes in the same order as the mesh bake walks them, so pieces keep the file's order.
@@ -265,9 +262,7 @@ impl AssetHandler for GLTFAssetHandler {
 	}
 
 	fn outline(&self, name: ResourceId<'_>, bytes: &[u8]) -> Result<Outline, String> {
-		let (gltf, _) = parse_gltf(name, bytes).map_err(|_| {
-			"The most likely cause is a damaged file, or one that isn't glTF 2.0. Export the model again.".to_string()
-		})?;
+		let (gltf, _) = parse_gltf(name, bytes)?;
 		let buffers = gltf.buffers().filter_map(|buffer| match buffer.source() {
 			gltf::buffer::Source::Uri(uri) => Some(uri),
 			gltf::buffer::Source::Bin => None,
@@ -377,7 +372,10 @@ impl AssetHandler for GLTFAssetHandler {
 
 		// Arena-backed source bytes borrow the bake allocator, so parsing stays in this task instead of crossing a thread
 		// boundary.
-		let (gltf, binary_blob) = parse_gltf(source_id, &data)?;
+		let (gltf, binary_blob) = parse_gltf(source_id, &data).map_err(|problem| {
+			context.error(format_args!("Failed to read glTF '{}'. {problem}", source_id.as_ref()));
+			LoadErrors::FailedToProcess
+		})?;
 
 		let fragment = url.get_fragment();
 		let request = match ContainerRequest::of(fragment.as_ref().map(|fragment| fragment.as_ref())) {
@@ -406,7 +404,7 @@ impl AssetHandler for GLTFAssetHandler {
 		let animation_fragment = match request {
 			ContainerRequest::Skeleton => {
 				let mut graph = import_gltf_node_graph(&gltf).map_err(|error| {
-					log::error!("Failed to import glTF skeleton '{}': {error}", url.as_ref());
+					context.error(format_args!("Failed to import glTF skeleton '{}': {error}", url.as_ref()));
 					LoadErrors::FailedToProcess
 				})?;
 				declare_root_bone(&context, spec.as_ref(), &mut graph.skeleton)?;
@@ -476,7 +474,7 @@ impl AssetHandler for GLTFAssetHandler {
 
 		// Store the clip together with its generated skeleton dependency.
 		let mut graph = import_gltf_node_graph(&gltf).map_err(|error| {
-			log::error!("Failed to import glTF animation skeleton '{}': {error}", url.as_ref());
+			context.error(format_args!("Failed to import glTF animation skeleton '{}': {error}", url.as_ref()));
 			LoadErrors::FailedToProcess
 		})?;
 		declare_root_bone(&context, spec.as_ref(), &mut graph.skeleton)?;

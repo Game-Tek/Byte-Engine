@@ -250,11 +250,12 @@ says Cmd+F.
    back to the list of levels. Press Cmd+G in a gym to go to one of the gym level's waypoints. A mesh keeps the mesh, material, and size the gym gives it; a prefab takes its
    parameters' defaults. Lights have nothing to click, so a gym can't give one.
 
-6. Press Cmd+S to save what you moved, renamed, set, placed, and deleted into your `.level` files. The rest of each
-   file keeps its text and comments. What you place goes into the level you opened, or else the first one your game
-   spawned, and what's only for you into `.byte-editor/personal` in your package directory. A toast says which
-   files were saved, and how many entities have changes you need to write yourself, such as a camera that your game's
-   code creates. To see what else a save leaves out, see [Saving](/docs/reference/editor/history-management#saving).
+6. Press Cmd+S to save what you moved, renamed, set, placed, and deleted into your `.level` files. A name or value
+   you're still typing is set first, so it's saved too. The rest of each file keeps its text and comments. What you
+   place goes into the level you opened, or else the first one your game spawned, and what's only for you into
+   `.byte-editor/personal` in your package directory. A toast says which files were saved, and how many entities have
+   changes you need to write yourself, such as a camera that your game's code creates. To see what else a save leaves
+   out, see [Saving](/docs/reference/editor/history-management#saving).
 
    The inspector tracks which files spawned levels came from as soon as the application starts, so saving works even
    for levels spawned before the editor opens. Saving writes source assets, so it works in development builds only.

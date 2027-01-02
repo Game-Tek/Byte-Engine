@@ -558,6 +558,44 @@ mod tests {
 	}
 
 	#[test]
+	fn a_cameras_name_is_saved_even_while_its_still_being_typed() {
+		use crate::editor::interaction::bindings::Key;
+		use crate::gameplay::level::level_entity_handle_from_root;
+
+		let mut project = Project::new("name-camera");
+		let inspector = project.runtime.state.inspector.clone();
+		let source = "{ entities: [{ components: { camera: {}, transform: {} } }] }";
+		inspector.write_source_asset("props/Shots.level", source).unwrap();
+		let open = |project: &mut Project| {
+			project
+				.runtime
+				.state
+				.open_level(&mut project.runtime.ui.engine, "props/Shots.level");
+			project.play_until("Opened props/Shots.level.");
+			level_entity_handle_from_root(inspector.level_origins().last().unwrap().0, 0)
+		};
+		for (name, finish) in [("Front", true), ("Close", false)] {
+			let camera = open(&mut project);
+			project.runtime.ui.engine.ctx_mut().select_one(camera);
+			project.interact(&[
+				r#"{ "Click": { "element": ["entity", "content", "head", "title", "name", "well"] } }"#,
+				&format!(r#"{{ "Type": {{ "text": "{name}" }} }}"#),
+			]);
+			if finish {
+				project.interact(&[r#"{ "Press": { "key": "Enter" } }"#]);
+			}
+			project.tap(&[Key::Cmd, Key::S]);
+			project.play_until("Saved props/Shots.level.");
+			let saved = project.asset("props/Shots.level").unwrap();
+			assert!(saved.contains(&format!("\"name\": \"{name}\"")), "{saved}");
+
+			let camera = open(&mut project);
+			let named = inspector.entities(None, Some(name));
+			assert!(named.iter().any(|entity| entity.handle() == camera), "{name} comes back");
+		}
+	}
+
+	#[test]
 	fn a_level_that_cant_be_opened_leaves_the_scene_as_it_is() {
 		let mut project = Project::new("open-broken-level");
 		let inspector = project.runtime.state.inspector.clone();

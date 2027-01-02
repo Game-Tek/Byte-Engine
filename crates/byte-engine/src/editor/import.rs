@@ -1136,7 +1136,7 @@ pub(super) mod tests {
 	use crate::configuration::Configuration;
 	use crate::core::messaging::message_bus::MessageBus;
 	use crate::core::metrics::Metrics;
-	use crate::editor::tests::editor_at;
+	use crate::editor::tests::{editor_at, interact};
 	use crate::editor::views::palette::Entry;
 
 	/// The `Project` struct gives a test an open editor over an asset directory, with a folder of exported files beside it.
@@ -1174,6 +1174,10 @@ pub(super) mod tests {
 			inspector.register_message(
 				DELETE_MESSAGE_TYPE,
 				world.channel::<crate::core::messaging::message::DeleteMessage>(),
+			);
+			inspector.register_message(
+				crate::inspector::NAME_UPDATE_MESSAGE_TYPE,
+				world.channel::<crate::gameplay::NameUpdate>(),
 			);
 			inspector.set_spawner(Arc::new(crate::gameplay::Spawner::with_engine_kinds()));
 			let store = ResourceManager::hosted(MemoryStorageBackend::new());
@@ -1295,6 +1299,22 @@ pub(super) mod tests {
 			self.runtime.step();
 		}
 
+		/// Presses `keys` together in the main window, then releases them.
+		pub(in crate::editor) fn tap(&mut self, keys: &[crate::editor::interaction::bindings::Key]) {
+			let (state, engine) = (&mut self.runtime.state, &mut self.runtime.ui.engine);
+			for &key in keys {
+				state.press(engine, key, true, false, true);
+			}
+			for &key in keys.iter().rev() {
+				state.press(engine, key, false, false, true);
+			}
+		}
+
+		/// Plays `interactions` in the main window; see [`interact`].
+		pub(in crate::editor) fn interact(&mut self, interactions: &[&str]) {
+			interact(&mut self.runtime, &self.events, interactions);
+		}
+
 		/// Runs the editor and its game until a toast says `message`, then clears the toasts, except one that offers
 		/// something.
 		pub(in crate::editor) fn play_until(&mut self, message: &str) {
@@ -1306,6 +1326,8 @@ pub(super) mod tests {
 				let inspector = &self.runtime.state.inspector;
 				inspector.deliver_queued_messages();
 				inspector.spawn_requested_levels(&mut alley);
+				// The last frame reached the screen, so the next one is drawn.
+				self.events.send(HostEvent::UiAdopted { window: None }).unwrap();
 				self.runtime.step();
 			}
 			let toasts = &mut self.runtime.ui.engine.ctx_mut().toasts;

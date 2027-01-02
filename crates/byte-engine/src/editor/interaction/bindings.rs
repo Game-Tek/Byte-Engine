@@ -480,10 +480,10 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 		&[Key::Cmd, Key::S],
 		"Save",
 		|s| s.layers.graph().is_some(),
-		|_, engine| engine.ctx_mut().queue(ShellAction::SaveGraph),
+		|_, engine| save(engine, ShellAction::SaveGraph),
 	),
-	&runs(&[Key::Cmd, Key::S], "Save", undoes, |editor, engine| {
-		editor.save_levels(engine)
+	&runs(&[Key::Cmd, Key::S], "Save", saves, |_, engine| {
+		save(engine, ShellAction::SaveLevels)
 	}),
 	&runs(&[Key::Cmd, Key::P], "Play / Pause", undoes, |editor, engine| {
 		editor.toggle_pause(engine)
@@ -648,10 +648,24 @@ fn answers(s: &Situation) -> bool {
 	}
 }
 
-/// Whether undo, redo, and saving the levels apply: in the main window, while no field takes text and no drag is under
-/// way, whose held Cmd snaps and whose release records it in the history.
+/// Whether saving the levels applies: in the main window, while no drag is under way, whose held Cmd snaps and whose
+/// release records it in the history.
+fn saves(s: &Situation) -> bool {
+	s.scene && s.layers.editing() && !s.dragging
+}
+
+/// Whether undo and redo apply: as saving does, but not while a field takes text.
 fn undoes(s: &Situation) -> bool {
-	s.scene && s.layers.editing() && !s.dragging && !matches!(s.top(), Some(Layer::Typing))
+	saves(s) && !matches!(s.top(), Some(Layer::Typing))
+}
+
+/// Asks for `action`, which saves. A field taking text gets Enter first, so what was typed is saved too.
+fn save(engine: &mut Engine<Shell>, action: ShellAction) {
+	if matches!(engine.ctx().layers.top(), Some(Layer::Typing)) {
+		engine.update_key_state(crate::ui::Key::Enter, true);
+		engine.update_key_state(crate::ui::Key::Enter, false);
+	}
+	engine.ctx_mut().queue(action);
 }
 
 /// Whether the main screen takes the keys.
@@ -870,11 +884,11 @@ mod tests {
 	}
 
 	#[test]
-	fn a_field_taking_text_keeps_the_shortcuts() {
+	fn a_field_taking_text_keeps_every_shortcut_but_save() {
 		let layers = layers(Layer::Typing);
 		let s = situation(&layers);
 		assert!(pressed(&s, Held::of(&[Key::Cmd]), Key::F, false).is_none());
-		assert!(labels(&s, &[Key::Cmd]).is_empty());
+		assert_eq!(labels(&s, &[Key::Cmd]), ["Save"]);
 	}
 
 	#[test]

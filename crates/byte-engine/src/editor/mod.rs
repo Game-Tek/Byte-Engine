@@ -2571,8 +2571,10 @@ impl EditorState {
 		let actions = std::mem::take(&mut engine.ctx_mut().pending);
 		let mut turn: Option<([f32; 2], [f32; 2])> = None;
 		let mut zoom = 0.0_f32;
+		let mut save = None;
 		for action in actions {
 			match action {
+				shell::ShellAction::SaveLevels | shell::ShellAction::SaveGraph => save = Some(action),
 				shell::ShellAction::DeleteEntities(handles) => {
 					self.in_step(|this| {
 						for handle in handles {
@@ -2632,7 +2634,6 @@ impl EditorState {
 					}
 				}
 				shell::ShellAction::PlaceGym => self.place_from_gym(engine),
-				shell::ShellAction::SaveGraph => self.save_graph(engine, window),
 				shell::ShellAction::EditSetting(edit) => {
 					if let Some(texture) = engine.ctx_mut().layers.texture_mut() {
 						texture.edit(edit);
@@ -2768,6 +2769,16 @@ impl EditorState {
 						self.save_palette(engine);
 					}
 				}
+			}
+		}
+		// A save comes after the edits asked for with it, and waits for a field that still takes text to hand over its own.
+		if let Some(save) = save {
+			if matches!(engine.ctx().layers.top(), Some(Layer::Typing)) {
+				engine.ctx_mut().queue(save);
+			} else if matches!(save, shell::ShellAction::SaveGraph) {
+				self.save_graph(engine, window);
+			} else {
+				self.save_levels(engine);
 			}
 		}
 		if let Some(preview) = preview
@@ -4528,25 +4539,9 @@ mod tests {
 			self.runtime.step();
 		}
 
-		/// Asks for each of `interactions` in the main window, as the inspector posts them, and lets the editor play them.
+		/// See [`interact`].
 		fn interact(&mut self, interactions: &[&str]) {
-			let window = *(self.runtime.state.main_window).get_or_insert_with(Handle::new);
-			for json in interactions {
-				let interaction = facet_json::from_str(json).unwrap_or_else(|error| panic!("{json}: {error}"));
-				self.events_tx
-					.send(HostEvent::Interaction { window, interaction })
-					.expect("the editor listens");
-			}
-			let started = std::time::Instant::now();
-			loop {
-				self.show();
-				let ui = &self.runtime.ui;
-				if !ui.interactions.waiting() && ui.engine.next_tick().is_none_or(|tick| tick > std::time::Instant::now()) {
-					return;
-				}
-				assert!(started.elapsed() < std::time::Duration::from_secs(20), "the interactions never finished");
-				std::thread::sleep(std::time::Duration::from_millis(2));
-			}
+			interact(&mut self.runtime, &self.events_tx, interactions);
 		}
 
 		fn type_text(&mut self, text: &str) {
@@ -4973,6 +4968,34 @@ mod tests {
 		runtime.step();
 		assert!(!inspector.time().paused);
 		assert!(!runtime.ui.engine.ctx().paused);
+	}
+
+	/// Asks for each of `interactions` in the main window, as the inspector posts them, and lets the editor play them.
+	pub(super) fn interact(runtime: &mut EditorRuntime, events: &Sender<HostEvent>, interactions: &[&str]) {
+		let window = *(runtime.state.main_window).get_or_insert_with(Handle::new);
+		for json in interactions {
+			let interaction = facet_json::from_str(json).unwrap_or_else(|error| panic!("{json}: {error}"));
+			events
+				.send(HostEvent::Interaction { window, interaction })
+				.expect("the editor listens");
+		}
+		let started = Instant::now();
+		loop {
+			// The last frame reached the screen, so the next one is drawn.
+			events
+				.send(HostEvent::UiAdopted { window: None })
+				.expect("the editor listens");
+			runtime.step();
+			let ui = &runtime.ui;
+			if !ui.interactions.waiting() && ui.engine.next_tick().is_none_or(|tick| tick > Instant::now()) {
+				return;
+			}
+			assert!(
+				started.elapsed() < std::time::Duration::from_secs(20),
+				"the interactions never finished"
+			);
+			std::thread::sleep(std::time::Duration::from_millis(2));
+		}
 	}
 
 	/// Starts an editor over `inspector` that keeps its state at `path`, skipping the main screen, and returns it with

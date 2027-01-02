@@ -68,6 +68,9 @@ pub(crate) enum ShellAction {
 	KeepEntities(Vec<Handle>, bool),
 	PostMessage(Handle, &'static str, String),
 	PlaceGym,
+	/// Saves what changed in the scene into its level files, once no field takes text.
+	SaveLevels,
+	/// Saves the open material graph, once no field takes text.
 	SaveGraph,
 	/// Changes the settings of the window's texture or mesh, once they're baked.
 	EditSetting(resource_management::asset::settings::SettingChange),

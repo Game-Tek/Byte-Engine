@@ -4,6 +4,18 @@
 //! queued on them has finished, so a task may borrow the manager and nothing a bake started is still running when the
 //! manager is dropped.
 
+/// Contains a panic in one import or bake so the executor can keep polling unrelated requests.
+#[cfg(debug_assertions)]
+pub(crate) async fn try_asset_operation<T>(operation: impl Future<Output = T>) -> Result<T, String> {
+	// Discard the failed future. Never resume it or retry a potentially partial write.
+	std::panic::AssertUnwindSafe(operation).catch_unwind().await.map_err(|panic| {
+		let cause = panic.downcast_ref::<String>().map(String::as_str)
+			.or_else(|| panic.downcast_ref::<&str>().copied())
+			.unwrap_or("unknown error");
+		format!("Asset processing stopped. An asset operation panicked ({cause}). Check the source files and report the error with the application log.")
+	})
+}
+
 /// The `AssetWorkers` struct is a handle to the worker threads of one [`AssetManager::with_workers`] call, through
 /// which bakes run on every core.
 ///

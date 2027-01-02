@@ -22,37 +22,53 @@ use crate::gameplay::level::Loaded;
 use crate::ghi::platform::window::input::SHORTCUT_NAME;
 use crate::inspector::{AsyncRequest, DefaultInspector, LevelResponse, MaterialHeader};
 
-/// One in-flight palette listing request for a specific window (None = main window, Some = resource window).
+/// The `PaletteLoad` struct keeps the entries a window can show when only some listings succeed.
+#[derive(Default)]
 pub(super) struct PaletteLoad {
 	pub(super) window: Option<Handle>,
 	pub(super) scope: views::palette::Scope,
 	pub(super) graph: Option<String>,
 	pub(super) include_main_screen: bool,
 	pub(super) assets: Option<AsyncRequest<Vec<Asset>>>,
-	pub(super) assets_done: Option<Result<Vec<Asset>, String>>,
+	pub(super) assets_done: Vec<Asset>,
 	pub(super) headers: Option<AsyncRequest<Vec<MaterialHeader>>>,
-	pub(super) headers_done: Option<Result<Vec<MaterialHeader>, String>>,
+	pub(super) headers_done: Vec<MaterialHeader>,
 	pub(super) graphs: Option<AsyncRequest<Vec<String>>>,
-	pub(super) graphs_done: Option<Result<Vec<String>, String>>,
+	pub(super) graphs_done: Vec<String>,
 	/// The IDs of the sources of one type, such as every level.
 	pub(super) sources: Option<AsyncRequest<Vec<String>>>,
-	pub(super) sources_done: Option<Result<Vec<String>, String>>,
+	pub(super) sources_done: Vec<String>,
 	pub(super) folders: Option<AsyncRequest<Vec<String>>>,
-	pub(super) folders_done: Option<Result<Vec<String>, String>>,
+	pub(super) folders_done: Vec<String>,
+	pub(super) failure: Option<String>,
 }
 
 impl PaletteLoad {
+	/// Collects each answer once and finishes when all requested lists have arrived.
 	fn poll(&mut self) -> bool {
-		poll_opt(&mut self.assets, &mut self.assets_done);
-		poll_opt(&mut self.headers, &mut self.headers_done);
-		poll_opt(&mut self.graphs, &mut self.graphs_done);
-		poll_opt(&mut self.sources, &mut self.sources_done);
-		poll_opt(&mut self.folders, &mut self.folders_done);
+		poll_listing(&mut self.assets, &mut self.assets_done, &mut self.failure);
+		poll_listing(&mut self.headers, &mut self.headers_done, &mut self.failure);
+		poll_listing(&mut self.graphs, &mut self.graphs_done, &mut self.failure);
+		poll_listing(&mut self.sources, &mut self.sources_done, &mut self.failure);
+		poll_listing(&mut self.folders, &mut self.folders_done, &mut self.failure);
 		self.assets.is_none()
 			&& self.headers.is_none()
 			&& self.graphs.is_none()
 			&& self.sources.is_none()
 			&& self.folders.is_none()
+	}
+}
+
+/// One unreadable path can fail several requests. Report it once and keep every successful list.
+fn poll_listing<T>(request: &mut Option<AsyncRequest<Vec<T>>>, items: &mut Vec<T>, failure: &mut Option<String>) {
+	let mut answer = None;
+	poll_opt(request, &mut answer);
+	match answer {
+		Some(Ok(list)) => *items = list,
+		Some(Err(error)) => {
+			failure.get_or_insert(error);
+		}
+		None => {}
 	}
 }
 
@@ -1449,6 +1465,11 @@ impl EditorRuntime {
 						&& palette.scope == load.scope
 					{
 						palette.replace_entries(entries, &self.state.persistent.recent);
+						if let Some(error) = load.failure {
+							let message = format!("The palette couldn't list all assets. {error} Check the asset folder and reopen the palette.");
+							log::warn!("{message}");
+							toast_failure(engine, &message);
+						}
 					}
 				}
 				_ => {}

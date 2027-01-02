@@ -488,7 +488,7 @@ impl DefaultInspector {
 								let refs: Vec<&str> = debug_classes.iter().map(String::as_str).collect();
 								workers.manager().assets(&refs).await
 							})
-							.await;
+							.await?;
 						if let Some(assets) = listed {
 							return assets;
 						}
@@ -942,7 +942,7 @@ async fn with_assets<T: Send + 'static>(
 	{
 		store
 			.on_assets(async move |workers| operation(workers.manager()).await)
-			.await
+			.await?
 			.unwrap_or_else(|| {
 				Err("The application bakes nothing on demand. The most likely cause is that it runs without an asset directory. Set `assets.path` to the source asset directory.".to_string())
 			})
@@ -1174,6 +1174,57 @@ mod tests {
 		inspector.spawn_requested_levels(&mut Alley::with_parallelism(2));
 		assert!(live.recv().expect("response sent").is_ok());
 		assert!(!inspector.entities(None, None).is_empty());
+	}
+
+	#[cfg(all(debug_assertions, panic = "unwind"))]
+	#[test]
+	fn a_panicking_import_reports_its_cause_and_leaves_the_next_listing_available() {
+		use resource_management::ResourceId;
+		use resource_management::asset::handler::{AssetHandler, BakeContext, LoadErrors};
+		use resource_management::asset::import::Outline;
+
+		struct BrokenImporter;
+
+		impl AssetHandler for BrokenImporter {
+			fn can_handle(&self, extension: &str) -> bool {
+				extension == "broken"
+			}
+
+			fn imports(&self) -> &'static [&'static str] {
+				&["broken"]
+			}
+
+			fn outline(&self, _: ResourceId<'_>, _: &[u8]) -> Result<Outline, String> {
+				panic!("invalid model section");
+			}
+
+			async fn bake<'a>(&'a self, _: BakeContext<'a>, _: ResourceId<'a>) -> Result<(), LoadErrors> {
+				unreachable!("reviewing the import failed before baking")
+			}
+		}
+
+		let (inspector, _world) = inspector();
+		let store = ResourceManager::hosted(resource_management::resource::storage_backend::MemoryStorageBackend::new());
+		let directory = std::env::temp_dir().join(format!("inspector-recovery-{}", std::process::id()));
+		let assets = directory.join("assets");
+		let file = directory.join("model.broken");
+		std::fs::create_dir_all(&assets).unwrap();
+		std::fs::write(&file, "model").unwrap();
+		std::fs::write(assets.join("known.bemx"), "{}").unwrap();
+		store.install_assets(resource_management::asset::FileStorageBackend::new(assets), |manager| {
+			manager.add_asset_handler(BrokenImporter);
+		});
+		inspector.set_resource_manager(EntityHandle::from(store));
+
+		let failed = inspector.import_file_async(&file, "/", false);
+		let timeout = Duration::from_secs(5);
+		let error = failed.recv_timeout(timeout).unwrap().unwrap_err();
+		assert!(error.contains("invalid model section"), "{error}");
+		assert_eq!(
+			inspector.source_assets_async("bemx").recv_timeout(timeout).unwrap().unwrap(),
+			["known.bemx"]
+		);
+		std::fs::remove_dir_all(directory).unwrap();
 	}
 
 	#[test]

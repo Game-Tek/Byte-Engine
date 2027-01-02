@@ -4012,22 +4012,13 @@ fn start_palette_load(
 	let mut load = preparing::PaletteLoad {
 		window,
 		scope: scope.clone(),
-		graph: graph.clone(),
+		graph,
 		include_main_screen,
-		assets: None,
-		assets_done: None,
-		headers: None,
-		headers_done: None,
-		graphs: None,
-		graphs_done: None,
-		sources: None,
-		sources_done: None,
-		folders: None,
-		folders_done: None,
+		..Default::default()
 	};
 	match scope {
 		Scope::Nodes => {
-			if graph.is_some() {
+			if load.graph.is_some() {
 				load.assets = Some(inspector.assets_async(&["Material"]));
 				load.headers = Some(inspector.material_headers_async());
 			}
@@ -4080,17 +4071,9 @@ fn start_palette_load(
 	load
 }
 
-/// The entries of `kind` for the IDs in `done`, or none, with a warning that names `what` they are, when listing them
-/// failed.
-fn listed(done: &Option<Result<Vec<String>, String>>, what: &str, kind: views::palette::Kind) -> Vec<views::palette::Entry> {
-	match done {
-		Some(Ok(ids)) => ids.iter().map(|id| views::palette::Entry::new(id, kind)).collect(),
-		Some(Err(error)) => {
-			log::warn!("The palette couldn't list the game's {what}. {error}");
-			Vec::new()
-		}
-		None => Vec::new(),
-	}
+/// Turns a source listing into entries for the active palette.
+fn listed(ids: &[String], kind: views::palette::Kind) -> impl Iterator<Item = views::palette::Entry> {
+	ids.iter().map(move |id| views::palette::Entry::new(id, kind))
 }
 
 /// Builds the full palette entry list once a [`preparing::PaletteLoad`] completes.
@@ -4104,22 +4087,8 @@ fn build_loaded_palette(
 	selected: Option<bool>,
 ) -> Vec<views::palette::Entry> {
 	use views::palette::{Entry, HelperToggle, Kind, Scope};
-	let assets = match &load.assets_done {
-		Some(Ok(assets)) => assets.as_slice(),
-		Some(Err(error)) => {
-			log::warn!("The palette couldn't list the game's assets. {error}");
-			&[]
-		}
-		None => &[],
-	};
-	let headers = match &load.headers_done {
-		Some(Ok(headers)) => headers.as_slice(),
-		Some(Err(error)) => {
-			log::warn!("The palette couldn't read the game's material headers. {error}");
-			&[]
-		}
-		None => &[],
-	};
+	let assets = &load.assets_done;
+	let headers = &load.headers_done;
 	let settings = || inspector.configuration_parameters().into_iter().map(Entry::setting);
 	let mut entries = Vec::new();
 	match &load.scope {
@@ -4163,18 +4132,14 @@ fn build_loaded_palette(
 				.map(|asset| Entry::asset(asset, Kind::Decal))
 				.collect();
 		}
-		Scope::Levels => return listed(&load.sources_done, "levels", Kind::Level),
-		Scope::Gyms => {
-			return listed(&load.sources_done, "levels", Kind::Gym);
-		}
-		Scope::Folders(_) => {
-			return listed(&load.folders_done, "folders", Kind::Folder);
-		}
-		Scope::NewName(_) => return listed(&load.sources_done, "assets", Kind::NewName),
+		Scope::Levels => return listed(&load.sources_done, Kind::Level).collect(),
+		Scope::Gyms => return listed(&load.sources_done, Kind::Gym).collect(),
+		Scope::Folders(_) => return listed(&load.folders_done, Kind::Folder).collect(),
+		Scope::NewName(_) => return listed(&load.sources_done, Kind::NewName).collect(),
 		Scope::Name { what, .. } => {
-			let mut taken = listed(&load.sources_done, "assets", what.kind());
-			taken.extend(listed(&load.graphs_done, "graphs", what.kind()));
-			return taken;
+			return listed(&load.sources_done, what.kind())
+				.chain(listed(&load.graphs_done, what.kind()))
+				.collect();
 		}
 		Scope::Waypoints | Scope::Entities | Scope::Mesh { .. } | Scope::Import(_) => return entries,
 		Scope::All | Scope::Place => {}
@@ -4243,18 +4208,11 @@ fn of_class<'a>(assets: &'a [Asset], class: &str) -> impl Iterator<Item = &'a As
 fn append_explorable(
 	assets: &[Asset],
 	headers: &[crate::inspector::MaterialHeader],
-	graphs: &Option<Result<Vec<String>, String>>,
+	graphs: &[String],
 	entries: &mut Vec<views::palette::Entry>,
 ) {
 	use views::palette::{Entry, Kind};
-	match graphs {
-		Some(Ok(items)) => entries.extend(items.iter().cloned().map(|id| Entry::new(id, Kind::Graph))),
-		Some(Err(error)) => {
-			log::warn!("The palette couldn't list the game's material graphs. {error}");
-			return;
-		}
-		None => return,
-	}
+	entries.extend(listed(graphs, Kind::Graph));
 	entries.extend(create::variants(assets, headers).map(|asset| Entry::asset(asset, Kind::Variant)));
 	entries.extend(textures(assets));
 }

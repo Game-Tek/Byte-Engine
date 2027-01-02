@@ -842,7 +842,10 @@ fn cable_curve(start: [f32; 2], end: [f32; 2], facing: f32) -> [[f32; 2]; 4] {
 	let heading = [facing.cos(), facing.sin()];
 	let from = [start[0] + KNOB_DEPTH, start[1]];
 	let to = [end[0] - heading[0] * KNOB_DEPTH, end[1] - heading[1] * KNOB_DEPTH];
-	let bend = ((to[0] - from[0]).abs() * 0.5).max(40.0);
+	// Cables between stacked nodes need some bend to leave their knobs, but ends close together get less, or the cable
+	// would bunch up in loops longer than the way between them.
+	let least = (distance(from, to) * 0.5).min(40.0);
+	let bend = ((to[0] - from[0]).abs() * 0.5).max(least);
 	[
 		from,
 		[from[0] + bend, from[1]],
@@ -1133,6 +1136,17 @@ mod tests {
 			(before[0] - end[0]).abs() < 1e-4 && before[1] < end[1],
 			"it comes in along the knob's axis, from behind: {before:?}"
 		);
+	}
+
+	#[test]
+	fn a_cable_between_close_ends_stays_close_to_them() {
+		for end in [[20.0, 0.0], [5.0, 20.0], [5.0, -20.0], [-15.0, 5.0]] {
+			for facing in [0.0, f32::atan2(end[1], end[0])] {
+				let points = cable_curve([0.0, 0.0], end, facing);
+				let reach = points.iter().map(|point| distance(*point, [0.0, 0.0])).fold(0.0, f32::max);
+				assert!(reach < 40.0, "a cable to {end:?} reaches {reach} away: {points:?}");
+			}
+		}
 	}
 
 	#[test]

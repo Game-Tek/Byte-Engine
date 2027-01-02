@@ -295,6 +295,10 @@ colors.
 
 ## Detail levels
 
+Detail levels, also called levels of detail or LODs, are simpler versions of a
+mesh that are drawn when it's small on screen. To look up a setting, see
+[Detail level settings](#detail-level-settings).
+
 Mesh processing simplifies every rigid primitive into coarser detail levels,
 each with about half the triangles of the one before, until a level stops
 getting smaller, fits in about two meshlets, or reaches the level limit. Every
@@ -312,6 +316,39 @@ faces and hard edges do, simplifies across its seams.
 
 A level holds at most 4,096 meshlets of 64 vertices and 124 triangles. A primitive that needs more for any level fails to bake. That happens when its triangles share few vertices, so each meshlet runs out of vertices first.
 
+### Detail level settings
+
+A model's BEAD file sets these in a `lods` object, and the editor lists them under **Detail levels** in a mesh's window. Every setting is optional.
+
+| Setting in the editor | Key | Default | Meaning |
+| --- | --- | --- | --- |
+| The **Detail levels** switch | `enabled` | `true` | `false` keeps full detail only. |
+| **Max levels** | `max_levels` | `8` | The most detail levels (LODs) each primitive can have, counting full detail; see [Max levels](#max-levels). |
+| **Largest error** | `max_error` | `0.25` | How far a level's shape can be from full detail; see [Largest error](#largest-error). |
+| **Lock borders** | `lock_borders` | `false` | `true` keeps open borders in place; see [Lock borders](#lock-borders). |
+| **Keep area** | `preserve_area` | The material's | `true` scales the pieces of each coarser level back to their full-detail area; `false` doesn't. Left out, primitives whose material has the `Mask` alpha mode preserve area and the others don't; see [Preserved area](#preserved-area). |
+| **Level files** | `authored` | None | A pattern that names the files holding an FBX model's own coarser levels; see [Authored detail levels](#authored-detail-levels). glTF and GLB models that set it fail to bake. |
+
+#### Max levels
+
+`max_levels` is the most detail levels (LODs) each primitive can have, from 1 to 8. Full detail counts as one of them. A model has a primitive for each of its materials, or several for a large one.
+
+| Value | Levels each primitive can have |
+| --- | --- |
+| `1` | Full detail only. |
+| `4` | Full detail and up to three coarser levels. |
+| `8`, the default | Full detail and up to seven coarser levels. |
+
+It's a limit, not a target. A primitive has fewer levels when it runs out of triangles to remove, or when the next level would exceed the [largest error](#largest-error).
+
+#### Largest error
+
+`max_error` is the largest error a level can have, as a fraction of the primitive's largest extent. With `max_error = 0.25`, the surface of a primitive 2 m long can move by up to 0.5 m in its coarsest level. A smaller value keeps coarser levels closer to the original shape, and can leave a primitive with fewer levels.
+
+#### Lock borders
+
+With `lock_borders = true`, the open borders of a primitive stay in place at every level, and the primitive simplifies less. With `false`, neighboring primitives that meet along a border, as when one surface is split by material, can pull apart at a distance by up to the sum of their errors, since each is simplified on its own.
+
 ### Primitive limits
 
 A primitive holds at most 65,536 vertices. A model's primitive with more becomes several primitives before mesh processing:
@@ -325,19 +362,6 @@ A primitive holds at most 65,536 vertices. A model's primitive with more becomes
 | Not split | A primitive with [authored detail levels](#authored-detail-levels) fails to bake instead. |
 
 Each primitive is simplified on its own, so the split seams can open at coarser levels, as between any two primitives; set `lock_borders` to keep them closed.
-
-A model's BEAD file tunes its levels with a `lods` object:
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `enabled` | `true` | `false` keeps full detail only. |
-| `max_levels` | `8` | Levels per primitive, counting full detail, from 1 to 8. |
-| `max_error` | `0.25` | The largest error of a level, as a fraction of the primitive's largest extent. |
-| `lock_borders` | `false` | `true` keeps open borders in place. |
-| `preserve_area` | The material's | `true` scales the pieces of each coarser level back to their full-detail area; `false` doesn't. Left out, primitives whose material has the `Mask` alpha mode preserve area and the others don't; see [Preserved area](#preserved-area). |
-| `authored` | None | A pattern that names the files holding an FBX model's own coarser levels; see [Authored detail levels](#authored-detail-levels). glTF and GLB models that set it fail to bake. |
-
-Every key is optional. Set `lock_borders` to `true` when a model's primitives meet along a border, as when one surface is split by material, and gaps show between them at a distance. Each primitive is simplified on its own, so neighbors at different levels can otherwise pull apart by up to the sum of their errors. Locked borders simplify less.
 
 ### Preserved area
 
@@ -864,7 +888,7 @@ Only these handlers read sidecars:
 | Asset | Key | Value |
 | --- | --- | --- |
 | glTF, GLB, FBX | `default_resource` | `mesh` or `animation`, which the bare ID bakes as. Skeletons always need the `#skeleton` fragment. |
-| glTF, GLB, FBX | `lods` | The detail level settings listed under [Detail levels](#detail-levels). Unknown keys fail the bake. |
+| glTF, GLB, FBX | `lods` | The settings listed under [Detail level settings](#detail-level-settings). Unknown keys fail the bake. |
 | glTF, GLB, FBX, `.level`, `.usd`, `.usda`, `.usdc` | `precision` | The rounding settings listed under [Precision](#precision). Unknown keys fail the bake. |
 | glTF, GLB, FBX | `lightmap_uvs` | The lightmap UV settings listed under [Lightmap UVs](#lightmap-uvs). They have no effect without `render.baked-gi.enabled = true`. Unknown keys fail the bake. |
 | glTF, GLB, FBX | `impostor` | The mesh's [impostor](/docs/reference/rendering/impostors#asset-description) settings. Unknown keys fail the bake. |

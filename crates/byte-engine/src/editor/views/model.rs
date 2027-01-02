@@ -57,7 +57,10 @@ impl Row {
 		match (key(0), key(1)) {
 			("lods", "preserve_area") => "reference/assets#preserved-area",
 			("lods", "authored") => "reference/assets#authored-detail-levels",
-			("lods", _) => "reference/assets#detail-levels",
+			("lods", "max_levels") => "reference/assets#max-levels",
+			("lods", "max_error") => "reference/assets#largest-error",
+			("lods", "lock_borders") => "reference/assets#lock-borders",
+			("lods", _) => "reference/assets#detail-level-settings",
 			("precision", _) => "reference/assets#precision",
 			("lightmap_uvs", _) => "reference/assets#lightmap-uvs",
 			("images", "coverage") => "reference/assets#coverage",
@@ -90,7 +93,7 @@ pub(crate) struct Group {
 type Listed = (&'static str, &'static str, Control);
 
 const LODS: &[Listed] = &[
-	("max_levels", "Most levels", Control::Number),
+	("max_levels", "Max levels", Control::Number),
 	("max_error", "Largest error", Control::Number),
 	("lock_borders", "Lock borders", Control::Switch),
 	("preserve_area", "Keep area", Control::Decided("per material")),
@@ -690,7 +693,7 @@ mod tests {
 	fn undoing_brings_back_the_saved_settings() {
 		let own = json!({ "lods": { "max_levels": 3 } });
 		let mut model = model(own.clone(), Some(own));
-		let levels = row(&model, "Detail levels", "Most levels").clone();
+		let levels = row(&model, "Detail levels", "Max levels").clone();
 		model.edit(typed(&levels, "5").unwrap());
 		assert_eq!(model.text(&levels), "5");
 		model.undo();
@@ -828,7 +831,7 @@ mod tests {
 	#[test]
 	fn typed_text_reads_as_its_setting_does() {
 		let model = model(json!({}), None);
-		let levels = row(&model, "Detail levels", "Most levels");
+		let levels = row(&model, "Detail levels", "Max levels");
 		assert_eq!(typed(levels, "3").unwrap().1, Some(json!(3)));
 		assert_eq!(typed(levels, "").unwrap().1, None, "nothing typed brings back the default");
 		assert_eq!(typed(levels, "many"), None);

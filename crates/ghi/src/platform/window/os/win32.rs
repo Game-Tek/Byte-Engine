@@ -130,6 +130,9 @@ pub struct App {
 struct CursorCapture {
 	/// The window holding the cursor and the one-pixel rectangle, in screen coordinates, the cursor is clipped to.
 	held: Option<(WindowId, RECT)>,
+	/// The window that had focus when no mouse button was last down. Another one waits to hold the cursor, so the press
+	/// that gave it focus can end.
+	settled: Option<WindowId>,
 }
 
 impl CursorCapture {
@@ -526,7 +529,8 @@ impl App {
 		}
 	}
 
-	/// Holds/tracks cursor capture for the focused capturing window once mouse buttons are released (so focus clicks complete).
+	/// Holds the cursor for the focused window while it captures it, and frees it otherwise. A window that a press gave
+	/// focus waits for the release.
 	fn update_cursor_capture(&mut self) {
 		let focused = focused_window();
 		let pressed = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
@@ -534,21 +538,21 @@ impl App {
 			.any(|button| unsafe { GetAsyncKeyState(button.0 as i32) } < 0);
 		// Clipping and hiding the cursor send no message, so no window procedure runs while the state is borrowed.
 		self.state.with(|state| {
-			let target = focused
-				.filter(|&id| state.slot(id).is_some_and(|slot| slot.captures_cursor))
-				.and_then(|id| Some((id, center_pixel(window_handle(id))?)));
-
+			let captures = focused.filter(|&id| state.slot(id).is_some_and(|slot| slot.captures_cursor));
 			let capture = &mut state.cursor_capture;
-			match (capture.held, target) {
-				// Holding again restores a clip Windows dropped and follows a moved or resized window.
-				(Some((held, _)), Some((window, rect))) if held == window => capture.hold(window, rect),
-				(_, Some((window, rect))) => {
-					capture.release();
-					if !pressed {
-						capture.hold(window, rect);
-					}
-				}
-				(_, None) => capture.release(),
+			if !pressed {
+				capture.settled = focused;
+			}
+			let target = captures.filter(|_| capture.settled == focused).and_then(|id| {
+				let held = capture.held.filter(|(held, _)| *held == id).map(|(_, rect)| rect);
+				Some((id, hold_pixel(window_handle(id), held)?))
+			});
+			if !target.is_some_and(|(window, _)| capture.holds(window)) {
+				capture.release();
+			}
+			// Holding again restores a clip Windows dropped, and brings the cursor back into a window that moved.
+			if let Some((window, rect)) = target {
+				capture.hold(window, rect);
 			}
 		});
 	}
@@ -730,22 +734,37 @@ fn focused_window() -> Option<WindowId> {
 	Some(window_id(hwnd))
 }
 
-/// Returns the one-pixel rectangle at the center of the window's client area, in screen coordinates.
-fn center_pixel(hwnd: HWND) -> Option<RECT> {
+/// Returns the one-pixel rectangle the window holds the cursor in, in screen coordinates: where it's `held`, or else where
+/// it is, or the center of the window's client area when that's outside it.
+fn hold_pixel(hwnd: HWND, held: Option<RECT>) -> Option<RECT> {
 	let mut client = RECT::default();
-	unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
-	let mut center = POINT {
-		x: (client.left + client.right) / 2,
-		y: (client.top + client.bottom) / 2,
-	};
-	if !unsafe { ClientToScreen(hwnd, &mut center) }.as_bool() {
-		return None;
+	let mut origin = POINT::default();
+	let mut pixel = POINT::default();
+	unsafe {
+		GetClientRect(hwnd, &mut client).ok()?;
+		ClientToScreen(hwnd, &mut origin).ok().ok()?;
+		match held {
+			Some(held) => {
+				pixel = POINT {
+					x: held.left,
+					y: held.top,
+				}
+			}
+			None => GetCursorPos(&mut pixel).ok()?,
+		}
+	}
+	let inside = (0..client.right).contains(&(pixel.x - origin.x)) && (0..client.bottom).contains(&(pixel.y - origin.y));
+	if !inside {
+		pixel = POINT {
+			x: origin.x + client.right / 2,
+			y: origin.y + client.bottom / 2,
+		};
 	}
 	Some(RECT {
-		left: center.x,
-		top: center.y,
-		right: center.x + 1,
-		bottom: center.y + 1,
+		left: pixel.x,
+		top: pixel.y,
+		right: pixel.x + 1,
+		bottom: pixel.y + 1,
 	})
 }
 
@@ -759,7 +778,8 @@ const RAW_BUTTONS: [(u32, MouseKeys, bool); 6] = [
 	(RI_MOUSE_MIDDLE_BUTTON_UP, MouseKeys::Middle, false),
 ];
 
-/// Queues [`PointingDevice::Mouse`] (relative counts, or pixel deltas for absolute RDP/VM/tablet devices) or key events; returns whether handled.
+/// Queues [`PointingDevice::Mouse`] events (relative counts, or pixel deltas for absolute RDP/VM/tablet devices), with the
+/// movement of a held cursor as [`PointingDevice::Pointer`] too, or key events; returns whether handled.
 fn translate_raw_input(record: &RAWINPUT, state: &mut CallbackState, window: WindowId) -> bool {
 	let seat = Seat::stub();
 	if record.header.dwType == RIM_TYPEMOUSE.0 {
@@ -785,17 +805,21 @@ fn translate_raw_input(record: &RAWINPUT, state: &mut CallbackState, window: Win
 		};
 		// Button-only records carry no movement.
 		if let Some((dx, dy)) = movement.filter(|&movement| movement != (0, 0)) {
-			state.push(
-				window,
-				Events::MouseMove {
-					seat,
-					device: PointingDevice::Mouse,
-					dx: dx as f32,
-					// Raw input grows downward.
-					dy: -dy as f32,
-					time: 0,
-				},
-			);
+			// A held cursor sends no window messages that tell its movement, so the mouse's stands for it.
+			let held = state.cursor_capture.holds(window).then_some(PointingDevice::Pointer);
+			for device in [PointingDevice::Mouse].into_iter().chain(held) {
+				state.push(
+					window,
+					Events::MouseMove {
+						seat,
+						device,
+						dx: dx as f32,
+						// Raw input grows downward.
+						dy: -dy as f32,
+						time: 0,
+					},
+				);
+			}
 		}
 
 		let (flags, data) = unsafe {
@@ -1063,7 +1087,7 @@ fn handle_event(
 				_ => MouseKeys::Right,
 			},
 		},
-		// Held cursor stays pinned at center, so suppress position/motion and reset delta baseline.
+		// A held cursor stays in place, so suppress position/motion and reset delta baseline.
 		WM_MOUSEMOVE if captured => {
 			state.slot(id)?.cursor_position = None;
 			return Some(None);

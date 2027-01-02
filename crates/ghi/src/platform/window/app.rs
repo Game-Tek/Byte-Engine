@@ -158,8 +158,8 @@ impl App {
 	/// Makes `window` hold the cursor while it has focus, as [`Features::CAPTURE_CURSOR`] does when it's created, or
 	/// gives the cursor back.
 	///
-	/// A window that stops capturing frees and shows the cursor at once. One that starts capturing holds the cursor
-	/// from the next [`Self::poll`] in which it has focus and no mouse button is down.
+	/// A window that stops capturing frees and shows the cursor at once, where it was held. One that starts capturing
+	/// holds the cursor from the next [`Self::poll`] in which it has focus, even during a drag, so the drag has no end.
 	pub fn set_cursor_capture(&mut self, window: WindowId, captures: bool) {
 		self.os_app.set_cursor_capture(window, captures);
 	}

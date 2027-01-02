@@ -172,9 +172,6 @@ struct AppData {
 	/// The pointer and the window it is over.
 	/// The pointer, the window it is over, and the serial of its entry into it, which every cursor image change names.
 	pointer_focus: Option<(wl_pointer::WlPointer, WindowId, u32)>,
-	/// How many mouse buttons are held. A cursor lock waits for none, like on macOS, so a click that started a drag
-	/// isn't cut off.
-	buttons_down: u32,
 	/// The scroll of the current pointer frame, which Wayland reports as parts of one event.
 	scroll: PendingScroll,
 	/// The seat's keyboard, once the seat reports one.

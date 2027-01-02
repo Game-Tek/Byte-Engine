@@ -120,6 +120,9 @@ pub(crate) enum OverlayCommand {
 	PresentUi { window: Option<Handle>, render: Render },
 	/// Sets the OS cursor pointer shape for `window`.
 	SetPointer { window: Handle, pointer: Pointer },
+	/// Makes a window, `None` for the main one, capture the cursor or give it back, so a drag that steers the camera has
+	/// no end. The main window's only changes while the editor is open.
+	CaptureCursor { window: Option<Handle>, captures: bool },
 	/// Sends an accessibility tree update for `window`.
 	SetAccessibility {
 		window: Handle,
@@ -261,6 +264,8 @@ impl OverlayClient {
 /// Per-resource-window host bookkeeping owned by [`OverlayHost`] on the engine thread.
 struct HostResourceWindow {
 	window: Handle,
+	/// The features it opened with.
+	features: Features,
 	id: Option<WindowId>,
 	renders: Factory<Render>,
 	overlay: RenderFeatureId<UiOverlay>,
@@ -493,15 +498,14 @@ impl OverlayHost {
 		sent
 	}
 
-	/// Applies editor window features (releasing cursor capture and enabling file drops) when `open`, or restores
-	/// the game's original features when closed.
-	fn apply_window_features(&self, window: Handle, features: Features, open: bool) {
+	/// Applies editor window features (enabling file drops, and capturing the cursor only when the editor `captures` it)
+	/// when `open`, or restores the game's original features when closed.
+	fn apply_window_features(&self, window: Handle, mut features: Features, open: bool, captures: bool) {
 		// Files are only taken while the editor is open, so a game that runs never gets one.
-		let features = if open {
-			(features - Features::CAPTURE_CURSOR) | Features::FILE_DROPS
-		} else {
-			features
-		};
+		if open {
+			features.insert(Features::FILE_DROPS);
+			features.set(Features::CAPTURE_CURSOR, captures);
+		}
 		self.window_features.send(SetWindowFeatures::new(window, features));
 	}
 
@@ -514,7 +518,7 @@ impl OverlayHost {
 				let features = message.data().features();
 				self.main_window = Some((window, features));
 				if self.open {
-					self.apply_window_features(window, features, true);
+					self.apply_window_features(window, features, true, false);
 				}
 			}
 		}
@@ -635,7 +639,7 @@ impl OverlayHost {
 				OverlayCommand::SetOpen(open) => {
 					self.open = open;
 					if let Some((window, features)) = self.main_window {
-						self.apply_window_features(window, features, open);
+						self.apply_window_features(window, features, open, false);
 					}
 					if open {
 						app.actions_mut().1.cancel_seat(SeatHandle::stub());
@@ -661,6 +665,22 @@ impl OverlayHost {
 				}
 				OverlayCommand::SetPointer { window, pointer } => {
 					self.window_pointers.send(SetWindowPointer::new(window, pointer));
+				}
+				OverlayCommand::CaptureCursor { window: None, captures } => {
+					if let Some((window, features)) = self.main_window {
+						self.apply_window_features(window, features, self.open, captures);
+					}
+				}
+				OverlayCommand::CaptureCursor {
+					window: Some(window),
+					captures,
+				} => {
+					// It may have closed during the drag.
+					if let Some(resource) = self.resource_windows.iter().find(|resource| resource.window == window) {
+						let mut features = resource.features;
+						features.set(Features::CAPTURE_CURSOR, captures);
+						self.window_features.send(SetWindowFeatures::new(window, features));
+					}
 				}
 				OverlayCommand::SetAccessibility { window, update } => {
 					self.window_accessibility
@@ -712,11 +732,13 @@ impl OverlayHost {
 					if let Some((main, _)) = self.main_window.filter(|_| over) {
 						opened = opened.opening_over(main);
 					}
+					let features = opened.features();
 					app.window_factory().derive(window, opened);
 					let renders = crate::core::standalone::factory();
 					let overlay = app.setup_ui_render_pass(Some(window), "editor window", &renders, &self.fonts);
 					self.resource_windows.push(HostResourceWindow {
 						window,
+						features,
 						id: None,
 						renders,
 						overlay,

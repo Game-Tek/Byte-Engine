@@ -45,6 +45,8 @@ pub(crate) struct Actions {
 	pub(crate) look: ActionHandle,
 	/// The pointer dragged with the middle button, which pans a preview.
 	pub(crate) pan: ActionHandle,
+	/// How far the pointer moved, which steers the camera while the window captures the cursor.
+	pub(crate) motion: ActionHandle,
 }
 
 impl Actions {
@@ -185,6 +187,11 @@ fn declare(sink: &mut InputSink, collector: &InputCollector) -> Actions {
 		pan: action(
 			"EditorPan",
 			&[ActionBindingDescription::new("Pointer.Position").dragged_by("Pointer.MiddleButton")],
+			Types::Vector2,
+		),
+		motion: action(
+			"EditorMotion",
+			&[ActionBindingDescription::new("Pointer.Movement")],
 			Types::Vector2,
 		),
 	}

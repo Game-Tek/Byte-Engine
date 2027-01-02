@@ -33,7 +33,6 @@ impl wayland_client::Dispatch<wl_seat::WlSeat, ()> for AppData {
 						shape.destroy();
 					}
 					this.pointer_focus = None;
-					this.buttons_down = 0;
 					pointer.release();
 				}
 
@@ -61,7 +60,7 @@ impl wayland_client::Dispatch<wl_pointer::WlPointer, ()> for AppData {
 		event: wl_pointer::Event,
 		_: &(),
 		_: &wayland_client::Connection,
-		qh: &wayland_client::QueueHandle<AppData>,
+		_: &wayland_client::QueueHandle<AppData>,
 	) {
 		match event {
 			wl_pointer::Event::Enter { serial, surface, .. } => {
@@ -82,15 +81,6 @@ impl wayland_client::Dispatch<wl_pointer::WlPointer, ()> for AppData {
 				};
 
 				let pressed = state.into_result().unwrap() == wl_pointer::ButtonState::Pressed;
-				// Every button counts toward a waiting cursor lock, even one the engine doesn't name.
-				if pressed {
-					this.buttons_down += 1;
-				} else {
-					this.buttons_down = this.buttons_down.saturating_sub(1);
-					if this.buttons_down == 0 {
-						this.lock_cursors(qh);
-					}
-				}
 
 				// Linux input event codes: `BTN_LEFT`, `BTN_RIGHT`, and `BTN_MIDDLE`.
 				let button = match button {

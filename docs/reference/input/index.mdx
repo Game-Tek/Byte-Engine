@@ -170,15 +170,15 @@ treats both alike. The distances a wheel scrolls are Chromium's.
 ## Cursor capture
 
 A window with cursor capture holds the cursor while it's captured, so the
-mouse can move without end, and `Mouse.Movement` keeps reporting motion. A
-window gets cursor capture when it's created, or later through a
-[feature change](/docs/reference/rendering#windows).
+mouse can move without end, and `Mouse.Movement` and `Pointer.Movement` keep
+reporting motion. A window gets cursor capture when it's created, or later
+through a [feature change](/docs/reference/rendering#windows).
 
 | Rule | Value |
 | --- | --- |
-| Engages | While the window has focus and no mouse button is held. On Wayland, the pointer must also be over the window. |
-| While captured | The cursor is hidden and held at the window's center. `Pointer.Position` isn't recorded. `Pointer.Movement` keeps reporting motion on macOS and Wayland, and isn't recorded on Windows. |
-| Releases | When the window loses focus, is minimized, or closes, or when a feature change removes its cursor capture. The cursor shows again at the window's center. |
+| Engages | While the window has focus, even during a drag. On macOS and Windows, a window that a press gave focus waits for the release. On Wayland, the pointer must also be over the window. |
+| While captured | The cursor is hidden and held where it was, or at the window's center when it was outside the window. `Pointer.Position` isn't recorded. On Windows, `Pointer.Movement` is in mouse counts, as `Mouse.Movement` is. |
+| Releases | When the window loses focus, is minimized, or closes, or when a feature change removes its cursor capture. The cursor shows again where it was held. |
 | One at a time | At most one window holds the cursor. |
 | Background windows | A window that runs unattended never captures the cursor. |
 

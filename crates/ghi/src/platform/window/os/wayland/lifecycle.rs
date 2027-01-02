@@ -92,7 +92,6 @@ impl App {
 				pointer: None,
 				cursor_shape: None,
 				pointer_focus: None,
-				buttons_down: 0,
 				scroll: PendingScroll::default(),
 				keyboard: None,
 				keyboard_focus: None,
@@ -374,17 +373,13 @@ impl App {
 	/// Sets whether `window` hides the cursor and locks the pointer while it has focus; see
 	/// [`crate::platform::window::App::set_cursor_capture`].
 	///
-	/// Like on macOS, the cursor hides at once when it's over the window, and shows again at the window's centre on
-	/// release.
+	/// Like on macOS, the cursor hides at once when it's over the window, and shows again where it was on release.
 	pub(crate) fn set_cursor_capture(&mut self, window: WindowId, captures: bool) {
 		let Some(state) = self.data.window_mut(window) else {
 			return;
 		};
 		state.captures_cursor = captures;
 		if !captures && let Some(lock) = state.cursor_lock.take() {
-			// The hint is surface state, so it applies at the window's next commit, which its next frame makes.
-			let (width, height) = state.size;
-			lock.set_cursor_position_hint(f64::from(width) / 2.0, f64::from(height) / 2.0);
 			lock.destroy();
 		}
 		let qh = self.event_queue.handle();
@@ -560,10 +555,6 @@ impl AppData {
 		let (Some(constraints), Some(pointer)) = (&self.zwp_pointer_constraints, &self.pointer) else {
 			return;
 		};
-		// A lock waits for every button to be released; the release that lets go of the last one locks.
-		if self.buttons_down > 0 {
-			return;
-		}
 		for window in self
 			.windows
 			.iter_mut()

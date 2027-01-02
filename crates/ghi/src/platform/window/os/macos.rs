@@ -127,6 +127,9 @@ struct CursorCapture {
 	shapes: Vec<(WindowId, Pointer)>,
 	/// The window holding the cursor and the screen point, in Core Graphics coordinates, the cursor is held at.
 	held: Option<(WindowId, NSPoint)>,
+	/// The window that had focus when no mouse button was last down. Another one waits to hold the cursor, so the press
+	/// that gave it focus can still drag its title bar.
+	settled: Option<WindowId>,
 	/// Whether [`NSCursor::hide`] is active for [`Pointer::Hidden`] independently of `held`.
 	hidden: bool,
 	/// Accumulated warp offset (downward `y`) subtracted from the next AppKit motion delta.
@@ -161,8 +164,12 @@ impl CursorCapture {
 		let (warp_x, warp_y) = self.warp;
 		// Convert `mouseLocation` (bottom-up) and CG `point` (top-down) into AppKit's downward-growing deltas.
 		let to_y = primary_display_height().map_or(point.y, |height| height - point.y);
-		self.warp = (warp_x + point.x - from.x, warp_y + from.y - to_y);
-		let _ = CGWarpMouseCursorPosition(point);
+		let (x, y) = (point.x - from.x, from.y - to_y);
+		// The cursor usually stays where it is, which needs no warp.
+		if x.abs() >= 1.0 || y.abs() >= 1.0 {
+			self.warp = (warp_x + x, warp_y + y);
+			let _ = CGWarpMouseCursorPosition(point);
+		}
 		if self.held.replace((window, point)).is_none() {
 			// Disconnecting the cursor keeps it in place while motion events still report the mouse's movement.
 			let _ = CGAssociateMouseAndMouseCursorPosition(false);
@@ -633,13 +640,22 @@ fn primary_display_height() -> Option<f64> {
 	Some(NSScreen::screens(mtm).firstObject()?.frame().size.height)
 }
 
-/// Center of `window`'s content in top-down Core Graphics screen coordinates.
-fn content_center(window: &NSWindow) -> Option<NSPoint> {
+/// Where `window` holds the cursor, in top-down Core Graphics screen coordinates: where it's `held`, or else where it is,
+/// or the center of the window's content when that's outside it.
+fn hold_point(window: &NSWindow, held: Option<NSPoint>) -> Option<NSPoint> {
 	let view = window.contentView()?;
 	let frame = window.convertRectToScreen(view.convertRect_toView(view.bounds(), None));
+	let height = primary_display_height()?;
+	let point = held.unwrap_or_else(|| {
+		let cursor = NSEvent::mouseLocation();
+		NSPoint::new(cursor.x, height - cursor.y)
+	});
+	if contains(frame, NSPoint::new(point.x, height - point.y)) {
+		return Some(point);
+	}
 	let x = frame.origin.x + frame.size.width / 2.0;
 	let y = frame.origin.y + frame.size.height / 2.0;
-	Some(NSPoint::new(x.round(), (primary_display_height()? - y).round()))
+	Some(NSPoint::new(x.round(), (height - y).round()))
 }
 
 /// Returns AppKit's cursor for `pointer`.
@@ -1159,7 +1175,7 @@ impl App {
 					| NSEventType::LeftMouseDragged
 					| NSEventType::RightMouseDragged
 					| NSEventType::OtherMouseDragged => {
-						// Emit relative motion and normalized position (omit meaningless center position while captured).
+						// Emit relative motion and normalized position (omit the held position while captured).
 						let (dx, dy) = cursor.take_motion(event.deltaX(), event.deltaY());
 						for device in pointing_devices(mouse_from_appkit) {
 							push(Events::MouseMove {
@@ -1216,25 +1232,29 @@ impl App {
 		}
 	}
 
-	/// Holds/tracks cursor capture for the focused capturing window once mouse buttons are released (so focus/drag clicks end).
+	/// Holds the cursor for the focused window while it captures it, and frees it otherwise. A window that a press gave
+	/// focus waits for the release.
 	fn update_cursor_capture(&mut self, app: &NSApplication) {
-		let target = app
-			.keyWindow()
-			.filter(|window| app.isActive() && !window.isMiniaturized())
-			.filter(|window| self.cursor.captures(window_id(window)))
-			.and_then(|window| Some((window_id(&window), content_center(&window)?)));
-
-		match (self.cursor.held, target) {
-			(Some(held), Some(target)) if held == target => {}
-			// The window moved or resized, so the hold follows its center.
-			(Some((held, _)), Some((window, center))) if held == window => self.cursor.hold(window, center),
-			(_, Some((window, center))) => {
-				self.cursor.release();
-				if NSEvent::pressedMouseButtons() == 0 {
-					self.cursor.hold(window, center);
-				}
+		let focused = app.keyWindow().filter(|window| app.isActive() && !window.isMiniaturized());
+		if NSEvent::pressedMouseButtons() == 0 {
+			self.cursor.settled = focused.as_deref().map(window_id);
+		}
+		let target = focused.and_then(|window| {
+			let id = window_id(&window);
+			if !self.cursor.captures(id) || self.cursor.settled != Some(id) {
+				return None;
 			}
-			(_, None) => self.cursor.release(),
+			let held = self.cursor.held.filter(|(held, _)| *held == id).map(|(_, point)| point);
+			Some((id, hold_point(&window, held)?))
+		});
+
+		if self.cursor.held != target {
+			if !target.is_some_and(|(window, _)| self.cursor.holds(window)) {
+				self.cursor.release();
+			}
+			if let Some((window, point)) = target {
+				self.cursor.hold(window, point);
+			}
 		}
 		if self.cursor.hidden && !app.isActive() {
 			self.cursor.unhide_shape();

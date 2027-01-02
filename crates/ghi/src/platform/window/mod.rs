@@ -259,7 +259,7 @@ bitflags::bitflags! {
 		/// [`crate::PresentationModes::Inmediate`], since an unseen window has no display refresh to wait for, and
 		/// pace frames on the CPU.
 		const BACKGROUND = 0b0010;
-		/// The window hides the cursor and holds it at its center while it has focus, so the mouse can move without
+		/// The window hides the cursor and holds it where it is while it has focus, so the mouse can move without
 		/// end and [`Events::MouseMove`] keeps reporting motion; [`Events::PointerPosition`] isn't sent meanwhile. Use
 		/// it for camera control in games. A [`Features::BACKGROUND`] window never captures the cursor.
 		const CAPTURE_CURSOR = 0b0100;

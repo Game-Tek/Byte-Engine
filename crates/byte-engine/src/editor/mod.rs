@@ -451,10 +451,12 @@ pub(crate) struct EditorState {
 	thrust: [f32; 3],
 	/// Right-button drag delta this step.
 	turned: [f32; 2],
-	/// Last right-button drag position.
-	look: Option<UiPoint>,
-	/// Where the pointer last was in the drag that pans a resource window's preview.
-	pan: Option<UiPoint>,
+	/// Whether the right button's drag turns the camera.
+	look: bool,
+	/// The resource window whose preview a drag pans.
+	pan: Option<Handle>,
+	/// The window that captures the cursor while a drag steers its camera, `Some(None)` for the main one.
+	captured: Option<Option<Handle>>,
 	/// Last fly camera step time.
 	flown: Option<Instant>,
 	/// Loaded font files shared with newly opened resource windows.
@@ -561,8 +563,9 @@ impl EditorRuntime {
 				reach: 0.0,
 				thrust: [0.0; 3],
 				turned: [0.0; 2],
-				look: None,
+				look: false,
 				pan: None,
+				captured: None,
 				flown: None,
 				fonts: Vec::new(),
 				icons: default_icons,
@@ -679,6 +682,7 @@ impl EditorRuntime {
 			}
 		}
 		self.actions_buf = actions;
+		self.state.capture_cursor();
 		self.play_interactions();
 
 		self.open_pending_resources();
@@ -1317,29 +1321,29 @@ impl EditorState {
 			Value::Vector3(push) if handle == self.host.actions.fly => {
 				if matches!(action.phase, ActionPhase::Ended | ActionPhase::Cancelled) {
 					self.thrust = [0.0; 3];
-				} else if scene && self.flies(engine) && self.look.is_some() {
+				} else if scene && self.flies(engine) && self.look {
 					self.thrust = [push.x, push.y, push.z];
 				} else {
 					self.thrust = [0.0; 3];
 				}
 			}
-			Value::Vector2(v) if handle == self.host.actions.look => {
-				let pointer = UiPoint::new(v.x, v.y);
-				match action.phase {
-					ActionPhase::Started => {
-						self.look = (scene && self.flies(engine) && engine.hit(pointer).is_none()).then_some(pointer);
-					}
-					ActionPhase::Updated => {
-						if let Some(last) = self.look.replace(pointer) {
-							self.turned[0] += pointer.x - last.x;
-							self.turned[1] += pointer.y - last.y;
-						}
-					}
-					ActionPhase::Ended | ActionPhase::Cancelled => {
-						self.look = None;
-						self.thrust = [0.0; 3];
-					}
-					ActionPhase::Repeated => {}
+			Value::Vector2(v) if handle == self.host.actions.look => match action.phase {
+				ActionPhase::Started => {
+					self.look = scene && self.flies(engine) && engine.hit(UiPoint::new(v.x, v.y)).is_none();
+				}
+				ActionPhase::Ended | ActionPhase::Cancelled => {
+					self.look = false;
+					self.thrust = [0.0; 3];
+				}
+				ActionPhase::Updated | ActionPhase::Repeated => {}
+			},
+			Value::Vector2(v) if handle == self.host.actions.motion => {
+				if self.look {
+					let viewport = engine.ctx().viewport;
+					self.turned[0] += v.x * 2.0 / viewport.x();
+					self.turned[1] += v.y * 2.0 / viewport.y();
+				} else if self.pan.is_some() {
+					engine.ctx_mut().queue(shell::ShellAction::PanPreview([v.x, -v.y]));
 				}
 			}
 			Value::Vector2(v) if handle == self.host.actions.pan => {
@@ -1453,7 +1457,7 @@ impl EditorState {
 					if !repeat
 						&& scene
 						&& self.drag.is_none()
-						&& self.look.is_none()
+						&& !self.look
 						&& self.held.modifiers() == interaction::bindings::Held::default()
 						&& matches!(engine.ctx().layers.top(), Some(Layer::Scene))
 						&& engine.ctx().selection().is_some()
@@ -1740,7 +1744,7 @@ impl EditorState {
 			.map_or(0.0, |flown| now.duration_since(flown).as_secs_f32())
 			.min(0.1);
 		self.flown = Some(now);
-		if !self.flies(engine) || self.look.is_none() {
+		if !self.flies(engine) || !self.look {
 			self.thrust = [0.0; 3];
 		}
 		let thrust = self.thrust;
@@ -1891,7 +1895,7 @@ impl EditorState {
 		self.locked_press = false;
 		self.thrust = [0.0; 3];
 		self.turned = [0.0; 2];
-		self.look = None;
+		self.look = false;
 		self.held = interaction::bindings::Held::default();
 	}
 
@@ -2325,7 +2329,7 @@ impl EditorState {
 			scene,
 			dragging,
 			grabbing: self.drag.as_ref().is_some_and(|dragging| dragging.grab.is_some()),
-			looking: self.look.is_some(),
+			looking: self.look,
 			tool: shell.active_tool(),
 			selected: shell.selection().is_some(),
 		}
@@ -3044,7 +3048,7 @@ impl EditorState {
 			}
 		}
 		let shell = engine.ctx();
-		if shell.locked.is_empty() || self.look.is_some() || self.marquee.is_some() {
+		if shell.locked.is_empty() || self.look || self.marquee.is_some() {
 			clear_locked(self, engine);
 			return;
 		}
@@ -3190,23 +3194,31 @@ impl EditorState {
 		true
 	}
 
-	/// Pans the preview of a resource window by a drag that starts over its picture, and returns whether the drag does.
+	/// Starts or ends panning the preview of a resource window by a drag that starts over its picture, and returns whether
+	/// the drag pans it.
 	fn pan_preview(&mut self, engine: &mut Engine<Shell>, phase: ActionPhase, pointer: UiPoint) -> bool {
 		if phase == ActionPhase::Started {
-			self.pan = over_picture(engine, pointer).then_some(pointer);
-			return self.pan.is_some();
+			self.pan = self.active_window.filter(|_| over_picture(engine, pointer));
 		}
-		let Some(last) = self.pan else {
-			return false;
-		};
-		let viewport = engine.ctx().viewport;
-		let moved = [
-			(pointer.x - last.x) * 0.5 * viewport.x(),
-			(last.y - pointer.y) * 0.5 * viewport.y(),
-		];
-		self.pan = (!matches!(phase, ActionPhase::Ended | ActionPhase::Cancelled)).then_some(pointer);
-		engine.ctx_mut().queue(shell::ShellAction::PanPreview(moved));
-		true
+		let pans = self.pan.is_some();
+		if matches!(phase, ActionPhase::Ended | ActionPhase::Cancelled) {
+			self.pan = None;
+		}
+		pans
+	}
+
+	/// Has the window whose camera a drag steers capture the cursor, so the drag has no end and passes over nothing, and
+	/// frees it once the drag ends.
+	fn capture_cursor(&mut self) {
+		let steered = if self.look { Some(None) } else { self.pan.map(Some) };
+		let captured = std::mem::replace(&mut self.captured, steered);
+		if captured != steered {
+			for (window, captures) in [(captured, false), (steered, true)] {
+				if let Some(window) = window {
+					self.host.send(OverlayCommand::CaptureCursor { window, captures });
+				}
+			}
+		}
 	}
 
 	/// Gives `action` to the grab under way, and returns whether it took it: the entity follows the pointer, over the
@@ -4790,6 +4802,30 @@ mod tests {
 		assert_moved(&stage, [0.0, -2.0, 0.0]);
 		stage.tap(&[Key::Cmd, Key::Z]);
 		assert_moved(&stage, [0.0; 3]);
+	}
+
+	#[test]
+	fn a_drag_that_turns_the_camera_captures_the_cursor_until_its_release() {
+		let mut stage = Stage::new("editor-look-test");
+		let vector = |x, y| Value::Vector2(crate::input::Axis2 { x, y });
+		let captures = |stage: &Stage| {
+			let commands = stage.commands_rx.try_iter();
+			let captures = commands.filter_map(|command| match command {
+				OverlayCommand::CaptureCursor { window: None, captures } => Some(captures),
+				_ => None,
+			});
+			captures.collect::<Vec<_>>()
+		};
+		stage.play(stage.actions.motion, vector(200.0, 0.0), ActionPhase::Updated);
+		assert!(captures(&stage).is_empty(), "moving the pointer alone captures nothing");
+
+		stage.play(stage.actions.look, vector(0.0, 0.5), ActionPhase::Started);
+		assert_eq!(captures(&stage), [true]);
+		stage.play(stage.actions.motion, vector(200.0, 0.0), ActionPhase::Updated);
+		assert!(captures(&stage).is_empty(), "the capture lasts as long as the drag");
+
+		stage.play(stage.actions.look, vector(0.0, 0.5), ActionPhase::Ended);
+		assert_eq!(captures(&stage), [false]);
 	}
 
 	#[test]

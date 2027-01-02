@@ -1968,6 +1968,7 @@ pub(super) mod tests {
 		project.settle();
 
 		let actions = project.runtime.state.host.actions.clone();
+		project.runtime.state.active_window = Some(project.runtime.resources[0].window);
 		// Whether a drag right from the middle of the window moves the mesh.
 		let mut drag = |action, shift: bool| {
 			let stands = |project: &Project| {
@@ -1976,10 +1977,10 @@ pub(super) mod tests {
 			};
 			let before = stands(&project);
 			project.runtime.state.held.set(interaction::bindings::Key::Shift, shift);
-			for (x, phase) in [
-				(0.0, ActionPhase::Started),
-				(0.1, ActionPhase::Updated),
-				(0.1, ActionPhase::Ended),
+			for (action, x, phase) in [
+				(action, 0.0, ActionPhase::Started),
+				(actions.motion, 40.0, ActionPhase::Updated),
+				(action, 0.0, ActionPhase::Ended),
 			] {
 				let value = Value::Vector2(crate::input::Axis2 { x, y: 0.0 });
 				let action = ResolvedAction {

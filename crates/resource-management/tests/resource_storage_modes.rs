@@ -284,6 +284,8 @@ async fn extensionless_files_keep_distinct_encodings_for_same_hash() {
 	assert_eq!(compressed.hash(), raw.hash());
 	assert_eq!(compressed.encoding(), ResourcePayloadEncoding::Cpu);
 	assert_eq!(raw.encoding(), ResourcePayloadEncoding::Raw);
+	// The store writes payload files in the background, and persisting waits for them.
+	storage.persist().await.unwrap();
 	let files = store.payload_files();
 	assert_eq!(files.len(), 2);
 	assert!(files.iter().all(|p| p.extension().is_none()));

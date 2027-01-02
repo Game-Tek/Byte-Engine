@@ -23,6 +23,8 @@ pub(crate) enum Change {
 	Light(SceneLight),
 	/// New decal material resource ID, posted as a `DecalUpdate`.
 	Decal(String),
+	/// Another stored mesh's resource ID, posted as a `MeshUpdate`.
+	Mesh(String),
 	/// A new name, published as the entity's [`Name`](crate::gameplay::Name).
 	Name(String),
 }
@@ -783,7 +785,7 @@ mod tests {
 	fn changed_camera(change: Option<Change>) -> Option<Camera> {
 		match change? {
 			Change::Camera(camera) => Some(camera),
-			Change::Transform(_) | Change::Light(_) | Change::Decal(_) | Change::Name(_) => None,
+			Change::Transform(_) | Change::Light(_) | Change::Decal(_) | Change::Mesh(_) | Change::Name(_) => None,
 		}
 	}
 

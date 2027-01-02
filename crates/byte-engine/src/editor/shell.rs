@@ -7,6 +7,7 @@
 
 mod changes_view;
 mod graph_view;
+mod asset_row;
 mod docs;
 mod gym_view;
 mod hint_bar;
@@ -28,6 +29,7 @@ mod variant_view;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use asset_row::{AssetRow, asset_row};
 pub(crate) use loading_view::Dropping;
 pub use panels::{Button, Label, Panel};
 pub(crate) use panels::{Mount, Registration};
@@ -52,7 +54,7 @@ use crate::editor::persistence::Swatch;
 use crate::rendering::DetailLevel;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::{Events, Key};
-use crate::ui::{
+use crate::ui::{Geometry, 
 	Anchor, Animation, AnimationHandle, Curve, Depth, Easing, FlowInput, FlowOutput, Id, LayoutExtent, Offset, Position,
 	Properties, Scroll, Size, Sizing, Smoothing, Transform, UiPoint, Vector, flow,
 };
@@ -68,6 +70,9 @@ pub(crate) enum ShellAction {
 	KeepEntities(Vec<Handle>, bool),
 	PostMessage(Handle, &'static str, String),
 	PlaceGym,
+	/// Saves what changed in the scene into its level files, once no field takes text.
+	SaveLevels,
+	/// Saves the open material graph, once no field takes text.
 	SaveGraph,
 	/// Changes the settings of the window's texture or mesh, once they're baked.
 	EditSetting(resource_management::asset::settings::SettingChange),
@@ -90,7 +95,10 @@ pub(crate) enum ShellAction {
 	/// Deletes the files the drop that opened the window created, and those the window created since.
 	RemoveImport,
 	EditVariant(String, serde_json::Value),
-	OpenPalette(crate::editor::views::palette::Scope),
+	/// Opens the palette, out of the field whose value it picks when there is one.
+	OpenPalette(crate::editor::views::palette::Scope, Option<Geometry>),
+	/// Opens what this entry names in a window of its own, as picking it in the palette does.
+	Open(palette::Entry),
 	/// Picks the palette's entry, whose row was clicked.
 	PickEntry(palette::Entry),
 	/// Places the palette's entry in the scene once the pointer that drags its row leaves the palette.
@@ -105,8 +113,8 @@ pub(crate) enum ShellAction {
 	CopyText(String),
 	TurnPreview([f32; 2], [f32; 2]),
 	ZoomPreview(f32),
-	/// Takes the window's preview back to how it opened: unturned, and far enough that the subject fits between the
-	/// drawers, which then show again.
+	/// Moves the camera of the window's preview so that the subject fits between the drawers, which then show again. The
+	/// subject stays turned as it is.
 	ReframePreview,
 	TogglePause,
 	StepFrame,
@@ -555,8 +563,8 @@ const SEARCH_HEIGHT: f32 = FIELD_HEIGHT + INSET * 2.0;
 const DELETE_SIZE: f32 = 24.0;
 /// The width of the name before each row of the transform block, with the gap after it.
 const ROW_LABEL_WIDTH: f32 = 54.0;
-/// The size of the uniform-scale lock toggle beside the Scale label.
-const SCALE_LOCK_SIZE: f32 = 20.0;
+/// The width of a small key joined to its field, such as the one that locks a uniform scale.
+const FIELD_KEY_WIDTH: f32 = 20.0;
 /// The size of the icon on a list's row.
 const ICON_SIZE: f32 = 14.0;
 const TOOL_WIDTH: f32 = 64.0;
@@ -1263,13 +1271,23 @@ enum Room {
 	ResourceWindow,
 }
 
-/// How the palette's panel stands: its width, height, and place from the top, and from 0 to 1 how much it has of the
-/// color of the window that takes its place, and how much it's the drop area; and that area's color.
-type Shape = ([f32; 5], RGBA);
+/// How the palette's panel stands: its width, height, place from the top, place across from the window's middle, and
+/// corner radius, and from 0 to 1 how much it has of the color of the window that takes its place, and how much it's the
+/// drop area; and that area's color.
+type Shape = ([f32; 7], RGBA);
 
 /// The panel around a page `height` tall.
 fn page_shape(height: f32) -> Shape {
-	([palette::WIDTH, height, palette::TOP, 0.0, 0.0], ACCENT)
+	([palette::WIDTH, height, palette::TOP, 0.0, CORNER, 0.0, 0.0], ACCENT)
+}
+
+/// The panel right over `field`, in a window `width` wide.
+fn field_shape(field: Geometry, width: f32) -> Shape {
+	let across = field.x() + (field.width() - width) * 0.5;
+	(
+		[field.width(), field.height(), field.y(), across, CONTROL_CORNER, 0.0, 0.0],
+		ACCENT,
+	)
 }
 
 /// Heads `shape` to `target`: over the time of a slide between pages, or, to or from filling the window, over a longer one.
@@ -1372,14 +1390,27 @@ impl Search {
 ///
 /// Files dragged over the window are one of its pages, for which it fills the window as the area to drop them on. So a drop
 /// is a step like the others, which the same panel resizes and slides to.
+///
+/// A palette that picks a field's value grows out of that field, and shrinks back into it, so it shows what it's for.
 async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
+	let field = ctx
+		.with(|shell: &mut Shell| {
+			let field = shell.layers.palette()?.from?;
+			Some(field_shape(field, shell.viewport.x()))
+		})
+		.await;
+	// Over its field it's in place from its first frame, which draws before any animation moves it.
+	let start = if field.is_some() { 1.0 } else { 0.0 };
+	let ([width, height, top, across, corner, ..], _) = field.unwrap_or(page_shape(0.0));
+	let height = if field.is_some() { height.into() } else { Sizing::fit() };
 	let mut frame = kit::panel(ctx, "frame", |c| {
 		c.role(crate::ui::Role::Dialog)
 			.label("Command palette")
-			.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(palette::TOP)))
+			.position(Position::anchored(Anchor::Center(across), Anchor::Start(top)))
+			.corner_radius(corner)
 			.size(Sizing::fit())
-			.opacity(0.0)
-			.transform(look(0.0, Edge::Top))
+			.opacity(start)
+			.transform(look(start, Edge::Top))
 	})
 	.await;
 	// The pages lie over each other in the track, each centered across it, and it clips the ones on their way. It fits
@@ -1387,9 +1418,10 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	let mut track = frame
 		.element("track")
 		.container(|c| {
-			c.width(palette::WIDTH.into())
-				.height(Sizing::fit())
-				.corner_radius(CORNER)
+			c.width(width.into())
+				.height(height)
+				.opacity(1.0 - start)
+				.corner_radius(corner)
 				.corner_exponent(SQUIRCLE)
 				.clip(true)
 				.flow(|input: FlowInput| {
@@ -1411,7 +1443,7 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	// The panel arrives as the engine moves it, while the loop waits for the rest.
 	let (frame_id, track_id, mat_id) = (frame.id(), track.id(), mat.id());
 	let arrival = ctx
-		.animation(drawer::shown(0.0), move |frame, v| {
+		.animation(drawer::shown(start), move |frame, v| {
 			frame.update_container(frame_id, |c| c.opacity(v.current).transform(look(v.current, Edge::Top)))
 		})
 		.await;
@@ -1422,10 +1454,14 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 		.animation(
 			Animation::new(page_shape(0.0), crate::ui::ease_out_cubic(palette::SLIDE)),
 			move |frame, v| {
-				let ([width, height, top, mat, area], accent) = v.current;
-				frame.update_container(track_id, |c| c.width(width.into()).height(height.into()));
+				let ([width, height, top, across, corner, mat, area], accent) = v.current;
+				frame.update_container(track_id, |c| {
+					c.width(width.into()).height(height.into()).corner_radius(corner)
+				});
 				frame.update_container(frame_id, |c| {
-					let c = c.position(Position::anchored(Anchor::Center(0.0), Anchor::Start(top)));
+					let c = c
+						.position(Position::anchored(Anchor::Center(across), Anchor::Start(top)))
+						.corner_radius(corner);
 					// At rest it blurs nothing behind it.
 					if area > 0.0 {
 						c.style(theme::drop_area(area, accent))
@@ -1437,6 +1473,17 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			},
 		)
 		.await;
+	// What a panel over its field holds shows as it grows, since the field is too small for it.
+	let holds = ctx
+		.animation(
+			Animation::new(1.0, crate::ui::ease_out_cubic(palette::SLIDE)),
+			move |frame, v| frame.update_container(track_id, |c| c.opacity(v.current)),
+		)
+		.await;
+	if field.is_some() {
+		holds.snap(0.0).await;
+		holds.set_target(1.0).await;
+	}
 	// Only the height the panel is seen at moves between two pages that ask. Its layout stays, so the slide blurs.
 	let seen = ctx
 		.animation(
@@ -1528,14 +1575,19 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 		let target = match room {
 			Room::DropArea { taken } => {
 				let [width, height] = [viewport.x(), viewport.y()].map(|side| side - MARGIN * 2.0);
-				Some(([width, height, MARGIN, 0.0, 1.0], if taken { ACCENT } else { DANGER }))
+				Some((
+					[width, height, MARGIN, 0.0, CORNER, 0.0, 1.0],
+					if taken { ACCENT } else { DANGER },
+				))
 			}
 			Room::ResourceWindow => {
 				let [width, height] = crate::editor::RESOURCE_WINDOW.map(|side| side as f32);
 				let (width, height) = (width.min(viewport.x()), height.min(viewport.y()));
-				Some(([width, height, (viewport.y() - height) * 0.5, 1.0, 0.0], ACCENT))
+				Some(([width, height, (viewport.y() - height) * 0.5, 0.0, CORNER, 1.0, 0.0], ACCENT))
 			}
 			Room::Page if loading => Some(page_shape(LOADING_HEIGHT)),
+			// From its field, it grows to the page once that's laid out.
+			Room::Page if opens => field,
 			Room::Page => None,
 		};
 		if let Some(target) = target {
@@ -1620,7 +1672,25 @@ async fn palette_panel(ctx: &mut EvaluationContext<Shell>) -> EvaluationContext<
 			},
 		}
 	}
-	// The palette closed: the panel leaves from wherever it stands before it's removed.
+	// The palette closed: the panel goes back into its field, or leaves from wherever it stands, before it's removed.
+	if let Some(field) = field {
+		if fits {
+			shape.snap(page_shape(known.size.y())).await;
+			show_height(&mut frame, &mut track, Sizing::full()).await;
+		}
+		holds
+			.update(|holds| holds.set_motion(crate::ui::ease_out_cubic(palette::SHRINK)))
+			.await;
+		holds.set_target(0.0).await;
+		shape
+			.update(move |shape| {
+				shape.set_motion(crate::ui::ease_out_cubic(palette::SHRINK));
+				shape.set_target(field);
+			})
+			.await;
+		shape.settled().await;
+		return frame;
+	}
 	arrival
 		.update(|arrival| drawer::head(arrival, false, palette::ENTER, palette::EXIT))
 		.await;
@@ -1794,9 +1864,9 @@ fn kind_tint(kind: palette::Kind) -> [RGBA; 2] {
 		| palette::Kind::ToggleSnapGrid => [hex(0x7FE3E0, 1.0), hex(0x2BA8A4, 1.0)],
 		palette::Kind::MainScreen => [ACCENT_LIGHT, ACCENT],
 		palette::Kind::Import(Answer::Replace | Answer::Failures | Answer::Failed(_)) => [hex(0xFF9BA0, 1.0), DANGER],
-		palette::Kind::Import(Answer::Start(_)) => [ACCENT_LIGHT, ACCENT],
+		palette::Kind::Import(Answer::Start(_) | Answer::Update) => [ACCENT_LIGHT, ACCENT],
 		palette::Kind::Import(Answer::Ask) => [hex(0xFFD27A, 1.0), hex(0xF5A524, 1.0)],
-		palette::Kind::Import(Answer::Slot(_) | Answer::Use(_)) => [hex(0x8CC4FF, 1.0), hex(0x3D8BE0, 1.0)],
+		palette::Kind::Import(Answer::Slot(_) | Answer::Use(_) | Answer::Fit(_)) => [hex(0x8CC4FF, 1.0), hex(0x3D8BE0, 1.0)],
 		palette::Kind::Import(Answer::Back | Answer::Unused) => [hex(0xBDBDBD, 1.0), hex(0x707070, 1.0)],
 		palette::Kind::Create(icons::NEW_MATERIAL | icons::NEW_VARIANT) => [hex(0xF29BD4, 1.0), hex(0xD9539F, 1.0)],
 		palette::Kind::ImportAsset
@@ -2095,6 +2165,8 @@ struct Fields {
 	entity: Option<[EvaluationContext<Shell>; 2]>,
 	/// The block that says who sees the entity, while it's in a file; see [`Shell::kept`].
 	kept: Option<EvaluationContext<Shell>>,
+	/// The block that names the mesh, while every selected entity draws one.
+	mesh: Option<EvaluationContext<Shell>>,
 	/// The settings block and the part it shows, while the selection is a camera or a light.
 	part: Option<(Part, EvaluationContext<Shell>)>,
 	/// Mounted app panel blocks keyed by `(entity, panels_of_mask)`; see [`Shell::panels_of`].
@@ -2128,20 +2200,22 @@ impl Fields {
 				} else {
 					(None, 0, Vec::new())
 				};
-				Some((shell.kept.is_some(), part, handle, shown, panels))
+				let mesh = shell.selected_entities().all(|entity| entity.property("mesh").is_some());
+				Some((shell.kept.is_some(), mesh, part, handle, shown, panels))
 			})
 			.await;
 		let (selection, handle, shown_panels, panels) = match selection {
-			Some((kept, part, handle, shown, panels)) => (Some((kept, part)), handle, shown, panels),
+			Some((kept, mesh, part, handle, shown, panels)) => (Some((kept, mesh, part)), handle, shown, panels),
 			None => (None, None, 0, Vec::new()),
 		};
 
 		let selected = selection.is_some();
 		// A settings block belongs to one entity, so it's declared again for another one.
-		let (kept, part) = selection.unwrap_or_default();
-		// The settings block goes under this one, so it's declared again too.
+		let (kept, mesh, part) = selection.unwrap_or_default();
+		// The blocks under a changed one are declared again too.
 		let kept_changed = self.kept.is_some() != kept;
-		let part_changed = kept_changed || self.part.as_ref().map(|(shown, _)| *shown) != part;
+		let mesh_changed = kept_changed || self.mesh.is_some() != mesh;
+		let part_changed = mesh_changed || self.part.as_ref().map(|(shown, _)| *shown) != part;
 		let selected_changed = self.entity.is_some() != selected;
 		// A panel belongs to one entity, as a settings block does, so another selection starts it again.
 		let panels_changed = part_changed || selected_changed || self.panels.0 != (handle, shown_panels);
@@ -2158,6 +2232,11 @@ impl Fields {
 		}
 		if (part_changed || selected_changed)
 			&& let Some((_, mut block)) = self.part.take()
+		{
+			block.remove().await;
+		}
+		if (mesh_changed || selected_changed)
+			&& let Some(mut block) = self.mesh.take()
 		{
 			block.remove().await;
 		}
@@ -2179,6 +2258,9 @@ impl Fields {
 			if kept {
 				self.kept = Some(kept_block(&mut self.blocks).await);
 			}
+		}
+		if mesh && self.mesh.is_none() {
+			self.mesh = Some(mesh_block(&mut self.blocks).await);
 		}
 		if let Some(part) = part
 			&& self.part.is_none()
@@ -2237,6 +2319,7 @@ async fn entity_drawer(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shel
 		blocks,
 		entity: None,
 		kept: None,
+		mesh: None,
 		part: None,
 		panels: ((None, 0), Vec::new()),
 	};
@@ -2278,33 +2361,19 @@ async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationCon
 			.await;
 		let is_scale = settings[0].is_scale();
 		let label_width = if is_scale {
-			ROW_LABEL_WIDTH - SCALE_LOCK_SIZE
+			ROW_LABEL_WIDTH - FIELD_KEY_WIDTH
 		} else {
 			ROW_LABEL_WIDTH
 		};
 		let mut line = docs::labelled_row(&mut place, label, settings[0].docs(), [width, FIELD_HEIGHT], label_width).await;
+		// The key takes its room from the label, so the axes line up with those of the rows above.
+		let mut vector = kit::group(&mut line, "vector", width - label_width).await;
 		if is_scale {
-			let mut slot = line
+			vector
 				.element("lock")
-				.container(|c| c.width(SCALE_LOCK_SIZE.into()).height(FIELD_HEIGHT.into()).clip(false))
-				.await;
-			slot.element("button")
 				.component(async |ctx| scale_lock_button(ctx).await)
 				.await;
 		}
-		let mut vector = line
-			.element("vector")
-			.container(|c| {
-				c.width(vector_width.into())
-					.height(FIELD_HEIGHT.into())
-					.corner_radius(CONTROL_CORNER)
-					.corner_exponent(SQUIRCLE)
-					// The parts' fills stop at the well's rounded corners.
-					.clip(true)
-					.flow(flow::centered_row)
-					.style(theme::well())
-			})
-			.await;
 		for setting in settings.iter() {
 			vector
 				.element(setting.label)
@@ -2368,7 +2437,11 @@ async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> Ev
 		light_controls::declare(&mut block.rows, ROWS_WIDTH, part.allows_ies, part.is_ies).await;
 	}
 	if part.is_decal {
-		decal_material_row(&mut block.rows).await;
+		block
+			.rows
+			.element("decal_material")
+			.component(async |ctx| asset_row(ctx, DECAL_MATERIAL).await)
+			.await;
 	}
 	for setting in part.settings().filter(|setting| !part.is_light || !setting.is_light_color()) {
 		block
@@ -2384,57 +2457,60 @@ async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> Ev
 	block.element
 }
 
-/// A decal's material picker row: shows the shared decal material name (or `"–"` when mixed) and opens the decal
-/// material palette on click to swap the material across all unlocked selected decals.
-async fn decal_material_row(rows: &mut EvaluationContext<Shell>) {
-	const LABEL_WIDTH: f32 = ROWS_WIDTH - model_settings::CONTROL_WIDTH;
-	rows.element("decal_material")
-		.component(async move |ctx| {
-			let size = [ROWS_WIDTH, FIELD_HEIGHT];
-			let mut line =
-				docs::labelled_row(ctx, "Material", "use/decals#write-a-decal-material", size, LABEL_WIDTH).await;
-			let mut field = kit::Field::declare(
-				&mut line,
-				"well",
-				model_settings::CONTROL_WIDTH,
-				true,
-				TextRole::Value,
-				None,
-				|c| c.label("Decal material"),
-			)
-			.await;
-			let mut current = ctx.proactive(|shell: &Shell| {
-				let mut materials = shell.selected_entities().filter_map(|entity| entity.decal.as_deref());
-				let first = materials.next()?;
-				if materials.all(|material| material == first) {
-					Some(palette::entity_name(first).to_owned())
-				} else {
-					Some("–".to_owned())
-				}
-			});
-			let mut shown = None;
-			loop {
-				let clicked = select! {
-					_ = current.next() => false,
-					_ = field.clicked() => true,
-				};
-				if clicked {
-					ctx.with(|shell: &mut Shell| {
-						if !shell.selection_locked() {
-							shell.queue(ShellAction::OpenPalette(palette::Scope::DecalMaterial));
-						}
-					})
-					.await;
-				}
-				let next = current.latest().cloned().flatten();
-				if shown != Some(next.clone()) {
-					let text = next.as_deref().unwrap_or("–");
-					field.show(text, TEXT).await;
-					shown = Some(next);
-				}
-			}
-		})
+/// The selected decals' material, which a click swaps on all of them that aren't locked.
+const DECAL_MATERIAL: AssetRow = AssetRow {
+	label: "Material",
+	page: "use/decals#write-a-decal-material",
+	field: "Decal material",
+	open: "Open the decal's material",
+	width: ROWS_WIDTH,
+	field_width: model_settings::CONTROL_WIDTH,
+	asset: |shell| shared(shell.selected_entities().map(|entity| entity.decal.as_deref())),
+	picks: |shell| (!shell.selection_locked()).then_some(palette::Scope::DecalMaterial),
+	opens: |_| None,
+};
+
+/// The mesh the selected entities draw, which a click swaps on all of them that aren't locked. Only the code that
+/// generated a mesh can make it again, so one without a file stays.
+const MESH: AssetRow = AssetRow {
+	label: "Mesh",
+	page: "reference/assets/levels#kinds",
+	field: "Mesh",
+	open: "Open the mesh",
+	width: ROWS_WIDTH,
+	field_width: model_settings::CONTROL_WIDTH,
+	asset: |shell| {
+		shared(
+			shell
+				.selected_entities()
+				.map(|entity| Some(entity.mesh().unwrap_or("Generated"))),
+		)
+	},
+	picks: |shell| {
+		let changes = shell.unlocked_selected_entities().any(|entity| entity.mesh().is_some());
+		changes.then_some(palette::Scope::EntityMesh)
+	},
+	opens: |shell| {
+		let mesh = shared(shell.selected_entities().map(SceneEntity::mesh))?;
+		Some(palette::Entry::new(mesh, palette::Kind::MeshPreview))
+	},
+};
+
+/// Declares the block that names the mesh the selected entities draw.
+async fn mesh_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
+	let mut block = docs::section(blocks, "mesh", "Mesh", None, CONTENT_WIDTH).await;
+	block
+		.rows
+		.element("mesh")
+		.component(async |ctx| asset_row(ctx, MESH).await)
 		.await;
+	block.element
+}
+
+/// What all of `assets` are, or `None` when they differ or there are none.
+fn shared<'a>(mut assets: impl Iterator<Item = Option<&'a str>>) -> Option<&'a str> {
+	let first = assets.next()??;
+	assets.all(|asset| asset == Some(first)).then_some(first)
 }
 
 /// Mounts a titled app-registered panel block running `mount` for `entity` until removed.
@@ -2703,12 +2779,7 @@ fn setting_change(setting: &Setting, entity: &SceneEntity, value: Option<f32>, s
 async fn scale_lock_button(ctx: &mut EvaluationContext<Shell>) {
 	let icon = find_icon(ctx, icons::LOCK_SCALE).await;
 	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Icon(&icon, 10.0), |c| {
-		// A small key, clear of the field beside it.
-		let size = SCALE_LOCK_SIZE - 4.0;
-		c.absolute_position(0.0, (FIELD_HEIGHT - size) * 0.5)
-			.size(size.into())
-			.corner_radius(6.0)
-			.label("Lock uniform scale")
+		kit::group_key(c, FIELD_KEY_WIDTH).label("Lock uniform scale")
 	})
 	.await;
 	let mut locked = ctx.proactive(|shell: &Shell| shell.scale_locked);
@@ -3760,7 +3831,7 @@ mod tests {
 			let import = Import {
 				folders: vec!["/".to_owned(), "props/".to_owned()],
 				step,
-				..Import::new(files.clone())
+				..Import::new(None, files.clone())
 			};
 			let entries = crate::editor::import::choices(&import);
 			let layers = &mut engine.ctx_mut().layers;
@@ -3778,7 +3849,7 @@ mod tests {
 			assert!(off < 0.5, "{panel:?} isn't at {place:?}");
 		};
 
-		engine.ctx_mut().dropping = Some(crate::editor::import::dropping(&files));
+		engine.ctx_mut().dropping = Some(crate::editor::import::dropping(&files, false));
 		let area = *run(&mut engine).last().expect("files over the window open the panel");
 		let margin = super::MARGIN;
 		near(area, [margin, margin, 1280.0 - margin * 2.0, 800.0 - margin * 2.0]);
@@ -3801,7 +3872,7 @@ mod tests {
 		near([page.x(), page.y(), page.width(), page.height()], [left, top, width, height]);
 
 		// Other files dragged over it take the same panel back to the area, and it returns once they leave.
-		engine.ctx_mut().dropping = Some(crate::editor::import::dropping(&[]));
+		engine.ctx_mut().dropping = Some(crate::editor::import::dropping(&[], false));
 		let frames = run(&mut engine);
 		steady(&frames);
 		near(frames[frames.len() - 1], area);
@@ -3809,6 +3880,56 @@ mod tests {
 		let frames = run(&mut engine);
 		steady(&frames);
 		near(frames[frames.len() - 1], [left, top, width, height]);
+	}
+
+	#[test]
+	fn a_palette_grows_out_of_the_field_it_picks_for_and_shrinks_back_into_it() {
+		use crate::editor::views::layers::Layer;
+		use crate::editor::views::palette::{self, Entry, Kind, Scope, State};
+		use crate::simulation::time::MediaTime;
+		use crate::ui::{Engine, Geometry, Location3, Size};
+
+		let size = Size::new(1280, 800);
+		let allocator = bumpalo::Bump::new();
+		let mut engine = Engine::with_context(super::Shell::new(size, super::icons::defaults()));
+		engine.mount(async |ctx| super::shell(ctx).await);
+		engine.ctx_mut().layers.push(Layer::Scene);
+		let field = [60.0, 400.0, 140.0, 26.0];
+		// Runs a second, and returns the panel's place and size in every frame that shows it.
+		let run = |engine: &mut Engine<super::Shell>| -> Vec<[f32; 4]> {
+			let mut frames = Vec::new();
+			for _ in 0..100 {
+				engine.advance_clock(MediaTime::from_millis(10));
+				engine.evaluate(size, &allocator);
+				if let Some(panel) = engine.find(["palette", "frame"]) {
+					let panel = panel.display;
+					frames.push([panel.x(), panel.y(), panel.width(), panel.height()]);
+				}
+			}
+			frames
+		};
+		// The panel's own corners and edges round to a pixel.
+		let near = |panel: [f32; 4], place: [f32; 4], most: f32| {
+			let off = (0..4).map(|side| (panel[side] - place[side]).abs()).fold(0.0, f32::max);
+			assert!(off < most, "{panel:?} isn't at {place:?}");
+		};
+
+		let mut state = State::new(Scope::EntityMesh, vec![Entry::new("Rock.glb", Kind::Mesh)], &[]);
+		state.from = Some(Geometry::new(Location3::new(field[0], field[1], 0), Size::new(140, 26)));
+		engine.ctx_mut().layers.push(Layer::Palette(state));
+		let opening = run(&mut engine);
+		near(opening[0], field, 0.5);
+		let [left, top, width, _] = opening[opening.len() - 1];
+		near(
+			[left, top, width, 0.0],
+			[(1280.0 - palette::WIDTH) * 0.5, palette::TOP, palette::WIDTH, 0.0],
+			0.5,
+		);
+
+		engine.ctx_mut().layers.pop();
+		let closing = run(&mut engine);
+		near(closing[closing.len() - 1], field, 2.0);
+		assert!(engine.find(["palette", "frame"]).is_none(), "the panel left");
 	}
 
 	/// The switch resizes the panel around pages of different heights, which only blurs while no layout replays.

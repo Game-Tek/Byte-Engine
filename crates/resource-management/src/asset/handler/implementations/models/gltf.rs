@@ -454,6 +454,60 @@ mod tests {
 		assert_eq!(animation.skeleton.id().as_ref(), "characters/generated_skeletal.gltf#skeleton");
 	}
 
+	/// Bakes `id`, which must fail, and returns its one trace message.
+	#[cfg(debug_assertions)]
+	async fn bake_error(files: &[(&'static str, &[u8])], id: &str) -> String {
+		let asset_manager = gltf_asset_manager(files);
+		assert!(asset_manager.bake(id).await.is_err());
+		let items = asset_manager.resource_trace().items(id);
+		assert_eq!(items.len(), 1, "{items:?}");
+		items[0].message().to_string()
+	}
+
+	#[cfg(debug_assertions)]
+	#[r#async::test]
+	async fn a_gltf_the_parser_rejects_reports_what_it_rejects_and_where() {
+		let missing = br#"{"asset":{"version":"2.0"},"meshes":[{"name":"door"}]}"#;
+		let message = bake_error(&[("missing.gltf", missing)], "missing.gltf").await;
+		assert!(message.contains("'missing.gltf'"), "{message}");
+		assert!(message.contains("missing field `primitives`"), "{message}");
+		assert!(message.contains(r#""name":"door""#), "{message}");
+
+		let invalid = json!({"asset": {"version": "2.0"}, "scenes": [{"nodes": [7]}]});
+		let message = bake_error(&[("invalid.glb", &package_fixture_glb(&invalid, Vec::new()))], "invalid.glb").await;
+		assert!(message.contains("scenes[0].nodes[0]: Index out of bounds"), "{message}");
+
+		// JSON5 is accepted, so the error is about the content and not the comment.
+		let commented = b"{/* kit */ asset:{version:'2.0'}, meshes:[{name:'door'}]}";
+		let message = bake_error(&[("commented.gltf", commented)], "commented.gltf").await;
+		assert!(message.contains("missing field `primitives`"), "{message}");
+	}
+
+	#[cfg(debug_assertions)]
+	#[r#async::test]
+	async fn a_node_that_cannot_be_imported_is_named() {
+		let (mut document, binary) = generated_triangle_gltf();
+		document["nodes"][0]["name"] = json!("flat door");
+		document["meshes"][0]["primitives"][0]["attributes"]["NORMAL"] =
+			document["meshes"][0]["primitives"][0]["attributes"]["POSITION"].clone();
+		// Each node has one problem: geometry that can't keep its normals, and a rotation that isn't one.
+		for (key, value) in [("scale", json!([1.0, 0.0, 1.0])), ("rotation", json!([0.0, 0.0, 0.0, 0.0]))] {
+			let mut document = document.clone();
+			document["nodes"][0][key] = value;
+			let glb = package_fixture_glb(&document, binary.clone());
+			let message = bake_error(&[("kit.glb", &glb)], "kit.glb").await;
+			assert!(message.contains("node 'flat door'"), "{key}: {message}");
+		}
+	}
+
+	#[cfg(debug_assertions)]
+	#[r#async::test]
+	async fn an_image_that_cannot_be_decoded_is_named() {
+		let glb = generated_image_triangle_glb("door", b"not a PNG", "door_albedo", json!({}));
+		let message = bake_error(&[("door.glb", &glb)], "door.glb#images/0_door_albedo").await;
+		assert!(message.contains("'door_albedo'"), "{message}");
+	}
+
 	#[r#async::test]
 	async fn rejects_a_truncated_data_uri_before_adding_alignment_padding() {
 		let gltf = gltf::Gltf::from_slice(
@@ -519,6 +573,58 @@ mod tests {
 			[[false; 3], [true; 3], [false; 3]],
 			"normals, tangents, and UVs of each primitive"
 		);
+	}
+
+	/// Bakes a triangle whose vertices have `normal`, drawn by a node with the transform `node`, and returns its stored
+	/// normals.
+	async fn baked_normals(normal: [f32; 3], mut node: Value) -> Vec<u8> {
+		let mut builder = GlbBuilder::default();
+		let (position, indices) = builder.push_triangle();
+		let normal = builder.push_f32(&normal.repeat(3), Some(34962), 3, "VEC3");
+		node["mesh"] = json!(0);
+		let glb = builder.finish_glb(json!({
+			"scene": 0, "scenes": [{ "nodes": [0] }], "nodes": [node],
+			"meshes": [{ "primitives": [{ "attributes": { "POSITION": position, "NORMAL": normal }, "indices": indices }] }],
+		}));
+		let asset_manager = gltf_asset_manager(&[("scaled.glb", &glb)]);
+		let mesh: Link<MeshModel> = asset_manager.bake_if_not_exists("scaled.glb").await.unwrap();
+		let mesh = stored_model::<MeshModel>(&asset_manager, &mesh);
+		let payload = asset_manager.memory_storage().get_resource_data_by_name(ResourceId::new("scaled.glb")).unwrap();
+		let normals = Streams::Vertices(VertexSemantics::Normal);
+		// A primitive's range is within the mesh's stream.
+		let start = mesh.streams.iter().find(|stream| stream.stream_type == normals && stream.level == 0).unwrap().offset;
+		let range = mesh.primitives[0].stream(normals, 0).unwrap();
+		payload[start + range.offset..][..range.size].to_vec()
+	}
+
+	#[r#async::test]
+	async fn normals_stay_perpendicular_at_any_node_scale() {
+		// A scale divides each component of a normal, so these proportions turn [0.36, 0.48, 0.8] to [0.36, 0.24, 0.2].
+		// The quarter turn about Z then takes [x, y] to [-y, x].
+		let quarter_turn = [0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2];
+		for size in [1.0f32, 0.002] {
+			for (mirror, expected) in [(1.0, [-0.24, 0.36, 0.2]), (-1.0, [-0.24, -0.36, 0.2])] {
+				let scale = [mirror * size, 2.0 * size, 4.0 * size];
+				let scaled = baked_normals([0.36, 0.48, 0.8], json!({ "scale": scale, "rotation": quarter_turn })).await;
+				assert_eq!(scaled, baked_normals(expected, json!({})).await, "scale {scale:?}");
+			}
+		}
+	}
+
+	#[r#async::test]
+	async fn skinned_and_animated_meshes_may_be_small() {
+		let (gltf, buffers) = parse_skeletal_fixture();
+		let mut document = serde_json::to_value(gltf.document.into_json()).unwrap();
+		let binary = buffers[0].to_vec();
+		let mut bakes = async |scale: f32| {
+			for node in [1, 3] {
+				document["nodes"][node]["scale"] = json!([scale, scale, scale]);
+			}
+			let glb = package_fixture_glb(&document, binary.clone());
+			gltf_asset_manager(&[("small.glb", &glb)]).bake("small.glb").await.is_ok()
+		};
+		assert!(bakes(0.002).await);
+		assert!(!bakes(0.0).await, "a scale of zero has no inverse to bind with");
 	}
 
 	fn binding_graph(masked: bool) -> &'static str {
@@ -1404,7 +1510,7 @@ use crate::{
 			ImageSource, METALLIC_ROUGHNESS_PACKING, Semantic, SourceChannels, SourceEncoding, channel_packing_for_semantic,
 			guess_semantic_from_name,
 		},
-		mesh::{MeshPrimitiveProcessingError, MeshPrimitiveSource, MeshProcessorSession, MeshSettings, VertexSkin},
+		mesh::{MeshPrimitiveSource, MeshProcessorSession, MeshSettings, VertexSkin},
 	},
 	resources::{
 		ModelSpace,

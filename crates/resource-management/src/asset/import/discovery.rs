@@ -133,6 +133,29 @@ fn best(matches: &[PathBuf]) -> Option<&PathBuf> {
 		.flatten()
 }
 
+/// Pairs the texture `parameters` of a material, by name, with the one of `images` whose name says it holds the same map,
+/// such as `normal` or `normal_map` with `Rock_Normal_4K.png`. Each pair has the parameter's index.
+///
+/// Of several sizes of one image, the largest is taken. A parameter is left out when nothing tells what it takes: its
+/// name doesn't say, another parameter's says the same, or different images fit.
+pub fn fit_textures(parameters: &[&str], images: &[PathBuf]) -> Vec<(usize, PathBuf)> {
+	let maps: Vec<_> = parameters
+		.iter()
+		.map(|name| {
+			let map = ["_map", "_texture", "_tex"].iter().find_map(|end| name.strip_suffix(end));
+			guess_semantic_from_name(ResourceId::new(map.unwrap_or(name)).get_base())
+		})
+		.collect();
+	let fit = |(index, map): (usize, &Semantic)| {
+		if *map == Semantic::Other || maps.iter().filter(|other| *other == map).count() > 1 {
+			return None;
+		}
+		let fitting: Vec<_> = images.iter().filter(|image| semantic(image) == *map).cloned().collect();
+		Some((index, best(&fitting)?.clone()))
+	};
+	maps.iter().enumerate().filter_map(fit).collect()
+}
+
 /// Returns whether this format supports editable material bindings.
 pub(crate) fn is_model(path: &Path) -> bool {
 	is_any(path, &["fbx", "glb", "gltf", "obj"])

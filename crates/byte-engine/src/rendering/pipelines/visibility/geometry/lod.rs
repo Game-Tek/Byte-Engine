@@ -1,4 +1,4 @@
-//! Detail-level selection: picks each instance's wanted LOD from the main camera via [`LodView`] and maps it to a resident level via [`ResidentLods`].
+//! Detail-level selection: picks each instance's wanted LOD from the camera it shows largest to via [`LodViews`] and maps it to a resident level via [`ResidentLods`].
 //! Shadow views walk coarser resident [`super::super::layout::ShaderPrimitiveLod`] links in the task shader using [`LodSettings::shadow_level_error`], never waiting on loads.
 
 /// Fraction of the viewport's shorter side a level's error may span at the default bias before a finer one is drawn.
@@ -190,9 +190,13 @@ pub(crate) struct Held {
 	reach: f32,
 	/// World-space error bounds `[min, max)` where `wanted` stays valid; storing errors (not distances) survives FOV and resize changes.
 	range: [f32; 2],
+	/// Which of the frame's [`LodViews`] the pick follows, or [`Self::ANY_VIEW`] when it doesn't depend on a camera.
+	view: u8,
 }
 
 impl Held {
+	const ANY_VIEW: u8 = u8::MAX;
+
 	/// Returns a pick of `wanted` that never holds, so its instance is picked again every time it's followed.
 	pub(crate) const fn never(wanted: Option<u8>) -> Self {
 		Self {
@@ -200,6 +204,7 @@ impl Held {
 			center: [0.0; 3],
 			reach: 0.0,
 			range: [f32::INFINITY, 0.0],
+			view: Self::ANY_VIEW,
 		}
 	}
 
@@ -210,6 +215,7 @@ impl Held {
 			center: [0.0; 3],
 			reach: 0.0,
 			range: [f32::NEG_INFINITY, f32::INFINITY],
+			view: Self::ANY_VIEW,
 		}
 	}
 
@@ -357,6 +363,12 @@ impl LodView {
 			&& self.force == other.force
 	}
 
+	/// World-space error the view allows a sphere at `center` of radius `reach`, before the small-instance allowance.
+	/// The smaller it is, the larger the camera shows the sphere.
+	fn error_at(&self, center: Vec3f, reach: f32) -> f32 {
+		self.error_per_distance * (dist(center, self.eye) - reach).max(0.0) + self.constant_error
+	}
+
 	/// Picks the wanted LOD and the distance-error range over which it stays valid (always valid if forced or orthographic).
 	pub(crate) fn held(&self, lods: &ResidentLods, sphere: WorldSphere) -> Held {
 		let wanted = self.select(lods, sphere).map(|level| level as u8);
@@ -366,7 +378,7 @@ impl LodView {
 			scale,
 		} = sphere;
 		let center = [center.x, center.y, center.z];
-		// Non-distance picks (forced, ortho, or degenerate sphere/scale) hold everywhere.
+		// Non-distance picks (forced, ortho, or degenerate sphere/scale) hold wherever this camera goes.
 		let follows_distance = self.force.is_none()
 			&& self.error_per_distance > 0.0
 			&& scale > 0.0
@@ -374,7 +386,11 @@ impl LodView {
 			&& reach.is_finite()
 			&& center.iter().all(|component| component.is_finite());
 		if !follows_distance {
-			return Held::always(wanted);
+			return Held {
+				center,
+				reach,
+				..Held::always(wanted)
+			};
 		}
 		let [low, high] = lods.held_errors(self.allowed_error(sphere));
 		// Invert `allowed_error` with a small inward margin so rounding near boundaries re-picks instead of disagreeing.
@@ -394,6 +410,7 @@ impl LodView {
 			center,
 			reach,
 			range: [near, far],
+			view: Held::ANY_VIEW,
 		}
 	}
 
@@ -452,6 +469,66 @@ impl LodView {
 	fn error_reaching(&self, allowed: f32, reach: f32) -> f32 {
 		let k = self.small_weight(reach);
 		(2.0 * allowed) / (1.0 + (1.0 + 4.0 * k * allowed).sqrt())
+	}
+}
+
+/// The `LodViews` struct gives every camera of a frame its say in detail levels, one [`LodView`] per sink.
+///
+/// Each instance follows the camera that shows it largest, so a second window on a scene, or an editor preview beside
+/// another, sees its surroundings as finely as the first. Keep the last frame's to tell with [`Self::scales_alike`]
+/// whether its picks can be followed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct LodViews(SmallVec<[LodView; 4]>);
+
+impl LodViews {
+	/// Collects the views of a frame's cameras, in sink order.
+	pub(crate) fn new(views: impl IntoIterator<Item = LodView>) -> Self {
+		Self(views.into_iter().collect())
+	}
+
+	/// Returns whether no camera looks at the scene this frame.
+	pub(crate) fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+
+	/// True when picks made from `other` can be tested against these views; see [`LodView::scales_alike`].
+	pub(crate) fn scales_alike(&self, other: &Self) -> bool {
+		self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(view, other)| view.scales_alike(other))
+	}
+
+	/// Returns the index of the view that shows a sphere largest: the first one of those that do equally.
+	fn nearest(&self, center: Vec3f, reach: f32) -> usize {
+		// Most frames have one camera, which needs no distance to win.
+		if self.0.len() < 2 {
+			return 0;
+		}
+		let error = |index: usize| self.0[index].error_at(center, reach);
+		(1..self.0.len()).fold(0, |best, index| if error(index) < error(best) { index } else { best })
+	}
+
+	/// Picks the wanted LOD from the view that shows `sphere` largest, or `None` without a view.
+	pub(crate) fn held(&self, lods: &ResidentLods, sphere: WorldSphere) -> Option<Held> {
+		let index = self.nearest(sphere.center, sphere.radius);
+		let held = self.0.get(index)?.held(lods, sphere);
+		Some(Held {
+			view: index as u8,
+			..held
+		})
+	}
+
+	/// True while `held` remains what [`Self::held`] would pick, for views that [scale alike](Self::scales_alike).
+	pub(crate) fn hold(&self, held: &Held) -> bool {
+		if held.view == Held::ANY_VIEW {
+			return held.range[0] < held.range[1];
+		}
+		let [x, y, z] = held.center;
+		let index = self.nearest(Vec3f::new(x, y, z), held.reach);
+		index == held.view as usize && held.holds(&self.0[index])
+	}
+
+	/// Transforms every view into `model` space; see [`LodView::in_space`].
+	pub(crate) fn in_space(&self, model: &Mat4x3f) -> SmallVec<[LodSpace; 4]> {
+		self.0.iter().map(|view| view.in_space(model)).collect()
 	}
 }
 
@@ -535,7 +612,7 @@ mod tests {
 	use maths_rs::Vec3f;
 	use utils::Extent;
 
-	use super::{Held, LodSettings, LodView, ResidentLod, ResidentLods, WorldSphere};
+	use super::{Held, LodSettings, LodView, LodViews, ResidentLod, ResidentLods, WorldSphere};
 	use crate::configuration::{ConfigurationValue, apply_setting};
 	use crate::rendering::{DetailLevel, Sink, targets::view::View};
 
@@ -805,6 +882,43 @@ mod tests {
 	}
 
 	#[test]
+	fn each_instance_follows_the_camera_that_shows_it_largest() {
+		let base = perspective(LodSettings::default());
+		let at = |z: f32| base.moved_to(Vec3f::new(0.0, 0.0, z));
+		let lods = three_levels();
+		let pick = |views: &LodViews, z: f32| views.held(&lods, WorldSphere::new(&instance(0.0, z, 1.0), SPHERE)).unwrap();
+
+		// The second camera stands right by an instance that the first one barely sees.
+		let views = LodViews::new([at(0.0), at(9000.0)]);
+		assert_eq!(pick(&views, 9003.0).wanted, Some(0));
+		assert_eq!(pick(&views, 3.0).wanted, Some(0));
+		assert_eq!(pick(&LodViews::new([at(0.0)]), 9003.0).wanted, Some(2));
+
+		// A forced level is its own camera's alone.
+		let forced = LodView {
+			force: Some(DetailLevel::Level(1)),
+			..at(0.0)
+		};
+		let views = LodViews::new([forced, at(9000.0)]);
+		assert_eq!(pick(&views, 3.0).wanted, Some(1));
+		assert_eq!(pick(&views, 9003.0).wanted, Some(0));
+
+		// A pick holds only while a pick made anew would be the same, whichever camera moves.
+		for instance_z in [3.0, 400.0, 9003.0] {
+			let held = pick(&views, instance_z);
+			assert!(views.hold(&held));
+			for second in (0..100).map(|step| step as f32 * 100.0) {
+				let moved = LodViews::new([forced, at(second)]);
+				assert!(moved.scales_alike(&views));
+				if moved.hold(&held) {
+					assert_eq!(pick(&moved, instance_z).wanted, held.wanted, "{instance_z} from {second}");
+				}
+			}
+		}
+		assert!(!views.scales_alike(&LodViews::new([forced])));
+	}
+
+	#[test]
 	fn boxes_allow_the_error_a_pixel_covers_at_their_nearest_point_in_model_units() {
 		let view = perspective(LodSettings::default());
 		let close = |actual: f32, expected: f32| (actual - expected).abs() < 1e-6;
@@ -954,6 +1068,7 @@ mod tests {
 use ghi::pod::Mat4x3f;
 use maths_rs::{Vec3f, cross, dist, dot};
 use resource_management::resources::geometry::mesh::MAX_PRIMITIVE_LODS;
+use smallvec::SmallVec;
 
 use crate::configuration::{Accepts, Read, Setting};
 use crate::rendering::field_setting;

@@ -18,7 +18,7 @@ use std::{
 };
 
 pub(super) use discovery::{is_model, level};
-pub use discovery::{ImportPlan, TextureSlot, is_stage, is_texture};
+pub use discovery::{ImportPlan, TextureSlot, fit_textures, is_stage, is_texture};
 
 use super::{
 	ResourceId,
@@ -648,6 +648,34 @@ mod tests {
 		}
 		writer.finish().unwrap();
 		path
+	}
+
+	#[test]
+	fn a_materials_parameters_take_the_images_named_after_the_same_maps() {
+		let images = [
+			"rocks/Rock_Albedo_2K.png",
+			"rocks/Rock_Albedo_4K.png",
+			"rocks/Rock_Height.png",
+			"rocks/Rock_Normal.png",
+			"rocks/Rock_Roughness.png",
+			"rocks/Moss_Roughness.png",
+		]
+		.map(PathBuf::from);
+		let fits = |parameters: &[&str]| {
+			let fits = fit_textures(parameters, &images).into_iter();
+			fits.map(|(index, image)| (parameters[index].to_owned(), image.to_str().unwrap().to_owned()))
+				.collect::<Vec<_>>()
+		};
+		let pair = |parameter: &str, image: &str| (parameter.to_owned(), image.to_owned());
+		assert_eq!(
+			fits(&["base_color", "normal_map", "detail", "emission"]),
+			[
+				pair("base_color", "rocks/Rock_Albedo_4K.png"),
+				pair("normal_map", "rocks/Rock_Normal.png")
+			]
+		);
+		// Nothing tells which of two rocks the roughness is, or which of two normals the image is for.
+		assert_eq!(fits(&["roughness", "rock_normal", "moss_normal"]), []);
 	}
 
 	#[crate::r#async::test]

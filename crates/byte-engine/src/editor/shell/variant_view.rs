@@ -1,14 +1,16 @@
 //! A material variant's window: a sphere wearing the variant fills it, and a drawer on the right, titled with the
-//! variant and its parent, lists the variant's parameters, each in a field that takes a typed value.
+//! variant, shows the material it specializes, which can be changed or opened, and lists the variant's parameters, each
+//! in a field that takes a typed value.
 //!
 //! A typed value that reads for its parameter's kind becomes [`Shell::variant_edit`], which the editor writes to the
 //! variant's file; see [`crate::editor::views::variant`].
 
 use super::preview_view::preview;
 use super::resource_panels::{Drawer, Side, base, hold, list};
-use super::{Shell, docs, typing};
+use super::{AssetRow, Shell, asset_row, docs, typing};
 use crate::editor::kit::{self, theme::TextRole};
 use crate::editor::kit::theme::{FIELD_HEIGHT, TEXT};
+use crate::editor::views::palette::{self, Entry, Scope};
 use crate::editor::views::variant::{self, Kind};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::utils::r#async::select;
@@ -16,16 +18,21 @@ use crate::utils::r#async::select;
 /// How much of a parameter's row its field takes; the name takes the rest.
 const FIELD_SHARE: f32 = 0.6;
 
-/// Shows the open variant's layers while a variant is open, declaring them again when the window resizes.
+/// Shows the open variant's layers while a variant is open, declaring them again when the window resizes or the variant
+/// gets another parent, which has other parameters.
 pub(super) async fn variant_view(ctx: &mut EvaluationContext<Shell>) {
 	loop {
 		// Waiting on the layer reads it only when the shell changed, so a closed view asks for no frames.
 		let mut open = ctx.proactive(|shell: &Shell| shell.layers.variant().is_some());
 		while !*open.next().await {}
+		let of = ctx.with(|shell: &mut Shell| parent(shell).map(str::to_owned)).await;
 		let mut picture = base(ctx).await;
 		preview(&mut picture).await;
 		let drawers = [parameters_drawer(ctx).await];
-		hold(ctx, &drawers, |shell| shell.layers.variant().is_some()).await;
+		hold(ctx, &drawers, |shell| {
+			parent(shell).is_some() && parent(shell) == of.as_deref()
+		})
+		.await;
 		for drawer in drawers {
 			drawer.remove().await;
 		}
@@ -33,27 +40,48 @@ pub(super) async fn variant_view(ctx: &mut EvaluationContext<Shell>) {
 	}
 }
 
-/// Declares the drawer, titled with the variant and the material it specializes, with a row for each of the variant's
+/// The material the open variant specializes.
+fn parent(shell: &Shell) -> Option<&str> {
+	Some(shell.layers.variant()?.parent.as_str())
+}
+
+/// Declares the drawer, titled with the variant, with a row for the material it specializes and one for each of its
 /// parameters.
 async fn parameters_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
-	let (name, parent, count) = ctx
+	let (name, count) = ctx
 		.with(|shell: &mut Shell| {
 			let variant = shell
 				.layers
 				.variant()
 				.expect("The parameters drawer shows only while a variant is open.");
-			(
-				variant.file().to_owned(),
-				format!("variant of {}", variant.parent),
-				variant.parameters.len(),
-			)
+			(variant.file().to_owned(), variant.parameters.len())
 		})
 		.await;
-	let mut drawer = Drawer::declare(ctx, Side::Right, &name, &parent).await;
+	let mut drawer = Drawer::declare(ctx, Side::Right, &name, "Variant").await;
 	let width = drawer.width;
 	let mut list = list(&mut drawer.content, "list", width, 0).await;
-	let kit::Block { mut rows, .. } = docs::section(&mut list, "parameters", "Parameters", None, width).await;
 	let inner = kit::rows_width(width);
+	let mut material = docs::section(&mut list, "material", "Material", None, width).await;
+	let row = AssetRow {
+		label: "Parent",
+		page: "reference/assets/bema#variant-files",
+		field: "Parent material",
+		open: "Open the parent material",
+		width: inner,
+		field_width: (inner * FIELD_SHARE).floor(),
+		asset: parent,
+		picks: |_| Some(Scope::Parent),
+		opens: |shell| {
+			let graph = shell.layers.variant()?.graph.as_deref()?;
+			Some(Entry::new(graph, palette::Kind::Graph))
+		},
+	};
+	material
+		.rows
+		.element("parent")
+		.component(async move |ctx| asset_row(ctx, row).await)
+		.await;
+	let kit::Block { mut rows, .. } = docs::section(&mut list, "parameters", "Parameters", None, width).await;
 	for index in 0..count {
 		rows.element(("parameter", index))
 			.component(async move |ctx| parameter_row(ctx, index, inner).await)
@@ -97,7 +125,8 @@ async fn parameter_row(ctx: &mut EvaluationContext<Shell>, index: usize, width: 
 		// A texture is picked from the palette, by name, rather than typed.
 		if clicked && kind == Kind::Texture {
 			let scope = crate::editor::views::palette::Scope::Textures(name.clone());
-			ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::OpenPalette(scope)))
+			let from = field.place().await;
+			ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::OpenPalette(scope, from)))
 				.await;
 		} else if clicked {
 			// Text that doesn't read as the parameter's kind changes nothing.

@@ -17,7 +17,7 @@ use std::ops::Range;
 
 use resource_management::types::AlphaMode;
 use smallvec::SmallVec;
-use utils::StableVec;
+use utils::{StableVec, hash::HashSet};
 
 use super::super::layout::shader_data::{MESH_INSTANCE_FLAG_DOUBLE_SIDED, MESH_INSTANCE_FLAG_HIDDEN, ShaderMeshInstance};
 use super::super::layout::{ActiveEvaluationMask, MAX_MATERIALS};
@@ -25,9 +25,10 @@ use super::super::loader::MaterialDisplacement;
 use super::super::materials::material_parameters::MaterialParameters;
 use super::super::scene::{DrawnMeshInstance, SceneMeshInstance};
 use super::acceleration_structures::TracedPrimitive;
-use super::lod::{Held, LodView, WorldSphere};
+use super::lod::{Held, LodViews, WorldSphere};
 use super::residency::{MeshResidencies, ResidencySlot};
 use crate::core::execution::alley::Alley;
+use crate::core::handle::Handle;
 
 /// The raster phases instances are listed by: opaque, masked, double-sided, double-sided masked, transparent, and
 /// impostor.
@@ -91,7 +92,8 @@ pub(in super::super) struct Admission {
 pub(in super::super) struct InstanceSources<'a, A> {
 	pub(in super::super) entities: &'a StableVec<SceneMeshInstance>,
 	pub(in super::super) admit: A,
-	pub(in super::super) lod_view: Option<LodView>,
+	/// The frame's cameras. Without one, every instance draws its finest level.
+	pub(in super::super) lod_views: &'a LodViews,
 	pub(in super::super) residencies: &'a MeshResidencies,
 	pub(in super::super) parameters: &'a MaterialParameters,
 	pub(in super::super) traces_rays: bool,
@@ -220,7 +222,7 @@ fn shares<'a>(
 /// Rebuilds the instances from `sources` on up to `lanes` of `alley`'s lanes and returns how many admitted instances
 /// didn't fit in the instance table.
 ///
-/// Entities whose slot lies past the table are left out, so the outputs are the same for every lane count. Next,
+/// A renderable with an entity whose slot lies past the table is left out whole, so the outputs are the same for every lane count. Next,
 /// finish the instances each of `outputs.lanes` lists in [`LaneScratch::deferred`], lane by lane, which may need to
 /// write shared state. While nothing but the camera changes afterward, [`follow_instances`] keeps them current.
 pub(in super::super) fn rebuild_instances<A>(
@@ -245,10 +247,17 @@ where
 	kept.clear();
 	kept.resize(slots, Kept::ABSENT);
 
+	// A renderable enters a frame whole, as the acceleration structures rely on, so one that the table's end cuts stays
+	// out with all its entities. Only a scene with more slots than the table holds has any.
+	let cut = (slots..sources.entities.slots_len())
+		.filter_map(|slot| sources.entities.get_slot(slot))
+		.map(|entity| entity.handle)
+		.collect::<HashSet<_>>();
+
 	let mut shares = shares(slots, lanes, mesh_instances, kept, scratches);
 	alley.for_each_mut(&mut shares, lanes, |_, shares| {
 		for share in shares {
-			write_instances(share, sources);
+			write_instances(share, sources, &cut);
 		}
 	});
 	drop(shares);
@@ -273,10 +282,12 @@ where
 		}
 	}
 
-	// Only a scene with more slots than the table holds leaves instances out, so only then are the rest counted.
-	(slots..sources.entities.slots_len())
+	if cut.is_empty() {
+		return 0;
+	}
+	(0..sources.entities.slots_len())
 		.filter_map(|slot| sources.entities.get_slot(slot))
-		.filter(|entity| (sources.admit)(entity).is_some())
+		.filter(|entity| cut.contains(&entity.handle) && (sources.admit)(entity).is_some())
 		.count()
 }
 
@@ -350,10 +361,10 @@ fn follow_share<A>(share: &mut Share<'_>, sources: &InstanceSources<'_, A>)
 where
 	A: Fn(&SceneMeshInstance) -> Option<Admission>,
 {
-	let view = sources
-		.lod_view
-		.as_ref()
-		.expect("Instances were followed without a camera. The most likely cause is a frame without a sink that follows a detail view instead of rebuilding.");
+	assert!(
+		!sources.lod_views.is_empty(),
+		"Instances were followed without a camera. The most likely cause is a frame without a sink that follows a detail view instead of rebuilding."
+	);
 	let scratch = &mut *share.scratch;
 	scratch.traced.clear();
 	scratch.deferred.clear();
@@ -361,7 +372,7 @@ where
 	scratch.outdated = false;
 	for (offset, slot) in share.slots.clone().enumerate() {
 		let kept = &mut share.kept[offset];
-		if kept.held.holds(view) {
+		if sources.lod_views.hold(&kept.held) {
 			if let (Some(wanted), Some(residency)) = (kept.held.wanted, kept.residency) {
 				sources.residencies.want(residency, wanted);
 			}
@@ -414,7 +425,7 @@ struct Picked {
 	traced: bool,
 }
 
-/// Picks the detail level `entity` draws from the sources' view, records the level it wants with the residencies, and
+/// Picks the detail level `entity` draws from the sources' views, records the level it wants with the residencies, and
 /// returns its instance. `slot` is the entity's slot and `admission` what the frame admits it with.
 fn pick<A>(entity: &SceneMeshInstance, admission: Admission, slot: usize, sources: &InstanceSources<'_, A>) -> Picked {
 	assert!(
@@ -429,10 +440,9 @@ fn pick<A>(entity: &SceneMeshInstance, admission: Admission, slot: usize, source
 	shader_mesh_instance.set_parameter_block(block.unwrap_or(0));
 	// A primitive that takes over from others of its mesh, such as a billboard, shows only past their range.
 	let takes_over = entity.lods.takes_over();
-	let held = match &sources.lod_view {
-		Some(view) => {
-			let sphere = WorldSphere::new(&shader_mesh_instance.model(), entity.bounding_sphere);
-			let held = view.held(&entity.lods, sphere);
+	let sphere = WorldSphere::new(&shader_mesh_instance.model(), entity.bounding_sphere);
+	let held = match sources.lod_views.held(&entity.lods, sphere) {
+		Some(held) => {
 			if let (Some(wanted), Some(slot)) = (held.wanted, entity.residency) {
 				sources.residencies.want(slot, wanted);
 			}
@@ -498,8 +508,9 @@ fn pick<A>(entity: &SceneMeshInstance, admission: Admission, slot: usize, source
 
 /// Writes the record of every instance the slots of `share` admit, and what a later frame follows them with.
 ///
-/// Each instance draws the detail level the sources' view picks for it, and its wanted level goes to the residencies.
-fn write_instances<A>(share: &mut Share<'_>, sources: &InstanceSources<'_, A>)
+/// Each instance draws the detail level the sources' views pick for it, and its wanted level goes to the residencies.
+/// The renderables in `cut` are left out.
+fn write_instances<A>(share: &mut Share<'_>, sources: &InstanceSources<'_, A>, cut: &HashSet<Handle>)
 where
 	A: Fn(&SceneMeshInstance) -> Option<Admission>,
 {
@@ -514,6 +525,7 @@ where
 		let admitted = sources
 			.entities
 			.get_slot(slot)
+			.filter(|entity| cut.is_empty() || !cut.contains(&entity.handle))
 			.and_then(|entity| Some((entity, (sources.admit)(entity)?)));
 		let Some((entity, admission)) = admitted else {
 			// Invalidation scans slots directly, including holes left by removed or unready casters.
@@ -554,8 +566,7 @@ where
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::core::handle::Handle;
-	use crate::rendering::pipelines::visibility::geometry::lod::{ResidentLod, ResidentLods};
+	use crate::rendering::pipelines::visibility::geometry::lod::{LodView, ResidentLod, ResidentLods};
 	use crate::rendering::pipelines::visibility::layout::shader_data::InstanceLightmap;
 	use crate::rendering::pipelines::visibility::manager::readiness::RenderableMaterials;
 	use crate::rendering::scene::renderable::mesh::MeshKey;
@@ -656,7 +667,7 @@ mod tests {
 			let sources = InstanceSources {
 				entities,
 				admit,
-				lod_view: view,
+				lod_views: &LodViews::new(view),
 				residencies: &self.residencies,
 				parameters: &parameters,
 				traces_rays: true,
@@ -819,6 +830,24 @@ mod tests {
 			}
 		}
 		entities
+	}
+
+	#[test]
+	fn a_renderable_that_the_tables_end_cuts_stays_out_whole() {
+		let residencies = || {
+			let mut residencies = MeshResidencies::default();
+			residencies.add_mesh(MeshKey::Generated(1), [2, 0]);
+			residencies
+		};
+		let entities = plants(3, &residencies());
+		for lanes in [1, 2] {
+			// Two plants of two primitives fit, and the third one's first primitive would.
+			let mut rig = Rig::new(lanes, 5, residencies());
+			rig.update(&entities, Some(LodView::for_test(0.01)), false);
+			assert_eq!(rig.left_out, 2);
+			let listed = rig.phases.iter().flatten().map(|drawn| drawn.mesh_instance_index);
+			assert_eq!(listed.collect::<Vec<_>>(), [0, 1, 2, 3]);
+		}
 	}
 
 	#[test]

@@ -28,7 +28,7 @@ use crate::editor::interaction::carry::Light;
 use crate::editor::interaction::gizmo::SnapGrid;
 use crate::editor::views::icons;
 use crate::inspector::fuzzy_find;
-use crate::ui::TextEdit;
+use crate::ui::{Geometry, TextEdit};
 
 /// The palette's width, in pixels.
 pub(crate) const WIDTH: f32 = 520.0;
@@ -61,6 +61,8 @@ pub(crate) enum Scope {
 	Nodes,
 	/// The root materials a new variant can specialize, opened by the New variant command.
 	Materials,
+	/// The root materials the open variant can specialize instead, opened by clicking its parent.
+	Parent,
 	/// The folders what's being created can go in, opened by the New level, New material, and New variant commands.
 	Folders(Create),
 	/// The name of what's being created in the folder picked for it, which the search field holds.
@@ -75,6 +77,8 @@ pub(crate) enum Scope {
 	Textures(String),
 	/// The `Decal`-domain materials the selected decal entity (or entities) can project, opened from the entity drawer.
 	DecalMaterial,
+	/// The meshes the selected entities can draw instead, opened by clicking the mesh in the entity drawer.
+	EntityMesh,
 	/// The levels to open, opened by the Open level command.
 	Levels,
 	/// The levels to browse as a gym, opened by the Browse gym command.
@@ -102,6 +106,8 @@ pub(crate) enum Create {
 /// baked, or until the window that shows the file takes its place.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Import {
+	/// The variant's window the files were dropped on, whose palette shows it, or `None` for the main one.
+	pub(crate) window: Option<Handle>,
 	/// What the user dropped or picked.
 	pub(crate) dropped: Vec<PathBuf>,
 	/// Every file in it, once it's read.
@@ -151,6 +157,8 @@ pub(crate) enum Step {
 	Baking(Vec<String>),
 	/// The user picks which of the added assets goes in the scene.
 	Place(Vec<Entry>),
+	/// The user picks whether the variant they were dropped on takes the added textures, and which.
+	Update(Vec<import::Fit>),
 	/// The added asset `id` bakes, and the palette grows, from `since` on, to the size of the window that shows it.
 	Opening { id: String, since: Instant },
 }
@@ -198,6 +206,7 @@ impl Scope {
 				Step::Place(_) => 12,
 				Step::Failed => 13,
 				Step::Name(_) => 14,
+				Step::Update(_) => 15,
 				Step::Folder => 2,
 				// These are one wait to the user.
 				Step::Adding | Step::Baking(_) | Step::Opening { .. } => 3,
@@ -233,6 +242,7 @@ impl Scope {
 			Self::Configure => "Find a setting to show or change",
 			Self::Nodes => "Find a node to add",
 			Self::Materials => "Find the material the new variant specializes",
+			Self::Parent => "Find the material the variant specializes",
 			Self::Folders(Create::Level) => "Find the folder the new level goes in, or type a new one",
 			Self::Folders(Create::Material) => "Find the folder the new material goes in, or type a new one",
 			Self::Folders(Create::Variant(_)) => "Find the folder the new variant goes in, or type a new one",
@@ -241,6 +251,7 @@ impl Scope {
 			Self::Name { what: Create::Variant(_), .. } => "Name the new variant",
 			Self::Textures(_) => "Find the texture the parameter shows",
 			Self::DecalMaterial => "Find a decal material",
+			Self::EntityMesh => "Find the mesh to draw",
 			Self::Levels => "Find the level to open",
 			Self::Gyms => "Find the level to pick an asset from",
 			Self::Waypoints => "Find the waypoint to go to",
@@ -747,6 +758,8 @@ pub(crate) struct State {
 	pub(crate) highlight: usize,
 	/// Advanced whenever the results or the highlight change, so the shell redraws the rows.
 	pub(crate) revision: u64,
+	/// The field it opened from to pick another value for, which the palette grows out of and shrinks back into.
+	pub(crate) from: Option<Geometry>,
 }
 
 /// What the palette shows: its rows, the highlighted one, the field's text, and what the field says while it's empty.
@@ -1072,6 +1085,8 @@ impl Setting {
 /// How long the palette takes to come in, and to go out, in seconds.
 pub(crate) const ENTER: f32 = 0.15;
 pub(crate) const EXIT: f32 = 0.09;
+/// How long the palette takes to shrink back into the field it opened from, in seconds.
+pub(crate) const SHRINK: f32 = 0.2;
 
 /// The name a resource's entity gets: its file name without its extension, such as `MotusMan_v55` or, for a mesh part,
 /// `Chair`.

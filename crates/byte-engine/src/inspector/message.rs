@@ -156,6 +156,8 @@ pub const CONE_LIGHT_UPDATE_MESSAGE_TYPE: &str = "ConeLightUpdate";
 pub const DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE: &str = "DirectionalLightUpdate";
 /// The stable inspection-protocol name for a decal material replacement message.
 pub const DECAL_UPDATE_MESSAGE_TYPE: &str = "DecalUpdate";
+/// Names the message that gives an entity another mesh.
+pub const MESH_UPDATE_MESSAGE_TYPE: &str = "MeshUpdate";
 /// The stable inspection-protocol name for a terminal entity deletion.
 pub const DELETE_MESSAGE_TYPE: &str = "Delete";
 /// The alternate inspection-protocol name for a terminal entity deletion.

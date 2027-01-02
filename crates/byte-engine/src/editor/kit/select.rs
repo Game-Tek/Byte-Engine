@@ -223,7 +223,7 @@ impl<C: 'static> Select<C> {
 	/// A value that [asks](Choice::asks) for more slides the list out and a field in, right over this one. Escape slides
 	/// back.
 	async fn open(&mut self) -> Option<(usize, String)> {
-		let field = self.field.well.geometry().await?.display;
+		let field = self.field.place().await?;
 		// Over the whole window, whatever the field is in. A press on it closes the list.
 		let mut cover = self
 			.field

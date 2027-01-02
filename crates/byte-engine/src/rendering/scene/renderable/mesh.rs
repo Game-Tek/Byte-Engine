@@ -14,13 +14,47 @@ use std::sync::Arc;
 
 use maths_rs::Vec3f;
 
+use crate::core::factory::CreateMessage;
 use crate::rendering::debug::helpers::SelectionBounds;
 use crate::rendering::mesh::generator::{BoxMeshGenerator, CapsuleMeshGenerator, MeshGenerator, SphereMeshGenerator};
 
+/// The `MeshUpdate` type gives an entity another mesh: one created again under its handle replaces what it drew.
+pub type MeshUpdate = CreateMessage<RenderableMesh>;
+
 /// The `RenderableMesh` struct carries geometry source data from gameplay to rendering.
-#[derive(Clone)]
+#[derive(Clone, facet::Facet)]
+#[facet(opaque, proxy = SerializableMesh)]
 pub struct RenderableMesh {
 	source: MeshSource,
+}
+
+/// The `SerializableMesh` struct is a [`RenderableMesh`] as a tool sends one: only a stored mesh has an ID to send.
+#[derive(facet::Facet)]
+#[facet(deny_unknown_fields)]
+struct SerializableMesh {
+	resource: Option<String>,
+}
+
+impl TryFrom<SerializableMesh> for RenderableMesh {
+	type Error = String;
+
+	fn try_from(value: SerializableMesh) -> Result<Self, Self::Error> {
+		value.resource.filter(|id| !id.is_empty()).map(Self::resource).ok_or_else(|| {
+			"The mesh has no resource ID. The most likely cause is an empty `MeshUpdate` payload. Send the ID of a stored mesh as `resource`."
+				.to_owned()
+		})
+	}
+}
+
+impl From<&RenderableMesh> for SerializableMesh {
+	fn from(mesh: &RenderableMesh) -> Self {
+		Self {
+			resource: match &mesh.source {
+				MeshSource::Resource(id) => Some(id.to_string()),
+				MeshSource::Generated(_) => None,
+			},
+		}
+	}
 }
 
 impl RenderableMesh {

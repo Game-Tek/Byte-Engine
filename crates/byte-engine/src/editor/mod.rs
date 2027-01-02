@@ -56,8 +56,8 @@ use crate::gameplay::level::level_entity_handle_from_root;
 use crate::input::{ActionPhase, ResolvedAction, Value};
 use crate::inspector::{
 	CAMERA_UPDATE_MESSAGE_TYPE, DECAL_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE, DebugCameraCommand, DefaultInspector,
-	Event as InspectorEvent, EventCursor, EventFilter, EventSignal, InspectedEntity, NAME_UPDATE_MESSAGE_TYPE,
-	PickResponse, RaycastResponse, TRANSFORMATION_UPDATE_MESSAGE_TYPE, ViewportSnapshot,
+	Event as InspectorEvent, EventCursor, EventFilter, EventSignal, InspectedEntity, MESH_UPDATE_MESSAGE_TYPE,
+	NAME_UPDATE_MESSAGE_TYPE, PickResponse, RaycastResponse, TRANSFORMATION_UPDATE_MESSAGE_TYPE, ViewportSnapshot,
 };
 use crate::math::{Point, Vector};
 use crate::rendering::{Camera, DetailLevel, Pointer};
@@ -744,14 +744,7 @@ impl EditorRuntime {
 
 	/// Looks up the UI engine for `window` (`None` = main overlay, `Some` = resource window).
 	pub(super) fn engine_for_window(&mut self, window: Option<Handle>) -> Option<&mut Engine<Shell>> {
-		match window {
-			None => Some(&mut self.ui.engine),
-			Some(handle) => self
-				.resources
-				.iter_mut()
-				.find(|resource| resource.window == handle)
-				.map(|resource| &mut resource.ui.engine),
-		}
+		engine_of(&mut self.ui, &mut self.resources, window)
 	}
 
 	/// Drains non-blocking host events (window resizes, closed windows, assets, preview responses, custom panels).
@@ -822,7 +815,11 @@ impl EditorRuntime {
 						self.ui.interactions.push(interaction);
 					}
 				}
-				HostEvent::Files(event) => self.state.follow_files(&mut self.ui.engine, event),
+				HostEvent::Files { window, event } => {
+					if let Some(engine) = engine_of(&mut self.ui, &mut self.resources, window) {
+						self.state.follow_files(engine, window, event);
+					}
+				}
 				HostEvent::FontsLoaded(fonts) => {
 					self.state.fonts = fonts;
 					self.ui.engine.set_fonts(&self.state.fonts);
@@ -1189,6 +1186,7 @@ impl EditorRuntime {
 				title: id.clone(),
 				extent,
 				over,
+				takes_files: matches!(layer, Layer::Variant(_)),
 			});
 			let mut shell = Shell::new(Size::new(RESOURCE_WINDOW[0], RESOURCE_WINDOW[1]), self.state.icons.clone());
 			shell.layers.push(layer);
@@ -2571,8 +2569,10 @@ impl EditorState {
 		let actions = std::mem::take(&mut engine.ctx_mut().pending);
 		let mut turn: Option<([f32; 2], [f32; 2])> = None;
 		let mut zoom = 0.0_f32;
+		let mut save = None;
 		for action in actions {
 			match action {
+				shell::ShellAction::SaveLevels | shell::ShellAction::SaveGraph => save = Some(action),
 				shell::ShellAction::DeleteEntities(handles) => {
 					self.in_step(|this| {
 						for handle in handles {
@@ -2632,7 +2632,6 @@ impl EditorState {
 					}
 				}
 				shell::ShellAction::PlaceGym => self.place_from_gym(engine),
-				shell::ShellAction::SaveGraph => self.save_graph(engine, window),
 				shell::ShellAction::EditSetting(edit) => {
 					if let Some(texture) = engine.ctx_mut().layers.texture_mut() {
 						texture.edit(edit);
@@ -2686,17 +2685,16 @@ impl EditorState {
 					if let Some(variant) = engine.ctx_mut().layers.variant_mut() {
 						let source = variant.set(&name, value);
 						let id = variant.id.clone();
-						self.preparing.write_source(
-							&self.inspector,
-							&id,
-							&source,
-							format!("The editor couldn't save '{id}'."),
-							window,
-							false,
-						);
+						self.save_variant(window, &id, &source);
 					}
 				}
-				shell::ShellAction::OpenPalette(scope) => self.open_palette(engine, window, scope),
+				shell::ShellAction::OpenPalette(scope, from) => {
+					self.open_palette(engine, window, scope);
+					if let Some(palette) = engine.ctx_mut().layers.palette_mut() {
+						palette.from = from;
+					}
+				}
+				shell::ShellAction::Open(entry) => self.choose(engine, &entry, false),
 				// A second click lands on rows that leave, whose entry the palette doesn't list anymore.
 				shell::ShellAction::PickEntry(entry) if engine.ctx().layers.lists(&entry) => {
 					if let Some(setting) = engine.ctx_mut().layers.setting_mut() {
@@ -2727,10 +2725,10 @@ impl EditorState {
 				}
 				shell::ShellAction::ZoomPreview(delta) => zoom += delta,
 				shell::ShellAction::ReframePreview => {
-					// Undoes what came before it in this drain too, so the preview ends where it opened.
-					(turn, zoom) = (None, 0.0);
+					// Undoes the zoom that came before it in this drain too.
+					zoom = 0.0;
 					if let Some(preview) = preview.as_deref_mut() {
-						preview.framing.reset();
+						preview.framing.unzoom();
 						// The next step fits it between the drawers again, whose room it then leaves them.
 						(preview.fitted, preview.dirty) = (false, true);
 					}
@@ -2770,6 +2768,16 @@ impl EditorState {
 				}
 			}
 		}
+		// A save comes after the edits asked for with it, and waits for a field that still takes text to hand over its own.
+		if let Some(save) = save {
+			if matches!(engine.ctx().layers.top(), Some(Layer::Typing)) {
+				engine.ctx_mut().queue(save);
+			} else if matches!(save, shell::ShellAction::SaveGraph) {
+				self.save_graph(engine, window);
+			} else {
+				self.save_levels(engine);
+			}
+		}
 		if let Some(preview) = preview
 			&& (turn.is_some() || zoom != 0.0)
 		{
@@ -2804,6 +2812,13 @@ impl EditorState {
 				engine.ctx_mut().layers.keep_open();
 			}
 		}
+	}
+
+	/// Writes the new `source` of the variant `id`, open in `window`, which bakes it again.
+	fn save_variant(&mut self, window: Option<Handle>, id: &str, source: &str) {
+		let failed = format!("The editor couldn't save '{id}'.");
+		self.preparing
+			.write_source(&self.inspector, id, source, failed, window, false);
 	}
 
 	/// Writes the changes that wait in the window's texture or model, and bakes it with them.
@@ -2855,6 +2870,13 @@ impl EditorState {
 					return;
 				};
 				setting(light.kind.property(), Ok(from.payload.clone()), Ok(light.payload))
+			}
+			views::fields::Change::Mesh(mesh) => {
+				let Some(from) = entity.mesh() else {
+					return;
+				};
+				let payload = |id: &str| Ok(serde_json::json!({ "resource": { "$resource": id } }));
+				setting("mesh", payload(from), payload(&mesh))
 			}
 			views::fields::Change::Decal(material) => {
 				let Some(from) = entity.decal.as_deref() else {
@@ -3732,6 +3754,22 @@ fn scene_entity_source(entity: &scene::SceneEntity) -> Result<serde_json::Value,
 	Ok(serde_json::json!({ "components": components }))
 }
 
+/// The UI engine of `window` among `resources`, or of the main overlay `ui` for `None`. Unlike
+/// [`EditorRuntime::engine_for_window`], it leaves the runtime's state free to use with it.
+fn engine_of<'a>(
+	ui: &'a mut WindowUi,
+	resources: &'a mut [ResourceWindow],
+	window: Option<Handle>,
+) -> Option<&'a mut Engine<Shell>> {
+	match window {
+		None => Some(&mut ui.engine),
+		Some(window) => resources
+			.iter_mut()
+			.find(|resource| resource.window == window)
+			.map(|resource| &mut resource.ui.engine),
+	}
+}
+
 /// Posts a warning toast flattened onto one line.
 pub(super) fn toast_failure(engine: &mut Engine<Shell>, message: &str) {
 	let message: Vec<_> = message.split_whitespace().collect();
@@ -3796,6 +3834,15 @@ fn post(inspector: &DefaultInspector, entity: &mut scene::SceneEntity, action: &
 				DECAL_UPDATE_MESSAGE_TYPE,
 				serde_json::to_string(&crate::rendering::Decal::new(material)).expect(PLAIN),
 			)
+		}
+		Action::Setting { kind: "mesh", to, .. } => {
+			let mesh = entity.properties.iter_mut().find(|(name, _)| *name == "mesh");
+			let id = to.pointer("/resource/$resource").and_then(serde_json::Value::as_str);
+			let (Some((_, mesh)), Some(id)) = (mesh, id) else {
+				return Err(refused("mesh"));
+			};
+			*mesh = serde_json::json!({ "resource": id });
+			(MESH_UPDATE_MESSAGE_TYPE, mesh.to_string())
 		}
 		Action::Setting { kind, from, to } => {
 			let light = entity.light.as_mut().filter(|light| light.kind.property() == *kind);
@@ -3948,9 +3995,12 @@ fn start_palette_load(
 			load.graphs = Some(inspector.source_assets_async("bemx"));
 			load.headers = Some(inspector.material_headers_async());
 		}
-		Scope::Materials => {
+		Scope::Materials | Scope::Parent => {
 			load.assets = Some(inspector.assets_async(&["Material"]));
 			load.headers = Some(inspector.material_headers_async());
+		}
+		Scope::EntityMesh => {
+			load.assets = Some(inspector.assets_async(&["Mesh"]));
 		}
 		Scope::Textures(_) => {
 			load.assets = Some(inspector.assets_async(&["Image", "Flipbook"]));
@@ -4055,12 +4105,17 @@ fn build_loaded_palette(
 			entries.extend(of_class(assets, "Mesh").map(|asset| Entry::asset(asset, Kind::MeshPreview)));
 			return entries;
 		}
-		Scope::Materials => {
+		Scope::Materials | Scope::Parent => {
 			return create::root_materials(assets, headers)
 				.map(|(material, _)| Entry::asset(material, Kind::Material))
 				.collect();
 		}
 		Scope::Textures(_) => return textures(assets).collect(),
+		Scope::EntityMesh => {
+			return of_class(assets, "Mesh")
+				.map(|asset| Entry::asset(asset, Kind::MeshPreview))
+				.collect();
+		}
 		Scope::DecalMaterial => {
 			return create::decal_materials(assets, headers)
 				.map(|asset| Entry::asset(asset, Kind::Decal))
@@ -4528,25 +4583,9 @@ mod tests {
 			self.runtime.step();
 		}
 
-		/// Asks for each of `interactions` in the main window, as the inspector posts them, and lets the editor play them.
+		/// See [`interact`].
 		fn interact(&mut self, interactions: &[&str]) {
-			let window = *(self.runtime.state.main_window).get_or_insert_with(Handle::new);
-			for json in interactions {
-				let interaction = facet_json::from_str(json).unwrap_or_else(|error| panic!("{json}: {error}"));
-				self.events_tx
-					.send(HostEvent::Interaction { window, interaction })
-					.expect("the editor listens");
-			}
-			let started = std::time::Instant::now();
-			loop {
-				self.show();
-				let ui = &self.runtime.ui;
-				if !ui.interactions.waiting() && ui.engine.next_tick().is_none_or(|tick| tick > std::time::Instant::now()) {
-					return;
-				}
-				assert!(started.elapsed() < std::time::Duration::from_secs(20), "the interactions never finished");
-				std::thread::sleep(std::time::Duration::from_millis(2));
-			}
+			interact(&mut self.runtime, &self.events_tx, interactions);
 		}
 
 		fn type_text(&mut self, text: &str) {
@@ -4973,6 +5012,34 @@ mod tests {
 		runtime.step();
 		assert!(!inspector.time().paused);
 		assert!(!runtime.ui.engine.ctx().paused);
+	}
+
+	/// Asks for each of `interactions` in the main window, as the inspector posts them, and lets the editor play them.
+	pub(super) fn interact(runtime: &mut EditorRuntime, events: &Sender<HostEvent>, interactions: &[&str]) {
+		let window = *(runtime.state.main_window).get_or_insert_with(Handle::new);
+		for json in interactions {
+			let interaction = facet_json::from_str(json).unwrap_or_else(|error| panic!("{json}: {error}"));
+			events
+				.send(HostEvent::Interaction { window, interaction })
+				.expect("the editor listens");
+		}
+		let started = Instant::now();
+		loop {
+			// The last frame reached the screen, so the next one is drawn.
+			events
+				.send(HostEvent::UiAdopted { window: None })
+				.expect("the editor listens");
+			runtime.step();
+			let ui = &runtime.ui;
+			if !ui.interactions.waiting() && ui.engine.next_tick().is_none_or(|tick| tick > Instant::now()) {
+				return;
+			}
+			assert!(
+				started.elapsed() < std::time::Duration::from_secs(20),
+				"the interactions never finished"
+			);
+			std::thread::sleep(std::time::Duration::from_millis(2));
+		}
 	}
 
 	/// Starts an editor over `inspector` that keeps its state at `path`, skipping the main screen, and returns it with
@@ -6230,6 +6297,48 @@ mod tests {
 		stage.type_text("2");
 		stage.tap(&[Key::Enter]);
 		assert_moved(&stage, [2.0, 0.0, 0.0]);
+	}
+
+	#[test]
+	fn the_selected_entities_draw_another_stored_mesh_until_its_undone() {
+		use interaction::bindings::Key;
+		use views::palette::{Entry, Kind, Scope};
+
+		let mut stage = Stage::new("editor-mesh-swap-test");
+		stage.inspector.register_message(
+			MESH_UPDATE_MESSAGE_TYPE,
+			stage.world.channel::<crate::rendering::MeshUpdate>(),
+		);
+		let mesh = crate::rendering::RenderableMesh::resource;
+		let generated = crate::rendering::RenderableMesh::sphere(1.0);
+		let entities = [mesh("crate.glb"), mesh("lamp.glb"), generated]
+			.map(|mesh| stage.world.create(mesh).with(Transform::identity()).handle());
+		stage.runtime.step();
+		stage.runtime.ui.engine.ctx_mut().select_many(entities, false);
+		let drawn = |stage: &mut Stage| {
+			stage.inspector.deliver_queued_messages();
+			stage.runtime.step();
+			let inspected = stage.inspector.entities(None, None);
+			entities.map(|handle| {
+				let entity = inspected.iter().find(|entity| entity.handle() == handle).unwrap();
+				entity.property("mesh").unwrap()["resource"].as_str().map(str::to_owned)
+			})
+		};
+		let ids = |ids: [Option<&str>; 3]| ids.map(|id| id.map(str::to_owned));
+
+		let picked = Entry::new("barrel.glb", Kind::MeshPreview);
+		let palette = views::palette::State::new(Scope::EntityMesh, vec![picked.clone()], &[]);
+		stage.runtime.ui.engine.ctx_mut().layers.push(Layer::Palette(palette));
+		stage.runtime.state.pick_entry(&mut stage.runtime.ui.engine, &picked);
+		stage.runtime.step();
+		assert_eq!(
+			drawn(&mut stage),
+			ids([Some("barrel.glb"), Some("barrel.glb"), None]),
+			"a generated mesh stays"
+		);
+
+		stage.tap(&[Key::Cmd, Key::Z]);
+		assert_eq!(drawn(&mut stage), ids([Some("crate.glb"), Some("lamp.glb"), None]));
 	}
 
 	#[test]

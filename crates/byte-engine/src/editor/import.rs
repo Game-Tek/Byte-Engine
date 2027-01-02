@@ -7,11 +7,14 @@
 //! [`DefaultInspector::import_plan_async`]'s, and [`super::preparing`] waits for it, so a drop never blocks the editor.
 //!
 //! A model then hangs from the pointer, ready to place, or its settings open in a window the palette grows into.
+//!
+//! Textures dropped on a variant's window go the same way in that window's palette. Instead of placing anything, it ends
+//! by offering to [update](Step::Update) the variant with those whose names match its parameters.
 
 use std::path::{Path, PathBuf};
 
 use resource_management::asset::import::{
-	DropCheck, FileCheck, FileImport, Held, ImportPlan, Selection, TextureSlot, free_stem, is_stage, is_texture,
+	DropCheck, FileCheck, FileImport, Held, ImportPlan, Selection, TextureSlot, fit_textures, free_stem, is_stage, is_texture,
 };
 use resource_management::asset::rename::split_name;
 
@@ -47,6 +50,16 @@ pub(crate) struct Added {
 	/// The files to delete with it, to remove it again.
 	created: Vec<String>,
 	classes: &'static [&'static str],
+}
+
+/// The `Fit` struct is a parameter of the variant that textures were dropped on, and the one its name matches, which the
+/// user can leave out before the variant is updated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Fit {
+	parameter: String,
+	/// The texture's asset ID.
+	texture: String,
+	included: bool,
 }
 
 /// The `Then` enum is what happens with what was added.
@@ -96,8 +109,12 @@ pub(crate) enum Answer {
 	KeepBoth,
 	/// Replaces what's taken.
 	Replace,
-	/// Leaves out what's taken.
+	/// Leaves out what's taken, or the variant as it is.
 	Skip,
+	/// Gives the included textures to the variant.
+	Update,
+	/// Gives the variant this one of the textures, or leaves it out.
+	Fit(usize),
 }
 
 impl Answer {
@@ -106,8 +123,8 @@ impl Answer {
 		use super::views::icons::*;
 		match self {
 			Self::Start(Then::Place) => PLACE_MESH,
-			Self::Start(Then::Open) | Self::Include | Self::Unused | Self::KeepBoth => IMPORT_ASSET,
-			Self::Ask | Self::Slot(_) | Self::Use(Some(_)) => PREVIEW_TEXTURE,
+			Self::Start(Then::Open) | Self::Include | Self::Unused | Self::KeepBoth | Self::Update => IMPORT_ASSET,
+			Self::Ask | Self::Slot(_) | Self::Use(Some(_)) | Self::Fit(_) => PREVIEW_TEXTURE,
 			Self::Folder => PICK_FOLDER,
 			Self::Name(_) | Self::Named => RENAME_ASSET,
 			Self::Asset(_) | Self::Levels | Self::Level(_) => PREVIEW_MESH,
@@ -233,9 +250,10 @@ fn images<'a>(asset: &'a PreviewAsset, slot: usize, files: &'a [PathBuf]) -> Vec
 }
 
 impl Import {
-	/// An import of the `dropped` files, which are read first.
-	pub(super) fn new(dropped: Vec<PathBuf>) -> Self {
+	/// An import of the files `dropped` on `window`, which are read first.
+	pub(super) fn new(window: Option<Handle>, dropped: Vec<PathBuf>) -> Self {
 		Self {
+			window,
 			dropped,
 			files: Vec::new(),
 			assets: Vec::new(),
@@ -330,6 +348,7 @@ impl Import {
 				_ => format!("{} files already exist in {}", taken.len(), place(&self.folder)),
 			},
 			Step::Place(_) => "Choose what to place in the scene".to_owned(),
+			Step::Update(_) => "Update the variant with the new textures?".to_owned(),
 			_ => format!("Choose a folder for {}, or type a new one", self.what()),
 		}
 	}
@@ -501,6 +520,25 @@ pub(super) fn choices(import: &Import) -> Vec<Entry> {
 			]
 		}
 		Step::Place(entries) => entries.clone(),
+		Step::Update(fits) => {
+			let fit = |(index, fit): (usize, &Fit)| {
+				let detail = if fit.included {
+					file_name(Path::new(&fit.texture))
+				} else {
+					"Keep the current one".into()
+				};
+				row(&fit.parameter, detail, Answer::Fit(index))
+			};
+			let mut rows = vec![row("Leave it as it is", "The textures stay in your project", Answer::Skip)];
+			rows.extend(fits.iter().enumerate().map(fit));
+			// First, so Enter alone updates it, while there's something to update.
+			match fits.iter().filter(|fit| fit.included).count() {
+				0 => {}
+				1 => rows.insert(0, row("Update 1 parameter", "", Answer::Update)),
+				count => rows.insert(0, row(format!("Update {count} parameters"), "", Answer::Update)),
+			}
+			rows
+		}
 		// What's typed makes its one row; see `Import::named`.
 		Step::Name(_) | Step::Reading | Step::Adding | Step::Baking(_) | Step::Opening { .. } => Vec::new(),
 	}
@@ -572,20 +610,32 @@ impl EditorState {
 	pub(super) fn reimport(&mut self, engine: &mut Engine<Shell>, id: &str) {
 		let Some(origin) = self.persistent.imports.get(id) else { return };
 		let dropped = vec![origin.source.clone()];
-		self.preparing.check(&self.inspector, &dropped);
+		self.preparing.check(&self.inspector, None, &dropped);
 		let import = Import {
 			reimport: Some(id.to_owned()),
 			then: Then::Open,
-			..Import::new(dropped)
+			..Import::new(None, dropped)
 		};
 		self.ask(engine, import);
 	}
 
-	/// Follows files dragged over the main window: the palette opens over all of it until they leave or are dropped, and
-	/// a drop starts adding those the project takes.
+	/// Follows files dragged over `window`, the main one or a variant's, which takes only textures: the palette opens over
+	/// all of it until they leave or are dropped, and a drop starts adding those the project takes.
 	///
 	/// What a step needs is asked for as the palette starts to slide or resize to it, so the motion covers the wait.
-	pub(super) fn follow_files(&mut self, engine: &mut Engine<Shell>, event: FileEvents) {
+	pub(super) fn follow_files(&mut self, engine: &mut Engine<Shell>, window: Option<Handle>, event: FileEvents) {
+		// Only what's in a folder or an archive tells whether it holds textures.
+		let takes = |file: &PathBuf| {
+			let archive = file
+				.extension()
+				.is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
+			window.is_none() || is_texture(file) || archive || file.is_dir()
+		};
+		let importable = |state: &Self, files: &[PathBuf]| {
+			let mut files = state.importable(files);
+			files.retain(takes);
+			files
+		};
 		let open = engine.ctx().layers.open();
 		engine.ctx_mut().dropping = match &event {
 			FileEvents::Entered(files) if open => {
@@ -597,7 +647,7 @@ impl EditorState {
 						taken: false,
 					}
 				} else {
-					dropping(&self.importable(files))
+					dropping(&importable(self, files), window.is_some())
 				})
 			}
 			_ => None,
@@ -609,15 +659,17 @@ impl EditorState {
 		if !open {
 			return;
 		}
-		let files = self.importable(&files);
-		if files.is_empty() {
+		let files = importable(self, &files);
+		if files.is_empty() && window.is_some() {
+			toast_failure(engine, NO_TEXTURES);
+		} else if files.is_empty() {
 			toast_failure(
 				engine,
 				"Nothing was added. The most likely cause is a type of file the project doesn't bake. Add a model, image, video, sound, or font.",
 			);
 		} else {
-			self.preparing.check(&self.inspector, &files);
-			self.ask(engine, Import::new(files));
+			self.preparing.check(&self.inspector, window, &files);
+			self.ask(engine, Import::new(window, files));
 		}
 	}
 
@@ -665,7 +717,7 @@ impl EditorState {
 		if let Some(id) = import.reimport.clone() {
 			return match self.restored(&id, drops) {
 				Ok(asset) => {
-					import.folder = id.rfind('/').map_or("/", |end| &id[..=end]).to_owned();
+					import.folder = folder(&id).to_owned();
 					import.assets = vec![asset];
 					self.add(engine, import, vec![0], false);
 				}
@@ -703,6 +755,15 @@ impl EditorState {
 				import.assets.remove(index);
 			}
 		}
+		// A variant draws with textures only. The rest of what was dropped counts as left out.
+		if import.window.is_some() {
+			import.assets.retain(|asset| is_texture(asset.plan.file()));
+			if import.assets.is_empty() && import.failed.is_empty() {
+				self.pop(engine);
+				toast_failure(engine, NO_TEXTURES);
+				return;
+			}
+		}
 		if import.assets.is_empty() {
 			self.pop(engine);
 			for (_, error) in &import.failed {
@@ -710,7 +771,10 @@ impl EditorState {
 			}
 			return;
 		}
-		if !self.persistent.import_folder.is_empty() {
+		if let Some(variant) = engine.ctx().layers.variant().filter(|_| import.window.is_some()) {
+			// Beside what draws with them.
+			import.folder = folder(&variant.id).to_owned();
+		} else if !self.persistent.import_folder.is_empty() {
 			import.folder = self.persistent.import_folder.clone();
 		}
 		import.step = Step::Overview;
@@ -823,6 +887,15 @@ impl EditorState {
 				let waiting = waiting.clone();
 				return self.add(engine, import, waiting, answer == Answer::Replace);
 			}
+			(Answer::Update, Step::Update(fits)) => return self.update_variant(engine, import.window, fits),
+			(Answer::Fit(index), _) => {
+				if let Step::Update(fits) = &mut import.step {
+					fits[index].included = !fits[index].included;
+				}
+				at = Some(answer);
+			}
+			// The palette closed as the row was picked.
+			(Answer::Skip, Step::Update(_)) => return,
 			(Answer::Skip, _) => return self.finish_adding(engine, import),
 			_ => {}
 		}
@@ -930,7 +1003,7 @@ impl EditorState {
 		let shown = |classes: &[&str]| classes.contains(&"Image") || (import.then == Then::Open && classes.contains(&"Mesh"));
 		match &import.added[..] {
 			[] => {}
-			[Added { id, created, classes }] if shown(classes) => {
+			[Added { id, created, classes }] if shown(classes) && import.window.is_none() => {
 				if classes.contains(&"Mesh") {
 					self.preparing.open_imported(&self.inspector, id, created.clone());
 				} else {
@@ -947,8 +1020,7 @@ impl EditorState {
 			}
 			added => {
 				let ids: Vec<_> = added.iter().map(|added| added.id.clone()).collect();
-				self.preparing
-					.bake_imported(&self.inspector, ids.iter().cloned(), &import.folder);
+				self.preparing.bake_imported(&self.inspector, ids.iter().cloned(), &import);
 				if waited {
 					import.step = Step::Baking(ids);
 					self.ask(engine, import);
@@ -958,7 +1030,7 @@ impl EditorState {
 	}
 
 	/// Says which assets `folder` gained, and which of them couldn't be baked. What the scene can hold then hangs from the
-	/// pointer, or is listed to pick from, unless the user left the palette.
+	/// pointer, or is listed to pick from, or the variant is offered its new textures, unless the user left the palette.
 	pub(super) fn finish_baking_imported(
 		&mut self,
 		engine: &mut Engine<Shell>,
@@ -1012,6 +1084,29 @@ impl EditorState {
 			}
 		}
 		let Some(mut import) = waited else { return };
+		if let Some(variant) = engine.ctx().layers.variant().filter(|_| import.window.is_some()) {
+			let textures: Vec<_> = baked.iter().map(|(id, _)| PathBuf::from(id)).collect();
+			let parameters: Vec<_> = (variant.parameters.iter())
+				.filter(|parameter| parameter.kind == views::variant::Kind::Texture)
+				.map(|parameter| parameter.name.as_str())
+				.collect();
+			let fits: Vec<_> = fit_textures(&parameters, &textures)
+				.into_iter()
+				.map(|(index, texture)| Fit {
+					parameter: parameters[index].to_owned(),
+					texture: texture.to_string_lossy().into_owned(),
+					included: true,
+				})
+				.collect();
+			if !fits.is_empty() {
+				import.step = Step::Update(fits);
+				self.ask(engine, import);
+			} else if !textures.is_empty() {
+				let message = "No texture was set. The most likely cause is names that don't match a parameter. Pick them in the parameters' fields.";
+				toast_failure(engine, message);
+			}
+			return;
+		}
 		match placeable.len() {
 			0 => {}
 			1 => self.choose(engine, &placeable.remove(0), false),
@@ -1022,7 +1117,20 @@ impl EditorState {
 		}
 	}
 
-	/// Opens the palette on the step `import` is at in the main window, in place of whatever took its input.
+	/// Gives the included textures of `fits` to the variant that `engine` shows in `window`, and writes it once.
+	fn update_variant(&mut self, engine: &mut Engine<Shell>, window: Option<Handle>, fits: &[Fit]) {
+		let Some(variant) = engine.ctx_mut().layers.variant_mut() else {
+			return;
+		};
+		let sources =
+			(fits.iter().filter(|fit| fit.included)).map(|fit| variant.set(&fit.parameter, fit.texture.as_str().into()));
+		if let Some(source) = sources.last() {
+			let id = variant.id.clone();
+			self.save_variant(window, &id, &source);
+		}
+	}
+
+	/// Opens the palette on the step `import` is at in its window, in place of whatever took its input.
 	fn ask(&mut self, engine: &mut Engine<Shell>, import: Import) {
 		while matches!(
 			engine.ctx().layers.top(),
@@ -1030,7 +1138,7 @@ impl EditorState {
 		) {
 			self.pop(engine);
 		}
-		self.open_palette(engine, None, Scope::Import(import));
+		self.open_palette(engine, import.window, Scope::Import(import));
 	}
 }
 
@@ -1081,12 +1189,20 @@ fn holds(held: &[Held], bytes: u64) -> String {
 	held.iter().map(count).chain([size]).collect::<Vec<_>>().join(", ")
 }
 
-/// What the palette says over `files`, those among the dragged ones the project takes.
-pub(super) fn dropping(files: &[PathBuf]) -> Dropping {
+/// Why a drop on a variant's window adds nothing.
+const NO_TEXTURES: &str = "Nothing was added. The most likely cause is a drop without textures. Drop PNG, JPEG, or EXR files.";
+
+/// What the palette says over `files`, those among the dragged ones the window takes: only `textures`, or any asset.
+pub(super) fn dropping(files: &[PathBuf], textures: bool) -> Dropping {
 	if files.is_empty() {
 		return Dropping {
 			title: "Can't add this file type".to_owned(),
-			detail: "Use a model, image, video, sound, or font".to_owned(),
+			detail: if textures {
+				"Use PNG, JPEG, or EXR textures"
+			} else {
+				"Use a model, image, video, sound, or font"
+			}
+			.to_owned(),
 			taken: false,
 		};
 	}
@@ -1107,6 +1223,11 @@ fn what(files: &[PathBuf]) -> String {
 
 fn file_name(path: &Path) -> std::borrow::Cow<'_, str> {
 	path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()
+}
+
+/// The folder the asset `id` is in, whose ID is `/` for the asset directory's own.
+fn folder(id: &str) -> &str {
+	id.rfind('/').map_or("/", |end| &id[..=end])
 }
 
 /// Names `folder`, whose ID is `/` for the asset directory's own.
@@ -1136,7 +1257,7 @@ pub(super) mod tests {
 	use crate::configuration::Configuration;
 	use crate::core::messaging::message_bus::MessageBus;
 	use crate::core::metrics::Metrics;
-	use crate::editor::tests::editor_at;
+	use crate::editor::tests::{editor_at, interact};
 	use crate::editor::views::palette::Entry;
 
 	/// The `Project` struct gives a test an open editor over an asset directory, with a folder of exported files beside it.
@@ -1174,6 +1295,10 @@ pub(super) mod tests {
 			inspector.register_message(
 				DELETE_MESSAGE_TYPE,
 				world.channel::<crate::core::messaging::message::DeleteMessage>(),
+			);
+			inspector.register_message(
+				crate::inspector::NAME_UPDATE_MESSAGE_TYPE,
+				world.channel::<crate::gameplay::NameUpdate>(),
 			);
 			inspector.set_spawner(Arc::new(crate::gameplay::Spawner::with_engine_kinds()));
 			let store = ResourceManager::hosted(MemoryStorageBackend::new());
@@ -1214,7 +1339,26 @@ pub(super) mod tests {
 		}
 
 		fn files(&mut self, event: FileEvents) {
-			self.events.send(HostEvent::Files(event)).unwrap();
+			self.events.send(HostEvent::Files { window: None, event }).unwrap();
+			self.settle();
+		}
+
+		/// Drags files over the only open resource window, or drops them on it.
+		fn files_on_window(&mut self, event: FileEvents) {
+			let window = Some(self.runtime.resources[0].window);
+			self.events.send(HostEvent::Files { window, event }).unwrap();
+			self.settle();
+		}
+
+		/// Picks the row `label` of the palette in the only open resource window.
+		fn pick_on_window(&mut self, label: &str) {
+			let window = &mut self.runtime.resources[0];
+			let palette = window.ui.engine.ctx().layers.palette().expect("no palette is open");
+			let rows: Vec<_> = palette.results.iter().map(|entry| entry.label.clone()).collect();
+			let entry = palette.results.iter().find(|entry| entry.label == label).cloned();
+			let entry = entry.unwrap_or_else(|| panic!("no '{label}' in {rows:?}"));
+			self.runtime.state.active_window = Some(window.window);
+			self.runtime.state.pick_entry(&mut window.ui.engine, &entry);
 			self.settle();
 		}
 
@@ -1295,6 +1439,22 @@ pub(super) mod tests {
 			self.runtime.step();
 		}
 
+		/// Presses `keys` together in the main window, then releases them.
+		pub(in crate::editor) fn tap(&mut self, keys: &[crate::editor::interaction::bindings::Key]) {
+			let (state, engine) = (&mut self.runtime.state, &mut self.runtime.ui.engine);
+			for &key in keys {
+				state.press(engine, key, true, false, true);
+			}
+			for &key in keys.iter().rev() {
+				state.press(engine, key, false, false, true);
+			}
+		}
+
+		/// Plays `interactions` in the main window; see [`interact`].
+		pub(in crate::editor) fn interact(&mut self, interactions: &[&str]) {
+			interact(&mut self.runtime, &self.events, interactions);
+		}
+
 		/// Runs the editor and its game until a toast says `message`, then clears the toasts, except one that offers
 		/// something.
 		pub(in crate::editor) fn play_until(&mut self, message: &str) {
@@ -1306,6 +1466,8 @@ pub(super) mod tests {
 				let inspector = &self.runtime.state.inspector;
 				inspector.deliver_queued_messages();
 				inspector.spawn_requested_levels(&mut alley);
+				// The last frame reached the screen, so the next one is drawn.
+				self.events.send(HostEvent::UiAdopted { window: None }).unwrap();
 				self.runtime.step();
 			}
 			let toasts = &mut self.runtime.ui.engine.ctx_mut().toasts;
@@ -1403,6 +1565,60 @@ pub(super) mod tests {
 		fn drop(&mut self) {
 			let _ = std::fs::remove_dir_all(&self.directory);
 		}
+	}
+
+	#[test]
+	fn textures_dropped_on_a_variants_window_are_imported_and_then_offered_to_its_parameters() {
+		let mut project = Project::new("textures");
+		for (id, source) in [
+			(
+				"props/Paint.bema",
+				"{ domain: 'World', graph: 'props/Paint.bemx', variables: [{ name: 'base_color', data_type: 'Texture2D' }, { name: 'normal', data_type: 'Texture2D' }, { name: 'tint', data_type: 'float', value: 1 }] }",
+			),
+			(
+				"props/Oak.bema",
+				"{ parent: 'props/Paint.bema', variables: [{ name: 'tint', value: 7 }] }",
+			),
+		] {
+			project.runtime.state.inspector.write_source_asset(id, source).unwrap();
+		}
+		let variant = Entry::new("props/Oak.bema", Kind::Variant);
+		project.runtime.state.choose(&mut project.runtime.ui.engine, &variant, false);
+		project.settle();
+		let before = project.asset("props/Oak.bema");
+
+		let model = project.export("kit.gltf", "");
+		project.files_on_window(FileEvents::Entered(vec![model]));
+		assert!(!project.window().dropping.as_ref().unwrap().taken, "a variant takes no model");
+
+		let files: Vec<_> = ["Oak_Albedo.png", "Oak_Normal_2K.png", "Oak_Height.png"]
+			.map(|name| project.export(name, PIXEL))
+			.into();
+		project.files_on_window(FileEvents::Dropped(files.clone()));
+		assert!(
+			project.runtime.ui.engine.ctx().layers.palette().is_none(),
+			"the main window asks nothing"
+		);
+		// They go beside the variant, and it changes only once the user says so.
+		project.pick_on_window("Import 3 assets");
+		assert!(project.directory.join("assets/props/Oak_Height.png").exists());
+		assert_eq!(project.asset("props/Oak.bema"), before);
+		project.pick_on_window("Leave it as it is");
+		assert_eq!(project.asset("props/Oak.bema"), before);
+		assert!(project.window().layers.palette().is_none());
+
+		project.files_on_window(FileEvents::Dropped(files));
+		project.pick_on_window("Import 3 assets");
+		project.pick_on_window("normal");
+		project.pick_on_window("Update 1 parameter");
+		let saved = resource_management::asset::parse_json(&project.asset("props/Oak.bema").unwrap()).unwrap();
+		assert_eq!(
+			saved["variables"],
+			serde_json::json!([
+				{ "name": "tint", "value": 7 },
+				{ "name": "base_color", "value": "props/Oak_Albedo.png" },
+			])
+		);
 	}
 
 	fn toasts(shell: &Shell) -> Vec<String> {
@@ -1602,7 +1818,8 @@ pub(super) mod tests {
 	fn leaving_the_palette_while_it_reads_adds_nothing() {
 		let mut project = Project::new("left");
 		let file = project.export("kit.gltf", &model(&["Chair"]));
-		project.events.send(HostEvent::Files(FileEvents::Dropped(vec![file]))).unwrap();
+		let event = FileEvents::Dropped(vec![file]);
+		project.events.send(HostEvent::Files { window: None, event }).unwrap();
 		// A whole step may already find the file read.
 		project.runtime.drain_host_events();
 		let loading = project.runtime.ui.engine.ctx().layers.loading().expect("the palette says it reads the file");

@@ -369,12 +369,12 @@ impl VisibilityWorld {
 			texture_footprint,
 			noise_slice,
 			counts_meshlets: u32::from(self.runtime_settings.lod.settings().count_meshlets),
-			// Detail levels follow the first sink's camera, as the instances' levels do below.
+			// Shadows stay as fine as a camera that pins its level, so its surfaces don't shadow themselves.
 			shadow_level_error: self
 				.runtime_settings
 				.lod
 				.settings()
-				.shadow_level_error(sinks.first().and_then(Sink::detail_level)),
+				.shadow_level_error(sinks.iter().find_map(Sink::detail_level)),
 			occlusion_mask: (super::super::render_pass::occlusion_table_len(self.settings.instance_capacity.meshlet_groups) - 1)
 				as u32,
 		};
@@ -390,24 +390,18 @@ impl VisibilityWorld {
 		if !already_adopted {
 			self.adopt_screen_queries(frame, sequence, sinks);
 		}
-		// Detail levels follow the first sink's camera, like the views and exposure below.
-		let lod_view = sinks
-			.first()
-			.map(|sink| LodView::new(sink, self.runtime_settings.lod.settings()));
+		// Each instance's detail follows the camera that shows it largest, so every sink gets its say.
+		let lod_settings = self.runtime_settings.lod.settings();
+		let lod_views = LodViews::new(sinks.iter().map(|sink| LodView::new(sink, lod_settings)));
 		// Terrains place this frame's node instances before the frame lists its instances.
-		self.stream_terrains(frame.key().frame_index(), lod_view, transforms);
+		self.stream_terrains(frame.key().frame_index(), &lod_views, transforms);
 		self.release_unused_meshes(frame.key().frame_index());
 		// A camera that only moved, zoomed, or changed size leaves most instances as they are, so they are followed,
 		// not rebuilt. A forced level or a switch of projection picks every level anew.
-		let moved = lod_view != self.instances_lod_view;
-		self.instances_stale |= match (&lod_view, &self.instances_lod_view) {
-			(Some(view), Some(last)) => !view.scales_alike(last),
-			(None, None) => false,
-			_ => true,
-		};
-		self.instances_lod_view = lod_view;
+		let moved = lod_views != self.instances_lod_views;
+		self.instances_stale |= !lod_views.scales_alike(&self.instances_lod_views);
 		if self.instances_stale || moved || std::mem::take(&mut self.instances_moved) {
-			let updated = self.update_active_instances(lod_view, !self.instances_stale, alley);
+			let updated = self.update_active_instances(&lod_views, !self.instances_stale, alley);
 			self.instances_stale = updated.outdated;
 			self.virtual_shadow_changes = range_union(self.virtual_shadow_changes.clone(), updated.records.clone());
 			for stale in &mut self.stale_records {
@@ -421,6 +415,7 @@ impl VisibilityWorld {
 			self.mesh_residencies
 				.repeat_frame(|key, primitives| self.loader.request_mesh_levels(key, primitives));
 		}
+		self.instances_lod_views = lod_views;
 		// The GPU builds the work from the instances each phase lists, so only a new list is written.
 		if std::mem::take(&mut self.stale_work[sequence]) {
 			self.mesh_work.write_lists(frame, &self.scene.render_info);

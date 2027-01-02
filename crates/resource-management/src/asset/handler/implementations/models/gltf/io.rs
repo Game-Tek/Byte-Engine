@@ -152,16 +152,71 @@ pub(crate) fn generated_image_fragment_index(fragment: &str) -> Option<u32> {
 }
 
 /// Parses the bytes of the `.gltf` or `.glb` file `id`, and returns a GLB's binary chunk with it.
+///
+/// The error is the parser's own account of the problem, followed by the likely cause and what to do. Put the file's
+/// name before it.
 pub(crate) fn parse_gltf<'a>(
 	id: ResourceId<'_>,
 	data: &'a [u8],
-) -> Result<(gltf::Gltf, Option<Cow<'a, [u8]>>), LoadErrors> {
+) -> Result<(gltf::Gltf, Option<Cow<'a, [u8]>>), String> {
 	if id.get_asset_type() != "glb" {
-		return Ok((parse_gltf_json(data).map_err(|_| LoadErrors::AssetCouldNotBeLoaded)?, None));
+		return Ok((parse_gltf_json(data)?, None));
 	}
-	let glb = gltf::Glb::from_slice(data).map_err(|_| LoadErrors::FailedToProcess)?;
-	let gltf = gltf::Gltf::from_slice(&glb.json).map_err(|_| LoadErrors::FailedToProcess)?;
+	let glb = gltf::Glb::from_slice(data).map_err(|error| gltf_parse_problem(&error))?;
+	let gltf = gltf::Gltf::from_slice(&glb.json).map_err(|error| gltf_json_problem(&error, &glb.json))?;
 	Ok((gltf, glb.bin))
+}
+
+/// Parses the JSON of a `.gltf` file, which may be JSON5.
+fn parse_gltf_json(source: &[u8]) -> Result<gltf::Gltf, String> {
+	match gltf::Gltf::from_slice(source) {
+		Ok(gltf) => return Ok(gltf),
+		// Only text that isn't JSON may be JSON5. Any other error is about the content, and its position is in this text.
+		Err(gltf::Error::Deserialize(error)) if error.is_syntax() || error.is_eof() => {}
+		Err(error) => return Err(gltf_json_problem(&error, source)),
+	}
+
+	let text = std::str::from_utf8(source).map_err(|error| gltf_parse_problem(&error))?;
+	// GLB JSON chunks may use NUL padding, which is outside JSON5 but permitted by the GLB container.
+	let document: serde_json::Value =
+		json5::from_str(text.trim_end_matches([' ', '\0'])).map_err(|error| gltf_parse_problem(&error))?;
+	let normalized = serde_json::to_vec(&document).map_err(|error| gltf_parse_problem(&error))?;
+
+	gltf::Gltf::from_slice(&normalized).map_err(|error| gltf_json_problem(&error, &normalized))
+}
+
+/// Writes a parser's `error` as the problem [`parse_gltf`] returns.
+fn gltf_parse_problem(error: &dyn std::fmt::Display) -> String {
+	format!(
+		"The glTF parser reports: {error}. The most likely cause is a damaged file, or content the parser doesn't accept. Fix what the parser names, then export the model again."
+	)
+}
+
+/// Writes `error`, which parsing `json` gave, as [`gltf_parse_problem`] does, with the text before the position it names.
+///
+/// Exporters write the whole document on one line, so a line and column alone don't lead anyone to the object at fault.
+/// The text there usually holds its name.
+fn gltf_json_problem(error: &gltf::Error, json: &[u8]) -> String {
+	const EXCERPT_LENGTH: usize = 80;
+
+	let gltf::Error::Deserialize(position) = error else {
+		return gltf_parse_problem(error);
+	};
+	let Some(line) = position.line().checked_sub(1).and_then(|line| json.split(|byte| *byte == b'\n').nth(line)) else {
+		return gltf_parse_problem(error);
+	};
+	let end = position.column().min(line.len());
+	// The cut may split a character, which the lossy conversion replaces.
+	let excerpt = String::from_utf8_lossy(&line[end.saturating_sub(EXCERPT_LENGTH)..end]);
+	gltf_parse_problem(&format_args!("{error}, at the end of `{}`", excerpt.trim()))
+}
+
+/// Names `image` in a message the way its author knows it.
+fn gltf_image_label(image: &gltf::Image<'_>) -> String {
+	match image.name() {
+		Some(name) => format!("'{name}' (image {})", image.index()),
+		None => format!("{} (unnamed)", image.index()),
+	}
 }
 
 pub(crate) fn resolve_gltf_uri(mesh_url: ResourceId<'_>, uri: &str) -> Result<String, LoadErrors> {
@@ -210,6 +265,21 @@ pub(crate) fn gltf_image_semantics(gltf: &gltf::Gltf) -> Vec<Option<Semantic>> {
 	semantics
 }
 
+/// Reports that `image` of the glTF `source_id` can't be decoded, with the decoder's own account of why.
+fn gltf_image_decode_error(
+	context: &BakeContext<'_>,
+	source_id: ResourceId<'_>,
+	image: &gltf::Image<'_>,
+	error: &dyn std::fmt::Display,
+) -> LoadErrors {
+	context.error(format_args!(
+		"Image {} of glTF '{}' could not be decoded: {error}. The most likely cause is a damaged image, or one in a format the engine doesn't read. Save the image again as an 8-bit or 16-bit PNG, or as a JPEG, then export the model again.",
+		gltf_image_label(image),
+		source_id.as_ref()
+	));
+	LoadErrors::FailedToProcess
+}
+
 /// Loads one glTF image, reading only the bytes of the buffer view that holds it.
 ///
 /// A texture baked on its own must not copy the whole binary chunk, which would repeat the copy for every texture
@@ -229,31 +299,50 @@ pub(crate) async fn load_gltf_fragment_image(
 			let bytes = context
 				.resolve(ResourceId::new(&image_url))
 				.await
-				.map_err(|_| LoadErrors::AssetCouldNotBeLoaded)?;
-			let image = image::load_from_memory(&bytes)
-				.map_err(|_| LoadErrors::FailedToProcess)?
+				.map_err(|error| {
+					if !error.blames_source() {
+						return error;
+					}
+					context.error(format_args!(
+						"Image {} of glTF '{}' could not be loaded. The most likely cause is a missing file '{image_url}'. Put the file there, or export the model again with its images inside it.",
+						gltf_image_label(&image),
+						source_id.as_ref()
+					));
+					LoadErrors::AssetCouldNotBeLoaded
+				})?;
+			let pixels = image::load_from_memory(&bytes)
+				.map_err(|error| gltf_image_decode_error(&context, source_id, &image, &error))?
 				.into_rgba8();
-			let (width, height) = image.dimensions();
+			let (width, height) = pixels.dimensions();
 			return Ok(gltf::image::Data {
-				pixels: image.into_raw(),
+				pixels: pixels.into_raw(),
 				format: gltf::image::Format::R8G8B8A8,
 				width,
 				height,
 			});
 		}
 		// Only data URIs reach this arm.
-		source => return gltf::image::Data::from_source(source, None, &[]).map_err(|_| LoadErrors::FailedToProcess),
+		source => {
+			return gltf::image::Data::from_source(source, None, &[])
+				.map_err(|error| gltf_image_decode_error(&context, source_id, &image, &error));
+		}
 	};
 
 	let range = view.offset()..view.offset().checked_add(view.length()).ok_or(LoadErrors::FailedToProcess)?;
 
 	let missing_view = || {
-		log::error!(
-			"glTF image {} is outside its buffer view. The most likely cause is a truncated or malformed buffer.",
-			image.index()
-		);
+		context.error(format_args!(
+			"Image {} of glTF '{}' is outside its buffer. The most likely cause is a truncated or malformed buffer. Export the model again.",
+			gltf_image_label(&image),
+			source_id.as_ref()
+		));
 
 		LoadErrors::FailedToProcess
+	};
+
+	let decode = |encoded: &[u8]| {
+		decode_gltf_view_image(encoded, mime_type)
+			.map_err(|error| gltf_image_decode_error(&context, source_id, &image, &error))
 	};
 
 	match view.buffer().source() {
@@ -264,12 +353,12 @@ pub(crate) async fn load_gltf_fragment_image(
 				LoadErrors::FailedToProcess
 			})?;
 
-			decode_gltf_view_image(blob.get(range).ok_or_else(missing_view)?, mime_type)
+			decode(blob.get(range).ok_or_else(missing_view)?)
 		}
 		gltf::buffer::Source::Uri(uri) if uri.starts_with("data:") => {
 			let data = decode_gltf_buffer_data_uri(uri)?;
 
-			decode_gltf_view_image(data.get(range).ok_or_else(missing_view)?, mime_type)
+			decode(data.get(range).ok_or_else(missing_view)?)
 		}
 		gltf::buffer::Source::Uri(uri) => {
 			let buffer_url = resolve_gltf_uri(source_id, uri)?;
@@ -285,26 +374,22 @@ pub(crate) async fn load_gltf_fragment_image(
 				LoadErrors::AssetCouldNotBeLoaded
 			})?;
 
-			decode_gltf_view_image(bytes.get(range).ok_or_else(missing_view)?, mime_type)
+			decode(bytes.get(range).ok_or_else(missing_view)?)
 		}
 	}
 }
 
 /// Decodes an image stored in a glTF buffer view, keeping the channel layout the `gltf` importer would report.
-pub(crate) fn decode_gltf_view_image(encoded: &[u8], mime_type: &str) -> Result<gltf::image::Data, LoadErrors> {
+///
+/// The error says what is wrong with the image, without naming it.
+fn decode_gltf_view_image(encoded: &[u8], mime_type: &str) -> Result<gltf::image::Data, String> {
 	let format = match mime_type {
 		"image/png" => image::ImageFormat::Png,
 		"image/jpeg" => image::ImageFormat::Jpeg,
-		_ => {
-			log::error!(
-				"glTF image uses unsupported MIME type '{mime_type}'. The most likely cause is an image encoding other than PNG or JPEG."
-			);
-
-			return Err(LoadErrors::UnsupportedType);
-		}
+		_ => return Err(format!("its type is '{mime_type}', which is neither PNG nor JPEG")),
 	};
 
-	let decoded = image::load_from_memory_with_format(encoded, format).map_err(|_| LoadErrors::FailedToProcess)?;
+	let decoded = image::load_from_memory_with_format(encoded, format).map_err(|error| error.to_string())?;
 
 	let (width, height) = (decoded.width(), decoded.height());
 
@@ -317,7 +402,7 @@ pub(crate) fn decode_gltf_view_image(encoded: &[u8], mime_type: &str) -> Result<
 		image::DynamicImage::ImageLumaA16(_) => gltf::image::Format::R16G16,
 		image::DynamicImage::ImageRgb16(_) => gltf::image::Format::R16G16B16,
 		image::DynamicImage::ImageRgba16(_) => gltf::image::Format::R16G16B16A16,
-		_ => return Err(LoadErrors::UnsupportedType),
+		_ => return Err(format!("its pixels are {:?}", decoded.color())),
 	};
 
 	Ok(gltf::image::Data {

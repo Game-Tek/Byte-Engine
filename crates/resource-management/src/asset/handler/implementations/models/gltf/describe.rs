@@ -171,7 +171,7 @@ pub(crate) async fn describe_model(
 		.await
 		.map_err(|error| error.describe(&source, damaged))?;
 	if gltf {
-		describe_gltf(source_id, &data, &settings, &mut described, variants)
+		describe_gltf(source_id, &data, &settings, &mut described, variants)?;
 	} else {
 		use super::super::fbx;
 		// An OBJ stores its texture assignments in a separate material library.
@@ -183,20 +183,22 @@ pub(crate) async fn describe_model(
 			None => None,
 		};
 		fbx::describe_fbx(source_id, &data, mtl.as_deref().unwrap_or_default(), &settings, &mut described, variants)
-	}.ok_or_else(damaged)?;
+			.ok_or_else(damaged)?;
+	}
 	Ok(described)
 }
 
 /// Fills `described` with what the glTF `source_id`, whose file holds `data`, holds, given the `settings` that bind its
-/// materials. Returns `None` for a file that doesn't parse.
+/// materials. The error is a whole message.
 fn describe_gltf(
 	source_id: ResourceId<'_>,
 	data: &[u8],
 	settings: &serde_json::Value,
 	described: &mut ModelSource,
 	mut variants: Option<&mut Vec<crate::asset::import::TextureVariant>>,
-) -> Option<()> {
-	let (gltf, _) = parse_gltf(source_id, data).ok()?;
+) -> Result<(), String> {
+	let (gltf, _) = parse_gltf(source_id, data)
+		.map_err(|problem| format!("Model '{}' could not be read. {problem}", source_id.as_ref()))?;
 	described.nodes.reserve(gltf.nodes().len());
 	for node in gltf.scenes().flat_map(|scene| scene.nodes()) {
 		describe_node(&gltf, node, 0, &mut described.nodes);
@@ -245,7 +247,7 @@ fn describe_gltf(
 		.map(|clip| clip.name().unwrap_or_default().to_string())
 		.collect();
 	described.skeletal = gltf.skins().next().is_some() || !described.clips.is_empty();
-	Some(())
+	Ok(())
 }
 
 /// Sorts the names of hull sets and keeps each once.

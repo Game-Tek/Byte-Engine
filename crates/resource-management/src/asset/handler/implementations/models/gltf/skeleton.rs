@@ -3,23 +3,6 @@ use super::*;
 /// The most joints one skin may have, because vertex joint indices are 16-bit.
 pub(crate) const MAX_SKIN_JOINTS: usize = u16::MAX as usize + 1;
 
-pub(crate) fn parse_gltf_json(source: &[u8]) -> Result<gltf::Gltf, LoadErrors> {
-	let source = std::str::from_utf8(source).map_err(|_| LoadErrors::FailedToProcess)?;
-
-	if let Ok(gltf) = gltf::Gltf::from_slice(source.as_bytes()) {
-		return Ok(gltf);
-	}
-
-	// GLB JSON chunks may use NUL padding, which is outside JSON5 but permitted by the GLB container.
-	let json_source = source.trim_end_matches([' ', '\0']);
-
-	let document: serde_json::Value = json5::from_str(json_source).map_err(|_| LoadErrors::FailedToProcess)?;
-
-	let normalized = serde_json::to_vec(&document).map_err(|_| LoadErrors::FailedToProcess)?;
-
-	gltf::Gltf::from_slice(&normalized).map_err(|_| LoadErrors::FailedToProcess)
-}
-
 /// The `GltfNodeGraph` struct keeps the imported skeleton and source-node lookup data aligned for mesh and clip conversion.
 pub(crate) struct GltfNodeGraph {
 	pub(crate) skeleton: SkeletonModel,
@@ -38,7 +21,7 @@ pub(crate) fn import_gltf_node_graph(gltf: &gltf::Gltf) -> Result<GltfNodeGraph,
 			let parent = &mut source_parents[child.index()];
 
 			if parent.replace(node.index()).is_some() {
-				return Err(GltfImportError::MultipleNodeParents);
+				return Err(GltfImportError::MultipleNodeParents.at(&child));
 			}
 		}
 	}
@@ -91,7 +74,7 @@ fn append_gltf_skeleton_subtree(
 
 	let source_local = mat4_from_columns(source_node.transform().matrix());
 
-	validate_finite_matrix(&source_local, "node transform")?;
+	validate_finite_matrix(&source_local, "node transform").map_err(|error| error.at(source_node))?;
 
 	let parent = source_parents[source_index].map(|source_parent| source_to_dense[source_parent]);
 	let source_global = source_parents[source_index]
@@ -100,7 +83,7 @@ fn append_gltf_skeleton_subtree(
 
 	let (translation, rotation, scale) = source_node.transform().decomposed();
 
-	let rest_local = convert_gltf_local_transform(translation, rotation, scale)?;
+	let rest_local = convert_gltf_local_transform(translation, rotation, scale).map_err(|error| error.at(source_node))?;
 
 	let dense_index = nodes.len() as u32;
 
@@ -142,17 +125,20 @@ pub(crate) fn validate_gltf_flattened_animation_transform(
 	transform: math::Matrix,
 	transform_node: Option<u32>,
 ) -> Result<(), GltfImportError> {
-	if transform_node.is_some() && invertible_determinant(&transform).is_none() {
+	if transform_node.is_some() && finite_inverse(&transform).is_none() {
 		return Err(GltfImportError::SingularMeshTransform);
 	}
 
 	Ok(())
 }
 
-/// Returns the determinant of a transform that can be inverted reliably, or `None` for a singular or non-finite one.
-fn invertible_determinant(transform: &math::Matrix) -> Option<f32> {
-	let determinant = transform.determinant();
-	(determinant.is_finite() && determinant.abs() > f32::EPSILON).then_some(determinant)
+/// Returns the inverse of a transform, or `None` when it has none, as for a scale of zero.
+///
+/// The size of the determinant says nothing about that: it's the cube of a uniform scale, so it's tiny for any small
+/// object.
+fn finite_inverse(transform: &math::Matrix) -> Option<math::Matrix> {
+	let inverse = transform.inverse();
+	inverse.m.iter().all(|component| component.is_finite()).then_some(inverse)
 }
 
 /// Converts glTF local TRS values from right-handed coordinates into the engine's left-handed basis.
@@ -184,28 +170,45 @@ pub(crate) fn handedness_matrix() -> math::Matrix {
 	math::Matrix::from_scale(Vec3::new(1.0, 1.0, -1.0))
 }
 
-/// Builds the inverse-transpose matrix required to preserve normals under nonuniform node scale.
-pub(crate) fn gltf_normal_transform(transform: math::Matrix) -> Result<math::Matrix, GltfImportError> {
-	invertible_determinant(&transform).ok_or(GltfImportError::InvalidVertexDirection)?;
+/// Builds the matrix that keeps normals perpendicular to their surface under nonuniform node scale. Its results need
+/// normalizing.
+///
+/// These are the cofactors of the transform's linear part, which are its inverse transpose times its determinant. They
+/// need no division, so they exist at any scale. The determinant's sign is put back, because it turns a mirrored
+/// object's normals around.
+pub(crate) fn gltf_normal_transform(transform: &math::Matrix) -> maths_rs::Mat3f {
+	let [a, b, c, d, e, f, g, h, i] = maths_rs::Mat3f::from(*transform).m;
+	let sign = gltf_transform_orientation(transform);
 
-	Ok(transform.inverse().transpose())
+	maths_rs::Mat3f {
+		m: [
+			e * i - f * h,
+			f * g - d * i,
+			d * h - e * g,
+			c * h - b * i,
+			a * i - c * g,
+			b * g - a * h,
+			b * f - c * e,
+			c * d - a * f,
+			a * e - b * d,
+		]
+		.map(|cofactor| cofactor * sign),
+	}
 }
 
-/// Reports whether an affine transform preserves or flips tangent-space handedness.
-pub(crate) fn gltf_transform_orientation(transform: math::Matrix) -> Result<f32, GltfImportError> {
-	invertible_determinant(&transform)
-		.map(f32::signum)
-		.ok_or(GltfImportError::InvalidVertexDirection)
+/// Returns -1 for an affine transform that mirrors, which flips tangent-space handedness, and 1 for any other.
+pub(crate) fn gltf_transform_orientation(transform: &math::Matrix) -> f32 {
+	if transform.determinant() < 0.0 { -1.0 } else { 1.0 }
 }
 
-/// Applies only the linear matrix portion to a direction and returns a normalized result without allocating.
+/// Applies the linear part of a transform to a direction and returns a normalized result without allocating.
 pub(crate) fn transform_gltf_unit_direction(
-	transform: &math::Matrix,
+	transform: maths_rs::Mat3f,
 	direction: [f32; 3],
 ) -> Result<Vector<ModelSpace>, GltfImportError> {
 	let [x, y, z] = direction;
 
-	Vector::from_maths(maths_rs::Mat3f::from(*transform) * Vec3::new(x, y, z))
+	Vector::from_maths(transform * Vec3::new(x, y, z))
 		.normalized()
 		.map(UnitVector::into_vector)
 		.map_err(|_| GltfImportError::InvalidVertexDirection)
@@ -221,7 +224,7 @@ pub(crate) fn transform_gltf_tangent(
 		return Err(GltfImportError::InvalidVertexDirection);
 	}
 
-	let [x, y, z] = transform_gltf_unit_direction(transform, [tangent[0], tangent[1], tangent[2]])?.to_array();
+	let [x, y, z] = transform_gltf_unit_direction((*transform).into(), [tangent[0], tangent[1], tangent[2]])?.to_array();
 
 	Ok([x, y, z, tangent[3] * orientation])
 }
@@ -284,8 +287,35 @@ pub(crate) enum GltfImportError {
 	InvalidSkinWeight,
 	SkinJointOutOfRange,
 	InvalidVertexDirection,
+	/// An error in one node, which the message names.
+	AtNode {
+		node: String,
+		error: Box<GltfImportError>,
+	},
 	NonFinite(&'static str),
 	NonAffine(&'static str),
+}
+
+impl GltfImportError {
+	/// Returns this error with the node it happened in.
+	pub(crate) fn at(self, node: &gltf::Node<'_>) -> Self {
+		Self::AtNode {
+			node: gltf_node_label(node),
+			error: Box::new(self),
+		}
+	}
+}
+
+/// Names `node`, and the mesh it draws, in a message the way their author knows them.
+pub(crate) fn gltf_node_label(node: &gltf::Node<'_>) -> String {
+	let mut label = match node.name() {
+		Some(name) => format!("node '{name}'"),
+		None => format!("unnamed node {}", node.index()),
+	};
+	if let Some(mesh) = node.mesh().and_then(|mesh| mesh.name()) {
+		label.push_str(&format!(", mesh '{mesh}'"));
+	}
+	label
 }
 
 impl std::fmt::Display for GltfImportError {
@@ -357,7 +387,7 @@ impl std::fmt::Display for GltfImportError {
 			),
 			Self::SingularMeshTransform => write!(
 				formatter,
-				"glTF animated mesh transform is singular. The most likely cause is a zero bind scale that cannot be recovered after flattening geometry."
+				"glTF animated mesh transform can't be inverted. The most likely cause is a scale of zero on the node or a parent in the bind pose. Give it a scale other than zero, then export the model again."
 			),
 			Self::UnpairedSkinAttributes(set) => write!(
 				formatter,
@@ -385,8 +415,9 @@ impl std::fmt::Display for GltfImportError {
 			),
 			Self::InvalidVertexDirection => write!(
 				formatter,
-				"glTF vertex direction is invalid. The most likely cause is a zero-length direction or a singular node transform."
+				"glTF vertex direction is invalid. The most likely cause is a zero-length or non-finite normal or tangent, or a scale of zero on the node or a parent. Recalculate the mesh's normals and give the node a scale other than zero, then export the model again."
 			),
+			Self::AtNode { node, error } => write!(formatter, "{node}: {error}"),
 			Self::NonFinite(context) => write!(
 				formatter,
 				"glTF numeric data is invalid. The most likely cause is a non-finite {context}."
@@ -640,9 +671,7 @@ pub(crate) fn import_gltf_skin_binding(
 		.get(node.index())
 		.ok_or(GltfImportError::MissingSkinJoint)?;
 
-	invertible_determinant(&source_global).ok_or(GltfImportError::SingularMeshTransform)?;
-
-	let inverse_source_global = source_global.inverse();
+	let inverse_source_global = finite_inverse(&source_global).ok_or(GltfImportError::SingularMeshTransform)?;
 
 	let handedness = handedness_matrix();
 

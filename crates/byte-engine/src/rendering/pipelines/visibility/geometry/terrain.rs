@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use resource_management::resources::geometry::terrain::{Terrain, TerrainNode, TerrainNodeKey, terrain_node_mesh_id};
+use smallvec::SmallVec;
 use utils::hash::HashMap;
 
 use super::lod::LodSpace;
@@ -460,24 +461,31 @@ impl TerrainStreams {
 	/// Selects every terrain's nodes for this frame, `frame`, and asks through `changes` for the instances to add and
 	/// remove.
 	///
-	/// `space` returns the camera in a terrain entity's space, or `None` to skip it. `request` asks for a node mesh by
+	/// `spaces` returns the frame's cameras in a terrain entity's space; a node is refined for whichever allows it the
+	/// least error. `request` asks for a node mesh by
 	/// its source, once each time terrains start wanting it, and [`TerrainChange::GiveBack`] follows once none does;
 	/// `resident` says whether a mesh is resident now. A node mesh whose load fails isn't asked for again until it was
 	/// given back.
 	pub(crate) fn select(
 		&mut self,
 		frame: u64,
-		space: impl Fn(Handle) -> Option<LodSpace>,
+		spaces: impl Fn(Handle) -> SmallVec<[LodSpace; 4]>,
 		mut request: impl FnMut(MeshSource),
 		resident: impl Fn(MeshKey) -> bool,
 		changes: &mut Vec<TerrainChange>,
 	) {
 		for (&handle, entity) in &mut self.entities {
 			let resource = &mut self.resources[entity.resource];
-			let (Some(terrain), Some(space)) = (resource.terrain.as_ref(), space(handle)) else {
+			let Some(terrain) = resource.terrain.as_ref() else {
 				continue;
 			};
-			entity.cuts.want(terrain, |node| space.allowed_error(node.min, node.max));
+			let spaces = spaces(handle);
+			entity.cuts.want(terrain, |node| {
+				spaces
+					.iter()
+					.map(|space| space.allowed_error(node.min, node.max))
+					.fold(f32::INFINITY, f32::min)
+			});
 			for node in entity.cuts.wanted() {
 				let mesh = &mut resource.meshes[node];
 				// The loader keeps a requested mesh loading until it is resident, so a node is asked for only when it
@@ -767,7 +775,7 @@ mod tests {
 			.collect::<HashSet<_>>();
 		streams.select(
 			frame,
-			|_| Some(LodSpace::new(eye, slope, 0.0)),
+			|_| smallvec::smallvec![LodSpace::new(eye, slope, 0.0)],
 			|source| {
 				if let MeshSource::Resource(id) = source {
 					requested.insert(id.to_string());

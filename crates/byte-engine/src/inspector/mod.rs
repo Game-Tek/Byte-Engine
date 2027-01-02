@@ -63,7 +63,7 @@ pub use crate::simulation::time::{TimeController, TimeSink, TimeSource, TimeStat
 use message::{PendingMessages, SerializableMessage};
 pub use message::{
 	CAMERA_UPDATE_MESSAGE_TYPE, CONE_LIGHT_UPDATE_MESSAGE_TYPE, DECAL_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE,
-	DESTROY_MESSAGE_TYPE, DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE, NAME_UPDATE_MESSAGE_TYPE,
+	DESTROY_MESSAGE_TYPE, DIRECTIONAL_LIGHT_UPDATE_MESSAGE_TYPE, MESH_UPDATE_MESSAGE_TYPE, NAME_UPDATE_MESSAGE_TYPE,
 	POINT_LIGHT_UPDATE_MESSAGE_TYPE, RegisteredMessageType, TRANSFORMATION_UPDATE_MESSAGE_TYPE,
 	TRIGGER_ACTION_MESSAGE_TYPE, UI_INTERACTION_MESSAGE_TYPE,
 };
@@ -578,13 +578,13 @@ fn watch_properties(messages: &MessageScope, properties: &Arc<Properties>, obser
 	// Each light property is named after the level kind whose payload it has.
 	#[cfg(feature = "headed")]
 	{
-		use crate::rendering::{ConeLightUpdate, DecalUpdate, DirectionalLightUpdate, PointLightUpdate, RenderableMesh};
+		use crate::rendering::{ConeLightUpdate, DecalUpdate, DirectionalLightUpdate, MeshUpdate, PointLightUpdate};
 		watch(properties, "camera", &messages.channel::<crate::rendering::CameraUpdate>());
 		watch(properties, "point_light", &messages.channel::<PointLightUpdate>());
 		watch(properties, "cone_light", &messages.channel::<ConeLightUpdate>());
 		watch(properties, "directional_light", &messages.channel::<DirectionalLightUpdate>());
 		watch(properties, "decal", &messages.channel::<DecalUpdate>());
-		watch(properties, "mesh", &messages.channel::<CreateMessage<RenderableMesh>>());
+		watch(properties, "mesh", &messages.channel::<MeshUpdate>());
 	}
 	let deleted = Arc::clone(properties);
 	let observer = observer.clone();
@@ -965,6 +965,40 @@ mod tests {
 				.post_message(super::DECAL_UPDATE_MESSAGE_TYPE, handle, r#"{ "material": "" }"#)
 				.is_err(),
 			"empty decal material must be rejected"
+		);
+	}
+
+	#[test]
+	fn a_mesh_update_gives_an_entity_another_stored_mesh() {
+		let message_bus = MessageBus::default();
+		message_bus.observe().expect("observe bus");
+		let world = message_bus.new_scope("inspected-mesh-update-world");
+		let inspector = DefaultInspector::new(
+			crate::core::standalone::channel(),
+			Configuration::new(),
+			world.clone(),
+			Arc::new(Metrics::new()),
+		);
+		inspector.register_message(
+			super::MESH_UPDATE_MESSAGE_TYPE,
+			world.channel::<crate::rendering::MeshUpdate>(),
+		);
+		let handle: Handle = world
+			.create(crate::rendering::RenderableMesh::resource("crate.glb"))
+			.with(Transform::identity())
+			.handle();
+		let post = |payload: &str| inspector.post_message(super::MESH_UPDATE_MESSAGE_TYPE, handle, payload);
+
+		post(r#"{ "resource": "barrel.glb" }"#).expect("a stored mesh is taken");
+		for refused in [r#"{ "resource": "" }"#, "{}"] {
+			assert!(post(refused).is_err(), "{refused}");
+		}
+
+		let entities = inspector.entities(None, None);
+		let entity = entities.iter().find(|entity| entity.handle() == handle).unwrap();
+		assert_eq!(
+			entity.property("mesh"),
+			Some(&serde_json::json!({ "resource": "barrel.glb" }))
 		);
 	}
 

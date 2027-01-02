@@ -324,6 +324,15 @@ impl Preparing {
 		!self.jobs.is_empty()
 	}
 
+	/// Copying and baking continue even when the user dismisses the import palette.
+	pub(super) fn importing(&self, window: Option<Handle>) -> bool {
+		self.jobs.iter().any(|job| match job {
+			Job::Import { import, .. } => import.window == window,
+			Job::BakeImported { window: target, .. } => *target == window,
+			_ => false,
+		})
+	}
+
 	/// Whether a mesh or light that was picked to place is still spawning.
 	#[cfg(test)]
 	pub(super) fn carries(&self) -> bool {

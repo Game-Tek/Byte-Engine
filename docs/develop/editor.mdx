@@ -101,6 +101,9 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   in at a container's end while there's more past it. The view declares the shade outside the container, such as the
   shadow of the sheet that holds the scene's search and lies over the end of the list.
   A resource window's drawer lists its entries in `resource_panels::list`, whose bar stands in the drawer's inset.
+- **Lists of a window's left drawer.** The scene's entities and a mesh's primitives are the same kind of list, so they
+  share their parts: `search_sheet` for the field, `kit::Look::Row` for the rows, and the row's measures in `shell.rs`.
+  Each window has a `Shell` of its own, so `Shell::search` holds the search of whichever list that window shows.
 - **Seam.** One curve, declared by `seam` in `shell.rs`, draws the line between
   the drawers and around the selected row, which looks cut into the scene drawer
   down to the entity's. `EditorState::find_shown` takes the selected entity
@@ -122,6 +125,7 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   `panel`, and a bar that floats over the scene uses `glass`, whose edge is a
   thin rim of light. A layer that blurs its backdrop paints no color, so keep
   the glass's tint in a layer of its own.
+  `bar_name` names a bar at its left end, as it does the gizmo toolbar and the detail level slider.
 
 The toast stack isn't in the kit yet; see "Editor kit" in `todo.md`.
 

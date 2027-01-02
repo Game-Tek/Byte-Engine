@@ -4,11 +4,12 @@
 use resource_management::asset::ModelNode;
 use resource_management::asset::handler::implementations::models::gltf::PartProblem;
 
-use super::mesh_view::{grouped, redrawn};
+use super::mesh_view::{found_rows, grouped};
 use super::model_settings::revision;
 use super::{Shell, ShellAction};
 use crate::editor::kit;
-use crate::editor::kit::theme::{self, MUTED, ROW_GAP, ROW_HEIGHT, SQUIRCLE, TEXT, TextRole, solid};
+use crate::editor::kit::theme::{self, MUTED, ROW_HEIGHT, SQUIRCLE, TEXT, TextRole, solid};
+use crate::inspector::fuzzy_find;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::{Sizing, flow};
 use crate::utils::r#async::select;
@@ -27,25 +28,20 @@ pub(super) fn listed(node: &ModelNode) -> bool {
 	!matches!(node.problem, Some(PartProblem::Empty | PartProblem::Format))
 }
 
-/// Declares a row for each of the open model's nodes under `list`, `width` wide.
+/// Declares a row for each of the open model's nodes that the search finds under `list`, `width` wide.
 pub(super) async fn node_rows(list: &mut EvaluationContext<Shell>, width: f32) {
-	let nodes = |mesh: &crate::editor::views::layers::Mesh| {
+	let nodes = |mesh: &crate::editor::views::layers::Mesh, search: &str| {
 		let nodes = mesh.model.iter().flat_map(|model| &model.source.nodes);
-		nodes.filter(|node| listed(node)).cloned().collect::<Vec<_>>()
+		let nodes: Vec<_> = nodes.filter(|node| listed(node)).collect();
+		if search.trim().is_empty() {
+			return nodes.into_iter().cloned().collect::<Vec<_>>();
+		}
+		let names: Vec<_> = nodes.iter().map(|node| node.name.as_str()).collect();
+		// What's found is in the order of how well it matches, so no node is under its parent to be indented from it.
+		let found = |index: usize| ModelNode { depth: 0, ..nodes[index].clone() };
+		fuzzy_find(&names, search).into_iter().map(found).collect()
 	};
-	list.element("nodes")
-		.component(async move |ctx| {
-			redrawn(ctx, nodes, async move |rows, nodes| {
-				rows.update_container(|c| c.flow(flow::column_with_gap(ROW_GAP))).await;
-				for (index, node) in nodes.iter().cloned().enumerate() {
-					rows.element(("node", index))
-						.component(async move |ctx| node_row(ctx, node, width).await)
-						.await;
-				}
-			})
-			.await
-		})
-		.await;
+	found_rows(list, width, nodes, async move |ctx, node| node_row(ctx, node, width).await).await;
 }
 
 /// One node's row: a tick box, its name, and its triangles, or why it can't be an asset. A click ticks it.

@@ -2,7 +2,7 @@
 
 use std::fmt::Display;
 
-use super::surfaces::glass;
+use super::surfaces::{NAME_WIDTH, bar_name, glass};
 use super::theme::{ACCENT_RGB, MUTED, TEXT, channel, darker, hex, knob, solid, top_highlight, track, vertical};
 use crate::editor::views::drawer::arriving;
 use crate::ui::layout::engine::EvaluationContext;
@@ -124,7 +124,7 @@ impl<C: 'static> Switch<C> {
 
 /// The distance between two stops of a [`StepSlider`], which is also the width of each stop's label.
 const STOP_SPACING: f32 = 46.0;
-/// The room left of the first stop's label and right of the last's.
+/// The room left of the first stop's label, past the slider's name, and right of the last's.
 const SIDE: f32 = 10.0;
 /// A stepped slider's height.
 const HEIGHT: f32 = 50.0;
@@ -144,16 +144,16 @@ const GLIDE: f32 = 0.2;
 
 /// Where stop `index` stands from the slider's left edge.
 fn stop_x(index: usize) -> f32 {
-	SIDE + STOP_SPACING * (index as f32 + 0.5)
+	NAME_WIDTH + SIDE + STOP_SPACING * (index as f32 + 0.5)
 }
 
 /// The stop nearest `x`, from the slider's left edge, among `count`.
 fn nearest_stop(x: f32, count: usize) -> usize {
-	(((x - SIDE) / STOP_SPACING - 0.5).round().max(0.0) as usize).min(count.saturating_sub(1))
+	(((x - NAME_WIDTH - SIDE) / STOP_SPACING - 0.5).round().max(0.0) as usize).min(count.saturating_sub(1))
 }
 
 /// The `StepSlider` struct is a control that picks one of a few labelled stops, such as a mesh's detail level: a pill
-/// with a knob of white glass in a channel over the stops.
+/// with its name at its left, and a knob of white glass in a channel over the stops.
 ///
 /// The knob follows a drag, and glides to the nearest stop when let go or when a stop is clicked, lifted while held.
 /// The owner places the pill through [`Self::pill`], waits on [`Self::input`], and reads the picked stop with
@@ -179,14 +179,15 @@ pub(crate) struct StepSlider<C: 'static> {
 impl<C: 'static> StepSlider<C> {
 	/// The width of a slider with `count` stops.
 	pub(crate) fn width(count: usize) -> f32 {
-		SIDE * 2.0 + STOP_SPACING * count as f32
+		NAME_WIDTH + SIDE * 2.0 + STOP_SPACING * count as f32
 	}
 
-	/// Declares a slider under `parent` with `count` stops, at least one, labelled by `label`, standing at `chosen`;
+	/// Declares a slider called `name` under `parent` with `count` stops, at least one, labelled by `label`, standing at `chosen`;
 	/// `setup` places the pill.
 	pub(crate) async fn declare<L: Display>(
 		parent: &mut EvaluationContext<C>,
 		key: impl Into<ElementKey>,
+		name: &str,
 		count: usize,
 		label: impl Fn(usize) -> L,
 		chosen: usize,
@@ -208,6 +209,7 @@ impl<C: 'static> StepSlider<C> {
 			)
 		})
 		.await;
+		bar_name(&mut pill, name).await;
 		let (first, last) = (stop_x(0), stop_x(count - 1));
 		let mut track = pill
 			.element("track")
@@ -381,7 +383,7 @@ mod tests {
 		let mut engine = Engine::new();
 		engine.mount(async |ctx: &mut EvaluationContext<()>| {
 			let names = ["Low", "Medium", "High"];
-			let mut slider = StepSlider::declare(ctx, "pill", 3, |index| names[index], 0, |c| c).await;
+			let mut slider = StepSlider::declare(ctx, "pill", "Level", 3, |index| names[index], 0, |c| c).await;
 			loop {
 				slider.stop().await;
 				slider.input().await;

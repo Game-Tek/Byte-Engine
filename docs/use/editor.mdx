@@ -283,16 +283,18 @@ says Cmd+F.
    primitives, materials, vertices, indices, triangles, and detail levels, and whether it has a skeleton. A glTF model's
    settings are under them; see [Change a model's settings](#change-a-models-settings). A second drawer, on the left,
    lists its primitives in order, under **Primitives** when the model also has
-   [parts](#make-assets-from-a-models-parts). Each shows the material it draws with, its vertex, index,
-   triangle, and meshlet counts at full detail, how many [detail levels](/docs/reference/assets#detail-levels) it
-   has, and whether it's skinned. On macOS, Option-click a material's name to copy its resource ID, the name your code
-   and level files use for it. Scroll a drawer to see the rest of it. Drag the
+   [parts](#make-assets-from-a-models-parts). Each row shows the material the primitive draws with, its number, and
+   its triangles. Click a row to also see its vertex, index, and meshlet counts at full detail, how many
+   [detail levels](/docs/reference/assets#detail-levels) it has, and whether it's skinned; click it again to hide
+   them. On macOS, Option-click a row to copy its material's resource ID, the name your code and level files use for
+   it. To find a primitive, press / or click the search field under the list, and type part of its material's name or
+   its number, such as `#12`. The same field finds parts by name. Scroll a drawer to see the rest of it. Drag the
    picture to turn the mesh as a trackball: a drag across it turns it the way you drag, and a drag around its edge
    rolls it. Scroll to move closer or farther. The drawers slide away while the mesh is too close to fit between them.
    Press F to frame the mesh again as it opened: unturned, and far enough back that it fits between the drawers, which
    show again.
 
-   A mesh with more than one detail level shows a slider at the top of its window. Its first stop, **Auto**, picks
+   A mesh with more than one detail level shows a slider named **LOD** at the top of its window. Its first stop, **Auto**, picks
    each primitive's level by distance, as your application does; each stop after it draws that level, from 0, full
    detail, to the coarsest. Drag the knob, or click a stop. The mesh changes level as the knob passes each stop, and
    the knob snaps to the nearest one when you let go.

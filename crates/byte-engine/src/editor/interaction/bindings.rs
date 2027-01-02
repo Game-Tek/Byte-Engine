@@ -525,7 +525,17 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 		&[Key::Slash],
 		"Search the scene",
 		|s| s.on_scene() && !s.dragging,
-		|_, engine| engine.ctx_mut().search_scene = true,
+		|_, engine| engine.ctx_mut().search_asked = true,
+	),
+	&runs(
+		&[Key::Slash],
+		"Search the mesh",
+		|s| !s.scene && matches!(s.top(), Some(Layer::Mesh(_))),
+		|_, engine| {
+			// While the drawers are away, the typing would go to a field nobody sees.
+			let shell = engine.ctx_mut();
+			shell.search_asked = shell.drawer_open;
+		},
 	),
 	// The palette, and the setting it found.
 	&repeating(&[Key::Up], "Previous", chooses, |editor, engine| {

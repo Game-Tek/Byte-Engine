@@ -26,7 +26,7 @@ pub(crate) use highlight::Highlight;
 pub(crate) use scroll::{make_way, scroll_bar, shade_end};
 pub(crate) use select::{Ask, Choice, Select};
 pub(crate) use surfaces::{
-	BLOCK_GAP, Block, Name, badge, block, footer, glass, icon, keycap, label, panel, rows_width, rule, text_style,
+	BLOCK_GAP, Block, NAME_WIDTH, Name, badge, bar_name, block, footer, glass, icon, keycap, label, panel, rows_width, rule, text_style,
 };
 
 use crate::ui::layout::engine::EvaluationContext;

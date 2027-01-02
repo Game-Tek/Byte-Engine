@@ -1,6 +1,6 @@
 //! The detail level slider a mesh window shows at its top, centered over the room between its drawers: a domed knob in
 //! a channel, over one stop for **Auto**, one for each of the mesh's detail levels, and one for the impostor or
-//! billboard that takes over from them, when it has one.
+//! billboard that takes over from them, when it has one. Its name stands at its left, as the gizmo toolbar's does.
 //!
 //! The knob follows a drag, and the mesh changes level as it passes each stop; let go, or click a stop, and it glides
 //! to the nearest one on the editor's curve, lifted while held. The slider only reports the level, through
@@ -59,6 +59,7 @@ pub(super) async fn level_slider(ctx: &mut EvaluationContext<Shell>, stops: &[(S
 	let mut slider = kit::StepSlider::declare(
 		ctx,
 		"pill",
+		"LOD",
 		count,
 		|index| stops[index].0.clone(),
 		chosen,

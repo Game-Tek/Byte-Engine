@@ -23,7 +23,7 @@ pub const LOCK_SCALE: &str = "lock-scale";
 pub const CLOSE_TOAST: &str = "close-toast";
 /// The button on a graph node that removes the node.
 pub const REMOVE_NODE: &str = "remove-node";
-/// The button that clears the scene's search.
+/// The button that clears the search of the scene or of a mesh's window.
 pub const CLEAR_SEARCH: &str = "clear-search";
 /// The badge of a toast that says that what the user asked for is done.
 pub const TOAST_DONE: &str = "toast-done";
@@ -39,11 +39,11 @@ pub const ENTITY: &str = "entity";
 pub const CAMERA_ENTITY: &str = "camera-entity";
 /// The mark on a light's row in the scene list.
 pub const LIGHT_ENTITY: &str = "light-entity";
-/// The mark on the scene list's row of an entity that draws a mesh.
+/// The mark on the scene list's row of an entity that draws a mesh, and on a primitive's row in a mesh's window.
 pub const MESH_ENTITY: &str = "mesh-entity";
 /// The mark on the scene list's row of an entity that projects a decal.
 pub const DECAL_ENTITY: &str = "decal-entity";
-/// The mark in the scene list's search field.
+/// The mark in the search field of the scene list and of a mesh's window.
 pub const SEARCH_SCENE: &str = "search-scene";
 /// The palette entry that places a mesh.
 pub const PLACE_MESH: &str = "place-mesh";

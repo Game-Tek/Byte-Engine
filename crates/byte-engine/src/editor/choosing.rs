@@ -425,6 +425,7 @@ impl EditorRuntime {
 					bounds,
 					resource: resource_mesh,
 					model: model.map(|(source, parts)| views::model::Model::new(source, parts, imported.unwrap_or_default())),
+					primitive: None,
 					revision: 0,
 				});
 				match resource {

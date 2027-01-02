@@ -1,6 +1,7 @@
 //! A stored mesh's window: the mesh, on the editor's stage, fills it; a drawer on the right, titled with the mesh and
 //! its folder, holds its size and totals over its settings, and a drawer on the left lists the nodes to make assets of
-//! and the mesh's primitives, each with its material and counts. The settings and nodes are a glTF's; see
+//! and the mesh's primitives, as the scene drawer lists entities: a row each, over the same search. A click on a primitive
+//! picks it, and its row unfolds to its counts. The settings and nodes are a glTF's; see
 //! [`super::model_settings`] and [`super::model_parts`].
 //!
 //! The layers are declared each time a mesh opens and when the window resizes, to fill it again, and removed when it
@@ -14,27 +15,25 @@ use super::model_parts::{create_button, listed, node_rows};
 use super::model_settings::{revision, settings};
 use super::preview_view::preview;
 use super::resource_panels::{Drawer, Side, base, hold, list};
-use super::{Shell, changes_view};
+use super::{
+	ICON_GAP, ICON_SIZE, ROW_PADDING, SEARCH_HEIGHT, Shell, changes_view, entity_tint, find_icon, search_sheet,
+};
 use crate::editor::kit;
 use crate::editor::kit::theme::{
-	CONTROL_CORNER, INSET, MUTED, ROW_GAP, ROW_HEIGHT, SQUIRCLE, TEXT, TextRole, VALUE_FONT, hex, lit_edge, solid,
+	self, INSET, ROW_GAP, ROW_HEIGHT, SECTION_GAP, TEXT, TextRole, VALUE_FONT, solid,
 };
-use crate::editor::views::layers;
+use crate::editor::views::{icons, layers};
+use crate::inspector::fuzzy_find;
 use crate::ui::layout::engine::EvaluationContext;
-use crate::ui::primitive::Events;
-use crate::ui::{Sizing, flow};
+use crate::ui::{Offset, Sizing, flow};
 use crate::utils::r#async::select;
 
-/// The height of one line of a primitive's card: its title, or two of its counts.
-const CARD_LINE: f32 = 16.0;
-/// The lines of counts under a primitive's title.
-const CARD_FACT_LINES: usize = 3;
-/// The space around a card's lines.
-const CARD_PADDING: f32 = 6.0;
-/// A card's height: its title and counts, padded.
-const CARD_HEIGHT: f32 = CARD_LINE * (1 + CARD_FACT_LINES) as f32 + CARD_PADDING * 2.0;
-/// The width of a card's number, so its material name starts at the same place on every card.
-const CARD_NUMBER: f32 = 28.0;
+/// The height of a line of counts.
+const FACT_LINE: f32 = 16.0;
+/// The space over and under the lines of counts.
+const FACT_PADDING: f32 = 6.0;
+/// How far into a primitive's row its name starts, past its icon, where its counts start too.
+const NAME_INSET: f32 = ROW_PADDING + ICON_SIZE + ICON_GAP as f32;
 
 /// Shows the open mesh's layers while a mesh is open, declaring them again when the window resizes.
 pub(super) async fn mesh_view(ctx: &mut EvaluationContext<Shell>) {
@@ -50,7 +49,7 @@ pub(super) async fn mesh_view(ctx: &mut EvaluationContext<Shell>) {
 			.component(async |ctx| {
 				redrawn(
 					ctx,
-					|mesh| stops(&mesh.resource),
+					|shell| shell.layers.mesh().map(|mesh| stops(&mesh.resource)),
 					async |holder, stops| {
 						// Besides Auto, a mesh with one way to draw it has nothing to choose between.
 						if stops.len() > 2 {
@@ -152,11 +151,11 @@ async fn summary_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 	facts
 		.element("lines")
 		.component(async move |ctx| {
-			redrawn(ctx, summary, async move |lines, facts| {
+			redrawn(ctx, |shell| shell.layers.mesh().map(summary), async move |lines, facts| {
 				lines
-					.update_container(|c| c.padding(CARD_PADDING, ROW_GAP as f32).flow(flow::column))
+					.update_container(|c| c.padding(FACT_PADDING, ROW_GAP as f32).flow(flow::column))
 					.await;
-				fact_lines(lines, facts, width - CARD_PADDING * 2.0).await;
+				fact_lines(lines, facts, width - FACT_PADDING * 2.0).await;
 			})
 			.await
 		})
@@ -172,14 +171,14 @@ async fn fact_lines(parent: &mut EvaluationContext<Shell>, facts: &[(&'static st
 	for (index, pair) in facts.chunks(2).enumerate() {
 		let mut line = parent
 			.element(("facts", index))
-			.container(|c| c.width(width.into()).height(CARD_LINE.into()).flow(flow::centered_row))
+			.container(|c| c.width(width.into()).height(FACT_LINE.into()).flow(flow::centered_row))
 			.await;
 		for (label, value) in pair {
 			let mut fact = line
 				.element(*label)
 				.container(|c| {
 					c.width((width * 0.5).into())
-						.height(CARD_LINE.into())
+						.height(FACT_LINE.into())
 						.flow(flow::centered_row_with_gap(6))
 				})
 				.await;
@@ -191,19 +190,19 @@ async fn fact_lines(parent: &mut EvaluationContext<Shell>, facts: &[(&'static st
 	}
 }
 
-/// Shows what `show` declares of what `read` takes from the open mesh, and declares it again each time that changed, such
-/// as the counts once the mesh baked with other settings.
+/// Shows what `show` declares of what `read` takes from the open mesh, and what the search holds, and declares it again each
+/// time that changed, such as the counts once the mesh baked with other settings.
 pub(super) async fn redrawn<T: PartialEq + 'static>(
 	ctx: &mut EvaluationContext<Shell>,
-	read: impl Fn(&layers::Mesh) -> T + Clone + 'static,
+	read: impl Fn(&Shell) -> Option<T> + Clone + 'static,
 	show: impl AsyncFn(&mut EvaluationContext<Shell>, &T),
 ) {
-	let mut changed = ctx.proactive(revision);
+	let mut changed = ctx.proactive(|shell: &Shell| (revision(shell), shell.search.clone()));
 	let mut shown: Option<(T, EvaluationContext<Shell>)> = None;
 	loop {
 		changed.next().await;
 		let read = read.clone();
-		let now = ctx.with(move |shell: &mut Shell| shell.layers.mesh().map(read)).await;
+		let now = ctx.with(move |shell: &mut Shell| read(shell)).await;
 		let Some(now) = now.filter(|now| shown.as_ref().is_none_or(|(shown, _)| shown != now)) else {
 			continue;
 		};
@@ -219,26 +218,35 @@ pub(super) async fn redrawn<T: PartialEq + 'static>(
 	}
 }
 
-/// The `Card` struct is what a primitive's card shows: its title and material, and its counts, two to a line.
-#[derive(PartialEq)]
-struct Card {
-	/// The material's resource id, whose short name the card shows and an Alt-click on it copies, for code that names
+/// The `PrimitiveRow` struct is what a primitive's row shows: its material, its number and triangles, and, once it's picked,
+/// its counts, two to a line.
+#[derive(Clone, PartialEq)]
+struct PrimitiveRow {
+	/// The primitive's place among the mesh's.
+	index: usize,
+	/// The material's resource id, whose short name the row shows and an Alt-click on it copies, for code that names
 	/// the material.
 	material: String,
-	facts: [(&'static str, String); CARD_FACT_LINES * 2],
+	/// What the row says at its end.
+	detail: String,
+	facts: [(&'static str, String); 6],
 }
 
-impl Card {
-	/// The card of `primitive` of `mesh`, its counts at full detail.
-	fn new(mesh: &Mesh, primitive: &Primitive) -> Self {
+impl PrimitiveRow {
+	/// The row of the primitive at `index` of `mesh`, its counts at full detail.
+	fn new(mesh: &Mesh, index: usize) -> Self {
+		let primitive = &mesh.primitives[index];
 		let indices = index_count(primitive);
+		let triangles = grouped(indices / 3);
 		let full = primitive.lods.first();
 		Self {
+			index,
 			material: mesh.material(primitive).id().as_str().to_owned(),
+			detail: format!("#{index} · {triangles} triangles"),
 			facts: [
 				("Vertices", grouped(primitive.vertex_count as usize)),
 				("Indices", grouped(indices)),
-				("Triangles", grouped(indices / 3)),
+				("Triangles", triangles),
 				("Meshlets", grouped(full.map_or(0, |level| level.meshlet_count as usize))),
 				("Levels", grouped(primitive.lods.len())),
 				("Skinned", if primitive.skin.is_some() { "Yes" } else { "No" }.to_owned()),
@@ -259,21 +267,39 @@ async fn contents_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 	let title = if has_nodes { "Contents" } else { "Primitives" };
 	let mut drawer = Drawer::declare(ctx, Side::Left, title, "").await;
 	let width = drawer.width;
+	// A primitive has no name of its own, so its number finds it among others of its material.
+	let hint = if has_nodes { "Search by name" } else { "Search by material or #number" };
+	let search = search_sheet(&mut drawer.slide.frame, hint, theme::panel_sheet()).await;
 	if has_nodes {
+		// The component declares its tabs later, so a container keeps their place over what follows.
 		drawer
 			.content
+			.element("lists")
+			.container(|c| c.width((width + INSET).into()).height(Sizing::fill()).flow(flow::column))
+			.await
 			.element("tabbed")
-			.component(async move |ctx| tabbed(ctx, width).await)
+			.component(async move |ctx| tabbed(ctx, width, search.shadow).await)
 			.await;
 	} else {
 		let mut list = list(&mut drawer.content, "list", width, 0).await;
-		primitive_cards(&mut list, width).await;
+		primitive_rows(&mut list, width).await;
+		kit::shade_end(&mut list, search.shadow.id()).await;
 	}
+	// The lists end where the search's sheet begins.
+	drawer
+		.content
+		.element("search room")
+		.container(|c| {
+			c.width(width.into())
+				.height((SEARCH_HEIGHT - INSET - SECTION_GAP as f32).into())
+		})
+		.await;
 	drawer
 }
 
-/// Shows the tab picked of the model's nodes and its primitives.
-async fn tabbed(ctx: &mut EvaluationContext<Shell>, width: f32) {
+/// Shows the tab picked of the model's nodes and its primitives. `shadow` is what the search's sheet throws on a list that
+/// goes on under it.
+async fn tabbed(ctx: &mut EvaluationContext<Shell>, width: f32, mut shadow: EvaluationContext<Shell>) {
 	let mut frame = ctx
 		.element("frame")
 		.container(|c| {
@@ -308,11 +334,18 @@ async fn tabbed(ctx: &mut EvaluationContext<Shell>, width: f32) {
 		let mut list = list(&mut body, "list", width, 0).await;
 		if on_nodes {
 			node_rows(&mut list, width).await;
-			body.element("create")
+			// Its foot keeps the button clear of the search's sheet.
+			body.element("foot")
+				.container(|c| c.width(width.into()).height((ROW_HEIGHT + INSET).into()).flow(flow::column))
+				.await
+				.element("create")
 				.component(async move |ctx| create_button(ctx, width).await)
 				.await;
+			// This list ends over the button, away from the sheet.
+			shadow.update_container(|c| c.opacity(0.0)).await;
 		} else {
-			primitive_cards(&mut list, width).await;
+			primitive_rows(&mut list, width).await;
+			kit::shade_end(&mut list, shadow.id()).await;
 		}
 		let shown = on_nodes;
 		while on_nodes == shown {
@@ -332,92 +365,139 @@ async fn tab(tabs: &mut EvaluationContext<Shell>, name: &'static str, width: f32
 	.await
 }
 
-/// Declares a card for each of the mesh's primitives under `list`, in order.
-async fn primitive_cards(list: &mut EvaluationContext<Shell>, width: f32) {
-	let cards = |mesh: &layers::Mesh| {
-		let card = |primitive: &Primitive| Card::new(&mesh.resource, primitive);
-		mesh.resource.primitives().map(card).collect::<Vec<_>>()
-	};
-	list.element("cards")
+/// Fills `list`, `width` wide, with a `row` for each entry that `find` gives for the open mesh and the search, or says that
+/// nothing matches.
+pub(super) async fn found_rows<T: Clone + PartialEq + 'static>(
+	list: &mut EvaluationContext<Shell>,
+	width: f32,
+	find: impl Fn(&layers::Mesh, &str) -> Vec<T> + Clone + 'static,
+	row: impl AsyncFn(&mut EvaluationContext<Shell>, T) + Clone + 'static,
+) {
+	let read = move |shell: &Shell| shell.layers.mesh().map(|mesh| find(mesh, &shell.search));
+	list.element("rows")
 		.component(async move |ctx| {
-			redrawn(ctx, cards, async move |list, cards| {
-				list.update_container(|c| c.flow(flow::column_with_gap(ROW_GAP))).await;
-				for (index, card) in cards.iter().enumerate() {
-					primitive_card(list, index, card, width).await;
+			redrawn(ctx, read, async move |holder, found| {
+				holder.update_container(|c| c.flow(flow::column_with_gap(ROW_GAP))).await;
+				if found.is_empty() {
+					let mut line = holder
+						.element("empty")
+						.container(|c| c.width(width.into()).height(ROW_HEIGHT.into()).flow(flow::centered_row))
+						.await;
+					kit::label(&mut line, "text", "No matches", TextRole::Label).await;
+				}
+				for (index, entry) in found.iter().cloned().enumerate() {
+					let row = row.clone();
+					holder
+						.element(("row", index))
+						.component(async move |ctx| row(ctx, entry).await)
+						.await;
 				}
 			})
 			.await
 		})
 		.await;
-}
-
-/// Declares the card of the primitive at `index` in `list`: its number and material over its counts, two to a line.
-async fn primitive_card(list: &mut EvaluationContext<Shell>, index: usize, card: &Card, width: f32) {
-	let inner = width - CARD_PADDING * 2.0;
-	let mut frame = list
-		.element(("primitive", index))
-		.container(|c| {
-			c.width(width.into())
-				.height(CARD_HEIGHT.into())
-				.corner_radius(CONTROL_CORNER)
-				.corner_exponent(SQUIRCLE)
-				.style([solid(hex(0xFFFFFF, 0.03)), lit_edge([0.1, 0.03])])
-		})
-		.await;
-	let mut lines = frame
-		.element("lines")
-		.container(|c| {
-			c.absolute_position(CARD_PADDING, CARD_PADDING)
-				.width(inner.into())
-				.height((CARD_HEIGHT - CARD_PADDING * 2.0).into())
-				.flow(flow::column)
-		})
-		.await;
-	let mut title = lines
-		.element("title")
-		.container(|c| c.width(inner.into()).height(CARD_LINE.into()).flow(flow::centered_row))
-		.await;
-	title
-		.element("number")
-		.container(|c| c.width(CARD_NUMBER.into()).height(CARD_LINE.into()).flow(flow::centered_row))
-		.await
-		.element("text")
-		.text(&format!("#{index}"), |t| {
-			t.font_size(12.0).font(VALUE_FONT).style([solid(TEXT)])
-		})
-		.await;
-	let (id, width) = (card.material.clone(), inner - CARD_NUMBER);
-	title
-		.element("material")
-		.component(async move |ctx| material_name(ctx, &id, width).await)
-		.await;
-	fact_lines(&mut lines, &card.facts, inner).await;
-}
-
-/// Shows the short name of the material `id` names in a card's title, `width` pixels wide, and copies the whole `id`
-/// to the clipboard when it's clicked with Alt held, until the card is removed.
-async fn material_name(ctx: &mut EvaluationContext<Shell>, id: &str, width: f32) {
-	let mut row = ctx
-		.element("name")
-		.container(|c| {
-			c.width(width.into())
-				.height(CARD_LINE.into())
-				.flow(flow::centered_row)
-				// The name takes clicks, so an Alt-click on it reaches it instead of the drawer behind.
-				.hit_testable(true)
-		})
-		.await;
-	row.element("text")
-		.text(short_name(id), |t| t.font_size(11.0).style([solid(MUTED)]))
-		.await;
-	loop {
-		row.on(Events::Actuated).await;
-		ctx.with(|shell: &mut Shell| {
-			if shell.held.contains(crate::editor::interaction::bindings::Key::Alt) {
-				shell.queue(super::ShellAction::CopyText(id.to_owned()));
+	// A search lists its best match first, so it brings the list's top back in view.
+	list.element("top")
+		.component(async |ctx| {
+			let mut searched = ctx.proactive(|shell: &Shell| shell.search.clone());
+			loop {
+				searched.next().await;
+				ctx.scroll_to(Offset::default()).await;
 			}
 		})
 		.await;
+}
+
+/// Declares a row for each of the mesh's primitives that the search finds under `list`, in order, or best match first.
+async fn primitive_rows(list: &mut EvaluationContext<Shell>, width: f32) {
+	let find = |mesh: &layers::Mesh, search: &str| {
+		let mesh = &mesh.resource;
+		let name = |(index, primitive)| format!("{} #{index}", short_name(mesh.material(primitive).id().as_str()));
+		let names: Vec<_> = mesh.primitives.iter().enumerate().map(name).collect();
+		let names: Vec<_> = names.iter().map(String::as_str).collect();
+		// An empty search finds them all, in order.
+		let found = fuzzy_find(&names, search).into_iter();
+		found.map(|index| PrimitiveRow::new(mesh, index)).collect()
+	};
+	found_rows(list, width, find, async move |ctx, row| primitive_row(ctx, row, width).await).await;
+}
+
+/// One primitive's row, which looks as an entity's in the scene list: an icon, its material's name, and, in muted text at
+/// its end, its number and triangles. A click picks it, which unfolds its counts under its name, or folds them again. A
+/// click with Alt held copies its material's whole id to the clipboard instead.
+async fn primitive_row(ctx: &mut EvaluationContext<Shell>, row: PrimitiveRow, width: f32) {
+	let PrimitiveRow { index, material, detail, facts } = row;
+	let icon = find_icon(ctx, icons::MESH_ENTITY).await;
+	let mut button = kit::Button::declare(ctx, "row", kit::Look::Row, kit::Face::Empty, |c| {
+		c.width(width.into()).height(Sizing::fit()).flow(flow::column)
+	})
+	.await;
+	let mut head = button
+		.element
+		.element("head")
+		.container(|c| {
+			c.width(width.into())
+				.height(ROW_HEIGHT.into())
+				.padding(ROW_PADDING, 0.0)
+				.flow(flow::centered_row_with_gap(ICON_GAP))
+		})
+		.await;
+	let mut mark = head
+		.element("mark")
+		.container(|c| c.width(ICON_SIZE.into()).height(ICON_SIZE.into()).flow(flow::row))
+		.await;
+	kit::badge(&mut mark, &icon, ICON_SIZE, entity_tint(icons::MESH_ENTITY)).await;
+	// A long name is cut off before what's at the row's end.
+	let mut name = head
+		.element("name")
+		.container(|c| {
+			c.width(Sizing::fill())
+				.height(Sizing::full())
+				.clip(true)
+				.flow(flow::centered_row)
+		})
+		.await;
+	kit::label(&mut name, "text", short_name(&material), TextRole::Body).await;
+	kit::label(&mut head, "detail", detail, TextRole::Detail).await;
+
+	let mut counts: Option<EvaluationContext<Shell>> = None;
+	let mut picked = ctx.proactive(move |shell: &Shell| shell.layers.mesh().is_some_and(|mesh| mesh.primitive == Some(index)));
+	loop {
+		select! {
+			_ = button.clicked() => {
+				let material = material.clone();
+				ctx.with(move |shell: &mut Shell| {
+					if shell.held.contains(crate::editor::interaction::bindings::Key::Alt) {
+						shell.queue(super::ShellAction::CopyText(material));
+					} else if let Some(mesh) = shell.layers.mesh_mut() {
+						mesh.primitive = (mesh.primitive != Some(index)).then_some(index);
+					}
+				})
+				.await;
+			},
+			_ = picked.next() => {
+				let picked = picked.latest() == Some(&true);
+				button.set_chosen(picked).await;
+				if let Some(mut counts) = counts.take() {
+					counts.remove().await;
+				}
+				if picked {
+					let height = FACT_LINE * facts.len().div_ceil(2) as f32 + FACT_PADDING;
+					let mut lines = button
+						.element
+						.element("counts")
+						.container(|c| {
+							c.width(width.into())
+								.height(height.into())
+								.padding(NAME_INSET, 0.0)
+								.flow(flow::column)
+						})
+						.await;
+					fact_lines(&mut lines, &facts, width - NAME_INSET * 2.0).await;
+					counts = Some(lines);
+				}
+			},
+		}
 	}
 }
 
@@ -425,28 +505,30 @@ async fn material_name(ctx: &mut EvaluationContext<Shell>, id: &str, width: f32)
 mod tests {
 	use resource_management::asset::ModelNode;
 	use resource_management::asset::handler::implementations::models::gltf::ModelSource;
+	use resource_management::Link;
 
 	use super::*;
-	use crate::editor::views::icons;
 	use crate::editor::views::layers::Layer;
 	use crate::editor::views::model::Model;
 	use crate::math::{AABB, Point};
 	use crate::simulation::time::MediaTime;
 	use crate::ui::{Engine, Size};
 
-	#[test]
-	fn a_list_of_more_parts_than_fit_shows_its_scroll_bar_in_the_drawer() {
-		// Opens a model of `count` parts, and returns the scroll bars that show in its left drawer.
-		let bars = |count: usize| {
-			let size = Size::new(1200, 700);
-			let mut engine = Engine::with_context(Shell::new(size, icons::defaults()));
-			engine.mount(async |ctx| super::super::window(ctx).await);
-			let node = |index| ModelNode {
-				name: format!("part {index}"),
-				depth: 0,
-				triangles: 10,
-				problem: None,
-			};
+	fn size() -> Size {
+		Size::new(1200, 700)
+	}
+
+	/// Opens the window of a mesh whose primitives draw with `materials`, one each, and, for a model, with `parts`.
+	fn open(parts: Option<usize>, materials: &[&str]) -> Engine<Shell> {
+		let mut engine = Engine::with_context(Shell::new(size(), icons::defaults()));
+		engine.mount(async |ctx| super::super::window(ctx).await);
+		let node = |index| ModelNode {
+			name: format!("part {index}"),
+			depth: 0,
+			triangles: 10,
+			problem: None,
+		};
+		let model = parts.map(|count| {
 			let source = ModelSource {
 				part: None,
 				nodes: (0..count).map(node).collect(),
@@ -458,25 +540,129 @@ mod tests {
 				own: None,
 				ignored: &[],
 			};
-			engine.ctx_mut().layers.push(Layer::Mesh(layers::Mesh {
-				id: "models/chair.glb".to_owned(),
-				bounds: AABB::new(Point::new(0.0, 0.0, 0.0), Point::new(1.0, 1.0, 1.0)),
-				resource: Mesh {
-					skeleton: None,
-					skins: Vec::new(),
-					vertex_components: Vec::new(),
-					position_step: 1.0,
-					streams: Vec::new(),
-					materials: Vec::new(),
-					primitives: Vec::new(),
-				},
-				model: Some(Model::new(source, Vec::new(), Vec::new())),
-				revision: 0,
-			}));
-			for _ in 0..40 {
-				engine.advance_clock(MediaTime::from_millis(50));
-				engine.evaluate(size, &bumpalo::Bump::new());
-			}
+			Model::new(source, Vec::new(), Vec::new())
+		});
+		let bounds = AABB::new(Point::new(0.0, 0.0, 0.0), Point::new(1.0, 1.0, 1.0));
+		let primitive = |index: usize| Primitive {
+			material: index as u32,
+			transform_node: None,
+			skin: None,
+			streams: Vec::new(),
+			bounding_box: bounds,
+			bounding_sphere: [0.0; 4],
+			vertex_count: 1234,
+			lods: Vec::new(),
+			replaced_at: None,
+			caster_radius: None,
+		};
+		engine.ctx_mut().layers.push(Layer::Mesh(layers::Mesh {
+			id: "models/chair.glb".to_owned(),
+			bounds,
+			resource: Mesh {
+				skeleton: None,
+				skins: Vec::new(),
+				vertex_components: Vec::new(),
+				position_step: 1.0,
+				streams: Vec::new(),
+				materials: materials.iter().map(|id| Link::new(*id)).collect(),
+				primitives: (0..materials.len()).map(primitive).collect(),
+			},
+			model,
+			primitive: None,
+			revision: 0,
+		}));
+		settle(&mut engine);
+		engine
+	}
+
+	fn settle(engine: &mut Engine<Shell>) {
+		for _ in 0..40 {
+			engine.advance_clock(MediaTime::from_millis(50));
+			engine.evaluate(size(), &bumpalo::Bump::new());
+		}
+	}
+
+	/// The place of the text `content` in the left drawer, if it shows, as its left edge and top.
+	fn text(engine: &mut Engine<Shell>, content: &str) -> Option<[f32; 2]> {
+		let render = engine.render();
+		let at = render
+			.texts()
+			.filter(|text| text.content == content)
+			.map(|text| text.placement.position)
+			.find(|at| at.x() < 300.0);
+		at.map(|at| [at.x(), at.y()])
+	}
+
+	/// Clicks the text `content` in the left drawer.
+	fn click(engine: &mut Engine<Shell>, content: &str) {
+		let [x, y] = text(engine, content).expect("the text shows");
+		let at = crate::ui::UiPoint::new((x + 2.0) / 600.0 - 1.0, 1.0 - (y + 4.0) / 350.0);
+		engine.pointer_moved(at);
+		engine.pointer_pressed(at);
+		settle(engine);
+		engine.pointer_released(at);
+		settle(engine);
+	}
+
+	#[test]
+	fn the_search_keeps_the_primitives_whose_material_or_number_it_finds() {
+		let mut engine = open(None, &["props/steel.bema", "props/wood.bema", "props/steel.bema"]);
+		assert!(text(&mut engine, "wood.bema").is_some());
+
+		engine.ctx_mut().search = "steel".to_owned();
+		settle(&mut engine);
+		assert!(text(&mut engine, "wood.bema").is_none());
+		assert!(text(&mut engine, "#0 · 0 triangles").is_some() && text(&mut engine, "#2 · 0 triangles").is_some());
+
+		engine.ctx_mut().search = "#1".to_owned();
+		settle(&mut engine);
+		assert!(text(&mut engine, "wood.bema").is_some() && text(&mut engine, "steel.bema").is_none());
+
+		engine.ctx_mut().search = "glass".to_owned();
+		settle(&mut engine);
+		assert!(text(&mut engine, "No matches").is_some());
+	}
+
+	#[test]
+	fn the_search_keeps_the_parts_whose_name_it_finds() {
+		let mut engine = open(Some(5), &[]);
+		engine.ctx_mut().search = "part 3".to_owned();
+		settle(&mut engine);
+		assert!(text(&mut engine, "part 3").is_some() && text(&mut engine, "part 2").is_none());
+	}
+
+	#[test]
+	fn the_button_that_creates_assets_stands_between_the_parts_and_the_search() {
+		let mut engine = open(Some(60), &[]);
+		let [_, button] = text(&mut engine, "Select parts to create assets").expect("the button shows");
+		let [_, search] = text(&mut engine, "Search by name").expect("the search shows");
+		// The sheet reaches an inset over the field, and the button stands another over the sheet.
+		let apart = ROW_HEIGHT + INSET * 2.0;
+		assert!(button > 350.0 && search - button > apart - 2.0, "{button} {search}");
+	}
+
+	#[test]
+	fn a_click_on_a_primitive_unfolds_its_counts_and_folds_the_last_ones() {
+		let mut engine = open(None, &["props/steel.bema", "props/wood.bema"]);
+		assert!(text(&mut engine, "1,234").is_none());
+
+		click(&mut engine, "steel.bema");
+		let of_steel = text(&mut engine, "1,234").expect("the counts of the first show");
+		click(&mut engine, "wood.bema");
+		let of_wood = text(&mut engine, "1,234").expect("the counts of the second show");
+		assert!(of_wood[1] > of_steel[1]);
+		// Under its name, and the first's are gone, so the second moved up.
+		assert!(of_wood[1] > text(&mut engine, "wood.bema").unwrap()[1]);
+
+		click(&mut engine, "wood.bema");
+		assert!(text(&mut engine, "1,234").is_none());
+	}
+
+	#[test]
+	fn a_list_of_more_parts_than_fit_shows_its_scroll_bar_in_the_drawer() {
+		// Opens a model of `count` parts, and returns the scroll bars that show in its left drawer.
+		let bars = |count: usize| {
+			let mut engine = open(Some(count), &[]);
 			let shown = |element: &&crate::ui::layout::RenderElement| {
 				let placement = &element.placement;
 				let left = placement.position.x();

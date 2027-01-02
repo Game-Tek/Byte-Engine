@@ -159,10 +159,10 @@ pub struct Shell {
 	pub(crate) locked_notice: Option<LockedNotice>,
 	/// Whether the "Locked" notice is currently visible/animating so the OS cursor stays hidden behind it.
 	pub(crate) locked_notice_visible: bool,
-	/// What the search field holds.
+	/// What the search field holds: the scene's, or the one over the lists of a mesh's window.
 	pub(crate) search: String,
 	/// Whether a key asked the search field to take text, as a click on it does, until the field takes the focus.
-	pub(crate) search_scene: bool,
+	pub(crate) search_asked: bool,
 	/// Whether the search field takes text, which keeps the scene drawer whole.
 	pub(crate) searching: bool,
 	/// Whether the pointer is on the scene drawer, which keeps it whole; see [`point`].
@@ -266,7 +266,7 @@ impl Shell {
 			locked_notice: None,
 			locked_notice_visible: false,
 			search: String::new(),
-			search_scene: false,
+			search_asked: false,
 			searching: false,
 			pointed: false,
 			fly_speed: None,
@@ -577,8 +577,6 @@ const OPTION_WIDTH: f32 = (TOOLS_WIDTH - TOOLBAR_INSET * 2.0 - OPTION_GAP * 3.0)
 const OPTION_HEIGHT: f32 = 34.0;
 /// The height of the gizmo toolbar's pane, with the same room around its buttons as a toolbar has.
 const OPTIONS_HEIGHT: f32 = OPTION_HEIGHT + TOOLBAR_INSET * 2.0;
-/// The width of the gizmo toolbar's end that holds its name.
-const TOOLBAR_NAME_WIDTH: f32 = 24.0;
 /// The radius of the corners of a line that goes around a control as a tab: the control's, whose edge is half a unit
 /// outside the line's middle.
 const SEAM_RADIUS: f32 = CONTROL_CORNER - 0.5;
@@ -601,8 +599,8 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	let (mut sidebar, mut content) = sidebar(root).await;
 	let (mut list, mut empty) = scene_list::scene_list(&mut content).await;
 	// Declared after the list and before the lines where the drawers meet, so it lies over the one and under the others.
-	let search = search_sheet(&mut sidebar.frame).await;
-	kit::shade_end(&mut list, search.shadow).await;
+	let search = search_sheet(&mut sidebar.frame, "Search by name, or type:Camera", theme::sheet()).await;
+	kit::shade_end(&mut list, search.shadow.id()).await;
 	let (mut recess, mut seam, seam_line) = seam(&mut sidebar.frame).await;
 	let recess_id = recess.id();
 	// The line where the drawers meet while the list shows no selected entity, and so no seam is drawn.
@@ -622,7 +620,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 	sidebar.frame.element("point").component(async |ctx| point(ctx).await).await;
 
 	// How far the scene drawer is open, from 0, slim, to 1, whole. Only what shows moves; the list is laid out whole.
-	let (frame_id, content_id) = (sidebar.frame.id(), content.id());
+	let (frame_id, content_id, shadow) = (sidebar.frame.id(), content.id(), search.shadow.id());
 	let whole = root
 		.animation(drawer::shown(1.0), move |frame, v| {
 			let width = SLIM_WIDTH + (PANEL_WIDTH - SLIM_WIDTH) * v.current;
@@ -634,7 +632,7 @@ pub(crate) async fn shell(root: &mut EvaluationContext<Shell>) {
 			frame.update_curve(seam_line, |c| seam_outline(c, width));
 			frame.update_container(recess_id, |c| seam_recess_place(c, width));
 			frame.update_container(divider_id, |c| c.transform(Transform::identity().translate_x(width)));
-			for id in [search.room, search.shadow, search.sheet] {
+			for id in [search.room, shadow, search.sheet] {
 				frame.update_container(id, |c| c.display_width(width.into()));
 			}
 		})
@@ -1028,21 +1026,23 @@ fn seam_outline(curve: Properties<Curve>, width: f32) -> Properties<Curve> {
 		.line((edge, BOTTOM + R), (edge, SEAM_HEIGHT))
 }
 
-/// The `SearchSheet` struct names the parts of the scene drawer's search that narrow with the drawer.
+/// The `SearchSheet` struct names the parts of a left drawer's search, for the scene drawer to narrow with itself and for a
+/// list to shade its end with.
 struct SearchSheet {
 	/// The drawer's box, which cuts the shadow off at the drawer's sides.
 	room: Id,
 	/// What the sheet throws on the list, which shows while the list goes on under it.
-	shadow: Id,
+	shadow: EvaluationContext<Shell>,
 	sheet: Id,
 	/// The well of the search field.
 	well: Id,
 }
 
-/// Declares the scene's search field on a sheet that lies over the end of the list, across the bottom of the scene drawer
-/// `frame`.
-async fn search_sheet(frame: &mut EvaluationContext<Shell>) -> SearchSheet {
-	const HINT: &str = "Search by name, or type:Camera";
+/// Declares the field of [`Shell::search`] on a sheet in `style` that lies over the end of a list, across the bottom of the
+/// left drawer `frame`. The field says `hint` while it's empty.
+///
+/// The list ends where the sheet begins, [`SEARCH_HEIGHT`] over the drawer's bottom; shade it with [`kit::shade_end`].
+async fn search_sheet(frame: &mut EvaluationContext<Shell>, hint: &str, style: [crate::ui::ConcreteLayer; 2]) -> SearchSheet {
 	/// The box of the sheet and of its shadow. Its top corners go around the field's, and its bottom right one is the
 	/// drawer's.
 	fn place(c: Properties<crate::ui::Container>) -> Properties<crate::ui::Container> {
@@ -1060,8 +1060,7 @@ async fn search_sheet(frame: &mut EvaluationContext<Shell>) -> SearchSheet {
 	let shadow = room
 		.element("shadow")
 		.container(|c| place(c).opacity(0.0).style(theme::sheet_shadow()))
-		.await
-		.id();
+		.await;
 	let mut sheet = room
 		.element("sheet")
 		.container(|c| {
@@ -1069,13 +1068,13 @@ async fn search_sheet(frame: &mut EvaluationContext<Shell>) -> SearchSheet {
 				.padding(INSET, INSET)
 				.flow(flow::column)
 				.hit_testable(true)
-				.style(theme::sheet())
+				.style(style)
 		})
 		.await;
 	let size = [CONTENT_WIDTH, FIELD_HEIGHT];
 	let magnifier = find_icon(&mut sheet, icons::SEARCH_SCENE).await;
 	let mark = Some((&magnifier, ICON_SIZE));
-	let field = kit::SearchField::declare(&mut sheet, "search", size, ROW_PADDING, 12.0, HINT, mark).await;
+	let field = kit::SearchField::declare(&mut sheet, "search", size, ROW_PADDING, 12.0, hint, mark).await;
 	let well = field.well.id();
 	sheet
 		.element("searching")
@@ -1089,14 +1088,21 @@ async fn search_sheet(frame: &mut EvaluationContext<Shell>) -> SearchSheet {
 	}
 }
 
-/// Scene search field for [`Shell::search`]; only grabs keyboard focus when clicked or `/` is pressed so keys fly the camera otherwise.
+/// Search field for [`Shell::search`]; only grabs keyboard focus when clicked or `/` is pressed so keys fly the camera otherwise.
 /// While it holds a search, a button at its end clears it.
 async fn search_field(ctx: &mut EvaluationContext<Shell>, mut field: kit::SearchField<Shell>) {
 	// A click on the well, or the `/` key through the shell, starts the typing.
-	let mut asked = ctx.proactive(|shell: &Shell| shell.search_scene);
+	let mut asked = ctx.proactive(|shell: &Shell| shell.search_asked);
 	let mut search = ctx.proactive(|shell: &Shell| shell.search.clone());
 	let mut clear: Option<kit::Button<Shell>> = None;
 	let mut typing_now = false;
+	// A drawer declared again, as a mesh's is when its window resizes, drops a field that may have been taking text.
+	ctx.with(|shell: &mut Shell| {
+		if std::mem::take(&mut shell.searching) {
+			typing(shell, false);
+		}
+	})
+	.await;
 
 	loop {
 		enum Step {
@@ -1121,7 +1127,7 @@ async fn search_field(ctx: &mut EvaluationContext<Shell>, mut field: kit::Search
 			Step::Start if !typing_now => {
 				typing_now = true;
 				ctx.with(|shell: &mut Shell| {
-					shell.search_scene = false;
+					shell.search_asked = false;
 					shell.searching = true;
 					typing(shell, true);
 				})
@@ -2726,7 +2732,7 @@ async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 			.label("Gizmo tools")
 			// Centered in what the drawers leave of the window, since both are open while an entity is selected.
 			.position(Position::anchored(Anchor::Center(DRAWERS_WIDTH * 0.5), Anchor::Start(MARGIN)))
-			.width((TOOLBAR_NAME_WIDTH + TOOLS_WIDTH).into())
+			.width((kit::NAME_WIDTH + TOOLS_WIDTH).into())
 			.height(TOOLS_HEIGHT.into())
 			.corner_radius(CONTROL_CORNER + TOOLBAR_INSET)
 			.transform(toolbar_transform(0.0, TOOLS_HEIGHT))
@@ -2744,22 +2750,7 @@ async fn toolbar(ctx: &mut EvaluationContext<Shell>) {
 				.flow(flow::row)
 		})
 		.await;
-	let mut name = inside
-		.element("name")
-		.container(|c| {
-			c.width(TOOLBAR_NAME_WIDTH.into())
-				.height(Sizing::full())
-				.flow(flow::center)
-				.hit_testable(false)
-				.style(theme::glass_name())
-		})
-		.await;
-	name.element("text")
-		.text("Gizmo", |t| {
-			// The toolbar's own label already names it to a screen reader.
-			t.font_size(11.0).vertical(true).decorative(true).style([solid(theme::ACCENT)])
-		})
-		.await;
+	kit::bar_name(&mut inside, "Gizmo").await;
 	let mut body = inside
 		.element("body")
 		.container(|c| c.width(TOOLS_WIDTH.into()).height(Sizing::full()).flow(flow::column))
@@ -3503,7 +3494,7 @@ mod tests {
 		(0..3).for_each(|_| drop(engine.evaluate(size, &allocator)));
 		assert!(engine.ctx().slim(), "It turns slim again as soon as the pointer is gone.");
 
-		engine.ctx_mut().search_scene = true;
+		engine.ctx_mut().search_asked = true;
 		settle(&mut engine);
 		assert!(!engine.ctx().slim(), "It opens to be searched.");
 	}

@@ -75,6 +75,8 @@ pub(crate) struct Mesh {
 	pub(crate) resource: resource_management::resources::geometry::mesh::Mesh,
 	/// What the mesh is made of and bakes with, for a glTF, an FBX, or a mesh part.
 	pub(crate) model: Option<Model>,
+	/// The primitive picked in its list, whose row shows its counts, by its place among the mesh's.
+	pub(crate) primitive: Option<usize>,
 	/// Advanced by every [`Layers::mesh_mut`], so the drawers read the mesh again only when it may have changed.
 	pub(crate) revision: u64,
 }

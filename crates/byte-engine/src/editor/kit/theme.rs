@@ -203,6 +203,12 @@ pub(crate) fn sheet() -> [ConcreteLayer; 2] {
 	[fill, edge.stroke_sides([1.0, 0.0, 1.0, 0.0])]
 }
 
+/// A [`sheet`] across the bottom of a [`panel`], whose line on the right it continues.
+pub(crate) fn panel_sheet() -> [ConcreteLayer; 2] {
+	let [.., fill, edge] = panel();
+	[fill, edge.stroke_sides([1.0, 1.0, 1.0, 0.0])]
+}
+
 /// The shadow a [`sheet`] throws up on what it lies over, for an element of its own under the sheet, so it can fade.
 pub(crate) fn sheet_shadow() -> [ConcreteLayer; 2] {
 	[

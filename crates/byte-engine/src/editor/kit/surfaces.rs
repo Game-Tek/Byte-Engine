@@ -29,6 +29,29 @@ pub(crate) async fn glass<C: 'static>(
 	surface(parent, key, theme::glass(), setup).await
 }
 
+/// The width of the end of a [`glass`] bar that holds its name.
+pub(crate) const NAME_WIDTH: f32 = 24.0;
+
+/// Declares the left end of a [`glass`] bar, which names it with `name`, written upward. Put it first in a bar that lays
+/// what it holds out from the left and clips it to its corners, and start the rest [`NAME_WIDTH`] further in.
+pub(crate) async fn bar_name<C: 'static>(bar: &mut EvaluationContext<C>, name: &str) {
+	bar.element("name")
+		.container(|c| {
+			c.width(NAME_WIDTH.into())
+				.height(Sizing::full())
+				.flow(flow::center)
+				.hit_testable(false)
+				.style(theme::glass_name())
+		})
+		.await
+		.element("text")
+		.text(name, |t| {
+			// The bar's own label already names it to a screen reader.
+			t.font_size(11.0).vertical(true).decorative(true).style([solid(theme::ACCENT)])
+		})
+		.await;
+}
+
 /// Declares a container under `parent` with a panel's corners, painted in `layers`, that takes presses.
 async fn surface<C: 'static, const N: usize>(
 	parent: &mut EvaluationContext<C>,

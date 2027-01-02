@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Search the primitives and parts of a mesh in the [editor](docs/use/editor.mdx#edit-the-scene). The list on the left of a mesh's window now looks and works as the scene list does: press / or click the field under it to find a primitive by its material or number, and click a row to see its counts. The detail level slider has its name, **LOD**, at its left.
 - Put a character's hand on [a point in the world](docs/use/animation.mdx#reach-for-something), such as a door knob, with `AnimationGraphBuilder::reach`. It solves inverse kinematics for a limb of two bones on top of whatever plays. Breaking: `AnimationGraphPlayer::set_orientation` is now `set_transform`, and `AimNodeNotDescendant` is `ChainNodeNotDescendant`.
 - Slow a door down with friction in its hinge. `Constraint::with_friction`, or `friction` on a [level](docs/reference/assets/levels.mdx#kinds)'s `hinge`, sets the torque that brakes a [joint](docs/reference/physics.mdx#constraints) until it rests. A level's `hinge` takes `resistance` too, which brakes harder the further it opens.
 - Let a door bounce off its stop. `Constraint::with_elasticity`, or `elasticity` on a [level](docs/reference/assets/levels.mdx#kinds)'s `hinge`, sets the share of its speed that a [joint](docs/reference/physics.mdx#constraints) turns back with at its limits. It's 0 by default, which stops it dead.

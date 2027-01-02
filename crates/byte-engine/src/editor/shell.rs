@@ -7,7 +7,6 @@
 
 mod changes_view;
 mod graph_view;
-mod asset_row;
 mod docs;
 mod gym_view;
 mod hint_bar;
@@ -20,6 +19,7 @@ mod model_parts;
 mod model_settings;
 mod panels;
 mod preview_view;
+mod resource_field;
 mod resource_panels;
 mod scene_list;
 mod texture_view;
@@ -29,12 +29,12 @@ mod variant_view;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use asset_row::{AssetRow, asset_row};
 pub(crate) use loading_view::Dropping;
 pub use panels::{Button, Label, Panel};
 pub(crate) use panels::{Mount, Registration};
 pub(crate) use resource_panels::{fits, open_room};
 
+use resource_field::{ResourceRow, resource_row};
 use crate::core::handle::Handle;
 use crate::editor::import::Answer;
 use crate::editor::interaction::bindings::Key as HeldKey;
@@ -2438,7 +2438,15 @@ async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> Ev
 		block
 			.rows
 			.element("decal_material")
-			.component(async |ctx| asset_row(ctx, DECAL_MATERIAL).await)
+			.component(async |ctx| {
+				resource_row(
+					ctx,
+					DECAL_MATERIAL,
+					|shell| shared(shell.selected_entities().map(|entity| entity.decal.as_deref())),
+					|shell| (!shell.selection_locked()).then_some(palette::Scope::DecalMaterial),
+				)
+				.await
+			})
 			.await;
 	}
 	for setting in part.settings().filter(|setting| !part.is_light || !setting.is_light_color()) {
@@ -2456,41 +2464,31 @@ async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> Ev
 }
 
 /// The selected decals' material, which a click swaps on all of them that aren't locked.
-const DECAL_MATERIAL: AssetRow = AssetRow {
+const DECAL_MATERIAL: ResourceRow = ResourceRow {
 	label: "Material",
 	page: "use/decals#write-a-decal-material",
 	field: "Decal material",
-	open: "Open the decal's material",
 	width: ROWS_WIDTH,
 	field_width: model_settings::CONTROL_WIDTH,
-	asset: |shell| shared(shell.selected_entities().map(|entity| entity.decal.as_deref())),
-	picks: |shell| (!shell.selection_locked()).then_some(palette::Scope::DecalMaterial),
-	opens: |_| None,
+	kind: palette::Kind::Variant,
+	missing: |_| "–",
 };
 
 /// The mesh the selected entities draw, which a click swaps on all of them that aren't locked. Only the code that
 /// generated a mesh can make it again, so one without a file stays.
-const MESH: AssetRow = AssetRow {
+const MESH: ResourceRow = ResourceRow {
 	label: "Mesh",
 	page: "reference/assets/levels#kinds",
 	field: "Mesh",
-	open: "Open the mesh",
 	width: ROWS_WIDTH,
 	field_width: model_settings::CONTROL_WIDTH,
-	asset: |shell| {
-		shared(
-			shell
-				.selected_entities()
-				.map(|entity| Some(entity.mesh().unwrap_or("Generated"))),
-		)
-	},
-	picks: |shell| {
-		let changes = shell.unlocked_selected_entities().any(|entity| entity.mesh().is_some());
-		changes.then_some(palette::Scope::EntityMesh)
-	},
-	opens: |shell| {
-		let mesh = shared(shell.selected_entities().map(SceneEntity::mesh))?;
-		Some(palette::Entry::new(mesh, palette::Kind::MeshPreview))
+	kind: palette::Kind::MeshPreview,
+	missing: |shell| {
+		if shell.selected_entities().all(|entity| entity.mesh().is_none()) {
+			"Generated"
+		} else {
+			"–"
+		}
 	},
 };
 
@@ -2500,7 +2498,18 @@ async fn mesh_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	block
 		.rows
 		.element("mesh")
-		.component(async |ctx| asset_row(ctx, MESH).await)
+		.component(async |ctx| {
+			resource_row(
+				ctx,
+				MESH,
+				|shell| shared(shell.selected_entities().map(SceneEntity::mesh)),
+				|shell| {
+					let changes = shell.unlocked_selected_entities().any(|entity| entity.mesh().is_some());
+					changes.then_some(palette::Scope::EntityMesh)
+				},
+			)
+			.await
+		})
 		.await;
 	block.element
 }

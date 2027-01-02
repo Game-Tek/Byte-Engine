@@ -667,35 +667,41 @@ impl EditorState {
 	///
 	/// What a step needs is asked for as the palette starts to slide or resize to it, so the motion covers the wait.
 	pub(super) fn follow_files(&mut self, engine: &mut Engine<Shell>, window: Option<Handle>, event: FileEvents) {
-		let importable = |state: &Self, files: &[PathBuf]| {
-			let mut files = state.importable(files);
-			files.retain(|file| window.is_none() || can_hold_textures(file));
-			files
-		};
-		let open = engine.ctx().layers.open();
-		engine.ctx_mut().dropping = match &event {
-			FileEvents::Entered(files) if open => {
-				self.preparing.list_folders(&self.inspector);
-				Some(if self.imports.as_ref().is_some_and(Vec::is_empty) {
-					Dropping {
-						title: "Can't add files here".to_owned(),
-						detail: "This build has no asset folder".to_owned(),
-						taken: false,
-					}
-				} else {
-					dropping(&importable(self, files), window.is_some())
-				})
-			}
-			_ => None,
-		};
-		let FileEvents::Dropped(files) = event else {
-			return;
-		};
-		// The window takes no files while the editor is closed, but one dropped as it closes may still arrive.
-		if !open {
+		engine.ctx_mut().dropping = None;
+		// A drop can still arrive as the editor closes.
+		if !engine.ctx().layers.open() {
 			return;
 		}
-		let files = importable(self, &files);
+		let entered = matches!(event, FileEvents::Entered(_));
+		let mut files = match event {
+			FileEvents::Left => return,
+			FileEvents::Entered(files) | FileEvents::Dropped(files) => files,
+		};
+		// The drop area shares the palette with the current import. Keep its choices visible during a drag.
+		if engine.ctx().layers.import().is_some() || self.preparing.importing(window) {
+			if !entered {
+				toast_failure(
+					engine,
+					"Can't add more files. This window has an import in progress. Try again when it finishes.",
+				);
+			}
+			return;
+		}
+
+		files.retain(|file| (window.is_none() || can_hold_textures(file)) && self.importable(file));
+		if entered {
+			self.preparing.list_folders(&self.inspector);
+			engine.ctx_mut().dropping = Some(if self.imports.as_ref().is_some_and(Vec::is_empty) {
+				Dropping {
+					title: "Can't add files here".to_owned(),
+					detail: "This build has no asset folder".to_owned(),
+					taken: false,
+				}
+			} else {
+				dropping(&files, window.is_some())
+			});
+			return;
+		}
 		if files.is_empty() && window.is_some() {
 			toast_failure(engine, NO_TEXTURES);
 		} else if files.is_empty() {
@@ -728,16 +734,13 @@ impl EditorState {
 		self.host.send(OverlayCommand::PickFiles { window, extensions });
 	}
 
-	/// The files among `files` the project takes. While that isn't known yet all of them are, since checking them tells.
-	fn importable(&self, files: &[PathBuf]) -> Vec<PathBuf> {
-		let takes = |file: &&PathBuf| {
-			self.imports.as_ref().is_none_or(|imports| {
-				let extension = file.extension().and_then(|extension| extension.to_str());
-				extension.is_some_and(|extension| imports.iter().any(|known| known.eq_ignore_ascii_case(extension)))
-					|| (!imports.is_empty() && file.is_dir())
-			})
-		};
-		files.iter().filter(takes).cloned().collect()
+	/// Until the project reports its file types, let the import check decide what it can read.
+	fn importable(&self, file: &Path) -> bool {
+		self.imports.as_ref().is_none_or(|imports| {
+			let extension = file.extension().and_then(|extension| extension.to_str());
+			extension.is_some_and(|extension| imports.iter().any(|known| known.eq_ignore_ascii_case(extension)))
+				|| (!imports.is_empty() && file.is_dir())
+		})
 	}
 
 	/// Shows what the read files hold, or starts adding what's imported again. Does nothing once the user left the palette
@@ -1507,6 +1510,14 @@ pub(super) mod tests {
 			}
 			// What the last answer queued, such as a window, opens on the next step.
 			self.runtime.step();
+			// Stand in for the host presenting each resource window so it can take over from the import palette.
+			for resource in &self.runtime.resources {
+				if resource.ui.in_flight {
+					let window = Some(resource.window);
+					self.events.send(HostEvent::UiAdopted { window }).unwrap();
+				}
+			}
+			self.runtime.drain_host_events();
 		}
 
 		/// Presses `keys` together in the main window, then releases them.
@@ -1615,8 +1626,6 @@ pub(super) mod tests {
 		/// Presses the only open resource window's close button.
 		fn close(&mut self) {
 			let window = self.runtime.resources[0].window;
-			// The window's last frame reached the screen, so it draws the next one.
-			self.events.send(HostEvent::UiAdopted { window: Some(window) }).unwrap();
 			self.events.send(HostEvent::CloseRequested(window)).unwrap();
 			self.settle();
 		}
@@ -1657,8 +1666,8 @@ pub(super) mod tests {
 		project.settle();
 		let before = project.asset("props/Oak.bema");
 
-		let model = project.export("kit.gltf", "");
-		project.files_on_window(FileEvents::Entered(vec![model]));
+		let model = project.export("kit.gltf", &model(&["Chair"]));
+		project.files_on_window(FileEvents::Entered(vec![model.clone()]));
 		assert!(!project.window().dropping.as_ref().unwrap().taken, "a variant takes no model");
 
 		let files: Vec<_> = ["Oak_Albedo.png", "Oak_Normal_2K.png", "Oak_Height.png"]
@@ -1669,6 +1678,10 @@ pub(super) mod tests {
 			project.runtime.ui.engine.ctx().layers.palette().is_none(),
 			"the main window asks nothing"
 		);
+		// The main window can start its own import while the variant waits for an answer.
+		project.files(FileEvents::Dropped(vec![model]));
+		assert!(project.asked().starts_with("kit.gltf"));
+		project.back();
 		// They go beside the variant, and it changes only once the user says so.
 		project.pick_on_window("Import 3 assets");
 		assert!(project.directory.join("assets/props/Oak_Height.png").exists());
@@ -1899,6 +1912,32 @@ pub(super) mod tests {
 		assert!(project.runtime.ui.engine.ctx().layers.palette().is_none());
 		let toasts = project.toasts();
 		assert!(toasts.len() == 1 && toasts[0].contains("kit.bin"), "{toasts:?}");
+	}
+
+	#[test]
+	fn another_drop_keeps_the_current_import_until_it_finishes() {
+		let mut project = Project::new("another-drop");
+		let first = project.export("chair.gltf", &model(&["Chair"]));
+		let second = project.export("table.gltf", &model(&["Table"]));
+		project.files(FileEvents::Dropped(vec![first]));
+		project.import_into("props/");
+		project.files(FileEvents::Entered(vec![second.clone()]));
+		assert!(project.runtime.ui.engine.ctx().dropping.is_none());
+		project.files(FileEvents::Dropped(vec![second.clone()]));
+		assert!(project.asked().starts_with("chair.gltf"));
+		assert!(project.toasts().last().unwrap().contains("import in progress"));
+
+		// Dismiss the palette before the editor receives the copy result, then drop without a preceding drag.
+		let engine = &mut project.runtime.ui.engine;
+		let entry = engine.ctx().layers.palette().unwrap().results[0].clone();
+		project.runtime.state.pick_entry(engine, &entry);
+		project.runtime.state.back(engine);
+		project.files(FileEvents::Dropped(vec![second.clone()]));
+		assert!(project.asset("props/chair.gltf").is_some());
+		assert!(project.runtime.ui.engine.ctx().layers.palette().is_none());
+
+		project.files(FileEvents::Dropped(vec![second]));
+		assert!(project.asked().starts_with("table.gltf"));
 	}
 
 	#[test]

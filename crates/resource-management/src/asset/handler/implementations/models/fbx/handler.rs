@@ -1,5 +1,12 @@
 use super::*;
-use crate::asset::{AssetStorageBytes, handler::implementations::models::model_holds, import::Outline};
+use crate::asset::{
+	AssetStorageBytes,
+	handler::implementations::models::{
+		gltf::{MeshFile, mesh_file_missing},
+		model_holds,
+	},
+	import::Outline,
+};
 
 /// Maps imported FBX skeleton indices into a compatible canonical skeleton by unique node name.
 pub(crate) fn canonical_animation_node_map(source: &SkeletonModel, target: &SkeletonModel) -> Result<Vec<u32>, String> {
@@ -91,8 +98,11 @@ const AUTHORED_LEVELS_DOCS_PATH: &str = "reference/assets#authored-detail-levels
 /// first, each with the detail level its number gives it. A level without a file is skipped and left for the bake to
 /// fill. Returns none when the pattern is unset or doesn't match the model,
 /// when detail levels are off, and, with a warning, when the model is skinned or the bake gives it lightmap UVs.
+///
+/// A mesh `file` that lists its levels takes the pattern's place, and a file it lists has to be there.
 async fn load_authored_levels(
 	context: BakeContext<'_>,
+	file: Option<(ResourceId<'_>, &MeshFile)>,
 	spec: Option<&asset::BEADType>,
 	base: &str,
 	settings: MeshSettings,
@@ -104,10 +114,17 @@ async fn load_authored_levels(
 		));
 		LoadErrors::FailedToProcess
 	})?;
-	let Some(ids) = pattern.as_ref().and_then(|pattern| pattern.coarser_level_ids(base)) else {
-		return Ok(Vec::new());
+	let file = file.filter(|(_, file)| !file.levels.is_empty());
+	let count = usize::from(settings.lods.max_levels.saturating_sub(1));
+	let ids: Vec<Option<String>> = match (file, &pattern) {
+		(Some((_, file)), _) => file.levels.iter().take(count).cloned().collect(),
+		(None, Some(pattern)) => {
+			let ids = pattern.coarser_level_ids(base).into_iter().flatten();
+			ids.take(count).map(Some).collect()
+		}
+		(None, None) => Vec::new(),
 	};
-	if settings.lods.max_levels <= 1 {
+	if ids.is_empty() {
 		return Ok(Vec::new());
 	}
 	if skinned || settings.lightmap_uvs.is_some() {
@@ -123,10 +140,18 @@ async fn load_authored_levels(
 		return Ok(Vec::new());
 	}
 	let mut levels = Vec::new();
-	for (level, id) in (1..settings.lods.max_levels).zip(ids) {
-		// A missing file is a gap the bake fills. The bake records its absence, so adding it later rebakes the model.
-		let Ok(data) = context.resolve(ResourceId::new(&id)).await else {
-			continue;
+	for (level, id) in (1..).zip(ids) {
+		let Some(id) = id else { continue };
+		let data = match (context.resolve(ResourceId::new(&id)).await, file) {
+			(Ok(data), _) => data,
+			(Err(error), Some((url, _))) => {
+				if error.blames_source() {
+					mesh_file_missing(&context, url, ResourceId::new(&id), "levels");
+				}
+				return Err(error);
+			}
+			// A missing file is a gap the bake fills. The bake records its absence, so adding it later rebakes the model.
+			(Err(_), None) => continue,
 		};
 		// The scene owns its geometry, so the source bytes drop once it's parsed.
 		let scene = load_scene(context, ResourceId::new(&id), &data, false).await?;
@@ -349,19 +374,46 @@ impl AssetHandler for FBXAssetHandler {
 	}
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
+		self.bake_model(context, url, None).await
+	}
+}
+
+impl FBXAssetHandler {
+	/// Bakes the model `url`, or the mesh `file` of that ID, which names the model to read.
+	pub(crate) async fn bake_model(
+		&self,
+		context: BakeContext<'_>,
+		url: ResourceId<'_>,
+		file: Option<&MeshFile>,
+	) -> Result<(), LoadErrors> {
 		let allocator = context.allocator();
 
 		// Resolve the container base so animation fragments never become part of the source filename.
 		let base = url.get_base();
+		let asset_id = ResourceId::new(base.as_ref());
+		let source_id = file.map_or(asset_id, |file| ResourceId::new(&file.source));
 
-		let source_id = ResourceId::new(base.as_ref());
-
-		let data = context.resolve(source_id).await?;
-		let spec = context.load_sidecar(source_id).await?;
+		let data = context.resolve(source_id).await.inspect_err(|error| {
+			if file.is_some() && error.blames_source() {
+				mesh_file_missing(&context, asset_id, source_id, "source");
+			}
+		})?;
+		let mut spec = context.load_sidecar(source_id).await?;
+		if let Some(file) = file {
+			spec = Some(file.settings_over(spec));
+		}
 
 		let fragment = url.get_fragment();
 		let fragment = fragment.as_ref().map(|fragment| fragment.as_ref());
-		let request = ContainerRequest::of(fragment);
+		let request = ContainerRequest::of(fragment).or_else(|| file.map(|_| ContainerRequest::Mesh));
+		// Everything else a model stores stays the source's.
+		if file.is_some()
+			&& !matches!(
+				request,
+				Some(ContainerRequest::Mesh | ContainerRequest::Impostor | ContainerRequest::Hull(_))
+			) {
+			return Err(crate::asset::missing_fragment(context, url));
+		}
 
 		// Images parse the scene without geometry or animation data, so they bake before the whole scene loads.
 		if let Some(ContainerRequest::Image(fragment)) = request {
@@ -425,7 +477,7 @@ impl AssetHandler for FBXAssetHandler {
 			};
 
 			let (skeleton, source_to_skeleton) =
-				resolve_animation_skeleton(&context, spec.as_ref(), imported_skeleton, base.as_ref()).await?;
+				resolve_animation_skeleton(&context, spec.as_ref(), imported_skeleton, source_id.as_ref()).await?;
 
 			let mut animation = import_fbx_animation(&scene, fragment, skeleton, &source_to_skeleton).map_err(|error| {
 				let animation = if default_clip {
@@ -463,7 +515,7 @@ impl AssetHandler for FBXAssetHandler {
 
 		let (skeleton, source_to_skeleton) = if let Some(mut imported) = imported_skeleton {
 			declare_root_bone(&context, spec.as_ref(), &mut imported.model)?;
-			let skeleton_id = generated_skeleton_id(base.as_ref());
+			let skeleton_id = generated_skeleton_id(source_id.as_ref());
 
 			(
 				Some(store_model::<SkeletonModel>(context, &skeleton_id, imported.model, &[]).await?),
@@ -484,13 +536,21 @@ impl AssetHandler for FBXAssetHandler {
 				));
 				LoadErrors::FailedToProcess
 			})?;
-		// An impostor bakes with its mesh, which is stored under the model's own ID.
+		// An impostor bakes with its mesh, which is stored under the asset's own ID.
 		let url = if request == ContainerRequest::Impostor {
-			source_id
+			asset_id
 		} else {
 			url
 		};
-		let level_scenes = load_authored_levels(context, spec.as_ref(), base.as_ref(), settings, skeleton.is_some()).await?;
+		let level_scenes = load_authored_levels(
+			context,
+			file.map(|file| (asset_id, file)),
+			spec.as_ref(),
+			source_id.as_ref(),
+			settings,
+			skeleton.is_some(),
+		)
+		.await?;
 		let levels: Vec<FbxLevelScene> = level_scenes
 			.iter()
 			.map(|(id, level, scene)| FbxLevelScene {
@@ -508,7 +568,7 @@ impl AssetHandler for FBXAssetHandler {
 			));
 			LoadErrors::FailedToProcess
 		})?;
-		let stage_scenes = fbx_stage_scenes(base.as_ref(), &scene, &levels, &starts);
+		let stage_scenes = fbx_stage_scenes(source_id.as_ref(), &scene, &levels, &starts);
 		let stage_keys: Vec<_> = stage_scenes
 			.iter()
 			.map(|stage| used_material_keys(stage.scene, allocator))

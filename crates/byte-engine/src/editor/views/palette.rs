@@ -17,7 +17,8 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
+use resource_management::asset::handler::implementations::models::gltf::MESH_FILE_ASSET_TYPE;
+use resource_management::asset::import::{is_model, is_texture};
 use resource_management::asset::rename::{new_id, split_name};
 use serde::{Deserialize, Serialize};
 
@@ -114,6 +115,9 @@ pub(crate) struct Import {
 	pub(crate) files: Vec<PathBuf>,
 	/// The assets it makes, with the user's choices.
 	pub(crate) assets: Vec<import::PreviewAsset>,
+	/// The one model that was dropped, with the files that belong to it and on its own, when it has any. The user picks
+	/// which of the two [`Self::assets`] holds.
+	pub(crate) related: Option<[import::PreviewAsset; 2]>,
 	/// What can't be added, with the reason.
 	pub(crate) failed: Vec<(PathBuf, String)>,
 	/// The folders they can go in, which are listed while the files are read, so the step that asks waits for nothing.
@@ -133,6 +137,8 @@ pub(crate) struct Import {
 pub(crate) enum Step {
 	/// The files are read and checked.
 	Reading,
+	/// The user picks whether the files that belong to the dropped model come with it.
+	Related,
 	/// The user adds them as they are, or picks what to look at first.
 	Overview,
 	/// The choices one asset offers.
@@ -198,6 +204,7 @@ impl Scope {
 		match self {
 			Self::Import(import) => match import.step {
 				Step::Reading => 1,
+				Step::Related => 16,
 				Step::Overview => 7,
 				Step::Asset(_) => 8,
 				Step::Slot { .. } => 9,
@@ -223,6 +230,7 @@ impl Scope {
 		match from {
 			// What to do with a mesh goes back to the search.
 			6 => true,
+			7 => to == 16,
 			2 | 8 | 11 | 13 => to == 7,
 			9 | 10 | 14 => matches!(to, 7 | 8),
 			_ => false,
@@ -560,20 +568,26 @@ impl Entry {
 		}
 	}
 
-	/// The level the entry ranks at in the results of `search`. A specific entry keeps its level only while each word of
-	/// the search starts one of its label's, as every search does while it's empty. Otherwise letters scattered over the
-	/// label, such as `fen` in `Focus selection`, would put it above what the search names, such as `fence.glb`.
-	fn rank(&self, search: &str) -> Reach {
-		let reach = self.kind.reach();
+	/// The level the entry ranks at in the results of `search`, and whether it comes after the others there, as a
+	/// [source](Self::is_source) does. An entry keeps its place ahead only while each word of the search starts one of its
+	/// label's, as every search does while it's empty. Otherwise letters scattered over the label, such as `fen` in
+	/// `Focus selection`, would put it above what the search names, such as `fence.glb`.
+	fn rank(&self, search: &str) -> (Reach, bool) {
 		let starts = |typed: &str| {
 			let mut words = self.label.split(|character: char| !character.is_alphanumeric());
 			words.any(|word| word.get(..typed.len()).is_some_and(|start| start.eq_ignore_ascii_case(typed)))
 		};
-		if reach == Reach::Everything || search.split_whitespace().all(starts) {
-			reach
+		if search.split_whitespace().all(starts) {
+			(self.kind.reach(), self.is_source())
 		} else {
-			Reach::Everything
+			(Reach::Everything, true)
 		}
+	}
+
+	/// Whether the entry names a file to bake, such as an FBX, rather than what the project draws with: a baked resource,
+	/// or an asset the engine defines.
+	fn is_source(&self) -> bool {
+		!self.baked && (is_model(self.label.as_ref()) || is_texture(self.label.as_ref()))
 	}
 
 	/// Whether the entry names a baked image, material variant, root material, or mesh, whose row shows its
@@ -808,7 +822,7 @@ impl State {
 	/// Finds the results for the search, as the console finds entities by name, and highlights the best one. An
 	/// empty search lists the recently used entries first, in the order they were used, then the rest. Entries that act
 	/// on something more specific, see [`Reach`], come first among the search's results, and first among the rest of an
-	/// empty search's.
+	/// empty search's. Files that still have to bake come after what the project already draws with.
 	///
 	/// The history always wins over [`Reach`]: an entry used last leads an empty search even when another, such as
 	/// `Focus selection`, acts on the selection. [`Reach`] only favors entries while searching, and among the entries
@@ -1093,7 +1107,7 @@ pub(crate) const SHRINK: f32 = 0.2;
 pub(crate) fn entity_name(resource: &str) -> &str {
 	let file = resource.rsplit('/').next().unwrap_or(resource);
 	// A mesh part's extension is two words, and its name is its node's.
-	let stem = file.strip_suffix(MESH_PART_ASSET_TYPE).and_then(|file| file.strip_suffix('.'));
+	let stem = file.strip_suffix(MESH_FILE_ASSET_TYPE).and_then(|file| file.strip_suffix('.'));
 	stem.unwrap_or_else(|| file.rsplit_once('.').map_or(file, |(stem, _)| stem))
 }
 
@@ -1246,6 +1260,33 @@ mod tests {
 		}
 		assert_eq!(first("fen"), "fence.glb", "its letters are only scattered over the command");
 		assert_eq!(first("focus en"), "Focus an entity");
+	}
+
+	#[test]
+	fn what_the_project_draws_with_comes_before_the_files_it_bakes_from() {
+		let entry = |label: &str, baked| Entry {
+			baked,
+			..Entry::new(label, Kind::Mesh)
+		};
+		let entries = vec![
+			entry("barrel.fbx", false),
+			entry("old/props/barrel.glb", true),
+			entry("props/Barrel.mesh.bead", false),
+			entry("bar/real.glb", true),
+		];
+		let mut state = State::new(Scope::Place, entries.clone(), &[]);
+		assert_eq!(labels(&state).last(), Some(&"barrel.fbx"));
+		state.search = "barrel".to_owned();
+		state.find();
+		assert_eq!(
+			labels(&state)[2..],
+			["barrel.fbx", "bar/real.glb"],
+			"a baked mesh whose letters only happen to fit doesn't pass the file the search names"
+		);
+
+		let recent = [Recent::new(&entries[0])];
+		let state = State::new(Scope::Place, entries, &recent);
+		assert_eq!(labels(&state)[0], "barrel.fbx", "the history still leads");
 	}
 
 	#[test]

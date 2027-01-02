@@ -7,7 +7,7 @@
 
 use std::sync::mpsc::TryRecvError;
 
-use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
+use resource_management::asset::handler::implementations::models::gltf::MESH_FILE_ASSET_TYPE;
 use resource_management::asset::import::{DropCheck, FileImport, ImportPlan, ModelPart};
 use resource_management::asset::rename::Renamed;
 use resource_management::asset::settings::SettingChange;
@@ -353,7 +353,7 @@ impl Preparing {
 		let url = resource_management::ResourceId::new(id);
 		// A fragment, such as an impostor's, is baked from a model but isn't one.
 		let is_model = url.get_fragment().is_none()
-			&& matches!(url.get_asset_type(), "glb" | "gltf" | "fbx" | "obj" | MESH_PART_ASSET_TYPE);
+			&& matches!(url.get_asset_type(), "glb" | "gltf" | "fbx" | "obj" | MESH_FILE_ASSET_TYPE);
 		self.jobs.push(Job::OpenMesh {
 			id: id.to_owned(),
 			imported,

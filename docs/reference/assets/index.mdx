@@ -93,7 +93,7 @@ The standard graphics setup bakes these formats:
 - `.environment.bead` environment maps
 - `.motion.bead` motion databases of skeletal animation clips
 - glTF and GLB meshes, embedded images, skeletons, and skeletal animation clips
-- `.mesh.bead` [mesh parts](/docs/reference/assets/mesh-parts), which bake one node of a glTF or GLB model
+- `.mesh.bead` [mesh files](/docs/reference/assets/mesh-parts), which bake one node of a glTF or GLB model, or an FBX with its detail level files
 - FBX meshes, skeletons, and skeletal animation clips
 - [OpenUSD](/docs/reference/assets/usd) `.usd`, `.usda`, and `.usdc` stages, which bake into levels, meshes, and display color materials
 - `.bema` materials and variants
@@ -147,7 +147,8 @@ Assets from different subfolders keep those subfolders in the project, starting 
 
 | Model files | Result |
 | --- | --- |
-| FBX files with the same name followed by a separator, `LOD`, and a number | One model. The lowest number identifies the primary file. The other files are [authored detail levels](#authored-detail-levels). The separator can be a space, underscore, hyphen, or period. |
+| FBX files with the same name followed by a separator, `LOD`, and a number | One model. The lowest number identifies the primary file. The other files are [authored detail levels](#authored-detail-levels). The separator can be a space, underscore, hyphen, or period. The project gets the files and a [mesh file](/docs/reference/assets/mesh-parts) that lists them, which is the asset to use. Its name is theirs without the detail level: `fern_LOD0.fbx` makes `fern.mesh.bead`. |
+| An FBX file added without other detail levels | The file itself is the asset, under its own name. |
 | A model with texture bindings | An editable [material variant](/docs/reference/assets/bema#variant-files) for each textured material with a unique name and no explicit binding. Existing bindings take precedence. |
 | A material without textures or a binding, whose name is unique in the model, and at least one [matching map](#matching-maps) | An editable variant of `byte_engine/rendering/standard.bema`. A selected opacity map enables the `Mask` alpha mode. |
 
@@ -182,6 +183,10 @@ a `Textures` or `Maps` subfolder.
 | Some are `Diffuse` maps and others aren't | One of the others, by these same rules |
 | Anything else, such as an `ORM` and an `RMA` map | None, until the user selects one |
 
+A material draws every detail level with the same maps. A map whose name ends in a detail level, such as
+`Rock_Normal_LOD0.png`, matches nothing. When no other file gives a material that map, importing the model logs a
+warning that names the material, the map, and one such file.
+
 ## Renamed assets
 
 An asset's ID holds its name, so a renamed asset has a new ID. The folder, the extension, and the detail level in an FBX
@@ -191,9 +196,9 @@ file's name stay.
 | --- | --- |
 | The asset's [sidecar](#sidecars) | Takes the new name. |
 | A `.bema` and a `.bemx` file with the same name | Both take the new name. |
-| [Detail levels](#authored-detail-levels) of one FBX model | All take the new name. |
+| [Detail levels](#authored-detail-levels) of one FBX model, and the [mesh file](/docs/reference/assets/mesh-parts) with the same name | All take the new name. |
 | An ID in a JSON5 asset, a sidecar, or a folder's `.bead` file | Becomes the new ID, with its fragment kept. Comments and formatting stay. |
-| A relative path in a sidecar or a [mesh part](/docs/reference/assets/mesh-parts) | Leads to the renamed file. |
+| A relative path in a sidecar or a [mesh file](/docs/reference/assets/mesh-parts) | Leads to the renamed file. |
 | A pattern in a sidecar, such as `{name}` | Stays as it is. |
 | An ID in BESL, in code, or in a configuration file | Stays as it is. |
 | An image or stage that a model or stage file names | The rename fails, and nothing changes. |
@@ -385,8 +390,11 @@ modeled with.
 ### Authored detail levels
 
 An FBX model can use coarser levels modeled by hand, stored in files next to it, such as `fern_LOD1.fbx` and
-`fern_LOD2.fbx` for `fern_LOD0.fbx`. Its `lods.authored` pattern names them, so one directory `.bead` file covers
-every model below it.
+`fern_LOD2.fbx` for `fern_LOD0.fbx`. Two things can name them:
+
+- The `levels` of a [mesh file](/docs/reference/assets/mesh-parts), which lists each file. Importing a model with its
+  detail levels makes one.
+- The model's `lods.authored` pattern, so one directory `.bead` file covers every model below it.
 
 | Rule | Value |
 | --- | --- |
@@ -394,7 +402,7 @@ every model below it.
 | Match | The pattern must match the model's file name without its extension. A model whose name doesn't match has no authored levels. |
 | Level files | The model's directory and extension, with the pattern's placeholders as the model's name filled them and each of the `max_levels` − 1 level numbers above the model's. A number keeps the model's zero padding, so `LOD01` is followed by `LOD02`. A level file's number less the model's is the detail level it takes. |
 | Missing files | A level number without a file is a gap, which the bake fills. Adding the file later rebakes the model. |
-| Chain end | The first level file that holds other than one mesh instance or other vertex streams than the model. A model that holds other than one mesh instance uses none. |
+| Chain end | The first level file that holds other than one mesh instance or other vertex streams than the model. A model that holds other than one mesh instance uses none. The bake logs a warning that names the first file it doesn't use, and generates the levels from there on. |
 | Other materials | A level file whose material names differ from those of the level before it, as a billboard's do, starts primitives of its own: one for each of its materials, bound like the model's materials by name. Later level files with those names are their coarser levels. These primitives take over from every primitive of the levels before them. |
 | Takeover | The primitives that take over are drawn only where their error is within what the renderer allows, and the primitives they replace only where it isn't, so one set shows at a time. Their error is the level file's, measured against the model at full detail and at least the error of the last level before it. Every level of the new primitives adds it to its own. All the primitives on both sides share one bounding sphere, around all of them. |
 | Count | Each primitive holds at most `max_levels` levels, counting full detail. Primitives that other materials take over from hold the levels before the level file that takes over. |

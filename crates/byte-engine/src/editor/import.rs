@@ -75,6 +75,8 @@ pub(crate) enum Then {
 /// The `Answer` enum is what picking a row of an [`Import`] does. Indices are into the import's own lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Answer {
+	/// Takes this one of [`Import::related`].
+	Related(usize),
 	/// Adds the files.
 	Start(Then),
 	/// Asks for the images that only the user can tell.
@@ -122,6 +124,7 @@ impl Answer {
 	pub(super) fn icon(self) -> &'static str {
 		use super::views::icons::*;
 		match self {
+			Self::Related(_) => IMPORT_ASSET,
 			Self::Start(Then::Place) => PLACE_MESH,
 			Self::Start(Then::Open) | Self::Include | Self::Unused | Self::KeepBoth | Self::Update => IMPORT_ASSET,
 			Self::Ask | Self::Slot(_) | Self::Use(Some(_)) | Self::Fit(_) => PREVIEW_TEXTURE,
@@ -176,7 +179,26 @@ impl PreviewAsset {
 		!self.plan.levels().is_empty() || (!self.plan.slots().is_empty() && !images(self, 0, files).is_empty())
 	}
 
-	/// What it adds, in a few words, such as `3 detail levels · Color, Normal`.
+	/// How many detail levels and textures come with the `dropped` model, such as `5 detail levels, 2 textures`.
+	fn related(&self, dropped: &Path) -> String {
+		// The finest level takes the place of a coarser one that was dropped.
+		let levels = self.plan.levels().len();
+		let mut images: Vec<&Path> = (self.plan.slots().iter())
+			.filter_map(|slot| slot.chosen().or(slot.matches().first().map(PathBuf::as_path)))
+			.filter(|image| *image != dropped)
+			.collect();
+		images.sort_unstable();
+		images.dedup();
+		let count = |count: usize, one: &str| match count {
+			0 => None,
+			1 => Some(format!("1 {one}")),
+			_ => Some(format!("{count} {one}s")),
+		};
+		let parts = [count(levels, "detail level"), count(images.len(), "texture")];
+		parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+	}
+
+	/// What it adds, in a few words, such as `3 authored levels · Color · No normal map`.
 	fn summary(&self) -> String {
 		if !self.included {
 			return "Skipped".to_owned();
@@ -198,10 +220,17 @@ impl PreviewAsset {
 		roles.dedup();
 		let mut parts = Vec::new();
 		if levels > 1 {
-			parts.push(format!("{levels} detail levels"));
+			parts.push(format!("{levels} authored levels"));
 		}
 		if !roles.is_empty() {
 			parts.push(roles.join(", "));
+		}
+		// Each detail level has its own map, and a material draws all of them with one, so the user has to pick it.
+		let mut missing: Vec<_> = (self.plan.level_maps().into_iter()).map(|(_, role, _)| role_name(role)).collect();
+		missing.sort_unstable();
+		missing.dedup();
+		if !missing.is_empty() {
+			parts.push(format!("No {} map", missing.join(" or ").to_lowercase()));
 		}
 		if parts.is_empty() {
 			return holds(&self.check.holds, self.check.bytes);
@@ -222,7 +251,11 @@ impl PreviewAsset {
 
 /// Names what `slot` is for, as the user sees it in the picture.
 fn role(slot: &TextureSlot) -> &'static str {
-	match slot.role() {
+	role_name(slot.role())
+}
+
+fn role_name(role: &'static str) -> &'static str {
+	match role {
 		"base_color" => "Color",
 		"normal" => "Normal",
 		"metalness" => "Metalness",
@@ -257,6 +290,7 @@ impl Import {
 			dropped,
 			files: Vec::new(),
 			assets: Vec::new(),
+			related: None,
 			failed: Vec::new(),
 			folders: Vec::new(),
 			folder: "/".to_owned(),
@@ -287,6 +321,7 @@ impl Import {
 	/// The step that Escape goes back to, and the row it stands at there.
 	fn before(&self) -> Option<(Step, Answer)> {
 		Some(match &self.step {
+			Step::Overview if self.related.is_some() => (Step::Related, Answer::Related(0)),
 			Step::Asset(index) => (Step::Overview, Answer::Asset(*index)),
 			Step::Slot { asked: true, .. } => (Step::Overview, Answer::Ask),
 			Step::Slot { asset, slot, .. } => (Step::Asset(*asset), Answer::Slot(*slot)),
@@ -322,6 +357,7 @@ impl Import {
 	/// What the palette's field says before anything is typed.
 	pub(super) fn prompt(&self) -> String {
 		match &self.step {
+			Step::Related => format!("Import the files that belong to {} too?", what(&self.dropped)),
 			Step::Overview => match &self.assets[..] {
 				[asset] => format!("{} · {}", self.what(), holds(&asset.check.holds, asset.check.bytes)),
 				assets => format!("Found {} assets", assets.len()),
@@ -416,6 +452,13 @@ fn name_row(asset: &PreviewAsset, index: usize) -> Entry {
 pub(super) fn choices(import: &Import) -> Vec<Entry> {
 	let back = || row("Back", "", Answer::Back);
 	match &import.step {
+		Step::Related => {
+			let Some([with, _]) = &import.related else { return Vec::new() };
+			vec![
+				row("Import with related files", with.related(&import.dropped[0]), Answer::Related(0)),
+				row("Import only this file", "", Answer::Related(1)),
+			]
+		}
 		Step::Overview => overview(import),
 		Step::Asset(index) => {
 			let asset = &import.assets[*index];
@@ -724,9 +767,14 @@ impl EditorState {
 				}
 			};
 		}
+		// Who drops several files says which ones they want. A single model may have others the user doesn't expect.
+		let single = drops.len() == 1;
 		for (path, drop) in drops {
 			match drop {
 				Ok(drop) => {
+					if let (true, Some(alone), [(_, Ok(with))]) = (single, drop.alone, &drop.assets[..]) {
+						import.related = Some([with.clone(), alone].map(PreviewAsset::new));
+					}
 					// Several dropped levels, or a folder and a file in it, can hold the same asset.
 					for (file, check) in drop.assets {
 						let known = import.assets.iter().any(|asset| asset.plan.file() == file)
@@ -774,7 +822,11 @@ impl EditorState {
 		} else if !self.persistent.import_folder.is_empty() {
 			import.folder = self.persistent.import_folder.clone();
 		}
-		import.step = Step::Overview;
+		import.step = if import.related.is_some() {
+			Step::Related
+		} else {
+			Step::Overview
+		};
 		self.ask(engine, import);
 	}
 
@@ -783,8 +835,13 @@ impl EditorState {
 		let missing = || "Reimport failed. The original file is missing. Import its new location from disk.".to_owned();
 		let origin = self.persistent.imports.get(id).ok_or_else(missing)?;
 		let (_, drop) = drops.into_iter().next().ok_or_else(missing)?;
-		let asset = drop?.assets.into_iter().find(|(file, _)| *file == origin.primary);
-		let mut asset = PreviewAsset::new(asset.ok_or_else(missing)?.1?);
+		let drop = drop?;
+		let asset = match drop.assets.into_iter().find(|(file, _)| *file == origin.primary) {
+			Some((_, asset)) => asset?,
+			// A coarse detail level that was added on its own.
+			None => drop.alone.filter(|(_, plan)| plan.file() == origin.primary).ok_or_else(missing)?,
+		};
+		let mut asset = PreviewAsset::new(asset);
 		if let Some(selection) = &origin.selection
 			&& !asset.plan.restore(selection)
 		{
@@ -815,6 +872,12 @@ impl EditorState {
 		// The row the page opens at, where it isn't the first.
 		let mut at = None;
 		match (answer, &import.step) {
+			(Answer::Related(index), _) => {
+				if let Some(related) = &import.related {
+					import.assets = vec![related[index].clone()];
+				}
+				import.step = Step::Overview;
+			}
 			(Answer::Start(then), _) => {
 				import.then = then;
 				let included = (0..import.assets.len())
@@ -1252,7 +1315,7 @@ pub(super) mod tests {
 	use crate::ui::TextEdit;
 	use resource_management::asset::FileStorageBackend;
 	use resource_management::asset::handler::implementations::{
-		FontAssetHandler, GLTFAssetHandler, ImageAssetHandler, WAVAssetHandler, models::level::LevelAssetHandler,
+		FBXAssetHandler, FontAssetHandler, GLTFAssetHandler, ImageAssetHandler, WAVAssetHandler, models::level::LevelAssetHandler,
 	};
 	use resource_management::formats::bemx;
 	use resource_management::resource::storage_backend::MemoryStorageBackend;
@@ -1311,6 +1374,7 @@ pub(super) mod tests {
 			store.install_assets(FileStorageBackend::new(directory.join("assets")), |assets| {
 				assets.set_program_generator("World", EmptyShader);
 				assets.add_asset_handler(GLTFAssetHandler::default());
+				assets.add_asset_handler(FBXAssetHandler::default());
 				assets.add_asset_handler(ImageAssetHandler);
 				assets.add_asset_handler(WAVAssetHandler);
 				assets.add_asset_handler(FontAssetHandler);
@@ -1988,12 +2052,52 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn a_model_dropped_on_its_own_comes_with_what_belongs_to_it_only_when_asked() {
+		let level = |number: u32| match number {
+			0 => include_bytes!("../../../resource-management/src/asset/test_data/leaf_lod0_ascii.fbx").as_slice(),
+			1 => include_bytes!("../../../resource-management/src/asset/test_data/leaf_lod1_ascii.fbx"),
+			_ => include_bytes!("../../../resource-management/src/asset/test_data/leaf_lod2_ascii.fbx"),
+		};
+		let mut project = Project::new("related");
+		let files = [0, 1, 2].map(|number| project.export(&format!("Leaf_LOD{number}.fbx"), level(number)));
+		for name in ["Leaf_Albedo.png", "Leaf_Normal_LOD0.png", "Leaf_Normal_LOD1.png"] {
+			project.export(name, PIXEL);
+		}
+
+		project.files(FileEvents::Dropped(vec![files[1].clone()]));
+		assert_eq!(project.asked(), "Import the files that belong to Leaf_LOD1.fbx too?");
+		assert_eq!(project.listed(), ["Import with related files", "Import only this file"]);
+		assert_eq!(project.detail("Import with related files"), "2 detail levels, 1 texture");
+
+		project.pick("Import with related files");
+		assert_eq!(project.detail("See details"), "3 authored levels · Color · No normal map");
+		assert_eq!(project.detail("Change name"), "Imports as Leaf.mesh.bead");
+
+		// Escape goes back to the question.
+		project.back();
+		project.pick("Import only this file");
+		assert_eq!(project.detail("Change name"), "Imports as Leaf_LOD1.fbx");
+		project.import_into("props/");
+		project.pick("Import and open settings");
+		assert!(project.asset("props/Leaf_LOD1.fbx").is_some());
+		for other in ["Leaf.mesh.bead", "Leaf_LOD0.fbx", "Leaf_LOD2.fbx", "Leaf_Albedo.png"] {
+			assert!(!project.directory.join("assets/props").join(other).exists(), "{other} was left out");
+		}
+
+		// A folder says what belongs together, so nothing is asked.
+		project.files(FileEvents::Dropped(vec![files[0].parent().unwrap().to_owned()]));
+		assert_eq!(project.listed()[0], "Import and place in the scene");
+		assert_eq!(project.detail("Change name"), "Imports as Leaf.mesh.bead");
+	}
+
+	#[test]
 	fn a_texture_only_the_user_can_tell_is_asked_for_first() {
 		let mut project = Project::new("question");
 		let file = project.export("Rock.gltf", painted("Stone"));
 		project.export("Rock_ORM.png", PIXEL);
 		project.export("Rock_RMA.png", PIXEL);
 		project.files(FileEvents::Dropped(vec![file]));
+		project.pick("Import with related files");
 		assert_eq!(
 			project.listed(),
 			[

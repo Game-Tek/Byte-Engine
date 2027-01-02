@@ -34,6 +34,8 @@ const FACT_LINE: f32 = 16.0;
 const FACT_PADDING: f32 = 6.0;
 /// How far into a primitive's row its name starts, past its icon, where its counts start too.
 const NAME_INSET: f32 = ROW_PADDING + ICON_SIZE + ICON_GAP as f32;
+/// How many characters of where a detail level comes from fit beside its number.
+const LEVEL_ORIGIN_ROOM: usize = 32;
 
 /// Shows the open mesh's layers while a mesh is open, declaring them again when the window resizes.
 pub(super) async fn mesh_view(ctx: &mut EvaluationContext<Shell>) {
@@ -127,6 +129,30 @@ fn summary(mesh: &layers::Mesh) -> [(&'static str, String); 10] {
 	]
 }
 
+/// Where each detail level of `mesh` after the first comes from, as labels and values: the file of an authored level, such
+/// as `rock_LOD2.fbx`, or `Generated`. The files the bake left out follow. Empty for a mesh without level files.
+fn level_origins(mesh: &layers::Mesh) -> Vec<(String, String)> {
+	let files = mesh.model.as_ref().map_or(&[][..], |model| &model.source.levels);
+	if files.is_empty() {
+		return Vec::new();
+	}
+	// Whether each level of the primitives that take over from others, or of the rest, is authored.
+	let levels = |takes_over: bool| {
+		let primitives = move || mesh.resource.primitives().filter(move |primitive| primitive.takes_over() == takes_over);
+		let count = primitives().map(|primitive| primitive.lods.len()).max().unwrap_or(0);
+		(0..count).map(move |level| primitives().any(|primitive| primitive.lods.get(level).is_some_and(|level| level.authored)))
+	};
+	// The bake takes the files in their order, and may fill a gap between two with any number of levels, or none.
+	let mut files = files.iter().flatten().map(|file| short_name(file).to_owned());
+	// A billboard's levels come after those it takes over from. An impostor takes over too, but no file holds it.
+	let origins = levels(false).skip(1).chain(levels(true).filter(|authored| *authored));
+	let origins = origins.filter_map(|authored| if authored { files.next() } else { Some("Generated".to_owned()) });
+	let mut origins: Vec<_> = (1..).zip(origins).map(|(level, origin)| (format!("LOD {level}"), origin)).collect();
+	// The bake's warning says why.
+	origins.extend(files.map(|file| ("Not used".to_owned(), file)));
+	origins
+}
+
 /// Declares the right drawer, titled with the mesh's file name and its folder: its size and totals, which stay in place,
 /// over its settings, for a glTF or a part of one.
 async fn summary_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
@@ -151,11 +177,16 @@ async fn summary_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 	facts
 		.element("lines")
 		.component(async move |ctx| {
-			redrawn(ctx, |shell| shell.layers.mesh().map(summary), async move |lines, facts| {
+			let read = |shell: &Shell| shell.layers.mesh().map(|mesh| (summary(mesh), level_origins(mesh)));
+			redrawn(ctx, read, async move |lines, (facts, levels)| {
 				lines
 					.update_container(|c| c.padding(FACT_PADDING, ROW_GAP as f32).flow(flow::column))
 					.await;
-				fact_lines(lines, facts, width - FACT_PADDING * 2.0).await;
+				let inner = width - FACT_PADDING * 2.0;
+				fact_lines(lines, facts, inner).await;
+				for (index, (level, origin)) in levels.iter().enumerate() {
+					level_line(lines, index, level, origin, inner).await;
+				}
 			})
 			.await
 		})
@@ -188,6 +219,25 @@ async fn fact_lines(parent: &mut EvaluationContext<Shell>, facts: &[(&'static st
 				.await;
 		}
 	}
+}
+
+/// Declares the line at `index` of those under `parent` that say what each detail `level` comes from, its `origin`, which
+/// keeps both its ends when it's too long for the line.
+async fn level_line(parent: &mut EvaluationContext<Shell>, index: usize, level: &str, origin: &str, width: f32) {
+	let mut line = parent
+		.element(("level", index))
+		.container(|c| {
+			c.width(width.into())
+				.height(FACT_LINE.into())
+				.flow(flow::centered_row_with_gap(6))
+		})
+		.await;
+	kit::label(&mut line, "label", level, TextRole::Detail).await;
+	line.element("value")
+		.text(&kit::shortened(origin, LEVEL_ORIGIN_ROOM), |t| {
+			t.font_size(11.0).font(VALUE_FONT).style([solid(TEXT)])
+		})
+		.await;
 }
 
 /// Shows what `show` declares of what `read` takes from the open mesh, and what the search holds, and declares it again each
@@ -506,6 +556,7 @@ mod tests {
 	use resource_management::asset::ModelNode;
 	use resource_management::asset::handler::implementations::models::gltf::ModelSource;
 	use resource_management::Link;
+	use resource_management::resources::geometry::mesh::PrimitiveLod;
 
 	use super::*;
 	use crate::editor::views::layers::Layer;
@@ -531,6 +582,7 @@ mod tests {
 		let model = parts.map(|count| {
 			let source = ModelSource {
 				part: None,
+				levels: Vec::new(),
 				nodes: (0..count).map(node).collect(),
 				materials: Vec::new(),
 				clips: Vec::new(),
@@ -621,6 +673,46 @@ mod tests {
 		engine.ctx_mut().search = "glass".to_owned();
 		settle(&mut engine);
 		assert!(text(&mut engine, "No matches").is_some());
+	}
+
+	#[test]
+	fn a_mesh_says_where_each_of_its_detail_levels_comes_from() {
+		let mut engine = open(Some(1), &["props/leaf.bema", "props/billboard.bema"]);
+		let level = |error: f32, authored| PrimitiveLod {
+			meshlet_count: 1,
+			vertex_count: 4,
+			error,
+			authored,
+		};
+		let mesh = engine.ctx_mut().layers.mesh_mut().unwrap();
+		mesh.resource.primitives[0].lods = vec![level(0.0, true), level(0.1, true), level(0.2, false)];
+		mesh.resource.primitives[1].lods = vec![level(0.5, true)];
+		let files = ["leaf_LOD1.fbx", "leaf_LOD3.fbx", "leaf_LOD4.fbx"].map(|file| Some(format!("plants/{file}")));
+		let [first, third, fourth] = files;
+		mesh.model.as_mut().unwrap().source.levels = vec![first, None, third, fourth];
+		mesh.revision += 1;
+		settle(&mut engine);
+
+		let mut rows: Vec<(i32, i32, String)> = (engine.render().texts())
+			.filter(|text| text.placement.position.x() > 900.0)
+			.map(|text| (text.placement.position.y() as i32 / 8, text.placement.position.x() as i32, text.content.to_string()))
+			.collect();
+		rows.sort();
+		let shown: Vec<&str> = rows.iter().map(|(.., text)| text.as_str()).collect();
+		let start = shown.iter().position(|text| *text == "LOD 1").expect("the levels are listed");
+		assert_eq!(
+			shown[start..start + 8],
+			[
+				"LOD 1",
+				"leaf_LOD1.fbx",
+				"LOD 2",
+				"Generated",
+				"LOD 3",
+				"leaf_LOD3.fbx",
+				"Not used",
+				"leaf_LOD4.fbx"
+			]
+		);
 	}
 
 	#[test]

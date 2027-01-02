@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use super::{
 	ResourceId,
-	handler::implementations::models::gltf::MESH_PART_ASSET_TYPE,
+	handler::implementations::models::gltf::MESH_FILE_ASSET_TYPE,
 	import::{file_stem, is_model, is_stage, is_texture, level},
 	manager::AssetManager,
 };
@@ -24,7 +24,7 @@ const NAMING: [&str; 19] = [
 	"fusions",
 	"level",
 	"lightmap.bead",
-	MESH_PART_ASSET_TYPE,
+	MESH_FILE_ASSET_TYPE,
 	"motion.bead",
 	"particles",
 	"pipeline",
@@ -61,12 +61,14 @@ pub fn split_name(id: &str) -> (&str, &str, &str) {
 }
 
 /// Whether the files with the ends `a` and `b` and the same name are one asset: a material and its graph, or the detail
-/// levels of an FBX model.
+/// levels of an FBX model and the [mesh file](/docs/reference/assets/mesh-parts) they make.
 fn belong(a: &str, b: &str) -> bool {
 	let graph = |end: &str| matches!(end, ".bema" | ".bemx");
 	// The first four bytes are `.fbx`, or a separator and `LOD`, which the number follows.
 	let levels = || a.ends_with(".fbx") && b.ends_with(".fbx") && a[..4] == b[..4];
-	a == b || (graph(a) && graph(b)) || levels()
+	let is_mesh = |end: &str| end.strip_prefix('.') == Some(MESH_FILE_ASSET_TYPE);
+	let is_level = |end: &str| end.ends_with(".fbx") && end != ".fbx";
+	a == b || (graph(a) && graph(b)) || levels() || (is_mesh(a) && is_level(b)) || (is_level(a) && is_mesh(b))
 }
 
 /// Returns the JSON5 `text` of the file `id` with the ID of each file that `moved` replaced in its strings, or `None`
@@ -117,7 +119,7 @@ pub fn with_new_ids(id: &str, text: &str, moved: &[(String, String)]) -> Option<
 pub fn new_id(id: &str, named: &str, moved: &[(String, String)]) -> Option<String> {
 	let (path, fragment) = named.split_at(named.find('#').unwrap_or(named.len()));
 	let id = ResourceId::new(id);
-	let relative = path.starts_with("./") || path.starts_with("../") || id.get_asset_type() == MESH_PART_ASSET_TYPE;
+	let relative = path.starts_with("./") || path.starts_with("../") || id.get_asset_type() == MESH_FILE_ASSET_TYPE;
 	let (from, to) = (moved.iter()).find(|(from, _)| path == from || (relative && id.resolve_relative(path) == *from))?;
 	// Only the file's name differs, so a relative path keeps its folders.
 	let folder = split_name(from).0.len();
@@ -319,6 +321,38 @@ mod tests {
 		fn drop(&mut self) {
 			let _ = std::fs::remove_dir_all(&self.directory);
 		}
+	}
+
+	#[crate::r#async::test]
+	async fn a_renamed_mesh_takes_its_detail_level_files_along() {
+		let mesh = r#"{ "source": "fern_LOD0.fbx", "levels": [null, "fern_LOD2.fbx"] }"#;
+		let project = Project::new(
+			"levels",
+			&[
+				("plants/fern.mesh.bead", mesh),
+				("plants/fern_LOD0.fbx", "fbx"),
+				("plants/fern_LOD2.fbx", "fbx"),
+				("plants/fern.png", "png"),
+				("forest.level", r#"{ "mesh": "plants/fern.mesh.bead" }"#),
+			],
+		);
+		let renamed = project.assets.rename_source("plants/fern.mesh.bead", "bracken").await.unwrap();
+		assert_eq!(renamed.id, "plants/bracken.mesh.bead");
+		let text = project.text("plants/bracken.mesh.bead");
+		assert_eq!(text, mesh.replace("fern", "bracken"));
+		let mut sources = project.sources().await;
+		sources.sort();
+		assert_eq!(
+			sources,
+			[
+				"forest.level",
+				"plants/bracken.mesh.bead",
+				"plants/bracken_LOD0.fbx",
+				"plants/bracken_LOD2.fbx",
+				"plants/fern.png"
+			]
+		);
+		assert!(project.text("forest.level").contains("plants/bracken.mesh.bead"));
 	}
 
 	#[crate::r#async::test]

@@ -889,6 +889,7 @@ impl TerrainNodeScratch {
 				meshlet_count,
 				vertex_count,
 				error: 0.0,
+				authored: true,
 			}],
 			replaced_at: None,
 			caster_radius: None,

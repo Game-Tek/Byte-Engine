@@ -1,57 +1,78 @@
 ---
-title: Mesh parts
-description: Look up the fields of a mesh part asset, which nodes of a model it bakes, where its origin is, and which settings and materials it takes from the model.
+title: Mesh files
+description: Look up the fields of a mesh file, which makes one mesh from a node of a glTF model or from an FBX model and its detail level files, and which settings and materials it takes from its source.
 icon: Puzzle
 ---
 
-A mesh part is a mesh of its own made from one node of a glTF or GLB model, so
-one kit file can hold many objects that load and draw separately. To make parts
-in the editor, follow
-[Make assets from a model's parts](/docs/use/editor#make-assets-from-a-models-parts).
+A `.mesh.bead` file is a mesh of its own, made from a model file that only serves as its source:
 
-## Part files
+- From a glTF or GLB, it takes one node, so one kit file can hold many objects that load and draw separately. Such a
+  mesh is a mesh part. To make parts in the editor, follow
+  [Make assets from a model's parts](/docs/use/editor#make-assets-from-a-models-parts).
+- From an FBX, it takes the whole model, and its coarser detail levels from other FBX files. Importing an FBX with
+  [authored detail levels](/docs/reference/assets#authored-detail-levels) makes one.
 
-A `.mesh.bead` file is a [JSON5](/docs/reference/assets#json5) object with these
-fields:
+## Fields
 
-| Field | Default | Value |
-| --- | --- | --- |
-| `$schema` | None | `byte_engine/schemas/mesh.bead.schema.json`, for editor completion. |
-| `source` | Required | The `.gltf` or `.glb` model, relative to the part file's directory. |
-| `node` | Required | The exact name of one node of the model. |
-| `lods`, `precision`, `lightmap_uvs`, `impostor`, `hulls` | The model's | The [model settings](/docs/reference/assets#sidecars) of the same names, for this part. |
+The file is a [JSON5](/docs/reference/assets#json5) object with these fields:
 
-A field that isn't listed fails the bake.
+| Field | Source | Default | Value |
+| --- | --- | --- | --- |
+| `$schema` | Any | None | `byte_engine/schemas/mesh.bead.schema.json`, for editor completion. |
+| `source` | Any | Required | The `.gltf`, `.glb`, or `.fbx` model, relative to this file's directory. |
+| `node` | glTF | Required | The exact name of one node of the model. |
+| `levels` | FBX | None | The FBX files that hold the coarser detail levels, as an array of paths relative to this file's directory. The first is level 1. A `null` is a gap, which the bake fills. |
+| `asset` | FBX | The source's | The [material bindings](/docs/reference/assets#material-bindings) of this mesh. |
+| `lods`, `precision`, `lightmap_uvs`, `impostor`, `hulls` | Any | The source's | The [model settings](/docs/reference/assets#sidecars) of the same names, for this mesh. |
+
+A field that isn't listed for the source's format fails the bake.
+
+## Detail levels
+
+Files in `levels` follow the rules of [authored detail levels](/docs/reference/assets#authored-detail-levels), with these
+differences:
+
+| Rule | Value |
+| --- | --- |
+| Pattern | `levels` takes the place of a `lods.authored` pattern the source inherits. |
+| Missing file | Fails the bake, with an error that names the file. |
+| Count | Files past `lods.max_levels` aren't used. |
 
 ## Geometry
 
 | Rule | Behavior |
 | --- | --- |
-| Nodes | The named node and every node under it. [Hull nodes](/docs/reference/assets/hulls#authored-sets) are left out of the mesh, as in a model. |
-| Origin | The named node's origin. |
-| Rotation and scale | Kept as the node has them in the file, its parents' included. Only its position is dropped. |
-| Animation | None. A part has no skeleton, and the model's clips don't move it. |
-| Rejected | A name that no node or several nodes have; a node without a mesh to draw in it or under it; and a skinned node in the part. |
+| Nodes | A glTF's named node and every node under it, or every node of an FBX. [Hull nodes](/docs/reference/assets/hulls#authored-sets) are left out of the mesh, as in a model. |
+| Origin | The named node's origin, or the FBX's own. |
+| Rotation and scale | Kept as the node has them in the file, its parents' included. Only a part's position is dropped. |
+| Animation | A part has no skeleton, and the model's clips don't move it. An FBX's mesh keeps the FBX's skeleton. |
+| Rejected parts | A name that no node or several nodes have; a node without a mesh to draw in it or under it; and a skinned node in the part. |
 
 ## Settings and materials
 
 | Rule | Behavior |
 | --- | --- |
-| Settings | The model's, from its directory defaults and sidecar, with the part file's own merged over them key by key. |
-| Sidecar | A part has none of its own, and directory defaults reach it only through its model. |
-| Materials | The model's own `materials/` resources, or the variants the model's sidecar binds. Every part and the model share them, so their images bake and load once. |
+| Settings | The source's, from its directory defaults and sidecar, with this file's own merged over them key by key. |
+| Sidecar | A mesh file has none of its own, and directory defaults reach it only through its source. |
+| Materials | The source's own `materials/` resources, or the variants its bindings name. Every mesh file of one source shares them, so their images bake and load once. |
+
+## Listing
+
+The source and level files of an FBX's mesh file are part of that mesh. A full bake doesn't bake them on their own, and
+the [asset query](/docs/reference/inspector#assets) doesn't list them as meshes. They still bake when something requests
+them by ID. A glTF with parts stays listed, since it's also a mesh as a whole.
 
 ## Resources
 
-A part bakes into one resource of class `Mesh`, whose ID is the part file's.
+A mesh file bakes into one resource of class `Mesh`, whose ID is the file's.
 
 | Fragment | Resource |
 | --- | --- |
-| `impostor`, `impostor/<layer>` | The part's [impostor](/docs/reference/rendering/impostors#resources), baked with its mesh. |
-| `hulls/<set>` | One [hull set](/docs/reference/assets/hulls#sets), from the hull nodes under the part's node or generated from the part's mesh. It shares the part's origin. |
+| `impostor`, `impostor/<layer>` | The mesh's [impostor](/docs/reference/rendering/impostors#resources), baked with it. |
+| `hulls/<set>` | One [hull set](/docs/reference/assets/hulls#sets), from the hull nodes under the part's node or in the FBX, or generated from the mesh. It shares the mesh's origin. |
 
 Every other [container fragment](/docs/reference/assets#container-fragments)
-belongs to the model and fails to bake on a part.
+belongs to the source and fails to bake on a mesh file.
 
-A part bakes again when its file, its model, or the model's settings change.
-Baking a part doesn't bake the model's mesh.
+A mesh file bakes again when it, its source, a level file, or the source's settings change.
+Baking it doesn't bake the source's own mesh.

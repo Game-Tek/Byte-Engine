@@ -220,6 +220,7 @@ A change must keep these rules:
 | Rule | Why |
 | --- | --- |
 | Raise a specific command only when each typed word starts one of its words. | Fuzzy search also matches scattered letters, so typing `fen` would put **Focus selection** above `fence.glb`. |
+| Rank a model or texture file that isn't baked after what the project already draws with, unless it was used recently. | An asset and the files it came from share a name, and the asset is the one to pick. |
 | List a specific command only while what it acts on exists. | It would lead the results and do nothing. |
 | Offer a second thing to do with an entry as a scope over the palette, as `Scope::Mesh` is, and close them all with `Layers::close_palettes`. | Escape then goes back to the search, and choosing leaves no palette behind. |
 | Let a palette row answer the pointer with its element's events, which queue `ShellAction::PickEntry` or `DragEntry`, and don't work out rows from the pointer's position. | A row then takes clicks wherever the layout puts it, and from a screen reader. |
@@ -254,6 +255,10 @@ import has come as a `Step`, and `shell.rs::palette_panel` slides from one step'
 pages too, so a single panel resizes all the way, from the area over the window to the size of the model's window. Each
 step's work starts with the motion to it, such as listing the folders once files are dragged over the window, and the palette skips a
 step whose work ends within `loading_view::GRACE`.
+
+A single model that brings files the user may not expect meets `Step::Related` first, which asks whether they come along.
+`DropCheck::alone` is the plan without them, and is there only when there's something to ask about. Several files, a
+folder, and an archive already say what belongs together, so they skip it.
 
 `Step::Overview` is the page every import meets, and its first row imports with what the editor chose by itself. Keep
 that row first, and keep the page short:

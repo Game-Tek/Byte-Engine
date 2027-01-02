@@ -361,7 +361,7 @@ impl<C: 'static> Field<C> {
 
 /// `text` with an ellipsis for its middle when it's longer than `room` characters. Both ends stay, since a file's name
 /// starts with what it belongs to and ends with what it is, such as `Ground_4…BaseColor`.
-fn shortened(text: &str, room: usize) -> Cow<'_, str> {
+pub(crate) fn shortened(text: &str, room: usize) -> Cow<'_, str> {
 	let length = text.chars().count();
 	if length <= room {
 		return text.into();

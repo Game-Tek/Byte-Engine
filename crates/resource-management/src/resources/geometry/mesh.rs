@@ -67,6 +67,9 @@ pub struct PrimitiveLod {
 	/// Estimated largest distance, in model-space units, between this level's surface and full detail. Zero for
 	/// level 0.
 	pub error: f32,
+	/// Whether the level's triangles are those of a source file: full detail, or a level modeled by hand. The bake
+	/// simplified any other from a finer one.
+	pub authored: bool,
 }
 
 impl Primitive {

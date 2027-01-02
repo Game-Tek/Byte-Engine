@@ -653,6 +653,7 @@ mod tests {
 	fn model(settings: Value, own: Option<Value>) -> Model {
 		let source = ModelSource {
 			part: None,
+			levels: Vec::new(),
 			nodes: Vec::new(),
 			materials: Vec::new(),
 			clips: Vec::new(),

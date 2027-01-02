@@ -17,16 +17,17 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-pub(super) use discovery::{is_model, level};
-pub use discovery::{ImportPlan, TextureSlot, fit_textures, is_stage, is_texture};
+pub(super) use discovery::level;
+pub use discovery::{ImportPlan, TextureSlot, fit_textures, is_model, is_stage, is_texture};
 
 use super::{
 	ResourceId,
 	handler::{
 		DynAssetHandler,
-		implementations::models::gltf::{MESH_PART_ASSET_TYPE, MeshPart},
+		implementations::models::gltf::{MESH_FILE_ASSET_TYPE, MeshFile},
 	},
 	manager::AssetManager,
+	rename::split_name,
 };
 
 /// The characters an asset ID, or a file name on one of the platforms, gives another meaning.
@@ -90,6 +91,9 @@ pub(crate) fn plain<'a>(materials: impl Iterator<Item = (Option<&'a str>, bool)>
 pub struct DropCheck {
 	/// Each asset by its file, or why it can't be added.
 	pub assets: Vec<(PathBuf, Result<(FileCheck, ImportPlan), String>)>,
+	/// The dropped model without its detail levels and the images beside it, when [`Self::assets`] adds any of those. Ask
+	/// the user which of the two they want.
+	pub alone: Option<(FileCheck, ImportPlan)>,
 	/// Every file in the drop, in order, also those that no asset uses.
 	pub files: Vec<PathBuf>,
 }
@@ -247,6 +251,9 @@ impl AssetManager {
 	}
 
 	/// Copies what `group` says into `folder`, as [`Self::import_file`] does, after checking again that it's all there.
+	///
+	/// A model that brings detail levels is added as a [mesh file](/docs/reference/assets/mesh-parts), named after it
+	/// without its level, which lists them.
 	pub async fn import_plan(&self, group: ImportPlan, folder: &str, replace: bool) -> Result<FileImport, String> {
 		let mut source = archive::Source::for_plan(&group).await?;
 		let needed = self.check_group(&group, &mut source).await?.0.files;
@@ -282,6 +289,15 @@ impl AssetManager {
 		}
 		targets.push((id.clone(), file.to_path_buf()));
 
+		// What tells the mesh from the files it's made of.
+		let levels: Vec<Option<String>> = (group.level_names().into_iter())
+			.map(|level| level.map(|level| group.named(&format!("{}fbx", &level[..level.len() - 3]))))
+			.collect();
+		let mesh = (!levels.is_empty()).then(|| {
+			let mesh = format!("{}{}", split_name(&id).0, group.name());
+			existing(&mesh).unwrap_or(mesh)
+		});
+
 		let mut taken = Vec::new();
 		let mut writes = Vec::new();
 		for (target, path) in targets {
@@ -293,6 +309,15 @@ impl AssetManager {
 				taken.push(existing.clone());
 			}
 			writes.push((target, path, existing.is_none()));
+		}
+		// A mesh file of the same model keeps its settings. Another asset's is taken.
+		let mut keeps_mesh = false;
+		if let Some(mesh) = mesh.as_ref().filter(|mesh| sources.contains(mesh)) {
+			let bytes = self.read_source(mesh).await?;
+			keeps_mesh = MeshFile::parse(ResourceId::new(mesh), &bytes).is_ok_and(|file| file.source == id);
+			if !keeps_mesh && !replace {
+				taken.push(mesh.clone());
+			}
 		}
 		if !replace && !taken.is_empty() {
 			return Ok(FileImport::Taken(taken));
@@ -319,13 +344,43 @@ impl AssetManager {
 				created.push(target);
 			}
 		}
-		if matches!(ResourceId::new(&id).get_asset_type(), "fbx" | "obj" | "gltf" | "glb")
-			&& let Err(error) = self.bind_model(&id, &group, &sources, &mut created).await
-		{
+		let mut bound = Ok(());
+		let id = match mesh {
+			Some(mesh) => {
+				let levels = serde_json::json!(levels);
+				bound = if keeps_mesh {
+					self.set_settings(&mesh, &[(vec!["levels".to_owned()], Some(levels))]).await
+				} else {
+					let text = serde_json::json!({ "source": split_file(&id).1, "levels": levels });
+					let text = serde_json::to_vec_pretty(&text).expect("Strings always serialize.");
+					self.write_source(&mesh, &text).await
+				};
+				if bound.is_ok() && !sources.contains(&mesh) {
+					created.push(mesh.clone());
+				}
+				mesh
+			}
+			None => id,
+		};
+		if bound.is_ok()
+			&& matches!(
+				ResourceId::new(&id).get_asset_type(),
+				"fbx" | "obj" | "gltf" | "glb" | MESH_FILE_ASSET_TYPE
+			) {
+			bound = self.bind_model(&id, &group, &sources, &mut created).await;
+		}
+		if let Err(error) = bound {
 			for source in &created {
 				let _ = self.remove_source(source).await;
 			}
 			return Err(error);
+		}
+		for (material, role, image) in group.level_maps() {
+			log::warn!(
+				"'{id}' was imported without a `{role}` map for its material '{material}'. The most likely cause is a map for each detail level, such as '{}', while a material draws every level with the same one. Import the model again and pick that map in its details, or give it to `{role}` in the material's variant. See {}.",
+				group.beside(image),
+				crate::online_docs_url("reference/assets#matching-maps")
+			);
 		}
 		let classes = self.source_classes(&id);
 		Ok(FileImport::Added { id, created, classes })
@@ -341,18 +396,9 @@ impl AssetManager {
 	) -> Result<(), String> {
 		let mut variants = Vec::new();
 		let model = self.describe_model(id, &[], Some(&mut variants)).await?;
-		let (folder, file) = id.split_at(id.rfind('/').map_or(0, |index| index + 1));
-		let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+		let (folder, file) = split_file(id);
+		let stem = &file[..file.len() - ResourceId::new(file).get_asset_type().len() - 1];
 		let mut changes = Vec::new();
-		if group.levels.iter().any(|(_, included)| *included)
-			&& let Some(pattern) = &group.pattern
-			&& model.settings["lods"]["authored"].is_null()
-		{
-			changes.push((
-				vec!["lods".to_owned(), "authored".to_owned()],
-				Some(serde_json::json!(pattern)),
-			));
-		}
 		// The images in a material's slots make a variant of the standard surface for it.
 		let mut plain: Vec<&str> = group.chosen().map(|(slot, _)| slot.material()).collect();
 		plain.dedup();
@@ -456,17 +502,18 @@ impl AssetManager {
 		let mut parts = Vec::new();
 		for source in self.sources().await? {
 			let url = ResourceId::new(&source);
-			if url.get_asset_type() != MESH_PART_ASSET_TYPE {
+			if url.get_asset_type() != MESH_FILE_ASSET_TYPE {
 				continue;
 			}
 			let Ok(bytes) = self.read_source(&source).await else {
 				continue;
 			};
-			if let Ok(part) = MeshPart::parse(url, &bytes)
+			if let Ok(part) = MeshFile::parse(url, &bytes)
 				&& part.source == id
+				&& let Some(node) = part.node
 			{
 				parts.push(ModelPart {
-					node: part.node,
+					node,
 					id: source,
 				});
 			}
@@ -504,7 +551,7 @@ impl AssetManager {
 			if existing.iter().chain(&created).any(|part| part.node == *node) {
 				continue;
 			}
-			let part = |stem: &str| format!("{stem}.{MESH_PART_ASSET_TYPE}");
+			let part = |stem: &str| format!("{stem}.{MESH_FILE_ASSET_TYPE}");
 			let stem = free_stem(&folder, &file_stem(node, "part"), |stem| {
 				let id = part(stem);
 				sources.iter().any(|source| source.eq_ignore_ascii_case(&id))
@@ -539,6 +586,11 @@ pub fn file_stem(name: &str, unnamed: &str) -> String {
 	// A leading dot hides a file, and Windows drops a trailing dot or space.
 	let name = name.trim().trim_matches('.').trim();
 	if name.is_empty() { unnamed } else { name }.to_string()
+}
+
+/// Splits `id` into its folder, which ends in `/` or is empty, and its file's name.
+fn split_file(id: &str) -> (&str, &str) {
+	id.split_at(id.rfind('/').map_or(0, |index| index + 1))
 }
 
 /// Where the file that `namer` names as `named` lies. Both paths are relative to the folder of the file being added, and
@@ -699,7 +751,7 @@ mod tests {
 				("plants/other_4K_Normal.png", &png),
 			],
 		);
-		let DropCheck { mut assets, files } = project.assets.check_drop(&path).await.unwrap();
+		let DropCheck { mut assets, files, .. } = project.assets.check_drop(&path).await.unwrap();
 		assert_eq!((assets.len(), files.len()), (2, 7), "the files no asset uses are listed too");
 		assert!(project.sources().await.is_empty());
 		let (_, second) = assets.pop().unwrap().1.unwrap();
@@ -717,13 +769,41 @@ mod tests {
 		let FileImport::Added { id, created, .. } = project.assets.import_plan(first, "plants/", false).await.unwrap() else {
 			panic!()
 		};
-		assert_eq!(id, "plants/uddmcgbia_VarA_LOD0.fbx");
+		assert_eq!(id, "plants/uddmcgbia_VarA.mesh.bead");
 		let variant = created.iter().find(|name| name.ends_with(".bema")).unwrap();
 		let source: serde_json::Value = serde_json::from_slice(&project.assets.read_source(variant).await.unwrap()).unwrap();
 		assert_eq!(source["alpha_mode"], "Mask");
 		assert_eq!(source["double_sided"], true);
 		assert!(created.contains(&"plants/uddmcgbia_4K_Basecolor.png".into()));
 		assert!(created.contains(&"plants/uddmcgbia_VarA_LOD1.fbx".into()));
+	}
+
+	#[crate::r#async::test]
+	async fn a_map_for_each_detail_level_is_left_to_the_user() {
+		let project = Project::new("level-maps");
+		let mesh = include_bytes!("test_data/leaf_lod0_ascii.fbx");
+		let path = bundle(
+			&project,
+			&[
+				("leaf/Leaf_lod0.fbx", mesh),
+				("leaf/Leaf_2K_Albedo.png", b"albedo"),
+				("leaf/Leaf_2K_Albedo_LOD4.png", b"coarse albedo"),
+				("leaf/Leaf_2K_Normal_LOD0.png", b"normal"),
+				("leaf/Leaf_2K_Normal_LOD1.png", b"coarse normal"),
+			],
+		);
+		let (_, mut plan) = project.assets.check_drop(&path).await.unwrap().assets.remove(0).1.unwrap();
+		assert_eq!(filled(&plan), [("base_color", "Leaf_2K_Albedo.png")]);
+		let maps = plan.level_maps();
+		let [(_, "normal", image)] = maps[..] else {
+			panic!("only the normal map is missing: {maps:?}")
+		};
+		assert!(image.ends_with("Leaf_2K_Normal_LOD0.png"));
+
+		let image = image.to_owned();
+		let normal = plan.slots().iter().position(|slot| slot.role() == "normal").unwrap();
+		plan.choose(normal, Some(image));
+		assert_eq!(plan.level_maps(), [], "the user picked one for every level");
 	}
 
 	#[crate::r#async::test]
@@ -1117,7 +1197,12 @@ mod tests {
 		let folder = project.assets.check_drop(fine.parent().unwrap()).await.unwrap().assets;
 		assert_eq!(folder.len(), 1);
 		assert_eq!(folder[0].0, fine);
-		assert_eq!(folder, project.assets.check_drop(&coarse).await.unwrap().assets);
+		let dropped = project.assets.check_drop(&coarse).await.unwrap();
+		assert_eq!(folder, dropped.assets);
+		// A file dropped by itself can also come without what's beside it.
+		let (alone, plan) = dropped.alone.unwrap();
+		assert_eq!((plan.file(), plan.levels(), filled(&plan)), (coarse.as_path(), &[][..], vec![]));
+		assert!(alone.files.is_empty());
 		let (check, original) = folder[0].1.as_ref().unwrap();
 		assert_eq!(check.files, ["Fern_LOD1.FBX"]);
 		// Of two sizes of one image the larger is taken, and the user's choice wins over it.
@@ -1132,17 +1217,24 @@ mod tests {
 		};
 		assert!(created.contains(&format!("review/{chosen}")));
 		assert!(!created.contains(&"review/Fern_LOD1.fbx".to_owned()));
-		assert!(project.assets.model(&id, &[]).await.unwrap().settings["lods"]["authored"].is_null());
+		assert_eq!(id, "review/Fern_LOD0.fbx", "without its levels it's a plain model");
 		let FileImport::Added { id, created, .. } = project.assets.import_file(&coarse, "plants/", false).await.unwrap() else {
 			panic!("the project was empty");
 		};
-		assert_eq!(id, "plants/Fern_LOD0.fbx");
+		assert_eq!(id, "plants/Fern.mesh.bead");
 		assert!(created.contains(&"plants/Fern_LOD1.fbx".to_owned()));
 		let model = project.assets.model(&id, &[]).await.unwrap();
-		assert_eq!(model.settings["lods"]["authored"], "{name}_LOD{level}");
+		assert_eq!(model.levels, [Some("plants/Fern_LOD1.fbx".to_owned())]);
+		// The files it's made of aren't meshes to pick or to bake on their own.
+		let meshes = project.assets.assets(&["Mesh"]).await.unwrap();
+		let meshes: Vec<_> = meshes.iter().map(|asset| asset.id.as_str()).collect();
+		assert_eq!(meshes, [id.as_str(), "review/Fern_LOD0.fbx"]);
+		let discovered = project.assets.discover().await.unwrap();
+		assert!(discovered.contains(&id) && !discovered.iter().any(|id| id.starts_with("plants/Fern_LOD")));
 		project.assets.bake(&id).await.unwrap();
 		let mesh: MeshModel = stored_model(&project.assets, &id);
 		assert_eq!(mesh.primitives[0].lods.last().unwrap().vertex_count, 4);
+		assert!(mesh.primitives[0].lods.iter().all(|level| level.authored));
 		let variant: VariantModel = stored_model(&project.assets, mesh.materials[0].id().as_ref());
 		assert_eq!(variant.alpha_mode, crate::types::AlphaMode::Mask(0.5));
 		let mut bound = variant

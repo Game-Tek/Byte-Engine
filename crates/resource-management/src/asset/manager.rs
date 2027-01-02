@@ -166,7 +166,7 @@ pub(crate) enum BakeOutcome {
 fn settings_file(id: &str) -> String {
 	if ResourceId::new(id)
 		.get_asset_type()
-		.eq_ignore_ascii_case(gltf::MESH_PART_ASSET_TYPE)
+		.eq_ignore_ascii_case(gltf::MESH_FILE_ASSET_TYPE)
 	{
 		return id.to_string();
 	}
@@ -460,19 +460,36 @@ impl AssetManager {
 	}
 
 	/// Returns sorted discoverable source IDs supported by registered handlers.
+	///
+	/// The FBX files a mesh file is made of aren't listed, since they bake with it.
 	pub async fn discover(&self) -> Result<Vec<String>, String> {
-		let mut ids = self
-			.storage_backend
-			.discover()
-			.await?
+		let sources = self.storage_backend.discover().await?;
+		let parts = self.mesh_file_parts(&sources).await;
+		let mut ids = sources
 			.into_iter()
-			.filter(|source| self.should_discover(source.id(), source.has_sidecar()))
+			.filter(|source| !parts.contains(source.id()) && self.should_discover(source.id(), source.has_sidecar()))
 			.map(crate::asset::AssetSource::into_id)
 			.collect::<Vec<_>>();
 
 		ids.sort_unstable();
 
 		Ok(ids)
+	}
+
+	/// Returns the FBX files that the mesh files among `sources` are made of, by ID. A mesh file that can't be read has
+	/// none, and its bake says why.
+	async fn mesh_file_parts(&self, sources: &[asset::AssetSource]) -> HashSet<String> {
+		let mut parts = HashSet::default();
+		for source in sources {
+			let url = ResourceId::new(source.id());
+			if url.get_asset_type().eq_ignore_ascii_case(gltf::MESH_FILE_ASSET_TYPE)
+				&& let Ok(bytes) = self.read_source(source.id()).await
+				&& let Ok(file) = gltf::MeshFile::parse(url, &bytes)
+			{
+				parts.extend(file.into_parts());
+			}
+		}
+		parts
 	}
 
 	/// Lists every source asset ID in storage (sorted), including unhandled sources, for editor tools.
@@ -496,6 +513,7 @@ impl AssetManager {
 	pub async fn assets(&self, classes: &[&str]) -> Result<Vec<asset::Asset>, String> {
 		let sources = self.storage_backend.discover().await?;
 		let files: HashSet<&str> = sources.iter().map(asset::AssetSource::id).collect();
+		let parts = self.mesh_file_parts(&sources).await;
 		let mut assets = Vec::new();
 
 		// What the store holds of the classes, but for what a deleted file left behind.
@@ -521,7 +539,8 @@ impl AssetManager {
 						.version(ResourceId::new(base))
 						.await
 						.is_ok_and(|version| version == AssetVersion::missing());
-				if !gone && !self.is_excluded(stored.id()) {
+				let part = *class == "Mesh" && parts.contains(stored.id());
+				if !gone && !part && !self.is_excluded(stored.id()) {
 					assets.push(asset::Asset {
 						id: stored.id().to_owned(),
 						classes: vec![(*class).to_owned()],
@@ -538,6 +557,7 @@ impl AssetManager {
 			let id = source.id();
 			let candidates = self.source_classes(id);
 			if listed.contains(id)
+				|| parts.contains(id)
 				|| !candidates.iter().any(|class| classes.contains(class))
 				|| self.is_excluded(id)
 				// A file stored as another class, such as a model that holds only an animation, isn't what was asked for.
@@ -703,7 +723,7 @@ impl AssetManager {
 		}
 		let checked = match url.get_asset_type().to_ascii_lowercase().as_str() {
 			"png" | "jpg" | "jpeg" | "exr" => asset::settings::check_image_settings(&own),
-			"gltf" | "glb" | "fbx" | "obj" | gltf::MESH_PART_ASSET_TYPE => {
+			"gltf" | "glb" | "fbx" | "obj" | gltf::MESH_FILE_ASSET_TYPE => {
 				let (_, _, settings) = gltf::load_model_settings(self.storage_backend.as_ref(), url, Some(&own)).await?;
 				asset::settings::check_model_settings(url, &settings)
 			}

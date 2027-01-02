@@ -108,6 +108,11 @@ handlers name:
 - Refuse a file in `outline` that could never bake, when finding out is cheap. The user then hears it before anything is
   copied.
 
+A model that brings detail levels becomes a [mesh file](/docs/reference/assets/mesh-parts) that lists them. Its one asset
+then stands apart from the files it's made of: `AssetManager::assets` and `AssetManager::discover` leave those out, so
+they don't appear as meshes or bake on their own. Any other model stays the asset itself. Keep the list explicit: a name
+pattern would silently take in a file added later.
+
 Add a new format to the table in [Files from outside a project](/docs/reference/assets#files-from-outside-a-project).
 
 ### Ignored settings

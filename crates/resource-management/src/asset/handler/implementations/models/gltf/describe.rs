@@ -1,5 +1,6 @@
 use super::*;
 use crate::asset::{MODEL_IMAGE_SETTINGS_KEY, SourceError, StorageBackend, storage_backend::merge_bead};
+use crate::resources::geometry::mesh::MAX_PRIMITIVE_LODS;
 
 /// The `ModelSource` struct shows a tool what a glTF or FBX holds and how it bakes, without baking it.
 ///
@@ -11,6 +12,10 @@ pub struct ModelSource {
 	/// The node a mesh part is made of, or `None` for a whole model. A part lists no nodes, materials, or clips, which
 	/// are its model's.
 	pub part: Option<String>,
+	/// The FBX that holds each coarser detail level, by its asset ID, from level 1, or `None` for a level without one. The
+	/// bake may still generate a level that has a file; [`PrimitiveLod::authored`](crate::resources::geometry::mesh::PrimitiveLod::authored)
+	/// tells what it did.
+	pub levels: Vec<Option<String>>,
 	/// The nodes of the model's scenes, each before its children, without hull nodes.
 	pub nodes: Vec<ModelNode>,
 	/// The materials the model's meshes use.
@@ -81,7 +86,7 @@ pub(crate) async fn load_model_settings(
 	backend: &dyn StorageBackend,
 	id: ResourceId<'_>,
 	own: Option<&serde_json::Value>,
-) -> Result<(String, Option<MeshPart>, serde_json::Value), String> {
+) -> Result<(String, Option<MeshFile>, serde_json::Value), String> {
 	let unreadable = |error: SourceError, of: &str| {
 		error.describe(of, || {
 			format!(
@@ -96,14 +101,14 @@ pub(crate) async fn load_model_settings(
 			.unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
 	};
 
-	if id.get_asset_type().eq_ignore_ascii_case(MESH_PART_ASSET_TYPE) {
+	if id.get_asset_type().eq_ignore_ascii_case(MESH_FILE_ASSET_TYPE) {
 		let part = own
 			.and_then(serde_json::Value::as_object)
 			.ok_or_else(|| "a missing file, or one that isn't an object".to_string())
-			.and_then(|fields| MeshPart::from_fields(id, fields.clone()))
+			.and_then(|fields| MeshFile::from_fields(id, fields.clone()))
 			.map_err(|cause| {
 				format!(
-					"Mesh part '{}' is invalid. The most likely cause is {cause}. Fix the field.",
+					"Mesh file '{}' is invalid. The most likely cause is {cause}. Fix the field.",
 					id.as_ref()
 				)
 			})?;
@@ -131,7 +136,7 @@ pub(crate) async fn describe_model(
 	ignored: &'static [&'static str],
 	variants: Option<&mut Vec<crate::asset::import::TextureVariant>>,
 ) -> Result<ModelSource, String> {
-	let (source, part, settings) = load_model_settings(backend, id, own.as_ref()).await?;
+	let (source, file, settings) = load_model_settings(backend, id, own.as_ref()).await?;
 	let source_id = ResourceId::new(&source);
 	let gltf = match source_id.get_asset_type() {
 		"gltf" | "glb" => true,
@@ -146,8 +151,10 @@ pub(crate) async fn describe_model(
 		default_settings(settings.get("impostor").is_some_and(|impostor| !impostor.is_null())),
 		settings.clone(),
 	);
+	let whole_file = file.as_ref().is_some_and(|file| file.node.is_none());
 	let mut described = ModelSource {
-		part: part.map(|part| part.node),
+		levels: level_files(backend, source_id, file.as_ref(), &settings).await?,
+		part: file.and_then(|file| file.node),
 		nodes: Vec::new(),
 		materials: Vec::new(),
 		clips: Vec::new(),
@@ -155,7 +162,7 @@ pub(crate) async fn describe_model(
 		hulls: Vec::new(),
 		settings: settings_in_effect,
 		own,
-		ignored,
+		ignored: if whole_file { ignored_by_mesh_file(ignored) } else { ignored },
 	};
 	if described.part.is_some() {
 		return Ok(described);
@@ -186,6 +193,40 @@ pub(crate) async fn describe_model(
 			.ok_or_else(damaged)?;
 	}
 	Ok(described)
+}
+
+/// Returns the files of the coarser detail levels of the model `id`: those its mesh `file` lists, or those the
+/// `lods.authored` pattern of its `settings` finds.
+async fn level_files(
+	backend: &dyn StorageBackend,
+	id: ResourceId<'_>,
+	file: Option<&MeshFile>,
+	settings: &serde_json::Value,
+) -> Result<Vec<Option<String>>, String> {
+	if let Some(file) = file.filter(|file| !file.levels.is_empty()) {
+		return Ok(file.levels.clone());
+	}
+	if !id.get_asset_type().eq_ignore_ascii_case("fbx") {
+		return Ok(Vec::new());
+	}
+	// A pattern that can't be read fails the bake, which says so.
+	let pattern = crate::asset::authored_level_pattern(Some(settings)).ok().flatten();
+	let mut levels = Vec::new();
+	for level in pattern.iter().filter_map(|pattern| pattern.coarser_level_ids(id.as_ref())).flatten().take(MAX_PRIMITIVE_LODS - 1) {
+		let version = backend.version(ResourceId::new(&level)).await;
+		let there = version.is_ok_and(|version| version != crate::asset::AssetVersion::missing());
+		levels.push(there.then_some(level));
+	}
+	while levels.last().is_some_and(Option::is_none) {
+		levels.pop();
+	}
+	Ok(levels)
+}
+
+/// Returns the settings an FBX's mesh file leaves to its source, with those its bake `ignored` already.
+fn ignored_by_mesh_file(ignored: &[&str]) -> &'static [&'static str] {
+	const IGNORED: &[&str] = &["lightmap_uvs", "skeleton", "lods.authored", "images", "default_resource", "root_bone"];
+	if ignored.contains(&IGNORED[0]) { IGNORED } else { &IGNORED[1..] }
 }
 
 /// Fills `described` with what the glTF `source_id`, whose file holds `data`, holds, given the `settings` that bind its

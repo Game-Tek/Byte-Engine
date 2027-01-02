@@ -3,6 +3,7 @@
 use super::*;
 use crate::asset::rename::split_name;
 use crate::processing::processors::image::{Semantic, guess_semantic_from_name, resolution};
+use crate::resources::geometry::mesh::MAX_PRIMITIVE_LODS;
 
 /// The `ImportPlan` struct is one asset a drop makes, with what comes with it, so a tool can show it and let the user
 /// change it. [`AssetManager::check_drop`] makes the plans, and [`AssetManager::import_plan`] carries one out.
@@ -14,7 +15,6 @@ pub struct ImportPlan {
 	/// name from different folders apart.
 	pub(super) folder: String,
 	pub(super) levels: Vec<(String, bool)>,
-	pub(super) pattern: Option<String>,
 	pub(super) slots: Vec<TextureSlot>,
 	/// The model's name without its detail level, which its textures' names start with.
 	base: String,
@@ -156,8 +156,8 @@ pub fn fit_textures(parameters: &[&str], images: &[PathBuf]) -> Vec<(usize, Path
 	maps.iter().enumerate().filter_map(fit).collect()
 }
 
-/// Returns whether this format supports editable material bindings.
-pub(crate) fn is_model(path: &Path) -> bool {
+/// Whether `path` is a model, whose materials can be bound to variants.
+pub fn is_model(path: &Path) -> bool {
 	is_any(path, &["fbx", "glb", "gltf", "obj"])
 }
 
@@ -307,12 +307,9 @@ fn siblings(file: PathBuf, files: Option<&[PathBuf]>) -> std::io::Result<ImportP
 	}
 	images.retain(|image| is_texture(image));
 	images.sort_unstable();
-	if let Some((_, marker, _)) = lod
-		&& levels.len() > 1
-	{
+	if levels.len() > 1 {
 		levels.sort_unstable();
 		if !levels.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-			found.pattern = Some(format!("{{name}}{marker}{{level}}"));
 			found.file.set_file_name(&levels[0].1);
 			found.levels = levels.into_iter().skip(1).map(|(_, name)| (name, true)).collect();
 		}
@@ -383,6 +380,13 @@ impl AssetManager {
 				path.display()
 			));
 		}
+		// A model dropped on its own may bring files the user didn't mean to add, so it's also offered without them.
+		let alone = match &results[..] {
+			[(_, Ok((_, plan)))] if !zipped && is_model(path) && plan.has_related(path) => {
+				self.review(ImportPlan::single(path.to_owned()), &mut source).await.ok()
+			}
+			_ => None,
+		};
 		let root = common_folder(results.iter().map(|(file, _)| file.as_path())).unwrap_or_default();
 		for (file, result) in &mut results {
 			if let Ok((_, plan)) = result
@@ -392,7 +396,11 @@ impl AssetManager {
 				plan.folder = joined(folder) + "/";
 			}
 		}
-		Ok(DropCheck { assets: results, files })
+		Ok(DropCheck {
+			assets: results,
+			alone,
+			files,
+		})
 	}
 }
 
@@ -403,7 +411,6 @@ impl ImportPlan {
 			archive: None,
 			folder: String::new(),
 			levels: Vec::new(),
-			pattern: None,
 			slots: Vec::new(),
 			base: String::new(),
 			shared: None,
@@ -435,6 +442,30 @@ impl ImportPlan {
 		&self.levels
 	}
 
+	/// Whether the plan adds more than the model `dropped` and the files it names.
+	fn has_related(&self, dropped: &Path) -> bool {
+		self.file != dropped || !self.levels.is_empty() || self.slots.iter().any(|slot| !slot.matches.is_empty())
+	}
+
+	/// The name of the file that holds each coarser detail level, from level 1, or `None` for a level that doesn't come
+	/// with the model. A level's number is its file's less the model's.
+	pub(super) fn level_names(&self) -> Vec<Option<&str>> {
+		let number = |name: &str| {
+			let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+			level(stem).and_then(|(_, _, digits)| digits.parse::<usize>().ok())
+		};
+		let mut names = Vec::new();
+		let Some(first) = number(name_of(&self.file)) else { return names };
+		for (name, _) in self.levels.iter().filter(|(_, included)| *included) {
+			// No model has levels past the most a primitive holds.
+			if let Some(at) = number(name).map(|number| number - first).filter(|at| *at < MAX_PRIMITIVE_LODS) {
+				names.resize(at, None);
+				names[at - 1] = Some(name.as_str());
+			}
+		}
+		names
+	}
+
 	/// Changes whether the level at `index` comes with the model.
 	pub fn toggle_level(&mut self, index: usize) {
 		if let Some((_, included)) = self.levels.get_mut(index) {
@@ -442,9 +473,14 @@ impl ImportPlan {
 		}
 	}
 
-	/// The name its file gets in the project, such as `chair.glb`.
+	/// The name its file gets in the project, such as `chair.glb`, or `chair.mesh.bead` when it brings detail levels.
 	pub fn name(&self) -> String {
-		self.named(name_of(&self.file))
+		let file = self.named(name_of(&self.file));
+		if self.level_names().is_empty() {
+			file
+		} else {
+			format!("{}.{MESH_FILE_ASSET_TYPE}", split_name(&file).1)
+		}
 	}
 
 	/// Gives it another name, without the extension; see [`split_name`]. Its detail levels take the name too.
@@ -522,19 +558,8 @@ impl ImportPlan {
 				chosen: None,
 				asks: false,
 			};
-			let long = format!("{}_{material}", self.base);
 			for image in &self.images {
-				let name = name_of(image);
-				// An image named after the whole model fits its material only when there's just one to take it.
-				let whole = || {
-					let [_] = plain else { return None };
-					texture(name, &self.base).or_else(|| {
-						let id = self.shared.as_ref()?;
-						let (size, _) = name.strip_prefix(id.as_str())?.strip_prefix('_')?.split_once('_')?;
-						resolution(size).then(|| texture(name, id))?
-					})
-				};
-				let Some(role) = texture(name, material).or_else(|| texture(name, &long)).or_else(whole) else {
+				let Some(role) = self.role(material, plain.len() == 1, name_of(image)) else {
 					continue;
 				};
 				match slots.iter_mut().find(|slot| slot.role == role) {
@@ -566,6 +591,55 @@ impl ImportPlan {
 			slots.sort_by_key(|slot| ORDER.iter().position(|role| *role == slot.role));
 			self.slots.extend(slots);
 		}
+	}
+
+	/// The role that the image called `name` has for `material`, or `None` when its name doesn't fit. An image named
+	/// after the whole model fits only the `sole` material without textures.
+	fn role(&self, material: &str, sole: bool, name: &str) -> Option<&'static str> {
+		let whole = || {
+			texture(name, &self.base).or_else(|| {
+				let id = self.shared.as_ref()?;
+				let (size, _) = name.strip_prefix(id.as_str())?.strip_prefix('_')?.split_once('_')?;
+				resolution(size).then(|| texture(name, id))?
+			})
+		};
+		texture(name, material)
+			.or_else(|| texture(name, &format!("{}_{material}", self.base)))
+			.or_else(|| sole.then(whole)?)
+	}
+
+	/// The maps a material goes without because each detail level has its own, such as `Rock_Normal_LOD0.png`: the
+	/// material, the map's role, and the first such image.
+	///
+	/// A material draws every level with the same maps, so none of these is chosen. Show them to the user, who can
+	/// [choose](Self::choose) one for all the levels.
+	pub fn level_maps(&self) -> Vec<(&str, &'static str, &Path)> {
+		let mut materials: Vec<&str> = self.slots.iter().map(TextureSlot::material).collect();
+		materials.dedup();
+		let mut maps: Vec<(&str, &'static str, &Path)> = Vec::new();
+		for &material in &materials {
+			// A packed map fills the roles of the maps in it.
+			let filled = |role: &str| {
+				self.chosen().any(|(slot, _)| {
+					slot.material == material
+						&& (slot.role == role
+							|| slot.role == "packed" && ["roughness", "metalness", "occlusion"].contains(&role))
+				})
+			};
+			for image in &self.images {
+				let Some((stem, extension)) = name_of(image).rsplit_once('.') else {
+					continue;
+				};
+				let Some((name, ..)) = level(stem) else { continue };
+				if let Some(role) = self.role(material, materials.len() == 1, &format!("{name}.{extension}"))
+					&& !filled(role)
+					&& !maps.iter().any(|(of, known, _)| *of == material && *known == role)
+				{
+					maps.push((material, role, image));
+				}
+			}
+		}
+		maps
 	}
 
 	/// Each filled slot with its image.

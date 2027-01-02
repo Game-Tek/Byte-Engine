@@ -1,5 +1,5 @@
 use super::*;
-use crate::asset::{handler::implementations::models::model_holds, import::Outline};
+use crate::asset::{handler::implementations::models::{fbx::FBXAssetHandler, model_holds}, import::Outline};
 
 /// The `GLTFAssetHandler` struct provides the glTF boundary used to bake renderable meshes, skeletal clips, materials, and images.
 ///
@@ -193,7 +193,7 @@ fn select_gltf_nodes<'a>(
 ) -> Result<GltfSelection<'a>, LoadErrors> {
 	match part {
 		Some(name) => GltfSelection::part(gltf, graph, name).map_err(|problem| {
-			mesh_part_error(context, url, format_args!("its model's node '{name}' can't be a part: {problem}"))
+			mesh_file_error(context, url, format_args!("its model's node '{name}' can't be a part: {problem}"))
 		}),
 		None => Ok(GltfSelection::scenes(gltf)),
 	}
@@ -254,7 +254,7 @@ async fn store_gltf_hull(
 
 impl AssetHandler for GLTFAssetHandler {
 	fn can_handle(&self, r#type: &str) -> bool {
-		r#type == "gltf" || r#type == "glb" || r#type.eq_ignore_ascii_case(MESH_PART_ASSET_TYPE)
+		r#type == "gltf" || r#type == "glb" || r#type.eq_ignore_ascii_case(MESH_FILE_ASSET_TYPE)
 	}
 
 	fn imports(&self) -> &'static [&'static str] {
@@ -306,7 +306,7 @@ impl AssetHandler for GLTFAssetHandler {
 	}
 
 	fn classes(&self, r#type: &str) -> &'static [&'static str] {
-		if r#type.eq_ignore_ascii_case(MESH_PART_ASSET_TYPE) {
+		if r#type.eq_ignore_ascii_case(MESH_FILE_ASSET_TYPE) {
 			return &["Mesh"];
 		}
 		// The file's content and its `default_resource` setting decide which.
@@ -333,11 +333,11 @@ impl AssetHandler for GLTFAssetHandler {
 
 		let asset_id = ResourceId::new(base.as_ref());
 
-		// A mesh part names the glTF to read. Every other asset is the glTF.
-		let part = if asset_id.get_asset_type().eq_ignore_ascii_case(MESH_PART_ASSET_TYPE) {
+		// A mesh file names the model to read. Every other asset is the glTF.
+		let file = if asset_id.get_asset_type().eq_ignore_ascii_case(MESH_FILE_ASSET_TYPE) {
 			let manifest = context.resolve(asset_id).await?;
-			Some(MeshPart::parse(asset_id, &manifest).map_err(|cause| {
-				mesh_part_error(
+			Some(MeshFile::parse(asset_id, &manifest).map_err(|cause| {
+				mesh_file_error(
 					&context,
 					asset_id,
 					format_args!("its file is invalid. The most likely cause is {cause}. Fix the field."),
@@ -346,29 +346,22 @@ impl AssetHandler for GLTFAssetHandler {
 		} else {
 			None
 		};
-		let source_id = part.as_ref().map_or(asset_id, |part| ResourceId::new(&part.source));
+		if let Some(file) = file.as_ref().filter(|file| file.node.is_none()) {
+			let fbx = FBXAssetHandler::default().with_lightmap_uvs(self.lightmap_uvs);
+			return fbx.bake_model(context, url, Some(file)).await;
+		}
+		let source_id = file.as_ref().map_or(asset_id, |file| ResourceId::new(&file.source));
 
 		let data = context.resolve(source_id).await.inspect_err(|error| {
-			if part.is_some() && error.blames_source() {
-				mesh_part_error(
-					&context,
-					asset_id,
-					format_args!(
-						"its model '{}' can't be read. The most likely cause is a model that was moved, renamed, or deleted. Set `source` to the model's path from the part's folder.",
-						source_id.as_ref()
-					),
-				);
+			if file.is_some() && error.blames_source() {
+				mesh_file_missing(&context, asset_id, source_id, "source");
 			}
 		})?;
 		let mut spec = context.load_sidecar(source_id).await?;
-		if let Some(part) = &part {
-			let settings = part.settings.clone();
-			spec = Some(match spec {
-				Some(spec) => crate::asset::storage_backend::merge_bead(spec, settings),
-				None => settings,
-			});
+		if let Some(file) = &file {
+			spec = Some(file.settings_over(spec));
 		}
-		let part = part.as_ref().map(|part| part.node.as_str());
+		let part = file.as_ref().and_then(|file| file.node.as_deref());
 
 		// Arena-backed source bytes borrow the bake allocator, so parsing stays in this task instead of crossing a thread
 		// boundary.

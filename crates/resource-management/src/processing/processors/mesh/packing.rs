@@ -348,15 +348,16 @@ impl MeshProcessorSession {
 				});
 			}
 		}
-		let errors = std::iter::once(0.0).chain(coarser_levels.iter().map(|level| level.error));
+		let origins = std::iter::once((0.0, true)).chain(coarser_levels.iter().map(|level| (level.error, !level.generated)));
 		let lods = levels
 			.iter()
-			.zip(errors)
+			.zip(origins)
 			.zip(&vertex_counts)
-			.map(|((meshlets, error), &vertex_count)| PrimitiveLod {
+			.map(|((meshlets, (error, authored)), &vertex_count)| PrimitiveLod {
 				meshlet_count: meshlets.len() as u32,
 				vertex_count,
 				error,
+				authored,
 			})
 			.collect();
 

@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
+use resource_management::asset::handler::implementations::models::gltf::MESH_FILE_ASSET_TYPE;
 
 use super::resource_panels::list;
 use super::resource_field::resource_group;
@@ -424,7 +424,7 @@ async fn footer(ctx: &mut EvaluationContext<Shell>, width: f32) {
 				let id = shell.layers.mesh().map_or("", |mesh| mesh.id.as_str());
 				let file = id.rsplit('/').next().unwrap_or(id);
 				// A part's own file holds its settings.
-				let part = file.ends_with(MESH_PART_ASSET_TYPE);
+				let part = file.ends_with(MESH_FILE_ASSET_TYPE);
 				format!("{file}{}", if part { "" } else { ".bead" })
 			})
 			.await;

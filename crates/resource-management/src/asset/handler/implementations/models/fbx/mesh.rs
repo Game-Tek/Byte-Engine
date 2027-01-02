@@ -863,8 +863,8 @@ fn push_with_authored_levels(
 			&mut level_remapped,
 		);
 		if level_remapped.ends.is_empty() {
-			notes.info.push(format!(
-				"Authored level '{}' has no triangles left for material '{name}' once its degenerate polygons are culled, so the authored levels end before it.",
+			notes.warnings.push(format!(
+				"The bake generates the levels from '{}' on for material '{name}', because that file draws no triangles with it. The most likely cause is faces without an area. Clean up the mesh and export the file again.",
 				file.id
 			));
 			break;
@@ -957,22 +957,22 @@ fn authored_level_chain<'scene, 'a>(
 	{
 		let level_instances = fbx_mesh_instances(level_scene).count();
 		let Some((node, mesh)) = fbx_mesh_instances(level_scene).next().filter(|_| level_instances == 1) else {
-			notes.info.push(format!(
-				"Authored level '{id}' holds {level_instances} mesh instances instead of one, so the authored levels end before it."
+			notes.warnings.push(format!(
+				"The bake generates level {level} and the coarser ones, because '{id}' holds {level_instances} mesh instances. The most likely cause is an export of several objects. Join them into one mesh, as in the model, and export the file again."
 			));
 			break;
 		};
 		let context = FbxMeshImportContext::new(node, mesh, None, None, None, None)?;
 		let names = visible_part_names(&context);
 		if names != base_names {
-			notes.info.push(format!(
-				"Authored level '{id}' uses the materials {names:?} instead of the model's {base_names:?}, so the authored levels end before it."
+			notes.warnings.push(format!(
+				"The bake generates level {level} and the coarser ones, because '{id}' uses the materials {names:?} instead of {base_names:?}. The most likely cause is a material that was renamed or removed in that file. Give it the finer levels' materials and export it again."
 			));
 			break;
 		}
 		if vertex_streams(mesh) != vertex_streams(base.mesh) {
-			notes.info.push(format!(
-				"Authored level '{id}' stores other vertex streams than the model, so the authored levels end before it."
+			notes.warnings.push(format!(
+				"The bake generates level {level} and the coarser ones, because '{id}' stores other vertex properties than the model. The most likely cause is a file exported without the model's normals, UVs, or colors, or with more of them. Export it with the same settings as the model."
 			));
 			break;
 		}

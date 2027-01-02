@@ -397,14 +397,25 @@ development builds, on macOS, Windows, and Wayland. For every format you can add
 4. Click where it goes. Press Escape instead to leave it out of the scene; it stays in your project, and Cmd+A lists it.
 
 The editor copies each model with the files it names and the images that match its materials, so you only need to drop
-the model. To change something first, use the other rows. The palette shows only those that apply:
+the model. When you drop a single model that has such images, or [detail levels](/docs/reference/assets#authored-detail-levels)
+in files of their own, beside it, the palette first asks what you want:
+
+- **Import with related files** brings them along, and says how many there are.
+- **Import only this file** brings the file you dropped and the files it names, and nothing else.
+
+A model with detail levels of its own, such as `rock_LOD0.fbx` and `rock_LOD1.fbx`, becomes one mesh, `rock.mesh.bead`.
+The palette lists that mesh instead of the FBX files it's made of, which stay beside it in your asset folder. To see
+where each level comes from, open the mesh: its totals name the file, or say **Generated** for a
+level the engine made and **Not used** beside a file the mesh couldn't take.
+
+To change something first, use the other rows. The palette shows only those that apply:
 
 | Row | What it does |
 | --- | --- |
 | **Import and open settings** | Adds the model and opens its [settings](#change-a-models-settings) in a window, without placing it. |
 | **Change folder** | Changes the folder the files go in, which the row names. To make a new one, type its path, such as `props/kitchen`, and pick the **New folder** row. The editor offers the same folder next time. |
 | **Change name** | Changes the name the asset gets in your project. Type the new name and press Enter. |
-| **See details** | Shows the image each material map uses, and the detail levels. Pick a map to use another image. |
+| **See details** | Shows the image each material map uses, and the detail levels. Pick a map to use another image. The row says when a material goes without a map because each detail level has its own, such as `Rock_Normal_LOD0.png`. A material draws every level with the same maps, so pick one of them. |
 | **Choose the … map** | Asks which image to use when several match and their names don't tell which is right. Importing waits for your answer. |
 | **See files left out** | Lists the files that no asset uses. |
 | **See files that can't be imported** | Lists the files with a problem. Pick one to see what's wrong. |
@@ -495,7 +506,7 @@ Export the model again and its parts follow, as long as their nodes keep their n
 shares its name, and one that's skinned can't be parts, and the list says which it is. Only glTF models have parts, so
 export an FBX as `.glb` to make some. A part has settings of its own:
 open its window to change them. What it doesn't set comes from the model. See
-[Mesh parts](/docs/reference/assets/mesh-parts).
+[Mesh files](/docs/reference/assets/mesh-parts).
 
 ## Add a panel for your entities
 

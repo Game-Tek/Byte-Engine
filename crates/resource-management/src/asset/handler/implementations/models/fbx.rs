@@ -575,6 +575,38 @@ mod tests {
 	}
 
 	#[r#async::test]
+	async fn a_mesh_file_draws_its_levels_with_the_materials_their_files_bring() {
+		let mut asset_manager = fbx_asset_manager(&[
+			("fine.fbx", LEAF_LOD0_FBX),
+			("coarse.fbx", LEAF_LOD1_FBX),
+			("billboard.fbx", LEAF_LOD2_FBX),
+			(
+				"leaf.mesh.bead",
+				br#"{ "source": "fine.fbx", "levels": ["coarse.fbx", "billboard.fbx"] }"#,
+			),
+			("gap.mesh.bead", br#"{ "source": "fine.fbx", "levels": [null, "coarse.fbx"] }"#),
+			("lost.mesh.bead", br#"{ "source": "fine.fbx", "levels": ["moved.fbx"] }"#),
+		]);
+		asset_manager.add_asset_handler(crate::asset::handler::implementations::GLTFAssetHandler::default());
+		let mesh: Link<MeshModel> = asset_manager.bake_if_not_exists("leaf.mesh.bead").await.unwrap();
+		let mesh = stored_model::<MeshModel>(&asset_manager, &mesh);
+		assert_eq!(mesh.primitives.len(), 2, "the billboard takes over from the leaf");
+		assert!(mesh.primitives.iter().any(|primitive| primitive.lods.len() == 2));
+		assert!(mesh.primitives.iter().flat_map(|primitive| &primitive.lods).all(|level| level.authored));
+		let materials: Vec<_> = mesh.materials.iter().map(|material| material.id().as_ref().to_owned()).collect();
+		assert!(materials.iter().any(|id| id.contains("Billboard")), "{materials:?}");
+		for material in &materials {
+			asset_manager.rebuild(material).await.unwrap();
+		}
+
+		let mesh: Link<MeshModel> = asset_manager.bake_if_not_exists("gap.mesh.bead").await.unwrap();
+		let mesh = stored_model::<MeshModel>(&asset_manager, &mesh);
+		assert_eq!(mesh.primitives[0].lods.last().map(|level| (level.vertex_count, level.authored)), Some((4, true)));
+
+		assert!(asset_manager.bake("lost.mesh.bead").await.is_err(), "a file it lists is missing");
+	}
+
+	#[r#async::test]
 	async fn a_material_from_a_detail_level_file_is_made_current_through_its_model() {
 		let next_run = |am| next_run_with(am, FBXAssetHandler::default());
 		let asset_manager = fbx_asset_manager(&[

@@ -1,73 +1,121 @@
 use super::*;
 
-/// The reference page of mesh part assets, relative to the documentation site.
-const MESH_PARTS_DOCS_PATH: &str = "reference/assets/mesh-parts";
+/// The reference page of mesh files, relative to the documentation site.
+const MESH_FILES_DOCS_PATH: &str = "reference/assets/mesh-parts";
 
-/// The asset type of a mesh part: a file that names one node of a model.
-pub const MESH_PART_ASSET_TYPE: &str = "mesh.bead";
+/// The asset type of a mesh file, which makes a mesh of one node of a glTF or of an FBX with its detail levels.
+pub const MESH_FILE_ASSET_TYPE: &str = "mesh.bead";
 
-/// The model settings a part may replace. The others, such as `asset` and `images`, belong to the model, whose
-/// materials and images every part shares.
-const PART_SETTINGS: [&str; 5] = ["lods", "precision", "lightmap_uvs", "impostor", "hulls"];
+/// The source settings a mesh file may replace. The others, such as `images`, belong to the source, whose images every
+/// mesh made of it shares.
+const MESH_FILE_SETTINGS: [&str; 5] = ["lods", "precision", "lightmap_uvs", "impostor", "hulls"];
 
-/// The `MeshPart` struct tells a bake which node of which model a `.mesh.bead` asset stands for.
-pub(crate) struct MeshPart {
+/// The `MeshFile` struct tells a bake what a `.mesh.bead` asset makes its mesh of: one node of a glTF, which is a mesh
+/// part, or an FBX with the files of its coarser detail levels.
+pub(crate) struct MeshFile {
 	/// The model's asset ID.
 	pub(crate) source: String,
-	/// The name of the node the mesh is made of, with everything under it.
-	pub(crate) node: String,
-	/// The settings the part replaces, to merge over the model's.
+	/// The name of the glTF node the mesh is made of, with everything under it. `None` for a whole FBX.
+	pub(crate) node: Option<String>,
+	/// The asset ID of the FBX that holds each coarser detail level, from level 1, or `None` for one the bake fills.
+	pub(crate) levels: Vec<Option<String>>,
+	/// The settings the file replaces, to merge over the source's.
 	pub(crate) settings: serde_json::Value,
 }
 
-impl MeshPart {
-	/// Reads the part asset `id` from its bytes. The error is the likely cause, for the caller's message.
+impl MeshFile {
+	/// Reads the mesh file `id` from its bytes. The error is the likely cause, for the caller's message.
 	pub(crate) fn parse(id: ResourceId<'_>, manifest: &[u8]) -> Result<Self, String> {
 		let text = std::str::from_utf8(manifest).map_err(|_| "a file that isn't UTF-8 text".to_string())?;
 		let fields = json5::from_str(text).map_err(|error| format!("a JSON5 mistake: {error}"))?;
 		Self::from_fields(id, fields)
 	}
 
-	/// Reads the part asset `id` from the `fields` of its file, as [`Self::parse`] does.
+	/// Reads the mesh file `id` from the `fields` of its file, as [`Self::parse`] does.
 	pub(crate) fn from_fields(
 		id: ResourceId<'_>,
 		mut fields: serde_json::Map<String, serde_json::Value>,
 	) -> Result<Self, String> {
 		fields.remove("$schema");
 
-		let mut name = |field: &str| match fields.remove(field) {
+		let name = |fields: &mut serde_json::Map<String, serde_json::Value>, field: &str| match fields.remove(field) {
 			Some(serde_json::Value::String(name)) if !name.is_empty() => Ok(name),
 			_ => Err(format!("a missing or empty `{field}`")),
 		};
-		let source = id.resolve_relative(&name("source")?);
-		let node = name("node")?;
-
-		if !matches!(ResourceId::new(&source).get_asset_type(), "gltf" | "glb") {
-			return Err(format!("a `source`, '{source}', that isn't a `.gltf` or `.glb` file"));
+		let source = id.resolve_relative(&name(&mut fields, "source")?);
+		let fbx = is_fbx(&source);
+		if !fbx && !matches!(ResourceId::new(&source).get_asset_type(), "gltf" | "glb") {
+			return Err(format!("a `source`, '{source}', that isn't a `.gltf`, `.glb`, or `.fbx` file"));
 		}
-		if let Some(unknown) = fields.keys().find(|key| !PART_SETTINGS.contains(&key.as_str())) {
+		let node = if fbx { None } else { Some(name(&mut fields, "node")?) };
+		let levels = match fields.remove("levels").filter(|_| fbx) {
+			None => Vec::new(),
+			Some(levels) => <Vec<Option<String>> as serde::Deserialize>::deserialize(levels)
+				.ok()
+				.filter(|levels| levels.iter().flatten().all(|level| is_fbx(level)))
+				.ok_or("a `levels` that isn't an array of `.fbx` paths and `null`s")?
+				.into_iter()
+				.map(|level| level.map(|level| id.resolve_relative(&level)))
+				.collect(),
+		};
+		// The parts of a glTF share its materials. An FBX has one mesh file, which can bind them itself.
+		let known = |key: &str| MESH_FILE_SETTINGS.contains(&key) || (fbx && key == "asset");
+		if let Some(unknown) = fields.keys().find(|key| !known(key)) {
 			return Err(format!(
-				"the key `{unknown}`, which a part can't set; materials and images are set on its model"
+				"the key `{unknown}`, which a mesh file of '{source}' can't set; what isn't its own is set on its source"
 			));
 		}
 
 		Ok(Self {
 			source,
 			node,
+			levels,
 			settings: serde_json::Value::Object(fields),
 		})
 	}
+
+	/// Merges the file's settings over those of its source.
+	pub(crate) fn settings_over(&self, source: Option<serde_json::Value>) -> serde_json::Value {
+		match source {
+			Some(source) => crate::asset::storage_backend::merge_bead(source, self.settings.clone()),
+			None => self.settings.clone(),
+		}
+	}
+
+	/// The files that are only part of this mesh, by their asset IDs: an FBX with its detail levels. A glTF is a mesh of
+	/// its own too, so a part has none.
+	pub(crate) fn into_parts(self) -> impl Iterator<Item = String> {
+		let source = self.node.is_none().then_some(self.source);
+		source.into_iter().chain(self.levels.into_iter().flatten())
+	}
 }
 
-/// Logs why the part `url` can't bake and returns the error the bake fails with. `problem` holds the statement's
+/// Whether `id` names an FBX.
+fn is_fbx(id: &str) -> bool {
+	ResourceId::new(id).get_asset_type().eq_ignore_ascii_case("fbx")
+}
+
+/// Logs why the mesh file `url` can't bake and returns the error the bake fails with. `problem` holds the statement's
 /// detail, the likely cause, and the suggestion.
-pub(crate) fn mesh_part_error(context: &BakeContext<'_>, url: ResourceId<'_>, problem: impl std::fmt::Display) -> LoadErrors {
+pub(crate) fn mesh_file_error(context: &BakeContext<'_>, url: ResourceId<'_>, problem: impl std::fmt::Display) -> LoadErrors {
 	context.error(format_args!(
-		"Mesh part '{}' can't bake: {problem} See {}.",
+		"Mesh file '{}' can't bake: {problem} See {}.",
 		url.as_ref(),
-		crate::online_docs_url(MESH_PARTS_DOCS_PATH)
+		crate::online_docs_url(MESH_FILES_DOCS_PATH)
 	));
 	LoadErrors::FailedToProcess
+}
+
+/// Logs that the mesh file `url` can't bake because the `model` its `field` names can't be read.
+pub(crate) fn mesh_file_missing(context: &BakeContext<'_>, url: ResourceId<'_>, model: ResourceId<'_>, field: &str) {
+	mesh_file_error(
+		context,
+		url,
+		format_args!(
+			"its model '{}' can't be read. The most likely cause is a model that was moved, renamed, or deleted. Set `{field}` to the model's path from the mesh file's folder.",
+			model.as_ref()
+		),
+	);
 }
 
 /// The `PartProblem` enum says why a node of a model can't be a mesh part, as [`ModelNode::problem`] reports it.

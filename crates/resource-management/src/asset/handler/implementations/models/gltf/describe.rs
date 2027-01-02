@@ -226,8 +226,9 @@ fn describe_gltf(
 					images: imported
 						.images
 						.into_iter()
-						.map(|i| {
-							generated_gltf_image_id(source_id, i, gltf.images().nth(i as usize).and_then(|image| image.name()))
+						.map(|(name, i)| {
+							let image = gltf.images().nth(i as usize);
+							(name, generated_gltf_image_id(source_id, i, image.and_then(|image| image.name())))
 						})
 						.collect(),
 				});

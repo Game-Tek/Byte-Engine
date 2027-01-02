@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Search the primitives and parts of a mesh in the [editor](docs/use/editor.mdx#edit-the-scene). The list on the left of a mesh's window now looks and works as the scene list does: press / or click the field under it to find a primitive by its material or number, and click a row to see its counts. The detail level slider has its name, **LOD**, at its left.
+- An imported glTF or FBX material names its [texture parameters](docs/reference/assets/index.mdx#texture-parameters) after the maps they hold, such as `base_color` and `normal`, so textures you drop on its variant's window find them. Breaking: they were `material_texture_0` and so on, so import such models again, or rename the parameters in their `.bema` variants.
 - A glTF or GLB model bakes whatever the scale of its nodes. Nodes scaled below about 0.005 used to fail the whole model.
 - A glTF or GLB model that fails to bake or import now says why: the parser's own error with the text around it, and the name of the node, mesh, or image at fault. It used to report only that the bake failed, or to name only the file.
 - Put a character's hand on [a point in the world](docs/use/animation.mdx#reach-for-something), such as a door knob, with `AnimationGraphBuilder::reach`. It solves inverse kinematics for a limb of two bones on top of whatever plays. Breaking: `AnimationGraphPlayer::set_orientation` is now `set_transform`, and `AimNodeNotDescendant` is `ChainNodeNotDescendant`.

@@ -3,8 +3,10 @@
 //! profile), and IES profile field for the entity drawer. Every row stands on the drawer's label and control columns,
 //! so its value ends where the other rows' values do.
 
+use super::resource_field::resource_group;
 use super::{
-	ROW_LABEL_WIDTH, Shell, ShellAction, docs, model_settings, setting_field, setting_field_with_caption, typing,
+	FIELD_KEY_WIDTH, ROW_LABEL_WIDTH, Shell, ShellAction, docs, model_settings, setting_field, setting_field_with_caption,
+	shared, typing,
 };
 use crate::editor::interaction::bindings::Key as HeldKey;
 use crate::editor::kit;
@@ -18,6 +20,7 @@ use crate::editor::views::fields::{
 	kelvin_swatch, kelvin_to_t, light_color, light_hex, light_hs, light_ies_profile, light_swatch, set_light_color,
 	set_light_hex, set_light_hs, set_light_ies_profile, set_light_kelvin, t_to_kelvin,
 };
+use crate::editor::views::palette::{Kind, resource_name};
 use crate::rendering::{LightColor, Pointer};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
@@ -134,7 +137,7 @@ async fn color_controls(ctx: &mut EvaluationContext<Shell>, width: f32) {
 		})
 		.await;
 	let select_width = model_settings::CONTROL_WIDTH - SWATCH_WIDTH - SWATCH_GAP;
-	let mut mode_select = kit::Select::declare(&mut control, "mode", select_width, |c| c.label("Color mode")).await;
+	let mut mode_select = kit::Select::declare(&mut control, "mode", select_width, true, |c| c.label("Color mode")).await;
 
 	let mut rows_slot: Option<EvaluationContext<Shell>> = None;
 	let mut rows_state: Option<(ColorMode, bool)> = None;
@@ -326,7 +329,7 @@ async fn palette_row(ctx: &mut EvaluationContext<Shell>, width: f32) {
 		label_width(width),
 	)
 	.await;
-	let mut select = kit::Select::declare(&mut line, "select", model_settings::CONTROL_WIDTH, |c| {
+	let mut select = kit::Select::declare(&mut line, "select", model_settings::CONTROL_WIDTH, true, |c| {
 		c.label("Project palette")
 	})
 	.await;
@@ -720,7 +723,7 @@ async fn intensity_unit_row(ctx: &mut EvaluationContext<Shell>, width: f32, allo
 		label_width(width),
 	)
 	.await;
-	let mut select = kit::Select::declare(&mut line, "unit", model_settings::CONTROL_WIDTH, |c| {
+	let mut select = kit::Select::declare(&mut line, "unit", model_settings::CONTROL_WIDTH, true, |c| {
 		c.label("Intensity unit")
 	})
 	.await;
@@ -768,6 +771,12 @@ async fn intensity_unit_row(ctx: &mut EvaluationContext<Shell>, width: f32, allo
 	}
 }
 
+/// The IES profile all the selected lights use.
+fn profile(shell: &Shell) -> Option<&str> {
+	let lights = shell.selected_entities().filter_map(|entity| entity.light.as_ref());
+	shared(lights.map(light_ies_profile))
+}
+
 /// Editable IES profile resource ID row shown when the selected light(s) use an IES profile.
 async fn ies_profile_row(ctx: &mut EvaluationContext<Shell>, width: f32) {
 	let mut line = docs::labelled_row(
@@ -778,23 +787,15 @@ async fn ies_profile_row(ctx: &mut EvaluationContext<Shell>, width: f32) {
 		label_width(width),
 	)
 	.await;
-	let mut field = kit::Field::declare(
-		&mut line,
-		"well",
-		model_settings::CONTROL_WIDTH,
-		true,
-		TextRole::Value,
-		None,
-		|c| c.label("IES profile"),
-	)
+	const LABEL: &str = "IES profile";
+	let width = model_settings::CONTROL_WIDTH;
+	let mut group = resource_group(&mut line, width, LABEL, Kind::Texture, profile).await;
+	let room = width - FIELD_KEY_WIDTH;
+	let mut field = kit::Field::declare(&mut group, "well", room, false, TextRole::Value, None, |c| {
+		c.width(Sizing::fill()).label(LABEL)
+	})
 	.await;
-	let mut current = ctx.proactive(|shell: &Shell| {
-		let mut lights = shell.selected_entities().filter_map(|e| e.light.as_ref());
-		let first = light_ies_profile(lights.next()?)?.to_owned();
-		lights
-			.all(|light| light_ies_profile(light) == Some(first.as_str()))
-			.then_some(first)
-	});
+	let mut current = ctx.proactive(|shell: &Shell| profile(shell).map(|id| resource_name(id).to_owned()));
 	loop {
 		let clicked = select! {
 			_ = field.clicked() => true,

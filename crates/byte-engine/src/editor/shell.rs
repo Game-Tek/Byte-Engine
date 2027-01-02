@@ -7,7 +7,6 @@
 
 mod changes_view;
 mod graph_view;
-mod asset_row;
 mod docs;
 mod gym_view;
 mod hint_bar;
@@ -20,6 +19,7 @@ mod model_parts;
 mod model_settings;
 mod panels;
 mod preview_view;
+mod resource_field;
 mod resource_panels;
 mod scene_list;
 mod texture_view;
@@ -29,12 +29,12 @@ mod variant_view;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use asset_row::{AssetRow, asset_row};
 pub(crate) use loading_view::Dropping;
 pub use panels::{Button, Label, Panel};
 pub(crate) use panels::{Mount, Registration};
 pub(crate) use resource_panels::{fits, open_room};
 
+use resource_field::{ResourceRow, resource_row};
 use crate::core::handle::Handle;
 use crate::editor::import::Answer;
 use crate::editor::interaction::bindings::Key as HeldKey;
@@ -795,11 +795,13 @@ async fn marquee_overlay(ctx: &mut EvaluationContext<Shell>) {
 }
 
 /// Floating reddish glass pill saying "Locked" that scales in from the cursor hotspot on click, follows the hidden
-/// cursor while held and for a short beat after release, then scales back out so the system cursor returns cleanly.
+/// cursor while held, and scales back out on release, or once a quick click left time to read it, so the system cursor
+/// returns cleanly.
 async fn locked_notice_overlay(ctx: &mut EvaluationContext<Shell>) {
 	const WIDTH: f32 = 64.0;
 	const HEIGHT: f32 = 24.0;
-	const HOLD: std::time::Duration = std::time::Duration::from_millis(450);
+	/// How long it shows after the press at least, so a quick click leaves time to read it.
+	const SHORTEST: std::time::Duration = std::time::Duration::from_millis(300);
 
 	let scale_transform = |shown: f32| {
 		let scale = 0.15 + 0.85 * shown;
@@ -836,9 +838,10 @@ async fn locked_notice_overlay(ctx: &mut EvaluationContext<Shell>) {
 
 	let mut notice = ctx.proactive(|shell: &Shell| shell.locked_notice);
 	let mut active_pulse: Option<u64> = None;
+	let mut pressed_at = Instant::now();
 	let mut showing = false;
 	let mut waiting_hide = false;
-	// When the beat after the release ends. It's a time rather than a wait, since each move of the pointer changes the
+	// When it leaves, once the button is released. It's a time rather than a wait, since each move of the pointer changes the
 	// notice, and a wait started over by every move would never end while the pointer moves.
 	let mut hides_at: Option<Instant> = None;
 
@@ -865,6 +868,7 @@ async fn locked_notice_overlay(ctx: &mut EvaluationContext<Shell>) {
 				.await;
 				if active_pulse != Some(next.pulse) {
 					active_pulse = Some(next.pulse);
+					pressed_at = Instant::now();
 					showing = true;
 					waiting_hide = false;
 					hides_at = None;
@@ -874,7 +878,7 @@ async fn locked_notice_overlay(ctx: &mut EvaluationContext<Shell>) {
 						.await;
 				}
 				if !next.held {
-					hides_at.get_or_insert_with(|| Instant::now() + HOLD);
+					hides_at.get_or_insert(pressed_at + SHORTEST);
 				}
 			}
 			Step::Changed(None) => {
@@ -2440,7 +2444,15 @@ async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> Ev
 		block
 			.rows
 			.element("decal_material")
-			.component(async |ctx| asset_row(ctx, DECAL_MATERIAL).await)
+			.component(async |ctx| {
+				resource_row(
+					ctx,
+					DECAL_MATERIAL,
+					|shell| shared(shell.selected_entities().map(|entity| entity.decal.as_deref())),
+					|shell| (!shell.selection_locked()).then_some(palette::Scope::DecalMaterial),
+				)
+				.await
+			})
 			.await;
 	}
 	for setting in part.settings().filter(|setting| !part.is_light || !setting.is_light_color()) {
@@ -2458,41 +2470,31 @@ async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> Ev
 }
 
 /// The selected decals' material, which a click swaps on all of them that aren't locked.
-const DECAL_MATERIAL: AssetRow = AssetRow {
+const DECAL_MATERIAL: ResourceRow = ResourceRow {
 	label: "Material",
 	page: "use/decals#write-a-decal-material",
 	field: "Decal material",
-	open: "Open the decal's material",
 	width: ROWS_WIDTH,
 	field_width: model_settings::CONTROL_WIDTH,
-	asset: |shell| shared(shell.selected_entities().map(|entity| entity.decal.as_deref())),
-	picks: |shell| (!shell.selection_locked()).then_some(palette::Scope::DecalMaterial),
-	opens: |_| None,
+	kind: palette::Kind::Variant,
+	missing: |_| "–",
 };
 
 /// The mesh the selected entities draw, which a click swaps on all of them that aren't locked. Only the code that
 /// generated a mesh can make it again, so one without a file stays.
-const MESH: AssetRow = AssetRow {
+const MESH: ResourceRow = ResourceRow {
 	label: "Mesh",
 	page: "reference/assets/levels#kinds",
 	field: "Mesh",
-	open: "Open the mesh",
 	width: ROWS_WIDTH,
 	field_width: model_settings::CONTROL_WIDTH,
-	asset: |shell| {
-		shared(
-			shell
-				.selected_entities()
-				.map(|entity| Some(entity.mesh().unwrap_or("Generated"))),
-		)
-	},
-	picks: |shell| {
-		let changes = shell.unlocked_selected_entities().any(|entity| entity.mesh().is_some());
-		changes.then_some(palette::Scope::EntityMesh)
-	},
-	opens: |shell| {
-		let mesh = shared(shell.selected_entities().map(SceneEntity::mesh))?;
-		Some(palette::Entry::new(mesh, palette::Kind::MeshPreview))
+	kind: palette::Kind::MeshPreview,
+	missing: |shell| {
+		if shell.selected_entities().all(|entity| entity.mesh().is_none()) {
+			"Generated"
+		} else {
+			"–"
+		}
 	},
 };
 
@@ -2502,7 +2504,18 @@ async fn mesh_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationContext<
 	block
 		.rows
 		.element("mesh")
-		.component(async |ctx| asset_row(ctx, MESH).await)
+		.component(async |ctx| {
+			resource_row(
+				ctx,
+				MESH,
+				|shell| shared(shell.selected_entities().map(SceneEntity::mesh)),
+				|shell| {
+					let changes = shell.unlocked_selected_entities().any(|entity| entity.mesh().is_some());
+					changes.then_some(palette::Scope::EntityMesh)
+				},
+			)
+			.await
+		})
 		.await;
 	block.element
 }

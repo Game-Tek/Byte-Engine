@@ -923,7 +923,7 @@ mod tests {
 			let path = material.id().as_ref().to_owned();
 			assert!(path.ends_with(".bema") && created.contains(&path));
 			let (_, _, images) = stored_binding(&assets, &path);
-			assert_eq!(images, [("material_texture_0".to_owned(), format!("{id}#images/{image}"))]);
+			assert_eq!(images, [("base_color".to_owned(), format!("{id}#images/{image}"))]);
 		}
 	}
 
@@ -946,7 +946,7 @@ mod tests {
 			.map(|resource| {
 				let variant: VariantModel = crate::from_slice(&resource.resource).unwrap();
 				assert_eq!(variant.variables.len(), 1);
-				assert_eq!(variant.variables[0].name, "material_texture_0");
+				assert_eq!(variant.variables[0].name, "base_color");
 				let ValueModel::Image(image) = &variant.variables[0].value else {
 					panic!("expected image variable");
 				};

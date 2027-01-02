@@ -2,8 +2,10 @@
 
 use std::fmt::{Display, Formatter};
 
+use smallvec::SmallVec;
+
 use super::graph::{BinaryOperator, Channel, Graph, GraphBuilder, GraphError, Node, NodeId, Surface, Type, Value};
-use super::{material_texture_parameter_name, material_texture_slot};
+use super::material_texture_parameter_name;
 use crate::processing::processors::image::{ChannelPacking, METALLIC_ROUGHNESS_PACKING, Semantic};
 use crate::types::AlphaMode;
 
@@ -13,9 +15,9 @@ use crate::types::AlphaMode;
 pub(crate) struct ImportedMaterial {
 	pub name: Option<String>,
 	pub graph: Graph,
-	/// The container image each texture parameter binds, in slot order. Slot `n` is the parameter
-	/// [`material_texture_parameter_name`]`(n)`, which is how the graph's image nodes name it.
-	pub images: Vec<u32>,
+	/// The name of each texture parameter, and the container image it binds, in the order the graph first samples them.
+	/// The graph's image nodes use the same names, which [`ImportedGraphBuilder::finish`] chooses.
+	pub images: Vec<(String, u32)>,
 	pub double_sided: bool,
 	pub alpha_mode: AlphaMode,
 }
@@ -129,9 +131,34 @@ fn merge_semantics(left: Semantic, right: Semantic) -> Semantic {
 	}
 }
 
-/// Returns the container image the texture parameter `texture` binds, given the image of each slot.
-fn image_of(images: &[u32], texture: &str) -> Option<u32> {
-	images.get(material_texture_slot(texture)?).copied()
+/// Returns the container image the texture parameter `texture` binds, given the image of each parameter.
+fn image_of(images: &[(String, u32)], texture: &str) -> Option<u32> {
+	images.iter().find(|(name, _)| name == texture).map(|(_, image)| *image)
+}
+
+/// The use of an image that holds roughness in green and metalness in blue, as glTF stores them.
+///
+/// The name ends in no map's name on purpose, so [`fit_textures`](crate::asset::import::fit_textures) offers the
+/// parameter no image: the bake can move this image's channels, and the graph reads them where they were moved.
+pub(crate) const METALLIC_ROUGHNESS_USE: &str = "metallic_roughness_packed";
+
+/// Names the texture parameter of slot `slot` after `uses`, what the graph samples its image for.
+///
+/// A name says what an image must hold to replace the parameter's, so an image with a mix of uses that no single map
+/// has keeps its slot's number.
+fn parameter_name(slot: usize, uses: &[&str]) -> String {
+	match uses {
+		[name] => (*name).to_owned(),
+		// Occlusion is in red, so the image is a whole ORM map, which bakes with its channels in place.
+		[METALLIC_ROUGHNESS_USE, "occlusion"] => "orm".to_owned(),
+		_ => material_texture_parameter_name(slot),
+	}
+}
+
+/// The `SampledImage` struct collects what a graph samples one container image for, which decides its parameter's name.
+struct SampledImage {
+	image: u32,
+	uses: SmallVec<[&'static str; 2]>,
 }
 
 /// The `ImportedGraphBuilder` struct builds an imported material's graph while numbering the images it samples.
@@ -141,7 +168,7 @@ fn image_of(images: &[u32], texture: &str) -> Option<u32> {
 #[derive(Default)]
 pub(crate) struct ImportedGraphBuilder {
 	pub builder: GraphBuilder,
-	images: Vec<u32>,
+	images: Vec<SampledImage>,
 }
 
 impl ImportedGraphBuilder {
@@ -150,12 +177,26 @@ impl ImportedGraphBuilder {
 	}
 
 	/// Adds a sample of container image `image`, keeping `type`'s worth of its channels.
-	pub fn image(&mut self, image: u32, r#type: Type) -> Result<NodeId, GraphError> {
-		let slot = self.images.iter().position(|used| *used == image).unwrap_or_else(|| {
-			self.images.push(image);
-			self.images.len() - 1
-		});
+	///
+	/// `usage` is the surface input the sample feeds, such as `roughness`, or [`METALLIC_ROUGHNESS_USE`].
+	pub fn image(&mut self, image: u32, r#type: Type, usage: &'static str) -> Result<NodeId, GraphError> {
+		let slot = self
+			.images
+			.iter()
+			.position(|sampled| sampled.image == image)
+			.unwrap_or_else(|| {
+				self.images.push(SampledImage {
+					image,
+					uses: SmallVec::new(),
+				});
+				self.images.len() - 1
+			});
+		let uses = &mut self.images[slot].uses;
+		if !uses.contains(&usage) {
+			uses.push(usage);
+		}
 
+		// A later sample can add a use, so the slot's number stands in until `finish` knows the parameter's name.
 		self.builder.add(Node::Image {
 			texture: material_texture_parameter_name(slot),
 			r#type,
@@ -165,8 +206,10 @@ impl ImportedGraphBuilder {
 
 	/// Adds a constant factor, multiplied by a sample of container image `image` when the material has one.
 	///
+	/// `usage` is the surface input the product feeds.
+	///
 	/// The sample keeps as many channels as the factor has, which is how glTF and FBX scale a colour by its texture.
-	pub fn factor_times_image(&mut self, factor: Value, image: Option<u32>) -> Result<NodeId, GraphError> {
+	pub fn factor_times_image(&mut self, factor: Value, image: Option<u32>, usage: &'static str) -> Result<NodeId, GraphError> {
 		let r#type = factor.r#type();
 		let factor = self.builder.constant(factor);
 
@@ -174,7 +217,7 @@ impl ImportedGraphBuilder {
 			return Ok(factor);
 		};
 
-		let texture = self.image(image, r#type)?;
+		let texture = self.image(image, r#type, usage)?;
 
 		self.builder.add(Node::Binary {
 			operator: BinaryOperator::Multiply,
@@ -207,7 +250,7 @@ impl ImportedGraphBuilder {
 
 	/// Adds a tangent-space normal map that samples container image `image`, scaled by `scale`.
 	pub fn normal_map(&mut self, image: u32, scale: f32) -> Result<NodeId, GraphError> {
-		let value = self.image(image, Type::Vector3)?;
+		let value = self.image(image, Type::Vector3, "normal")?;
 		let scale = self.builder.constant(Value::Float(scale));
 
 		self.builder.add(Node::NormalMap {
@@ -230,7 +273,7 @@ impl ImportedGraphBuilder {
 		Ok((rgb, opacity))
 	}
 
-	/// Finishes the material with `surface` as its surface.
+	/// Finishes the material with `surface` as its surface, and names its texture parameters after what they're used for.
 	pub fn finish(
 		mut self,
 		name: Option<String>,
@@ -240,10 +283,18 @@ impl ImportedGraphBuilder {
 	) -> Result<ImportedMaterial, GraphError> {
 		let surface = self.builder.add(Node::Surface(surface))?;
 
+		let mut graph = self.builder.finish(surface)?;
+		let images = self.images.iter().enumerate().map(|(slot, sampled)| {
+			let name = parameter_name(slot, &sampled.uses);
+			graph.rename_texture(&material_texture_parameter_name(slot), &name);
+			(name, sampled.image)
+		});
+		let images = images.collect();
+
 		Ok(ImportedMaterial {
 			name,
-			graph: self.builder.finish(surface)?,
-			images: self.images,
+			graph,
+			images,
 			double_sided,
 			alpha_mode,
 		})

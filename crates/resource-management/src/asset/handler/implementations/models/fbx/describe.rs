@@ -37,7 +37,7 @@ pub(crate) fn describe_fbx(
 					images: imported
 						.images
 						.into_iter()
-						.map(|i| generated_fbx_image_id(source_id, &scene.textures[i as usize]))
+						.map(|(name, i)| (name, generated_fbx_image_id(source_id, &scene.textures[i as usize])))
 						.collect(),
 				});
 			}

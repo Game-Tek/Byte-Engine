@@ -571,13 +571,28 @@ impl AssetManager {
 			.map_or(&[], |handler| handler.classes(asset_type))
 	}
 
+	/// The handler that bakes `id`, if one does.
+	fn handler_of(&self, id: &str) -> Option<&dyn DynAssetHandler> {
+		let id = ResourceId::new(id);
+		let mut handlers = self.asset_handlers.iter();
+		handlers
+			.find(|handler| handler.can_handle(id.get_asset_type()))
+			.map(|handler| &**handler)
+	}
+
 	/// Returns the settings the bake of `id` ignores, as its handler names them; none when no handler bakes it.
 	fn ignored_settings(&self, id: &str) -> &'static [&'static str] {
-		let id = ResourceId::new(id);
-		self.asset_handlers
-			.iter()
-			.find(|handler| handler.can_handle(id.get_asset_type()))
-			.map_or(&[], |handler| handler.ignored_settings())
+		self.handler_of(id).map_or(&[], |handler| handler.ignored_settings())
+	}
+
+	/// Draws the source image `id` as its handler [previews](AssetHandler::preview) it, at most `longest` pixels on its
+	/// longer side.
+	pub async fn preview(&self, id: &str, longest: u32) -> Result<Preview, String> {
+		let bytes = self.read_source(id).await?;
+		match self.handler_of(id) {
+			Some(handler) => handler.preview(&bytes, longest),
+			None => preview_rgba8(&bytes, longest),
+		}
 	}
 
 	/// Reads raw source bytes for `id` (pair with [`Self::write_source`]).
@@ -2071,7 +2086,7 @@ use crate::{
 	r#async::BoxedFuture,
 	online_docs_url,
 	parameters::{Parameter, Parameters as _, parameters_under},
-	processing::processors::image::ImageProcessor,
+	processing::processors::{Preview, image::ImageProcessor, preview_rgba8},
 	resource::{self, StorageBackend as ResourceStorageBackend},
 	shader::program::{PlatformShaderCompilerAdapter, ProgramGenerator, ProgramTransform, ShaderCompiler},
 };

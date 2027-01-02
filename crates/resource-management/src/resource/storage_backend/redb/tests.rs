@@ -299,8 +299,6 @@ async fn a_group_is_published_in_one_write_with_the_records_that_tie_it_to_its_p
 			.unwrap()
 			.unwrap();
 		assert_eq!(producer.outputs(), ids);
-
-		std::fs::remove_dir_all(&backend.base_path).unwrap();
 	}
 }
 
@@ -325,8 +323,6 @@ async fn a_group_with_an_incomplete_payload_publishes_none_of_its_resources() {
 
 		assert!(backend.read(whole).await.is_none());
 		assert!(backend.read(short).await.is_none());
-
-		std::fs::remove_dir_all(&backend.base_path).unwrap();
 	}
 }
 
@@ -355,8 +351,6 @@ async fn the_resources_of_one_file_are_listed_together() {
 	runs.dedup();
 	assert_eq!(files.len(), 24);
 	assert_eq!(runs.len(), 3, "each file's resources should follow one another: {files:?}");
-
-	std::fs::remove_dir_all(&backend.base_path).unwrap();
 }
 
 #[crate::r#async::test]
@@ -398,8 +392,6 @@ async fn a_bakes_outputs_are_listed_apart_from_other_bakes_and_shrink_with_its_r
 	let listed = backend.provenances().unwrap();
 	let (_, listed) = listed.iter().find(|(id, _)| id == "b.fbx").unwrap();
 	assert_eq!(listed.outputs(), ["b.fbx#one", "b.fbx#three"]);
-
-	std::fs::remove_dir_all(&backend.base_path).unwrap();
 }
 
 #[test]

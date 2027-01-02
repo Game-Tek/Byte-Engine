@@ -11,7 +11,7 @@ use resource_management::asset::{ModelMaterialBinding, ModelNode, ModelSource};
 use serde_json::Value;
 
 use super::changes::Changes;
-use super::palette::entity_name;
+use super::palette::{Kind, entity_name, resource_name};
 
 /// What a setting of a model's images says while each image's own defaults give it.
 const PER_IMAGE: &str = "per image";
@@ -57,7 +57,10 @@ impl Row {
 		match (key(0), key(1)) {
 			("lods", "preserve_area") => "reference/assets#preserved-area",
 			("lods", "authored") => "reference/assets#authored-detail-levels",
-			("lods", _) => "reference/assets#detail-levels",
+			("lods", "max_levels") => "reference/assets#max-levels",
+			("lods", "max_error") => "reference/assets#largest-error",
+			("lods", "lock_borders") => "reference/assets#lock-borders",
+			("lods", _) => "reference/assets#detail-level-settings",
 			("precision", _) => "reference/assets#precision",
 			("lightmap_uvs", _) => "reference/assets#lightmap-uvs",
 			("images", "coverage") => "reference/assets#coverage",
@@ -69,6 +72,17 @@ impl Row {
 			("default_resource", _) => "reference/assets#skeletal-models",
 			("root_bone", _) => "reference/assets#root-bone",
 			_ => "reference/assets#sidecars",
+		}
+	}
+
+	/// The palette entry that opens the resource the setting names, or `None` for a setting that names none.
+	pub(crate) fn resource(&self) -> Option<Kind> {
+		let key = |index: usize| self.path.get(index).map_or("", String::as_str);
+		match (key(0), key(1)) {
+			_ if self.control == Control::Material => Some(Kind::Variant),
+			("impostor", "material") => Some(Kind::Variant),
+			("skeleton", _) => Some(Kind::MeshPreview),
+			_ => None,
 		}
 	}
 }
@@ -90,7 +104,7 @@ pub(crate) struct Group {
 type Listed = (&'static str, &'static str, Control);
 
 const LODS: &[Listed] = &[
-	("max_levels", "Most levels", Control::Number),
+	("max_levels", "Max levels", Control::Number),
 	("max_error", "Largest error", Control::Number),
 	("lock_borders", "Lock borders", Control::Switch),
 	("preserve_area", "Keep area", Control::Decided("per material")),
@@ -414,11 +428,9 @@ impl Model {
 				value => plain(value),
 			},
 			Control::NewHull => "name".to_owned(),
-			Control::Material => match self.binding(row) {
-				Some(ModelMaterialBinding::Variant(id)) => entity_name(id).to_owned(),
-				_ => GENERATED.to_owned(),
-			},
+			Control::Material => self.resource(row).map_or(GENERATED, resource_name).to_owned(),
 			Control::Fixed(text) => text.to_owned(),
+			_ if row.resource().is_some() => self.resource(row).map_or("–", resource_name).to_owned(),
 			Control::Choice(..) | Control::Number | Control::Text => plain(value),
 		}
 	}
@@ -449,9 +461,9 @@ impl Model {
 			Control::Choice(unset, values) => unset.iter().chain(values).map(|value| Choice::named(value)).collect(),
 			Control::Material => {
 				let variants = self.variants.iter().flatten();
-				let chosen = match self.binding(row) {
-					Some(ModelMaterialBinding::Variant(id)) => variants.clone().position(|of| of.as_str() == &**id).map(|at| at + 1),
-					_ => Some(0),
+				let chosen = match self.resource(row) {
+					Some(id) => variants.clone().position(|of| of.as_str() == id).map(|at| at + 1),
+					None => Some(0),
 				};
 				let variants = variants.map(|id| Choice {
 					label: entity_name(id).to_owned(),
@@ -487,6 +499,18 @@ impl Model {
 			Control::Material if index == 0 => Some(self.drop_setting(&row.path)),
 			Control::Material => set(serde_json::json!({ "asset": self.variants.as_ref()?.get(index - 1)? })),
 			_ => None,
+		}
+	}
+
+	/// The asset ID of the resource that `row` names, or `None` while it names none, such as for a material the bake
+	/// generates.
+	pub(crate) fn resource(&self, row: &Row) -> Option<&str> {
+		match row.control {
+			Control::Material => match self.binding(row)? {
+				ModelMaterialBinding::Variant(id) => Some(id),
+				_ => None,
+			},
+			_ => at(&self.source.settings, &row.path).as_str(),
 		}
 	}
 
@@ -690,7 +714,7 @@ mod tests {
 	fn undoing_brings_back_the_saved_settings() {
 		let own = json!({ "lods": { "max_levels": 3 } });
 		let mut model = model(own.clone(), Some(own));
-		let levels = row(&model, "Detail levels", "Most levels").clone();
+		let levels = row(&model, "Detail levels", "Max levels").clone();
 		model.edit(typed(&levels, "5").unwrap());
 		assert_eq!(model.text(&levels), "5");
 		model.undo();
@@ -828,7 +852,7 @@ mod tests {
 	#[test]
 	fn typed_text_reads_as_its_setting_does() {
 		let model = model(json!({}), None);
-		let levels = row(&model, "Detail levels", "Most levels");
+		let levels = row(&model, "Detail levels", "Max levels");
 		assert_eq!(typed(levels, "3").unwrap().1, Some(json!(3)));
 		assert_eq!(typed(levels, "").unwrap().1, None, "nothing typed brings back the default");
 		assert_eq!(typed(levels, "many"), None);

@@ -269,7 +269,7 @@ impl EditorState {
 			views::palette::Kind::Variant => self.preparing.open_variant(&self.inspector, id),
 			views::palette::Kind::MeshPreview => self.open_mesh(id),
 			views::palette::Kind::Reimport => self.reimport(engine, id.strip_prefix("Reimport ").unwrap_or(id)),
-			views::palette::Kind::ImportAsset => self.pick_file(engine),
+			views::palette::Kind::ImportAsset => self.pick_files(engine),
 			views::palette::Kind::NewLevel
 			| views::palette::Kind::NewMaterial
 			| views::palette::Kind::NewVariant
@@ -562,8 +562,8 @@ mod tests {
 		);
 
 		let window = &mut project.runtime.resources[0].ui.engine;
-		let graph = window.ctx().layers.variant().unwrap().graph.clone().unwrap();
-		window.ctx_mut().queue(ShellAction::Open(Entry::new(graph, Kind::Graph)));
+		let parent = window.ctx().layers.variant().unwrap().parent.clone();
+		window.ctx_mut().queue(ShellAction::Open(Entry::new(parent, Kind::Variant)));
 		project.settle();
 		assert_eq!(project.windows(), ["props/Oak.bema", "props/Metal.bemx"]);
 	}

@@ -4,6 +4,8 @@
 //! typed text takes a [`Typing`] hook, which it calls as the typing starts and ends, so the application can stand its
 //! shortcuts down meanwhile, such as the editor keeping Escape from closing it.
 
+use std::borrow::Cow;
+
 use super::counter::{Counter, Reading};
 use super::surfaces::{Name, icon, text_style};
 use super::theme::{self, CONTROL_CORNER, FIELD_HEIGHT, SQUIRCLE, TextRole, solid};
@@ -21,6 +23,9 @@ const SLOT_PADDING: f32 = 4.0;
 /// How far a [`TextRole::Value`] text ends from its well's right edge: the well's padding and then its slot's. Lists that
 /// open over a field, such as a [`Select`](super::Select)'s, end their names here too, so a name lands on the value.
 pub(super) const VALUE_INSET: f32 = SLOT_PADDING * 2.0;
+
+/// How wide a character of a [`TextRole::Value`] text is, in its monospaced font.
+const VALUE_CHARACTER: f32 = TextRole::Value.look().0 * 0.62;
 
 /// The hook a field calls with `true` as typing into it starts and `false` as it ends; see the module's documentation.
 pub(crate) type Typing<C> = fn(&mut C, bool);
@@ -45,6 +50,8 @@ pub(crate) struct Field<C: 'static> {
 	counter: Option<Counter<C>>,
 	/// What the field shows, which typing starts from.
 	shown: String,
+	/// How many characters of a value fit in the well. A longer one loses its middle; see [`shortened`].
+	room: usize,
 	role: TextRole,
 	framed: bool,
 	hovered: bool,
@@ -131,6 +138,11 @@ impl<C: 'static> Field<C> {
 			value,
 			counter: None,
 			shown: String::new(),
+			room: if role == TextRole::Value {
+				((width - VALUE_INSET * 2.0) / VALUE_CHARACTER) as usize
+			} else {
+				usize::MAX
+			},
 			role,
 			framed,
 			hovered: false,
@@ -159,7 +171,9 @@ impl<C: 'static> Field<C> {
 			self.value.update_text(|t| t.content("").style([solid(color)])).await;
 		} else {
 			self.stop_counter().await;
-			self.value.update_text(|t| t.content(text).style([solid(color)])).await;
+			self.value
+				.update_text(|t| t.content(shortened(text, self.room)).style([solid(color)]))
+				.await;
 		}
 		self.shown.replace_range(.., text);
 	}
@@ -336,13 +350,26 @@ impl<C: 'static> Field<C> {
 		self.well.with(move |ctx: &mut C| typing(ctx, false)).await;
 		self.slot.update_container(|c| c.style([])).await;
 		// The old value stands until the owner shows the new one.
-		let shown = &self.shown;
+		let shown = shortened(&self.shown, self.room);
 		self.value.update_text(|t| t.content(shown)).await;
 		let hovered = self.hovered;
 		self.well.update_container(|c| c.style(theme::field(framed, hovered))).await;
 		self.show_pointer().await;
 		typed.filter(|_| applied)
 	}
+}
+
+/// `text` with an ellipsis for its middle when it's longer than `room` characters. Both ends stay, since a file's name
+/// starts with what it belongs to and ends with what it is, such as `Ground_4…BaseColor`.
+fn shortened(text: &str, room: usize) -> Cow<'_, str> {
+	let length = text.chars().count();
+	if length <= room {
+		return text.into();
+	}
+	let kept = room.saturating_sub(1);
+	let start = text.chars().take(kept / 2);
+	let end = text.chars().skip(length - kept.div_ceil(2));
+	start.chain(['…']).chain(end).collect::<String>().into()
 }
 
 /// Waits for the next frame that turns the digits of `counter`, which never comes without one.
@@ -605,6 +632,12 @@ mod tests {
 		let settled: String = shown(&mut engine).chars().filter(|character| *character != ' ').collect();
 		assert_eq!(settled.chars().count(), rest.len(), "only the value is left: {settled}");
 		assert!(value.chars().all(|digit| settled.contains(digit)), "{settled} isn't {value}");
+	}
+
+	#[test]
+	fn a_value_too_long_for_its_field_keeps_both_ends() {
+		assert_eq!(shortened("Ground_4K_BaseColor", 18), "Ground_4…BaseColor");
+		assert_eq!(shortened("Ground_4K_AO", 12), "Ground_4K_AO");
 	}
 
 	#[test]

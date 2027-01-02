@@ -1097,9 +1097,24 @@ pub(crate) fn entity_name(resource: &str) -> &str {
 	stem.unwrap_or_else(|| file.rsplit_once('.').map_or(file, |(stem, _)| stem))
 }
 
+/// The name a field shows for a resource: its file's name alone, as in [`entity_name`]. One inside a model also says
+/// which model and where in it.
+pub(crate) fn resource_name(id: &str) -> &str {
+	match id.split_once('#') {
+		Some((model, _)) => &id[model.rfind('/').map_or(0, |slash| slash + 1)..],
+		None => entity_name(id),
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_resource_shows_its_files_name_or_its_place_in_a_model() {
+		assert_eq!(resource_name("ground/Ground_4K_AO.jpg"), "Ground_4K_AO");
+		assert_eq!(resource_name("props/rock.glb#images/0"), "rock.glb#images/0");
+	}
 
 	fn palette(resources: &[&str]) -> State {
 		State::new(

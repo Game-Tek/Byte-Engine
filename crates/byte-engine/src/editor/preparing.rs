@@ -126,7 +126,6 @@ enum Job {
 	/// Bakes the assets a drop added that no window shows.
 	BakeImported {
 		window: Option<Handle>,
-		folder: String,
 		assets: Vec<Awaited<String, String>>,
 	},
 	/// Verifies whether an unbaked placed asset actually holds a `Mesh` resource.
@@ -429,7 +428,6 @@ impl Preparing {
 	) {
 		self.jobs.push(Job::BakeImported {
 			window: import.window,
-			folder: import.folder.clone(),
 			assets: ids.map(|id| (id.clone(), Some(inspector.class_async(&id)), None)).collect(),
 		});
 	}
@@ -565,7 +563,7 @@ impl Preparing {
 		});
 	}
 
-	/// Reads a `.bema` variant source asynchronously to open it.
+	/// Reads a `.bema` source asynchronously to open it: a variant in its window, or a root material's graph.
 	pub(super) fn open_variant(&mut self, inspector: &DefaultInspector, id: &str) {
 		self.jobs.push(Job::OpenVariant {
 			id: id.to_owned(),
@@ -1016,9 +1014,15 @@ impl EditorRuntime {
 						let parsed = res.and_then(|bytes| create::parse_material(&id, &bytes));
 						match parsed {
 							Ok(variant) => {
-								let Some(parent_id) = variant.get("parent").and_then(serde_json::Value::as_str).map(str::to_owned) else {
+								let text = |key: &str| variant.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+								let Some(parent_id) = text("parent") else {
+									// A root material is edited in its graph.
+									if let Some(graph) = text("graph") {
+										self.state.preparing.open_graph(&self.state.inspector, &graph);
+										continue;
+									}
 									log::warn!(
-										"The editor couldn't open the variant. '{id}' has no `parent`. The most likely cause is a root material opened as a variant. Open its graph instead."
+										"The editor couldn't open the material. '{id}' has neither a `parent` nor a `graph`. The most likely cause is a root material whose shader is written by hand. Open its file in a text editor instead."
 									);
 									continue;
 								};
@@ -1390,9 +1394,9 @@ impl EditorRuntime {
 						self.state.finish_import(engine, import, replace, files);
 					}
 				}
-				Job::BakeImported { window, folder, assets } => {
+				Job::BakeImported { window, assets } => {
 					if let Some(engine) = engine_of(&mut self.ui, &mut self.resources, window) {
-						self.state.finish_baking_imported(engine, &folder, answers(assets));
+						self.state.finish_baking_imported(engine, answers(assets));
 					}
 				}
 				Job::ListImports {

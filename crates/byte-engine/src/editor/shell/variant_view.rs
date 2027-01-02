@@ -7,10 +7,10 @@
 
 use super::preview_view::preview;
 use super::resource_panels::{Drawer, Side, base, hold, list};
-use super::{AssetRow, Shell, asset_row, docs, typing};
+use super::{ResourceRow, Shell, docs, resource_row, typing};
 use crate::editor::kit::{self, theme::TextRole};
 use crate::editor::kit::theme::{FIELD_HEIGHT, TEXT};
-use crate::editor::views::palette::{self, Entry, Scope};
+use crate::editor::views::palette::{self, Scope};
 use crate::editor::views::variant::{self, Kind};
 use crate::ui::layout::engine::EvaluationContext;
 use crate::utils::r#async::select;
@@ -62,24 +62,19 @@ async fn parameters_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 	let mut list = list(&mut drawer.content, "list", width, 0).await;
 	let inner = kit::rows_width(width);
 	let mut material = docs::section(&mut list, "material", "Material", None, width).await;
-	let row = AssetRow {
+	let row = ResourceRow {
 		label: "Parent",
 		page: "reference/assets/bema#variant-files",
 		field: "Parent material",
-		open: "Open the parent material",
 		width: inner,
 		field_width: (inner * FIELD_SHARE).floor(),
-		asset: parent,
-		picks: |_| Some(Scope::Parent),
-		opens: |shell| {
-			let graph = shell.layers.variant()?.graph.as_deref()?;
-			Some(Entry::new(graph, palette::Kind::Graph))
-		},
+		kind: palette::Kind::Variant,
+		missing: |_| "–",
 	};
 	material
 		.rows
 		.element("parent")
-		.component(async move |ctx| asset_row(ctx, row).await)
+		.component(async move |ctx| resource_row(ctx, row, parent, |_| Some(Scope::Parent)).await)
 		.await;
 	let kit::Block { mut rows, .. } = docs::section(&mut list, "parameters", "Parameters", None, width).await;
 	for index in 0..count {
@@ -111,8 +106,28 @@ async fn parameter_row(ctx: &mut EvaluationContext<Shell>, index: usize, width: 
 	let Some((name, kind)) = parameter(ctx, index).await else {
 		return;
 	};
+	const PAGE: &str = "reference/assets/bema#values";
 	let field_width = (width * FIELD_SHARE).floor();
-	let mut line = docs::labelled_row(ctx, &name, "reference/assets/bema#values", [width, FIELD_HEIGHT], width - field_width).await;
+	if kind == Kind::Texture {
+		let row = ResourceRow {
+			label: &name,
+			page: PAGE,
+			field: &name,
+			width,
+			field_width,
+			kind: palette::Kind::Texture,
+			missing: |_| "–",
+		};
+		resource_row(
+			ctx,
+			row,
+			move |shell| shell.layers.variant()?.parameters.get(index)?.value.as_str(),
+			move |shell| Some(Scope::Textures(shell.layers.variant()?.parameters.get(index)?.name.clone())),
+		)
+		.await;
+		return;
+	}
+	let mut line = docs::labelled_row(ctx, &name, PAGE, [width, FIELD_HEIGHT], width - field_width).await;
 	let label = name.clone();
 	let mut field = kit::Field::declare(&mut line, "well", field_width, true, TextRole::Value, None, move |c| c.label(label)).await;
 	let mut shown = None;
@@ -122,13 +137,7 @@ async fn parameter_row(ctx: &mut EvaluationContext<Shell>, index: usize, width: 
 			_ = current.next() => false,
 			_ = field.clicked() => true,
 		};
-		// A texture is picked from the palette, by name, rather than typed.
-		if clicked && kind == Kind::Texture {
-			let scope = crate::editor::views::palette::Scope::Textures(name.clone());
-			let from = field.place().await;
-			ctx.with(move |shell: &mut Shell| shell.queue(super::ShellAction::OpenPalette(scope, from)))
-				.await;
-		} else if clicked {
+		if clicked {
 			// Text that doesn't read as the parameter's kind changes nothing.
 			if let Some(typed) = field.type_text(typing).await.as_deref().and_then(|typed| kind.parse(typed)) {
 				let name = name.clone();

@@ -243,7 +243,7 @@ them for one model, add a `lods` object to its BEAD file, for example
 {
   lods: {
     enabled: true,       // false keeps full detail only
-    max_levels: 8,       // levels per primitive, counting full detail; 1 to 8
+    max_levels: 8,       // the most levels per primitive, counting full detail; 1 to 8
     max_error: 0.25,     // largest error of a level, as a fraction of the primitive's largest extent
     lock_borders: false, // true keeps open borders in place
   },
@@ -253,6 +253,8 @@ them for one model, add a `lods` object to its BEAD file, for example
 Every key is optional. Set `lock_borders` to `true` when a model's primitives
 meet along a border, as when one surface is split by material, and gaps show
 between them at a distance. Locked borders simplify less.
+[Detail level settings](/docs/reference/assets#detail-level-settings) defines
+each key and gives its name in the editor.
 
 Baked positions and normals are rounded to save disk space. The defaults are
 finer than the renderer draws. When your application reads the mesh itself, for example to

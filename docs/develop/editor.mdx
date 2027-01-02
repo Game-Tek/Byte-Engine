@@ -80,6 +80,10 @@ list's row, in the `Look` it's declared with. Add a new reusable piece there rat
   The view shows the value and says what a typed one means. While a drag
   changes the value, a `Counter` stands in for its text and rolls each digit to
   the next one. With reduced motion, the digits change at once.
+- **Resource fields.** A field or dropdown whose value is an asset ID always has a key joined to it that opens the
+  resource in a window. Declare it in a `resource_group` (`editor/shell/resource_field.rs`), which takes the kind of
+  resource and how to read its ID, and shows, hides, and runs the key on its own. A resource picked from the palette
+  is a `resource_row`, which also shows the name and opens the palette. Never declare such a field on its own.
 - **Squircles.** Every rounded corner takes `SQUIRCLE` as its exponent, except a
   graph's plugs, which are circles. A box inside another leaves its parent's
   radius less the gap between them, so the corners are concentric.

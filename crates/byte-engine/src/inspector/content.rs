@@ -32,7 +32,7 @@ use resource_management::{
 		rename::Renamed,
 		settings::SettingChange,
 	},
-	processing::processors::{Preview, preview_rgba8},
+	processing::processors::Preview,
 	resource::storage_backend::Query,
 	resources::geometry::mesh::Mesh,
 };
@@ -807,7 +807,7 @@ impl DefaultInspector {
 		self.submit_assets(
 			AssetPriority::Interactive,
 			"The image could not be shown.",
-			async move |assets| preview_rgba8(&assets.read_source(&id).await?, longest),
+			async move |assets| assets.preview(&id, longest).await,
 		)
 	}
 

@@ -487,7 +487,7 @@ mod tests {
 		assert_close([metallic, roughness], [0.0, 0.6]);
 		assert_close(emission, [0.2, 0.6, 1.0]);
 		assert_eq!(phong_material.alpha_mode, AlphaMode::Opaque);
-		assert_eq!(phong_material.images, vec![diffuse_texture.element.typed_id]);
+		assert_eq!(phong_material.images, [("base_color".to_owned(), diffuse_texture.element.typed_id)]);
 
 		let pbr_material = fbx_material(Some(metal_rough)).unwrap();
 		let (base_color, metallic, roughness, emission) = material_values(&pbr_material);
@@ -633,7 +633,7 @@ mod tests {
 		assert_eq!(variant.alpha_mode, AlphaMode::Opaque);
 		assert_eq!(variant.variables.len(), 1);
 		assert_eq!(variant.variables[0].r#type, "Texture2D");
-		assert_eq!(variant.variables[0].name, crate::formats::bemx::material_texture_parameter_name(0));
+		assert_eq!(variant.variables[0].name, "base_color");
 
 		let ValueModel::Image(image) = &variant.variables[0].value else {
 			panic!("expected image variable");
@@ -748,6 +748,16 @@ mod tests {
 			.unwrap();
 		let variant: VariantModel = crate::from_slice(&variant.resource).unwrap();
 		assert_eq!((variant.alpha_mode, variant.variables.len()), (AlphaMode::Mask(0.5), 4));
+		let names: Vec<_> = variant.variables.iter().map(|variable| variable.name.as_str()).collect();
+		assert_eq!(names, ["base_color", "opacity", "roughness", "normal"]);
+
+		// Images named after the maps find the parameters, so dropping them on the variant replaces its textures.
+		let images = ["Door_Normal.png", "Door_Albedo.png", "Door_Roughness.png"].map(std::path::PathBuf::from);
+		let [normal, albedo, roughness] = images.clone();
+		assert_eq!(
+			crate::asset::import::fit_textures(&names, &images),
+			[(0, albedo), (2, roughness), (3, normal)]
+		);
 
 		let scene = load(TEXTURED_MATERIAL_FBX, "textured_material.fbx");
 		for (name, format, gamma) in [

@@ -690,6 +690,17 @@ impl Graph {
 		}
 	}
 
+	/// Makes every image node that samples the texture parameter `from` sample `to`.
+	pub(crate) fn rename_texture(&mut self, from: &str, to: &str) {
+		for node in &mut self.nodes {
+			if let Node::Image { texture, .. } = node
+				&& texture == from
+			{
+				to.clone_into(texture);
+			}
+		}
+	}
+
 	/// Remaps [`Node::Extract`] reads of [`Node::Image`] nodes to their baked packed channel indices.
 	pub(crate) fn pack_texture_channels<E>(
 		&mut self,

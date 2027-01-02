@@ -51,7 +51,7 @@ which an application never addresses directly.
 | Projection bounds | A point at depth d along the view direction maps to clip x = −1 at d × tan left, 1 at d × tan right, y = −1 at d × tan down, and 1 at d × tan up. Tan left and tan down are negative. |
 | Equal tangents | When tan right = −tan left = t × a and tan up = −tan down = t, the projection equals that of a camera with vertical field 2 × atan t and aspect ratio a. |
 | Rig field of view | Not used. The tangents replace the camera's field of view and aspect ratio. |
-| Frame-wide work | Detail levels, shadow views, and exposure follow the display's first view, as they follow each scene's [first sink](/docs/reference/rendering#pipelines-and-passes). Each view still draws and shades from its own eye, as every [sink camera](/docs/reference/rendering#pipelines-and-passes) does. |
+| Frame-wide work | Shadow views and exposure follow the display's first view, as they follow each scene's [first sink](/docs/reference/rendering#pipelines-and-passes). Each view still draws and shades from its own eye, as every [sink camera](/docs/reference/rendering#pipelines-and-passes) does. |
 
 ## Tracking space
 

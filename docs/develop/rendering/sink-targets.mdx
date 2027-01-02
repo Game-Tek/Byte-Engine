@@ -108,13 +108,19 @@ renderer builds a manager's per-sink state only for its scene's sinks, and
 render image shows the scene it names.
 
 Managers stay single-scene instead of keeping state per scene, because the
-visibility pipeline does its frame-wide work, such as detail levels, shadow
-views, and exposure, for the first sink it gets. Before the managers prepare,
+visibility pipeline does most of its frame-wide work, such as shadow views and
+exposure, for the first sink it gets. Before the managers prepare,
 the renderer sorts the frame's sinks by scene, keeping creation order within
 each scene, so each manager gets a contiguous run whose first sink is its
 scene's first sink. A second instance of a pipeline keeps all its GPU state
 twice, so a preview scene with the visibility pipeline costs as much memory as
 the world's.
+
+Detail levels are the exception: a frame has one record per instance, which
+every sink draws, so each instance's level comes from the sink whose camera
+shows it largest (`LodViews`). The first sink's camera alone would leave the
+surroundings of every other one at their coarsest, such as the second of two
+editor previews, which stand far apart in one scene.
 
 Every sink still draws and shades from its own camera. The visibility
 pipeline's views buffer keeps the first sink's camera in slot 0, which the

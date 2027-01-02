@@ -26,7 +26,7 @@ use super::geometry::instance_rebuild::{
 	Admission, Deferred, Followed, InstanceOutputs, InstanceSources, Kept, LaneScratch, follow_instances, instance_phase,
 	rebuild_instances, rebuild_lanes,
 };
-use super::geometry::lod::{LodSettings, LodView, ResidentLods, WorldSphere};
+use super::geometry::lod::{LodSettings, LodView, LodViews, ResidentLods, WorldSphere};
 use super::geometry::mesh_dispatch::MeshWork;
 use super::geometry::residency::MeshResidencies;
 use super::geometry::skinning::{
@@ -291,18 +291,21 @@ impl VisibilityPipelineSettings {
 	/// Clamps geometry, instance, shadow, and GI capacities for a small preview scene (such as the editor's resource
 	/// preview stage) while preserving every shader-baked feature flag.
 	pub(crate) fn for_preview(mut self) -> Self {
+		// Every open preview shares the scene, so several models and their detail levels have to fit, each part of them
+		// an instance. Few of them deform.
+		let most = GeometryCapacity::default();
 		self.geometry_capacity = GeometryCapacity {
-			vertices: self.geometry_capacity.vertices.min(65536),
+			vertices: self.geometry_capacity.vertices.min(most.vertices),
 			deformed_vertices: self.geometry_capacity.deformed_vertices.min(16384),
-			vertex_indices: self.geometry_capacity.vertex_indices.min(65536 * 2),
-			triangles: self.geometry_capacity.triangles.min(65536 * 2),
-			meshlets: self.geometry_capacity.meshlets.min(2048),
-			levels: self.geometry_capacity.levels.min(1024),
+			vertex_indices: self.geometry_capacity.vertex_indices.min(most.vertex_indices),
+			triangles: self.geometry_capacity.triangles.min(most.triangles),
+			meshlets: self.geometry_capacity.meshlets.min(most.meshlets),
+			levels: self.geometry_capacity.levels.min(most.levels),
 			skinning_vertices: self.geometry_capacity.skinning_vertices.min(16384),
 			meshlet_vertices: self.geometry_capacity.meshlet_vertices,
 		};
 		self.instance_capacity = InstanceCapacity {
-			instances: self.instance_capacity.instances.min(64),
+			instances: self.instance_capacity.instances.min(InstanceCapacity::default().instances),
 			meshlet_groups: self.instance_capacity.meshlet_groups.min(4096),
 		};
 		self.shadow_map_budget_mib = self.shadow_map_budget_mib.min(4);
@@ -1036,8 +1039,8 @@ struct VisibilityWorld {
 	marked: Vec<Handle>,
 	/// Whether the marks changed since a frame last adopted them.
 	marks_changed: bool,
-	/// The detail view the instances were last rebuilt or followed for.
-	instances_lod_view: Option<LodView>,
+	/// The detail views the instances were last rebuilt or followed for.
+	instances_lod_views: LodViews,
 	/// The work ranges of the current instances.
 	mesh_work: MeshWork,
 	skinning_pass: SkinningPass,
@@ -1368,7 +1371,7 @@ impl VisibilityPipelineManager {
 				stale_work: [true; ghi::MAX_FRAMES_IN_FLIGHT],
 				marked: Vec::new(),
 				marks_changed: false,
-				instances_lod_view: None,
+				instances_lod_views: LodViews::default(),
 				mesh_work,
 				skinning_pass,
 				skinning_frame: SkinningFrame::default(),
@@ -1755,9 +1758,9 @@ impl VisibilityWorld {
 		self.flush_terrain_changes(transforms);
 	}
 
-	/// Selects every terrain's nodes for frame `frame` from `lod_view`'s camera, adds and removes their instances,
+	/// Selects every terrain's nodes for frame `frame` from the cameras of `lod_views`, adds and removes their instances,
 	/// requests the node meshes they want, and writes any open terrain debug data streams.
-	fn stream_terrains(&mut self, frame: u64, lod_view: Option<LodView>, transforms: &ShownTransforms) {
+	fn stream_terrains(&mut self, frame: u64, lod_views: &LodViews, transforms: &ShownTransforms) {
 		while let Some(created) = self.terrain_debug_stream_listener.read() {
 			let owner = created.handle();
 			let writer = created.data().clone();
@@ -1767,14 +1770,14 @@ impl VisibilityWorld {
 				self.terrain_debug_streams.push((owner, writer));
 			}
 		}
-		let Some(lod_view) = lod_view else {
+		if lod_views.is_empty() {
 			return;
-		};
+		}
 		let mut requests = std::mem::take(&mut self.terrain_requests);
 		let loader = &self.loader;
 		self.terrains.select(
 			frame,
-			|terrain| Some(lod_view.in_space(&model_of(terrain, transforms))),
+			|terrain| lod_views.in_space(&model_of(terrain, transforms)),
 			|source| requests.push(source),
 			|key| loader.mesh(key).is_some(),
 			&mut self.terrain_changes,
@@ -1902,7 +1905,7 @@ impl VisibilityWorld {
 
 	/// Rebuilds or incrementally follows active instance lists from ready renderables across `alley` lanes ([`super::geometry::instance_rebuild`]),
 	/// feeding [`MeshResidencies`] and populating [`Self::deformed`] for [`Self::deform_instances`].
-	fn update_active_instances(&mut self, lod_view: Option<LodView>, follow: bool, alley: &mut Alley) -> Followed {
+	fn update_active_instances(&mut self, lod_views: &LodViews, follow: bool, alley: &mut Alley) -> Followed {
 		let _span = debug_span!(
 			"Visibility::rebuild_active_instances",
 			entities = self.scene.scene_mesh_instances.len()
@@ -1942,7 +1945,7 @@ impl VisibilityWorld {
 					displacement: material.displacement,
 				})
 			},
-			lod_view,
+			lod_views,
 			residencies: &self.mesh_residencies,
 			parameters: &self.material_parameters,
 			traces_rays: self.acceleration_structures.is_some(),
@@ -1978,7 +1981,7 @@ impl VisibilityWorld {
 			}
 		}
 		// Following measures each kept pick against the camera, so a frame without one rebuilds.
-		let followed = if follow && lod_view.is_some() {
+		let followed = if follow && !lod_views.is_empty() {
 			let followed = follow_instances(
 				alley,
 				&sources,

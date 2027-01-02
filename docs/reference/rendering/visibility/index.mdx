@@ -92,16 +92,19 @@ the same mesh shares it.
 
 ## Detail levels
 
+Every instance follows one camera: of the scene's sinks, the one whose allowed error at the instance is the
+smallest, before the small-instance allowance, or the first of those that tie.
+
 | Detail level rule | Value |
 | --- | --- |
-| Allowed error | 0.1 % of the viewport's shorter side times `render.lod.bias`, converted to world units from the first sink's projection. |
+| Allowed error | 0.1 % of the viewport's shorter side times `render.lod.bias`, converted to world units from the projection of the camera the instance follows. |
 | Small instances | An instance's allowed error is multiplied smoothly by `1 + render.lod.small-radius / screen-radius` (measured at the sphere's nearest point to the camera), weighing smaller instances progressively more heavily toward simplified levels with no discontinuity. |
 | Instance error | The level's error per distance times the straight-line distance from the camera to the nearest point of the bounding sphere, plus its constant error, divided by the largest model axis. Turning the camera never switches levels. |
 | Wanted level | The coarsest level whose error is within the allowed error; the finest otherwise. An instance around the camera, with zero scale, or without a finite error wants full detail. |
 | Drawn level | The wanted level when it's resident; otherwise the mesh's finest resident level. |
 | Replaced primitives | A primitive that [others of its mesh take over from](/docs/reference/assets#authored-detail-levels), as a billboard does from a plant, isn't drawn once the error they take over at is within the allowed error. Those others aren't drawn until then. Both sides measure distance with one bounding sphere, so exactly one of them is drawn. |
-| Forced level | The detail level of the first sink's camera when it has one, otherwise `render.lod.force` when it's set. Every instance wants that level, or its primitive's coarsest when it has fewer. A primitive that takes over from others isn't drawn, and the primitives it would replace are. A camera whose detail level is takeover draws the other side at any distance: the primitives that take over, not those they replace, and every primitive that nothing replaces at its coarsest level. |
-| Shadows | Each shadow view, such as a cascade, a virtual shadow map level, a cone map, or a point map's face, draws an instance at the coarsest resident level of its primitive whose error is within one of the view's texels times `render.lod.bias`, and never at a level finer than the camera draws. The error is measured as the camera's is: by the straight-line distance from the light to the nearest point of the bounding sphere in a perspective view, at any distance in an orthographic one, divided by the largest model axis. The small-instance allowance doesn't apply. A deformed instance, a [cluster mesh](/docs/reference/assets/levels#merged-placements), and every instance while a level is forced draw the camera's level in every view. |
+| Forced level | The detail level of the camera the instance follows when it has one, otherwise `render.lod.force` when it's set. The instance wants that level, or its primitive's coarsest when it has fewer. A primitive that takes over from others isn't drawn, and the primitives it would replace are. A camera whose detail level is takeover draws the other side at any distance: the primitives that take over, not those they replace, and every primitive that nothing replaces at its coarsest level. |
+| Shadows | Each shadow view, such as a cascade, a virtual shadow map level, a cone map, or a point map's face, draws an instance at the coarsest resident level of its primitive whose error is within one of the view's texels times `render.lod.bias`, and never at a level finer than the camera draws. The error is measured as the camera's is: by the straight-line distance from the light to the nearest point of the bounding sphere in a perspective view, at any distance in an orthographic one, divided by the largest model axis. The small-instance allowance doesn't apply. A deformed instance, a [cluster mesh](/docs/reference/assets/levels#merged-placements), and every instance while `render.lod.force` or any sink's camera forces a level, draw the camera's level in every view. |
 | Ray tracing | Rays hit each primitive's coarsest level. Rays never hit a primitive that takes over from others; they hit the primitives it replaces instead, at any distance. |
 
 | Detail level residency rule | Value |
@@ -144,12 +147,12 @@ the same without them.
 
 A renderable terrain names a [`Terrain` resource](/docs/reference/assets/terrain) and
 draws some of its nodes, each as a renderable of the node's mesh at the
-terrain entity's transform. Which nodes it draws follows the first sink's
-camera, as detail levels do.
+terrain entity's transform. Which nodes it draws follows the cameras of the
+scene's sinks.
 
 | Terrain rule | Value |
 | --- | --- |
-| Camera | The first sink's camera position, carried into terrain space by the inverse of the terrain's transform. |
+| Camera | Each sink's camera position, carried into terrain space by the inverse of the terrain's transform. A node's allowed error is the smallest any of them allows. |
 | Distance | The straight-line distance in terrain space from the camera to the nearest point of a node's bounds; zero inside them. |
 | Allowed error | The detail levels' allowed error at that distance, in terrain units: the error per distance times the distance times the transform's smallest axis scale, plus the constant error, divided by its largest axis scale. |
 | Refined | The root is wanted. A wanted node with children is refined when its error is larger than its allowed error, and then its children are wanted instead of it. |

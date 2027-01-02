@@ -2728,10 +2728,10 @@ impl EditorState {
 				}
 				shell::ShellAction::ZoomPreview(delta) => zoom += delta,
 				shell::ShellAction::ReframePreview => {
-					// Undoes what came before it in this drain too, so the preview ends where it opened.
-					(turn, zoom) = (None, 0.0);
+					// Undoes the zoom that came before it in this drain too.
+					zoom = 0.0;
 					if let Some(preview) = preview.as_deref_mut() {
-						preview.framing.reset();
+						preview.framing.unzoom();
 						// The next step fits it between the drawers again, whose room it then leaves them.
 						(preview.fitted, preview.dirty) = (false, true);
 					}

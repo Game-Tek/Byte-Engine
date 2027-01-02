@@ -3,7 +3,7 @@
 use std::fmt::Display;
 
 use super::surfaces::glass;
-use super::theme::{ACCENT_RGB, MUTED, TEXT, channel, darker, hex, knob, solid, top_highlight, track, vertical};
+use super::theme::{ACCENT, ACCENT_RGB, MUTED, channel, darker, hex, knob, solid, top_highlight, track, vertical};
 use crate::editor::views::drawer::arriving;
 use crate::ui::layout::engine::EvaluationContext;
 use crate::ui::primitive::Events;
@@ -255,7 +255,7 @@ impl<C: 'static> StepSlider<C> {
 						.flow(flow::center)
 				})
 				.await;
-			let color = if index == chosen { TEXT } else { MUTED };
+			let color = if index == chosen { ACCENT } else { MUTED };
 			labels.push(
 				holder
 					.element("text")
@@ -310,7 +310,7 @@ impl<C: 'static> StepSlider<C> {
 		if self.lit != stop {
 			self.lit = stop;
 			for (index, text) in self.labels.iter_mut().enumerate() {
-				let color = if index == stop { TEXT } else { MUTED };
+				let color = if index == stop { ACCENT } else { MUTED };
 				text.update_text(|t| t.style([solid(color)])).await;
 			}
 			let value = self.names[stop].clone();

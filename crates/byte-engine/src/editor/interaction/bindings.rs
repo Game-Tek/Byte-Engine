@@ -514,7 +514,7 @@ pub(crate) const BINDINGS: &[&Binding] = &[
 		|editor, engine| editor.focus(engine),
 	)
 	.listed_as(Kind::Focus),
-	// In a mesh's window, F frames the mesh again: as it opened, between the drawers, which show again.
+	// In a mesh's window, F frames the mesh again between the drawers, which show again, and doesn't turn it.
 	&runs(
 		&[Key::F],
 		"Reframe mesh",

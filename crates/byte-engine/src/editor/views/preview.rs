@@ -198,9 +198,9 @@ impl Framing {
 		self.distance = (self.distance * ZOOM_STEP.powf(steps)).clamp(nearest, farthest);
 	}
 
-	/// Takes back every turn and zoom, so the subject shows as it did when its window opened, before [`Self::fit`].
-	pub(crate) fn reset(&mut self) {
-		self.spin = Orientation::default();
+	/// Takes back every zoom, so the camera stands as far off as when the window opened, before [`Self::fit`]. The subject
+	/// stays turned as it is.
+	pub(crate) fn unzoom(&mut self) {
 		self.distance = self.radius * FRAMING;
 	}
 
@@ -529,6 +529,18 @@ mod tests {
 		let mut narrow = framed(2.0);
 		narrow.fit(5000.0, 720.0);
 		assert_eq!(narrow, framed(2.0), "one that fits keeps its distance");
+	}
+
+	#[test]
+	fn framing_again_takes_back_the_zoom_and_keeps_the_turn() {
+		let opened = Framing::new(Point::origin(), Vector::new(0.0, 0.0, 0.0), 1.0, Vector::new(2.0, 0.5, 0.5));
+		let mut framing = opened;
+		framing.turn([0.0, 0.0], [0.4, 0.2]);
+		let turned = framing.subject_transform();
+		framing.zoom(5.0);
+		framing.unzoom();
+		assert_eq!(framing.subject_transform(), turned);
+		assert_eq!(framing.camera_transform(), opened.camera_transform());
 	}
 
 	#[test]

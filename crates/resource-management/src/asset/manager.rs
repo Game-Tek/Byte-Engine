@@ -1356,8 +1356,17 @@ impl<'s> AssetWorkers<'s> {
 
 		context.setting(&asset_handler.setting_name());
 
+		let bake = async { asset_handler.bake(context, id).await };
+		#[cfg(debug_assertions)]
+		let baked = super::workers::try_asset_operation(bake).await.unwrap_or_else(|message| {
+			self.manager.resource_trace.record(id, ResourceTraceLevel::Error, message);
+			Err(LoadErrors::FailedToProcess)
+		});
+		#[cfg(not(debug_assertions))]
+		let baked = bake.await;
+
 		// Verify the handler stored `id` itself and strip it from `outputs` (which lists only secondary outputs).
-		let result = asset_handler.bake(context, id).await.and_then(|()| {
+		let result = baked.and_then(|()| {
 			let mut outputs = outputs.lock();
 			let index = outputs
 				.binary_search_by(|output| output.as_str().cmp(id.as_ref()))

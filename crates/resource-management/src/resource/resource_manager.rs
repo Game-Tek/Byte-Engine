@@ -274,7 +274,7 @@ pub(crate) enum StoreRequest {
 		query: Query,
 		reply: oneshot::Sender<Result<QueryPage<SerializableResource>, QueryError>>,
 	},
-	/// Runs an operation with the server's asset workers. A server without them drops it.
+	/// Runs an operation with the server's asset workers. A server without them passes `None`.
 	#[cfg(debug_assertions)]
 	Assets(AssetsTask),
 	/// Builds the asset manager that owns the store from here on. Only a host that bakes nothing yet accepts it.
@@ -287,17 +287,11 @@ pub(crate) enum StoreRequest {
 
 /// An operation [`ResourceManager::on_assets`] runs on the host's asset workers.
 #[cfg(debug_assertions)]
-type AssetsTask = Box<dyn for<'w, 's> FnOnce(&'w AssetWorkers<'s>) -> BoxedFuture<'w, ()> + Send>;
+type AssetsTask = Box<dyn for<'w, 's> FnOnce(Option<&'w AssetWorkers<'s>>) -> BoxedFuture<'w, ()> + Send>;
 
 /// The builder [`ResourceManager::install_assets`] hands the host, which builds the asset manager over its store.
 #[cfg(debug_assertions)]
 type InstallAssets = Box<dyn FnOnce(Box<dyn StorageBackend>) -> AssetManager + Send>;
-
-/// Guides the closure in [`ResourceManager::on_assets`] to the higher-ranked signature an [`AssetsTask`] has.
-#[cfg(debug_assertions)]
-fn assets_task(task: impl for<'w, 's> FnOnce(&'w AssetWorkers<'s>) -> BoxedFuture<'w, ()> + Send + 'static) -> AssetsTask {
-	Box::new(task)
-}
 
 impl ResourceManager {
 	/// Creates a manager reading `storage_backend` directly; use [`Self::hosted`] in debug builds to enable baking.
@@ -362,23 +356,32 @@ impl ResourceManager {
 		let _ = remote.reads.0.send(StoreRequest::Install(install));
 	}
 
-	/// Runs `operation` on the host's asset workers (`None` when baking is not installed).
+	/// Runs `operation` on the resource host. Returns `Ok(None)` when baking isn't installed.
+	/// A disconnected host or a panic in the operation returns an error. Check any files the operation
+	/// may have written before retrying it.
 	#[cfg(debug_assertions)]
 	pub async fn on_assets<T: Send + 'static>(
 		&self,
 		operation: impl AsyncFnOnce(&AssetWorkers<'_>) -> T + Send + 'static,
-	) -> Option<T> {
+	) -> Result<Option<T>, String> {
 		let Store::Remote(remote) = &self.store else {
-			return None;
+			return Ok(None);
 		};
 		let (reply, result) = oneshot::channel();
-		let task = assets_task(move |workers| {
+		let task: AssetsTask = Box::new(move |workers| {
 			Box::pin(async move {
-				let _ = reply.send(operation(workers).await);
+				let answer = match workers {
+					Some(workers) => crate::asset::workers::try_asset_operation(async move { operation(workers).await }).await.map(Some),
+					None => Ok(None),
+				};
+				let _ = reply.send(answer);
 			})
 		});
-		remote.reads.0.send(StoreRequest::Assets(task)).ok()?;
-		result.await.ok()
+		let stopped = || {
+			"The asset request failed. The resource host stopped before answering. Check the application log and restart the application.".to_owned()
+		};
+		remote.reads.0.send(StoreRequest::Assets(task)).map_err(|_| stopped())?;
+		result.await.map_err(|_| stopped())?
 	}
 
 	/// Subscribes to development rebake updates (empty in release); pair with [`ResourceUpdateListener::refreshes`] and [`Self::requests`].
@@ -649,12 +652,7 @@ pub(crate) async fn serve(
 				let _ = reply.send(reads.query_metadata(query).await);
 			})),
 			#[cfg(debug_assertions)]
-			StoreRequest::Assets(task) => {
-				// Without workers the task is dropped, and its caller finds no asset management.
-				if let Some(workers) = workers {
-					running.push(task(workers));
-				}
-			}
+			StoreRequest::Assets(task) => running.push(task(workers)),
 			#[cfg(debug_assertions)]
 			StoreRequest::Install(install) => match workers {
 				None => break Served::Install(install, std::mem::take(&mut listeners)),
@@ -1044,7 +1042,45 @@ mod debug_tests {
 		resource_manager
 			.on_assets(async move |workers| count(workers.manager().handler_as::<T>()))
 			.await
+			.unwrap()
 			.expect("the test manager hosts asset management")
+	}
+
+	#[cfg(panic = "unwind")]
+	#[r#async::test]
+	async fn a_panicking_bake_reports_the_asset_and_leaves_the_host_available() {
+		struct BrokenHandler;
+
+		impl AssetHandler for BrokenHandler {
+			fn can_handle(&self, extension: &str) -> bool {
+				extension == "broken"
+			}
+
+			async fn bake<'a>(&'a self, _: BakeContext<'a>, _: ResourceId<'a>) -> Result<(), LoadErrors> {
+				panic!("invalid mesh header");
+			}
+		}
+
+		let sources = AssetTestStorageBackend::new();
+		sources.add_file("mesh.broken", b"bad header");
+		sources.add_file("valid.test", b"shader");
+		let manager = ResourceManager::hosted(MemoryStorageBackend::new());
+		manager.install_assets(sources, |assets| {
+			assets.add_asset_handler(BrokenHandler);
+			assets.add_asset_handler(VersionedShaderHandler {
+				invocations: AtomicUsize::new(0),
+			});
+		});
+
+		let error = manager.request::<Shader>("mesh.broken").await.unwrap_err();
+		assert!(error.to_string().contains("mesh.broken"));
+		let trace = manager
+			.on_assets(async |workers| workers.manager().resource_trace().items("mesh.broken"))
+			.await
+			.unwrap()
+			.unwrap();
+		assert!(trace.iter().any(|item| item.message().contains("invalid mesh header")));
+		manager.request::<Shader>("valid.test").await.unwrap();
 	}
 
 	#[r#async::test]
@@ -1093,6 +1129,7 @@ mod debug_tests {
 		let items = resource_manager
 			.on_assets(async |workers| workers.manager().resource_trace().items("rendering/simple/vertex.besl"))
 			.await
+			.unwrap()
 			.expect("installed asset management should expose its trace");
 
 		assert_eq!(items.len(), 1);
@@ -1190,6 +1227,7 @@ mod debug_tests {
 					.add_file("versioned.test", b"changed shader source")
 			})
 			.await
+			.unwrap()
 			.unwrap();
 
 		let changed = resource_manager
@@ -1230,6 +1268,7 @@ mod debug_tests {
 					.add_file("versioned.test", b"changed shader source")
 			})
 			.await
+			.unwrap()
 			.unwrap();
 
 		let refreshing = resource_manager.requests(Some(updates.refreshes()));

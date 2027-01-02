@@ -1814,6 +1814,36 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn a_failed_asset_listing_warns_once_and_reopening_retries_the_search() {
+		let mut project = Project::new("listing-recovery");
+		let root = project.directory.join("assets");
+		let moved = project.directory.join("moved");
+		std::fs::write(root.join("known.gltf"), model(&["Chair"])).unwrap();
+		std::fs::rename(&root, &moved).unwrap();
+
+		project
+			.runtime
+			.state
+			.open_palette(&mut project.runtime.ui.engine, None, Scope::All);
+		project.settle();
+		retype(&mut project, "New level");
+		assert!(project.listed().iter().any(|row| row == "New level"));
+		let warnings = project.toasts();
+		assert_eq!(warnings.len(), 1, "{warnings:?}");
+		assert!(warnings[0].contains("assets"), "{warnings:?}");
+
+		project.back();
+		std::fs::rename(moved, root).unwrap();
+		project
+			.runtime
+			.state
+			.open_palette(&mut project.runtime.ui.engine, None, Scope::Explore);
+		retype(&mut project, "known");
+		project.settle();
+		assert_eq!(project.listed(), ["known.gltf"]);
+	}
+
+	#[test]
 	fn importing_from_the_palette_asks_for_the_files_the_project_takes() {
 		let mut project = Project::new("picker");
 		let state = &mut project.runtime.state;

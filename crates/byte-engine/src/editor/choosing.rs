@@ -561,8 +561,8 @@ mod tests {
 		);
 
 		let window = &mut project.runtime.resources[0].ui.engine;
-		let graph = window.ctx().layers.variant().unwrap().graph.clone().unwrap();
-		window.ctx_mut().queue(ShellAction::Open(Entry::new(graph, Kind::Graph)));
+		let parent = window.ctx().layers.variant().unwrap().parent.clone();
+		window.ctx_mut().queue(ShellAction::Open(Entry::new(parent, Kind::Variant)));
 		project.settle();
 		assert_eq!(project.windows(), ["props/Oak.bema", "props/Metal.bemx"]);
 	}

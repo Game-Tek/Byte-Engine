@@ -88,14 +88,17 @@ pub(crate) struct Select<C: 'static> {
 }
 
 impl<C: 'static> Select<C> {
-	/// Declares a dropdown `width` wide under `parent`; `setup` names it.
+	/// Declares a dropdown `width` wide under `parent`; `setup` names it. An unframed one is a part of a
+	/// [`group`](super::group)'s well, and takes the room its other parts leave.
 	pub(crate) async fn declare(
 		parent: &mut EvaluationContext<C>,
 		key: impl Into<ElementKey>,
 		width: f32,
+		framed: bool,
 		setup: impl Setup<Container>,
 	) -> Self {
-		let mut field = Field::declare(parent, key, width, true, TextRole::Value, None, |c| {
+		let mut field = Field::declare(parent, key, width, framed, TextRole::Value, None, |c| {
+			let c = if framed { c } else { c.width(Sizing::fill()) };
 			setup(c.role(crate::ui::Role::ComboBox).pointer(Pointer::Hand))
 		})
 		.await;
@@ -847,7 +850,7 @@ mod tests {
 							.flow(flow::column)
 					})
 					.await;
-				let mut select = Select::declare(&mut column, "well", WIDTH, |c| c.label("Setting")).await;
+				let mut select = Select::declare(&mut column, "well", WIDTH, true, |c| c.label("Setting")).await;
 				column
 					.element("rest")
 					.container(|c| c.width(WIDTH.into()).height(300.0.into()))
@@ -1081,7 +1084,7 @@ mod tests {
 		let mut engine = Engine::with_context(Vec::new());
 		engine.mount(async |ctx: &mut EvaluationContext<Vec<(usize, String)>>| {
 			let mut place = ctx.element("place").container(|c| c.absolute_position(FIELD[0], FIELD[1])).await;
-			let mut select = Select::declare(&mut place, "well", WIDTH, |c| c.label("Setting")).await;
+			let mut select = Select::declare(&mut place, "well", WIDTH, true, |c| c.label("Setting")).await;
 			let number = Choice {
 				asks: Some(Ask {
 					hint: "a number",

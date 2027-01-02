@@ -34,6 +34,14 @@ pub trait AssetHandler {
 		Ok(Outline::default())
 	}
 
+	/// Draws the source image in `bytes` as a picture for a person to look at, whose longer side is at most `longest` pixels.
+	///
+	/// The default decodes the formats [`preview_rgba8`] reads. Override it for a source that bakes to an image but isn't
+	/// one. [`AssetManager::preview`](crate::asset::manager::AssetManager::preview) asks.
+	fn preview(&self, bytes: &[u8], longest: u32) -> Result<Preview, String> {
+		preview_rgba8(bytes, longest)
+	}
+
 	/// Returns whether recursive asset discovery should include a source handled by this implementation.
 	fn should_discover(&self, _id: ResourceId<'_>, _has_sidecar: bool) -> bool {
 		true
@@ -79,6 +87,8 @@ pub trait DynAssetHandler: Send + Sync {
 
 	fn outline(&self, name: ResourceId<'_>, bytes: &[u8]) -> Result<Outline, String>;
 
+	fn preview(&self, bytes: &[u8], longest: u32) -> Result<Preview, String>;
+
 	fn should_discover(&self, id: ResourceId<'_>, has_sidecar: bool) -> bool;
 
 	fn identity(&self) -> u64;
@@ -116,6 +126,10 @@ impl<T: AssetHandler + Send + Sync + 'static> DynAssetHandler for T {
 
 	fn outline(&self, name: ResourceId<'_>, bytes: &[u8]) -> Result<Outline, String> {
 		AssetHandler::outline(self, name, bytes)
+	}
+
+	fn preview(&self, bytes: &[u8], longest: u32) -> Result<Preview, String> {
+		AssetHandler::preview(self, bytes, longest)
 	}
 
 	fn should_discover(&self, id: ResourceId<'_>, has_sidecar: bool) -> bool {
@@ -1362,6 +1376,7 @@ use crate::asset::{
 use crate::{
 	Link, Model, ProcessedAsset, Reference, SerializableResource, StoredModel,
 	asset::{self, import::Outline},
+	processing::processors::{Preview, preview_rgba8},
 	r#async::BoxedFuture,
 	parameters::{Parameter, Parameters, parameters_under},
 	processing::processors::image::ImageProcessor,

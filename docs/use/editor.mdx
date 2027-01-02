@@ -158,8 +158,12 @@ says Cmd+F.
    without a name shows **Unnamed**, which you can type over to name it. An entity that has a name can't go back to
    having none, so you can't undo its first name.
 
+   A field that names a resource, such as a mesh, a material, a texture, or a light's IES profile, has a key with an
+   arrow at its left. Click the key to open the resource in a window of its own. A root material opens as its graph. The
+   key is missing while the field names nothing, or a material or texture inside a model file.
+
    To see which mesh an entity draws, look under **Mesh** in its panel. Click the mesh's name to draw another one, which
-   changes it on every entity you selected, and click the key beside the name to open the mesh in a window of its own.
+   changes it on every entity you selected.
    The entity keeps its collision shape. A mesh that code made, such as a box, shows as **Generated** and can't be
    changed.
 
@@ -350,8 +354,7 @@ says Cmd+F.
     variant, which you turn and zoom as you do a mesh, and which follows each change once your application bakes it.
     Its drawer starts with the material it specializes. Click the material's name to pick another one: the variant keeps
     each value the new material has a parameter for, and takes the material's own values for the rest. Click the key
-    beside the name to open the material's graph in a window of its own. A material that came inside a model file has no
-    graph to open.
+    at the field's left to open the material's graph.
 
     Below, the drawer lists its parent's parameters and the value the variant gives each, or the parent's default when it
     gives none. Click a value and type a new one, then press Enter: a number for a `float`, or three or four numbers,

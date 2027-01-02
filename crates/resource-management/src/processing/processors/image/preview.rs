@@ -16,6 +16,26 @@ pub struct Preview {
 	pub source: [u32; 2],
 }
 
+impl Preview {
+	/// Takes `image` scaled down until its longer side is at most `longest` pixels, keeping its aspect.
+	pub(crate) fn scaled(image: image::DynamicImage, longest: u32) -> Self {
+		let source = [image.width(), image.height()];
+		// `thumbnail` scales down to fit and keeps the aspect; a smaller image keeps its size.
+		let image = if image.width() > longest || image.height() > longest {
+			image.thumbnail(longest, longest)
+		} else {
+			image
+		};
+		let pixels = image.into_rgba8();
+		Self {
+			width: pixels.width(),
+			height: pixels.height(),
+			source,
+			pixels: pixels.into_raw(),
+		}
+	}
+}
+
 /// Decodes the PNG, JPEG, EXR, or other source image in `encoded` into a [`Preview`] whose longer side is at most
 /// `longest` pixels.
 ///
@@ -33,20 +53,7 @@ pub fn preview_rgba8(encoded: &[u8], longest: u32) -> Result<Preview, String> {
 	} else {
 		image::load_from_memory(encoded).map_err(|error| refused(&error))?
 	};
-	let source = [image.width(), image.height()];
-	// `thumbnail` scales down to fit and keeps the aspect; a smaller image keeps its size.
-	let image = if image.width() > longest || image.height() > longest {
-		image.thumbnail(longest, longest)
-	} else {
-		image
-	};
-	let pixels = image.into_rgba8();
-	Ok(Preview {
-		width: pixels.width(),
-		height: pixels.height(),
-		source,
-		pixels: pixels.into_raw(),
-	})
+	Ok(Preview::scaled(image, longest))
 }
 
 /// Decodes the EXR in `encoded`, which holds linear light, and encodes it for display.

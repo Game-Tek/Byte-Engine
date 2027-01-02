@@ -9,6 +9,8 @@ use super::super::{
 };
 use crate::{
 	asset::import::Outline,
+	formats::bemx::usd::linear_to_srgb8,
+	processing::processors::Preview,
 	processing::processors::image::{ImageProcessorSettings, OwnedImageSource, Semantic, SourceChannels, SourceEncoding},
 	resources::image::ImagePhotometry,
 	types::{Formats, Gamma},
@@ -41,6 +43,25 @@ impl AssetHandler for IESAssetHandler {
 
 	fn outline(&self, _: ResourceId<'_>, bytes: &[u8]) -> Result<Outline, String> {
 		parse_ies(bytes).map(|_| Outline::default()).map_err(|error| error.to_string())
+	}
+
+	fn ignored_settings(&self) -> &'static [&'static str] {
+		// The intensity map always bakes as an exact lookup table.
+		&["image"]
+	}
+
+	/// Draws the intensity map: the angle around the light goes across, and the angle from straight down goes down.
+	fn preview(&self, bytes: &[u8], longest: u32) -> Result<Preview, String> {
+		let profile = parse_ies(bytes).map_err(|error| error.to_string())?;
+		let (map, _) = encode_intensity_map(&profile, &std::alloc::Global).map_err(|error| error.to_string())?;
+		let mut pixels = Vec::with_capacity(map.len() * 2);
+		for texel in map.as_chunks::<2>().0 {
+			pixels.extend(linear_to_srgb8([f16::from_le_bytes(*texel).to_f32(); 3]));
+			pixels.push(u8::MAX);
+		}
+		let map = image::RgbaImage::from_raw(IES_INTENSITY_MAP_WIDTH, IES_INTENSITY_MAP_HEIGHT, pixels)
+			.expect("The intensity map has a pixel for each of its texels.");
+		Ok(Preview::scaled(map.into(), longest))
 	}
 
 	async fn bake<'a>(&'a self, context: BakeContext<'a>, url: ResourceId<'a>) -> Result<(), LoadErrors> {
@@ -692,6 +713,22 @@ TILT=NONE
 40 50 60
 70 80 90
 "#;
+
+	#[test]
+	fn a_profile_previews_as_its_intensity_map_brightest_where_the_light_is() {
+		use crate::asset::handler::AssetHandler as _;
+		let preview = IESAssetHandler.preview(QUADRANT_PROFILE, 1024).unwrap();
+		assert_eq!(
+			[preview.width, preview.height],
+			[IES_INTENSITY_MAP_WIDTH, IES_INTENSITY_MAP_HEIGHT]
+		);
+		let (pixels, _) = preview.pixels.as_chunks::<4>();
+		// The profile's only 90 candela, its most, is at 90 degrees around and straight up.
+		let brightest = (IES_INTENSITY_MAP_HEIGHT - 1) * IES_INTENSITY_MAP_WIDTH + (IES_INTENSITY_MAP_WIDTH - 1) / 4;
+		assert_eq!(pixels[brightest as usize], [255; 4]);
+		assert!(pixels[0][0] < 128, "straight down is dim");
+		assert!(IESAssetHandler.preview(b"not a profile", 1024).is_err());
+	}
 
 	#[test]
 	fn parses_multiplier_and_expands_quadrantal_symmetry() {

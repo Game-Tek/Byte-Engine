@@ -9,7 +9,8 @@ use std::time::Duration;
 use resource_management::asset::handler::implementations::models::gltf::MESH_PART_ASSET_TYPE;
 
 use super::resource_panels::list;
-use super::{Shell, ShellAction, docs, typing};
+use super::resource_field::resource_group;
+use super::{FIELD_KEY_WIDTH, Shell, ShellAction, docs, typing};
 use crate::editor::kit;
 use crate::editor::kit::theme::{ERROR, FIELD_HEIGHT, MUTED, ROW_HEIGHT, SECTION_GAP, TEXT, TextRole};
 use crate::editor::views::drawer;
@@ -279,11 +280,40 @@ async fn switch(ctx: &mut EvaluationContext<Shell>, row: &Row, setup: impl Setup
 	}
 }
 
+/// The well of `row`'s field with the key that opens what it names, for a setting that names a resource.
+async fn resource(line: &mut EvaluationContext<Shell>, row: &Row) -> Option<EvaluationContext<Shell>> {
+	let kind = row.resource()?;
+	let of = row.clone();
+	Some(
+		resource_group(line, CONTROL_WIDTH, &row.label, kind, move |shell| {
+			model(shell)?.resource(&of)
+		})
+		.await,
+	)
+}
+
+/// Where a setting's field goes: in the `group` of a [`resource`], or a well of its own in `line`. Returns whether it's
+/// framed, its width, and its parent.
+fn place<'a>(
+	line: &'a mut EvaluationContext<Shell>,
+	group: &'a mut Option<EvaluationContext<Shell>>,
+) -> (bool, f32, &'a mut EvaluationContext<Shell>) {
+	match group {
+		Some(group) => (false, CONTROL_WIDTH - FIELD_KEY_WIDTH, group),
+		None => (true, CONTROL_WIDTH, line),
+	}
+}
+
 /// A setting's field, which takes a typed value when clicked.
 async fn field(ctx: &mut EvaluationContext<Shell>, line: &mut EvaluationContext<Shell>, row: &Row) {
 	let label = row.label.clone();
-	let mut field =
-		kit::Field::declare(line, "well", CONTROL_WIDTH, true, TextRole::Value, None, move |c| c.label(label)).await;
+	let mut group = resource(line, row).await;
+	let (framed, width, parent) = place(line, &mut group);
+	let mut field = kit::Field::declare(parent, "well", width, framed, TextRole::Value, None, move |c| {
+		let c = if framed { c } else { c.width(Sizing::fill()) };
+		c.label(label)
+	})
+	.await;
 	let mut shown = None;
 	let mut changed = ctx.proactive(revision);
 	loop {
@@ -310,7 +340,9 @@ async fn field(ctx: &mut EvaluationContext<Shell>, line: &mut EvaluationContext<
 /// asked, so one made since the window opened is among them.
 async fn dropdown(ctx: &mut EvaluationContext<Shell>, line: &mut EvaluationContext<Shell>, row: &Row) {
 	let label = row.label.clone();
-	let mut field = kit::Select::declare(line, "well", CONTROL_WIDTH, move |c| c.label(label)).await;
+	let mut group = resource(line, row).await;
+	let (framed, width, parent) = place(line, &mut group);
+	let mut field = kit::Select::declare(parent, "well", width, framed, move |c| c.label(label)).await;
 	let mut shown = None;
 	let mut changed = ctx.proactive(revision);
 	loop {

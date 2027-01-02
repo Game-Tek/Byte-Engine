@@ -199,7 +199,9 @@ impl Property {
 
 	/// Whether the texture's panel lists the row: its bake ignores some settings of some textures.
 	fn listed(self, settings: &ResolvedImageSettings) -> bool {
-		self.path().is_none_or(|path| !is_ignored(settings.ignored, &path))
+		// What the file name sets goes with the whole of the settings, which a light profile has none of.
+		let path = self.path().unwrap_or_else(|| vec!["image".to_owned()]);
+		!is_ignored(settings.ignored, &path)
 	}
 
 	/// What a row without a switch shows.
@@ -266,21 +268,25 @@ async fn properties_drawer(ctx: &mut EvaluationContext<Shell>) -> Drawer {
 	let mut drawer = Drawer::declare(ctx, Side::Right, &name, &size).await;
 	let width = drawer.width;
 	let mut list = list(&mut drawer.content, "list", width, 0).await;
-	let kit::Block { mut rows, .. } = docs::section(&mut list, "texture", "Texture", None, width).await;
 	let inner = kit::rows_width(width);
 	let settings = settings(ctx).await;
 	let listed = |property: &Property| settings.is_none_or(|settings| property.listed(&settings));
-	for property in Property::ALL.into_iter().filter(listed) {
-		rows.element(property.label())
-			.component(async move |ctx| property_row(ctx, property, inner).await)
+	let mut properties = Property::ALL.into_iter().filter(listed).peekable();
+	// A light profile takes no settings, so there's nothing to say about saving them either.
+	if properties.peek().is_some() {
+		let kit::Block { mut rows, .. } = docs::section(&mut list, "texture", "Texture", None, width).await;
+		for property in properties {
+			rows.element(property.label())
+				.component(async move |ctx| property_row(ctx, property, inner).await)
+				.await;
+		}
+		kit::rule(&mut drawer.content, width).await;
+		drawer
+			.content
+			.element("footer")
+			.component(async move |ctx| footer(ctx, width).await)
 			.await;
 	}
-	kit::rule(&mut drawer.content, width).await;
-	drawer
-		.content
-		.element("footer")
-		.component(async move |ctx| footer(ctx, width).await)
-		.await;
 	super::model_settings::removal(&mut drawer.content, width).await;
 	drawer
 }
@@ -342,7 +348,7 @@ async fn switch(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationCont
 /// The coverage's dropdown: `off`, or a cutoff the user types. A texture has no "per image", since it's the one image.
 async fn coverage(ctx: &mut EvaluationContext<Shell>, control: &mut EvaluationContext<Shell>) {
 	let label = Property::Coverage.label();
-	let mut field = kit::Select::declare(control, "well", CONTROL_WIDTH, |c| c.label(label)).await;
+	let mut field = kit::Select::declare(control, "well", CONTROL_WIDTH, true, |c| c.label(label)).await;
 	let mut changed = ctx.proactive(|shell: &Shell| shell.layers.texture().and_then(|texture| texture.settings));
 	loop {
 		let asked = select! {

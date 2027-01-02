@@ -14,8 +14,6 @@ pub(crate) struct Variant {
 	pub(crate) id: String,
 	/// The asset ID of the root material it specializes.
 	pub(crate) parent: String,
-	/// The asset ID of the parent's graph, unless a model file holds the parent, whose graph has no file.
-	pub(crate) graph: Option<String>,
 	/// Every parameter of the parent, in the parent's order, with the value the variant gives it.
 	pub(crate) parameters: Vec<Parameter>,
 	/// The variant's parsed source, which a change rewrites so the fields the window doesn't show are kept.
@@ -98,7 +96,7 @@ fn value_of<'a>(variables: &'a [Value], name: &str) -> Option<&'a Value> {
 		.get("value")
 }
 
-/// How a parameter's `value` reads in its field: numbers apart by commas, or the color name or asset ID as it is.
+/// How a parameter's `value` reads in its field: numbers apart by commas, or a color's name as it is.
 pub(crate) fn shown(value: &Value) -> String {
 	match value {
 		Value::String(text) => text.clone(),
@@ -142,7 +140,6 @@ impl Variant {
 		Ok(Self {
 			id: id.to_owned(),
 			parent: parent_id.to_owned(),
-			graph: parent.and_then(|parent| parent.get("graph")?.as_str()).map(str::to_owned),
 			parameters,
 			source: variant,
 		})
@@ -285,7 +282,6 @@ mod tests {
 			],
 		});
 		let mut variant = Variant::open("moss.bema", source, Some(&parent())).unwrap();
-		assert_eq!(variant.graph.as_deref(), Some("paint.bemx"));
 		let material = json!({
 			"graph": "metal.bemx",
 			"variables": [
@@ -308,10 +304,7 @@ mod tests {
 				],
 			})
 		);
-		assert_eq!(
-			(variant.parent.as_str(), variant.graph.as_deref()),
-			("metal.bema", Some("metal.bemx"))
-		);
+		assert_eq!(variant.parent, "metal.bema");
 		assert_eq!(variant.parameters.len(), 4);
 
 		// A material that can't be a parent leaves the variant as it was.

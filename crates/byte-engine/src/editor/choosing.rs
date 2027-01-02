@@ -50,6 +50,9 @@ impl EditorState {
 					serde_json::Value::String(entry.label.clone()),
 				));
 			}
+			Some(views::palette::Scope::Parent) => {
+				self.preparing.read_parent(&self.inspector, self.active_window, &entry.label);
+			}
 			// The decal material palette swaps the material on all unlocked selected decal entities.
 			Some(views::palette::Scope::DecalMaterial) => {
 				let material = entry.label.clone();
@@ -62,6 +65,15 @@ impl EditorState {
 				if !edits.is_empty() {
 					engine.ctx_mut().queue(shell::ShellAction::EditEntities(edits));
 				}
+			}
+			Some(views::palette::Scope::EntityMesh) => {
+				let edits = engine
+					.ctx()
+					.unlocked_selected_entities()
+					.filter(|entity| entity.mesh().is_some())
+					.map(|entity| (entity.handle, views::fields::Change::Mesh(entry.label.clone())))
+					.collect();
+				engine.ctx_mut().queue(shell::ShellAction::EditEntities(edits));
 			}
 			Some(views::palette::Scope::Folders(what)) => {
 				let folder = entry.label.clone();
@@ -492,6 +504,67 @@ mod tests {
 		name(&mut project, Create::Variant("props/Wood.bema".to_owned()), "Oak");
 		project.pick("props/Oak.bema");
 		assert!(project.asset("props/Oak.bema").unwrap().contains("props/Wood.bema"));
+	}
+
+	#[test]
+	fn a_variant_gets_another_parent_and_opens_its_graph() {
+		use crate::editor::shell::ShellAction;
+		use crate::editor::views::palette::{Entry, Kind};
+
+		let mut project = Project::new("parent");
+		for (material, tint) in [("Paint", 1), ("Metal", 2)] {
+			let source = format!(
+				"{{ domain: 'World', graph: 'props/{material}.bemx', variables: [{{ name: 'tint', data_type: 'float', value: {tint} }}, {{ name: '{material}', data_type: 'float', value: 0 }}] }}"
+			);
+			let inspector = &project.runtime.state.inspector;
+			inspector
+				.write_source_asset(&format!("props/{material}.bema"), source)
+				.unwrap();
+			inspector
+				.write_source_asset(
+					&format!("props/{material}.bemx"),
+					"{ nodes: [{ name: 'surface', node: 'surface' }] }",
+				)
+				.unwrap();
+		}
+		let source = "{ parent: 'props/Paint.bema', variables: [{ name: 'tint', value: 7 }] }";
+		project
+			.runtime
+			.state
+			.inspector
+			.write_source_asset("props/Oak.bema", source)
+			.unwrap();
+		let variant = Entry::new("props/Oak.bema", Kind::Variant);
+		let engine = &mut project.runtime.ui.engine;
+		project.runtime.state.choose(engine, &variant, false);
+		project.settle();
+		assert_eq!(project.windows(), ["props/Oak.bema"]);
+
+		// Picks the other material in the palette that the parent's field opens.
+		let window = &mut project.runtime.resources[0];
+		project.runtime.state.active_window = Some(window.window);
+		let engine = &mut window.ui.engine;
+		let metal = Entry::new("props/Metal.bema", Kind::Material);
+		let palette = crate::editor::views::palette::State::new(Scope::Parent, vec![metal.clone()], &[]);
+		let layers = &mut engine.ctx_mut().layers;
+		layers.push(crate::editor::views::layers::Layer::Palette(palette));
+		project.runtime.state.pick_entry(engine, &metal);
+		project.settle();
+		let saved = project.asset("props/Oak.bema").unwrap();
+		let saved = resource_management::asset::parse_json(&saved).unwrap();
+		assert_eq!(
+			saved,
+			serde_json::json!({
+				"parent": "props/Metal.bema",
+				"variables": [{ "name": "tint", "value": 7 }, { "name": "Metal", "value": 0 }],
+			})
+		);
+
+		let window = &mut project.runtime.resources[0].ui.engine;
+		let graph = window.ctx().layers.variant().unwrap().graph.clone().unwrap();
+		window.ctx_mut().queue(ShellAction::Open(Entry::new(graph, Kind::Graph)));
+		project.settle();
+		assert_eq!(project.windows(), ["props/Oak.bema", "props/Metal.bemx"]);
 	}
 
 	#[test]

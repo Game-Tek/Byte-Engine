@@ -61,6 +61,8 @@ pub(crate) enum Scope {
 	Nodes,
 	/// The root materials a new variant can specialize, opened by the New variant command.
 	Materials,
+	/// The root materials the open variant can specialize instead, opened by clicking its parent.
+	Parent,
 	/// The folders what's being created can go in, opened by the New level, New material, and New variant commands.
 	Folders(Create),
 	/// The name of what's being created in the folder picked for it, which the search field holds.
@@ -75,6 +77,8 @@ pub(crate) enum Scope {
 	Textures(String),
 	/// The `Decal`-domain materials the selected decal entity (or entities) can project, opened from the entity drawer.
 	DecalMaterial,
+	/// The meshes the selected entities can draw instead, opened by clicking the mesh in the entity drawer.
+	EntityMesh,
 	/// The levels to open, opened by the Open level command.
 	Levels,
 	/// The levels to browse as a gym, opened by the Browse gym command.
@@ -233,6 +237,7 @@ impl Scope {
 			Self::Configure => "Find a setting to show or change",
 			Self::Nodes => "Find a node to add",
 			Self::Materials => "Find the material the new variant specializes",
+			Self::Parent => "Find the material the variant specializes",
 			Self::Folders(Create::Level) => "Find the folder the new level goes in, or type a new one",
 			Self::Folders(Create::Material) => "Find the folder the new material goes in, or type a new one",
 			Self::Folders(Create::Variant(_)) => "Find the folder the new variant goes in, or type a new one",
@@ -241,6 +246,7 @@ impl Scope {
 			Self::Name { what: Create::Variant(_), .. } => "Name the new variant",
 			Self::Textures(_) => "Find the texture the parameter shows",
 			Self::DecalMaterial => "Find a decal material",
+			Self::EntityMesh => "Find the mesh to draw",
 			Self::Levels => "Find the level to open",
 			Self::Gyms => "Find the level to pick an asset from",
 			Self::Waypoints => "Find the waypoint to go to",

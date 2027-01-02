@@ -158,6 +158,11 @@ says Cmd+F.
    without a name shows **Unnamed**, which you can type over to name it. An entity that has a name can't go back to
    having none, so you can't undo its first name.
 
+   To see which mesh an entity draws, look under **Mesh** in its panel. Click the mesh's name to draw another one, which
+   changes it on every entity you selected, and click the key beside the name to open the mesh in a window of its own.
+   The entity keeps its collision shape. A mesh that code made, such as a box, shows as **Generated** and can't be
+   changed.
+
    To keep an entity to yourself, such as a waypoint or a light to work by, turn on **Only for me** in its panel. The
    entity moves to a file of your own when you save, together with the entities below it, and shows only while your
    editor is open. The scene list marks it **Only you**. Turn the switch off to share it with everyone. An entity
@@ -198,7 +203,7 @@ says Cmd+F.
    selected, so drag one or press G to move it away.
 
    Press Cmd+Z to undo what you did to the scene, and Cmd+Shift+Z to redo it: a move, a name, a light's or camera's
-   setting, a mesh you placed, or an entity you deleted. One drag, from press to release, undoes at once, and so does
+   setting, another mesh, a mesh you placed, or an entity you deleted. One drag, from press to release, undoes at once, and so does
    one typed value. An undo changes the entity by what the edit changed it by, so a move undone after the game moved
    the entity too keeps the game's move. An entity brought back starts from what its level holds, not from what the
    game did to it, and one that your game's code created can't be brought back. Once nothing is left to undo or redo,
@@ -343,7 +348,12 @@ says Cmd+F.
 
     To change a variant's parameters, find it with Cmd+E and open it. Its window shows a sphere wearing the
     variant, which you turn and zoom as you do a mesh, and which follows each change once your application bakes it.
-    Its drawer lists its parent's parameters and the value the variant gives each, or the parent's default when it
+    Its drawer starts with the material it specializes. Click the material's name to pick another one: the variant keeps
+    each value the new material has a parameter for, and takes the material's own values for the rest. Click the key
+    beside the name to open the material's graph in a window of its own. A material that came inside a model file has no
+    graph to open.
+
+    Below, the drawer lists its parent's parameters and the value the variant gives each, or the parent's default when it
     gives none. Click a value and type a new one, then press Enter: a number for a `float`, or three or four numbers,
     apart by commas or spaces, or a color name such as `Purple`, for a `vec3f` or `vec4f`. Text that isn't one changes
     nothing. Click a `Texture2D` value to open a palette on your textures, type part of a name, and pick the texture the

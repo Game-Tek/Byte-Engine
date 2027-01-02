@@ -194,6 +194,12 @@ enum Job {
 		variant: serde_json::Value,
 		req: AsyncRequest<Vec<u8>>,
 	},
+	/// Reads the `.bema` file of the root material picked for the variant in `window` to specialize.
+	ReadParent {
+		window: Option<Handle>,
+		id: String,
+		req: AsyncRequest<Vec<u8>>,
+	},
 	/// Reads a texture image and its resolved settings to open its window.
 	OpenTexture {
 		id: String,
@@ -557,6 +563,15 @@ impl Preparing {
 		});
 	}
 
+	/// Reads the root material `id`, for the variant open in `window` to specialize.
+	pub(super) fn read_parent(&mut self, inspector: &DefaultInspector, window: Option<Handle>, id: &str) {
+		self.jobs.push(Job::ReadParent {
+			window,
+			id: id.to_owned(),
+			req: inspector.read_source_asset_async(id),
+		});
+	}
+
 	/// Reads a texture source and its resolved image settings asynchronously to open it.
 	///
 	/// `imported` lists the files a drop created for it, and is `None` when no drop opens it.
@@ -733,6 +748,7 @@ impl EditorRuntime {
 				| Job::OpenGraph { .. }
 				| Job::OpenVariant { .. }
 				| Job::OpenVariantParent { .. }
+				| Job::ReadParent { .. }
 				| Job::OpenGym { .. } => false,
 				Job::PlacePrefab {
 					id,
@@ -1020,6 +1036,20 @@ impl EditorRuntime {
 						};
 						let parent = res.and_then(|bytes| create::parse_material(variant["parent"].as_str().unwrap(), &bytes));
 						self.finish_variant(id, variant, parent.map(Some));
+						true
+					}
+					Err(TryRecvError::Disconnected) => {
+						self.state.preparing.jobs.remove(index);
+						true
+					}
+					Err(TryRecvError::Empty) => false,
+				},
+				Job::ReadParent { req, .. } => match req.try_recv() {
+					Ok(res) => {
+						let Job::ReadParent { window, id, .. } = self.state.preparing.jobs.remove(index) else {
+							unreachable!()
+						};
+						self.change_parent(window, &id, res.and_then(|bytes| create::parse_material(&id, &bytes)));
 						true
 					}
 					Err(TryRecvError::Disconnected) => {
@@ -1470,6 +1500,24 @@ impl EditorRuntime {
 				.state
 				.queue_resource(&id, Layer::Variant(variant), Some(PreviewSubject::Material(id.clone()))),
 			Err(error) => log::warn!("The editor couldn't open the variant. {error}"),
+		}
+	}
+
+	/// Makes the variant open in `window` specialize the root material `id`, parsed as `parent`, and saves it.
+	fn change_parent(&mut self, window: Option<Handle>, id: &str, parent: Result<serde_json::Value, String>) {
+		// The window may have closed since.
+		let Some(engine) = self.engine_for_window(window) else {
+			return;
+		};
+		let Some(variant) = engine.ctx_mut().layers.variant_mut() else {
+			return;
+		};
+		match parent.and_then(|parent| variant.specialize(id, &parent)) {
+			Ok(source) => {
+				let id = variant.id.clone();
+				self.state.save_variant(window, &id, &source);
+			}
+			Err(error) => toast_failure(engine, &format!("The variant's parent didn't change. {error}")),
 		}
 	}
 

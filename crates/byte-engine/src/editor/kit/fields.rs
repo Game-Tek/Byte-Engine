@@ -8,7 +8,7 @@ use super::counter::{Counter, Reading};
 use super::surfaces::{Name, icon, text_style};
 use super::theme::{self, CONTROL_CORNER, FIELD_HEIGHT, SQUIRCLE, TextRole, solid};
 use crate::rendering::Pointer;
-use crate::ui::layout::engine::EvaluationContext;
+use crate::ui::layout::engine::{EvaluationContext, Properties};
 use crate::ui::primitive::{Events, Key};
 use crate::ui::{Container, ElementKey, Setup, Sizing, Vector, flow};
 use crate::utils::RGBA;
@@ -33,7 +33,7 @@ pub(crate) type Typing<C> = fn(&mut C, bool);
 /// changes, on [`Self::scrub`]. On a click it reads a typed value with [`Self::type_text`]. A number that changes during a
 /// drag rolls like a tally counter's.
 ///
-/// A framed field is a rounded well of its own; an unframed one is a part of a well its parent draws, such as one axis
+/// A framed field is a rounded well of its own; an unframed one is a part of a [`group`]'s well, such as one axis
 /// of a vector.
 pub(crate) struct Field<C: 'static> {
 	pub(super) well: EvaluationContext<C>,
@@ -374,6 +374,33 @@ pub(crate) enum Scrub {
 	Clicked,
 	/// The pointer clicked the field while its caption was a link.
 	Linked,
+}
+
+/// Declares a well `width` wide that its parts share, from left to right, as one control: the axes of a vector, or a
+/// field after the key that acts on it, which [`group_key`] lays out. Next, declare each [`Field`] in it unframed.
+pub(crate) async fn group<C: 'static>(
+	parent: &mut EvaluationContext<C>,
+	key: impl Into<ElementKey>,
+	width: f32,
+) -> EvaluationContext<C> {
+	parent
+		.element(key)
+		.container(|c| {
+			c.width(width.into())
+				.height(FIELD_HEIGHT.into())
+				.corner_radius(CONTROL_CORNER)
+				.corner_exponent(SQUIRCLE)
+				// The parts' fills stop at the well's rounded corners.
+				.clip(true)
+				.flow(flow::centered_row)
+				.style(theme::well())
+		})
+		.await
+}
+
+/// Lays out a [`Button`](super::Button) as a key `width` wide in a [`group`], whose corners round the key's.
+pub(crate) fn group_key(c: Properties<'_, Container>, width: f32) -> Properties<'_, Container> {
+	c.width(width.into()).height(FIELD_HEIGHT.into()).corner_radius(0.0)
 }
 
 /// The `SearchField` struct is a well that shows what a search holds, with a hint in its place while it's empty, such

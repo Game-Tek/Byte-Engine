@@ -14,6 +14,8 @@ pub(crate) struct Variant {
 	pub(crate) id: String,
 	/// The asset ID of the root material it specializes.
 	pub(crate) parent: String,
+	/// The asset ID of the parent's graph, unless a model file holds the parent, whose graph has no file.
+	pub(crate) graph: Option<String>,
 	/// Every parameter of the parent, in the parent's order, with the value the variant gives it.
 	pub(crate) parameters: Vec<Parameter>,
 	/// The variant's parsed source, which a change rewrites so the fields the window doesn't show are kept.
@@ -52,6 +54,17 @@ impl Kind {
 		}
 	}
 
+	/// Whether a parameter of this kind can have `value`.
+	fn takes(self, value: &Value) -> bool {
+		let numbers = |count: usize| value.as_array().is_some_and(|items| items.len() == count);
+		match self {
+			Self::Float => value.is_number(),
+			Self::Vec3 => value.is_string() || numbers(3),
+			Self::Vec4 => value.is_string() || numbers(4),
+			Self::Texture => value.is_string(),
+		}
+	}
+
 	/// Reads `typed` as a value of this kind: a number; three or four numbers apart by commas or spaces, or a color
 	/// name; or an image's asset ID. Returns `None` for text that isn't one.
 	pub(crate) fn parse(self, typed: &str) -> Option<Value> {
@@ -77,6 +90,14 @@ impl Kind {
 	}
 }
 
+/// The value `variables`, a material file's list, gives the parameter `name`.
+fn value_of<'a>(variables: &'a [Value], name: &str) -> Option<&'a Value> {
+	variables
+		.iter()
+		.find(|variable| variable.get("name").and_then(Value::as_str) == Some(name))?
+		.get("value")
+}
+
 /// How a parameter's `value` reads in its field: numbers apart by commas, or the color name or asset ID as it is.
 pub(crate) fn shown(value: &Value) -> String {
 	match value {
@@ -99,13 +120,6 @@ impl Variant {
 			format!("Material '{parent_id}' has no `variables` array. The most likely cause is a material written by hand without one. Give it a `variables` array, even an empty one.")
 		})?;
 		let given = variant.get("variables").and_then(Value::as_array);
-		let value_of = |name: &str| {
-			given?
-				.iter()
-				.find(|variable| variable.get("name").and_then(Value::as_str) == Some(name))?
-				.get("value")
-				.cloned()
-		};
 		let parameters = declared
 			.iter()
 			.map(|variable| {
@@ -117,16 +131,45 @@ impl Variant {
 				let kind = Kind::of(data_type).ok_or_else(|| {
 					format!("Parameter '{name}' of '{parent_id}' has the data type '{data_type}'. The most likely cause is a typo in the material. Use `float`, `vec3f`, `vec4f`, or `Texture2D`.")
 				})?;
-				let value = value_of(name).or_else(|| variable.get("value").cloned()).unwrap_or(Value::Null);
+				let value = given
+					.and_then(|given| value_of(given, name))
+					.or_else(|| variable.get("value"))
+					.cloned()
+					.unwrap_or(Value::Null);
 				Ok(Parameter { name: name.to_owned(), kind, value })
 			})
 			.collect::<Result<_, String>>()?;
 		Ok(Self {
 			id: id.to_owned(),
 			parent: parent_id.to_owned(),
+			graph: parent.and_then(|parent| parent.get("graph")?.as_str()).map(str::to_owned),
 			parameters,
 			source: variant,
 		})
+	}
+
+	/// Makes the variant specialize the root material `id`, whose parsed source is `material`, and returns the
+	/// variant's new source text to write. A parameter the variant gave a value keeps it where the material has one of
+	/// the same name that takes it; the others get the material's own values.
+	pub(crate) fn specialize(&mut self, id: &str, material: &Value) -> Result<String, String> {
+		let given = self.source["variables"].take();
+		let mut source = self.source.clone();
+		source["parent"] = json!(id);
+		let mut variant =
+			Self::open(&self.id, source, Some(material)).inspect_err(|_| self.source["variables"] = given.clone())?;
+		for parameter in &mut variant.parameters {
+			let value = given.as_array().and_then(|given| value_of(given, &parameter.name));
+			if let Some(value) = value.filter(|value| parameter.kind.takes(value)) {
+				parameter.value = value.clone();
+			}
+		}
+		// A texture the material does without has no value.
+		let variables = variant.parameters.iter().filter(|parameter| !parameter.value.is_null());
+		variant.source["variables"] = variables
+			.map(|parameter| json!({ "name": parameter.name, "value": parameter.value }))
+			.collect();
+		*self = variant;
+		Ok(super::super::create::pretty(&self.source))
 	}
 
 	/// The variant's file name, without the folders it's in.
@@ -228,6 +271,53 @@ mod tests {
 			})
 		);
 		assert_eq!(variant.parameters[2].value, json!(0.25));
+	}
+
+	#[test]
+	fn another_parent_keeps_the_values_it_has_parameters_for() {
+		let source = json!({
+			"parent": "paint.bema",
+			"double_sided": true,
+			"variables": [
+				{ "name": "albedo", "value": "moss.png" },
+				{ "name": "tint", "value": "Red" },
+				{ "name": "rough", "value": 0.25 },
+			],
+		});
+		let mut variant = Variant::open("moss.bema", source, Some(&parent())).unwrap();
+		assert_eq!(variant.graph.as_deref(), Some("paint.bemx"));
+		let material = json!({
+			"graph": "metal.bemx",
+			"variables": [
+				{ "name": "albedo", "data_type": "Texture2D", "value": "steel.png" },
+				{ "name": "tint", "data_type": "float", "value": 1 },
+				{ "name": "normal", "data_type": "Texture2D", "fallback": [0, 0, 1] },
+				{ "name": "shine", "data_type": "float", "value": 0.9 },
+			],
+		});
+		let written = resource_management::asset::parse_json(&variant.specialize("metal.bema", &material).unwrap()).unwrap();
+		assert_eq!(
+			written,
+			json!({
+				"parent": "metal.bema",
+				"double_sided": true,
+				"variables": [
+					{ "name": "albedo", "value": "moss.png" },
+					{ "name": "tint", "value": 1 },
+					{ "name": "shine", "value": 0.9 },
+				],
+			})
+		);
+		assert_eq!(
+			(variant.parent.as_str(), variant.graph.as_deref()),
+			("metal.bema", Some("metal.bemx"))
+		);
+		assert_eq!(variant.parameters.len(), 4);
+
+		// A material that can't be a parent leaves the variant as it was.
+		assert!(variant.specialize("broken.bema", &json!({ "graph": "broken.bemx" })).is_err());
+		assert_eq!(variant.parent, "metal.bema");
+		assert!(variant.set("shine", json!(0.5)).contains("moss.png"));
 	}
 
 	#[test]

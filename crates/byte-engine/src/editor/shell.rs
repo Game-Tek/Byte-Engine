@@ -7,6 +7,7 @@
 
 mod changes_view;
 mod graph_view;
+mod asset_row;
 mod docs;
 mod gym_view;
 mod hint_bar;
@@ -28,6 +29,7 @@ mod variant_view;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use asset_row::{AssetRow, asset_row};
 pub(crate) use loading_view::Dropping;
 pub use panels::{Button, Label, Panel};
 pub(crate) use panels::{Mount, Registration};
@@ -94,6 +96,8 @@ pub(crate) enum ShellAction {
 	RemoveImport,
 	EditVariant(String, serde_json::Value),
 	OpenPalette(crate::editor::views::palette::Scope),
+	/// Opens what this entry names in a window of its own, as picking it in the palette does.
+	Open(palette::Entry),
 	/// Picks the palette's entry, whose row was clicked.
 	PickEntry(palette::Entry),
 	/// Places the palette's entry in the scene once the pointer that drags its row leaves the palette.
@@ -558,8 +562,8 @@ const SEARCH_HEIGHT: f32 = FIELD_HEIGHT + INSET * 2.0;
 const DELETE_SIZE: f32 = 24.0;
 /// The width of the name before each row of the transform block, with the gap after it.
 const ROW_LABEL_WIDTH: f32 = 54.0;
-/// The size of the uniform-scale lock toggle beside the Scale label.
-const SCALE_LOCK_SIZE: f32 = 20.0;
+/// The width of a small key joined to its field, such as the one that locks a uniform scale.
+const FIELD_KEY_WIDTH: f32 = 20.0;
 /// The size of the icon on a list's row.
 const ICON_SIZE: f32 = 14.0;
 const TOOL_WIDTH: f32 = 64.0;
@@ -2092,6 +2096,8 @@ struct Fields {
 	entity: Option<[EvaluationContext<Shell>; 2]>,
 	/// The block that says who sees the entity, while it's in a file; see [`Shell::kept`].
 	kept: Option<EvaluationContext<Shell>>,
+	/// The block that names the mesh, while every selected entity draws one.
+	mesh: Option<EvaluationContext<Shell>>,
 	/// The settings block and the part it shows, while the selection is a camera or a light.
 	part: Option<(Part, EvaluationContext<Shell>)>,
 	/// Mounted app panel blocks keyed by `(entity, panels_of_mask)`; see [`Shell::panels_of`].
@@ -2125,20 +2131,22 @@ impl Fields {
 				} else {
 					(None, 0, Vec::new())
 				};
-				Some((shell.kept.is_some(), part, handle, shown, panels))
+				let mesh = shell.selected_entities().all(|entity| entity.property("mesh").is_some());
+				Some((shell.kept.is_some(), mesh, part, handle, shown, panels))
 			})
 			.await;
 		let (selection, handle, shown_panels, panels) = match selection {
-			Some((kept, part, handle, shown, panels)) => (Some((kept, part)), handle, shown, panels),
+			Some((kept, mesh, part, handle, shown, panels)) => (Some((kept, mesh, part)), handle, shown, panels),
 			None => (None, None, 0, Vec::new()),
 		};
 
 		let selected = selection.is_some();
 		// A settings block belongs to one entity, so it's declared again for another one.
-		let (kept, part) = selection.unwrap_or_default();
-		// The settings block goes under this one, so it's declared again too.
+		let (kept, mesh, part) = selection.unwrap_or_default();
+		// The blocks under a changed one are declared again too.
 		let kept_changed = self.kept.is_some() != kept;
-		let part_changed = kept_changed || self.part.as_ref().map(|(shown, _)| *shown) != part;
+		let mesh_changed = kept_changed || self.mesh.is_some() != mesh;
+		let part_changed = mesh_changed || self.part.as_ref().map(|(shown, _)| *shown) != part;
 		let selected_changed = self.entity.is_some() != selected;
 		// A panel belongs to one entity, as a settings block does, so another selection starts it again.
 		let panels_changed = part_changed || selected_changed || self.panels.0 != (handle, shown_panels);
@@ -2155,6 +2163,11 @@ impl Fields {
 		}
 		if (part_changed || selected_changed)
 			&& let Some((_, mut block)) = self.part.take()
+		{
+			block.remove().await;
+		}
+		if (mesh_changed || selected_changed)
+			&& let Some(mut block) = self.mesh.take()
 		{
 			block.remove().await;
 		}
@@ -2176,6 +2189,9 @@ impl Fields {
 			if kept {
 				self.kept = Some(kept_block(&mut self.blocks).await);
 			}
+		}
+		if mesh && self.mesh.is_none() {
+			self.mesh = Some(mesh_block(&mut self.blocks).await);
 		}
 		if let Some(part) = part
 			&& self.part.is_none()
@@ -2234,6 +2250,7 @@ async fn entity_drawer(root: &mut EvaluationContext<Shell>) -> (kit::Drawer<Shel
 		blocks,
 		entity: None,
 		kept: None,
+		mesh: None,
 		part: None,
 		panels: ((None, 0), Vec::new()),
 	};
@@ -2275,33 +2292,19 @@ async fn transform_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationCon
 			.await;
 		let is_scale = settings[0].is_scale();
 		let label_width = if is_scale {
-			ROW_LABEL_WIDTH - SCALE_LOCK_SIZE
+			ROW_LABEL_WIDTH - FIELD_KEY_WIDTH
 		} else {
 			ROW_LABEL_WIDTH
 		};
 		let mut line = docs::labelled_row(&mut place, label, settings[0].docs(), [width, FIELD_HEIGHT], label_width).await;
+		// The key takes its room from the label, so the axes line up with those of the rows above.
+		let mut vector = kit::group(&mut line, "vector", width - label_width).await;
 		if is_scale {
-			let mut slot = line
+			vector
 				.element("lock")
-				.container(|c| c.width(SCALE_LOCK_SIZE.into()).height(FIELD_HEIGHT.into()).clip(false))
-				.await;
-			slot.element("button")
 				.component(async |ctx| scale_lock_button(ctx).await)
 				.await;
 		}
-		let mut vector = line
-			.element("vector")
-			.container(|c| {
-				c.width(vector_width.into())
-					.height(FIELD_HEIGHT.into())
-					.corner_radius(CONTROL_CORNER)
-					.corner_exponent(SQUIRCLE)
-					// The parts' fills stop at the well's rounded corners.
-					.clip(true)
-					.flow(flow::centered_row)
-					.style(theme::well())
-			})
-			.await;
 		for setting in settings.iter() {
 			vector
 				.element(setting.label)
@@ -2365,7 +2368,11 @@ async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> Ev
 		light_controls::declare(&mut block.rows, ROWS_WIDTH, part.allows_ies, part.is_ies).await;
 	}
 	if part.is_decal {
-		decal_material_row(&mut block.rows).await;
+		block
+			.rows
+			.element("decal_material")
+			.component(async |ctx| asset_row(ctx, DECAL_MATERIAL).await)
+			.await;
 	}
 	for setting in part.settings().filter(|setting| !part.is_light || !setting.is_light_color()) {
 		block
@@ -2381,57 +2388,60 @@ async fn settings_block(blocks: &mut EvaluationContext<Shell>, part: Part) -> Ev
 	block.element
 }
 
-/// A decal's material picker row: shows the shared decal material name (or `"–"` when mixed) and opens the decal
-/// material palette on click to swap the material across all unlocked selected decals.
-async fn decal_material_row(rows: &mut EvaluationContext<Shell>) {
-	const LABEL_WIDTH: f32 = ROWS_WIDTH - model_settings::CONTROL_WIDTH;
-	rows.element("decal_material")
-		.component(async move |ctx| {
-			let size = [ROWS_WIDTH, FIELD_HEIGHT];
-			let mut line =
-				docs::labelled_row(ctx, "Material", "use/decals#write-a-decal-material", size, LABEL_WIDTH).await;
-			let mut field = kit::Field::declare(
-				&mut line,
-				"well",
-				model_settings::CONTROL_WIDTH,
-				true,
-				TextRole::Value,
-				None,
-				|c| c.label("Decal material"),
-			)
-			.await;
-			let mut current = ctx.proactive(|shell: &Shell| {
-				let mut materials = shell.selected_entities().filter_map(|entity| entity.decal.as_deref());
-				let first = materials.next()?;
-				if materials.all(|material| material == first) {
-					Some(palette::entity_name(first).to_owned())
-				} else {
-					Some("–".to_owned())
-				}
-			});
-			let mut shown = None;
-			loop {
-				let clicked = select! {
-					_ = current.next() => false,
-					_ = field.clicked() => true,
-				};
-				if clicked {
-					ctx.with(|shell: &mut Shell| {
-						if !shell.selection_locked() {
-							shell.queue(ShellAction::OpenPalette(palette::Scope::DecalMaterial));
-						}
-					})
-					.await;
-				}
-				let next = current.latest().cloned().flatten();
-				if shown != Some(next.clone()) {
-					let text = next.as_deref().unwrap_or("–");
-					field.show(text, TEXT).await;
-					shown = Some(next);
-				}
-			}
-		})
+/// The selected decals' material, which a click swaps on all of them that aren't locked.
+const DECAL_MATERIAL: AssetRow = AssetRow {
+	label: "Material",
+	page: "use/decals#write-a-decal-material",
+	field: "Decal material",
+	open: "Open the decal's material",
+	width: ROWS_WIDTH,
+	field_width: model_settings::CONTROL_WIDTH,
+	asset: |shell| shared(shell.selected_entities().map(|entity| entity.decal.as_deref())),
+	picks: |shell| (!shell.selection_locked()).then_some(palette::Scope::DecalMaterial),
+	opens: |_| None,
+};
+
+/// The mesh the selected entities draw, which a click swaps on all of them that aren't locked. Only the code that
+/// generated a mesh can make it again, so one without a file stays.
+const MESH: AssetRow = AssetRow {
+	label: "Mesh",
+	page: "reference/assets/levels#kinds",
+	field: "Mesh",
+	open: "Open the mesh",
+	width: ROWS_WIDTH,
+	field_width: model_settings::CONTROL_WIDTH,
+	asset: |shell| {
+		shared(
+			shell
+				.selected_entities()
+				.map(|entity| Some(entity.mesh().unwrap_or("Generated"))),
+		)
+	},
+	picks: |shell| {
+		let changes = shell.unlocked_selected_entities().any(|entity| entity.mesh().is_some());
+		changes.then_some(palette::Scope::EntityMesh)
+	},
+	opens: |shell| {
+		let mesh = shared(shell.selected_entities().map(SceneEntity::mesh))?;
+		Some(palette::Entry::new(mesh, palette::Kind::MeshPreview))
+	},
+};
+
+/// Declares the block that names the mesh the selected entities draw.
+async fn mesh_block(blocks: &mut EvaluationContext<Shell>) -> EvaluationContext<Shell> {
+	let mut block = docs::section(blocks, "mesh", "Mesh", None, CONTENT_WIDTH).await;
+	block
+		.rows
+		.element("mesh")
+		.component(async |ctx| asset_row(ctx, MESH).await)
 		.await;
+	block.element
+}
+
+/// What all of `assets` are, or `None` when they differ or there are none.
+fn shared<'a>(mut assets: impl Iterator<Item = Option<&'a str>>) -> Option<&'a str> {
+	let first = assets.next()??;
+	assets.all(|asset| asset == Some(first)).then_some(first)
 }
 
 /// Mounts a titled app-registered panel block running `mount` for `entity` until removed.
@@ -2700,12 +2710,7 @@ fn setting_change(setting: &Setting, entity: &SceneEntity, value: Option<f32>, s
 async fn scale_lock_button(ctx: &mut EvaluationContext<Shell>) {
 	let icon = find_icon(ctx, icons::LOCK_SCALE).await;
 	let mut button = kit::Button::declare(ctx, "button", kit::Look::Toggle, kit::Face::Icon(&icon, 10.0), |c| {
-		// A small key, clear of the field beside it.
-		let size = SCALE_LOCK_SIZE - 4.0;
-		c.absolute_position(0.0, (FIELD_HEIGHT - size) * 0.5)
-			.size(size.into())
-			.corner_radius(6.0)
-			.label("Lock uniform scale")
+		kit::group_key(c, FIELD_KEY_WIDTH).label("Lock uniform scale")
 	})
 	.await;
 	let mut locked = ctx.proactive(|shell: &Shell| shell.scale_locked);

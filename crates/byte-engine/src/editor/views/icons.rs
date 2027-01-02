@@ -19,6 +19,8 @@ pub const DELETE_ENTITY: &str = "delete-entity";
 pub const LOCK_ENTITY: &str = "lock-entity";
 /// The button on the Scale row that locks uniform scaling across X, Y, and Z.
 pub const LOCK_SCALE: &str = "lock-scale";
+/// The key beside an asset that something uses, which opens the asset in a window of its own.
+pub const OPEN_WINDOW: &str = "open-window";
 /// The button that dismisses a toast.
 pub const CLOSE_TOAST: &str = "close-toast";
 /// The button on a graph node that removes the node.
@@ -107,10 +109,11 @@ pub const RENAME_ASSET: &str = "rename-asset";
 pub const PAGE_BACK: &str = "page-back";
 
 /// Every purpose the editor draws an icon for.
-pub const PURPOSES: [&str; 46] = [
+pub const PURPOSES: [&str; 47] = [
 	DELETE_ENTITY,
 	LOCK_ENTITY,
 	LOCK_SCALE,
+	OPEN_WINDOW,
 	CLOSE_TOAST,
 	REMOVE_NODE,
 	CLEAR_SEARCH,
@@ -189,7 +192,9 @@ pub(crate) fn find<'a>(icons: &'a [(&'static str, Vector)], purpose: &str) -> &'
 pub(crate) fn own(purpose: &str) -> Vector {
 	match purpose {
 		DELETE_ENTITY | REMOVE_NODE => trash_can(),
-		LOCK_ENTITY | LOCK_SCALE => padlock(),
+		LOCK_ENTITY => padlock(),
+		LOCK_SCALE => chain(),
+		OPEN_WINDOW => leaving_arrow(),
 		CLOSE_TOAST | CLEAR_SEARCH => cross(),
 		PAGE_BACK => chevron(),
 		TOAST_DONE => badge(
@@ -245,6 +250,55 @@ fn padlock() -> Vector {
 	outline(&mut shackle, &rectangle([9.0, 4.5, 15.0, 13.0], 3.0), 0.0);
 	let body = rectangle([4.0, 10.5, 20.0, 22.0], 3.0);
 	picture(VectorLayer::plain(shackle, FillRule::EvenOdd), glass(&body, &[], CLEAR))
+}
+
+/// A chain: a link in the place's color, and a glass one through its end, both along the rising diagonal.
+fn chain() -> Vector {
+	const THICKNESS: f32 = 2.8;
+	// A link's outer and inner edge, its middle `along` the diagonal from the icon's.
+	let link = |along: f32| {
+		let edges = [12.0 + along - 7.5, 7.5, 12.0 + along + 7.5, 16.5];
+		let hole = [
+			edges[0] + THICKNESS,
+			edges[1] + THICKNESS,
+			edges[2] - THICKNESS,
+			edges[3] - THICKNESS,
+		];
+		[edges, hole].map(|edges| {
+			pill(edges).map(|Corner(x, y, radius)| {
+				let (x, y) = (
+					(x - 12.0) * std::f32::consts::FRAC_1_SQRT_2,
+					(y - 12.0) * std::f32::consts::FRAC_1_SQRT_2,
+				);
+				Corner(12.0 + x + y, 12.0 - x + y, radius)
+			})
+		})
+	};
+	let [edge, hole] = link(-4.5);
+	let mut back = Vec::new();
+	outline(&mut back, &edge, 0.0);
+	outline(&mut back, &hole, 0.0);
+	let [edge, hole] = link(4.5);
+	picture(VectorLayer::plain(back, FillRule::EvenOdd), glass(&edge, &[&hole], CLEAR))
+}
+
+/// An arrow in the place's color that leaves a glass window through its top right corner.
+fn leaving_arrow() -> Vector {
+	const HALF: f32 = 1.4;
+	const RADIUS: f32 = HALF * std::f32::consts::SQRT_2;
+	let mut arrow = Vec::new();
+	outline(&mut arrow, &pill([11.5, 1.5, 22.5, 4.3]), 0.0);
+	outline(&mut arrow, &pill([19.7, 1.5, 22.5, 12.5]), 0.0);
+	let (low, high) = (10.0, 20.5);
+	let shaft = [
+		Corner(high - HALF, 24.0 - high - HALF, RADIUS),
+		Corner(high + HALF, 24.0 - high + HALF, RADIUS),
+		Corner(low + HALF, 24.0 - low + HALF, RADIUS),
+		Corner(low - HALF, 24.0 - low - HALF, RADIUS),
+	];
+	outline(&mut arrow, &shaft, 0.0);
+	let window = rectangle([1.5, 7.0, 17.0, 22.5], 4.0);
+	picture(VectorLayer::plain(arrow, FillRule::NonZero), glass(&window, &[], CLEAR))
 }
 
 /// A stamp: a handle in the place's color behind a rounded glass base pad.

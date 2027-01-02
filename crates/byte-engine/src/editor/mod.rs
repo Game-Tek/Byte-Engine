@@ -56,8 +56,8 @@ use crate::gameplay::level::level_entity_handle_from_root;
 use crate::input::{ActionPhase, ResolvedAction, Value};
 use crate::inspector::{
 	CAMERA_UPDATE_MESSAGE_TYPE, DECAL_UPDATE_MESSAGE_TYPE, DELETE_MESSAGE_TYPE, DebugCameraCommand, DefaultInspector,
-	Event as InspectorEvent, EventCursor, EventFilter, EventSignal, InspectedEntity, NAME_UPDATE_MESSAGE_TYPE,
-	PickResponse, RaycastResponse, TRANSFORMATION_UPDATE_MESSAGE_TYPE, ViewportSnapshot,
+	Event as InspectorEvent, EventCursor, EventFilter, EventSignal, InspectedEntity, MESH_UPDATE_MESSAGE_TYPE,
+	NAME_UPDATE_MESSAGE_TYPE, PickResponse, RaycastResponse, TRANSFORMATION_UPDATE_MESSAGE_TYPE, ViewportSnapshot,
 };
 use crate::math::{Point, Vector};
 use crate::rendering::{Camera, DetailLevel, Pointer};
@@ -2687,17 +2687,11 @@ impl EditorState {
 					if let Some(variant) = engine.ctx_mut().layers.variant_mut() {
 						let source = variant.set(&name, value);
 						let id = variant.id.clone();
-						self.preparing.write_source(
-							&self.inspector,
-							&id,
-							&source,
-							format!("The editor couldn't save '{id}'."),
-							window,
-							false,
-						);
+						self.save_variant(window, &id, &source);
 					}
 				}
 				shell::ShellAction::OpenPalette(scope) => self.open_palette(engine, window, scope),
+				shell::ShellAction::Open(entry) => self.choose(engine, &entry, false),
 				// A second click lands on rows that leave, whose entry the palette doesn't list anymore.
 				shell::ShellAction::PickEntry(entry) if engine.ctx().layers.lists(&entry) => {
 					if let Some(setting) = engine.ctx_mut().layers.setting_mut() {
@@ -2817,6 +2811,13 @@ impl EditorState {
 		}
 	}
 
+	/// Writes the new `source` of the variant `id`, open in `window`, which bakes it again.
+	fn save_variant(&mut self, window: Option<Handle>, id: &str, source: &str) {
+		let failed = format!("The editor couldn't save '{id}'.");
+		self.preparing
+			.write_source(&self.inspector, id, source, failed, window, false);
+	}
+
 	/// Writes the changes that wait in the window's texture or model, and bakes it with them.
 	fn bake_settings(&mut self, engine: &mut Engine<Shell>, window: Option<Handle>) {
 		let layers = &mut engine.ctx_mut().layers;
@@ -2866,6 +2867,13 @@ impl EditorState {
 					return;
 				};
 				setting(light.kind.property(), Ok(from.payload.clone()), Ok(light.payload))
+			}
+			views::fields::Change::Mesh(mesh) => {
+				let Some(from) = entity.mesh() else {
+					return;
+				};
+				let payload = |id: &str| Ok(serde_json::json!({ "resource": { "$resource": id } }));
+				setting("mesh", payload(from), payload(&mesh))
 			}
 			views::fields::Change::Decal(material) => {
 				let Some(from) = entity.decal.as_deref() else {
@@ -3808,6 +3816,15 @@ fn post(inspector: &DefaultInspector, entity: &mut scene::SceneEntity, action: &
 				serde_json::to_string(&crate::rendering::Decal::new(material)).expect(PLAIN),
 			)
 		}
+		Action::Setting { kind: "mesh", to, .. } => {
+			let mesh = entity.properties.iter_mut().find(|(name, _)| *name == "mesh");
+			let id = to.pointer("/resource/$resource").and_then(serde_json::Value::as_str);
+			let (Some((_, mesh)), Some(id)) = (mesh, id) else {
+				return Err(refused("mesh"));
+			};
+			*mesh = serde_json::json!({ "resource": id });
+			(MESH_UPDATE_MESSAGE_TYPE, mesh.to_string())
+		}
 		Action::Setting { kind, from, to } => {
 			let light = entity.light.as_mut().filter(|light| light.kind.property() == *kind);
 			let light = light.ok_or_else(|| refused(kind))?;
@@ -3959,9 +3976,12 @@ fn start_palette_load(
 			load.graphs = Some(inspector.source_assets_async("bemx"));
 			load.headers = Some(inspector.material_headers_async());
 		}
-		Scope::Materials => {
+		Scope::Materials | Scope::Parent => {
 			load.assets = Some(inspector.assets_async(&["Material"]));
 			load.headers = Some(inspector.material_headers_async());
+		}
+		Scope::EntityMesh => {
+			load.assets = Some(inspector.assets_async(&["Mesh"]));
 		}
 		Scope::Textures(_) => {
 			load.assets = Some(inspector.assets_async(&["Image", "Flipbook"]));
@@ -4066,12 +4086,17 @@ fn build_loaded_palette(
 			entries.extend(of_class(assets, "Mesh").map(|asset| Entry::asset(asset, Kind::MeshPreview)));
 			return entries;
 		}
-		Scope::Materials => {
+		Scope::Materials | Scope::Parent => {
 			return create::root_materials(assets, headers)
 				.map(|(material, _)| Entry::asset(material, Kind::Material))
 				.collect();
 		}
 		Scope::Textures(_) => return textures(assets).collect(),
+		Scope::EntityMesh => {
+			return of_class(assets, "Mesh")
+				.map(|asset| Entry::asset(asset, Kind::MeshPreview))
+				.collect();
+		}
 		Scope::DecalMaterial => {
 			return create::decal_materials(assets, headers)
 				.map(|asset| Entry::asset(asset, Kind::Decal))
@@ -6253,6 +6278,48 @@ mod tests {
 		stage.type_text("2");
 		stage.tap(&[Key::Enter]);
 		assert_moved(&stage, [2.0, 0.0, 0.0]);
+	}
+
+	#[test]
+	fn the_selected_entities_draw_another_stored_mesh_until_its_undone() {
+		use interaction::bindings::Key;
+		use views::palette::{Entry, Kind, Scope};
+
+		let mut stage = Stage::new("editor-mesh-swap-test");
+		stage.inspector.register_message(
+			MESH_UPDATE_MESSAGE_TYPE,
+			stage.world.channel::<crate::rendering::MeshUpdate>(),
+		);
+		let mesh = crate::rendering::RenderableMesh::resource;
+		let generated = crate::rendering::RenderableMesh::sphere(1.0);
+		let entities = [mesh("crate.glb"), mesh("lamp.glb"), generated]
+			.map(|mesh| stage.world.create(mesh).with(Transform::identity()).handle());
+		stage.runtime.step();
+		stage.runtime.ui.engine.ctx_mut().select_many(entities, false);
+		let drawn = |stage: &mut Stage| {
+			stage.inspector.deliver_queued_messages();
+			stage.runtime.step();
+			let inspected = stage.inspector.entities(None, None);
+			entities.map(|handle| {
+				let entity = inspected.iter().find(|entity| entity.handle() == handle).unwrap();
+				entity.property("mesh").unwrap()["resource"].as_str().map(str::to_owned)
+			})
+		};
+		let ids = |ids: [Option<&str>; 3]| ids.map(|id| id.map(str::to_owned));
+
+		let picked = Entry::new("barrel.glb", Kind::MeshPreview);
+		let palette = views::palette::State::new(Scope::EntityMesh, vec![picked.clone()], &[]);
+		stage.runtime.ui.engine.ctx_mut().layers.push(Layer::Palette(palette));
+		stage.runtime.state.pick_entry(&mut stage.runtime.ui.engine, &picked);
+		stage.runtime.step();
+		assert_eq!(
+			drawn(&mut stage),
+			ids([Some("barrel.glb"), Some("barrel.glb"), None]),
+			"a generated mesh stays"
+		);
+
+		stage.tap(&[Key::Cmd, Key::Z]);
+		assert_eq!(drawn(&mut stage), ids([Some("crate.glb"), Some("lamp.glb"), None]));
 	}
 
 	#[test]

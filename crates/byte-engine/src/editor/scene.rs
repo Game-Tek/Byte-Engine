@@ -150,6 +150,11 @@ impl SceneEntity {
 			.find_map(|(property, value)| (*property == name).then_some(value))
 	}
 
+	/// The ID of the stored mesh the entity draws, or `None` when it draws none or one that code generated.
+	pub(crate) fn mesh(&self) -> Option<&str> {
+		self.property("mesh")?.get("resource")?.as_str()
+	}
+
 	/// Whether this entity projects a decal.
 	fn is_decal(&self) -> bool {
 		self.decal.is_some() || self.types.contains(&std::any::type_name::<crate::rendering::Decal>())

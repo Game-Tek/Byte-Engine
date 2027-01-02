@@ -37,10 +37,12 @@ const SPACING: f32 = 10_000.0;
 const LEVEL_FAR: f32 = 2_000.0;
 /// The radius of the sphere a material is shown on, in meters.
 const SPHERE_RADIUS: f32 = 0.5;
-/// The nearest and farthest a camera can come, in radii of its subject. The farthest shows an impostor with the default
+/// The nearest a camera can come to the box that holds its subject, in radii of the subject, which keeps it out of it.
+const NEAREST: f32 = 0.03;
+/// The farthest a camera can go from its subject's center, in radii of the subject. It shows an impostor with the default
 /// `switch_size` take over on its own.
-const ZOOM_RANGE: [f32; 2] = [1.2, 40.0];
-/// How much one scroll step moves the camera closer, as a share of its distance.
+const FARTHEST: f32 = 40.0;
+/// How much one scroll step moves the camera closer, as a share of its distance from the box that holds its subject.
 const ZOOM_STEP: f32 = 0.9;
 /// The heading a preview's camera looks along: from in front of the subject, a little to the side and above it, as a
 /// turn about the vertical from +Z toward +X and a tilt above the horizon, in radians.
@@ -77,19 +79,26 @@ fn ball_point([x, y]: [f32; 2]) -> [f32; 3] {
 	}
 }
 
-/// The `Framing` struct is how a preview shows its subject: the subject's turn, which a drag sets as an arcball, and
-/// the distance of the camera that looks at it, which a scroll sets.
+/// The `Framing` struct is how a preview shows its subject: the subject's turn, which a drag sets as an arcball, the
+/// distance of the camera that looks at it, which a scroll sets, and the point of it the camera looks at, which a pan
+/// moves.
+///
+/// While the subject fits between the drawers, it turns about a point as far off as its center. Once it's too wide for
+/// that, the user looks at a detail of it, so it turns about the surface in the middle of the view instead.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Framing {
-	/// The point the camera looks at, where the subject's center stays as it turns.
+	/// The point the camera looks at, where the subject's focus stays as it turns.
 	target: Point,
-	/// The subject's center in its own coordinates, which turns about the target.
+	/// The subject's center in its own coordinates.
 	center: Vector,
+	/// The point the subject turns about, from its center, in its own coordinates.
+	focus: Vector,
 	/// The radius of a sphere that holds the subject, in meters, which sets how close the camera can come.
 	radius: f32,
 	/// The half extents of the box that holds the subject, in its own coordinates, which turns with it.
 	half_extents: Vector,
-	/// The camera's distance from the target, in meters.
+	/// How far ahead of the camera the subject's center is, in meters. Only this sets how wide the subject shows, so a
+	/// pan never moves the drawers.
 	distance: f32,
 	/// How the subject is turned.
 	spin: Orientation,
@@ -97,6 +106,8 @@ pub(crate) struct Framing {
 	/// sets how far the camera moves sideways to show it there.
 	offset: f32,
 	height: f32,
+	/// How wide the room between the drawers is while they show, in pixels.
+	room: f32,
 }
 
 impl Framing {
@@ -107,12 +118,14 @@ impl Framing {
 		Self {
 			target,
 			center,
+			focus: Vector::new(0.0, 0.0, 0.0),
 			radius,
 			half_extents,
 			distance: radius * FRAMING,
 			spin: Orientation::default(),
 			offset: 0.0,
 			height: 1.0,
+			room: f32::INFINITY,
 		}
 	}
 
@@ -157,11 +170,66 @@ impl Framing {
 		span[1] - span[0]
 	}
 
-	/// Shows the subject `offset` pixels right of the middle of a picture `height` pixels high, by moving the camera
-	/// sideways, so it stays centered in the room a drawer leaves.
-	pub(crate) fn shift(&mut self, offset: f32, height: f32) {
+	/// Shows the subject `offset` pixels right of the picture's middle, by moving the camera sideways, so it stays
+	/// centered in the room the drawers leave. `room` is that room's width while the drawers show, and the picture's
+	/// height, in pixels.
+	pub(crate) fn place(&mut self, offset: f32, room: [f32; 2]) {
 		self.offset = offset;
-		self.height = height.max(1.0);
+		self.room = room[0];
+		self.height = room[1].max(1.0);
+	}
+
+	/// The focus from the subject's center, in the world.
+	fn turned_focus(&self) -> Vector {
+		self.spin.rotate_vector(self.focus)
+	}
+
+	/// How far ahead of the camera the focus is, in meters.
+	fn focus_distance(&self, forward: Vector) -> f32 {
+		self.distance + self.turned_focus().dot(forward)
+	}
+
+	/// How far the box that holds the subject reaches from the focus toward the camera, in meters, or 0 where the line
+	/// between them misses the box.
+	fn front(&self, forward: Vector) -> f32 {
+		let toward = self.spin.inverse().rotate_vector(-forward);
+		let axes = [
+			(self.focus.x(), toward.x(), self.half_extents.x()),
+			(self.focus.y(), toward.y(), self.half_extents.y()),
+			(self.focus.z(), toward.z(), self.half_extents.z()),
+		];
+		let (mut enters, mut leaves) = (f32::NEG_INFINITY, f32::INFINITY);
+		for (from, step, half) in axes {
+			if step.abs() > 1e-6 {
+				let sides = [(-half - from) / step, (half - from) / step];
+				enters = enters.max(sides[0].min(sides[1]));
+				leaves = leaves.min(sides[0].max(sides[1]));
+			} else if from.abs() > half {
+				return 0.0;
+			}
+		}
+		if enters <= leaves { leaves } else { 0.0 }
+	}
+
+	/// How far the camera is from the subject's box in the middle of the view, in meters.
+	fn clearance(&self, forward: Vector) -> f32 {
+		self.focus_distance(forward) - self.front(forward)
+	}
+
+	/// Moves the camera back out of the subject's box, if it came too close.
+	fn keep_clear(&mut self, forward: Vector) {
+		self.distance += (NEAREST * self.radius - self.clearance(forward)).max(0.0);
+	}
+
+	/// Moves the focus along the view, which changes nothing the camera sees: to the front of the subject's box while it's
+	/// too wide for the drawers, and otherwise as far off as its center.
+	fn refocus(&mut self, forward: Vector) {
+		let along = if self.width(self.height) > self.room {
+			-self.front(forward)
+		} else {
+			-self.turned_focus().dot(forward)
+		};
+		self.focus = self.focus + self.spin.inverse().rotate_vector(forward * along);
 	}
 
 	/// The camera's view direction, right, and up in the world, as the view it sees lays them on the screen.
@@ -189,49 +257,107 @@ impl Framing {
 		let Ok(turn) = Orientation::try_from_array([axis.x(), axis.y(), axis.z(), from.dot(to)]) else {
 			return;
 		};
+		// The focus stays where it is while the center turns about it, so the center's distance changes.
+		let distance = self.focus_distance(forward);
 		self.spin = turn.compose(self.spin);
+		self.distance = distance - self.turned_focus().dot(forward);
+		self.keep_clear(forward);
 	}
 
-	/// Moves the camera `steps` scroll steps closer, or farther for negative steps, within [`ZOOM_RANGE`].
+	/// Moves the subject with a pointer that moved by `moved`, right and down in pixels, as far as keeps the middle of the
+	/// view within the subject's box.
+	pub(crate) fn pan(&mut self, moved: [f32; 2]) {
+		if moved == [0.0; 2] {
+			return;
+		}
+		let [forward, right, screen_up] = Self::screen_axes();
+		// What's under the pointer is about as far as the front of the box.
+		let scale = self.meters_per_pixel(self.clearance(forward));
+		let focus = self.turned_focus();
+		// The view moves against the subject.
+		let step = |axis: Vector, by: f32| {
+			let at = focus.dot(axis);
+			// A turn can leave the focus past the edge, from where a pan only goes back.
+			let (h, local) = (self.half_extents, self.spin.inverse().rotate_vector(axis));
+			let edge = h.x() * local.x().abs() + h.y() * local.y().abs() + h.z() * local.z().abs();
+			let edge = edge.max(at.abs());
+			axis * ((at + by).clamp(-edge, edge) - at)
+		};
+		let by = step(right, -moved[0] * scale) + step(screen_up, moved[1] * scale);
+		self.focus = self.focus + self.spin.inverse().rotate_vector(by);
+		self.refocus(forward);
+		self.keep_clear(forward);
+	}
+
+	/// Moves the camera `steps` scroll steps closer, or farther for negative steps, between [`NEAREST`] and [`FARTHEST`].
+	///
+	/// Moving away also takes back the pan, so the subject is about centered again by the time the drawers return.
 	pub(crate) fn zoom(&mut self, steps: f32) {
-		let [nearest, farthest] = ZOOM_RANGE.map(|radii| radii * self.radius);
-		self.distance = (self.distance * ZOOM_STEP.powf(steps)).clamp(nearest, farthest);
+		if steps == 0.0 {
+			return;
+		}
+		let [forward, ..] = Self::screen_axes();
+		let clearance = self.clearance(forward);
+		let zoomed = (clearance * ZOOM_STEP.powf(steps)).max(NEAREST * self.radius);
+		let distance = (self.distance + zoomed - clearance).min(FARTHEST * self.radius);
+		if steps < 0.0 {
+			// The share of the way to where the drawers return that's left. A step takes back at most half the pan, so the
+			// subject never jumps to the middle.
+			let way = self.fitted(self.room, self.height) - self.distance;
+			let left = 1.0 - (distance - self.distance) / way.max(f32::EPSILON);
+			self.focus = self.focus * left.max(0.5f32.powf(-steps));
+		}
+		self.distance = distance;
+		self.refocus(forward);
+		self.keep_clear(forward);
 	}
 
-	/// Takes back every zoom, so the camera stands as far off as when the window opened, before [`Self::fit`]. The subject
+	/// Takes back every zoom and pan, so the camera stands as when the window opened, before [`Self::fit`]. The subject
 	/// stays turned as it is.
-	pub(crate) fn unzoom(&mut self) {
+	pub(crate) fn reset(&mut self) {
+		self.focus = Vector::new(0.0, 0.0, 0.0);
 		self.distance = self.radius * FRAMING;
 	}
 
 	/// Moves the camera back until the subject shows at most `width` pixels wide in a picture `height` pixels high, as far
 	/// as a zoom goes, so a wide subject starts out between the drawers.
 	pub(crate) fn fit(&mut self, width: f32, height: f32) {
-		let farthest = ZOOM_RANGE[1] * self.radius;
+		self.distance = self.fitted(width, height);
+	}
+
+	/// The distance [`Self::fit`] moves the camera to.
+	fn fitted(mut self, width: f32, height: f32) -> f32 {
+		let farthest = FARTHEST * self.radius;
 		while self.width(height) > width && self.distance < farthest {
 			self.distance = (self.distance * 1.02).min(farthest);
 		}
+		self.distance
+	}
+
+	/// How many meters a pixel spans, `distance` meters ahead of the camera.
+	fn meters_per_pixel(&self, distance: f32) -> f32 {
+		2.0 * distance * Self::half_view() / self.height
 	}
 
 	/// Where the camera stands, looking along its heading past the target, moved sideways by the shift.
 	pub(crate) fn camera_transform(&self) -> Transform {
 		let view: UnitVector = heading(VIEW[0], VIEW[1]);
-		let [_, right, _] = Self::screen_axes();
-		// A pixel at the target's distance spans this many meters, and the camera moves against the shift.
-		let meters_per_pixel = 2.0 * self.distance * Self::half_view() / self.height;
-		let position = self.target - view.into_vector() * self.distance - right * (self.offset * meters_per_pixel);
+		let [forward, right, _] = Self::screen_axes();
+		let distance = self.focus_distance(forward);
+		// The camera moves against the shift.
+		let position = self.target - forward * distance - right * (self.offset * self.meters_per_pixel(distance));
 		Transform::new(position, Scale::identity(), view.into())
 	}
 
-	/// Where the subject stands: turned by the spin, with its center kept at the target.
+	/// Where the subject stands: turned by the spin, with its focus kept at the target.
 	pub(crate) fn subject_transform(&self) -> Transform {
-		let position = self.target - self.spin.rotate_vector(self.center);
+		let position = self.target - self.spin.rotate_vector(self.center + self.focus);
 		Transform::new(position, Scale::identity(), self.spin)
 	}
 
 	/// The camera that sees the whole subject from as far as it goes, and nothing much farther.
 	pub(crate) fn camera(&self) -> Camera {
-		let far = self.radius * (ZOOM_RANGE[1] + 2.0);
+		let far = self.radius * (FARTHEST + 2.0);
 		Camera::new()
 			.with_clip_planes((self.radius * 0.01).max(0.001), far)
 			.with_exposure(stage_exposure())
@@ -532,13 +658,14 @@ mod tests {
 	}
 
 	#[test]
-	fn framing_again_takes_back_the_zoom_and_keeps_the_turn() {
+	fn framing_again_takes_back_the_zoom_and_the_pan_and_keeps_the_turn() {
 		let opened = Framing::new(Point::origin(), Vector::new(0.0, 0.0, 0.0), 1.0, Vector::new(2.0, 0.5, 0.5));
 		let mut framing = opened;
 		framing.turn([0.0, 0.0], [0.4, 0.2]);
 		let turned = framing.subject_transform();
 		framing.zoom(5.0);
-		framing.unzoom();
+		framing.pan([40.0, -20.0]);
+		framing.reset();
 		assert_eq!(framing.subject_transform(), turned);
 		assert_eq!(framing.camera_transform(), opened.camera_transform());
 	}
@@ -586,7 +713,7 @@ mod tests {
 			1.0,
 			Vector::new(0.5, 0.5, 0.5),
 		);
-		framing.shift(-150.0, 720.0);
+		framing.place(-150.0, [900.0, 720.0]);
 		let [_, right, _] = Framing::screen_axes();
 		let toward = framing.target - framing.camera_transform().get_position();
 		let meters_per_pixel = 2.0 * framing.distance * Framing::half_view() / 720.0;
@@ -632,13 +759,84 @@ mod tests {
 		assert!(framing.width(720.0).is_finite());
 	}
 
+	/// A cube a meter wide, in a window whose drawers leave 400 of its 720 pixels of height.
+	fn cube() -> Framing {
+		let half = Vector::new(0.5, 0.5, 0.5);
+		let mut framing = Framing::new(Point::origin(), Vector::new(0.0, 0.0, 0.0), half.length(), half);
+		framing.place(0.0, [400.0, 720.0]);
+		framing
+	}
+
+	/// Where the camera shows the subject's point at `local`, in pixels right and down from the picture's middle.
+	fn shown(framing: &Framing, local: Vector) -> [f32; 2] {
+		let [forward, right, screen_up] = Framing::screen_axes();
+		let seen = placed(framing, local) - framing.camera_transform().get_position();
+		let pixels = 720.0 * 0.5 / Framing::half_view() / seen.dot(forward);
+		[seen.dot(right) * pixels, -seen.dot(screen_up) * pixels]
+	}
+
+	#[test]
+	fn a_pan_moves_the_surface_with_the_pointer_and_never_how_wide_the_subject_shows() {
+		for steps in [0.0, 12.0] {
+			let mut framing = cube();
+			framing.zoom(steps);
+			// The surface in the middle of the view, which the pointer grabs.
+			let [forward, ..] = Framing::screen_axes();
+			let grabbed = framing.focus - forward * framing.front(forward);
+			let width = framing.width(720.0);
+			framing.pan([30.0, -20.0]);
+			let [x, y] = shown(&framing, grabbed);
+			assert!((x - 30.0).abs() < 0.5 && (y + 20.0).abs() < 0.5, "it shows at {:?}", [x, y]);
+			assert!((framing.width(720.0) - width).abs() < 1e-2);
+		}
+	}
+
+	#[test]
+	fn a_detail_stays_in_the_middle_as_the_subject_turns() {
+		let mut framing = cube();
+		framing.zoom(12.0);
+		framing.pan([30.0, -20.0]);
+		let detail = framing.focus;
+		assert!(shown(&framing, detail).iter().all(|side| side.abs() < 1e-2));
+		framing.turn([0.0, 0.0], [0.2, 0.1]);
+		assert!(shown(&framing, detail).iter().all(|side| side.abs() < 1e-2));
+	}
+
+	#[test]
+	fn a_pan_keeps_the_subject_in_the_middle_of_the_view() {
+		let mut framing = cube();
+		framing.pan([1e6, 1e6]);
+		let [x, y] = shown(&framing, Vector::new(0.0, 0.0, 0.0));
+		let width = framing.width(720.0);
+		assert!(x > 10.0 && x < width && y > 10.0 && y < width, "it shows at {:?}", [x, y]);
+	}
+
+	#[test]
+	fn the_subject_is_about_centered_again_once_the_drawers_return() {
+		let mut framing = cube();
+		framing.zoom(15.0);
+		framing.pan([-200.0, 150.0]);
+		let mut last = f32::INFINITY;
+		while framing.width(720.0) > 400.0 {
+			framing.zoom(-1.0);
+			let [_, right, screen_up] = Framing::screen_axes();
+			let focus = framing.turned_focus();
+			let off = focus.dot(right).hypot(focus.dot(screen_up));
+			assert!(off <= last + 1e-4, "it never moves farther off");
+			last = off;
+		}
+		let [x, y] = shown(&framing, Vector::new(0.0, 0.0, 0.0));
+		assert!(x.hypot(y) < 20.0, "it shows at {:?}", [x, y]);
+	}
+
 	#[test]
 	fn zooming_stays_between_the_nearest_and_farthest_the_camera_comes() {
 		let mut framing = Framing::new(Point::origin(), Vector::new(0.0, 0.0, 0.0), 1.0, Vector::new(0.5, 0.5, 0.5));
 		framing.zoom(100.0);
-		assert!((framing.distance - ZOOM_RANGE[0]).abs() < 1e-5);
+		let [forward, ..] = Framing::screen_axes();
+		assert!((framing.clearance(forward) - NEAREST).abs() < 1e-4);
 		framing.zoom(-100.0);
-		assert!((framing.distance - ZOOM_RANGE[1]).abs() < 1e-5);
+		assert!((framing.distance - FARTHEST).abs() < 1e-4);
 		// The camera sees its subject from as far as it goes.
 		assert!(framing.camera().far() > framing.distance + framing.radius);
 	}

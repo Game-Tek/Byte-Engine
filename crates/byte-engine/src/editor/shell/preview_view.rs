@@ -1,8 +1,9 @@
 //! The preview a resource window's base shows: the stage's picture of the window's mesh or material, filling the
 //! window, which a drag turns as an arcball and a scroll moves closer.
 //!
-//! The panel only reports the drag and the scroll, through [`Shell::turn`] and [`Shell::zoom`]; the editor turns the
-//! subject, moves the camera, and hands the panel the image it draws into through [`Shell::preview`]. See
+//! The panel only reports the drag and the scroll, through [`Shell::queue`]; the editor turns the subject, moves the
+//! camera, and hands the panel the image it draws into through [`Shell::preview`]. The editor also takes the drags that
+//! pan the picture, with the middle button or Shift, before they reach the panel. See
 //! [`crate::editor::views::preview`].
 
 use super::{Shell, open_room};

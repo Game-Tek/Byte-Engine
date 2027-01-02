@@ -1942,6 +1942,67 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn only_the_middle_button_and_shift_pan_a_mesh() {
+		use crate::editor::host::OpenedPreview;
+		use crate::editor::views::preview::Framing;
+		use crate::math::{Point, Vector};
+
+		let mut project = Project::new("pan");
+		let file = project.export("good.gltf", &model(&["Chair"]));
+		project.drop_into(&file, "/");
+		let half = Vector::new(0.5, 0.5, 0.5);
+		let framing = Framing::new(Point::origin(), Vector::new(0.0, 0.0, 0.0), half.length(), half);
+		let token = project.runtime.resources[0]
+			.opening_preview
+			.expect("the window asks for its preview");
+		let opened = OpenedPreview {
+			slot: 0,
+			framing,
+			level: None,
+		};
+		let opened = HostEvent::PreviewOpened {
+			token,
+			result: Ok(opened),
+		};
+		project.events.send(opened).unwrap();
+		project.settle();
+
+		let actions = project.runtime.state.host.actions.clone();
+		// Whether a drag right from the middle of the window moves the mesh.
+		let mut drag = |action, shift: bool| {
+			let stands = |project: &Project| {
+				let preview = project.runtime.resources[0].preview.as_ref().unwrap();
+				preview.framing.subject_transform().get_position()
+			};
+			let before = stands(&project);
+			project.runtime.state.held.set(interaction::bindings::Key::Shift, shift);
+			for (x, phase) in [
+				(0.0, ActionPhase::Started),
+				(0.1, ActionPhase::Updated),
+				(0.1, ActionPhase::Ended),
+			] {
+				let value = Value::Vector2(crate::input::Axis2 { x, y: 0.0 });
+				let action = ResolvedAction {
+					action,
+					handle: None,
+					value,
+					phase,
+					window: None,
+					press: None,
+				};
+				let engine = &mut project.runtime.resources[0].ui.engine;
+				project.runtime.state.act(engine, action, false);
+				project.runtime.step();
+			}
+			project.settle();
+			before != stands(&project)
+		};
+		assert!(!drag(actions.drag, false));
+		assert!(drag(actions.pan, false));
+		assert!(drag(actions.drag, true));
+	}
+
+	#[test]
 	fn a_model_whose_file_is_taken_is_replaced_only_when_picked() {
 		let mut project = Project::new("replace");
 		let (first, second) = (model(&["Chair"]), model(&["Chair", "Table"]));

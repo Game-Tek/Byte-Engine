@@ -453,6 +453,8 @@ pub(crate) struct EditorState {
 	turned: [f32; 2],
 	/// Last right-button drag position.
 	look: Option<UiPoint>,
+	/// Where the pointer last was in the drag that pans a resource window's preview.
+	pan: Option<UiPoint>,
 	/// Last fly camera step time.
 	flown: Option<Instant>,
 	/// Loaded font files shared with newly opened resource windows.
@@ -560,6 +562,7 @@ impl EditorRuntime {
 				thrust: [0.0; 3],
 				turned: [0.0; 2],
 				look: None,
+				pan: None,
 				flown: None,
 				fonts: Vec::new(),
 				icons: default_icons,
@@ -1100,16 +1103,16 @@ impl EditorRuntime {
 				let extent = viewport.map(|side| (side * shell.scale).round().max(1.0) as u32);
 				let center = (room[0] + room[1]) * 0.5;
 				let offset = center - viewport[0] * 0.5;
+				let between = viewport[0] - shell.drawers[0] - shell.drawers[1];
 				// The drawers record their widths once they're declared.
 				if !preview.fitted && shell.drawers != [0.0; 2] {
-					let between = viewport[0] - shell.drawers[0] - shell.drawers[1];
 					preview.framing.fit(between * PREVIEW_FILL, viewport[1]);
 					(preview.fitted, preview.dirty) = (true, true);
 				}
 				let level_changed = preview.detail_level != shell.detail_level;
 				let extent_changed = preview.extent != extent;
 				let old_cam = preview.framing.camera_transform();
-				preview.framing.shift(offset, viewport[1]);
+				preview.framing.place(offset, [between, viewport[1]]);
 				let shift_changed = preview.framing.camera_transform() != old_cam;
 				if preview.dirty || level_changed || extent_changed || shift_changed {
 					preview.detail_level = shell.detail_level;
@@ -1339,6 +1342,9 @@ impl EditorState {
 					ActionPhase::Repeated => {}
 				}
 			}
+			Value::Vector2(v) if handle == self.host.actions.pan => {
+				self.pan_preview(engine, action.phase, UiPoint::new(v.x, v.y));
+			}
 			Value::Vector2(v) if handle == self.host.actions.drag => {
 				let pointer = UiPoint::new(v.x, v.y);
 				if scene {
@@ -1350,6 +1356,11 @@ impl EditorState {
 					self.pointer = pointer;
 				}
 				if self.layer_takes(engine, action.phase, pointer) {
+					return;
+				}
+				// Shift pans for those without a middle button, such as on a trackpad.
+				let pans = self.pan.is_some() || self.held.contains(interaction::bindings::Key::Shift);
+				if pans && self.pan_preview(engine, action.phase, pointer) {
 					return;
 				}
 				// The interface was told of the press, whoever took it, so it's told of the release too. Otherwise it believes
@@ -2569,6 +2580,7 @@ impl EditorState {
 		let actions = std::mem::take(&mut engine.ctx_mut().pending);
 		let mut turn: Option<([f32; 2], [f32; 2])> = None;
 		let mut zoom = 0.0_f32;
+		let mut pan = [0.0_f32; 2];
 		let mut save = None;
 		for action in actions {
 			match action {
@@ -2724,11 +2736,12 @@ impl EditorState {
 					turn = Some((turn.map_or(from, |(start, _)| start), to));
 				}
 				shell::ShellAction::ZoomPreview(delta) => zoom += delta,
+				shell::ShellAction::PanPreview([x, y]) => pan = [pan[0] + x, pan[1] + y],
 				shell::ShellAction::ReframePreview => {
-					// Undoes the zoom that came before it in this drain too.
-					zoom = 0.0;
+					// Undoes the zoom and the pan that came before it in this drain too.
+					(zoom, pan) = (0.0, [0.0; 2]);
 					if let Some(preview) = preview.as_deref_mut() {
-						preview.framing.unzoom();
+						preview.framing.reset();
 						// The next step fits it between the drawers again, whose room it then leaves them.
 						(preview.fitted, preview.dirty) = (false, true);
 					}
@@ -2779,12 +2792,13 @@ impl EditorState {
 			}
 		}
 		if let Some(preview) = preview
-			&& (turn.is_some() || zoom != 0.0)
+			&& (turn.is_some() || zoom != 0.0 || pan != [0.0; 2])
 		{
 			if let Some((from, to)) = turn {
 				preview.framing.turn(from, to);
 			}
 			preview.framing.zoom(zoom);
+			preview.framing.pan(pan);
 			preview.dirty = true;
 		}
 	}
@@ -3173,6 +3187,25 @@ impl EditorState {
 			grab: None,
 			duplicated,
 		});
+		true
+	}
+
+	/// Pans the preview of a resource window by a drag that starts over its picture, and returns whether the drag does.
+	fn pan_preview(&mut self, engine: &mut Engine<Shell>, phase: ActionPhase, pointer: UiPoint) -> bool {
+		if phase == ActionPhase::Started {
+			self.pan = over_picture(engine, pointer).then_some(pointer);
+			return self.pan.is_some();
+		}
+		let Some(last) = self.pan else {
+			return false;
+		};
+		let viewport = engine.ctx().viewport;
+		let moved = [
+			(pointer.x - last.x) * 0.5 * viewport.x(),
+			(last.y - pointer.y) * 0.5 * viewport.y(),
+		];
+		self.pan = (!matches!(phase, ActionPhase::Ended | ActionPhase::Cancelled)).then_some(pointer);
+		engine.ctx_mut().queue(shell::ShellAction::PanPreview(moved));
 		true
 	}
 
@@ -3883,6 +3916,15 @@ fn over_palette(engine: &Engine<Shell>, pointer: UiPoint) -> bool {
 		let panel = panel.display;
 		(panel.x()..panel.right()).contains(&x) && (panel.y()..panel.bottom()).contains(&y)
 	})
+}
+
+/// Whether `pointer` is over the picture of a mesh's or a material's preview, with nothing in front of it.
+fn over_picture(engine: &Engine<Shell>, pointer: UiPoint) -> bool {
+	let hit = engine.hit(pointer);
+	hit.is_some()
+		&& ["mesh", "variant"]
+			.into_iter()
+			.any(|view| engine.locate([view, "base", "preview", "surface"]) == hit)
 }
 
 /// The entry the open palette highlights.

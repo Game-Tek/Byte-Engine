@@ -43,6 +43,8 @@ pub(crate) struct Actions {
 	pub(crate) fly: ActionHandle,
 	/// The pointer dragged with the right button, which turns the editor camera.
 	pub(crate) look: ActionHandle,
+	/// The pointer dragged with the middle button, which pans a preview.
+	pub(crate) pan: ActionHandle,
 }
 
 impl Actions {
@@ -178,6 +180,11 @@ fn declare(sink: &mut InputSink, collector: &InputCollector) -> Actions {
 		look: action(
 			"EditorLook",
 			&[ActionBindingDescription::new("Pointer.Position").dragged_by("Pointer.RightButton")],
+			Types::Vector2,
+		),
+		pan: action(
+			"EditorPan",
+			&[ActionBindingDescription::new("Pointer.Position").dragged_by("Pointer.MiddleButton")],
 			Types::Vector2,
 		),
 	}

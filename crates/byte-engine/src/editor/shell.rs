@@ -113,8 +113,10 @@ pub(crate) enum ShellAction {
 	CopyText(String),
 	TurnPreview([f32; 2], [f32; 2]),
 	ZoomPreview(f32),
-	/// Moves the camera of the window's preview so that the subject fits between the drawers, which then show again. The
-	/// subject stays turned as it is.
+	/// Moves the window's preview with the pointer, by a distance right and down in pixels.
+	PanPreview([f32; 2]),
+	/// Moves the camera of the window's preview so that the subject fits in the middle of the room between the drawers,
+	/// which then show again. The subject stays turned as it is.
 	ReframePreview,
 	TogglePause,
 	StepFrame,
